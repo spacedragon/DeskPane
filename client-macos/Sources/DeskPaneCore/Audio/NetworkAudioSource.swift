@@ -75,8 +75,8 @@ public struct NetworkAudioClockSnapshot: Equatable, Sendable {
 public final class NetworkAudioPlayer {
     private static let logger = Logger(subsystem: "com.deskpane.client", category: "NetworkAudioPlayer")
 
-    private let engine: CoreAudioAUHALEngine
-    private let deviceProvider: AudioDeviceProviding
+    private let engine: CoreAudioAUHALEngine?
+    private let deviceProvider: AudioDeviceProviding?
     private let lock = NSLock()
     private let reconcileQueue = DispatchQueue(label: "com.deskpane.audio.network-reconcile", qos: .userInitiated)
 
@@ -129,26 +129,36 @@ public final class NetworkAudioPlayer {
 
     public var onStateChange: (() -> Void)?
 
-    public init(
+    public convenience init(
         engine: CoreAudioAUHALEngine = CoreAudioAUHALEngine(),
         deviceProvider: AudioDeviceProviding = CoreAudioDeviceEnumerator()
     ) {
+        self.init(output: engine, deviceProvider: deviceProvider)
+    }
+
+    /// Preserve packet decoding and loss tracking without creating a HAL
+    /// engine, enumerating outputs or registering hardware listeners.
+    public static func decodeOnly() -> NetworkAudioPlayer {
+        NetworkAudioPlayer(output: nil, deviceProvider: nil)
+    }
+
+    private init(output engine: CoreAudioAUHALEngine?, deviceProvider: AudioDeviceProviding?) {
         self.engine = engine
         self.deviceProvider = deviceProvider
         let scratchCount = decodeScratchCapacityFrames * 2
         self.decodeScratch = UnsafeMutablePointer<Float>.allocate(capacity: scratchCount)
         self.decodeScratch.initialize(repeating: 0.0, count: scratchCount)
 
-        self.engine.onHardwareChange = { [weak self] _ in
+        self.engine?.onHardwareChange = { [weak self] _ in
             self?.handleHardwareChange()
         }
-        self.engine.startHardwareMonitoring()
+        self.engine?.startHardwareMonitoring()
     }
 
     deinit {
-        engine.onHardwareChange = nil
-        engine.stopHardwareMonitoring()
-        engine.stop()
+        engine?.onHardwareChange = nil
+        engine?.stopHardwareMonitoring()
+        engine?.stop()
         let scratchCount = decodeScratchCapacityFrames * 2
         decodeScratch.deinitialize(count: scratchCount)
         decodeScratch.deallocate()
@@ -161,7 +171,7 @@ public final class NetworkAudioPlayer {
     }
 
     public var isEngineRunning: Bool {
-        engine.isRunning
+        engine?.isRunning ?? false
     }
 
     public var activeOutputDevice: AudioDeviceDescriptor? {
@@ -177,11 +187,11 @@ public final class NetworkAudioPlayer {
     }
 
     public func setVolume(_ volume: Float) {
-        engine.volume = volume
+        engine?.volume = volume
     }
 
     public func setMuted(_ muted: Bool) {
-        engine.isMuted = muted
+        engine?.isMuted = muted
     }
 
     /// Sets bounded extra target buffer latency (0...60 ms) for Media AV sync.
@@ -193,7 +203,7 @@ public final class NetworkAudioPlayer {
         let active = _isActive
         lock.unlock()
         if active {
-            engine.setDynamicTargetBufferLatencyMs(Self.baseTargetLatencyMs + clamped)
+            engine?.setDynamicTargetBufferLatencyMs(Self.baseTargetLatencyMs + clamped)
         }
     }
 
@@ -251,8 +261,8 @@ public final class NetworkAudioPlayer {
         self.rxBitrateKbps = 0.0
         lock.unlock()
 
-        engine.volume = volume
-        engine.isMuted = muted
+        engine?.volume = volume
+        engine?.isMuted = muted
         reconcileOutputDevice()
     }
 
@@ -269,7 +279,7 @@ public final class NetworkAudioPlayer {
         clockGeneration &+= 1
         lock.unlock()
 
-        engine.stop()
+        engine?.stop()
         if wasActive {
             onStateChange?()
         }
@@ -339,7 +349,7 @@ public final class NetworkAudioPlayer {
                 for _ in 0..<concealCount {
                     let frames = decoder?.concealLostPacket(into: decodeScratch) ?? 240
                     if pcm { decodeScratch.update(repeating: 0, count: 480) }
-                    engine.enqueueExternalPCM(decodeScratch, frameCount: frames, channelCount: _channels)
+                    engine?.enqueueExternalPCM(decodeScratch, frameCount: frames, channelCount: _channels)
                 }
             }
         }
@@ -368,9 +378,9 @@ public final class NetworkAudioPlayer {
             }
             if frames > 0 {
                 decodedPackets &+= 1
-                let written = engine.enqueueExternalPCM(decodeScratch, frameCount: frames, channelCount: _channels)
+                let written = engine?.enqueueExternalPCM(decodeScratch, frameCount: frames, channelCount: _channels) ?? 0
                 if written > 0 && timestampUs > 0 {
-                    engine.publishExternalPCMHostTimestamp(hostTsUs: timestampUs, generation: clockGeneration)
+                    engine?.publishExternalPCMHostTimestamp(hostTsUs: timestampUs, generation: clockGeneration)
                     lastAcceptedHostTsUs = timestampUs
                 }
             }
@@ -379,7 +389,7 @@ public final class NetworkAudioPlayer {
             decodeErrors &+= 1
             guard let decoder else { return -3 }
             let frames = decoder.concealLostPacket(into: decodeScratch)
-            engine.enqueueExternalPCM(decodeScratch, frameCount: frames, channelCount: _channels)
+            engine?.enqueueExternalPCM(decodeScratch, frameCount: frames, channelCount: _channels)
             return -3
         }
     }
@@ -392,8 +402,8 @@ public final class NetworkAudioPlayer {
         let gen = clockGeneration
         lock.unlock()
 
-        let muted = engine.isMuted
-        guard active, let clk = engine.currentOutputClockSnapshot() else {
+        let muted = engine?.isMuted ?? true
+        guard active, let clk = engine?.currentOutputClockSnapshot() else {
             return NetworkAudioClockSnapshot(
                 valid: false,
                 isActive: active,
@@ -445,7 +455,7 @@ public final class NetworkAudioPlayer {
             outOfOrderPackets: outOfOrderPackets,
             rxPacketsPerSec: rxPacketsPerSec,
             rxBitrateKbps: rxBitrateKbps,
-            engineTelemetry: engine.currentTelemetry()
+            engineTelemetry: engine?.currentTelemetry()
         )
         lock.unlock()
         return snap
@@ -460,6 +470,7 @@ public final class NetworkAudioPlayer {
     }
 
     public func reconcileOutputDevice() {
+        guard let engine, let deviceProvider else { return }
         lock.lock()
         guard _isActive else {
             lock.unlock()

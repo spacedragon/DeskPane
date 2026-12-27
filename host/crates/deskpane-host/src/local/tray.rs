@@ -2,7 +2,7 @@
 //! profile, and the only DeskPane icon in the notification area.
 
 use super::windows::*;
-use super::{DisconnectTarget, Notice};
+use super::{ControlNotice, DisconnectTarget};
 use deskpane_i18n as tr;
 use std::{
     cell::RefCell,
@@ -117,7 +117,7 @@ pub struct TrayState {
     pub tip: String,
     /// Somebody can be disconnected from the menu.
     pub disconnect: Option<DisconnectTarget>,
-    pub notice: Option<Notice>,
+    pub notice: Option<ControlNotice>,
 }
 
 pub enum Instance {

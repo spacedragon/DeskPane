@@ -1,6 +1,7 @@
 //! Local monotonic timings only. Metal times are differenced only against Metal times.
 use deskpane_i18n as tr;
 use crate::bridge::NativeBridge;
+use crate::model::frame_rate::{DecoderLimit, FrameRate, HostLimits};
 use crate::sync::{AvSyncEngine, AvSyncSnapshot};
 use crate::transport::NetworkVideoMetrics;
 use deskpane_protocol::{HostWindow, VideoHealth, VideoPresented};
@@ -193,7 +194,8 @@ pub(super) enum Request {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrameRates {
-    pub captured: Option<f64>,
+    pub source: Option<f64>,
+    pub sent: Option<f64>,
     pub decoded: f64,
     pub presented: Option<f64>,
 }
@@ -214,16 +216,24 @@ pub(super) struct Stream {
     pub legacy: bool,
     pub desktop_input: bool,
     pub hevc_recovery: bool,
+    pub adaptive_encoding: bool,
+    pub adaptive_encoding_steps: bool,
+    pub desktop_size: Option<(u32, u32)>,
     pub holding: bool,
-    pub overlay: String,
+    pub stats: crate::model::stats_overlay::StatsSnapshot,
     pub frame_rates: Option<FrameRates>,
     metrics_at: Option<Instant>,
     pub requests: u64,
     pub handoff_us: u64,
     pub input_peak: u64,
     pub last_decode: Option<u16>,
+    picked_at: Option<Instant>,
     waiting: Option<Instant>,
     behind: Option<(u16, Instant)>,
+    pub decoder_limit: DecoderLimit,
+    pub waiting_for_display: bool,
+    pub pending_audio: bool,
+    pub start_fps: Option<u32>,
     target: Option<(u32, u32)>,
     display: Arc<Mutex<Display>>,
     start: Instant,
@@ -258,16 +268,24 @@ impl Default for Stream {
             legacy: false,
             desktop_input: false,
             hevc_recovery: false,
+            adaptive_encoding: false,
+            adaptive_encoding_steps: false,
+            desktop_size: None,
             holding: false,
-            overlay: String::new(),
+            stats: Default::default(),
             frame_rates: None,
             metrics_at: None,
             requests: 0,
             handoff_us: 0,
             input_peak: 0,
             last_decode: None,
+            picked_at: None,
             waiting: None,
             behind: None,
+            decoder_limit: Default::default(),
+            waiting_for_display: false,
+            pending_audio: false,
+            start_fps: None,
             target: None,
             display: Default::default(),
             start: Instant::now(),
@@ -287,11 +305,16 @@ impl Default for Stream {
 }
 
 impl Stream {
-    pub fn start(&mut self, received: u64, dropped: u64) {
+    pub fn start(&mut self, received: u64, dropped: u64, waiting_for_display: bool) {
+        // A new viewer must report its own refresh rate even if the last one
+        // was hidden and never sent another visibility event before closing.
         *self = Self {
+            waiting_for_display,
             legacy: self.legacy,
             desktop_input: self.desktop_input,
             hevc_recovery: self.hevc_recovery,
+            adaptive_encoding: self.adaptive_encoding,
+            adaptive_encoding_steps: self.adaptive_encoding_steps,
             visibility: Visibility {
                 hidden: self.visibility.hidden,
                 stopping: false,
@@ -302,7 +325,32 @@ impl Stream {
         };
     }
 
-    pub fn begin_video_request(&mut self) {
+    fn reset_rates(&mut self) {
+        self.start_fps = None;
+        self.target = None;
+        self.frame_rates = None;
+        self.host = None;
+        self.stats = Default::default();
+    }
+
+    pub fn set_visible(&mut self, visible: bool, active: bool) -> Option<VideoAction> {
+        self.visibility.change(visible, active && !self.waiting_for_display)
+    }
+
+    pub fn prepare_start_fps(&mut self, hz: u32, rate: FrameRate, limits: HostLimits) -> Option<u32> {
+        if self.waiting_for_display || self.visibility.suspended() {
+            return None;
+        }
+        let requested = rate.on(hz);
+        self.decoder_limit.target(requested);
+        let fps = limits.start_fps(self.decoder_limit.current(requested));
+        self.begin_video_request(fps);
+        Some(fps)
+    }
+
+    fn begin_video_request(&mut self, fps: u32) {
+        self.reset_rates();
+        self.start_fps = Some(fps);
         self.request_number += 1;
         self.request_at = Some(Instant::now());
         self.written = None;
@@ -354,6 +402,14 @@ impl Stream {
         self.desktop_input && active.is_some() && active == next && !self.visibility.suspended()
     }
 
+    /// Counts the picture of `sequence` as drawn, for tests without a window.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn draw_without_window(&mut self, sequence: u64) {
+        let frame = VideoPresented { epoch: (sequence >> 16) as u32, seq: sequence as u16 };
+        let now = crate::bridge::NativeBridge::mach_now_ns() as f64 / 1e9;
+        self.display.lock().presented(frame, now);
+    }
+
     pub fn input_token(&self, ack: VideoPresented) -> Option<u32> {
         if self.desktop_input {
             self.health
@@ -365,7 +421,21 @@ impl Stream {
         }
     }
 
+    /// Only a negotiated, exact coding size shares the desktop's
+    /// geometry. Never stretch an unrelated frame during a display change.
+    pub fn display_size(&self, decoded: (u32, u32)) -> (u32, u32) {
+        self.desktop_size.filter(|&(w, h)| {
+            let half = decoded.0.checked_mul(2) == Some(w) && decoded.1.checked_mul(2) == Some(h);
+            self.adaptive_encoding && (half || self.adaptive_encoding_steps
+                && [1080, 1440].into_iter().any(|short| {
+                    deskpane_protocol::messages::coding_step((w, h), short) == Some(decoded)
+                }))
+        }).unwrap_or(decoded)
+    }
+
     pub fn clear_source(&mut self) {
+        self.desktop_size = None;
+        self.reset_rates();
         self.game_draw.clear();
         self.health = None;
         self.display.lock().recovering = None;
@@ -383,7 +453,10 @@ impl Stream {
         category
     }
 
-    pub fn running(&mut self) {
+    pub fn running(&mut self, fps: Option<u32>) {
+        if let Some(fps) = fps.filter(|v| *v > 0) {
+            self.target = Some((fps, 0));
+        }
         // The host has sent its first frame; it has not necessarily been shown.
         self.capture_blocked = false;
     }
@@ -405,6 +478,7 @@ impl Stream {
         counts.submitted = None;
         *self.display.lock() = counts;
         self.last_decode = None;
+        self.picked_at = None;
         self.waiting = None;
     }
 
@@ -418,7 +492,9 @@ impl Stream {
         }
         self.health = Some((h, at));
         if let Some(w) = h.window {
-            self.target = Some((w.target_fps, w.target_bps));
+            if w.target_fps > 0 {
+                self.target = Some((w.target_fps, w.encoder_bps));
+            }
             self.host = h.window;
         }
         self.input_peak = self.input_peak.max(input);
@@ -439,7 +515,15 @@ impl Stream {
 
     pub fn picked(&mut self, seq: u16) {
         self.last_decode = Some(seq);
+        self.picked_at = Some(Instant::now());
         self.display.lock().pick(seq);
+    }
+
+    /// Whether a change outside the picture can be drawn with the next one.
+    /// When pictures stop, the 200 ms tick draws what was left waiting.
+    pub fn next_picture_is_near(&self, now: Instant) -> bool {
+        self.picked_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100))
     }
 
     pub fn observe(
@@ -668,42 +752,48 @@ impl Stream {
         let (prev, slots, drops) = self.counters;
         let delta = decoded.saturating_sub(prev);
         let decoded_fps = delta as f64 / seconds;
+        let host_source_fps = host
+            .filter(|w| w.duration_ms > 0)
+            .and_then(|w| Some(f64::from(w.source_updates?) * 1000. / w.duration_ms as f64));
+        let host_sent_fps = host
+            .filter(|w| w.duration_ms > 0)
+            .map(|w| f64::from(w.sent) * 1000. / w.duration_ms as f64);
         self.frame_rates = (!self.visibility.suspended()).then(|| FrameRates {
-            captured: host
-                .filter(|w| w.duration_ms > 0)
-                .map(|w| f64::from(w.captured) * 1000. / w.duration_ms as f64),
+            source: host_source_fps,
+            sent: host_sent_fps,
             decoded: decoded_fps,
             presented: (!self.legacy && d.first_presented.is_some()).then_some(fps),
         });
         let slot_drops = overwritten.saturating_sub(slots);
         let vt_drops = vt.0.saturating_sub(drops);
         self.counters = (decoded, overwritten, vt.0);
-        let target = self
-            .target
-            .map(|(fps, bps)| tr::target_rate(fps, bps / 1_000_000))
-            .unwrap_or_else(|| tr::waiting_stats().into());
-        let ping = rtt
-            .map(|n| format!("{n} ms"))
-            .unwrap_or_else(|| tr::pending().into());
-        let tx = host
-            .zip(send)
-            .map(|(w, mbps)| {
-                tr::send_stats(mbps, w.peak_100ms_bytes as f64 * 0.00008, w.budget_skips + w.hold_skips + w.pressure_skips, w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed)
-            })
-            .unwrap_or_else(|| tr::waiting_sample().into());
-        let sync_line = av_sync.overlay_line();
-        let path = match rx.path {
-            "direct_ipv4" => tr::route_direct_v4(),
-            "direct_ipv6" => tr::route_direct_v6(),
-            "relay" => tr::route_relay(),
-            "other" => tr::route_other(),
-            _ => tr::unknown(),
+        let tx_snapshot = host.zip(send).map(|(w, mbps)| {
+            crate::model::stats_overlay::StatsTxSnapshot {
+                mbps,
+                peak_mbps: w.peak_100ms_bytes as f64 * 0.00008,
+                source_fps: host_source_fps,
+                sent_fps: host_sent_fps,
+                skips: w.budget_skips + w.hold_skips + w.pressure_skips,
+                drops: w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed,
+            }
+        });
+        self.stats = crate::model::stats_overlay::StatsSnapshot {
+            sampled: true,
+            has_presented: !self.legacy && d.first_presented.is_some(),
+            target: self.target,
+            route: crate::model::stats_overlay::StatsRoute::from_path(rx.path),
+            rtt_ms: rtt,
+            tx: tx_snapshot,
+            rx_mbps: rx.bitrate_mbps,
+            decoded_fps,
+            submitted_fps: submitted as f64 / seconds,
+            displayed_fps: fps,
+            max_gap_ms: d.max_ms,
+            long_gaps: d.long,
+            decoder_drops: vt_drops,
+            sequence_gaps: rx.sequence_gaps,
+            av_sync,
         };
-        self.overlay = tr::video_stats(
-            target, path, ping, tx, rx.bitrate_mbps, decoded_fps,
-            submitted as f64 / seconds, fps, d.max_ms, d.long, vt_drops,
-            rx.sequence_gaps, sync_line,
-        );
         if let Some(log) = &self.log {
             let since_request = |at: Option<Instant>| {
                 at.zip(self.request_at)
@@ -735,7 +825,7 @@ impl Stream {
             let mut row = json!({
                 "elapsed_ms":self.start.elapsed().as_millis() as u64,"window_ms":(seconds*1000.) as u64,
                 "epoch":self.health.map(|h|h.0.epoch),"host_last_seq":self.health.and_then(|h|h.0.latest),
-                "host":host,"encoder":encoder.filter(|s|matches!(*s,"MFT-HW"|"MFT-SW"|"NVENC"|"INTEL-QSV")),
+                "host":host,"encoder":encoder.filter(|s|matches!(*s,"MFT-HW"|"MFT-SW"|"NVENC"|"AMF"|"INTEL-QSV")),
                 "send_peak_100ms_mbps":host.map(|h|h.peak_100ms_bytes as f64*0.00008),
                 "send_mbps":send,"path":rx.path,"ping_rtt_ms":rtt,
                 "rx_mbps":rx.bitrate_mbps,"rx_fps":rx.rx_fps,"gap_total":rx.sequence_gaps,
@@ -873,6 +963,119 @@ mod tests {
     }
 
     #[test]
+    fn first_request_uses_the_new_viewer_after_any_previous_visibility() {
+        let old = HostLimits::default();
+        for previous_hidden in [false, true] {
+            for initially_hidden in [false, true] {
+                for (hz, expected) in [(60, 30), (120, 60), (165, 83)] {
+                    let mut s = Stream::default();
+                    s.set_visible(!previous_hidden, true);
+                    s.start(0, 0, true);
+                    assert_eq!(s.prepare_start_fps(60, FrameRate::Half, old), None);
+                    // SessionWindowView reports visibility first, then refresh rate.
+                    assert_eq!(s.set_visible(!initially_hidden, true), None);
+                    assert!(std::mem::take(&mut s.waiting_for_display));
+                    if initially_hidden {
+                        assert_eq!(s.prepare_start_fps(hz, FrameRate::Half, old), None);
+                        assert_eq!(s.set_visible(true, true), Some(VideoAction::Start));
+                    }
+                    assert_eq!(s.prepare_start_fps(hz, FrameRate::Half, old), Some(expected));
+                    assert_eq!(s.set_visible(true, true), None);
+                    assert_eq!(s.request_number, 1);
+                }
+            }
+        }
+        let mut headless = Stream::default();
+        headless.start(0, 0, false);
+        assert_eq!(headless.prepare_start_fps(60, FrameRate::Half, old), Some(30));
+    }
+
+    #[test]
+    fn first_request_waits_for_the_viewer_and_reconnect_uses_current_display() {
+        let mut s = Stream::default();
+        let old = HostLimits::default();
+        let new = HostLimits { max_fps: Some(90), ..old };
+        s.start(0, 0, true);
+        assert_eq!(s.prepare_start_fps(60, FrameRate::Half, old), None);
+        assert!(s.waiting_for_display);
+        assert_eq!(s.request_number, 0);
+        assert!(std::mem::take(&mut s.waiting_for_display));
+        assert_eq!(s.prepare_start_fps(120, FrameRate::Half, old), Some(60));
+        assert!(!s.waiting_for_display);
+        assert_eq!(s.request_number, 1);
+        // Changing the preference cannot retroactively change the legacy request.
+        assert_eq!(old.policy(false, None, 240).max_fps, None);
+        assert_eq!(s.start_fps, Some(60));
+        assert_eq!(s.target_fps(), None);
+        s.start(0, 0, false);
+        assert_eq!(s.prepare_start_fps(165, FrameRate::Half, new), Some(83));
+        for (choice, hz, expected) in [
+            (FrameRate::Half, 24, 15), (FrameRate::Half, 75, 38),
+            (FrameRate::Higher, 120, 90), (FrameRate::Custom(75), 144, 75),
+        ] {
+            let requested = choice.on(hz);
+            s.decoder_limit.target(requested);
+            let policy = new.policy(false, None, s.decoder_limit.current(requested));
+            assert_eq!(policy.max_fps, Some(expected));
+            assert_eq!(s.prepare_start_fps(hz, choice, new), Some(u32::from(expected)));
+        }
+    }
+
+    #[test]
+    fn stream_rate_is_reported_not_inferred_and_restarts_cleanly() {
+        let mut s = Stream::default();
+        s.begin_video_request(120);
+        assert_eq!(s.start_fps, Some(120));
+        assert_eq!(s.target_fps(), None);
+        s.running(None);
+        assert_eq!(s.target_fps(), None);
+        s.running(Some(90));
+        assert_eq!(s.target_fps(), Some(90));
+        let mut h = health(1, 1);
+        h.window = Some(HostWindow {
+            target_fps: 60, target_bps: 45_000_000, encoder_bps: 20_000_000,
+            ..Default::default()
+        });
+        s.update(h, Instant::now(), 0);
+        assert_eq!(s.target, Some((60, 20_000_000)));
+        s.begin_video_request(75);
+        assert_eq!(s.target_fps(), None);
+        assert!(s.host.is_none());
+        s.decoder_limit.target(120);
+        for _ in 0..3 {
+            s.decoder_limit.observe(120., 80.);
+        }
+        assert_eq!(s.decoder_limit.current(120), 60);
+        let limits = HostLimits { max_fps: Some(120), ..Default::default() };
+        // Resuming a hidden stream retains its decoder limit. Reselecting
+        // even the same display opens a new stream and probes again.
+        assert_eq!(s.prepare_start_fps(120, FrameRate::Auto, limits), Some(60));
+        s.start(0, 0, false);
+        assert_eq!(s.decoder_limit.current(120), 120);
+        assert_eq!(s.start_fps, None);
+        assert_eq!(s.prepare_start_fps(120, FrameRate::Auto, limits), Some(120));
+    }
+
+    #[test]
+    fn absent_source_count_never_uses_sampled_capture() {
+        for (duration_ms, source_updates, expected) in [
+            (1000, None, None),
+            (0, Some(100), None),
+            (1000, Some(0), Some(0.)),
+            (500, Some(60), Some(120.)),
+        ] {
+            let mut s = Stream {
+                host: Some(HostWindow { source_updates, captured: 30, duration_ms, ..Default::default() }),
+                ..Default::default()
+            };
+            s.window -= Duration::from_secs(1);
+            s.sample(0, 0, (0, 0), None, None, AvSyncSnapshot::default());
+            assert_eq!(s.frame_rates.unwrap().source, expected);
+            assert_eq!(s.stats.tx.unwrap().source_fps, expected);
+        }
+    }
+
+    #[test]
     fn sparse_desktop_and_repair_only_affect_video_details() {
         use crate::model::link::LinkQuality;
         use crate::model::state::{HostLink, TransportKind};
@@ -886,7 +1089,7 @@ mod tests {
         assert!(s.received_mbps().is_none());
         // A quiet desktop can exceed 1 Mbps at just seven updates per second.
         s.update_metrics(NetworkVideoMetrics { bitrate_mbps: 1.8, ..Default::default() });
-        s.host = Some(HostWindow { captured: 9, duration_ms: 1250, ..Default::default() });
+        s.host = Some(HostWindow { source_updates: Some(9), captured: 8, sent: 5, duration_ms: 1250, ..Default::default() });
         for seq in 1..=7 {
             s.display.lock().presented(VideoPresented { epoch: 1, seq }, f64::from(seq));
         }
@@ -894,7 +1097,8 @@ mod tests {
         s.sample(7, 0, (0, 0), Some(1), None, AvSyncSnapshot::default());
         let rates = s.frame_rates.unwrap();
         assert_eq!(s.received_mbps(), Some(1.8));
-        assert_eq!(rates.captured, Some(7.2));
+        assert_eq!(rates.source, Some(7.2));
+        assert_eq!(rates.sent, Some(4.0));
         assert_eq!(rates.presented, Some(rates.decoded));
         assert!(rates.decoded > 0. && rates.decoded < 15.);
         assert_eq!(signal_bars(&link, false).2, 3);
@@ -903,7 +1107,7 @@ mod tests {
         s.window -= Duration::from_secs(1);
         s.sample(7, 0, (0, 0), Some(1), None, AvSyncSnapshot::default());
         let rates = s.frame_rates.unwrap();
-        assert_eq!(rates.captured, None);
+        assert_eq!(rates.source, None);
         assert_eq!(rates.presented, Some(0.));
         assert_eq!(signal_bars(&link, false).2, 3);
         s.invalidate();
@@ -946,7 +1150,7 @@ mod tests {
         input.set_window_focused(true);
         input.set_user_control_enabled(true);
         s.desktop_input = true;
-        s.start(0, 0);
+        s.start(0, 0, false);
         let mut h = health(7, 1);
         h.input_epoch = Some(81);
         s.update(h, Instant::now(), 0);
@@ -1122,7 +1326,7 @@ mod tests {
         assert_eq!(row["rebuild_active"], "desktop_access");
         assert_eq!(row["present"], 1);
         assert!(row["present_seq"].is_null());
-        s.running();
+        s.running(None);
         assert!(s.receipt().is_none());
         assert!(!s.request(Request::Gap(4)));
         let fresh = VideoPresented { epoch: 5, seq: 1 };
@@ -1176,6 +1380,22 @@ mod tests {
         ] {
             assert_eq!(Rebuild::classify(reason), category);
         }
+    }
+
+    #[test]
+    fn ui_changes_wait_only_while_pictures_arrive() {
+        let ms = Duration::from_millis;
+        let mut s = Stream::default();
+        assert!(!s.next_picture_is_near(Instant::now()));
+        s.picked(10);
+        let at = s.picked_at.unwrap();
+        assert!(s.next_picture_is_near(at + ms(17)));
+        assert!(!s.next_picture_is_near(at + ms(100)));
+        s.picked(11);
+        assert!(s.next_picture_is_near(s.picked_at.unwrap() + ms(99)));
+        // A new source has not delivered anything yet.
+        s.invalidate();
+        assert!(!s.next_picture_is_near(at));
     }
 
     #[test]
@@ -1260,7 +1480,7 @@ mod tests {
             log: Some(tx),
             ..Default::default()
         };
-        s.begin_video_request();
+        s.begin_video_request(60);
         let at = Instant::now();
         s.request_written(at, at, 27);
         s.first_decode = Some(Instant::now());
@@ -1276,7 +1496,7 @@ mod tests {
         assert!(row["client_startup"]["write_to_present_callback_us"].is_number());
         assert_eq!(row["client_startup"]["present_epoch_seq"], json!([1, 1]));
         s.invalidate();
-        s.begin_video_request();
+        s.begin_video_request(60);
         s.window -= Duration::from_secs(1);
         s.sample(1, 0, (0, 0), None, None, AvSyncSnapshot::default());
         let row: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
@@ -1291,10 +1511,10 @@ mod tests {
             log: Some(tx),
             ..Default::default()
         };
-        s.begin_video_request();
+        s.begin_video_request(60);
         let old = Instant::now();
         s.invalidate();
-        s.begin_video_request();
+        s.begin_video_request(60);
         s.request_written(old, old, 999);
         assert!(s.written.is_none());
         let start = Instant::now();
@@ -1366,5 +1586,58 @@ mod tests {
         assert_eq!(next["decode_drops"], 0);
         assert_eq!(next["present_fps"], 0.);
         assert!(next["send_mbps"].is_null());
+    }
+
+    #[test]
+    fn reduced_pictures_keep_the_desktop_geometry_only_when_negotiated() {
+        let mut stream = Stream { desktop_size: Some((3840, 2160)), ..Default::default() };
+        assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
+        stream.adaptive_encoding = true;
+        assert_eq!(stream.display_size((1920, 1080)), (3840, 2160));
+        assert_eq!(stream.display_size((2560, 1440)), (2560, 1440));
+        stream.adaptive_encoding_steps = true;
+        assert_eq!(stream.display_size((2560, 1440)), (3840, 2160));
+        assert_eq!(stream.display_size((2558, 1440)), (2558, 1440));
+        stream.clear_source();
+        assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
+    }
+
+    #[test]
+    fn native_and_half_size_surfaces_share_clipping_and_pointer_coordinates() {
+        use crate::model::state::ScaleMode;
+        use crate::model::viewport::{PointF, RectF, SizeF, effective_video_rect, normalized_video_point};
+
+        let stream = Stream {
+            desktop_size: Some((3840, 2160)),
+            adaptive_encoding: true,
+            adaptive_encoding_steps: true,
+            ..Default::default()
+        };
+        let canvas = SizeF { width: 1440., height: 900. };
+        for decoded in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+            let (w, h) = stream.display_size(decoded);
+            for (mode, expected) in [
+                (ScaleMode::Original1to1, RectF { x: -1200., y: -630., width: 3840., height: 2160. }),
+                (ScaleMode::FitWindow, RectF { x: 0., y: 45., width: 1440., height: 810. }),
+            ] {
+                assert_eq!(effective_video_rect(canvas, w, h, mode), expected);
+                let map = |x, y, drag| normalized_video_point(PointF { x, y }, canvas, w, h, mode, drag);
+                for x in [0., 360., 720., 1439.] {
+                    for y in [0., 45., 450., 855., 899.] {
+                        let p = map(x, y, false);
+                        if !expected.contains(PointF { x, y }) {
+                            assert!(p.is_none());
+                            assert_eq!(map(x, y, true).unwrap().y, if y < 45. { 0. } else { 1. });
+                            continue;
+                        }
+                        let p = p.unwrap();
+                        assert!((expected.x + p.x * expected.width - x).abs() < 0.001);
+                        assert!((expected.y + p.y * expected.height - y).abs() < 0.001);
+                    }
+                }
+                let click = map(360., 450., false).unwrap();
+                assert_eq!(click.x * 3840., if mode == ScaleMode::Original1to1 { 1560. } else { 960. });
+            }
+        }
     }
 }

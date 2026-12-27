@@ -9,7 +9,7 @@ use windows::Win32::Graphics::{
     Gdi::*,
 };
 
-pub(in crate::capture) struct Dc(pub(in crate::capture) HDC);
+struct Dc(HDC);
 impl Drop for Dc {
     fn drop(&mut self) {
         unsafe {
@@ -17,7 +17,7 @@ impl Drop for Dc {
         }
     }
 }
-pub(in crate::capture) struct Bitmap(pub(in crate::capture) HBITMAP);
+struct Bitmap(HBITMAP);
 impl Drop for Bitmap {
     fn drop(&mut self) {
         unsafe {

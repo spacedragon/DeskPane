@@ -1506,22 +1506,22 @@ impl WaylandConnection {
         }
     }
 
-    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) -> bool {
         let mut state = self.0.borrow_mut();
         let (Some(data_device_manager), Some(data_device)) = (
             state.globals.data_device_manager.clone(),
             state.data_device.clone(),
         ) else {
-            return;
+            return false;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            state.clipboard.set(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
                     "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
                 );
-                return;
+                return false;
             };
+            state.clipboard.set(item);
             let data_source = data_device_manager
                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
             for mime_type in TEXT_MIME_TYPES {
@@ -1529,7 +1529,15 @@ impl WaylandConnection {
             }
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial.as_raw());
+            return true;
         }
+        false
+    }
+
+    pub(crate) fn local_clipboard_text(&self) -> Option<String> {
+        let state = self.0.try_borrow().ok()?;
+        state.keyboard_focused_window.as_ref()?;
+        state.clipboard.read_local_text()
     }
 
     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {

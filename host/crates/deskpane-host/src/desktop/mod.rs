@@ -1,4 +1,5 @@
 pub mod mock;
+pub mod text_samples;
 #[cfg(not(windows))]
 pub mod unsupported;
 #[cfg(windows)]
@@ -9,15 +10,10 @@ use std::path::PathBuf;
 use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
 use tokio::sync::broadcast;
 
-/// Platform abstraction for Windows desktop operations (displays, input injection, clipboard).
-/// A sharp picture. It must never leave this computer or reach a file.
-pub struct Still {
-    pub width: u32,
-    pub height: u32,
-    /// Top-down rows without padding, four bytes for each pixel.
-    pub bgra: Vec<u8>,
-}
+use crate::clipboard_image::{ClipboardImage, EncodedImage};
+use text_samples::TextSamples;
 
+/// Platform abstraction for Windows desktop operations (displays, input injection, clipboard).
 pub trait DesktopBackend: Send + Sync {
     fn simulated(&self) -> bool {
         false
@@ -35,21 +31,6 @@ pub trait DesktopBackend: Send + Sync {
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String>;
-    /// Whether `still` can work here at all.
-    fn still_supported(&self) -> bool {
-        false
-    }
-    /// One picture of a display, scaled down to `max_side`. Call it like
-    /// `presentable`. Refuses whatever that refuses, also during the copy.
-    fn still(&self, _display_id: &str, _max_side: u32) -> Result<Still, String> {
-        Err("no pictures on this platform".into())
-    }
-    /// Whether the local user has their ordinary desktop in front of them,
-    /// unlocked and with nothing masked. False if that is unknown. May block
-    /// and binds its thread to the input desktop meanwhile.
-    fn presentable(&self) -> bool {
-        false
-    }
     /// Turns on displays that only sleep, as any input of the visitor would.
     fn wake_displays(&self) {}
     fn inject_key(&self, key: KeyCode, pressed: bool, repeat: bool) -> Result<(), String>;
@@ -59,6 +40,15 @@ pub trait DesktopBackend: Send + Sync {
     fn set_clipboard_text(&self, text: &str) -> Result<(), String>;
     fn get_clipboard_text(&self) -> Result<Option<String>, String>;
     fn subscribe_clipboard_changes(&self) -> broadcast::Receiver<String>;
+
+    /// The same copies, each with the selection it was read from. A session
+    /// that reads the desktop directly then uses these instead, to tell a copy
+    /// made before a grant from one that is merely delivered after it.
+    ///
+    /// `None` if this backend cannot number its reads.
+    fn subscribe_text_samples(&self) -> Option<TextSamples> {
+        None
+    }
 
     /// Reads file paths currently on the OS clipboard (`CF_HDROP` on Windows), if supported.
     fn get_clipboard_files(&self) -> Result<Option<Vec<PathBuf>>, String> {
@@ -73,6 +63,37 @@ pub trait DesktopBackend: Send + Sync {
     /// Subscribes to local OS file clipboard copy events, if supported.
     fn subscribe_clipboard_file_changes(&self) -> Option<broadcast::Receiver<Vec<PathBuf>>> {
         None
+    }
+
+    /// Whether this build can read and write images on the desktop clipboard.
+    /// Independent of `clipboard_supported`, which covers text.
+    fn clipboard_image_supported(&self) -> bool {
+        false
+    }
+
+    /// Says that the user copied an image, without reading it. Never reports
+    /// what `set_clipboard_image` wrote, nor a copy that has text or files.
+    fn subscribe_clipboard_image_changes(&self) -> Option<broadcast::Receiver<()>> {
+        None
+    }
+
+    /// The image on the clipboard now. `None` if there is none, or if the
+    /// clipboard also has text or files. Blocks, so call it from a worker.
+    fn read_clipboard_image(&self) -> Result<Option<ClipboardImage>, String> {
+        Ok(None)
+    }
+
+    /// Replaces the clipboard with an image. Blocks, so call it from a worker.
+    ///
+    /// Convert first. Then, with the clipboard open and before emptying it,
+    /// give up if `current` returns false: permission or a newer copy came
+    /// between.
+    fn set_clipboard_image(
+        &self,
+        _image: &EncodedImage,
+        _current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), String> {
+        Err("image clipboard unsupported on this desktop backend".into())
     }
 }
 

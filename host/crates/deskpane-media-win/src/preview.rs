@@ -104,6 +104,7 @@ use std::{
 };
 
 type Check = Arc<dyn Fn() -> bool + Send + Sync>;
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Shared only by a single session's producer and its ordered health
 /// reports. The producer never waits for policy or holds the lock across
@@ -112,6 +113,8 @@ type Check = Arc<dyn Fn() -> bool + Send + Sync>;
 pub struct Channel {
     authorized: OnceLock<Check>,
     state: Mutex<State>,
+    #[cfg(test)]
+    clock: OnceLock<Mutex<Instant>>,
 }
 
 impl std::fmt::Debug for Channel {
@@ -124,7 +127,7 @@ impl std::fmt::Debug for Channel {
 struct State {
     generation: u64,
     renewed: Option<Instant>,
-    attempted: Option<Instant>,
+    sampled: Option<Instant>,
     field: Option<FrostedPreview>,
 }
 
@@ -136,15 +139,45 @@ impl State {
         };
     }
 
-    fn current(&self) -> bool {
+    fn permitted(&self, now: Instant) -> bool {
         self.renewed
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(600))
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(600))
+    }
+
+    fn fresh(&self, now: Instant) -> bool {
+        self.sampled
+            .is_some_and(|at| now.duration_since(at) < SAMPLE_INTERVAL)
+    }
+
+    fn report(&mut self, allowed: bool, now: Instant) -> Option<FrostedPreview> {
+        // A presentation receipt can renew permission even on a still desktop.
+        // Only a new image can start another sample lifetime. Fence even a
+        // readback that is still pending when its sampling interval ends.
+        if !allowed || !self.permitted(now) || (self.sampled.is_some() && !self.fresh(now)) {
+            self.clear();
+        }
+        if allowed {
+            self.renewed = Some(now);
+        }
+        self.field
+    }
+
+    fn ticket(&self, now: Instant) -> Option<Ticket> {
+        (self.permitted(now) && !self.fresh(now)).then_some(Ticket(self.generation))
     }
 }
 
 pub struct Ticket(u64);
 
 impl Channel {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = self.clock.get() {
+            return *clock.lock().unwrap();
+        }
+        Instant::now()
+    }
+
     pub fn enable(&self, check: Check) {
         let _ = self.authorized.set(check);
     }
@@ -157,31 +190,14 @@ impl Channel {
         let check = self.authorized.get()?;
         let allowed = active && check();
         let mut state = self.state.lock().unwrap();
-        if !allowed || !state.current() {
-            state.clear();
-        }
-        if allowed {
-            state.renewed = Some(Instant::now());
-        }
-        state.field
+        state.report(allowed, self.now())
     }
 
     /// Take the ticket before polling the producer. A frame acquired under
     /// the previous permission must not become the first frame after resume.
     pub fn begin(&self) -> Option<Ticket> {
         self.authorized.get()?;
-        let generation = {
-            let state = self.state.lock().unwrap();
-            if !state.current()
-                || state
-                    .attempted
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
-            {
-                return None;
-            }
-            state.generation
-        };
-        Some(Ticket(generation))
+        self.state.lock().unwrap().ticket(self.now())
     }
 
     pub fn sample(
@@ -192,21 +208,29 @@ impl Channel {
         let Some(check) = self.authorized.get() else {
             return;
         };
-        {
+        let readback = {
             let mut state = self.state.lock().unwrap();
-            if generation != state.generation || !state.current() {
+            let now = self.now();
+            if generation != state.generation || !state.permitted(now) || state.fresh(now) {
                 return;
             }
-            state.attempted = Some(Instant::now());
-        }
+            // A replacement may start before the next health report notices
+            // expiry. Retire the old reader before assigning a new timestamp.
+            state.generation = state.generation.wrapping_add(1);
+            // Never lend this readback's new timestamp to the previous image.
+            state.field = None;
+            state.sampled = Some(now);
+            state.generation
+        };
         let field = if check() {
             read().filter(|_| check())
         } else {
             None
         };
         let mut state = self.state.lock().unwrap();
-        if generation == state.generation {
-            if state.current() && field.is_some() {
+        if readback == state.generation {
+            let now = self.now();
+            if state.permitted(now) && state.fresh(now) && field.is_some() {
                 state.field = field;
             } else {
                 state.clear();
@@ -288,4 +312,201 @@ fn revoked_or_late_samples_require_a_new_frame() {
     assert_eq!(channel.report(true), None);
     channel.sample(channel.begin().unwrap(), || None);
     assert_eq!(channel.report(true), None);
+}
+
+#[cfg(test)]
+mod freshness {
+    use super::*;
+    use crate::pipeline::AcquireSample;
+
+    // Hold the first read outside the mutex. No health report occurs between
+    // the first sample expiring at 3000 ms and its replacement at 3050 ms.
+    fn overlap(old_first: bool, failed: bool, revoke: bool) {
+        use std::sync::mpsc::sync_channel;
+        let channel = &Channel::default();
+        let start = Instant::now();
+        let clock = channel.clock.get_or_init(|| Mutex::new(start));
+        let at = |ms| *clock.lock().unwrap() = start + Duration::from_millis(ms);
+        channel.enable(Arc::new(|| true));
+        let field =
+            |shade| FrostedPreview::from_bgra(128, 80, 512, &vec![shade; 512 * 80]).unwrap();
+        let old = (!failed).then(|| field(51));
+        let new = Some(field(102));
+        assert_eq!(channel.report(true), None);
+        std::thread::scope(|scope| {
+            // Zero-capacity channels are barriers at read entry and release.
+            let (entered, wait) = sync_channel(0);
+            let (release, resume) = sync_channel(0);
+            let first = scope.spawn(move || {
+                channel.sample(channel.begin().unwrap(), || {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                    old
+                });
+            });
+            wait.recv().unwrap();
+            let mut finish = Some(move || {
+                release.send(()).unwrap();
+                first.join().unwrap();
+            });
+            for ms in (100..=2900).step_by(200) {
+                at(ms);
+                assert_eq!(channel.report(true), None);
+                assert!(channel.begin().is_none());
+            }
+            if revoke {
+                at(2950);
+                assert_eq!(channel.report(false), None);
+                assert!(channel.begin().is_none());
+                at(3000);
+                assert_eq!(channel.report(true), None);
+            }
+            at(3050);
+            channel.sample(channel.begin().unwrap(), || {
+                if old_first {
+                    finish.take().unwrap()();
+                    assert_eq!(channel.report(true), None, "replacement still pending");
+                }
+                new
+            });
+            at(3100);
+            assert_eq!(channel.report(true), new);
+            if let Some(finish) = finish {
+                finish();
+            }
+            for ms in (3300..=5900).step_by(200) {
+                at(ms);
+                let shade = channel.report(true).map(|p| p.rgb().next().unwrap());
+                assert_eq!(shade, Some(102), "health at {ms} ms");
+                assert!(channel.begin().is_none());
+            }
+            at(6050);
+            assert_eq!(channel.report(true), None);
+            assert!(channel.begin().is_some());
+        });
+    }
+
+    #[test]
+    fn late_success_cannot_replace_a_newer_sample() {
+        overlap(false, false, false);
+    }
+
+    #[test]
+    fn late_failure_cannot_clear_a_newer_sample() {
+        overlap(false, true, false);
+    }
+
+    #[test]
+    fn superseded_callback_finishing_first_cannot_publish_or_cancel() {
+        overlap(true, false, false);
+        overlap(true, true, false);
+    }
+
+    #[test]
+    fn reauthorization_does_not_restore_pending_samples() {
+        overlap(false, false, true);
+        overlap(true, true, true);
+    }
+
+    #[test]
+    fn a_permit_gap_during_readback_requires_a_new_image() {
+        for gap_ms in [599, 600, 601] {
+            let channel = Channel::default();
+            channel.enable(Arc::new(|| true));
+            let start = Instant::now();
+            let clock = channel.clock.get_or_init(|| Mutex::new(start));
+            let field = |shade| FrostedPreview::from_bgra(128, 80, 512, &vec![shade; 512 * 80]);
+            assert_eq!(channel.report(true), None);
+            channel.sample(channel.begin().unwrap(), || {
+                *clock.lock().unwrap() = start + Duration::from_millis(gap_ms);
+                assert_eq!(channel.report(true), None);
+                field(51)
+            });
+            if gap_ms < 600 {
+                assert_eq!(channel.report(true), field(51));
+                assert!(channel.begin().is_none());
+            } else {
+                assert_eq!(channel.report(true), None);
+                channel.sample(channel.begin().unwrap(), || field(102));
+                assert_eq!(channel.report(true), field(102));
+            }
+        }
+    }
+
+    fn exercise(initial: bool, change_once: bool, pointer_only: bool) {
+        let channel = Channel::default();
+        channel.enable(Arc::new(|| true));
+        let field = FrostedPreview::from_bgra(128, 80, 512, &vec![51; 512 * 80]).unwrap();
+        // The first desktop frame can predate the first presentation receipt.
+        assert!(channel.begin().is_none());
+        assert_eq!(channel.report(true), None);
+        if initial {
+            channel.sample(channel.begin().unwrap(), || Some(field));
+        }
+        let mut state = channel.state.lock().unwrap();
+        let start = state.sampled.unwrap_or(state.renewed.unwrap());
+        // Keep the presentation permit alive for four whole sampling periods.
+        for tick in 0..=60 {
+            let now = start + Duration::from_millis(200 * tick);
+            let changed = change_once && tick == 5;
+            let poll = AcquireSample {
+                pointer_only: !changed && pointer_only,
+                wait_timeout: !changed && !pointer_only,
+                ..Default::default()
+            };
+            if poll.new_preview_image() {
+                assert!(changed);
+                assert!(
+                    state.ticket(now).is_none(),
+                    "no extra readback during cooldown"
+                );
+            }
+            let shown = state.report(true, now);
+            assert!(state.permitted(now));
+            assert_eq!(shown.is_some(), initial && tick < 15, "health tick {tick}");
+        }
+        assert!(state.ticket(start + Duration::from_secs(12)).is_some());
+    }
+
+    #[test]
+    fn expired_readback_cannot_replace_a_newer_sample() {
+        let channel = Channel::default();
+        channel.enable(Arc::new(|| true));
+        let field = |shade| FrostedPreview::from_bgra(128, 80, 512, &vec![shade; 512 * 80]);
+        assert!(channel.report(true).is_none());
+        channel.sample(channel.begin().unwrap(), || {
+            {
+                let mut state = channel.state.lock().unwrap();
+                // Advance the pending operation through a whole interval,
+                // ending on the real clock used by the replacement readback.
+                let start = Instant::now() - SAMPLE_INTERVAL;
+                state.sampled = Some(start);
+                state.renewed = Some(start);
+                for tick in 1..=15 {
+                    assert!(state
+                        .report(true, start + Duration::from_millis(tick * 200))
+                        .is_none());
+                }
+            }
+            channel.sample(channel.begin().unwrap(), || field(102));
+            field(51)
+        });
+        assert_eq!(channel.report(true), field(102));
+    }
+
+    #[test]
+    fn one_change_inside_cooldown_then_timeouts() {
+        exercise(true, true, false);
+    }
+
+    #[test]
+    fn pointer_only_updates_cannot_renew_a_sample() {
+        exercise(true, true, true);
+    }
+
+    #[test]
+    fn static_from_first_frame_with_or_without_initial_authority() {
+        exercise(false, false, false);
+        exercise(true, false, false);
+    }
 }

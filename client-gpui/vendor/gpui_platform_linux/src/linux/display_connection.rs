@@ -178,8 +178,12 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.write_to_primary(item), headless => ())
     }
 
-    pub(crate) fn write_to_clipboard(&self, item: ClipboardItem) {
-        dispatch!(self, connection => connection.write_to_clipboard(item), headless => ())
+    pub(crate) fn write_to_clipboard(&self, item: ClipboardItem) -> bool {
+        dispatch!(self, connection => connection.write_to_clipboard(item), headless => false)
+    }
+
+    pub(crate) fn local_clipboard_text(&self) -> Option<String> {
+        dispatch!(self, connection => connection.local_clipboard_text(), headless => None)
     }
 
     pub(crate) fn read_from_primary(&self) -> Option<ClipboardItem> {

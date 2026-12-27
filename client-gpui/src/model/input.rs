@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
 use deskpane_protocol::{
     ControlState as WireControlState, InputEvent, InputEventMessage, KeyCode, MessageBody,
@@ -301,6 +301,19 @@ pub fn is_command_to_control_shortcut_key(key: KeyCode) -> bool {
     )
 }
 
+/// A paste that is sent once the Host has what it should insert.
+#[derive(Debug)]
+struct WaitingPaste {
+    key: KeyCode,
+    modifiers: Vec<KeyCode>,
+    since: Instant,
+}
+
+fn is_modifier(key: KeyCode) -> bool {
+    use KeyCode::*;
+    matches!(key, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | MetaLeft | MetaRight)
+}
+
 /// Client-side input gatekeeper guaranteeing zero stuck keys and clean macOS->Windows
 /// shortcut translation (`⌘C`/`⌘V` -> `Ctrl+C`/`Ctrl+V`).
 #[derive(Debug, Default)]
@@ -313,6 +326,10 @@ pub struct InputSessionController {
     /// confirmed again. It has not taken control away.
     pub display_paused: bool,
     pub video_signal_active: bool,
+    /// The picture stopped only because the session window was covered or
+    /// minimized during control. The user looks away, as when another window
+    /// has the focus, and control goes on with the next picture.
+    picture_hidden: bool,
     pub video_epoch: Option<u32>,
     /// The local keyboard already has a Windows key and Ctrl shortcuts, so
     /// nothing is translated from Command.
@@ -324,6 +341,11 @@ pub struct InputSessionController {
     #[cfg(target_os = "linux")]
     linux_keys: std::collections::HashMap<u32, KeyCode>,
     held_keys: HashSet<KeyCode>,
+    /// This press was not sent, so its release must not be either.
+    withheld_key: Option<KeyCode>,
+    waiting_paste: Option<WaitingPaste>,
+    /// Another key or click came first, so the user has moved on.
+    paste_overtaken: bool,
     held_buttons: HashSet<MouseButton>,
     command_held_locally: bool,
     control_held_locally: bool,
@@ -370,7 +392,7 @@ impl InputSessionController {
     #[cfg(target_os = "linux")]
     pub(crate) fn linux_transition(&mut self, key: KeyCode, down: bool, repeat: bool) -> (bool, ChordOutcome) {
         // X11 can coalesce the synthetic release and omit the repeat flag.
-        if down && (repeat || self.key_held(key)) {
+        if down && (repeat || self.key_held(key) || self.withheld_key == Some(key)) {
             (true, ChordOutcome::None)
         } else {
             (false, self.linux_chord.on_key(key, down))
@@ -391,12 +413,26 @@ impl InputSessionController {
     }
 
     pub fn is_forwarding_active(&self) -> bool {
-        self.window_focused
-            && self.user_control_enabled
+        self.window_focused && self.video_signal_active && self.has_control()
+    }
+
+    /// Whether the user controls the Host, wherever the focus is.
+    pub fn has_control(&self) -> bool {
+        self.user_control_enabled
             && self.host_connected
             && self.host_control_enabled
             && !self.display_paused
-            && self.video_signal_active
+            && (self.video_signal_active || self.picture_hidden)
+    }
+
+    /// Call before the picture stops because the window can no longer be seen.
+    pub fn hide_picture(&mut self) {
+        self.picture_hidden = self.has_control();
+    }
+
+    /// There is no picture to come back to.
+    pub fn picture_failed(&mut self) {
+        self.picture_hidden = false;
     }
 
     /// The Host paused input because its displays changed. Any message that
@@ -404,6 +440,7 @@ impl InputSessionController {
     pub fn pause_for_displays(&mut self) -> Vec<WireMessage> {
         let was_active = self.is_forwarding_active();
         self.display_paused = true;
+        self.picture_hidden = false;
         if was_active { self.release_all("display_changed") } else { Vec::new() }
     }
 
@@ -420,6 +457,7 @@ impl InputSessionController {
     pub fn set_user_control_enabled(&mut self, enabled: bool) -> Vec<WireMessage> {
         let was_active = self.is_forwarding_active();
         self.user_control_enabled = enabled;
+        self.picture_hidden &= enabled;
         let mut out = Vec::new();
         if self.host_connected {
             if enabled && self.video_signal_active {
@@ -427,6 +465,7 @@ impl InputSessionController {
             }
             out.push(WireMessage::v1(MessageBody::ControlState(
                 WireControlState {
+                    text_control_epoch: None,
                     active: enabled && self.video_signal_active,
                     // Control without a picture forwards no input, but lets
                     // the Host add a display to show one.
@@ -449,6 +488,7 @@ impl InputSessionController {
         let was_active = self.is_forwarding_active();
         self.host_connected = connected;
         self.host_control_enabled = host_control_enabled;
+        self.picture_hidden &= connected && host_control_enabled;
         if was_active && !self.is_forwarding_active() {
             if connected {
                 self.release_all("host_paused")
@@ -464,12 +504,16 @@ impl InputSessionController {
     pub fn set_video_signal_active(&mut self, active: bool) -> Vec<WireMessage> {
         let was_active = self.is_forwarding_active();
         self.video_signal_active = active;
+        self.picture_hidden &= !active;
         let mut out = Vec::new();
         if !active && self.host_connected {
             out.push(WireMessage::v1(MessageBody::ControlState(
                 WireControlState {
+                    text_control_epoch: None,
                     active: false,
-                    reason: "signal_lost".to_string(),
+                    // A covered window is still controlling and waiting for
+                    // its picture. A failed picture ends clipboard access.
+                    reason: if self.has_control() { "awaiting_picture" } else { "signal_lost" }.into(),
                 },
             )));
             if was_active {
@@ -479,6 +523,7 @@ impl InputSessionController {
             self.display_paused = false;
             out.push(WireMessage::v1(MessageBody::ControlState(
                 WireControlState {
+                    text_control_epoch: None,
                     active: true,
                     reason: "ready".to_string(),
                 },
@@ -500,6 +545,15 @@ impl InputSessionController {
         if is_repeat && !self.held_keys.contains(&key) {
             return (Vec::new(), false);
         }
+        if pressed && !is_repeat && !is_modifier(key) {
+            self.overtake_paste();
+        }
+        if self.withheld_key == Some(key) {
+            self.withheld_key = None;
+            if !pressed {
+                return (Vec::new(), false);
+            }
+        }
         if !self.forward_meta && matches!(key, KeyCode::MetaLeft | KeyCode::MetaRight) {
             self.command_held_locally = pressed;
             let mut out = Vec::new();
@@ -516,8 +570,14 @@ impl InputSessionController {
 
         let is_paste = pressed
             && !is_repeat
-            && key == KeyCode::KeyV
-            && (self.command_held_locally || self.control_held_locally);
+            && match key {
+                KeyCode::KeyV => self.command_held_locally || self.control_held_locally,
+                KeyCode::Insert => {
+                    self.held_keys.contains(&KeyCode::ShiftLeft)
+                        || self.held_keys.contains(&KeyCode::ShiftRight)
+                }
+                _ => false,
+            };
 
         if self.command_held_locally && is_command_to_control_shortcut_key(key) {
             let mut out = Vec::new();
@@ -530,6 +590,63 @@ impl InputSessionController {
         }
 
         (vec![self.emit_key(key, pressed, is_repeat)], is_paste)
+    }
+
+    /// Takes the key that would paste out of what `handle_key` just returned.
+    /// Modifiers stay, so the rest of the keyboard works as before. If `wait`,
+    /// `release_paste` can still send it. Losing focus or control forgets it.
+    pub fn withhold_paste(&mut self, msgs: &mut Vec<WireMessage>, wait: bool) {
+        if let Some(MessageBody::InputEvent(InputEventMessage {
+            event: InputEvent::Key { key, pressed: true, .. },
+            ..
+        })) = msgs.pop().map(|msg| msg.body)
+        {
+            self.held_keys.remove(&key);
+            self.withheld_key = Some(key);
+            self.paste_overtaken = false;
+            self.waiting_paste = wait.then(|| WaitingPaste {
+                key,
+                modifiers: self.held_keys.iter().copied().filter(|k| is_modifier(*k)).collect(),
+                since: Instant::now(),
+            });
+        }
+    }
+
+    pub fn paste_waiting_since(&self) -> Option<Instant> {
+        self.waiting_paste.as_ref().map(|paste| paste.since)
+    }
+
+    pub fn forget_paste(&mut self) {
+        self.waiting_paste = None;
+    }
+
+    fn overtake_paste(&mut self) {
+        self.paste_overtaken |= self.waiting_paste.take().is_some();
+    }
+
+    /// Whether a paste was given up since the last call, because the user
+    /// went on with something else.
+    pub fn take_overtaken_paste(&mut self) -> bool {
+        std::mem::take(&mut self.paste_overtaken)
+    }
+
+    /// The waiting paste as one complete shortcut, whatever the user has let
+    /// go of by now. Nothing if other modifiers would change its meaning.
+    pub fn release_paste(&mut self) -> Vec<WireMessage> {
+        let Some(paste) = self.waiting_paste.take() else {
+            return Vec::new();
+        };
+        let changed = self.held_keys.iter().any(|k| is_modifier(*k) && !paste.modifiers.contains(k));
+        if changed || !self.is_forwarding_active() {
+            return Vec::new();
+        }
+        let added: Vec<_> =
+            paste.modifiers.into_iter().filter(|k| !self.held_keys.contains(k)).collect();
+        let mut out: Vec<_> = added.iter().map(|k| self.emit_key(*k, true, false)).collect();
+        out.push(self.emit_key(paste.key, true, false));
+        out.push(self.emit_key(paste.key, false, false));
+        out.extend(added.iter().rev().map(|k| self.emit_key(*k, false, false)));
+        out
     }
 
     pub fn handle_mouse_move_abs(&mut self, nx: f64, ny: f64) -> Option<WireMessage> {
@@ -556,6 +673,9 @@ impl InputSessionController {
         // Never forward an unmatched release or its implicit pointer move.
         if !self.is_forwarding_active() || (!pressed && !self.held_buttons.contains(&button)) {
             return Vec::new();
+        }
+        if pressed {
+            self.overtake_paste();
         }
         let mut out = Vec::new();
         if let Some((nx, ny)) = pos {
@@ -664,6 +784,8 @@ impl InputSessionController {
             self.linux_keys.clear();
         }
         self.held_keys.clear();
+        self.withheld_key = None;
+        self.waiting_paste = None;
         self.command_held_locally = false;
         self.control_held_locally = false;
         self.synthetic_control_for_command = false;
@@ -728,6 +850,106 @@ mod display_pause_tests {
         assert!(input.display_paused);
         input.set_user_control_enabled(true);
         assert!(input.is_forwarding_active());
+    }
+
+    fn keys(msgs: &[WireMessage]) -> Vec<(KeyCode, bool)> {
+        msgs.iter()
+            .filter_map(|m| match &m.body {
+                MessageBody::InputEvent(InputEventMessage {
+                    event: InputEvent::Key { key, pressed, .. }, ..
+                }) => Some((*key, *pressed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Presses Cmd+V, which waits.
+    fn waiting() -> InputSessionController {
+        let mut input = active();
+        input.handle_key(KeyCode::MetaLeft, true, false);
+        let (mut msgs, _) = input.handle_key(KeyCode::KeyV, true, false);
+        input.withhold_paste(&mut msgs, true);
+        input
+    }
+
+    #[test]
+    fn a_waiting_paste_is_sent_once_and_whole() {
+        use KeyCode::*;
+        // Still holding the keys.
+        let mut input = waiting();
+        assert!(input.handle_key(KeyV, true, true).0.is_empty());
+        assert_eq!(keys(&input.release_paste()), [(KeyV, true), (KeyV, false)]);
+        assert!(input.release_paste().is_empty());
+        assert!(input.handle_key(KeyV, true, true).0.is_empty(), "repeats do not paste again");
+        assert!(input.handle_key(KeyV, false, false).0.is_empty());
+        assert_eq!(keys(&input.handle_key(MetaLeft, false, false).0), [(ControlLeft, false)]);
+
+        // Let go in the meantime.
+        let mut input = waiting();
+        input.handle_key(KeyV, false, false);
+        input.handle_key(MetaLeft, false, false);
+        input.handle_mouse_move_abs(0.5, 0.5);
+        assert_eq!(
+            keys(&input.release_paste()),
+            [(ControlLeft, true), (KeyV, true), (KeyV, false), (ControlLeft, false)]
+        );
+        assert!(input.held_keys.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_paste_never_lands_after_the_user_moved_on() {
+        use KeyCode::*;
+        for (cancel, told) in [
+            ((|i| drop(i.handle_key(Enter, true, false))) as fn(&mut InputSessionController), true),
+            (|i| drop(i.handle_mouse_button(MouseButton::Left, true, None)), true),
+            (|i| drop(i.set_window_focused(false)), false),
+            (|i| drop(i.set_user_control_enabled(false)), false),
+            (|i| drop(i.pause_for_displays()), false),
+            (|i| drop(i.handle_key(ShiftLeft, true, false)), false),
+        ] {
+            let mut input = waiting();
+            cancel(&mut input);
+            input.set_window_focused(true);
+            input.set_user_control_enabled(true);
+            assert!(input.release_paste().is_empty());
+            assert_eq!(input.take_overtaken_paste(), told);
+            assert!(!input.take_overtaken_paste());
+        }
+        // Pasting again keeps one paste waiting.
+        let mut input = waiting();
+        input.handle_key(KeyV, false, false);
+        let (mut msgs, is_paste) = input.handle_key(KeyV, true, false);
+        assert!(is_paste);
+        input.withhold_paste(&mut msgs, true);
+        assert!(!input.take_overtaken_paste());
+        assert_eq!(input.release_paste().len(), 2);
+        assert!(input.release_paste().is_empty());
+    }
+
+    #[test]
+    fn a_withheld_paste_sends_neither_press_nor_release() {
+        for (forward_meta, modifier, sent, paste) in [
+            (false, KeyCode::MetaLeft, KeyCode::ControlLeft, KeyCode::KeyV),
+            (true, KeyCode::ControlLeft, KeyCode::ControlLeft, KeyCode::KeyV),
+            (true, KeyCode::ShiftRight, KeyCode::ShiftRight, KeyCode::Insert),
+        ] {
+            let mut input = InputSessionController { forward_meta, ..active() };
+            let mut before = keys(&input.handle_key(modifier, true, false).0);
+            for _ in 0..2 {
+                let (mut msgs, is_paste) = input.handle_key(paste, true, false);
+                assert!(is_paste);
+                input.withhold_paste(&mut msgs, false);
+                before.extend(keys(&msgs));
+                assert!(input.handle_key(paste, true, true).0.is_empty());
+                assert!(input.handle_key(paste, false, false).0.is_empty());
+            }
+            assert_eq!(before, [(sent, true)]);
+            // Other keys and a later paste work as always.
+            assert_eq!(keys(&input.handle_key(KeyCode::KeyA, true, false).0), [(KeyCode::KeyA, true)]);
+            assert_eq!(keys(&input.handle_key(paste, true, false).0), [(paste, true)]);
+            assert_eq!(keys(&input.handle_key(paste, false, false).0), [(paste, false)]);
+            assert_eq!(keys(&input.handle_key(modifier, false, false).0), [(sent, false)]);
+        }
     }
 
     #[test]

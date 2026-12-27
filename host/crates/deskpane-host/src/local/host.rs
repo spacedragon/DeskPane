@@ -2,12 +2,14 @@
 
 use super::*;
 use crate::{
+    config::{HostState, HostStore},
     iroh_server::{IrohServer, IrohStatus},
     pairing::{Decision, PendingPairingApproval},
     session::{HostAddresses, HostRuntime},
 };
 use std::{
     io,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -58,12 +60,9 @@ pub struct LocalHost {
     pending: Mutex<Option<Pending>>,
 }
 
-/// The address other computers on this network can use. Route lookup only: no
-/// datagram leaves this machine.
+/// The address other computers on this network can use.
 pub fn lan_route(port: u16) -> Option<String> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:9").ok()?;
-    Some(format!("{}:{port}", socket.local_addr().ok()?.ip()))
+    deskpane_iroh::lan_address((std::net::Ipv4Addr::UNSPECIFIED, port).into())
 }
 
 /// QUIC is an addition to TLS. Without it the Host still works on the LAN.
@@ -77,11 +76,68 @@ pub async fn start_iroh(runtime: &Arc<HostRuntime>, port: u16) -> Option<IrohSer
     }
 }
 
-fn label(name: &str) -> String {
+pub(crate) fn label(name: &str) -> String {
     name.chars()
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         .take(48)
         .collect()
+}
+
+fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
+    // Only service replies cross a bounded pipe. In-process callers must be
+    // able to revoke every saved credential, including legacy TLS identities.
+    state.paired_clients.iter()
+        .filter(|c| !pipe || valid_device_id(&c.client_id))
+        .take(if pipe { MAX_DEVICES } else { usize::MAX })
+        .map(|c| Device {
+            id: c.client_id.clone(),
+            name: label(&c.client_name),
+            gamepad: c.gamepad_enabled,
+            terminal: c.terminal_enabled,
+            file_transfer: c.file_transfer_enabled,
+        })
+        .collect()
+}
+
+/// Paired devices saved in `dir`, read without starting a Host or opening any
+/// listening socket. Missing state returns an empty list without creating an identity.
+pub fn saved_devices(dir: &Path) -> Result<Vec<Device>> {
+    let state = HostStore::read_if_present(dir).map_err(io::Error::other)?;
+    Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
+}
+
+/// Inspect a second identity without writing a lock or creating files there.
+/// Only the selected Host uses the locked reads above.
+#[cfg(target_os = "linux")]
+pub fn earlier_devices(dir: &Path) -> Result<Vec<Device>> {
+    let state = HostStore::inspect(dir).map_err(io::Error::other)?;
+    Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
+}
+
+/// Revokes a paired device directly in `dir` while no foreground Host is
+/// running, without opening any listening socket.
+pub fn revoke_offline(dir: &Path, client_id: &str) -> Result<bool> {
+    let Some(state) = HostStore::read_if_present(dir).map_err(io::Error::other)? else {
+        return Ok(false);
+    };
+    let store = HostStore::new(dir).map_err(io::Error::other)?;
+    let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
+    let runtime = HostRuntime::new(store, state, desktop, false, None);
+    #[cfg(target_os = "linux")]
+    let runtime = {
+        let mut runtime = runtime;
+        runtime.lock_offline().map_err(io::Error::other)?;
+        runtime
+    };
+    // No executor or live sessions. The offline pairing lock above also
+    // covers consent cleanup.
+    let (_, removed) = runtime.store.update_state(|state| {
+        let device = crate::policy::Credential::of(state, client_id)?;
+        crate::policy::Withdrawal::Pairing(device).apply(state).then_some(())
+    }).map_err(io::Error::other)?;
+    #[cfg(target_os = "linux")]
+    runtime.store.forget_consent(client_id).map_err(io::Error::other)?;
+    Ok(removed.is_some())
 }
 
 impl LocalHost {
@@ -105,6 +161,8 @@ impl LocalHost {
     /// Cancels every session and shell, then closes the QUIC endpoint.
     pub async fn stop(&mut self) {
         if let Some(gate) = &self.runtime.service_gate {
+            let _state = self.runtime.state.lock().await;
+            self.runtime.saves.invalidate(&crate::policy::Withdrawal::Control);
             gate.send_replace(false);
         }
         clear(&mut *self.pending.lock().await, Decision::Cancelled);
@@ -125,6 +183,10 @@ impl LocalHost {
     }
 
     pub async fn apply(&self, req: Request) -> Result<Snapshot> {
+        self.apply_request(req, true).await
+    }
+
+    pub(super) async fn apply_request(&self, req: Request, pipe: bool) -> Result<Snapshot> {
         let rt = &self.runtime;
         let gate = rt.service_gate.as_ref().expect("managed agent");
         let clipboard = rt.service_clipboard.as_ref().expect("managed clipboard");
@@ -137,40 +199,67 @@ impl LocalHost {
         } else if matches!(req, Request::Disconnect {}) {
             // Cancel every stream from the current generation. Do not turn
             // the global permission on when a stale button is clicked.
-            gate.send_modify(|_| {});
+            {
+                // Fence pending saves before waking their connections. The
+                // disk worker may run first after the gate changes.
+                let _state = rt.state.lock().await;
+                for candidate in rt.pending_pairings() {
+                    rt.saves.invalidate(&crate::policy::Withdrawal::Pairing(candidate));
+                }
+                gate.send_modify(|_| {});
+            }
             // Otherwise a client could resume its shell right after the local
             // user ended the connection.
             rt.terminals.close_all();
         }
         let mut pending = self.pending.lock().await;
         expire(&mut pending, Instant::now());
-        let tray = matches!(req, Request::TrayStatus {});
+        let panel = matches!(req, Request::PanelStatus {} | Request::CodeStatus {});
+        let tray = panel || matches!(req, Request::TrayStatus {});
+        let show_code = !pipe || matches!(req, Request::Generate {} | Request::CodeStatus {});
         match req {
             Request::Disconnect {} | Request::DisconnectDesktop { .. } => (),
-            Request::SetClipboard { allowed } => {
-                rt.set_clipboard_allowed(allowed)
-                    .await
-                    .map_err(io::Error::other)?;
-            }
             Request::Pause {} => {
                 // Cancel first, including stalled sends and in-flight pairing.
                 gate.send_replace(false);
                 clear(&mut pending, Decision::Cancelled);
-                *rt.active_pairing.lock().await = None;
                 rt.set_control_enabled(false)
                     .await
                     .map_err(io::Error::other)?;
             }
             Request::Resume {} => {
-                rt.set_control_enabled(true)
-                    .await
-                    .map_err(io::Error::other)?;
-                gate.send_replace(true);
+                // A pipe timeout before commit cancels the grant. Once the
+                // rename starts, finish publication even if the caller leaves.
+                let request = Arc::new(());
+                let generation = rt.saves.register(
+                    crate::policy::Withdrawal::Control, Some(Arc::downgrade(&request)),
+                );
+                let host = rt.clone();
+                tokio::spawn(async move {
+                    let saved = host.change_state(Some(generation.clone()), |state| {
+                        state.control_enabled = true;
+                        Some(())
+                    }).await.map_err(io::Error::other)?;
+                    let state = host.state.lock().await;
+                    if !saved || generation.revoked() || !state.control_enabled {
+                        return Err(denied());
+                    }
+                    host.service_gate.as_ref().unwrap().send_replace(true);
+                    Ok(())
+                }).await.map_err(io::Error::other)??;
+                drop(request);
             }
             Request::Generate {} if *gate.borrow() => {
-                clear(&mut pending, Decision::Cancelled);
-                rt.start_pairing_window(None, Duration::from_secs(300))
-                    .await;
+                if !rt
+                    .start_pairing_window(None, crate::pairing::CODE_TTL)
+                    .await
+                    .is_empty()
+                {
+                    clear(&mut pending, Decision::Cancelled);
+                }
+            }
+            Request::CancelCode {} => {
+                rt.pairing_codes.lock().unwrap().active = None;
             }
             Request::Review { id } => {
                 pending
@@ -184,45 +273,15 @@ impl LocalHost {
                     return Err(denied());
                 }
                 let accepted = matches!(req, Request::Approve { .. });
-                pending
-                    .take()
-                    .unwrap()
-                    .request
-                    .responder
-                    .send(if accepted {
-                        Decision::Allow
-                    } else {
-                        Decision::Deny
-                    })
-                    .map_err(|_| denied())?;
-            }
-            Request::AllowGamepad { ref id } | Request::DenyGamepad { ref id } => {
-                let allow = matches!(req, Request::AllowGamepad { .. });
-                if !rt
-                    .set_gamepad_enabled(id, allow)
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    return Err(denied());
-                }
-            }
-            Request::AllowTerminal { ref id } | Request::DenyTerminal { ref id } => {
-                let allow = matches!(req, Request::AllowTerminal { .. });
-                if !rt
-                    .set_terminal_enabled(id, allow)
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    return Err(denied());
-                }
-            }
-            Request::AllowFileTransfer { ref id } | Request::DenyFileTransfer { ref id } => {
-                let allow = matches!(req, Request::AllowFileTransfer { .. });
-                if !rt
-                    .set_file_transfer_enabled(id, allow)
-                    .await
-                    .map_err(io::Error::other)?
-                {
+                let request = pending.take().unwrap().request;
+                // Capture the path on the approval click, never after a recovery.
+                let decision = if accepted {
+                    (request.verify)().map_or(Decision::RouteChanged, Decision::Allow)
+                } else {
+                    Decision::Deny
+                };
+                request.responder.send(decision).map_err(|_| denied())?;
+                if decision == Decision::RouteChanged {
                     return Err(denied());
                 }
             }
@@ -231,7 +290,20 @@ impl LocalHost {
                     return Err(denied());
                 }
             }
-            Request::Status {} | Request::TrayStatus {} => (),
+            #[cfg(target_os = "linux")]
+            Request::SetUpSharing {} => {
+                rt.clone().set_up_system_sharing().await.map_err(io::Error::other)?
+            }
+            #[cfg(target_os = "linux")]
+            Request::RevokeSharing {} => rt
+                .clone()
+                .change_sharing(false)
+                .await
+                .map_err(io::Error::other)?,
+            Request::Status {}
+            | Request::TrayStatus {}
+            | Request::PanelStatus {}
+            | Request::CodeStatus {} => (),
             _ => return Err(denied()),
         }
         let (active, elapsed, viewing, desktop) = {
@@ -248,27 +320,8 @@ impl LocalHost {
             });
             (active.clone(), elapsed, viewing, desktop)
         };
-        let (host, controller, picture, devices) = {
+        let (host, controller, devices) = {
             let st = rt.state.lock().await;
-            let picture = rt
-                .snapshots
-                .last()
-                .map(|p| (p.at.elapsed().as_secs(), p))
-                .filter(|(seconds, _)| tray && *seconds < PICTURE_SECONDS)
-                .map(|(seconds, p)| PictureTaken {
-                    number: p.number,
-                    // As approved here, not as the device calls itself now.
-                    name: st
-                        .paired_clients
-                        .iter()
-                        .find(|c| c.client_id == p.client_id)
-                        .map(|c| label(&c.client_name))
-                        .unwrap_or_default(),
-                    device: Some(&p.client_id)
-                        .filter(|id| valid_device_id(id))
-                        .map_or_else(|| short_hex(""), |id| short_hex(id.trim_start_matches("iroh:"))),
-                    seconds,
-                });
             let controller = active.map(|id| {
                 st.paired_clients
                     .iter()
@@ -276,28 +329,18 @@ impl LocalHost {
                     .map(|c| label(&c.client_name))
                     .unwrap_or_default()
             });
-            let devices = st
-                .paired_clients
-                .iter()
-                .filter(|c| valid_device_id(&c.client_id))
-                .take(MAX_DEVICES)
-                .map(|c| Device {
-                    id: c.client_id.clone(),
-                    name: label(&c.client_name),
-                    gamepad: c.gamepad_enabled,
-                    terminal: c.terminal_enabled,
-                    file_transfer: c.file_transfer_enabled,
-                })
-                .collect();
-            (label(&st.host_name), controller, picture, devices)
+            let devices = devices_from_state(&st, pipe);
+            (label(&st.host_name), controller, devices)
         };
-        let pairing = rt.active_pairing.lock().await;
-        let win = pairing.as_ref().filter(|w| w.remaining_secs() > 0);
+        let pairing = rt.pairing_codes.lock().unwrap();
+        let win = pairing
+            .active
+            .as_ref()
+            .filter(|w| (panel || show_code) && w.remaining_secs() > 0);
         let (addresses, iroh) = self.current_addresses();
         Ok(Snapshot {
             elapsed,
             desktop,
-            picture,
             clipboard_allowed: clipboard.allowed(),
             clipboard_active: clipboard.generation() != 0,
             input_error: (self.input_error)(),
@@ -308,7 +351,14 @@ impl LocalHost {
             fingerprint: self.fingerprint.clone(),
             addresses,
             iroh,
-            code: win.map(|w| w.code.clone()),
+            paired: rt
+                .last_pair
+                .borrow()
+                .as_ref()
+                .filter(|(at, _)| panel && at.elapsed() < Duration::from_secs(5))
+                .map(|(_, name)| name.clone()),
+            code: win.filter(|_| show_code).map(|w| w.code.clone()),
+            retry_seconds: (panel || show_code).then(|| pairing.retry_seconds()).filter(|n| *n > 0),
             seconds: win.map_or(0, |w| w.remaining_secs()),
             approval_seconds: pending.as_ref().map_or(0, |p| {
                 p.until
@@ -328,6 +378,10 @@ impl LocalHost {
             terminals: rt.terminals.running_count(),
             file_transfers: rt.file_transfers.active_count(),
             devices,
+            #[cfg(target_os = "linux")]
+            system_sharing: rt.sharing_status(),
+            #[cfg(not(target_os = "linux"))]
+            system_sharing: None,
         })
     }
 
@@ -346,13 +400,7 @@ impl LocalHost {
         (addresses, iroh)
     }
 
-    /// Call every ten seconds while serving.
     pub fn publish_addresses(&self, lan: Option<String>) {
-        if self.runtime.snapshots.route(lan.is_some(), Instant::now()) {
-            crate::snapshot::came_online(self.runtime.store.dir());
-        }
-        let runtime = self.runtime.clone();
-        tokio::spawn(async move { crate::snapshot::watch(&runtime).await });
         self.lan.send_replace(lan.clone());
         let ticket = self.iroh.as_ref().and_then(|s| s.status().ticket);
         let addresses = HostAddresses { lan, ticket };
@@ -394,6 +442,368 @@ impl LocalHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod slow_saves;
+    fn managed(dir: &Path) -> LocalHost {
+        let store = HostStore::new(dir).unwrap();
+        let state = store.load_state().unwrap();
+        let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
+        let mut rt = HostRuntime::new(store, state, desktop, false, None);
+        rt.system_service = true;
+        rt.service_gate = Some(watch::channel(true).0);
+        rt.service_clipboard = Some(crate::service_clipboard::ServiceClipboard::new(
+            true,
+            || true,
+        ));
+        LocalHost::new(Arc::new(rt), String::new(), None, || None)
+    }
+
+    #[tokio::test]
+    async fn service_code_is_never_echoed_to_the_console_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        for req in [
+            Request::Status {},
+            Request::TrayStatus {},
+            Request::PanelStatus {},
+            Request::Disconnect {},
+        ] {
+            assert!(host.apply(req).await.unwrap().code.is_none());
+        }
+        assert_eq!(
+            host.apply(Request::CodeStatus {})
+                .await
+                .unwrap()
+                .code
+                .as_ref(),
+            Some(&code)
+        );
+        let foreground = host.apply_request(Request::Status {}, false).await.unwrap();
+        assert_eq!(foreground.code, Some(code));
+    }
+
+    async fn submit(host: &LocalHost, id: &str, code: &str) -> bool {
+        response(host, id, code).await.approved
+    }
+
+    async fn response(host: &LocalHost, id: &str, code: &str) -> deskpane_protocol::PairResponse {
+        use deskpane_protocol::{
+            read_message, write_message, MessageBody, PairRequest, WireMessage,
+        };
+        let (mut client, server) = tokio::io::duplex(4096);
+        write_message(
+            &mut client,
+            &WireMessage::v1(MessageBody::PairRequest(PairRequest {
+                client_id: id.into(),
+                client_name: "Visitor".into(),
+                pairing_code: code.into(),
+            })),
+        )
+        .await
+        .unwrap();
+        crate::session::handle_peer(server, host.runtime.clone(), None, None).await;
+        let MessageBody::PairResponse(reply) =
+            read_message(&mut client).await.unwrap().unwrap().body
+        else {
+            panic!("missing pairing response")
+        };
+        assert_eq!(reply.approved, reply.auth_token.is_some());
+        reply
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_never_returns_a_pairing_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        host.runtime.store.fail_next_write();
+        let reply = response(&host, "visitor", &code).await;
+        assert_eq!(reply.reason.as_deref(), Some("pairing_save_failed"));
+        assert!(!reply.approved && reply.auth_token.is_none());
+        assert!(host.runtime.state.lock().await.paired_clients.is_empty());
+        assert!(host.runtime.store.load_state().unwrap().paired_clients.is_empty());
+    }
+
+    #[tokio::test]
+    async fn revoking_a_device_also_stops_its_pending_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        assert!(submit(&host, "visitor", &code).await);
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        let started = host.runtime.store.stall_next_save();
+        let mut events = host.runtime.control_tx.subscribe();
+        let (paused, go) = tokio::sync::oneshot::channel();
+        let (paired, revoked, ()) = tokio::join!(
+            submit(&host, "visitor", &code),
+            async {
+                paused.send(started.await.unwrap()).unwrap();
+                host.runtime.revoke_client("visitor").await.unwrap()
+            },
+            async {
+                let resume = go.await.unwrap();
+                assert!(matches!(events.recv().await.unwrap(), crate::session::HostControlCommand::RevokeClient(_)));
+                drop(resume);
+            }
+        );
+        assert!(!paired && revoked);
+        assert!(host.runtime.store.load_state().unwrap().paired_clients.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pairing_foreground_rejects_unaddressable_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = managed(dir.path());
+        Arc::get_mut(&mut host.runtime).unwrap().system_service = false;
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        assert!(!submit(&host, "prefix suffix", &code).await);
+        assert!(host.apply(Request::PanelStatus {}).await.unwrap().devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pairing_panel_can_cancel_a_hidden_code_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        let panel = host.apply(Request::PanelStatus {}).await.unwrap();
+        assert!(panel.code.is_none() && (1..=300).contains(&panel.seconds));
+        let cancel: Request = serde_json::from_str(r#"{"action":"CancelCode"}"#).unwrap();
+        assert_eq!(cancel.channel(), super::super::Channel::Operator);
+        let result = host.apply(cancel).await.unwrap();
+        assert!(result.code.is_none() && result.seconds == 0);
+        assert!(!submit(&host, "visitor", &code).await);
+    }
+
+    #[tokio::test]
+    async fn one_code_pairs_exactly_one_visitor_without_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        let (a, b) = tokio::join!(submit(&host, "a", &code), submit(&host, "b", &code));
+        assert_ne!(a, b);
+        let status = host.apply(Request::CodeStatus {}).await.unwrap();
+        assert!(status.pending.is_none() && status.code.is_none());
+        assert_eq!(status.devices.len(), 1);
+        assert_eq!(status.paired.as_deref(), Some("Visitor"));
+        assert!(host
+            .apply(Request::Status {})
+            .await
+            .unwrap()
+            .paired
+            .is_none());
+        let id = status.devices[0].id.clone();
+        assert_eq!(id, if a { "a" } else { "b" });
+        assert!(host
+            .apply(Request::Revoke { id })
+            .await
+            .unwrap()
+            .devices
+            .is_empty());
+        assert!(!submit(&host, "c", &code).await);
+    }
+
+    #[tokio::test]
+    async fn service_never_grants_access_that_cannot_be_revoked_from_the_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        assert!(!submit(&host, "bad/id", &code).await);
+        assert!(!submit(&host, "a", &code).await);
+    }
+
+    async fn full_service(dir: &Path) -> LocalHost {
+        let host = managed(dir);
+        for n in 0..MAX_DEVICES {
+            let code = host
+                .apply(Request::Generate {})
+                .await
+                .unwrap()
+                .code
+                .unwrap();
+            assert!(submit(&host, &format!("visitor-{n}"), &code).await);
+        }
+        host
+    }
+
+    #[tokio::test]
+    async fn full_service_hides_tls_registration_and_counts_all_wrong_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = full_service(dir.path()).await;
+        let ids = ["visitor-0", "extra"];
+        let invalid = response(&host, ids[0], "000000").await;
+        assert_eq!(invalid.reason.as_deref(), Some("pairing_code_invalid_or_expired"));
+        assert_eq!(response(&host, ids[1], "000000").await, invalid);
+        for id in ids {
+            let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+            for n in 1..=5 {
+                assert_eq!(response(&host, id, "000000").await, invalid);
+                if n == 4 {
+                    // A valid submission at capacity cannot reset the budget.
+                    let full = response(&host, id, &code).await;
+                    assert_eq!(full.reason.as_deref(), Some("pairing_device_limit"));
+                }
+                let status = host.apply(Request::CodeStatus {}).await.unwrap();
+                assert_eq!(status.code.is_some(), n < 5);
+            }
+            assert_eq!(response(&host, id, &code).await, invalid);
+        }
+        let cooldown = host.apply(Request::Generate {}).await.unwrap();
+        assert!(cooldown.retry_seconds.is_some() && cooldown.code.is_none());
+        for id in ids {
+            assert_eq!(response(&host, id, "000000").await, invalid);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_service_only_discloses_capacity_for_a_valid_code_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = full_service(dir.path()).await;
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        let full = response(&host, "extra", &code).await;
+        assert_eq!(full.reason.as_deref(), Some("pairing_device_limit"));
+        assert!(!full.approved);
+        assert_eq!(response(&host, "visitor-0", &code).await, full);
+        assert_eq!(host.apply(Request::CodeStatus {}).await.unwrap().code.as_ref(), Some(&code));
+        host.apply(Request::Revoke { id: "visitor-1".into() }).await.unwrap();
+        assert!(submit(&host, "extra", &code).await);
+        assert!(!submit(&host, "visitor-0", &code).await);
+        assert_eq!(
+            host.apply(Request::PanelStatus {})
+                .await
+                .unwrap()
+                .devices
+                .len(),
+            MAX_DEVICES
+        );
+    }
+
+    #[tokio::test]
+    async fn codes_expire_on_replacement_pause_timeout_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let rt = &host.runtime;
+        let code = rt
+            .start_pairing_window(None, Duration::from_secs(600))
+            .await;
+        assert!(host.apply(Request::CodeStatus {}).await.unwrap().seconds <= 300);
+        let next = rt
+            .start_pairing_window(None, Duration::from_secs(300))
+            .await;
+        assert!(!submit(&host, "a", &code).await);
+        rt.set_control_enabled(false).await.unwrap();
+        host.apply(Request::Resume {}).await.unwrap();
+        assert!(!submit(&host, "a", &next).await);
+        let expired = rt.start_pairing_window(None, Duration::ZERO).await;
+        assert!(!submit(&host, "a", &expired).await);
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        host.apply(Request::Pause {}).await.unwrap();
+        assert!(host.apply(Request::Generate {}).await.is_err());
+        host.apply(Request::Resume {}).await.unwrap();
+        assert!(!submit(&host, "a", &code).await);
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        drop(host);
+        assert!(!submit(&managed(dir.path()), "a", &code).await);
+    }
+
+    #[tokio::test]
+    async fn codes_allow_five_guesses_and_rate_limit_across_regenerations() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        for _ in 0..2 {
+            let code = host
+                .apply(Request::Generate {})
+                .await
+                .unwrap()
+                .code
+                .unwrap();
+            for n in 1..=5 {
+                assert!(!submit(&host, "a", "000000").await);
+                assert_eq!(
+                    host.apply(Request::CodeStatus {})
+                        .await
+                        .unwrap()
+                        .code
+                        .is_some(),
+                    n < 5
+                );
+            }
+            assert!(!submit(&host, "a", &code).await);
+        }
+        let (responder, mut rx) = tokio::sync::oneshot::channel();
+        *host.pending.lock().await = Some(Pending {
+            id: "nearby".into(),
+            request: PendingPairingApproval {
+                verify: Box::new(|| None),
+                client_id: "peer".into(),
+                client_name: "peer".into(),
+                comparison: Some("ABCD EFFF".into()),
+                responder,
+            },
+            until: Instant::now() + Duration::from_secs(30),
+            displayed: true,
+        });
+        let attempt = host.apply(Request::Generate {}).await;
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        let snapshot = attempt.unwrap();
+        assert!(snapshot.code.is_none() && snapshot.pending.is_some());
+        let status = serde_json::to_value(snapshot).unwrap();
+        assert!((1..=60).contains(&status["retry_seconds"].as_u64().unwrap()));
+        assert!(serde_json::to_value(host.apply(Request::TrayStatus {}).await.unwrap())
+            .unwrap().get("retry_seconds").is_none());
+    }
+
+    #[tokio::test]
+    async fn approval_during_an_outage_cannot_be_replayed_after_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let (responder, rx) = tokio::sync::oneshot::channel();
+        *host.pending.lock().await = Some(Pending {
+            id: "fixture".into(),
+            request: PendingPairingApproval {
+                verify: Box::new(|| None),
+                client_id: "peer".into(),
+                client_name: "Peer".into(),
+                comparison: Some("ABCD EFFF".into()),
+                responder,
+            },
+            until: Instant::now() + Duration::from_secs(30),
+            displayed: true,
+        });
+        assert!(host.apply(Request::Approve { id: "fixture".into() }).await.is_err());
+        assert_eq!(rx.await.unwrap(), Decision::RouteChanged);
+        assert!(host.pending.lock().await.is_none());
+    }
+
     #[test]
     fn expiry_is_not_a_denial_or_a_grant() {
         for (displayed, expected) in [(false, Decision::Unavailable), (true, Decision::Expired)] {
@@ -402,6 +812,7 @@ mod tests {
             let mut p = Some(Pending {
                 id: "fixture".into(),
                 request: PendingPairingApproval {
+                    verify: Box::new(|| None),
                     client_id: "fixture".into(),
                     client_name: "fixture".into(),
                     comparison: None,
@@ -416,5 +827,91 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap(), expected);
             assert!(p.is_none());
         }
+    }
+
+    #[test]
+    fn saved_devices_and_offline_revocation_work_without_starting_a_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent");
+        assert!(saved_devices(&missing).unwrap().is_empty());
+        assert!(!missing.exists());
+
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.control_enabled = false;
+        state.paired_clients = vec![
+            crate::config::PairedClient {
+                client_id: "mac-a".into(),
+                client_name: "Mac A".into(),
+                auth_token: "tok-a".into(),
+                clipboard_enabled: true,
+                terminal_enabled: true,
+                file_transfer_enabled: true,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                paired_at_unix: 1,
+            },
+            crate::config::PairedClient {
+                client_id: "mac-b".into(),
+                client_name: "Mac B".into(),
+                auth_token: "tok-b".into(),
+                clipboard_enabled: false,
+                terminal_enabled: true,
+                file_transfer_enabled: true,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                paired_at_unix: 2,
+            },
+        ];
+        store.save_state(&state).unwrap();
+
+        let devices = saved_devices(dir.path()).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].id, "mac-a");
+        assert!(revoke_offline(dir.path(), "mac-a").unwrap());
+        assert!(!revoke_offline(dir.path(), "mac-a").unwrap());
+        assert!(!revoke_offline(dir.path(), "unknown id").unwrap());
+
+        let after = store.load_state().unwrap();
+        assert!(!after.control_enabled, "offline revoke keeps remote access off");
+        assert_eq!(after.paired_clients.len(), 1);
+        assert_eq!(after.paired_clients[0].client_id, "mac-b");
+    }
+
+    #[test]
+    fn only_pipe_replies_limit_the_list_and_filter_legacy_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.control_enabled = false;
+        let legacy = "older client/é\n\u{202e}";
+        state.paired_clients = std::iter::once(legacy.to_owned())
+            .chain((1..=33).map(|n| format!("client-{n}")))
+            .map(|client_id| crate::config::PairedClient {
+                client_id,
+                client_name: "Visitor".into(),
+                auth_token: "token".into(),
+                clipboard_enabled: false,
+                terminal_enabled: true,
+                file_transfer_enabled: true,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                paired_at_unix: 1,
+            })
+            .collect();
+        store.save_state(&state).unwrap();
+
+        let pipe = devices_from_state(&state, true);
+        assert_eq!(pipe.len(), MAX_DEVICES);
+        assert_eq!(pipe[0].id, "client-1");
+        let local = saved_devices(dir.path()).unwrap();
+        assert_eq!(local.len(), 34);
+        assert_eq!(local[0].id, legacy);
+        assert!(!local[0].short_id().contains(['\n', '\u{202e}']));
+        assert_eq!(local[33].id, "client-33");
+        assert!(revoke_offline(dir.path(), &local[33].id).unwrap());
+        assert!(revoke_offline(dir.path(), &local[0].id).unwrap());
+        assert_eq!(saved_devices(dir.path()).unwrap(), pipe);
+        assert!(!store.load_state().unwrap().control_enabled);
     }
 }

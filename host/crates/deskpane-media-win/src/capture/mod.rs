@@ -6,8 +6,6 @@ pub mod dxgi;
 #[cfg(any(windows, test))]
 mod first_image;
 pub mod region;
-#[cfg(windows)]
-pub mod still;
 
 #[cfg(windows)]
 use windows::Win32::Graphics::{
@@ -100,6 +98,9 @@ pub struct CapturedGpuFrame {
     pub height: u32,
     /// Monotonic capture timestamp in microseconds (Windows QPC).
     pub capture_ts_us: u64,
+    /// Presentation time on the local `Instant` clock derived from DXGI
+    /// `LastPresentTime` when available, used to anchor sampler phase.
+    pub present_at: Option<std::time::Instant>,
     /// Optional dirty rectangles; empty means full frame dirty.
     pub dirty_rects: Vec<RectI32>,
     /// Optional cursor shape/position update extracted alongside the frame.

@@ -1,11 +1,15 @@
+#[cfg(test)]
+mod desktop_tests;
+#[cfg(test)]
+mod link_tests;
+#[cfg(test)]
+mod logging_tests;
 mod rate;
 #[cfg(all(test, target_os = "linux"))]
 mod software_chain_tests;
-#[cfg(test)]
-mod link_tests;
 use deskpane_media_win::{
     encode::Recovery,
-    pipeline::{key_limit, RecoveryControl, MAX_FPS, MIN_FPS},
+    pipeline::{key_limit, monotonic_us, RecoveryControl, MAX_FPS, MIN_FPS},
     EncodedVideoFrame,
 };
 
@@ -24,7 +28,7 @@ use deskpane_protocol::{
     messages::{RecoveryCause, RecoveryTrigger, TraceStage, VideoTrace},
     HostWindow, VideoHealth, VideoPolicy, VideoPresented,
 };
-use std::sync::{atomic::AtomicU32, Mutex};
+use std::sync::{atomic::AtomicU32, Mutex, MutexGuard};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Weak,
@@ -45,6 +49,7 @@ use tokio::sync::mpsc;
 /// Control handle for a running capture/encode producer (real Windows DXGI+NVENC/MFT or test provider).
 pub trait VideoStreamProducerHandle: Send + Sync {
     fn request_idr(&self);
+    fn set_fps(&self, _fps: Option<u16>) {}
     fn stop(&self);
 }
 
@@ -126,6 +131,7 @@ const KEY_SEND_MS: u64 = 410;
 const MAX_FLIGHT: Duration = Duration::from_millis(200);
 /// Longest wait behind an overdue frame. The encoder pauses meanwhile.
 const YIELD: Duration = Duration::from_millis(150);
+pub(crate) const LEGACY_KEY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DELTA: u64 = 1024 * 1024;
 
 /// Timers, thread wake-ups and Wi-Fi jitter do not shrink with the frame
@@ -185,6 +191,12 @@ fn delta_window(cap: u64, bytes: u64, software: bool, pace: u32) -> u64 {
 // outstanding payload. The normal admission loop still enforces expiry.
 fn single_delta_window(normal: u64, bytes: u64, single: u64) -> u64 {
     if bytes <= single { normal.max(bytes) } else { normal }
+}
+
+/// A new scene, or a frame encoded before the rate fell, may be larger than the
+/// whole window. It may go alone if it fits into the deadline for large frames.
+fn lone_delta_window(cap: u64, bytes: u64, pace: u32) -> u64 {
+    single_delta_window(cap, bytes, u64::from(pace) * DELTA_SEND_MS / 8000)
 }
 
 fn delta_deadline(period: Duration) -> Duration {
@@ -285,7 +297,7 @@ struct Gate {
     pcm: bool,
     route: Option<PathId>,
     last_rtt: Option<Duration>,
-    planned_ms: std::collections::VecDeque<(u16, u64, bool)>,
+    planned_ms: std::collections::VecDeque<(u16, u64, bool, Instant)>,
     /// When the receipts of unconfirmed frames are overdue, oldest first.
     due: std::collections::VecDeque<(u16, Instant)>,
     trace: TraceRing,
@@ -293,6 +305,8 @@ struct Gate {
     policy: VideoPolicy,
     tracker: InFlightVideoTracker,
     paced_media: bool,
+    /// While one ordinary write is pacing, reserve at most its immediate successor.
+    reservation: Option<u16>,
     last_slow_dequeue: Option<Instant>,
     active_send_cancel: Option<tokio::sync::oneshot::Sender<()>>,
     epoch: u32,
@@ -306,9 +320,14 @@ struct Gate {
     ticket: u32,
     sent: std::collections::VecDeque<u16>,
     presented: Option<(u16, Instant)>,
+    preview_presented: bool,
+    preview_generation: u64,
     scene_frames: crate::scene::Frames,
     capture_alive: Instant,
     desktop_id: Option<u64>,
+    // One identity per binding. Only desktop probes take this lock, always
+    // outside the gate, so a successful check cannot overtake a revocation.
+    desktop_probe: Arc<Mutex<()>>,
     input_epoch: Option<u32>,
     ordinary: Option<bool>,
     confirmed: bool,
@@ -352,6 +371,7 @@ impl Gate {
             policy: VideoPolicy::default(),
             tracker: InFlightVideoTracker::new(),
             paced_media: false,
+            reservation: None,
             last_slow_dequeue: None,
             active_send_cancel: None,
             epoch: new_epoch(),
@@ -365,9 +385,12 @@ impl Gate {
             ticket: 0,
             sent: Default::default(),
             presented: None,
+            preview_presented: false,
+            preview_generation: 0,
             scene_frames: Default::default(),
             capture_alive: Instant::now(),
             desktop_id: None,
+            desktop_probe: Arc::default(),
             input_epoch: None,
             ordinary: None,
             confirmed: false,
@@ -430,10 +453,42 @@ impl Gate {
         }
     }
 
+    fn recommended_start_bps(
+        &self,
+        codec: deskpane_protocol::VideoCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> u32 {
+        self.policy.auto_start_bps().unwrap_or_else(|| {
+            deskpane_protocol::recommended_bitrate_bps(
+                deskpane_protocol::RecommendedBitrateInput::new(
+                    width,
+                    height,
+                    fps,
+                    codec,
+                    false,
+                    self.chroma,
+                ),
+            )
+        })
+    }
+
     fn set_policy(&mut self, policy: VideoPolicy) {
         if policy.valid() && policy != self.policy {
+            let prev_start = self.policy.auto_start_bps();
             self.policy = policy;
             self.refresh_limit();
+            // Only apply a new Auto starting bitrate when the user explicitly
+            // changed `start_mbps` on a running stream. Never overwrite the
+            // measured path estimate when FPS, chroma, resolution, or mode changes.
+            let next_start = self.policy.auto_start_bps();
+            if self.rate.is_opened() && self.policy.max_mbps.is_none() && next_start != prev_start {
+                if let Some(bps) = next_start {
+                    self.rate.set_start_hint(bps);
+                    self.publish_rate();
+                }
+            }
             self.sync_format_chroma(true);
         }
     }
@@ -453,11 +508,23 @@ impl Gate {
     /// flight. Sending now could not show the frame earlier. It would only
     /// put it in front of input and audio.
     fn yields(&self, now: Instant, bytes: u64, rtt: Duration, period: Duration) -> bool {
-        self.recovery.is_some()
-            && self.due.front().is_some_and(|d| d.1 <= now)
-            && self.tracker.in_flight_frames() != 0
-            && self.tracker.in_flight_bytes() + bytes
-                > flight_limits(self.rate.effective().min(rate::LARGE), rtt, period, false).0
+        let Some(&(_, due)) = self.due.front() else { return false };
+        let frames = self.tracker.in_flight_frames();
+        if self.recovery.is_none() || due > now || frames == 0 {
+            return false;
+        }
+        let total = self.tracker.in_flight_bytes().saturating_add(bytes);
+        let target = self.rate.effective();
+        // Older receivers may delay a final QUIC ACK by the default 25 ms.
+        // Permit one following frame inside the real flight window. The
+        // normal fits check below still enforces both limits on every write.
+        if frames == 1 && self.repair.is_none() && self.rate.can_follow(now, rtt)
+            && now.duration_since(due) < Duration::from_millis(25)
+            && total <= flight_limits(target, rtt, period, false).0
+        {
+            return false;
+        }
+        total > flight_limits(target.min(rate::LARGE), rtt, period, false).0
     }
 
     // The producer changed the frame rate of a running stream.
@@ -471,8 +538,10 @@ impl Gate {
         if let (Some(codec), Some(width), Some(height)) = (format.codec, format.width, format.height)
         {
             let matrix = ColorMatrix::for_client_capabilities(true);
-            let format = deskpane_media_win::EncoderConfig::for_display(codec, width, height, fps, matrix);
-            self.rate.set_format(format.bitrate_bps, format.max_bitrate_bps(tier));
+            let enc_format =
+                deskpane_media_win::EncoderConfig::for_display(codec, width, height, fps, matrix);
+            let start = self.recommended_start_bps(codec, width, height, fps);
+            self.rate.set_format(start, enc_format.max_bitrate_bps(tier));
         }
     }
 
@@ -539,14 +608,26 @@ impl Gate {
             );
             let estimate =
                 u64::from(self.rate.effective()) / 8 / u64::from(self.stats.target_fps.max(1));
-            let blocked = self.paced_media
+            let blocked = (self.paced_media && self.reservation != Some(self.seq))
                 || self.tracker.in_flight_bytes() + estimate > bytes
                 || self.tracker.in_flight_frames() >= frames;
             ctrl.backpressure.store(blocked, Ordering::Release);
         }
     }
 
+    fn can_reserve(&self, seq: u16, bytes: u64, rtt: Duration) -> bool {
+        let target = self.rate.effective();
+        let period = frame_period(self.stats.target_fps);
+        let estimate = u64::from(target) / 8 / u64::from(self.stats.target_fps.max(1));
+        self.seq == seq && self.repair.is_none() && self.tracker.in_flight_frames() == 0
+            && self.rate.can_follow(Instant::now(), rtt)
+            && bytes + estimate <= flight_limits(target, rtt, period, false).0
+    }
+
     fn set_paced_media(&mut self, active: bool) {
+        if !active {
+            self.reservation = None;
+        }
         if self.paced_media != active {
             self.paced_media = active;
             self.publish_rate();
@@ -581,7 +662,9 @@ impl Gate {
             r.local_game_cut = false;
         }
         let previous = self.rate.effective();
-        if cause == "queue" {
+        // A full producer queue drops a local frame. It does not confirm
+        // the estimate made while waiting for a network receipt.
+        if matches!(cause, "queue" | "full") {
             self.rate.queued(Instant::now());
         } else {
             self.rate.pressure(Instant::now());
@@ -853,10 +936,16 @@ impl Gate {
             ..
         } = event
         {
-            let Some(&(_, planned, train)) = self.planned_ms.iter().rev().find(|p| p.0 == seq)
+            let Some(&(_, planned, train, queued_at)) = self.planned_ms.iter().rev().find(|p| p.0 == seq)
             else {
                 // The frame left on an earlier route or encoder generation.
                 return;
+            };
+            let delivery_ms = match self.presented {
+                Some((shown, at)) if !after(seq, shown) => {
+                    delivery_ms.min(at.saturating_duration_since(queued_at).as_millis() as u64)
+                }
+                _ => delivery_ms,
             };
             self.rate.bursts.received(Instant::now(), seq, bytes, delivery_ms, self.rate.base_ms);
             if train {
@@ -960,10 +1049,18 @@ impl Gate {
         }
     }
 
-    fn invalidate(&mut self) {
+    // Losing the picture or the Host's permission cancels in-flight
+    // readbacks. Do not disturb the video encoder or its feedback history.
+    fn pause_preview(&mut self) {
+        self.preview_presented = false;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
         if let Some(control) = &self.recovery {
             control.preview.clear();
         }
+    }
+
+    fn invalidate(&mut self) {
+        self.pause_preview();
         self.resume();
         self.key = None;
         self.written = None;
@@ -994,6 +1091,7 @@ impl Gate {
             }
             self.failures = 0;
             self.desktop_id = desktop;
+            self.desktop_probe = Arc::default();
             self.input_epoch = desktop.map(|_| new_epoch());
             self.ordinary = None;
             self.confirmed = false;
@@ -1015,15 +1113,6 @@ impl Gate {
     fn reported_ordinary(&self) -> Option<bool> {
         // Never let a legacy client extract a clear picture.
         self.ordinary.filter(|ordinary| !ordinary)
-    }
-
-    fn refresh_desktop(&mut self) {
-        #[cfg(windows)]
-        if let Some(id) = self.desktop_id {
-            if deskpane_media_win::capture::dxgi::current_desktop_id() != Ok(id) {
-                self.bind(None);
-            }
-        }
     }
 
     fn accepts_input(&self, epoch: Option<u32>, independent: bool) -> bool {
@@ -1051,8 +1140,12 @@ impl Gate {
             self.resume();
         }
         self.confirmed = self.desktop_id.is_some();
+        // A validated presentation proves delivery before a delayed
+        // transport ACK. Never refund bytes or cancel the actual stream.
+        self.due.retain(|&(seq, _)| after(seq, ack.seq));
         self.rate.presented(ack.seq);
         self.presented = Some((ack.seq, Instant::now()));
+        self.preview_presented = true;
         self.key_arrived(ack.seq);
     }
 
@@ -1102,13 +1195,127 @@ impl Gate {
             ..Default::default()
         };
         self.stats.duration_ms = elapsed.as_millis() as u64;
-        if self.recovery.is_some() {
+        if self.recovery.is_some() || self.chain {
             self.stats.policy = Some(self.policy);
+        }
+        if self.recovery.is_some() {
             self.stats.target_bps = self.rate.effective();
         }
         self.stats.startup = Some(self.startup);
         Some(std::mem::replace(&mut self.stats, keep))
     }
+}
+
+fn lock_gate<'a>(gate: &'a Mutex<Gate>, site: &'static str) -> MutexGuard<'a, Gate> {
+    let begin = tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
+    let g = gate.lock().unwrap();
+    if let Some(begin_us) = begin {
+        let end_us = monotonic_us();
+        if end_us - begin_us >= 1_000 {
+            tracing::trace!(target: "video_timing", site, begin_us, end_us, epoch = g.epoch,
+                seq = g.seq, "gate_wait");
+        }
+    }
+    g
+}
+
+// Freeze the write interval before tracing or waiting for the gate. The file
+// pacer needs queue delay, even when admission expired without a QUIC write.
+fn finish_send(
+    gate: &Mutex<Gate>,
+    epoch: u32,
+    seq: u16,
+    queue_us: u64,
+    is_key: bool,
+    attempted: bool,
+    start: Instant,
+) -> (Instant, u64, MutexGuard<'_, Gate>) {
+    let end = Instant::now();
+    let send_us = end.duration_since(start).as_micros() as u64;
+    tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
+        attempted, send_us, "send_return");
+    let mut g = lock_gate(gate, "send_return");
+    if let Some(pressure) = &g.video_pressure {
+        pressure.record_video_sample(queue_us, g.tracker.in_flight_bytes(), is_key);
+    }
+    g.active_send_cancel = None;
+    g.set_paced_media(false);
+    (end, send_us, g)
+}
+
+#[cfg(windows)]
+const DESKTOP_MATCHES: Option<fn(u64) -> bool> =
+    Some(|id| deskpane_media_win::capture::dxgi::current_desktop_id() == Ok(id));
+#[cfg(not(windows))]
+const DESKTOP_MATCHES: Option<fn(u64) -> bool> = None;
+
+// A desktop query may block indefinitely. Never apply its result to a
+// replacement binding, even if the same desktop has since been rebound.
+fn refresh_desktop<'a>(
+    gate: &'a Mutex<Gate>,
+    g: MutexGuard<'a, Gate>,
+    site: &'static str,
+    query: Option<impl FnOnce(u64) -> bool>,
+) -> (MutexGuard<'a, Gate>, bool) {
+    let (Some(id), Some(query)) = (g.desktop_id, query) else {
+        return (g, true);
+    };
+    let probe = g.desktop_probe.clone();
+    drop(g);
+    let waiting =
+        tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
+    let _serial = probe.lock().unwrap();
+    let begin = waiting.map(|_| monotonic_us());
+    let matches = query(id);
+    if let (Some(wait_start_us), Some(begin_us)) = (waiting, begin) {
+        tracing::trace!(target: "video_timing", site, wait_start_us, begin_us, end_us = monotonic_us(),
+            matches, "desktop_query");
+    }
+    let mut g = lock_gate(gate, site);
+    if !Arc::ptr_eq(&g.desktop_probe, &probe) {
+        return (g, false);
+    }
+    if !matches {
+        g.bind(None);
+    }
+    (g, matches)
+}
+
+fn checked_input(
+    gate: &Mutex<Gate>,
+    epoch: Option<u32>,
+    independent: bool,
+    query: Option<impl FnOnce(u64) -> bool>,
+) -> Option<MutexGuard<'_, Gate>> {
+    let g = lock_gate(gate, "input");
+    let eligible = g.accepts_input(epoch, independent);
+    let (g, current) = refresh_desktop(gate, g, "input", query);
+    (eligible && current && g.accepts_input(epoch, independent)).then_some(g)
+}
+
+// A protected image or permission loss can fence a preview without
+// changing the input token. Keep that fence across both desktop probes.
+fn preview_generation(
+    gate: &Mutex<Gate>,
+    health: &VideoHealth,
+    query: Option<impl FnOnce(u64) -> bool>,
+) -> Option<u64> {
+    let g = lock_gate(gate, "preview");
+    let generation = g.preview_generation;
+    let (g, current) = refresh_desktop(gate, g, "preview", query);
+    (current
+        && generation == g.preview_generation
+        && g.preview_presented
+        && g.permits(Some(health.epoch))
+        && g.input_epoch.is_some()
+        && g.input_epoch == health.input_epoch
+        && g.repair.is_none_or(|r| r.plan == Recovery::Anchor)
+        && !g.awaiting_key
+        && g.ordinary == Some(true)
+        && health.ordinary.is_none()
+        && health.latest.is_some()
+        && !health.repair)
+        .then_some(generation)
 }
 
 /// The exact input token that a gamepad snapshot was accepted with.
@@ -1121,20 +1328,17 @@ pub(crate) struct Permit {
 
 impl Permit {
     pub(crate) fn valid(&self) -> bool {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        g.accepts_input(self.epoch, self.independent)
+        checked_input(&self.gate, self.epoch, self.independent, DESKTOP_MATCHES).is_some()
     }
 
     /// Closes the link as soon as the token ends. Returns whether it is valid.
     pub(crate) fn bind(&self, link: &Arc<crate::gamepad::Link>) -> bool {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        let valid = g.accepts_input(self.epoch, self.independent);
-        if valid {
-            g.gamepad = Arc::downgrade(link);
-        }
-        valid
+        let Some(mut g) = checked_input(&self.gate, self.epoch, self.independent, DESKTOP_MATCHES)
+        else {
+            return false;
+        };
+        g.gamepad = Arc::downgrade(link);
+        true
     }
 
     #[cfg(test)]
@@ -1201,6 +1405,49 @@ fn status(stream_id: u16, state: VideoStreamState, reason: Option<String>) -> Vi
 }
 
 impl VideoSink {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_fps(&self, start: u32) -> u32 {
+        let fps = self.gate.lock().unwrap().policy.max_fps;
+        fps.map_or(start, u32::from).clamp(MIN_FPS, MAX_FPS)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_start_bps(&self, (width, height): (u32, u32), fps: u32) -> u32 {
+        let g = self.gate.lock().unwrap();
+        g.recommended_start_bps(deskpane_protocol::VideoCodec::H264, width, height, fps)
+            .min(g.policy.video_budget_bps())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_presented(&self) -> bool {
+        self.gate.lock().unwrap().presented.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_coding_boundary(&self) {
+        // Only the coded surface changed. Keep the confirmed input desktop.
+        self.gate.lock().unwrap().invalidate();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_boundary(&self) {
+        let mut g = self.gate.lock().unwrap();
+        g.retire_input();
+        g.stats.source_updates = Some(0);
+    }
+
+    // PipeWire can be alive without producing an encoded picture. Do not
+    // turn a capture heartbeat into a frame or a scene change.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_updates(&self, updates: u32, fps: u32) -> u32 {
+        let mut g = self.gate.lock().unwrap();
+        g.capture_alive = Instant::now();
+        g.follow_fps(fps);
+        let count = g.stats.source_updates.get_or_insert(0);
+        *count = count.saturating_add(updates);
+        g.rate.effective()
+    }
+
     /// Called exactly once per pushed frame. It may run under the stream
     /// lock, so it must neither block nor push.
     pub fn on_release(&mut self, f: impl Fn() + Send + Sync + 'static) {
@@ -1214,7 +1461,12 @@ impl VideoSink {
         if self.frames.is_closed() {
             return false;
         }
-        let mut g = self.gate.lock().unwrap();
+        let site = match &event {
+            StreamPipelineEvent::Capture { .. } => "capture",
+            StreamPipelineEvent::Frame(_) => "frame",
+            _ => "pipeline",
+        };
+        let mut g = lock_gate(&self.gate, site);
         let boundary = matches!(event, StreamPipelineEvent::SecureDesktopProtected { .. });
         let update = match event {
             StreamPipelineEvent::Started {
@@ -1237,14 +1489,21 @@ impl VideoSink {
                 g.due.clear();
                 g.software = tier == deskpane_media_win::EncoderTier::MediaFoundationSw;
                 #[cfg(target_os = "linux")]
-                if tier == deskpane_media_win::EncoderTier::X264 {
-                    g.software = true;
+                if matches!(tier, deskpane_media_win::EncoderTier::X264
+                    | deskpane_media_win::EncoderTier::OpenH264
+                    | deskpane_media_win::EncoderTier::Vaapi)
+                {
+                    g.software = tier != deskpane_media_win::EncoderTier::Vaapi;
                     g.chain = true;
                 }
-                g.compact_hevc = tier == deskpane_media_win::EncoderTier::MediaFoundationHw
-                    && codec == deskpane_protocol::VideoCodec::Hevc;
+                g.compact_hevc = matches!(
+                    tier,
+                    deskpane_media_win::EncoderTier::MediaFoundationHw
+                        | deskpane_media_win::EncoderTier::Amf
+                ) && codec == deskpane_protocol::VideoCodec::Hevc;
                 // Preserve observed pressure through encoder resets.
-                g.rate.set_format(format.bitrate_bps, format.max_bitrate_bps(tier));
+                let start = g.recommended_start_bps(codec, width, height, fps);
+                g.rate.set_format(start, format.max_bitrate_bps(tier));
                 g.tier = Some(tier);
                 g.stats.target_fps = fps;
                 g.publish_rate();
@@ -1323,14 +1582,16 @@ impl VideoSink {
                 }
                 g.bind(Some(desktop_id));
                 g.follow_fps(acquire.fps);
+                // Windows reports admission decisions with its capture cadence.
+                if acquire.fps != 0 && !idle && !acquire.hold_skip && !acquire.budget_skip {
+                    g.rate.admission(Instant::now(), acquire.pressure_skip);
+                }
                 // Do not authorize previews on older clients. Windows can show
                 // the lock cover on Default. Linux reports screensaver state
                 // separately from video. Neither proves this frame is safe.
                 g.ordinary = acquire.ordinary;
                 if acquire.ordinary != Some(true) || acquire.protected {
-                    if let Some(control) = &g.recovery {
-                        control.preview.clear();
-                    }
+                    g.pause_preview();
                 }
                 g.publish_rate();
                 g.capture_alive = Instant::now();
@@ -1343,7 +1604,11 @@ impl VideoSink {
                     (u64::from(changed) * 1000).checked_div(u64::from(total))
                         .map(|n| n.min(1000) as u16)
                 });
+                g.rate.set_asked(target_bps);
                 let w = &mut g.stats;
+                if let Some(updates) = acquire.source_updates {
+                    w.source_updates = Some(w.source_updates.unwrap_or(0).saturating_add(updates));
+                }
                 w.pointer_updates += u32::from(acquire.pointer_only && !idle);
                 w.hold_skips += u32::from(acquire.hold_skip);
                 w.pressure_skips += u32::from(acquire.pressure_skip);
@@ -1392,6 +1657,9 @@ impl VideoSink {
                 g.startup.first_encoded_ms.get_or_insert(elapsed);
                 g.stats.encoded += 1;
                 g.seq = g.seq.wrapping_add(1);
+                if g.reservation.is_some() {
+                    g.publish_rate();
+                }
                 if frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_)) {
                     g.previous_output = None;
                 } else {
@@ -1455,6 +1723,7 @@ impl VideoSink {
                         g.epoch = new_epoch();
                         g.tracker.cancel_all();
                         g.presented = None;
+                        g.pause_preview();
                         g.sent.clear();
                         g.planned_ms.clear();
                         g.rate.reset(Instant::now());
@@ -1479,6 +1748,8 @@ impl VideoSink {
                     g.repair = Some(r);
                 }
                 let is_idr = frame.is_idr;
+                tracing::trace!(target: "video_timing", epoch = g.epoch, seq = g.seq,
+                    capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(), "enqueue");
                 let queued = Queued {
                     _release: release,
                     ticket: g.ticket,
@@ -1526,7 +1797,6 @@ impl VideoSink {
                 } else {
                     g.invalidate();
                 }
-                g.refresh_desktop();
                 g.format = None;
                 let mut update = status(
                     stream_id,
@@ -1534,6 +1804,7 @@ impl VideoSink {
                     Some(reason),
                 );
                 update.encoder_diagnostics = g.last_diagnostics.clone();
+                drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));
                 update
             }
             StreamPipelineEvent::Error { stream_id, message } => {
@@ -1578,7 +1849,7 @@ impl ActiveVideoStream {
         gpui_bt601_surface: bool,
         conn: Connection,
         status_tx: StatusSender,
-        (visibility, recovery): (bool, bool),
+        (visibility, recovery, adaptive_encoding, adaptive_encoding_steps): (bool, bool, bool, bool),
     ) -> Result<Self, String> {
         let display_id = match &req.target {
             CaptureTarget::Display { display_id } => {
@@ -1614,6 +1885,8 @@ impl ActiveVideoStream {
             max_fps,
             cursor_mode: req.cursor_mode,
             color_matrix,
+            adaptive_encoding: adaptive_encoding && (recovery || cfg!(target_os = "linux")),
+            adaptive_encoding_steps,
             chroma_444: initial_policy.office_chroma_444 && !initial_policy.game,
         };
 
@@ -1645,9 +1918,13 @@ impl ActiveVideoStream {
         let sender_task = tokio::spawn(async move {
             let mut stats = UniMediaSendStats::default();
             let mut key_written: Option<Instant> = None;
+            // End of the time that this task spent on purpose: it paces large
+            // frames, and yields to a stalled one. Frames that queue up
+            // meanwhile say nothing about the path.
+            let mut busy: Option<Instant> = None;
             let delivered = |event| {
                 let route = selected_route(&conn);
-                let mut g = shared.lock().unwrap();
+                let mut g = lock_gate(&shared, "delivery");
                 if let Some(route) = route {
                     g.select_route(route);
                     if g.rate.packets(Instant::now(), route.sent, route.lost) {
@@ -1675,18 +1952,20 @@ impl ActiveVideoStream {
                 else {
                     break;
                 };
+                tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
+                    "dequeue");
                 let is_key = frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_));
                 let route = selected_route(&conn);
                 let rtt = route.map_or(Duration::from_millis(20), |r| r.rtt);
                 if let Some(route) = route {
-                    shared.lock().unwrap().select_route(route);
+                    lock_gate(&shared, "route").select_route(route);
                 }
                 let bytes = (frame.annex_b.len() + deskpane_protocol::MEDIA_HEADER_LEN) as u64;
                 let waiting = Instant::now();
                 let mut yielded = false;
                 while !is_key && waiting.elapsed() < YIELD {
                     {
-                        let mut g = shared.lock().unwrap();
+                        let mut g = lock_gate(&shared, "yield");
                         let period = frame_period(g.stats.target_fps);
                         if g.epoch != epoch
                             || g.ticket != ticket
@@ -1709,14 +1988,32 @@ impl ActiveVideoStream {
                         delivered(event);
                     }
                 }
-                let at = if yielded { Instant::now() } else { at };
-                let (target_bps, software, chain, base_ms, media, at, period, pace_limit, (single, measured)) = {
-                    let mut g = shared.lock().unwrap();
+                let queued_us = at.elapsed().as_micros() as u64;
+                let at = if yielded {
+                    Instant::now()
+                } else {
+                    busy.map_or(at, |b| at.max(b))
+                };
+                if yielded {
+                    busy = Some(at);
+                }
+                let (
+                    target_bps,
+                    software,
+                    chain,
+                    base_ms,
+                    media,
+                    at,
+                    period,
+                    fps,
+                    pace_limit,
+                    (single, measured),
+                ) = {
+                    let mut g = lock_gate(&shared, "prepare");
                     if yielded {
                         g.set_paced_media(false);
                     }
                     let period = frame_period(g.stats.target_fps);
-                    let queued_us = at.elapsed().as_micros() as u64;
                     if queued_us > g.stats.queue_max_us {
                         g.stats.queue_max_us = queued_us;
                         g.stats.queue_peak_seq = seq;
@@ -1756,6 +2053,7 @@ impl ActiveVideoStream {
                         !g.policy.game,
                         at,
                         period,
+                        g.stats.target_fps,
                         if is_key { u32::MAX } else { g.rate.pace_limit(Instant::now()) },
                         if recovery && !is_key { g.game_window(Instant::now(), rtt) } else { (0, 0) },
                     )
@@ -1776,16 +2074,12 @@ impl ActiveVideoStream {
                 let (mut byte_cap, frame_cap) = flight_limits(target_bps, rtt, period, is_key);
                 if is_key && !recovery {
                     // Legacy producers have no compact repair contract.
-                    byte_cap = 2 * 1024 * 1024;
+                    byte_cap = LEGACY_KEY_BYTES;
                 }
                 if recovery && !is_key {
                     byte_cap = delta_window(byte_cap, bytes, software, pace);
                     byte_cap = single_delta_window(byte_cap, bytes, single);
-                    // Encoded before the rate fell. It may go alone if it
-                    // fits into the deadline for large frames.
-                    if yielded && bytes * 8000 / u64::from(pace) <= DELTA_SEND_MS {
-                        byte_cap = byte_cap.max(bytes);
-                    }
+                    byte_cap = lone_delta_window(byte_cap, bytes, pace);
                 }
                 let fits = || {
                     tracker_task.in_flight_bytes().saturating_add(bytes) <= byte_cap
@@ -1801,7 +2095,7 @@ impl ActiveVideoStream {
                         .saturating_sub(at.elapsed())
                         .min(Duration::from_millis(4));
                     tracker_task.wait_for_capacity(remain).await;
-                    let g = shared.lock().unwrap();
+                    let g = lock_gate(&shared, "capacity");
                     if g.epoch != epoch || g.ticket != ticket {
                         break;
                     }
@@ -1836,20 +2130,29 @@ impl ActiveVideoStream {
                 };
                 let min_pace = (bytes * 8000 / send_ms) as u32;
                 let pace = pace.max(min_pace.min(DELTA_PACE_CAP as u32));
-                let (budget, paced_media) = if is_key {
+                let (budget, mut paced_media) = if is_key {
                     (budget, false)
                 } else {
                     delta_send_budget(budget, period, bytes, pace, recovery && media)
                 };
+                // The next pictures would overflow the queue behind this one.
+                paced_media |=
+                    !is_key && recovery && bytes > burst_queue_bytes(fps, pace, Duration::ZERO);
 
                 let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
                 let (probe, sample) = {
-                    let mut g = shared.lock().unwrap();
+                    let mut g = lock_gate(&shared, "admission");
                     if g.epoch != epoch || g.ticket != ticket {
                         g.stats.skipped += 1;
                         continue;
                     }
                     g.active_send_cancel = Some(cancel_tx);
+                    if paced_media && !yielded && recovery && media && !is_key
+                        && bytes <= burst_queue_bytes(fps, pace, Duration::ZERO)
+                        && g.can_reserve(seq, bytes, rtt)
+                    {
+                        g.reservation = Some(seq);
+                    }
                     g.set_paced_media(paced_media);
                     if recovery && !is_key && !yielded && !paced_media && g.repair.is_none()
                         && route.is_some_and(|r| Some(r.id) == g.route)
@@ -1875,9 +2178,12 @@ impl ActiveVideoStream {
                 let chunk_bytes = (pace as usize / 3200).clamp(4096, 64 * 1024);
 
                 let start = Instant::now();
+                let alone = tracker_task.in_flight_frames() == 0;
                 let outcome = if !fits() || at.elapsed() >= budget {
                     None
                 } else {
+                    tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
+                        queued_us, queue_us, yielded, pace, "send_admission");
                     Some(
                         send_media_uni_frame_tracked(
                             &conn,
@@ -1895,13 +2201,15 @@ impl ActiveVideoStream {
                     )
                 };
 
-                let mut g = shared.lock().unwrap();
-                if let Some(pressure) = &g.video_pressure {
-                    pressure.record_video_sample(queue_us, g.tracker.in_flight_bytes(), is_key);
-                }
-                g.active_send_cancel = None;
-                g.set_paced_media(false);
-                let send_us = start.elapsed().as_micros() as u64;
+                let (end, send_us, mut g) = finish_send(
+                    &shared,
+                    epoch,
+                    seq,
+                    queue_us,
+                    is_key,
+                    outcome.is_some(),
+                    start,
+                );
                 if send_us > g.stats.send_max_us {
                     g.stats.send_max_us = send_us;
                     g.stats.send_peak_seq = seq;
@@ -1968,11 +2276,15 @@ impl ActiveVideoStream {
                             // ACK age starts at enqueue. Discount only deliberate
                             // inter-chunk pacing, never opening, queueing or stalls.
                             let paced = frame.annex_b.len().saturating_sub(chunk_bytes);
-                            let planned = paced as u64 * 8000 / u64::from(pace);
+                            let pacing =
+                                Duration::from_micros(paced as u64 * 8_000_000 / u64::from(pace));
+                            // Never credit a failed write or time beyond the actual send.
+                            busy = Some((start + pacing).min(end));
+                            let planned = pacing.as_millis() as u64;
                             if g.planned_ms.len() == 128 {
                                 g.planned_ms.pop_front();
                             }
-                            g.planned_ms.push_back((seq, planned, probe.is_some()));
+                            g.planned_ms.push_back((seq, planned, probe.is_some(), at));
                             let due = g.rate.due(start, planned);
                             if g.due.len() == 128 {
                                 g.due.pop_front();
@@ -2008,7 +2320,11 @@ impl ActiveVideoStream {
                             continue;
                         }
                         g.trigger(cause, seq, frame.annex_b.len(), 0);
-                        g.congestion("send");
+                        // A frame that never left says nothing about the path,
+                        // unless it waited for earlier ones to arrive.
+                        if seen || !alone {
+                            g.congestion("send");
+                        }
                         if g.cut(seq, seen) {
                             continue;
                         }
@@ -2072,6 +2388,7 @@ impl ActiveVideoStream {
             .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
         {
             g.last_request = Some(Instant::now());
+            drop(g);
             self.producer.request_idr();
         }
     }
@@ -2134,7 +2451,14 @@ impl ActiveVideoStream {
     }
 
     pub fn set_policy(&self, policy: VideoPolicy) {
-        self.gate.lock().unwrap().set_policy(policy);
+        let mut gate = self.gate.lock().unwrap();
+        let previous = gate.policy.max_fps;
+        gate.set_policy(policy);
+        if gate.policy.max_fps != previous {
+            let fps = gate.policy.max_fps;
+            drop(gate);
+            self.producer.set_fps(fps);
+        }
     }
 
     pub fn ack(&self, ack: VideoPresented) {
@@ -2166,11 +2490,8 @@ impl ActiveVideoStream {
         epoch: Option<u32>,
         independent: bool,
     ) -> Result<crate::desktop::windows::InputScope, String> {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        if !g.accepts_input(epoch, independent) {
-            return Err("expired video".into());
-        }
+        let g = checked_input(&self.gate, epoch, independent, DESKTOP_MATCHES)
+            .ok_or("expired video")?;
         Ok(crate::desktop::windows::InputScope::new(g.desktop_id))
     }
 
@@ -2184,21 +2505,23 @@ impl ActiveVideoStream {
         self.gate.lock().unwrap().recovery.clone()
     }
 
+    pub(crate) fn pause_preview(&self) {
+        self.gate.lock().unwrap().pause_preview();
+    }
+
     /// Check again when the message leaves the priority queue. Never attach
     /// a field to an earlier generation, or while video is held for repair.
     pub(crate) fn attach_preview(&self, health: &mut VideoHealth, allowed: bool) {
         let Some(control) = self.preview_control() else {return};
-        let current = || {
-            let mut gate = self.gate.lock().unwrap();
-            gate.refresh_desktop();
-            gate.permits(Some(health.epoch))
-                && gate.input_epoch.is_some() && gate.input_epoch == health.input_epoch
-                && gate.repair.is_none_or(|r| r.plan == Recovery::Anchor) && !gate.awaiting_key
-                && gate.ordinary == Some(true) && health.ordinary.is_none()
-                && health.latest.is_some() && !health.repair
+        let generation = if allowed {
+            preview_generation(&self.gate, health, DESKTOP_MATCHES)
+        } else {
+            None
         };
-        if let Some(field) = control.preview.report(allowed && current()) {
-            if current() {
+        if let Some(field) = control.preview.report(generation.is_some()) {
+            if generation.is_some()
+                && preview_generation(&self.gate, health, DESKTOP_MATCHES) == generation
+            {
                 health.preview = Some(field);
             } else {
                 control.preview.clear();
@@ -2210,9 +2533,16 @@ impl ActiveVideoStream {
         self.gate.lock().unwrap().trace.take()
     }
 
+    /// Whether everything up to this frame was sent and acknowledged. The
+    /// sender drops a delta that would wait too long for earlier ones.
+    pub fn settled(&self, seq: u16) -> bool {
+        let g = lock_gate(&self.gate, "settled");
+        g.sent.back() == Some(&seq) && self.tracker.in_flight_frames() == 0
+    }
+
     pub fn health(&self, independent: bool) -> VideoHealth {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
+        let g = lock_gate(&self.gate, "health");
+        let (mut g, current) = refresh_desktop(&self.gate, g, "health", DESKTOP_MATCHES);
         g.maintain();
         let retry = g.retry_at.is_none()
             && g.repair.is_none()
@@ -2222,8 +2552,12 @@ impl ActiveVideoStream {
             && g.capture_alive.elapsed() < LEASE;
         let health = VideoHealth {
             repair: g.repair.is_some_and(|r| r.plan == Recovery::Normal),
-            input_epoch: if independent { g.input_epoch } else { None },
-            ordinary: g.reported_ordinary(),
+            input_epoch: if independent && current {
+                g.input_epoch
+            } else {
+                None
+            },
+            ordinary: if current { g.reported_ordinary() } else { None },
             preview: None,
             epoch: g.epoch,
             latest: g.sent.back().copied(),
@@ -2281,7 +2615,7 @@ mod tests {
         assert_eq!(g.rate.effective(), 12_000_000 - rate::PCM_BPS);
         let mut route = Route { id: PathId::ZERO, rtt: Duration::from_millis(3), sent: 1, lost: 0 };
         g.select_route(route);
-        g.planned_ms.push_back((1, 2, true));
+        g.planned_ms.push_back((1, 2, true, Instant::now()));
         route.id = PathId::from(1u32);
         route.rtt = Duration::from_millis(90);
         g.select_route(route);
@@ -2289,6 +2623,17 @@ mod tests {
         assert_eq!(g.rate.effective(), 8_000_000);
         assert_eq!(g.rate.base_ms, 90);
         assert_eq!(g.stats.target_fps, 60);
+    }
+
+    #[test]
+    fn a_local_queue_overflow_during_a_stall_is_not_proof_of_a_slow_path() {
+        let mut g = Gate::new(60);
+        g.rate.set_format(START_BPS, 160_000_000);
+        g.rate.target = 100_000_000;
+        g.rate
+            .stalled(Instant::now(), 140_000, Duration::from_millis(70));
+        g.congestion("full");
+        assert_eq!(g.rate.effective(), 60_000_000);
     }
 
     #[test]
@@ -2313,6 +2658,45 @@ mod tests {
         let mut legacy = media();
         legacy.recovery = None;
         assert!(legacy.queue_pressure(late(), period, false));
+    }
+
+    #[test]
+    fn only_a_valid_presentation_retires_the_corresponding_overdue_receipts() {
+        let mut g = Gate::new(60);
+        let t = Instant::now();
+        for seq in [u16::MAX, 0, 1] {
+            g.sent.push_back(seq);
+            g.due.push_back((seq, t));
+        }
+        g.ack(VideoPresented { epoch: g.epoch.wrapping_add(1), seq: 0 });
+        g.ack(VideoPresented { epoch: g.epoch, seq: 7 });
+        assert_eq!(g.due.len(), 3);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 0 });
+        assert_eq!(g.due.len(), 1);
+        assert_eq!(g.due[0].0, 1);
+    }
+
+    #[test]
+    fn one_ordinary_write_can_reserve_only_one_sample_in_the_actual_window() {
+        let mut g = Gate::new(60);
+        let ctrl = Arc::new(RecoveryControl::default());
+        g.recovery = Some(ctrl.clone());
+        g.rate = rate::Rate::new(75_000_000, 1);
+        g.rate.admission(Instant::now(), false);
+        g.stats.target_fps = 60;
+        let low = Duration::from_millis(2);
+        assert!(g.can_reserve(0, 250_000, low));
+        assert!(!g.can_reserve(0, 400_000, low));
+        assert!(!g.can_reserve(0, 250_000, Duration::from_millis(30)));
+        g.reservation = Some(g.seq);
+        g.set_paced_media(true);
+        assert!(!ctrl.backpressure.load(Ordering::Acquire));
+        g.seq += 1;
+        g.publish_rate();
+        assert!(ctrl.backpressure.load(Ordering::Acquire));
+        g.set_paced_media(false);
+        assert!(g.reservation.is_none());
+        assert!(!g.can_reserve(0, 250_000, low));
     }
 
     #[test]
@@ -2697,6 +3081,8 @@ mod tests {
             (EncoderTier::Nvenc, VideoCodec::Hevc, false),
             (EncoderTier::MediaFoundationSw, VideoCodec::Hevc, false),
             (EncoderTier::MediaFoundationHw, VideoCodec::H264, false),
+            (EncoderTier::Amf, VideoCodec::H264, false),
+            (EncoderTier::Amf, VideoCodec::Hevc, true),
             (EncoderTier::MediaFoundationHw, VideoCodec::Hevc, true),
         ] {
             assert!(sink.push(StreamPipelineEvent::EncoderDiagnostics {
@@ -3068,6 +3454,26 @@ mod tests {
     }
 
     #[test]
+    fn a_new_scene_may_go_alone_even_if_it_exceeds_the_window() {
+        let frame = Duration::from_micros(16_666);
+        let scene = 354_000;
+        let window = |target| flight_limits(target, Duration::from_millis(1), frame, false).0;
+        assert!(window(45_000_000) < scene);
+        assert_eq!(
+            lone_delta_window(window(45_000_000), scene, 108_000_000),
+            scene
+        );
+        // The window for ordinary frames stays, and so does the deadline.
+        assert_eq!(lone_delta_window(1_000_000, scene, 108_000_000), 1_000_000);
+        assert_eq!(
+            lone_delta_window(window(12_000_000), scene, 19_200_000),
+            window(12_000_000)
+        );
+        assert_eq!(lone_delta_window(0, 315_000, 24_000_000), 315_000);
+        assert_eq!(lone_delta_window(0, 315_001, 24_000_000), 0);
+    }
+
+    #[test]
     fn flight_budget_is_bounded_even_on_a_slow_path() {
         let frame = Duration::from_micros(16666);
         let (bytes, frames) = flight_limits(45_000_000, Duration::from_millis(2), frame, false);
@@ -3145,9 +3551,9 @@ mod tests {
         assert_eq!(gate.lock().unwrap().stats.target_fps, 60);
         gate.lock().unwrap().rate.target = 80_000_000;
         assert_eq!(gate.lock().unwrap().rate.effective(), 50_000_000);
-        capture(AcquireSample { fps: 120, ..Default::default() });
-        capture(AcquireSample { fps: 120, surplus: true, ..Default::default() });
-        capture(AcquireSample { fps: 120, waited: true, ..Default::default() });
+        capture(AcquireSample { fps: 120, source_updates: Some(1), ..Default::default() });
+        capture(AcquireSample { fps: 120, source_updates: Some(4), surplus: true, ..Default::default() });
+        capture(AcquireSample { fps: 120, source_updates: Some(0), waited: true, ..Default::default() });
         let mut g = gate.lock().unwrap();
         assert_eq!((g.stats.target_fps, g.stats.captured), (120, 3));
         assert_eq!(g.format.as_ref().unwrap().fps, Some(120));
@@ -3155,16 +3561,21 @@ mod tests {
         g.start -= LEASE;
         let w = g.window().unwrap();
         assert_eq!((w.target_fps, w.policy), (120, Some(asked)));
+        assert_eq!(w.source_updates, Some(5));
+        assert_eq!(g.stats.source_updates, None);
+        drop(g);
+        capture(AcquireSample { pointer_only: true, source_updates: Some(0), ..Default::default() });
+        assert_eq!(gate.lock().unwrap().stats.source_updates, Some(0));
     }
 
     #[test]
-    fn manual_and_auto_game_policy_preserve_target_fps_under_low_bandwidth_and_mode_switches() {
-        for (requested, reduced, ceiling) in [(60, 30, 100_000_000), (120, 40, 160_000_000)] {
-            check_game_policy_on_sixty_hz_display(requested, reduced, ceiling);
+    fn all_modes_preserve_client_fps_under_low_bandwidth_and_slow_encoding() {
+        for (requested, ceiling) in [(60, 160_000_000), (75, 240_000_000), (120, 240_000_000)] {
+            check_mode_switch(requested, ceiling);
         }
     }
 
-    fn check_game_policy_on_sixty_hz_display(requested: u16, reduced: u32, ceiling: u32) {
+    fn check_mode_switch(requested: u16, ceiling: u32) {
         use deskpane_media_win::pipeline::{AcquireSample, Cadence};
         let ctrl = Arc::new(RecoveryControl::default());
         let (frames, _rx) = mpsc::channel(8);
@@ -3186,88 +3597,36 @@ mod tests {
             height: 2160,
             fps: 60,
         });
-        let mut cadence =
-            Cadence::new(60, deskpane_protocol::VideoCodec::Hevc, 3840, 2160, Some(60));
-        let mut now = Instant::now();
-        let push_capture = |fps: u32| {
+        let mut cadence = Cadence::new(60);
+        for game in [false, true, false] {
+            gate.lock().unwrap().set_policy(VideoPolicy {
+                game,
+                max_mbps: Some(12),
+                max_fps: Some(requested),
+                ..Default::default()
+            });
+            assert_eq!(ctrl.media.load(Ordering::Acquire), !game);
+            assert!(ctrl.target_bps.load(Ordering::Acquire) <= 12_000_000);
+            cadence.request(ctrl.target_fps.load(Ordering::Acquire));
+            assert_eq!(cadence.fps(), u32::from(requested));
             sink.push(StreamPipelineEvent::Capture {
-                acquire: AcquireSample { fps, ..Default::default() },
+                acquire: AcquireSample { fps: cadence.fps(), ..Default::default() },
                 polled_at: Instant::now(),
                 desktop_id: 1,
                 idle: false,
                 reused: false,
                 wait_us: 0,
                 convert_us: 0,
-                encode_us: 0,
-                target_bps: 45_000_000,
+                encode_us: 20_000,
+                target_bps: 12_000_000,
                 rate: (true, Some(0)),
             });
-        };
-
-        // The client can change the request while the source stays at 60 Hz.
-        gate.lock().unwrap().set_policy(VideoPolicy {
-            game: false,
-            max_mbps: None,
-            max_fps: Some(requested),
-            ..Default::default()
-        });
-        assert!(ctrl.media.load(Ordering::Acquire));
-        cadence.set_game(!ctrl.media.load(Ordering::Acquire));
-        cadence.request(ctrl.target_fps.load(Ordering::Acquire));
-        assert_eq!(cadence.fps(), 60);
-        for _ in 0..160 {
-            now += frame_period(cadence.fps()).max(Duration::from_millis(20));
-            cadence.observe(now, Duration::from_millis(20));
-        }
-        assert_eq!(cadence.fps(), reduced);
-        push_capture(cadence.fps());
-        {
             let g = gate.lock().unwrap();
-            assert_eq!(g.stats.target_fps, reduced);
+            assert_eq!(g.stats.target_fps, u32::from(requested));
             assert_eq!(g.rate.ceiling(), ceiling);
+            assert!(g.rate.effective() <= 12_000_000);
             assert_eq!(g.stats.budget_skips, 0);
         }
-
-        // Auto-detected game (or manual SceneLock) flips policy.game = true -> ctrl.media = false.
-        {
-            let mut g = gate.lock().unwrap();
-            let mut p = g.policy;
-            p.game = true;
-            p.max_mbps = Some(12);
-            g.set_policy(p);
-        }
-        assert!(!ctrl.media.load(Ordering::Acquire));
-        assert!(ctrl.target_bps.load(Ordering::Acquire) <= 12_000_000);
-        cadence.set_game(!ctrl.media.load(Ordering::Acquire));
-        cadence.request(ctrl.target_fps.load(Ordering::Acquire));
-        assert_eq!(cadence.fps(), 60);
-        push_capture(cadence.fps());
-        assert_eq!(gate.lock().unwrap().rate.ceiling(), 160_000_000);
-        for _ in 0..160 {
-            now += Duration::from_millis(20);
-            assert!(!cadence.observe(now, Duration::from_millis(20)));
-        }
-        push_capture(cadence.fps());
-        assert_eq!(gate.lock().unwrap().stats.target_fps, 60);
-        assert!(gate.lock().unwrap().rate.effective() <= 12_000_000);
-
-        // Switch back to Office/Media mode: ctrl.media = true, overload protection resumes.
-        {
-            let mut g = gate.lock().unwrap();
-            let mut p = g.policy;
-            p.game = false;
-            g.set_policy(p);
-        }
-        assert!(ctrl.media.load(Ordering::Acquire));
-        cadence.set_game(!ctrl.media.load(Ordering::Acquire));
-        cadence.request(ctrl.target_fps.load(Ordering::Acquire));
-        for _ in 0..160 {
-            now += frame_period(cadence.fps()).max(Duration::from_millis(20));
-            cadence.observe(now, Duration::from_millis(20));
-        }
-        assert_eq!(cadence.fps(), reduced);
-        push_capture(cadence.fps());
-        assert_eq!(gate.lock().unwrap().stats.target_fps, reduced);
     }
 
     #[test]
@@ -3328,6 +3687,37 @@ mod tests {
             assert!(tokens.iter().all(|t| !g.accepts_input(*t, true)));
             assert!(!g.permits(Some(ack.epoch)));
         }
+    }
+
+    #[test]
+    fn pausing_a_preview_fences_readback_without_resetting_live_video() {
+        let mut gate = Gate::new(60);
+        let control = Arc::new(RecoveryControl::default());
+        gate.recovery = Some(control.clone());
+        gate.bind(Some(1));
+        gate.sent.push_back(7);
+        let ack = VideoPresented { epoch: gate.epoch, seq: 7 };
+        gate.ack(ack);
+        assert!(gate.preview_presented);
+        let preview = &control.preview;
+        preview.enable(Arc::new(|| true));
+        let sample = |shade| crate::preview::frost_bgra(128, 80, 512, &vec![shade; 512 * 80]);
+        assert!(preview.report(true).is_none());
+        preview.sample(preview.begin().unwrap(), || {
+            gate.pause_preview();
+            assert!(!gate.preview_presented);
+            assert!(gate.permits(Some(ack.epoch)));
+            assert!(preview.begin().is_none());
+            gate.ack(VideoPresented { seq: 8, ..ack });
+            assert!(!gate.preview_presented);
+            gate.ack(ack);
+            assert!(gate.preview_presented);
+            assert!(preview.report(true).is_none());
+            sample(51)
+        });
+        assert!(preview.report(true).is_none());
+        preview.sample(preview.begin().unwrap(), || sample(102));
+        assert_eq!(preview.report(true), sample(102));
     }
 
     #[test]
@@ -3672,5 +4062,200 @@ mod tests {
             last_status.chroma_reason.as_deref(),
             Some("deskpane:chroma_encoder_unsupported")
         );
+    }
+
+    #[test]
+    fn auto_mode_uses_recommended_start_and_preserves_measured_rate_across_format_changes() {
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        let (tx, _rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::unbounded_channel();
+        let token = gate.lock().unwrap().epoch;
+        {
+            let mut g = gate.lock().unwrap();
+            g.rate = rate::Rate::new(START_BPS, 2);
+        }
+        let sink = VideoSink {
+            frames: tx,
+            gate: gate.clone(),
+            status: status_tx,
+            token,
+            release: None,
+        };
+        // 4K60 HEVC 4:2:0 starts at the formula recommendation (75 Mbps), not hardcoded 45 Mbps.
+        assert!(sink.push(StreamPipelineEvent::Started {
+            stream_id: 0,
+            codec: deskpane_protocol::VideoCodec::Hevc,
+            tier: deskpane_media_win::EncoderTier::Nvenc,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        }));
+        {
+            let mut g = gate.lock().unwrap();
+            assert_eq!(g.rate.effective(), 75_000_000);
+            assert_eq!(g.rate.ceiling(), 160_000_000);
+
+            // Simulate congestion settling the measured link estimate at 20 Mbps.
+            g.rate.target = 20_000_000;
+            assert_eq!(g.rate.effective(), 20_000_000);
+
+            // Mid-stream FPS change (60 -> 120) must NOT raise the measured 20 Mbps target.
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: None,
+                max_fps: Some(120),
+                start_mbps: None,
+                office_chroma_444: false,
+            });
+            g.follow_fps(120);
+            assert_eq!(g.rate.effective(), 20_000_000);
+            assert_eq!(g.rate.ceiling(), 240_000_000);
+
+            // Switching Office 4:4:4 <-> Game must NOT raise the measured 20 Mbps target.
+            g.set_policy(VideoPolicy {
+                game: false,
+                max_mbps: None,
+                max_fps: Some(120),
+                start_mbps: None,
+                office_chroma_444: true,
+            });
+            assert_eq!(g.rate.effective(), 20_000_000);
+        }
+        // Chroma switch and codec fallback (HEVC -> H.264) must NOT raise 20 Mbps.
+        assert!(sink.push(StreamPipelineEvent::Chroma {
+            stream_id: 0,
+            chroma: VideoChroma::Yuv444,
+            reason: None,
+        }));
+        assert!(sink.push(StreamPipelineEvent::Started {
+            stream_id: 0,
+            codec: deskpane_protocol::VideoCodec::H264,
+            tier: deskpane_media_win::EncoderTier::Nvenc,
+            width: 3840,
+            height: 2160,
+            fps: 120,
+        }));
+        assert_eq!(gate.lock().unwrap().rate.effective(), 20_000_000);
+
+        // Simulate a fast link climbing to 160 Mbps: FPS, chroma, or codec changes
+        // must NOT drop it back down to the formula starting bitrate.
+        {
+            let mut g = gate.lock().unwrap();
+            g.rate.target = 160_000_000;
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: None,
+                max_fps: Some(60),
+                start_mbps: None,
+                office_chroma_444: false,
+            });
+            g.follow_fps(60);
+            assert_eq!(g.rate.effective(), 160_000_000);
+        }
+        assert!(sink.push(StreamPipelineEvent::Chroma {
+            stream_id: 0,
+            chroma: VideoChroma::Yuv420,
+            reason: None,
+        }));
+        assert!(sink.push(StreamPipelineEvent::Started {
+            stream_id: 0,
+            codec: deskpane_protocol::VideoCodec::Hevc,
+            tier: deskpane_media_win::EncoderTier::Nvenc,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        }));
+        assert_eq!(gate.lock().unwrap().rate.effective(), 160_000_000);
+
+        // An explicit user adjustment to start_mbps DOES apply immediately without capping.
+        {
+            let mut g = gate.lock().unwrap();
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: None,
+                max_fps: Some(60),
+                start_mbps: Some(100),
+                office_chroma_444: false,
+            });
+            assert_eq!(g.rate.effective(), 100_000_000);
+            g.rate.target = 140_000_000;
+            assert_eq!(g.rate.effective(), 140_000_000);
+
+            // Re-sending the same start_mbps alongside an FPS change keeps 140 Mbps.
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: None,
+                max_fps: Some(120),
+                start_mbps: Some(100),
+                office_chroma_444: false,
+            });
+            assert_eq!(g.rate.effective(), 140_000_000);
+
+            // Switching to a manual cap enforces that cap strictly.
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: Some(30),
+                max_fps: Some(120),
+                start_mbps: None,
+                office_chroma_444: false,
+            });
+            assert_eq!(g.rate.effective(), 30 * 950_000);
+
+            // Clearing the manual cap resumes without imposing a cap or resetting target.
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: None,
+                max_fps: Some(120),
+                start_mbps: None,
+                office_chroma_444: false,
+            });
+            assert_eq!(g.rate.effective(), 140_000_000);
+        }
+    }
+
+    #[test]
+    fn resolution_changes_preserve_the_measured_rate_within_the_codec_ceiling() {
+        let open = |measured: u32| {
+            let gate = Arc::new(Mutex::new(Gate::new(60)));
+            let (frames, frames_rx) = mpsc::channel(4);
+            let (status, status_rx) = mpsc::unbounded_channel();
+            let token = {
+                let mut g = gate.lock().unwrap();
+                g.rate = rate::Rate::new(START_BPS, 2);
+                g.epoch
+            };
+            let sink = VideoSink { frames, gate: gate.clone(), status, token, release: None };
+            let resize = move |width, height| {
+                let _open = (&frames_rx, &status_rx);
+                assert!(sink.push(StreamPipelineEvent::Started {
+                    stream_id: 0,
+                    codec: deskpane_protocol::VideoCodec::Hevc,
+                    tier: deskpane_media_win::EncoderTier::Nvenc,
+                    width,
+                    height,
+                    fps: 60,
+                }));
+                let g = sink.gate.lock().unwrap();
+                (g.rate.effective(), g.rate.ceiling())
+            };
+            assert_eq!(resize(1920, 1080).0, 20_000_000);
+            gate.lock().unwrap().rate.target = measured;
+            resize
+        };
+
+        // A narrow link keeps its estimate at every size, up and down.
+        let resize = open(12_000_000);
+        for (width, height) in [(3840, 2160), (2560, 1440), (1920, 1080), (3840, 2160)] {
+            assert_eq!(resize(width, height).0, 12_000_000, "{width}x{height}");
+        }
+
+        // A fast link only gives up what the smaller format cannot use. It never
+        // falls back to the starting value or jumps up to the one of a larger size.
+        let resize = open(45_000_000);
+        assert_eq!(resize(3840, 2160).0, 45_000_000);
+        let (rate, ceiling) = resize(1280, 720);
+        assert_eq!(rate, ceiling.min(45_000_000));
+        assert!(rate > 9_000_000, "started over at {rate}");
+        assert_eq!(resize(3840, 2160).0, rate);
     }
 }

@@ -185,6 +185,9 @@ public final class CaptureVideoSource: NSObject, VideoSource {
         deviceName: String,
         outputPixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     ) {
+        #if DESKPANE_ISOLATED_TESTS
+        fatalError("local device access in an isolated test")
+        #endif
         self.deviceId = deviceId
         self.deviceName = deviceName
         self.outputPixelFormat = outputPixelFormat
@@ -250,7 +253,13 @@ public final class CaptureVideoSource: NSObject, VideoSource {
     }
 
     /// Discovers connected video capture devices (prioritizing external UVC capture cards).
-    public static func listDevices(includeTestPattern: Bool = true) -> [VideoDeviceDescriptor] {
+    /// Both UI clients use the same opt-in for initial discovery, hot-plug and selection.
+    public static func listDevices(
+        includeTestPattern: Bool = CommandLine.arguments.contains("--test")
+    ) -> [VideoDeviceDescriptor] {
+        #if DESKPANE_ISOLATED_TESTS
+        fatalError("local device access in an isolated test")
+        #endif
         var deviceTypes: [AVCaptureDevice.DeviceType] = []
         if #available(macOS 14.0, *) {
             deviceTypes.append(.external)

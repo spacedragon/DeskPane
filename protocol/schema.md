@@ -3,7 +3,7 @@
 ## Transport & Framing
 
 - **Transport**: TCP + TLS 1.2/1.3 or one reliable bidirectional iroh QUIC stream per connection (ALPN `deskpane/control/1`). Both transports use the same frames.
-- **iroh identity**: The client verifies the ticket's EndpointId during QUIC establishment. For both `pair_request` and `hello`, the Host requires `client_id` to equal `iroh:` followed by the verified remote EndpointId in lowercase hex. TLS cannot use this namespace. Discovery and tickets convey no authorization. Pairing still requires a valid code and approval, and control requires the saved token for that identity.
+- **iroh identity**: The client verifies the ticket's EndpointId during QUIC establishment. For both `pair_request` and `hello`, the Host requires `client_id` to equal `iroh:` followed by the verified remote EndpointId in lowercase hex. TLS cannot use this namespace. Discovery and tickets convey no authorization. Pairing requires a valid one-time code or the separate nearby approval exchange. Earlier Hosts may also request approval after code entry. Control requires the saved token for that identity.
 - **TLS certificate verification**: Host presents a self-signed X.509 certificate. Client pins the SHA-256 fingerprint of the leaf certificate DER bytes (canonicalized as 64 lowercase hexadecimal characters).
 - **Framing**: Every message is framed as:
   - 4-byte unsigned big-endian integer `length` (byte length of payload).
@@ -50,7 +50,7 @@
   - `client_name`: string
   - `auth_token`: string
   - `capabilities`: `Capabilities` (`keyboard`, `mouse_absolute`, `mouse_relative`, `clipboard_text`, `terminal`, and the optional ones described in sections 2, 6 and 7)
-  - `session`: optional. Absent or `{ "kind": "desktop" }` starts the control session, `{ "kind": "terminal", ... }` an [independent terminal](#5-independent-terminal), `{ "kind": "snapshot" }` asks for one [frosted desktop preview](#11-desktop-snapshot).
+  - `session`: optional. Absent or `{ "kind": "desktop" }` starts the control session, `{ "kind": "terminal", ... }` an [independent terminal](#5-independent-terminal).
 - `welcome`: Host authenticates client and establishes a new session.
   - `session_id`: string
   - `host_id`: string
@@ -99,6 +99,19 @@
 
 ### 4. Bidirectional Plain-Text Clipboard
 
+#### Text control after a Host pause
+
+- A desktop client requesting `control_state`, keyboard, absolute mouse, text and live clipboard policy can offer `capabilities.text_control_epoch = 0` in `hello`. Only an accepting Host returns this optional u64 in `welcome.capabilities`. Zero means control is paused. A positive value identifies the current permission on this connection. Omit the field on other sessions.
+- After negotiation, a Host control withdrawal immediately invalidates the text grant. The Host sends `control_state` with `active: false`, `reason: "host_paused"` and `text_control_epoch: 0`. On resume it sends `active: true`, `reason: "ready"` and a new positive epoch. Every withdrawal counts even when several changes are queued. Repeated notices for the same permission keep its epoch. Never reuse an epoch on a connection. On exhaustion suspend text. Display layout pauses retain their existing rules and carry no epoch.
+- After applying that specific Welcome or control notice, a client that still controls a live picture includes its epoch in the active `control_state` it queues. A visible controller reconfirms immediately on resume. Otherwise it waits for a valid picture and user control. Never stamp an older queued declaration with the latest received value. The confirmation precedes new uploads on the same ordered stream, independent of the device switch, clipboard policy echo and image/file permissions. A dropped activation cannot start text.
+- The Host requires the matching active declaration before sending or applying text. Missing, zero, past or future values cannot start it. Repeating the current declaration does not restart synchronization. Only an existing controller can continue text through `awaiting_picture`. View-only mode and signal loss end that control. A clipboard-only change keeps the control epoch. Each new grant starts at a fresh baseline in both directions. Input, virtual displays, file offers and images use their own existing rules.
+- Without negotiation, omit the extension in control messages. An initially enabled connection keeps legacy behavior until control is withdrawn. On an initially paused connection or after withdrawal, updated peers disable text for the rest of that connection. Reconnect with control enabled to resume. An old peer can still transmit. Local rejection cannot prevent its transmission. Both peers need the extension for safe automatic recovery. Each side acts on withdrawal when it observes it. Bytes already submitted and writes already handed to the desktop cannot be recalled.
+
+#### Clipboard permission and updates
+
+- Desktop clients request live Host permission with `capabilities.clipboard_policy = 0` in `hello`. When negotiated, `welcome` returns this optional u64 with zero for blocked or a positive generation for allowed. Current Hosts always allow it. The switch of earlier Hosts applies to all devices. The existing `clipboard_enabled` reports effective sync and can be false even when this device prefers sync on.
+- Only peers that negotiated this field exchange `clipboard_policy` messages with `{ generation }`. The Host changes the generation on withdrawal, including a close and reopen observed together. The client discards queued copies, ends previous grants and echoes the generation on the same ordered stream before new copies. The Host rejects old echoes and accepts text after reopening only once it has the matching echo. A new grant starts with the current clipboard as its baseline. The generation never authorizes file or image metadata by itself.
+- A withdrawal takes effect at the client when its transport processes the notification. Bytes already sent cannot be recalled. An older Host cannot notify clients. An older client may keep sending after withdrawal. The updated Host suppresses text support for a blocked legacy connection and requires legacy peers to reconnect after withdrawal to resume text sync.
 - `clipboard_toggle`: Client notifies Host of per-device clipboard sync enable/disable.
   - `enabled`: bool
 - `clipboard_update`: Either side publishes newly copied plain text (UTF-8, `<= 65536` bytes, preserves Unicode & newlines).
@@ -139,7 +152,7 @@ Each terminal uses its own connection. It carries no media, does not count as a 
 
 Rules:
 
-- The Host checks the saved device token, the per-device terminal permission and the remote control switch on every `hello`, including resumes. It checks them again while connected when any of them changes, and ends the shell if one is withdrawn.
+- The Host checks the saved device token, the per-device terminal permission and the remote control switch on every `hello`, including resumes. Current Hosts give the terminal permission to every paired device, see [What Pairing Allows](../docs/pairing.md). Earlier ones can withhold it. It checks them again while connected when any of them changes, and ends the shell if one is withdrawn.
 - A shell belongs to the `client_id` that opened it. Resuming from another device reports `terminal_session_not_found`.
 - A shell has one connection. Resuming it replaces the previous one, which receives `terminal_closed`.
 - Input is written only while its connection owns the shell. Clients do not queue input while offline or send it again.
@@ -263,29 +276,27 @@ Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabili
 
 - **Independent File Transfer Session**: Uses its own authenticated connection (`hello.session = { "kind": "file_transfer", "root_hint": optional string }`) and never occupies the desktop control slot or requires video/audio streams.
   - `welcome.file_transfer`: `{ "session_id", "default_dir", "max_chunk_bytes", "max_concurrent_transfers", "supports_resume", "platform_separator" }`. Older Hosts omit `welcome.file_transfer` or respond with `session_busy`; clients treat both as unsupported and disconnect cleanly.
-  - **Permissions**: Paired devices default to `file_transfer_enabled = false`. The Host checks the device token, per-device file transfer permission, and remote control switch on open and whenever policy changes. Revocation immediately aborts active sessions and clears file clipboard offers.
+  - **Permissions**: Current Hosts set `file_transfer_enabled = true` for every paired device. Earlier ones default to `false`. The Host checks the device token, per-device file transfer permission, and remote control switch on open and whenever policy changes. Revocation immediately aborts active sessions and clears file clipboard offers.
   - **Directory browsing**: `file_transfer_list_dir` / `file_transfer_dir_listing`, `file_transfer_mkdir` / `file_transfer_mkdir_result`.
   - **Bidirectional transfer**: `file_transfer_start` (`direction`: `upload` | `download`, `conflict_policy`: `ask` [default] | `keep_both` | `skip` | `overwrite`, optional `resume_token`), `file_transfer_manifest`, `file_transfer_accept` (`action`: `write` | `resume` | `rename` | `skip` | `conflict_pending`, optional `resume_offset` + `resume_prefix_sha256`), `file_transfer_conflict_resolve`, `file_transfer_chunk` (bounded to `<= 48 KiB` raw bytes, with `chunk_sha256` and `file_sha256` on `eof`), `file_transfer_ack`, `file_transfer_cancel`, `file_transfer_complete`.
   - **Safety**: Relative paths use forward slashes, preserve full UTF-8 (including CJK/Chinese paths), and reject `..`, `.`, drive prefixes, control chars, and Windows reserved names. Symbolic links are never followed or overwritten. Destinations are never overwritten automatically unless explicitly resolved with `overwrite`.
 - **Authorized File Clipboard**:
+  - Updated desktop clients request `file_clipboard_state` instead of the legacy `file_clipboard` bit. Only a Host returning both capabilities can confirm sharing. Old Hosts ignore the request. Clients without a confirmation keep file clipboard off. Independent file sessions still use the existing capabilities.
+  - The Host sends `file_clipboard_state` with `{ revision, enabled }` after each control or clipboard toggle and when effective permission changes. Revision counts client `control_state` and `clipboard_toggle` frames on this desktop stream. A client invalidates its grant on either local request and accepts only the current revision while controlling. A dropped request prevents confirmation until reconnect. Each grant starts a new clipboard baseline, including after a relay generation change.
+  - A remote withdrawal takes effect at the sender when processed. Frames already in transit can arrive later. The Host independently checks incoming offers and fetches.
   - `file_clipboard_update` / `file_clipboard_ack` carry item metadata (`update_id`, `item_id`, name, `is_dir`, `size_bytes`) without exposing raw Host paths. Plain-text `clipboard_update` continues unchanged.
   - Only exchanged when both `clipboard_enabled` and `file_transfer_enabled` (plus `control_enabled` and ordinary desktop state) hold.
   - `file_clipboard_fetch` pulls offered clipboard items over an authorized `file_transfer` session.
+- **Image Clipboard** (optional capability `clipboard_image`, absent means `false`):
+  - Needs clipboard permission and control, but not file transfer permission. It is negotiated separately from `clipboard_text`. Neither side sends any message below before both have announced the capability.
+  - `clipboard_image_state` with `{ revision, enabled }` works like `file_clipboard_state` and uses the same revision.
+  - `clipboard_image_offer` announces a copy: `update_id`, `source_device_id`, `host_seq` (set by the Host, from the same sequence as `clipboard_update`), `width`, `height`, `size_bytes`, `sha256`. The control stream never carries pixels.
+  - `clipboard_image_ack` answers with `update_id`, `host_seq`, `stage` and an optional `reason`. The Host sends `accepted` when it expects the upload. Either side sends `applied` once the image is on its clipboard, or `rejected`.
+  - Each image uses its own authenticated connection at `FILE_STREAM_PRIORITY`: `hello.session = { "kind": "clipboard_image", "update_id", "direction": "upload" | "download" }`, seen from the client. After `welcome` the sender writes exactly `size_bytes` bytes of PNG. The Host only accepts an `update_id` that the running desktop session of the same client registered.
+  - Limits: 32 MiB encoded, 33,177,600 pixels, 16,384 pixels per side.
+  - A newer copy of any kind, lost control, withdrawn permission or a disconnect cancels an image that is still under way.
+  - Images also need the negotiated `clipboard_policy`. Without it the Host does not offer the capability. `clipboard_policy` precedes the `clipboard_image_state` that belongs to it. A new generation ends every image offered, confirmed or in transfer under the previous one, and nothing is sent again. The Host answers `not_allowed` to an offer that arrives before the client has echoed the present generation.
 - **Traffic Priority & Dynamic Pacing**:
   - QUIC stream priority order: `CONTROL_STREAM_PRIORITY (10) > VIDEO_KEYFRAME_STREAM_PRIORITY (5) > VIDEO_STREAM_PRIORITY (0) > FILE_STREAM_PRIORITY (-10)`.
   - Outbound control queue priority order: `Control` (including `file_transfer_cancel`) > `Input` > `Clipboard` > `FileTransfer`.
   - Bulk file transfer chunks stay strictly bounded (`8..=48 KiB`) and dynamically reduce chunk size and send rate (with AIMD recovery) whenever active video queueing delay rises or a keyframe (IDR) is in flight. Cancelling a transfer or dropping a file-transfer connection does not affect desktop control, video, audio, terminals, or other transfers.
-
-### 11. Desktop Snapshot
-
-`hello.session = { "kind": "snapshot" }` asks for one frosted preview of the desktop that a session would show first. There is no `welcome`. The Host answers with one message and ends the connection:
-
-- `desktop_snapshot`: `{ "preview" }`, a `FrostedPreview` string: `frost1:` and 240 bytes in Base64, 16 × 10 blurred color blocks. The Host blurs the picture before sending. This request has no other format to offer.
-- `error` with
-  - `snapshot_already_sent`: this device already has the preview of this online period and may go on showing it. The Host has just checked the pairing and that the desktop is neither locked nor masked.
-  - `snapshot_unavailable`: locked, sign-in or elevation screen, protected window, unknown state, any of these or a pause since the last preview, blank screen, no display, or another device was served in the last 10 seconds.
-  - `session_busy` (somebody has the desktop open), `control_disabled` (paused), `unsupported` or `unauthorized`.
-
-A client may show a preview only while the Host keeps answering `snapshot_already_sent`. Any other answer, a Host that is offline, or 90 seconds without an answer ends it for good. Clients keep it in memory only.
-
-The request needs the token of a paired device and works over QUIC and TLS. It takes no control slot, starts no video or audio, injects no input and wakes no display. The permission and the state of the desktop are checked before and after the capture. A pairing gets one preview per online period of the Host, which starts with the Host, after sleep, or when a lost network is back. The Host alone decides this. A device that was offline itself cannot be told from one that only asks again, so it is refused. Every preview is recorded, and announced to the local user on Windows. Hosts without this feature reject the unknown `kind` with `invalid_message`. Clients then stop asking.

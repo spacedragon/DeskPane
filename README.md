@@ -1,6 +1,6 @@
 # DeskPane
 
-DeskPane brings another computer's display into a native macOS desktop window with low-latency keyboard/mouse control and bidirectional plain-text clipboard sync.
+DeskPane shows another computer's desktop in a window on macOS, Windows or [Linux](docs/linux-client.md). You can control it with the keyboard and mouse and sync text and [images](docs/windows-client.md#image-clipboard) in both directions with a Windows Host running as an app or as the installed service. On a [Linux Host](docs/linux-host.md), desktop sharing is available in the app on KDE Wayland. Experimental text and PNG sync requires the command-line Host.
 
 First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swift / AppKit / AVFoundation)** with HDMI UVC capture video (up to 4K60 8-bit NV12) and TCP + TLS IP control over LAN or Tailscale. See [protocol/schema.md](protocol/schema.md) for the wire protocol.
 
@@ -10,11 +10,12 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - [Glossary](CONTEXT.md) and architecture decisions — [graphical input control](docs/adr/0001-concurrent-host-sessions.md), [one connection per session](docs/adr/0002-connection-per-session.md)
 - [Windows unified client](docs/windows-client.md) — One application controls other devices and manages control of this computer: run modes, privilege boundaries, building and verification
 - [Releasing](docs/releasing.md) — Cut a release candidate or a final release
-- [Independent terminal](docs/terminal.md) — Open the command line of a paired Windows computer from the Mac: permission, usage, reconnecting and security boundaries
+- [What pairing allows](docs/pairing.md) — A paired device can view and control the computer, including its files and terminal
+- [Independent terminal](docs/terminal.md) — Open the command line of a paired Windows computer from the Mac: usage, reconnecting and security boundaries
 - `protocol/` — Versioned v1 wire protocol specification (`schema.md`) and shared cross-language golden test vectors (`test-vectors/v1-messages.json`)
 - `host/` — Rust workspace:
   - `crates/deskpane-protocol` — Wire messages, 4-byte length-prefixed framing, multi-monitor virtual desktop coordinate mapping, bounded prioritized outbound queue
-  - `crates/deskpane-host` — Host core and Windows user-session helper (TLS self-signed identity & SHA-256 fingerprint, one-time pairing & approval, device revocation, heartbeat & stuck-key release ledger, independent terminals, bidirectional clipboard coordinator, Win32 `SendInput` / `EnumDisplayMonitors` / `WM_CLIPBOARDUPDATE` backend + mock backend for cross-platform tests). Linux supports headless independent terminals and experimental opt-in KDE Wayland sharing. See [Linux Host](docs/linux-host.md).
+  - `crates/deskpane-host` — Host core and Windows user-session helper (TLS self-signed identity & SHA-256 fingerprint, one-time codes and nearby approval, device revocation, heartbeat & stuck-key release ledger, independent terminals, bidirectional clipboard coordinator, Win32 `SendInput` / `EnumDisplayMonitors` / `WM_CLIPBOARDUPDATE` backend + mock backend for cross-platform tests). Linux supports headless independent terminals and experimental opt-in KDE Wayland sharing. See [Linux Host](docs/linux-host.md).
 - `client-macos/` — Swift Package (`macOS 13+`):
   - `DeskPaneCore` — Protocol codec, `VideoSource` abstraction, AVFoundation UVC capture source (4K60 NV12 + hot-plug), synthetic NV12 test pattern source, viewport letterbox layout, `InputSessionController` (`⌘C`/`⌘V` mapping + focus/signal gating), `ClipboardSyncManager` (`NSPasteboard.changeCount` + echo suppression + sync-before-paste), and Network.framework TLS fingerprint-pinned `HostConnection`
   - `DeskPaneApp` — Native AppKit preview window (`AVSampleBufferDisplayLayer` zero-copy NV12 rendering, separate video/Host status indicators, pairing sheet, device & display pickers)
@@ -31,15 +32,23 @@ The desktop app supports English, Simplified Chinese and Traditional Chinese. It
 
 Each paired device shows **Connected**, **Online** (it answers, but you are not connected), **Not found** or **Unknown**. DeskPane checks while its main window is visible, without opening a session. Unpaired DeskPane Hosts on the same LAN appear under **Nearby, not paired**. macOS asks for local network access when DeskPane starts, because the search now begins there instead of in the pairing sheet.
 
+### Clipboard sync with several session windows
+
+Only one session syncs the local clipboard at a time. Switching to a view-only window or one with sync turned off leaves the current session syncing in the background. New copies can still go to that session's Host. Earlier windows waiting for access cannot take over. If the front window gains control and permission to sync, it starts with the next copy.
+
+When you switch to another window with control and sync enabled, DeskPane retries automatically up to twice if the switch times out. After a long delay, press a key or click in the remote desktop to retry. Copies made while access was unavailable are skipped. Older clients share the same ownership records but only announce a window switch when they request access. Update all clients on this computer for consistent ordering when switching windows quickly.
+
 ### Desktop previews and connection details
 
-Network video starts when you open a desktop and ends when you leave it. The device page never plays it a second time. It shows a preview instead: 16 × 10 blurred blocks of color, dimmed and labeled **Preview** with its time. The Host blurs the picture before it sends anything, so no text or sharp picture leaves it for the page.
+Network video starts when you open a desktop and ends when you leave it. Looking at the device page never opens a connection.
 
-An up-to-date Windows Host sends one preview each time it comes online: when it starts, wakes from sleep, or gets back to a network after losing it. Another address, or a user who signs in or out, does not count. If only the client was offline or was started again, there is no new preview until the Host itself comes back online. Older Hosts and Linux Hosts, which ask for local consent, send none, and the page shows a placeholder. While a desktop is open, the page keeps this preview as it is. If there is none, it shows the blurred preview that the session brings.
+While a network desktop is open, its device page can show a blurred preview. The Host shrinks the desktop to 16 × 10 averaged cells and blurs them before sending. Ordinary text and icons are averaged away, but the rough layout, large shapes and colors remain visible. The session window still shows the normal picture. A local capture card also appears on the device page. That picture stays on this computer and is dimmed, not blurred.
 
-DeskPane keeps a preview in memory only, never in a file. About twice a minute it asks the Host whether the preview may still be shown, which brings no new picture. The preview is dropped for good when the Host is locked, shows an elevation prompt or a protected window, is paused or offline, no longer accepts this device, or cannot tell, and after 90 seconds without an answer. An unlock does not bring it back. A lock is therefore noticed within about half a minute. Pictures that earlier versions saved in `last_pictures` are deleted. **Settings → Privacy** turns previews off.
+Previews need an updated client and an updated Windows Host. Linux Hosts do not send them. The Host withholds the preview when remote access is off, the pairing is no longer valid, or its checks do not confirm an unlocked desktop without protected content. The preview can also disappear while the desktop is still, because each sample expires after 3 seconds.
 
-A Host tells its user about every preview it sends: Windows shows a short notice at the top of the screen with the name and ID of the device. The notice takes no focus and is not part of any preview. The Host also adds a line with the time and the device ID to `snapshots.log` in its data folder (for the installed service `state` in the installation folder, readable by administrators only), and sends nothing if it cannot.
+The client keeps previews in memory only and shows none after the session. Earlier versions saved one clear picture per device in `last_pictures` in the client's data folder (`~/.deskpane`, on Windows `%LOCALAPPDATA%\DeskPane\Client`). The updated client no longer reads or writes pictures there and deletes the old ones at startup. If a file is locked, it stays on disk while DeskPane retries every 10 seconds and on quitting. Clients that have not been updated can keep their saved pictures and still show the clear picture on the device page.
+
+**Settings → Privacy → Show blurred desktop previews** is on by default. Turning it off hides the preview immediately. Turning it on takes effect with the next connection. It does not change the session window or local capture cards.
 
 Click the signal icon in a session to inspect round-trip time, video rates and, where available, the client's QUIC send losses since the last probe. A still desktop or a picture being repaired does not lower the connection rating. Press Esc to close the details.
 
@@ -71,7 +80,7 @@ cargo check --target x86_64-pc-windows-msvc
 
 Run `./deskpane` on a desktop or `./deskpane --host capabilities` without one. The packaged `deskpane-host` link selects the same Host CLI. See the [Linux client guide](docs/linux-client.md) for Wayland, X11, video, audio and input.
 
-The Linux Host runs as an ordinary user and supports headless independent terminals with per-device grants, pairing, TLS, iroh, discovery and reconnect. Experimental KDE Wayland sharing requires a locally selected paired iroh device and portal consent. Audio and input are separate opt-ins. Only synthetic media and a private test portal have been verified. See [Linux Host](docs/linux-host.md) for the build, loopback tests, and SteamOS Desktop Mode limits.
+The Linux Host runs as an ordinary user and supports headless independent terminals, pairing, TLS, iroh, discovery and reconnect. On KDE Plasma (Wayland), open **Remote access → System sharing** in `./deskpane` and click **Set up** once for this computer so paired devices can view and control the desktop without repeated prompts (audio and clipboard sync are not yet enabled in app mode; CLI opt-ins remain available). See [Linux Host](docs/linux-host.md) for the build, loopback tests, and SteamOS Desktop Mode limits.
 
 ```bash
 cd host
@@ -86,20 +95,22 @@ cd host
 cargo run -p deskpane-host -- serve --listen 0.0.0.0:39450 --open-pairing
 ```
 
-Interactive console commands while serving:
-`ticket` | `pair` | `approve` | `deny` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `terminal allow|deny <id>` | `quit`
+Starting the Host without a subcommand behaves like `serve`. To issue a code, type `pair` in the console or pass `serve --open-pairing` explicitly. Keep console output private.
+
+Interactive console commands while serving
+`ticket` | `pair` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
 
 #### GPUI pairing over iroh or TLS
 
 The Windows Host also runs an iroh listener by default. In DeskPane, click **+** to add a Host. Choose **Discover** (自动发现) to select a nearby Host and compare its EndpointId with the Host console, **Connection code** (连接码) to paste an `endpoint…` string received through a trusted channel, or **Manual IP** (手动 IP) to use the existing TLS address, port and optional certificate pin. On macOS, allow local network access for discovery.
 
-For managed Windows Hosts on a directly connected private IPv4 LAN, selecting a discovered Host sends a pairing request. Compare the two groups of four hex digits on both devices. Only approve on Windows if they match and you intend to trust this device for remote control across users, including login and elevated desktops. The request expires after 30 seconds. Relay routes are excluded from this flow.
+For Windows and Linux Hosts running the app on a directly connected private IPv4 LAN, selecting a nearby Host sends a pairing request. Compare both groups of digits on the two screens and approve on the Host only if they match. The request expires after 30 seconds and can stay open across a brief network change. If the connection breaks, compare the new digits when you try again. With the Windows service, approval requires an administrator and grants access across users, including login and elevated desktops where Windows permits it.
 
-For manual addresses and tickets, run `pair` on the Host, enter the six digits on the Mac and approve the request on the Host. The code is consumed on a match, even if approval is denied. Five wrong attempts close the window. Reopen it with `pair`. Existing TLS pairings stay valid and have separate device entries from iroh pairings.
+For manual addresses and tickets, run `pair` on the Host and enter the six digits on the client. No further approval is needed on updated Hosts. Prefer a trusted ticket or a pinned certificate. See [Pairing](docs/pairing.md) for the five-minute limit, security and older Hosts.
 
 Run `ticket` for fresh routes. Copy just the `ticket` value, never the ready JSON containing the pairing code. The ticket includes the public EndpointId and network addresses, which can reveal LAN addresses. For remote access check that `relay_url` is populated. The Host may still be joining a relay when it first prints the banner. The default QUIC UDP port follows the TCP listen port (normally 39450). An explicit `bind_port` in the Host configuration overrides it. Zero selects an ephemeral port. A conflict on the fixed UDP port also falls back to an ephemeral port. Permit UDP traffic on the intended private network.
 
-**Discovery and reconnect.** Both ends use `_deskpane-v2._udp` DNS-SD on available IPv4 and IPv6 interfaces. They also support the original `_deskpane._udp` announcements. Only IP hints are accepted from multicast. Automatic announcements exclude the 198.18.0.0/15 benchmark range used by some proxies. Manual routes and trusted VPN addresses remain usable.
+**Discovery and reconnect.** Both ends use `_deskpane-v2._udp` DNS-SD on available IPv4 and IPv6 interfaces. They also support the original `_deskpane._udp` announcements. Only IP hints are accepted from multicast. Automatic announcements exclude recognized tunnels and the 198.18.0.0/15 benchmark range used by some proxies. Manual routes and trusted VPN addresses remain usable.
 
 Entering the desktop starts one connection for the paired identity. It tries the saved addresses and known relays while LAN discovery runs. QUIC prefers direct paths. Closing the session cancels the dial. Successful authentication refreshes the saved routes using the working direct address and, with upgraded Hosts, an optional Ticket in `Welcome`. This can add a relay for later remote use. If the saved Ticket lacks a relay and the Host is unreachable on all other paths, obtain a current Ticket through a trusted channel. The client never guesses a relay from the public pool.
 
@@ -176,7 +187,10 @@ open dist/legacy/DeskPane.app
 Terminal 1 (start Rust Host in mock desktop mode on localhost):
 ```bash
 cd host
-cargo run -p deskpane-host -- --mock-desktop serve --listen 127.0.0.1:39450 --open-pairing --pairing-code 482913 --auto-approve-pairing --print-ready-json
+STATE="$(mktemp -d)" || exit 1
+printf '%s\n' '{"enabled":false}' > "$STATE/iroh.json" || exit 1
+cargo run -p deskpane-host -- --state-dir "$STATE" --mock-desktop serve \
+  --listen 127.0.0.1:39450 --pairing-code 482913 --print-ready-json
 ```
 
 Terminal 2 (pair, connect over TLS with SHA-256 certificate pinning, test ping/input/release/clipboard):

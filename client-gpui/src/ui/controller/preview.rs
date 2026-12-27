@@ -23,6 +23,16 @@ impl Preview {
     pub(super) fn show(&mut self, field: FrostedPreview, session: u64) {
         self.shown = Some((session, crate::model::last_picture::render(&field)));
     }
+
+    /// Returns whether an image was dropped. The device page must then be drawn
+    /// again at once, for privacy and because it can no longer use the image.
+    fn drop_retired(&mut self, cx: &mut App) -> bool {
+        let Some(image) = self.retired.take() else {
+            return false;
+        };
+        cx.drop_image(image, None);
+        true
+    }
 }
 
 impl AppController {
@@ -31,12 +41,14 @@ impl AppController {
     }
 
     pub(in crate::ui) fn set_keeps_last_picture(&mut self, keep: bool) -> std::io::Result<()> {
+        let read = self.prepare_preferences();
         if !keep {
             // Hide immediately even if the preference cannot be persisted.
             self.preview.clear();
             self.desktop_access.frosted_preview = false;
             self.prefs.skip_last_picture = true;
         }
+        read?;
         self.prefs_store
             .update(&mut self.prefs, |prefs| prefs.skip_last_picture = !keep)
     }
@@ -46,6 +58,7 @@ impl AppController {
             && self.desktop_access.available
             && self.desktop_access.frosted_preview
             && self.host_control_enabled
+            && self.input_controller.video_signal_active
             && !self.input_controller.display_paused
             && self.is_session_open()
             && self.host_client.is_current_session(session)
@@ -57,7 +70,8 @@ impl AppController {
             && self.stream.permits_preview()
     }
 
-    pub(super) fn prune_preview(&mut self, cx: &mut App) {
+    #[must_use]
+    pub(super) fn prune_preview(&mut self, cx: &mut App) -> bool {
         if self
             .preview
             .shown
@@ -66,9 +80,7 @@ impl AppController {
         {
             self.preview.clear();
         }
-        if let Some(image) = self.preview.retired.take() {
-            cx.drop_image(image, None);
-        }
+        self.preview.drop_retired(cx)
     }
 
     pub(in crate::ui) fn remote_preview(&self) -> Option<Arc<RenderImage>> {
@@ -104,6 +116,22 @@ fn local_source(router: &VideoSourceRouter, sequence: u64) -> bool {
 mod tests {
     use super::*;
     use crate::model::state::VideoSourcePreference;
+
+    #[test]
+    fn a_withdrawn_preview_asks_for_one_immediate_draw() {
+        let mut app = gpui_kit::TestAppContext::single();
+        let mut preview = Preview::default();
+        app.update(|cx| {
+            preview.clear();
+            assert!(!preview.drop_retired(cx));
+            let image = RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]);
+            preview.shown = Some((1, Arc::new(image)));
+            assert!(!preview.drop_retired(cx));
+            preview.clear();
+            assert!(preview.drop_retired(cx));
+            assert!(!preview.drop_retired(cx));
+        });
+    }
 
     #[test]
     fn late_network_frames_never_become_local_previews() {

@@ -5,26 +5,102 @@ use std::time::Duration;
 
 /// Refresh rate to assume when the platform does not report one.
 pub const DEFAULT_HZ: u32 = 60;
+/// Minimum allowed custom frame rate cap.
+pub const CUSTOM_MIN_FPS: u16 = 15;
+/// Maximum allowed custom frame rate cap.
+pub const CUSTOM_MAX_FPS: u16 = 480;
 
-/// A multiple of the refresh rate of the display the session window is on.
+/// Legacy `frameRates` values understood by v0.2.3-rc.5 and earlier.
+///
+/// Older clients deserialize `ClientPrefsData::frame_rates` strictly and reset
+/// all client preferences on any unknown variant, so newer variants (`Half`,
+/// `Custom`) must never be written into `frameRates`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FrameRate {
+pub enum LegacyFrameRate {
     #[default]
     Auto,
     Higher,
     Double,
 }
 
+/// Frame rate cap for a Host: a multiple of the session display refresh rate,
+/// or a fixed custom cap in `CUSTOM_MIN_FPS..=CUSTOM_MAX_FPS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameRate {
+    Half,
+    #[default]
+    Auto,
+    Higher,
+    Double,
+    Custom(u16),
+}
+
+impl From<LegacyFrameRate> for FrameRate {
+    fn from(value: LegacyFrameRate) -> Self {
+        match value {
+            LegacyFrameRate::Auto => Self::Auto,
+            LegacyFrameRate::Higher => Self::Higher,
+            LegacyFrameRate::Double => Self::Double,
+        }
+    }
+}
+
 impl FrameRate {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Higher, Self::Double];
+    pub const MULTIPLIERS: [Self; 4] = [Self::Half, Self::Auto, Self::Higher, Self::Double];
+
+    /// Normalizes any out-of-range custom value loaded from disk.
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Custom(fps) => Self::Custom(fps.clamp(CUSTOM_MIN_FPS, CUSTOM_MAX_FPS)),
+            other => other,
+        }
+    }
+
+    /// Parses and validates user text for the custom frame rate input.
+    pub fn parse_custom(raw: &str) -> Option<u16> {
+        let trimmed = raw.trim();
+        if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        trimmed
+            .parse::<u16>()
+            .ok()
+            .filter(|value| (CUSTOM_MIN_FPS..=CUSTOM_MAX_FPS).contains(value))
+    }
+
+    pub fn is_custom(self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+
+    pub fn custom_value(self) -> Option<u16> {
+        match self {
+            Self::Custom(fps) => Some(fps.clamp(CUSTOM_MIN_FPS, CUSTOM_MAX_FPS)),
+            _ => None,
+        }
+    }
+
+    /// Legacy representation safe for v0.2.3-rc.5 `frameRates`, or `None` when
+    /// this setting can only live in the newer `frameRateCaps` field.
+    pub fn to_legacy(self) -> Option<LegacyFrameRate> {
+        match self {
+            Self::Auto => Some(LegacyFrameRate::Auto),
+            Self::Higher => Some(LegacyFrameRate::Higher),
+            Self::Double => Some(LegacyFrameRate::Double),
+            Self::Half | Self::Custom(_) => None,
+        }
+    }
 
     /// Frames per second on a display with this refresh rate.
     pub fn on(self, hz: u32) -> u32 {
         match self {
+            // 0.5x rounds half up (e.g. 75 Hz -> 38, 165 Hz -> 83).
+            Self::Half => hz.div_ceil(2).max(u32::from(CUSTOM_MIN_FPS)),
             Self::Auto => hz,
             Self::Higher => (hz * 3).div_ceil(2),
             Self::Double => hz * 2,
+            Self::Custom(fps) => u32::from(fps.clamp(CUSTOM_MIN_FPS, CUSTOM_MAX_FPS)),
         }
     }
 }
@@ -43,11 +119,17 @@ pub struct HostLimits {
     pub max_mbps: u16,
     /// Present if the Host can change the rate of a running stream.
     pub max_fps: Option<u16>,
+    /// True if the Host accepts `VideoPolicy::start_mbps` as an Auto-mode start hint.
+    pub start_mbps: bool,
 }
 
 impl Default for HostLimits {
     fn default() -> Self {
-        Self { max_mbps: VideoPolicy::LEGACY_MAX, max_fps: None }
+        Self {
+            max_mbps: VideoPolicy::LEGACY_MAX,
+            max_fps: None,
+            start_mbps: false,
+        }
     }
 }
 
@@ -58,6 +140,7 @@ impl From<&Capabilities> for HostLimits {
                 .video_max_mbps
                 .map_or(VideoPolicy::LEGACY_MAX, |n| n.clamp(VideoPolicy::MIN, VideoPolicy::MAX)),
             max_fps: caps.video_max_fps,
+            start_mbps: caps.video_start_mbps,
         }
     }
 }
@@ -71,11 +154,30 @@ impl HostLimits {
     /// An older Host ends the session on a limit it does not know, and would
     /// never confirm a policy with a frame rate.
     pub fn policy(self, game: bool, max_mbps: Option<u16>, fps: u32) -> VideoPolicy {
+        self.policy_with_start(game, max_mbps, None, fps)
+    }
+
+    /// Builds a `VideoPolicy` including an optional Auto-mode starting bitrate hint
+    /// when `max_mbps` is `None` and the Host supports `video_start_mbps`.
+    pub fn policy_with_start(
+        self,
+        game: bool,
+        max_mbps: Option<u16>,
+        start_mbps: Option<u16>,
+        fps: u32,
+    ) -> VideoPolicy {
+        let clamped_max = max_mbps.map(|n| n.clamp(VideoPolicy::MIN, self.max_mbps));
+        let clamped_start = if clamped_max.is_none() && self.start_mbps {
+            start_mbps.map(|n| n.clamp(VideoPolicy::MIN, self.max_mbps))
+        } else {
+            None
+        };
         VideoPolicy {
             game,
-            max_mbps: max_mbps.map(|n| n.clamp(VideoPolicy::MIN, self.max_mbps)),
+            max_mbps: clamped_max,
             max_fps: self.max_fps.map(|_| self.start_fps(fps) as u16),
             office_chroma_444: false,
+            start_mbps: clamped_start,
         }
     }
 
@@ -146,11 +248,26 @@ mod tests {
 
     #[test]
     fn choices_follow_the_display() {
-        let on = |hz| FrameRate::ALL.map(|r| r.on(hz));
-        assert_eq!(on(60), [60, 90, 120]);
-        assert_eq!(on(120), [120, 180, 240]);
-        assert_eq!(on(144), [144, 216, 288]);
-        assert_eq!(on(165), [165, 248, 330]);
+        let on = |hz| FrameRate::MULTIPLIERS.map(|r| r.on(hz));
+        for hz in 24..=29 {
+            assert_eq!(on(hz)[0], 15);
+        }
+        assert_eq!(on(90), [45, 90, 135, 180]);
+        assert_eq!(on(60), [30, 60, 90, 120]);
+        assert_eq!(on(75), [38, 75, 113, 150]);
+        assert_eq!(on(120), [60, 120, 180, 240]);
+        assert_eq!(on(144), [72, 144, 216, 288]);
+        assert_eq!(on(165), [83, 165, 248, 330]);
+        // Custom value stays fixed regardless of which display the window moves to.
+        for hz in [24, 60, 75, 90, 120, 144, 165, 240] {
+            assert_eq!(FrameRate::Custom(75).on(hz), 75);
+        }
+        assert_eq!(FrameRate::parse_custom("15"), Some(15));
+        assert_eq!(FrameRate::parse_custom(" 75 "), Some(75));
+        assert_eq!(FrameRate::parse_custom("480"), Some(480));
+        for bad in ["", " ", "0", "14", "481", "9999", "-30", "60.5", "abc"] {
+            assert!(FrameRate::parse_custom(bad).is_none(), "{bad:?}");
+        }
         for (interval, hz) in [
             (Some(Duration::from_nanos(16_666_666)), 60),
             (Some(Duration::from_secs_f64(1. / 59.94)), 60),

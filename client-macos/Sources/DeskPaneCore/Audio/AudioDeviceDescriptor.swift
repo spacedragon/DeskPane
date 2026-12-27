@@ -132,7 +132,11 @@ public extension AudioDeviceProviding {
 
 /// CoreAudio HAL enumerator for macOS input and output devices.
 public final class CoreAudioDeviceEnumerator: AudioDeviceProviding {
-    public init() {}
+    public init() {
+        #if DESKPANE_ISOLATED_TESTS
+        fatalError("local device access in an isolated test")
+        #endif
+    }
 
     public func allDevices() -> [AudioDeviceDescriptor] {
         var address = AudioObjectPropertyAddress(

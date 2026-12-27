@@ -3,17 +3,96 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use async_channel::Receiver;
-use deskpane_protocol::VideoCodec;
+use deskpane_host::clipboard_image::{ClipboardImage, EncodedImage, ImageError};
+use deskpane_protocol::{CLIPBOARD_IMAGE_MAX_PIXELS, CLIPBOARD_IMAGE_MAX_SIDE, VideoCodec};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
 
 use super::*;
+#[cfg(not(test))]
 use crate::model::input::map_mac_keycode;
 
 pub type PixelBuffer = CFRetained<CVPixelBuffer>;
+
+/// An image in the form that the local clipboard takes.
+pub type PreparedImage = EncodedImage;
+
+/// Memory that Swift allocated for this side.
+struct OwnedBytes(std::ptr::NonNull<u8>, usize);
+
+unsafe impl Send for OwnedBytes {}
+
+impl OwnedBytes {
+    /// # Safety
+    /// `start` is null or holds `length` bytes for `dp_mac_free_bytes`.
+    unsafe fn new(start: *mut u8, length: usize) -> Option<Self> {
+        std::ptr::NonNull::new(start).map(|start| Self(start, length))
+    }
+}
+
+impl std::ops::Deref for OwnedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr(), self.1) }
+    }
+}
+
+impl Drop for OwnedBytes {
+    fn drop(&mut self) {
+        unsafe { dp_mac_free_bytes(self.0.as_ptr()) };
+    }
+}
+
+/// What `dp_mac_clipboard_read_text` and `dp_mac_clipboard_read_image` found.
+enum Read {
+    Nothing,
+    Unreadable,
+    TooLarge,
+    Bytes(OwnedBytes),
+}
+
+impl Read {
+    fn with(read: unsafe extern "C" fn(*mut isize) -> *mut u8) -> Self {
+        let mut length = 0;
+        // SAFETY: The result is null or holds as many bytes as `length` says.
+        match (unsafe { OwnedBytes::new(read(&mut length), length.max(0) as usize) }, length) {
+            (Some(bytes), 0..) => Self::Bytes(bytes),
+            (None, 0) => Self::Nothing,
+            (None, -2) => Self::TooLarge,
+            _ => Self::Unreadable,
+        }
+    }
+}
+
+/// Slow, so call it on a worker.
+fn decode_image(bytes: &[u8]) -> Result<ClipboardImage, ImageError> {
+    // macOS shows the readable part of a damaged PNG as if it were all of it.
+    if bytes.starts_with(b"\x89PNG") {
+        ClipboardImage::from_png(bytes)?;
+    }
+    let (mut width, mut height, mut pixels) = (0, 0, std::ptr::null_mut());
+    let result = unsafe {
+        dp_mac_decode_image(
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            CLIPBOARD_IMAGE_MAX_SIDE,
+            CLIPBOARD_IMAGE_MAX_PIXELS,
+            &mut width,
+            &mut height,
+            &mut pixels,
+        )
+    };
+    let size = width as usize * height as usize * 4;
+    match (result, unsafe { OwnedBytes::new(pixels, size) }) {
+        (0, Some(pixels)) => ClipboardImage::new(width, height, pixels.to_vec()),
+        (1, _) => Err(ImageError::TooLarge),
+        _ => Err(ImageError::Invalid("macOS cannot read the copied image".into())),
+    }
+}
 
 /// Thread-safe retained `CVPixelBuffer` wrapper (CFRetain/CFRelease are thread-safe).
 pub struct SendablePixelBuffer(pub PixelBuffer);
@@ -47,6 +126,7 @@ type DPFrameCallback = extern "C" fn(
 type DPEventCallback =
     extern "C" fn(user_data: *mut c_void, event_kind: i32, payload_cstr: *const c_char);
 
+#[cfg(not(test))]
 type DPKeyEventCallback = extern "C" fn(
     user_data: *mut c_void,
     key_code: u16,
@@ -57,10 +137,16 @@ type DPKeyEventCallback = extern "C" fn(
 
 unsafe extern "C" {
     fn dp_mac_free_string(ptr: *mut c_char);
+    #[cfg(not(test))]
     fn dp_mac_create(
         frame_cb: DPFrameCallback,
         event_cb: Option<DPEventCallback>,
         key_cb: Option<DPKeyEventCallback>,
+        user_data: *mut c_void,
+    ) -> *mut c_void;
+    fn dp_mac_create_decoder(
+        frame_cb: DPFrameCallback,
+        event_cb: Option<DPEventCallback>,
         user_data: *mut c_void,
     ) -> *mut c_void;
     fn dp_mac_destroy(handle: *mut c_void);
@@ -121,6 +207,7 @@ unsafe extern "C" {
         f64_out: *mut f64,
     ) -> i32;
     fn dp_mac_mach_now_ns() -> u64;
+    #[cfg(not(deskpane_isolated_tests))]
     fn dp_mac_supports_hevc_444_decode() -> u8;
     fn dp_mac_audio_set_muted(handle: *mut c_void, muted: u8);
     fn dp_mac_audio_toggle_muted(handle: *mut c_void);
@@ -137,11 +224,26 @@ unsafe extern "C" {
     fn dp_mac_set_cursor_hidden(handle: *mut c_void, hidden: u8);
     fn dp_mac_set_key_capture(handle: *mut c_void, active: u8, forward_system_shortcuts: u8);
 
+    #[cfg(deskpane_isolated_tests)]
+    fn dp_mac_test_guard() -> u8;
+    fn dp_mac_isolate_test_process();
+    fn dp_mac_matches_private_board(expected: *const c_char) -> u8;
     fn dp_mac_clipboard_change_count() -> i64;
-    fn dp_mac_clipboard_read_string() -> *mut c_char;
-    fn dp_mac_clipboard_write_string(text: *const c_char);
+    fn dp_mac_clipboard_read_text(length: *mut isize) -> *mut u8;
+    fn dp_mac_clipboard_write_string(text: *const c_char) -> u8;
+    fn dp_mac_clipboard_read_image(length: *mut isize) -> *mut u8;
+    fn dp_mac_decode_image(
+        bytes: *const u8,
+        length: isize,
+        max_side: u32,
+        max_pixels: u64,
+        width: *mut u32,
+        height: *mut u32,
+        pixels: *mut *mut u8,
+    ) -> i32;
+    fn dp_mac_clipboard_write_png(bytes: *const u8, length: isize, expected: i64) -> i64;
     fn dp_mac_clipboard_read_file_paths() -> *mut c_char;
-    fn dp_mac_clipboard_write_file_paths(json: *const c_char) -> u8;
+    fn dp_mac_clipboard_write_file_paths_if_unchanged(json: *const c_char, expected: i64) -> i64;
     fn dp_mac_pick_local_paths(directories: u8, multiple: u8, title: *const c_char) -> *mut c_char;
     fn dp_mac_toggle_key_window_fullscreen();
 }
@@ -223,6 +325,7 @@ extern "C" fn on_mac_event(user_data: *mut c_void, event_kind: i32, payload_cstr
     }
 }
 
+#[cfg(not(test))]
 extern "C" fn on_mac_key(
     user_data: *mut c_void,
     key_code: u16,
@@ -250,14 +353,118 @@ pub struct NativeBridge {
     handle: *mut c_void,
     shared: Arc<SharedBridgeState>,
     raw_user_data: *const SharedBridgeState,
+    devices: bool,
 }
 
 unsafe impl Send for NativeBridge {}
 unsafe impl Sync for NativeBridge {}
 
+// Cargo integration tests link a normal library. Opt in before starting
+// any worker, including a transport that negotiates codecs without a bridge.
+static TEST_PROCESS: AtomicBool = AtomicBool::new(cfg!(any(test, deskpane_isolated_tests)));
+
+// Only these exact libtest child invocations may carry the fixture
+// variables. Bind their paths to the runner's private working directory,
+// independently of the caller's profile and before following any links.
+#[cfg(deskpane_isolated_tests)]
+fn check_clipboard_fixture() {
+    use std::env::{args, current_dir, var_os};
+    use std::os::unix::fs::MetadataExt;
+
+    const PASTE: &str = "ui::controller::paste_tests::child";
+    const IMAGE: &str = "ui::controller::images::tests::controller::child";
+    const OWNER: &str = "model::clipboard_owner::tests::child";
+    let exact_child = |name| args().skip(1).eq(["--exact", name, "--ignored", "--nocapture"]);
+    let paste = exact_child(PASTE);
+    assert_eq!(var_os("DESKPANE_TEST_PASTE_CHILD"), paste.then(|| "1".into()));
+    let image = exact_child(IMAGE);
+    let owner = exact_child(OWNER);
+    let root = current_dir().unwrap();
+    let profile = root.join("profile");
+    let user = root.join("user");
+    assert_eq!(var_os("DESKPANE_TEST_IMAGE_CHILD"), image.then(|| "1".into()));
+    assert_eq!(var_os("DESKPANE_TEST_OWNER_USER"), owner.then(|| user.clone().into_os_string()));
+
+    let name = args().nth(2).unwrap_or_default();
+    if !name.starts_with("ui::controller::images::tests::")
+        && !name.starts_with("model::clipboard_owner::tests::")
+        && !name.starts_with("ui::controller::paste_tests::")
+    {
+        return;
+    }
+    assert_eq!(name == PASTE, paste);
+    assert_eq!(name == IMAGE, image);
+    assert_eq!(name == OWNER, owner);
+    assert!(var_os("DESKPANE_PASTEBOARD").is_none());
+    assert_eq!(var_os("DESKPANE_MOCK_DESKTOP"), (image || paste).then(|| "1".into()));
+    assert_eq!(root.parent(), Some(std::path::Path::new("/private/tmp")));
+    assert!(root.file_name().unwrap().to_string_lossy().starts_with("deskpane-"));
+    assert_eq!(var_os("TMPDIR").as_deref(), Some(root.as_os_str()));
+    let home = if image { &profile } else { &root };
+    assert_eq!(var_os("HOME").as_deref(), Some(home.as_os_str()));
+    let guards = root.join("guards");
+    assert_eq!(var_os("DESKPANE_GUARD_DIR").as_deref(), Some(guards.as_os_str()));
+    // The two processes that share the clipboard have a profile each.
+    let own = std::path::PathBuf::from(var_os(crate::platform::PROFILE_VAR).unwrap());
+    if owner {
+        assert!([profile.join("a"), profile.join("b")].contains(&own));
+    } else {
+        assert_eq!(own, profile);
+    }
+    let shared = if owner { &user } else { &profile };
+    for dir in [&root, &guards, &profile, &own, shared] {
+        let meta = dir.symlink_metadata().unwrap();
+        assert!(meta.is_dir() && meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() });
+    }
+    for file in ["clipboard-owner", "clipboard-owner.lock", "clipboard-owner.focus", "clipboard-owner.intent"] {
+        match shared.join(file).symlink_metadata() {
+            Ok(meta) => assert!(owner && meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() }),
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+        }
+    }
+}
+
 impl NativeBridge {
+    #[doc(hidden)]
+    pub fn isolate_test_process() {
+        unsafe { dp_mac_isolate_test_process() };
+        TEST_PROCESS.store(true, Ordering::Release);
+        #[cfg(deskpane_isolated_tests)]
+        {
+            assert_eq!(unsafe { dp_mac_test_guard() }, 1);
+            assert!(deskpane_iroh::loopback_only());
+            check_clipboard_fixture();
+            for (key, _) in std::env::vars_os() {
+                let key = key.to_string_lossy();
+                if key.starts_with("DESKPANE_") {
+                    let allowed = matches!(key.as_ref(),
+                        "DESKPANE_LOOPBACK_ONLY" | "DESKPANE_PROFILE_DIR" | "DESKPANE_PASTEBOARD"
+                        | "DESKPANE_TEST_REMOTE_CLIPBOARD_CHILD" | "DESKPANE_TEST_PASTE_CHILD"
+                        | "DESKPANE_TEST_HOST_LEAVES_EARLY" | "DESKPANE_MOCK_DESKTOP"
+                        | "DESKPANE_TEST_BOARD_CHILD" | "DESKPANE_GUARD_DIR"
+                        | "DESKPANE_TEST_IMAGE_CHILD" | "DESKPANE_TEST_OWNER_USER"
+                    );
+                    assert!(allowed, "unexpected setting {key}");
+                }
+            }
+            let dir = std::path::PathBuf::from(std::env::var_os("DESKPANE_GUARD_DIR").unwrap());
+            let profile = crate::platform::profile_dir().canonicalize().unwrap();
+            assert!(profile.starts_with(dir.parent().unwrap().canonicalize().unwrap()));
+            std::fs::write(dir.join(std::process::id().to_string()), b"guarded").unwrap();
+        }
+    }
+
+    #[cfg(deskpane_isolated_tests)]
+    pub fn supports_hevc_444_decode() -> bool {
+        false
+    }
+
+    #[cfg(not(deskpane_isolated_tests))]
     /// Cached real VideoToolbox hardware HEVC 4:4:4 -> `444f` IOSurface Metal decode probe.
     pub fn supports_hevc_444_decode() -> bool {
+        if TEST_PROCESS.load(Ordering::Acquire) {
+            return false;
+        }
         static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *PROBED.get_or_init(|| unsafe { dp_mac_supports_hevc_444_decode() != 0 })
     }
@@ -320,7 +527,7 @@ impl NativeBridge {
         }
     }
 
-    pub fn new() -> (
+    pub(super) fn with_devices<const DEVICES: bool>() -> (
         Self,
         Arc<SharedBridgeState>,
         Receiver<()>,
@@ -329,21 +536,28 @@ impl NativeBridge {
         let (shared, frame_wakeup_rx, event_rx) = SharedBridgeState::create();
         let raw_user_data = Arc::into_raw(shared.clone());
 
+        let user_data = raw_user_data as *mut c_void;
         let handle = unsafe {
-            dp_mac_create(
-                on_mac_frame,
-                Some(on_mac_event),
-                Some(on_mac_key),
-                raw_user_data as *mut c_void,
-            )
+            if DEVICES {
+                #[cfg(test)]
+                panic!("local devices are unavailable in unit tests");
+                #[cfg(not(test))]
+                {
+                    assert!(!TEST_PROCESS.load(Ordering::Acquire), "local devices disabled");
+                    dp_mac_create(on_mac_frame, Some(on_mac_event), Some(on_mac_key), user_data)
+                }
+            } else {
+                dp_mac_create_decoder(on_mac_frame, Some(on_mac_event), user_data)
+            }
         };
-        assert!(!handle.is_null(), "dp_mac_create returned null");
+        assert!(!handle.is_null(), "Mac bridge initialization failed");
 
         (
             Self {
                 handle,
                 shared: shared.clone(),
                 raw_user_data,
+                devices: DEVICES,
             },
             shared,
             frame_wakeup_rx,
@@ -352,6 +566,9 @@ impl NativeBridge {
     }
 
     pub fn list_video_devices(&self) -> Vec<VideoDeviceInfo> {
+        if !self.devices {
+            return Vec::new();
+        }
         let raw = unsafe { dp_mac_list_video_devices(self.handle) };
         let Some(json) = take_owned_cstring(raw) else {
             return Vec::new();
@@ -360,6 +577,9 @@ impl NativeBridge {
     }
 
     pub fn select_video_device(&self, device_id: Option<&str>) -> Result<(), i32> {
+        if !self.devices {
+            return Err(-1);
+        }
         self.shared.reset_slot(0);
         let rc = match device_id {
             Some(id) => {
@@ -455,6 +675,8 @@ impl NativeBridge {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, i32> {
+        #[cfg(test)]
+        unsafe { dp_mac_isolate_test_process() };
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let mut len: usize = 0;
         let rc = unsafe {
@@ -642,21 +864,107 @@ impl NativeBridge {
     }
 
     pub fn clipboard_change_count() -> i64 {
+        if !Self::clipboard_supported() {
+            return 0;
+        }
         unsafe { dp_mac_clipboard_change_count() }
     }
 
-    pub fn clipboard_read_string() -> Option<String> {
-        let raw = unsafe { dp_mac_clipboard_read_string() };
-        take_owned_cstring(raw)
+    /// Every copy raises the change count at once, so none is ever pending.
+    pub fn clipboard_pending() -> Option<i64> {
+        None
     }
 
-    pub fn clipboard_write_string(text: &str) {
-        if let Ok(cstr) = CString::new(text) {
-            unsafe { dp_mac_clipboard_write_string(cstr.as_ptr()) };
+    /// The pasteboard has no busy state. A program that promised text and does
+    /// not deliver it leaves nothing to share.
+    pub fn clipboard_read_text() -> super::ClipboardText {
+        if !Self::clipboard_supported() {
+            return super::ClipboardText::None;
+        }
+        match Read::with(dp_mac_clipboard_read_text) {
+            Read::Bytes(text) => super::ClipboardText::from_read(Some(String::from_utf8_lossy(&text).into_owned())),
+            Read::Nothing => super::ClipboardText::None,
+            Read::Unreadable | Read::TooLarge => super::ClipboardText::Busy,
         }
     }
 
+    pub fn clipboard_write_string(text: &str) -> bool {
+        if !Self::clipboard_supported() {
+            return false;
+        }
+        CString::new(text)
+            .is_ok_and(|cstr| unsafe { dp_mac_clipboard_write_string(cstr.as_ptr()) != 0 })
+    }
+
+    /// For something the user does on this computer, such as copying from a
+    /// terminal. Works without a session. Desktop sync must never use it.
+    pub fn local_clipboard_read_string() -> Option<String> {
+        if !Self::clipboard_supported() {
+            return None;
+        }
+        match Read::with(dp_mac_clipboard_read_text) {
+            Read::Bytes(text) => Some(String::from_utf8_lossy(&text).into_owned()),
+            _ => None,
+        }
+    }
+
+    /// See `local_clipboard_read_string`. False if the copy failed.
+    pub fn local_clipboard_write_string(text: &str) -> bool {
+        Self::clipboard_write_string(text)
+    }
+
+    /// Whether text on the clipboard can be read and written here.
+    pub fn clipboard_supported() -> bool {
+        if !TEST_PROCESS.load(Ordering::Acquire) {
+            return true;
+        }
+        std::env::var("DESKPANE_PASTEBOARD")
+            .ok()
+            .and_then(|name| CString::new(name).ok())
+            .is_some_and(|name| unsafe { dp_mac_matches_private_board(name.as_ptr()) == 1 })
+    }
+
+    pub fn clipboard_set_access(_access: super::ClipboardAccess) {}
+
+    /// Independent of `clipboard_supported`, which covers text.
+    pub fn clipboard_image_supported() -> bool {
+        Self::clipboard_supported()
+    }
+
+    /// Takes the raw bytes. Nothing if the clipboard also has text or files.
+    pub fn clipboard_read_image() -> Result<Option<super::PendingImage>, super::Unreadable> {
+        if !Self::clipboard_supported() {
+            return Ok(None);
+        }
+        match Read::with(dp_mac_clipboard_read_image) {
+            Read::Bytes(bytes) => Ok(Some(Box::new(move || decode_image(&bytes)))),
+            Read::Nothing => Ok(None),
+            Read::TooLarge => Ok(Some(Box::new(|| Err(ImageError::TooLarge)))),
+            Read::Unreadable => Err(super::Unreadable),
+        }
+    }
+
+    /// Verifies and converts. Slow, so call it on a worker.
+    pub fn clipboard_prepare_image(image: EncodedImage) -> Result<PreparedImage, ImageError> {
+        image.decode()?;
+        Ok(image)
+    }
+
+    /// Writes only while the change count is still `expected`, and returns
+    /// the new one. Otherwise a newer copy stays on the clipboard.
+    pub fn clipboard_write_image(image: PreparedImage, expected: i64) -> Option<i64> {
+        if !Self::clipboard_supported() {
+            return None;
+        }
+        let png = image.png();
+        let count = unsafe { dp_mac_clipboard_write_png(png.as_ptr(), png.len() as isize, expected) };
+        (count >= 0).then_some(count)
+    }
+
     pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {
+        if !Self::clipboard_supported() {
+            return None;
+        }
         let raw = unsafe { dp_mac_clipboard_read_file_paths() };
         let json = take_owned_cstring(raw)?;
         let paths: Vec<String> = serde_json::from_str(&json).ok()?;
@@ -664,18 +972,22 @@ impl NativeBridge {
         (!out.is_empty()).then_some(out)
     }
 
-    pub fn clipboard_write_file_paths(paths: &[std::path::PathBuf]) -> bool {
+    /// Writes only while the change count is still `expected`, and returns the
+    /// count of this write. That of a copy made right after it differs.
+    pub fn clipboard_write_file_paths_if_unchanged(
+        paths: &[std::path::PathBuf],
+        expected: i64,
+    ) -> Option<i64> {
+        if !Self::clipboard_supported() {
+            return None;
+        }
         let strings: Vec<String> = paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        let Ok(json) = serde_json::to_string(&strings) else {
-            return false;
-        };
-        let Ok(cstr) = CString::new(json) else {
-            return false;
-        };
-        unsafe { dp_mac_clipboard_write_file_paths(cstr.as_ptr()) != 0 }
+        let json = CString::new(serde_json::to_string(&strings).ok()?).ok()?;
+        let count = unsafe { dp_mac_clipboard_write_file_paths_if_unchanged(json.as_ptr(), expected) };
+        (count >= 0).then_some(count)
     }
 
     pub fn pick_local_paths(
@@ -719,14 +1031,19 @@ impl Drop for NativeBridge {
 mod tests {
     use super::*;
 
+    #[cfg(all(target_arch = "aarch64", not(deskpane_isolated_tests)))]
     #[test]
-    fn macos_hevc_444_probe_and_444f_still_roundtrip() {
+    #[ignore = "requires the hardware decoder"]
+    fn macos_hevc_444_hardware_probe() {
+        assert_ne!(unsafe { dp_mac_supports_hevc_444_decode() }, 0);
+    }
+
+    #[test]
+    fn macos_444f_still_roundtrip() {
         use objc2_core_video::*;
 
-        // Verify the Swift FFI capability probe links and succeeds on Apple Silicon.
-        #[cfg(target_arch = "aarch64")]
-        assert!(NativeBridge::supports_hevc_444_decode());
-
+        NativeBridge::isolate_test_process();
+        assert!(!NativeBridge::supports_hevc_444_decode());
         // Create a real CoreVideo 444f (bi-planar 4:4:4 full-range) pixel buffer
         // with alternating pure red and pure cyan columns and verify still() decodes both cleanly.
         let mut pb: *mut CVPixelBuffer = std::ptr::null_mut();

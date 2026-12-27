@@ -1,4 +1,6 @@
 use deskpane_i18n as tr;
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -98,13 +100,52 @@ impl Default for ClientStoreData {
     }
 }
 
+/// The same Host with the same authorization. Pairing again replaces it.
+#[derive(Clone, PartialEq, Eq)]
+struct Grant {
+    host_id: String,
+    fingerprint: String,
+    token: String,
+}
+
+impl Grant {
+    fn of(host: &PairedHostRecord) -> Self {
+        Self {
+            host_id: host.host_id.clone(),
+            fingerprint: normalize_fingerprint(&host.cert_fingerprint),
+            token: host.auth_token.clone(),
+        }
+    }
+}
+
 pub struct PairingStore {
     file_path: PathBuf,
+    /// Devices whose clipboard was turned off while saving failed. The file
+    /// still says on until some later save, so no reload may believe it.
+    /// Only the pairing that the user saw is changed in the file.
+    unsaved_off: Mutex<HashMap<String, Grant>>,
+    #[cfg(test)]
+    before_replace: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+// Never unlink this sidecar. Replacing the JSON changes its inode and would
+// allow a second process to lock a different file during the same transaction.
+pub(crate) struct PairingLock(fs::File);
+
+impl Drop for PairingLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl PairingStore {
     pub fn new(file_path: PathBuf) -> Self {
-        Self { file_path }
+        Self {
+            file_path,
+            unsaved_off: Mutex::default(),
+            #[cfg(test)]
+            before_replace: None,
+        }
     }
 
     pub fn default_path() -> PathBuf {
@@ -119,67 +160,478 @@ impl PairingStore {
         &self.file_path
     }
 
-    pub fn load(&self) -> ClientStoreData {
-        match fs::read_to_string(&self.file_path) {
-            Ok(content) => match serde_json::from_str::<ClientStoreData>(&content) {
-                Ok(mut parsed) => {
-                    for host in &mut parsed.hosts {
-                        host.cert_fingerprint = normalize_fingerprint(&host.cert_fingerprint);
-                    }
-                    parsed
-                }
-                Err(_) => ClientStoreData::default(),
-            },
-            Err(_) => {
-                let fresh = ClientStoreData::default();
-                let _ = self.save(&fresh);
-                fresh
-            }
-        }
-    }
-
-    pub fn save(&self, data: &ClientStoreData) -> std::io::Result<()> {
+    pub(crate) fn lock(&self) -> std::io::Result<PairingLock> {
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(data)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut options = fs::File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(self.file_path.with_added_extension("lock"))?;
+        // These mutations run on the UI thread. Report contention instead of
+        // freezing the app if another writer stalls.
+        file.try_lock()?;
+        Ok(PairingLock(file))
+    }
+
+    fn parse(&self, bytes: &[u8]) -> std::io::Result<ClientStoreData> {
+        let mut data: ClientStoreData = serde_json::from_slice(bytes)?;
+        for host in &mut data.hosts {
+            host.cert_fingerprint = normalize_fingerprint(&host.cert_fingerprint);
+        }
+        self.keep_off(&mut data);
+        Ok(data)
+    }
+
+    fn keep_off(&self, data: &mut ClientStoreData) {
+        let unsaved_off = self.unsaved_off.lock();
+        for host in &mut data.hosts {
+            host.clipboard_enabled &= !unsaved_off.contains_key(&host.host_id);
+        }
+    }
+
+    pub fn load(&self) -> ClientStoreData {
+        self.load_or_create().unwrap_or_default()
+    }
+
+    /// What is saved now. Unlike `load`, never creates a file or hides an error.
+    pub(crate) fn reload(&self) -> std::io::Result<ClientStoreData> {
+        self.parse(&fs::read(&self.file_path)?)
+    }
+
+    fn load_or_create(&self) -> std::io::Result<ClientStoreData> {
+        match self.reload() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            read => return read,
+        }
+        let _lock = self.lock()?;
+        match self.reload() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let fresh = ClientStoreData::default();
+                self.write_json(&serde_json::to_vec_pretty(&fresh)?, None)?;
+                Ok(fresh)
+            }
+            read => read,
+        }
+    }
+
+    fn write_json(&self, json: &[u8], original: Option<&[u8]>) -> std::io::Result<()> {
         use std::io::Write;
         let parent = self.file_path.parent().unwrap_or(Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(json.as_bytes())?;
+        file.write_all(json)?;
         file.as_file().sync_all()?;
+        if let Some(bytes) = original
+            && fs::read(&self.file_path)? != bytes
+        {
+            return Err(std::io::Error::other("Pairings changed during save"));
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.before_replace {
+            hook();
+        }
         file.persist(&self.file_path).map_err(|e| e.error)?;
         Ok(())
     }
 
-    pub fn upsert_host(&self, mut record: PairedHostRecord) -> std::io::Result<ClientStoreData> {
+    pub fn upsert_host(
+        &self,
+        mut record: PairedHostRecord,
+        current: &ClientStoreData,
+    ) -> std::io::Result<ClientStoreData> {
         record.cert_fingerprint = normalize_fingerprint(&record.cert_fingerprint);
-        let mut data = self.load();
-        if let Some(existing) = data.hosts.iter_mut().find(|h| h.host_id == record.host_id) {
-            *existing = record;
-        } else {
-            data.hosts.push(record);
-        }
-        self.save(&data)?;
-        Ok(data)
+        let replacement = serde_json::to_value(&record)?;
+        self.edit_hosts(Some(current), Some(&record.host_id), |hosts, saved| {
+            if let Some(index) = position(saved, &record.host_id)? {
+                hosts[index] = replacement;
+            } else {
+                hosts.push(replacement);
+            }
+            Ok(())
+        })
     }
 
-    pub fn remove_host(&self, host_id: &str) -> std::io::Result<ClientStoreData> {
-        let mut data = self.load();
-        data.hosts.retain(|h| h.host_id != host_id);
-        self.save(&data)?;
-        Ok(data)
+    pub fn remove_host(
+        &self,
+        host_id: &str,
+        current: &ClientStoreData,
+    ) -> std::io::Result<ClientStoreData> {
+        self.edit_hosts(Some(current), Some(host_id), |hosts, saved| {
+            hosts.remove(position(saved, host_id)?.ok_or_else(missing_pairing)?);
+            Ok(())
+        })
     }
 
-    pub fn rename_host(&self, host_id: &str, new_name: &str) -> std::io::Result<ClientStoreData> {
-        let mut data = self.load();
-        if let Some(host) = data.hosts.iter_mut().find(|h| h.host_id == host_id) {
-            host.host_name = new_name.trim().to_string();
+    pub fn rename_host(
+        &self,
+        host_id: &str,
+        new_name: &str,
+        current: &ClientStoreData,
+    ) -> std::io::Result<ClientStoreData> {
+        self.edit_hosts(Some(current), None, |hosts, saved| {
+            let index = position(saved, host_id)?.ok_or_else(missing_pairing)?;
+            hosts[index]["hostName"] = new_name.trim().into();
+            Ok(())
+        })
+    }
+
+    pub(crate) fn set_display(
+        &self,
+        host: &PairedHostRecord,
+        display_id: &str,
+    ) -> std::io::Result<ClientStoreData> {
+        self.edit_hosts(None, None, |hosts, saved| {
+            hosts[same_pairing(saved, host)?]["selectedDisplayId"] = display_id.into();
+            Ok(())
+        })
+    }
+
+    /// Turning it off counts until the app quits, even if this fails.
+    pub(crate) fn set_clipboard(
+        &self,
+        host: &PairedHostRecord,
+        enabled: bool,
+    ) -> std::io::Result<ClientStoreData> {
+        let result = self.edit_hosts(None, Some(&host.host_id), |hosts, saved| {
+            hosts[same_pairing(saved, host)?]["clipboardEnabled"] = enabled.into();
+            Ok(())
+        });
+        if result.is_err() && !enabled {
+            self.unsaved_off.lock().insert(host.host_id.clone(), Grant::of(host));
         }
-        self.save(&data)?;
+        result
+    }
+
+    /// Whether the file may still say on for a device that was turned off.
+    pub(crate) fn has_unsaved_off(&self, host_id: &str) -> bool {
+        self.unsaved_off.lock().contains_key(host_id)
+    }
+
+    /// Tries again to save what `set_clipboard` could not.
+    pub(crate) fn retry_unsaved_off(&self) -> std::io::Result<()> {
+        if !self.unsaved_off.lock().is_empty() {
+            self.edit_hosts(None, None, |_, _| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    /// `current` rejects a list that changed since the user saw it. Without
+    /// it, `edit` has to check the pairing that it changes. `decided` is the
+    /// device whose clipboard switch this edit settles.
+    fn edit_hosts(
+        &self,
+        current: Option<&ClientStoreData>,
+        decided: Option<&str>,
+        edit: impl FnOnce(&mut Vec<serde_json::Value>, &[PairedHostRecord]) -> std::io::Result<()>,
+    ) -> std::io::Result<ClientStoreData> {
+        let _lock = self.lock()?;
+        if !self.file_path.symlink_metadata()?.is_file() {
+            return Err(std::io::Error::other("Expected a pairing file"));
+        }
+        let bytes = fs::read(&self.file_path)?;
+        let saved = self.parse(&bytes)?;
+        if current.is_some_and(|current| current != &saved) {
+            return Err(std::io::Error::other("Saved pairings changed"));
+        }
+
+        // Keep unknown fields written by other clients on the remaining devices.
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if json.get("hosts").is_none() {
+            json["hosts"] = serde_json::Value::Array(Vec::new());
+        }
+        let hosts = json["hosts"]
+            .as_array_mut()
+            .ok_or_else(|| std::io::Error::other("Invalid host list"))?;
+        // Every save also makes up for the closes that could not be saved.
+        let written: Vec<String> = {
+            let unsaved_off = self.unsaved_off.lock();
+            let same = |host: &&PairedHostRecord| unsaved_off.get(&host.host_id) == Some(&Grant::of(host));
+            for (value, _) in hosts.iter_mut().zip(&saved.hosts).filter(|(_, host)| same(host)) {
+                value["clipboardEnabled"] = false.into();
+            }
+            saved.hosts.iter().filter(same).map(|host| host.host_id.clone()).collect()
+        };
+        edit(hosts, &saved.hosts)?;
+        let next = serde_json::to_vec_pretty(&json)?;
+        let mut data: ClientStoreData = serde_json::from_slice(&next)?;
+        for host in &mut data.hosts {
+            host.cert_fingerprint = normalize_fingerprint(&host.cert_fingerprint);
+        }
+        self.write_json(&next, Some(&bytes))?;
+        self.unsaved_off
+            .lock()
+            .retain(|id, _| decided != Some(id.as_str()) && !written.contains(id));
+        self.keep_off(&mut data);
         Ok(data)
     }
+}
+
+fn position(hosts: &[PairedHostRecord], host_id: &str) -> std::io::Result<Option<usize>> {
+    let mut matches = hosts.iter().enumerate().filter(|(_, h)| h.host_id == host_id);
+    let index = matches.next().map(|(index, _)| index);
+    if matches.next().is_some() {
+        return Err(std::io::Error::other("Ambiguous pairing ID"));
+    }
+    Ok(index)
+}
+
+/// A late change must neither create a pairing nor touch a replacement.
+fn same_pairing(saved: &[PairedHostRecord], host: &PairedHostRecord) -> std::io::Result<usize> {
+    position(saved, &host.host_id)?
+        .filter(|&index| Grant::of(&saved[index]) == Grant::of(host))
+        .ok_or_else(missing_pairing)
+}
+
+fn missing_pairing() -> std::io::Error {
+    std::io::Error::other("Pairing no longer present")
+}
+
+#[cfg(test)]
+mod pairing_races {
+    use super::*;
+    use std::process::Command;
+
+    const CHILD: &str = "DESKPANE_PAIRING_RACE_CHILD";
+
+    fn write(
+        store: &PairingStore,
+        current: &ClientStoreData,
+        operation: &str,
+    ) -> std::io::Result<ClientStoreData> {
+        match operation {
+            "replace" => {
+                let mut replacement = current.hosts[0].clone();
+                replacement.auth_token = "new".into();
+                store.upsert_host(replacement, current)
+            }
+            "rename" => store.rename_host("b", "Renamed", current),
+            "settings" => store.set_clipboard(&current.hosts[1], true),
+            "add" => {
+                let mut extra = current.hosts[1].clone();
+                extra.host_id = "c".into();
+                store.upsert_host(extra, current)
+            }
+            "a" | "b" => store.remove_host(operation, current),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn unpair_serializes_competing_processes() {
+        // Run the second writer exactly between validation and replacement.
+        // It sees the old file, but must fail to acquire the first writer's lock.
+        if let Ok(operation) = std::env::var(CHILD) {
+            let store = PairingStore::new(PathBuf::from("race.json"));
+            let snapshot = store.load();
+            assert_eq!(snapshot.hosts.len(), 2);
+            let result = write(&store, &snapshot, &operation);
+            assert!(matches!(result, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
+            assert!(store.load() == snapshot);
+            println!("writer blocked");
+            return;
+        }
+
+        for (first, second) in [
+            ("a", "b"),
+            ("a", "replace"),
+            ("replace", "a"),
+            ("a", "rename"),
+            ("a", "settings"),
+            ("a", "add"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("race.json");
+            let mut store = PairingStore::new(path.clone());
+            let mut snapshot = store.load();
+            for id in ["a", "b"] {
+                let host = PairedHostRecord {
+                    host_id: id.into(),
+                    host_name: "Twin".into(),
+                    address: "192.0.2.1".into(),
+                    port: 1,
+                    cert_fingerprint: String::new(),
+                    auth_token: "original".into(),
+                    clipboard_enabled: false,
+                    selected_display_id: None,
+                };
+                snapshot = store.upsert_host(host, &snapshot).unwrap();
+            }
+            let cwd = dir.path().to_owned();
+            store.before_replace = Some(Box::new(move || {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "model::store::pairing_races::unpair_serializes_competing_processes",
+                        "--nocapture",
+                    ])
+                    .current_dir(&cwd)
+                    .env(CHILD, second)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "expected lock contention for {second}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("writer blocked"));
+            }));
+            let committed = write(&store, &snapshot, first).unwrap();
+            let mut expected = snapshot.clone();
+            if first == "a" {
+                expected.hosts.remove(0);
+            } else {
+                expected.hosts[0].auth_token = "new".into();
+            }
+            assert!(committed == expected);
+            let reopened = PairingStore::new(path);
+            let retried = write(&reopened, &snapshot, second);
+            if second == "settings" {
+                // One switch of the same pairing does not depend on the rest.
+                expected.hosts[0].clipboard_enabled = true;
+                assert!(retried.unwrap() == expected);
+            } else {
+                assert!(retried.is_err());
+            }
+            assert!(reopened.load() == expected);
+        }
+    }
+}
+
+#[test]
+fn unpair_preserves_other_fields_and_fences_stale_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client_hosts.json");
+    let store = PairingStore::new(path.clone());
+    let saved = serde_json::json!({
+        "clientId": "test", "clientName": "Client", "future": 1,
+        "hosts": [
+            {"hostId":"a", "hostName":"Twin", "address":"192.0.2.1", "port":1,
+             "certFingerprint":"AB:CD", "authToken":"fixture"},
+            {"hostId":"b", "hostName":"Twin", "address":"192.0.2.2", "port":2,
+             "certFingerprint":"EF:89", "authToken":"fixture", "future":true}
+        ]
+    });
+    fs::write(&path, saved.to_string()).unwrap();
+    let before = store.load();
+    let stale = before.hosts[0].clone();
+    let after = store.remove_host("a", &before).unwrap();
+    assert_eq!(after.hosts, before.hosts[1..]);
+    assert!(store.set_clipboard(&stale, true).is_err());
+    assert!(store.set_display(&stale, "screen").is_err());
+    for snapshot in [&before, &after] {
+        assert!(store.remove_host("a", snapshot).is_err());
+    }
+    let mut expected = saved.clone();
+    expected["hosts"].as_array_mut().unwrap().remove(0);
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved, expected);
+    let mut live = after.hosts[0].clone();
+    live.clipboard_enabled = true;
+    let updated = store.set_clipboard(&live, true).unwrap();
+    assert_eq!(updated.hosts, [live]);
+    assert!(store.remove_host("b", &updated).unwrap().hosts.is_empty());
+    assert!(PairingStore::new(path).load().hosts.is_empty());
+}
+
+#[test]
+fn unpair_rejects_missing_replaced_and_ambiguous_pairings() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PairingStore::new(dir.path().join("pairs.json"));
+    let host = PairedHostRecord {
+        host_id: "test".into(),
+        host_name: "Twin".into(),
+        address: "192.0.2.1".into(),
+        port: 1,
+        cert_fingerprint: String::new(),
+        auth_token: "fixture".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+    };
+    let original = store.upsert_host(host.clone(), &store.load()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::metadata(dir.path()).unwrap().permissions();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        // Privileged test runners can still write to a read-only directory.
+        let blocked = tempfile::tempfile_in(dir.path()).is_err();
+        let result = blocked.then(|| store.remove_host("test", &original));
+        fs::set_permissions(dir.path(), permissions).unwrap();
+        if let Some(result) = result {
+            assert!(result.is_err());
+            assert_eq!(store.load(), original);
+        }
+    }
+    fs::remove_file(store.path()).unwrap();
+    assert!(store.remove_host("test", &original).is_err());
+    assert!(!store.path().exists());
+    let mut changed = original.clone();
+    changed.hosts[0].auth_token = "replacement".into();
+    fs::write(store.path(), serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(store.remove_host("test", &original).is_err());
+    assert_eq!(store.load(), changed);
+    changed.hosts.push(host);
+    fs::write(store.path(), serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(store.remove_host("test", &changed).is_err());
+    assert_eq!(store.load(), changed);
+}
+
+#[test]
+fn an_unsaved_close_reaches_only_the_same_pairing_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pairs.json");
+    let host = |id: &str| serde_json::json!({
+        "hostId": id, "hostName": id, "address": "192.0.2.1", "port": 1,
+        "certFingerprint": "AB:CD", "authToken": "fixture", "clipboardEnabled": true, "future": id
+    });
+    let file = serde_json::json!({"clientId": "test", "clientName": "Client", "hosts": [host("a"), host("b")]});
+    fs::write(&path, file.to_string()).unwrap();
+    let saved = || -> serde_json::Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+    let on = |data: ClientStoreData| -> Vec<_> { data.hosts.iter().map(|h| h.clipboard_enabled).collect() };
+    let (store, other) = (PairingStore::new(path.clone()), PairingStore::new(path.clone()));
+    let first = store.load().hosts[0].clone();
+    let refuse = || {
+        let busy = other.lock().unwrap();
+        assert!(store.set_clipboard(&first, false).is_err());
+        assert!(store.retry_unsaved_off().is_err());
+        drop(busy);
+        assert!(store.has_unsaved_off("a"));
+        assert!(!store.reload().unwrap().hosts[0].clipboard_enabled);
+        assert_eq!(saved()["hosts"][0]["clipboardEnabled"], true);
+    };
+
+    // Another client changes the list. Trying again keeps all of that.
+    refuse();
+    other.rename_host("b", "Renamed", &other.load()).unwrap();
+    store.retry_unsaved_off().unwrap();
+    assert!(!store.has_unsaved_off("a"));
+    let mut expected = file.clone();
+    expected["hosts"][0]["clipboardEnabled"] = false.into();
+    expected["hosts"][1]["hostName"] = "Renamed".into();
+    assert_eq!(saved(), expected);
+
+    // Nobody saw the replacement here, so it stays as the other client saved
+    // it. This app still shares nothing until the user turns it on.
+    other.set_clipboard(&first, true).unwrap();
+    refuse();
+    let mut replacement = first.clone();
+    replacement.auth_token = "replacement".into();
+    replacement.clipboard_enabled = true;
+    other.upsert_host(replacement.clone(), &other.load()).unwrap();
+    let replaced = saved();
+    store.retry_unsaved_off().unwrap();
+    assert!(store.set_clipboard(&first, false).is_err());
+    assert!(store.set_clipboard(&first, true).is_err());
+    assert_eq!(saved(), replaced);
+    assert_eq!(on(store.load()), [false, true]);
+    assert_eq!(on(store.set_clipboard(&replacement, true).unwrap()), [true, true]);
+
+    // A removed pairing does not come back.
+    let current = store.load();
+    let busy = other.lock().unwrap();
+    assert!(store.set_clipboard(&replacement, false).is_err());
+    drop(busy);
+    other.remove_host("a", &current).unwrap();
+    store.retry_unsaved_off().unwrap();
+    assert!(store.set_clipboard(&replacement, false).is_err());
+    assert_eq!(store.load().hosts, current.hosts[1..]);
 }
 
 /// Separate lightweight local history store (`~/.deskpane/client_sessions.json`) so we never
@@ -231,26 +683,64 @@ impl SessionHistoryStore {
     }
 }
 
+/// Reads a value this version does not know, such as a choice added by a newer
+/// one, as the default of that field instead of failing the whole file.
+pub(super) fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Reads a JSON object entry-by-entry, dropping individual entries whose values
+/// are unknown to this version instead of failing the whole preferences file.
+pub(super) fn lossy_map<'de, D, T>(deserializer: D) -> Result<HashMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let Some(map) = value.as_object() else {
+        return Ok(HashMap::new());
+    };
+    let mut out = HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        if let Ok(parsed) = serde_json::from_value::<T>(v.clone()) {
+            out.insert(k.clone(), parsed);
+        }
+    }
+    Ok(out)
+}
+
 /// Only durable user choices belong here. Never restore a live connection,
 /// permissions, or input ownership from the previous session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DevicePreferences {
+    #[serde(deserialize_with = "or_default")]
     pub source: VideoSourcePreference,
     /// Keep the binding even if the user switches to network while unplugged.
     pub capture_id: Option<String>,
     pub capture_name: Option<String>,
+    #[serde(deserialize_with = "or_default")]
     pub sync_mode: SyncModePolicy,
     pub audio: DeviceAudio,
     /// Only used for audio sent by this Host over the network.
+    #[serde(deserialize_with = "or_default")]
     pub audio_quality: NetworkAudioQuality,
     pub hide_cursor: bool,
     pub forward_shortcuts: bool,
+    /// Pass on a gamepad connected to this computer while controlling.
+    pub gamepad: bool,
     pub relative_mouse: bool,
     pub auto_reconnect: bool,
     pub original_scale: bool,
     pub brightness_percent: u8,
     pub show_stats: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub stats_overlay: crate::model::stats_overlay::StatsOverlayPreferences,
     /// Prefer HEVC 4:4:4 full-chroma streaming during Office scenes (default off).
     pub office_chroma_444: bool,
 }
@@ -266,11 +756,13 @@ impl Default for DevicePreferences {
             audio_quality: NetworkAudioQuality::Auto,
             hide_cursor: true,
             forward_shortcuts: true,
+            gamepad: true,
             relative_mouse: false,
             auto_reconnect: false,
             original_scale: false,
             brightness_percent: 100,
             show_stats: false,
+            stats_overlay: Default::default(),
             office_chroma_444: false,
         }
     }
@@ -279,8 +771,8 @@ impl Default for DevicePreferences {
 impl DevicePreferences {
     pub fn choose_source(&mut self, device: Option<(&str, &str, bool)>) {
         self.source = match device {
-            Some((id, name, is_card)) => {
-                if is_card {
+            Some((id, name, remember_input)) => {
+                if remember_input {
                     self.capture_id = Some(id.into());
                     self.capture_name = Some(name.into());
                 }
@@ -377,6 +869,27 @@ fn audio_quality_is_per_host_and_old_files_still_load() {
     assert_eq!(loaded.profile(Some("b")).audio_quality, NetworkAudioQuality::Auto);
     assert!(loaded.profile(Some("a")).show_stats);
     assert_eq!(loaded.video_limits_mbps["a"], 12);
+    assert!(loaded.video_start_mbps.is_empty());
+}
+
+#[test]
+fn legacy_manual_video_limits_load_unchanged_alongside_auto_start_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    // Legacy prefs file saved before videoStartMbps existed.
+    std::fs::write(&file, r#"{"videoLimitsMbps":{"manual-host":35}}"#).unwrap();
+    let store = ClientPrefsStore::new(file);
+    let mut prefs = store.load();
+    assert_eq!(prefs.video_limits_mbps.get("manual-host"), Some(&35));
+    assert!(prefs.video_start_mbps.is_empty());
+
+    // Saving a custom Auto starting reference on another host never touches the legacy manual limit.
+    prefs.video_start_mbps.insert("auto-host".into(), 95);
+    store.save(&prefs).unwrap();
+    let reloaded = store.load();
+    assert_eq!(reloaded.video_limits_mbps.get("manual-host"), Some(&35));
+    assert_eq!(reloaded.video_start_mbps.get("auto-host"), Some(&95));
+    assert_eq!(reloaded.video_limits_mbps.get("auto-host"), None);
 }
 
 #[test]
@@ -400,6 +913,45 @@ fn office_chroma_444_is_per_device_defaults_off_and_loads_legacy_prefs() {
     let reloaded = store.load();
     assert!(reloaded.profile(Some("host-a")).office_chroma_444);
     assert!(!reloaded.profile(Some("host-b")).office_chroma_444);
+}
+
+#[test]
+fn unpairing_forgets_every_setting_of_that_device_only() {
+    use crate::model::stats_overlay::{StatsMode, StatsPosition};
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientPrefsStore::new(dir.path().join("prefs.json"));
+    let fill = |ids: &[&str]| {
+        let mut prefs = ClientPrefsData { language: "en".into(), ..Default::default() };
+        prefs.local_preview = Some(DevicePreferences::default());
+        for id in ids {
+            prefs.video_limits_mbps.insert(id.to_string(), 40);
+            prefs.video_start_mbps.insert(id.to_string(), 95);
+            prefs.set_frame_rate(id, crate::model::frame_rate::FrameRate::Custom(75));
+            prefs.frame_rates.insert(id.to_string(), crate::model::frame_rate::LegacyFrameRate::Double);
+            prefs.virtual_display_layouts.insert(id.to_string(), deskpane_protocol::VirtualDisplayLayout::Extend);
+            prefs.virtual_displays.insert(id.to_string(), VirtualDisplayPreference { enabled: true, ..Default::default() });
+            let mut profile = DevicePreferences { office_chroma_444: true, ..Default::default() };
+            profile.set_stats_mode(StatsMode::Detailed);
+            profile.set_stats_position(StatsPosition::TopLeft);
+            prefs.host_profiles.insert(id.to_string(), profile);
+        }
+        prefs
+    };
+    let mut prefs = fill(&["gone", "kept"]);
+    prefs.forget_host("gone");
+    store.save(&prefs).unwrap();
+    assert!(!fs::read_to_string(dir.path().join("prefs.json")).unwrap().contains("gone"));
+    assert_eq!(store.load(), fill(&["kept"]));
+
+    // Pairing it again starts with the defaults.
+    let host = PairedHostRecord {
+        host_id: "gone".into(), host_name: "Test".into(), address: "192.0.2.1".into(), port: 1,
+        cert_fingerprint: String::new(), auth_token: "fixture".into(),
+        clipboard_enabled: true, selected_display_id: None,
+    };
+    prefs.initialize_profiles(&[host], Default::default());
+    assert_eq!(prefs.profile(Some("gone")).stats_mode(), StatsMode::Off);
+    assert_eq!(prefs.profile(Some("gone")).stats_position(), StatsPosition::BottomRight);
 }
 
 #[test]
@@ -435,6 +987,203 @@ fn virtual_display_prefs_migrate_legacy_layouts_without_overwriting_new_entries(
     assert_eq!(prefs.virtual_display_pref("missing"), VirtualDisplayPreference::default());
 }
 
+#[test]
+fn retired_auto_replace_never_disables_a_monitor_by_default() {
+    use deskpane_protocol::VirtualDisplayLayout::{Mirror, ReplaceOnly};
+    let mut prefs: ClientPrefsData = serde_json::from_str(r#"{
+        "virtualDisplayLayouts": {"old":"replace", "off":"replace_only"},
+        "virtualDisplays": {"saved":{"layout":"replace","enabled":true}}
+    }"#).unwrap();
+    assert!(prefs.migrate_virtual_displays());
+    assert!(!prefs.migrate_virtual_displays());
+    for id in ["old", "saved", "new"] {
+        assert_eq!(prefs.virtual_display_pref(id).layout, Mirror);
+    }
+    assert!(prefs.virtual_display_pref("saved").enabled);
+    assert_eq!(prefs.virtual_display_pref("off").layout, ReplaceOnly);
+}
+
+#[test]
+fn corrupt_preferences_are_backed_up_once_and_edits_survive_restart() {
+    use crate::model::frame_rate::FrameRate;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("client_prefs.json");
+    let store = ClientPrefsStore::new(file.clone());
+    let broken: &[&[u8]] = &[br#"{"language":"en","frameRateCaps":{"h":{"custom":1e400}}}"#, b"{", &[0xff, 0]];
+    for raw in broken {
+        fs::write(&file, raw).unwrap();
+        assert_eq!(store.read_language(), "");
+        assert_eq!(fs::read(&file).unwrap(), *raw);
+        let mut prefs = store.load();
+        assert!(store.take_recovery_notice());
+        assert!(!store.take_recovery_notice());
+        prefs.set_frame_rate("h", FrameRate::Custom(75));
+        store.save(&prefs).unwrap();
+        let restarted = ClientPrefsStore::new(file.clone());
+        assert_eq!(restarted.load().frame_rate("h"), FrameRate::Custom(75));
+        assert!(!restarted.take_recovery_notice());
+    }
+    let backups: Vec<_> = fs::read_dir(dir.path()).unwrap()
+        .map(|entry| entry.unwrap().path()).filter(|p| p != &file)
+        .map(|p| fs::read(p).unwrap()).collect();
+    assert_eq!(backups.len(), broken.len());
+    assert!(broken.iter().all(|raw| backups.iter().any(|bytes| bytes == raw)));
+}
+
+#[test]
+fn temporary_read_error_retries_before_edit_and_preserves_unrelated_preferences() {
+    use crate::model::frame_rate::FrameRate;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    fs::create_dir(&file).unwrap(); // A directory fails even with elevated privileges.
+    let store = ClientPrefsStore::new(file.clone());
+    let mut prefs = store.load();
+    assert!(store.save(&prefs).is_err());
+    assert!(store.save_language(&mut prefs, "en").is_err());
+    assert!(file.is_dir());
+    fs::remove_dir(&file).unwrap();
+    fs::write(&file, r#"{"language":"zh-Hant","frameRates":{"k":"double"},"skipUpdateCheck":true}"#).unwrap();
+    store.update(&mut prefs, |p| p.set_frame_rate("h", FrameRate::Custom(75))).unwrap();
+    assert_eq!(prefs.language, "zh-Hant");
+    assert!(prefs.skip_update_check);
+    assert_eq!(prefs.frame_rate("k"), FrameRate::Double);
+    assert_eq!(prefs.frame_rate("h"), FrameRate::Custom(75));
+    assert_eq!(store.load(), prefs);
+    assert!(!store.take_recovery_notice());
+}
+
+#[test]
+fn invalid_cap_entries_do_not_reset_other_settings() {
+    use crate::model::frame_rate::FrameRate;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    let store = ClientPrefsStore::new(file.clone());
+    for (number, expected) in [("14", FrameRate::Custom(15)), ("481", FrameRate::Custom(480)),
+        ("75", FrameRate::Custom(75)), ("-1", FrameRate::Double), ("65536", FrameRate::Double),
+        ("true", FrameRate::Double), ("1.4", FrameRate::Double)] {
+        let raw = r#"{"language":"en","frameRates":{"h":"double"},"frameRateCaps":{"h":{"custom":N},"k":"half"}}"#;
+        fs::write(&file, raw.replace('N', number)).unwrap();
+        let prefs = store.load();
+        assert_eq!(prefs.language, "en");
+        assert_eq!(prefs.frame_rate("h"), expected);
+        assert_eq!(prefs.frame_rate("k"), FrameRate::Half);
+        store.save(&prefs).unwrap();
+    }
+}
+
+#[test]
+fn frame_rate_caps_stay_safe_for_rc5_downgrade_and_inherit_legacy_settings() {
+    use crate::model::frame_rate::FrameRate;
+    use crate::model::stats_overlay::{StatsPosition, StatsMode};
+
+    // Independent subset of the rc.5 reader, including the strict frameRates enum.
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyFrameRate { Auto, Higher, Double }
+
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum OldPosition { TopLeft, TopCenter, TopRight, BottomLeft, BottomCenter, #[default] BottomRight }
+
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(default)]
+    struct OldOverlay {
+        #[serde(deserialize_with = "or_default")]
+        position: OldPosition,
+        level: String,
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct OldProfile {
+        brightness_percent: u8,
+        stats_overlay: OldOverlay,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Rc5Prefs {
+        #[serde(default)]
+        language: String,
+        #[serde(default)]
+        video_limits_mbps: HashMap<String, u16>,
+        #[serde(default)]
+        frame_rates: HashMap<String, LegacyFrameRate>,
+        #[serde(default)]
+        host_profiles: HashMap<String, OldProfile>,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    // 1. Existing rc.5 preferences automatically carry over.
+    std::fs::write(
+        &file,
+        r#"{
+            "language": "zh-Hans",
+            "videoLimitsMbps": { "host-legacy": 30 },
+            "frameRates": { "host-legacy": "higher", "host-double": "double" },
+            "hostProfiles": { "host-legacy": { "showStats": true, "brightnessPercent": 80 } }
+        }"#,
+    )
+    .unwrap();
+    let store = ClientPrefsStore::new(file.clone());
+    let mut prefs = store.load();
+    assert_eq!(prefs.frame_rate("host-legacy"), FrameRate::Higher);
+    assert_eq!(prefs.frame_rate("host-double"), FrameRate::Double);
+    assert_eq!(prefs.frame_rate("host-new"), FrameRate::Auto);
+
+    // 2. Saving 0.5x and Custom writes them only to frameRateCaps, never frameRates.
+    for (id, position) in [("host-half", StatsPosition::LeftCenter), ("host-custom", StatsPosition::RightCenter)] {
+        let profile = prefs.host_profiles.entry(id.to_owned()).or_default();
+        profile.set_stats_position(position);
+        profile.set_stats_mode(StatsMode::Detailed);
+    }
+    prefs.set_frame_rate("host-half", FrameRate::Half);
+    prefs.set_frame_rate("host-custom", FrameRate::Custom(75));
+    // Switching a previously legacy host to Custom removes its legacy frameRates entry.
+    prefs.set_frame_rate("host-double", FrameRate::Custom(90));
+    store.save(&prefs).unwrap();
+
+    // 3. Reloading in the new client preserves every host setting.
+    let reloaded = store.load();
+    assert_eq!(reloaded.frame_rate("host-legacy"), FrameRate::Higher);
+    assert_eq!(reloaded.frame_rate("host-half"), FrameRate::Half);
+    assert_eq!(reloaded.frame_rate("host-custom"), FrameRate::Custom(75));
+    assert_eq!(reloaded.frame_rate("host-double"), FrameRate::Custom(90));
+    assert!(!reloaded.frame_rates.contains_key("host-half"));
+    assert!(!reloaded.frame_rates.contains_key("host-custom"));
+    assert!(!reloaded.frame_rates.contains_key("host-double"));
+
+    // 4. Downgrading to v0.2.3-rc.5 still parses cleanly without losing ANY other preference.
+    let raw = std::fs::read_to_string(&file).unwrap();
+    let rc5: Rc5Prefs = serde_json::from_str(&raw).expect("rc.5 must parse saved prefs");
+    assert_eq!(rc5.language, "zh-Hans");
+    assert_eq!(rc5.video_limits_mbps.get("host-legacy"), Some(&30));
+    assert_eq!(rc5.frame_rates.get("host-legacy"), Some(&LegacyFrameRate::Higher));
+    assert_eq!(rc5.host_profiles["host-legacy"].brightness_percent, 80);
+
+    for id in ["host-half", "host-custom"] {
+        assert_eq!(rc5.host_profiles[id].stats_overlay.position, OldPosition::BottomRight);
+        assert_eq!(rc5.host_profiles[id].stats_overlay.level, "detailed");
+    }
+
+    // 5. Unknown future values inside frameRateCaps or frameRates never reset the file.
+    std::fs::write(
+        &file,
+        r#"{
+            "language": "zh-Hant",
+            "frameRates": { "bad": "future_variant", "ok": "double" },
+            "frameRateCaps": { "bad": "future_variant", "ok_custom": { "custom": 75 } }
+        }"#,
+    )
+    .unwrap();
+    let future = store.load();
+    assert_eq!(future.language, "zh-Hant");
+    assert_eq!(future.frame_rate("bad"), FrameRate::Auto);
+    assert_eq!(future.frame_rate("ok"), FrameRate::Double);
+    assert_eq!(future.frame_rate("ok_custom"), FrameRate::Custom(75));
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CaptureInput {
@@ -450,6 +1199,7 @@ pub struct DeviceAudio {
     pub muted: bool,
     pub volume_percent: u8,
     pub mute_inactive: bool,
+    #[serde(deserialize_with = "or_default")]
     pub input: CaptureInput,
     pub output_uid: Option<String>,
 }
@@ -479,7 +1229,7 @@ impl Default for VirtualDisplayPreference {
         Self {
             enabled: false,
             mode: deskpane_protocol::DisplayMode::new(1920, 1080, 60),
-            layout: deskpane_protocol::VirtualDisplayLayout::Replace,
+            layout: deskpane_protocol::VirtualDisplayLayout::Mirror,
         }
     }
 }
@@ -498,14 +1248,21 @@ pub struct ClientPrefsData {
     /// Only look for new releases when asked.
     #[serde(default)]
     pub skip_update_check: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub video_source_preference: VideoSourcePreference,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub sync_mode_policy: SyncModePolicy,
     #[serde(default)]
     pub video_limits_mbps: std::collections::HashMap<String, u16>,
     #[serde(default)]
-    pub frame_rates: std::collections::HashMap<String, super::frame_rate::FrameRate>,
+    pub video_start_mbps: std::collections::HashMap<String, u16>,
+    #[serde(default, deserialize_with = "lossy_map")]
+    pub frame_rates: std::collections::HashMap<String, super::frame_rate::LegacyFrameRate>,
+    /// Per-host frame rate cap supporting 0.5x, 1x, 1.5x, 2x, and custom fps.
+    /// Kept separate from legacy `frameRates` so older clients (v0.2.3-rc.5)
+    /// ignore unknown fields instead of resetting all preferences on downgrade.
+    #[serde(default, deserialize_with = "lossy_map")]
+    pub frame_rate_caps: std::collections::HashMap<String, super::frame_rate::FrameRate>,
     /// Legacy per-host layout map retained for backward-compatible migration.
     #[serde(default)]
     pub virtual_display_layouts: std::collections::HashMap<String, deskpane_protocol::VirtualDisplayLayout>,
@@ -581,6 +1338,69 @@ impl ClientPrefsData {
         }
     }
 
+    /// Drops every choice saved for a device that is no longer paired. Names
+    /// each field without `..`, so that a new one does not compile until it
+    /// is decided here whether it belongs to a device.
+    pub fn forget_host(&mut self, host_id: &str) {
+        let Self {
+            language: _,
+            skip_last_picture: _,
+            skip_update_check: _,
+            video_source_preference: _,
+            sync_mode_policy: _,
+            local_preview: _,
+            video_limits_mbps,
+            video_start_mbps,
+            frame_rates,
+            frame_rate_caps,
+            virtual_display_layouts,
+            virtual_displays,
+            host_profiles,
+        } = self;
+        video_limits_mbps.remove(host_id);
+        video_start_mbps.remove(host_id);
+        frame_rates.remove(host_id);
+        frame_rate_caps.remove(host_id);
+        virtual_display_layouts.remove(host_id);
+        virtual_displays.remove(host_id);
+        // Also the level and position of the performance stats.
+        host_profiles.remove(host_id);
+    }
+
+    /// Reads the saved per-host frame rate cap, migrating legacy `frameRates`
+    /// automatically when no newer `frameRateCaps` entry is present.
+    pub fn frame_rate(&self, host_id: &str) -> super::frame_rate::FrameRate {
+        if let Some(&rate) = self.frame_rate_caps.get(host_id) {
+            return rate.normalized();
+        }
+        self.frame_rates
+            .get(host_id)
+            .copied()
+            .map(super::frame_rate::FrameRate::from)
+            .unwrap_or_default()
+    }
+
+    /// Saves a per-host frame rate cap safely without writing unknown variants
+    /// into legacy `frameRates` (which would cause v0.2.3-rc.5 to reset all prefs).
+    pub fn set_frame_rate(&mut self, host_id: &str, rate: super::frame_rate::FrameRate) {
+        let rate = rate.normalized();
+        if rate == super::frame_rate::FrameRate::Auto {
+            self.frame_rate_caps.remove(host_id);
+            self.frame_rates.remove(host_id);
+            return;
+        }
+        self.frame_rate_caps.insert(host_id.to_owned(), rate);
+        match rate.to_legacy() {
+            Some(legacy) => {
+                self.frame_rates.insert(host_id.to_owned(), legacy);
+            }
+            None => {
+                // Never leave or write a value that v0.2.3-rc.5 cannot parse.
+                self.frame_rates.remove(host_id);
+            }
+        }
+    }
+
     pub fn virtual_display_pref(&self, host_id: &str) -> VirtualDisplayPreference {
         if let Some(pref) = self.virtual_displays.get(host_id) {
             return *pref;
@@ -596,6 +1416,16 @@ impl ClientPrefsData {
     /// without overwriting newer explicit preferences.
     pub fn migrate_virtual_displays(&mut self) -> bool {
         let mut changed = false;
+        use deskpane_protocol::VirtualDisplayLayout::{Mirror, Replace};
+        // Do not turn off a physical display without an explicit choice.
+        for layout in self.virtual_display_layouts.values_mut()
+            .chain(self.virtual_displays.values_mut().map(|pref| &mut pref.layout))
+        {
+            if *layout == Replace {
+                *layout = Mirror;
+                changed = true;
+            }
+        }
         for (host_id, &layout) in &self.virtual_display_layouts {
             if !self.virtual_displays.contains_key(host_id) {
                 self.virtual_displays.insert(
@@ -627,11 +1457,13 @@ impl ClientPrefsData {
 
 pub struct ClientPrefsStore {
     file_path: PathBuf,
+    read_failed: std::cell::Cell<bool>,
+    recovered: std::cell::Cell<bool>,
 }
 
 impl ClientPrefsStore {
     pub fn new(file_path: PathBuf) -> Self {
-        Self { file_path }
+        Self { file_path, read_failed: false.into(), recovered: false.into() }
     }
 
     pub fn default_path() -> PathBuf {
@@ -642,13 +1474,65 @@ impl ClientPrefsStore {
         Self::new(Self::default_path())
     }
 
-    pub fn load(&self) -> ClientPrefsData {
-        let mut data = fs::read_to_string(&self.file_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<ClientPrefsData>(&s).ok())
-            .unwrap_or_default();
+    /// Startup reads the language before the controller can show recovery notices.
+    pub fn read_language(&self) -> String {
+        fs::read(&self.file_path).ok()
+            .and_then(|bytes| serde_json::from_slice::<ClientPrefsData>(&bytes).ok())
+            .map(|prefs| prefs.language)
+            .unwrap_or_default()
+    }
+
+    fn read_or_recover(&self) -> std::io::Result<ClientPrefsData> {
+        use std::io::{ErrorKind, Write};
+        let bytes = match fs::read(&self.file_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ClientPrefsData::default()),
+            Err(e) => return Err(e),
+        };
+        let mut data = match serde_json::from_slice::<ClientPrefsData>(&bytes) {
+            Ok(data) => data,
+            Err(error) => {
+                // Keep a unique, byte-for-byte copy before atomically replacing the
+                // original. If any backup step fails, leave the original alone.
+                let parent = self.file_path.parent().unwrap_or(Path::new("."));
+                let mut backup = tempfile::Builder::new()
+                    .prefix("client_prefs.corrupt-").suffix(".json").tempfile_in(parent)?;
+                backup.write_all(&bytes)?;
+                backup.as_file().sync_all()?;
+                backup.keep().map_err(|e| e.error)?;
+                tracing::warn!(%error, "backed up corrupt client preferences");
+                let defaults = ClientPrefsData::default();
+                self.write(&defaults)?;
+                self.recovered.set(true);
+                defaults
+            }
+        };
         data.migrate_virtual_displays();
-        data
+        Ok(data)
+    }
+
+    pub fn load(&self) -> ClientPrefsData {
+        let result = self.read_or_recover();
+        self.read_failed.set(result.is_err());
+        result.unwrap_or_else(|error| {
+            tracing::warn!(%error, "will retry reading client preferences before editing");
+            ClientPrefsData::default()
+        })
+    }
+
+    pub fn take_recovery_notice(&self) -> bool {
+        self.recovered.replace(false)
+    }
+
+    /// Retry before applying the edit, so unrelated fields come from the real
+    /// file, never from the temporary defaults shown while it was unavailable.
+    pub fn retry_read(&self, prefs: &mut ClientPrefsData) -> std::io::Result<bool> {
+        if !self.read_failed.get() {
+            return Ok(false);
+        }
+        *prefs = self.read_or_recover()?;
+        self.read_failed.set(false);
+        Ok(true)
     }
 
     pub fn save_language(&self, prefs: &mut ClientPrefsData, tag: &str) -> std::io::Result<()> {
@@ -661,6 +1545,7 @@ impl ClientPrefsStore {
         prefs: &mut ClientPrefsData,
         change: impl FnOnce(&mut ClientPrefsData),
     ) -> std::io::Result<()> {
+        self.retry_read(prefs)?;
         let mut next = prefs.clone();
         change(&mut next);
         self.save(&next)?;
@@ -669,6 +1554,14 @@ impl ClientPrefsStore {
     }
 
     pub fn save(&self, data: &ClientPrefsData) -> std::io::Result<()> {
+        if self.read_failed.get() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                "refusing to overwrite unreadable client preferences"));
+        }
+        self.write(data)
+    }
+
+    fn write(&self, data: &ClientPrefsData) -> std::io::Result<()> {
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }

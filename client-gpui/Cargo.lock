@@ -1828,6 +1828,7 @@ dependencies = [
  "deskpane-media-win",
  "deskpane-protocol",
  "flate2",
+ "futures-core",
  "gilrs",
  "gpui",
  "gpui-kit",
@@ -1863,6 +1864,7 @@ dependencies = [
  "webpki-roots",
  "windows 0.62.2",
  "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -1876,6 +1878,8 @@ dependencies = [
  "deskpane-protocol",
  "evdev",
  "libc",
+ "openh264-sys2",
+ "png",
  "portable-pty",
  "rand 0.8.8",
  "rcgen 0.13.2",
@@ -1892,8 +1896,12 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vigem-client",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
  "windows 0.58.0",
  "windows-sys 0.59.0",
+ "x11rb",
 ]
 
 [[package]]
@@ -1916,6 +1924,9 @@ dependencies = [
  "mdns-sd",
  "n0-future",
  "netdev 0.42.0",
+ "netlink-packet-core 0.9.0",
+ "netlink-packet-route 0.33.0",
+ "netlink-sys 0.9.0",
  "tempfile",
  "tokio",
  "windows-sys 0.59.0",
@@ -6681,7 +6692,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8de206369120cab1be98e587adad1389e2ec00b63c62cdb3c13238000c1290a"
 dependencies = [
  "cc",
+ "libloading",
  "nasm-rs",
+ "sha2 0.10.9",
  "walkdir",
 ]
 

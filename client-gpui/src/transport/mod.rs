@@ -7,7 +7,6 @@ pub mod tls;
 mod iroh;
 pub mod presence;
 mod routes;
-pub mod snapshot;
 pub use routes::RouteRefresh;
 pub use iroh::{DeskPaneTransport, IrohTransport, discover};
 pub use media::{NetworkVideoMetrics, spawn_iroh_media_receiver};
@@ -21,7 +20,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::model::state::TransportKind;
 
-pub use client::{HostClientEvent, HostSessionClient, PairOutcome};
+pub use client::{
+    Arrived, HostClientEvent, HostSessionClient, ImageAccess, ImageGrant, ImageJob, ImageProblem, PairOutcome,
+    ReadyImage, TextGrant,
+};
 pub use file_transfer::{
     FileTransferClientEvent, FileTransferCommand, FileTransferConnection, FileTransferEvent,
 };

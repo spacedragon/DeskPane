@@ -40,8 +40,8 @@ DeskPane supports an opt-in, per-device **Office High-Clarity (4:4:4)** streamin
 
 ## Encoder selection and diagnostics
 
-The Windows selector honors the client's codec list. On NVIDIA it tries NVENC and then hardware Media Foundation for each codec. AMD uses Media Foundation. Intel reports native QSV as unavailable and continues to Media Foundation. Software Media Foundation is the last automatic fallback.
+The Windows selector honors the client's codec list. On NVIDIA it tries NVENC and then hardware Media Foundation for each codec. On AMD it tries AMF then hardware Media Foundation for each codec. AMF accepts NV12 (4:2:0) only. Intel reports native QSV as unavailable and continues to Media Foundation. Software Media Foundation is the last automatic fallback.
 
-Set `DESKPANE_ENCODER` to `auto`, `nvenc`, `mft`, `mft-hw` or `mft-sw` to select a policy. Explicit backend choices restrict fallback to that backend. The legacy `DESKPANE_FORCE_MFT` switch applies when no encoder preference is set. The reserved Intel override reports that it is unimplemented.
+Set `DESKPANE_ENCODER` to `auto`, `nvenc`, `amf`, `mft`, `mft-hw` or `mft-sw` to select a policy. Explicit backend choices restrict fallback to that backend. With `amf`, another allowed codec can be tried on AMF but Media Foundation is excluded even during cooldown. The legacy `DESKPANE_FORCE_MFT` switch applies when no encoder preference is set. The reserved Intel override reports that it is unimplemented.
 
 AYUV selection requires a successful HEVC 4:4:4 probe on the active NVENC session. An unsuccessful attempt falls back to an NV12 converter and encoder. Separate cooldowns allow NV12 to keep working when AYUV fails. Connection details show the selected backend, encoder input format and localized fallback information. The display chroma label also checks the decoded surface.

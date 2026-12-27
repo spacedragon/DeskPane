@@ -24,6 +24,7 @@ let package = Package(
             ],
             path: "Sources/DeskPaneMacBridge",
             linkerSettings: [
+                .linkedFramework("Accelerate"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("AudioToolbox"),
@@ -31,6 +32,7 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("Foundation"),
+                .linkedFramework("ImageIO"),
                 .linkedFramework("IOSurface"),
                 .linkedFramework("VideoToolbox")
             ]

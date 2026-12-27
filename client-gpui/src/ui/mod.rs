@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod linux_input;
+mod bitrate;
 pub mod chrome;
 pub mod controller;
 pub mod file_transfer;

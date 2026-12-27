@@ -5,13 +5,13 @@
 //! acts only when this process owns the foreground window, and is removed as
 //! soon as capture ends.
 
+#[cfg(not(test))]
+use std::{sync::mpsc, thread::JoinHandle};
 use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
-        mpsc,
     },
-    thread::JoinHandle,
     time::Instant,
 };
 
@@ -19,11 +19,19 @@ use deskpane_protocol::KeyCode;
 use parking_lot::Mutex;
 use windows::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
-    System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
+    System::Threading::GetCurrentProcessId,
     UI::WindowsAndMessaging::{
-        CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-        KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, PostThreadMessageW, SetWindowsHookExW,
-        ShowCursor, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_QUIT,
+        CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, KBDLLHOOKSTRUCT,
+        LLKHF_EXTENDED, LLKHF_UP,
+    },
+};
+// Unit tests never reach these: see `receiver`.
+#[cfg(not(test))]
+use windows::Win32::{
+    System::Threading::GetCurrentThreadId,
+    UI::WindowsAndMessaging::{
+        GetMessageW, MSG, ShowCursor, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+        WH_KEYBOARD_LL, WM_QUIT,
     },
 };
 
@@ -112,8 +120,14 @@ fn handle(info: &KBDLLHOOKSTRUCT) -> bool {
 /// The hook needs a message loop, and a busy UI thread must never delay typing.
 #[derive(Default)]
 pub struct Keyboard {
-    thread: Option<(u32, JoinHandle<()>)>,
+    thread: Option<Installed>,
 }
+
+/// The thread that runs the hook, and the id to post its `WM_QUIT` to.
+#[cfg(not(test))]
+type Installed = (u32, JoinHandle<()>);
+#[cfg(test)]
+use receiver::Installed;
 
 impl Keyboard {
     pub fn set(&mut self, shared: &Arc<SharedBridgeState>, active: bool, system_keys: bool) {
@@ -137,40 +151,55 @@ impl Keyboard {
         if self.thread.is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("deskpane-keyboard".into())
-            .spawn(move || unsafe {
-                let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) {
-                    Ok(hook) => hook,
-                    Err(error) => {
-                        tracing::error!(%error, "keyboard capture is unavailable");
-                        return;
-                    }
-                };
-                let _ = tx.send(GetCurrentThreadId());
-                let mut message = MSG::default();
-                while GetMessageW(&mut message, None, 0, 0).0 > 0 {}
-                let _ = UnhookWindowsHookEx(hook);
-            });
-        if let (Ok(thread), Ok(id)) = (thread, rx.recv()) {
-            self.thread = Some((id, thread));
-        }
+        self.thread = install();
     }
 
     pub fn stop(&mut self) {
         *CAPTURE.lock() = None;
-        if let Some((id, thread)) = self.thread.take() {
-            // The queue may not exist until the thread first waits for a message.
-            while !thread.is_finished()
-                && unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_err()
-            {
-                std::thread::yield_now();
-            }
-            let _ = thread.join();
+        if let Some(installed) = self.thread.take() {
+            remove(installed);
         }
     }
 }
+
+#[cfg(not(test))]
+fn install() -> Option<Installed> {
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("deskpane-keyboard".into())
+        .spawn(move || unsafe {
+            let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) {
+                Ok(hook) => hook,
+                Err(error) => {
+                    tracing::error!(%error, "keyboard capture is unavailable");
+                    return;
+                }
+            };
+            let _ = tx.send(GetCurrentThreadId());
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {}
+            let _ = UnhookWindowsHookEx(hook);
+        });
+    if let (Ok(thread), Ok(id)) = (thread, rx.recv()) {
+        Some((id, thread))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(test))]
+fn remove((id, thread): Installed) {
+    // The queue may not exist until the thread first waits for a message.
+    while !thread.is_finished()
+        && unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_err()
+    {
+        std::thread::yield_now();
+    }
+    let _ = thread.join();
+}
+
+#[cfg(test)]
+use receiver::{install, remove};
 
 impl Drop for Keyboard {
     fn drop(&mut self) {
@@ -182,6 +211,37 @@ impl Drop for Keyboard {
 pub fn set_cursor_hidden(hidden: bool) {
     static HIDDEN: AtomicBool = AtomicBool::new(false);
     if HIDDEN.swap(hidden, SeqCst) != hidden {
+        #[cfg(not(test))]
         unsafe { ShowCursor(!hidden) };
+    }
+}
+
+/// Stands in for the low-level hook in unit tests, so that no test can see or
+/// swallow what the user types, whichever controller paths it drives. It only
+/// counts. `CAPTURE` and everything above it run as in the app.
+#[cfg(test)]
+pub(crate) mod receiver {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    static INSTALLS: AtomicUsize = AtomicUsize::new(0);
+    static REMOVALS: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct Installed;
+
+    pub(super) fn install() -> Option<Installed> {
+        // What the real one would install. Never called here.
+        let _: unsafe extern "system" fn(i32, super::WPARAM, super::LPARAM) -> super::LRESULT =
+            super::hook;
+        INSTALLS.fetch_add(1, SeqCst);
+        Some(Installed)
+    }
+
+    pub(super) fn remove(_: Installed) {
+        REMOVALS.fetch_add(1, SeqCst);
+    }
+
+    /// How often capture began and ended in this process.
+    pub(crate) fn counts() -> (usize, usize) {
+        (INSTALLS.load(SeqCst), REMOVALS.load(SeqCst))
     }
 }

@@ -201,6 +201,12 @@ pub fn shown_layout(status: Option<&VirtualDisplayStatus>, preferred: VirtualDis
     status
         .filter(|s| s.display_id.is_some())
         .and_then(|s| s.layout)
+        // Legacy Hosts report Mirror when mirroring succeeded and Replace
+        // when the original display was detached.
+        .map(|layout| match layout {
+            VirtualDisplayLayout::Replace => VirtualDisplayLayout::ReplaceOnly,
+            other => other,
+        })
         .unwrap_or(preferred)
 }
 
@@ -323,10 +329,10 @@ mod tests {
 
     #[test]
     fn only_a_host_without_any_display_gets_one_by_itself() {
-        use VirtualDisplayLayout::{Extend, Replace};
+        use VirtualDisplayLayout::{Extend, Mirror};
         use VirtualDisplayState::{Active, Failed, Off, Starting, Unavailable};
         let off = VirtualDisplayPreference::default();
-        assert!(!off.enabled && off.layout == Replace);
+        assert!(!off.enabled && off.layout == Mirror);
         // The Host has not reported yet, or has a display, whatever kind.
         assert_eq!(on_connect(None, off, true), OnConnect::Wait);
         assert_eq!(on_connect(Some(&status(Off)), off, true), OnConnect::Wait);
@@ -343,8 +349,8 @@ mod tests {
         }
         // The saved switch works as before, with or without other displays.
         let on = VirtualDisplayPreference { enabled: true, ..off };
-        assert_eq!(on_connect(Some(&status(Off)), on, true), OnConnect::Start(Replace));
-        assert_eq!(on_connect(Some(&none(Off)), on, true), OnConnect::Start(Replace));
+        assert_eq!(on_connect(Some(&status(Off)), on, true), OnConnect::Start(Mirror));
+        assert_eq!(on_connect(Some(&none(Off)), on, true), OnConnect::Start(Mirror));
         assert_eq!(on_connect(Some(&status(Off)), on, false), OnConnect::Wait);
         assert_eq!(on_connect(Some(&status(Active)), on, true), OnConnect::Wait);
     }
@@ -370,17 +376,18 @@ mod tests {
 
     #[test]
     fn a_new_resolution_does_not_turn_off_a_monitor_next_to_an_added_display() {
-        use VirtualDisplayLayout::{Extend, Mirror, Replace};
+        use VirtualDisplayLayout::{Extend, Mirror, ReplaceOnly};
         let pref = VirtualDisplayPreference::default();
         let mut s = status(VirtualDisplayState::Active);
         s.layout = Some(Extend);
         assert_eq!(layout_for_mode(Some(&s), pref), Extend);
         // The saved switch asks for its own layout, as does a mirror that
         // had to extend.
-        assert_eq!(layout_for_mode(Some(&s), VirtualDisplayPreference { enabled: true, ..pref }), Replace);
+        assert_eq!(layout_for_mode(Some(&s), VirtualDisplayPreference { enabled: true, ..pref }), Mirror);
         s.reason = Some("deskpane:vd_mirror_unavailable".into());
         assert_eq!(layout_for_mode(Some(&s), VirtualDisplayPreference { layout: Mirror, ..pref }), Mirror);
-        assert_eq!(layout_for_mode(None, pref), Replace);
+        assert_eq!(layout_for_mode(None, pref), Mirror);
+        assert_eq!(layout_for_mode(None, VirtualDisplayPreference { layout: ReplaceOnly, ..pref }), ReplaceOnly);
     }
 
     #[test]
@@ -506,6 +513,8 @@ mod tests {
         assert_eq!(shown_layout(Some(&s), Mirror), Extend);
         s.layout = Some(Mirror);
         assert_eq!(shown_layout(Some(&s), Extend), Mirror);
+        s.layout = Some(VirtualDisplayLayout::Replace);
+        assert_eq!(shown_layout(Some(&s), Extend), VirtualDisplayLayout::ReplaceOnly);
     }
 
     #[test]

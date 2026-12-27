@@ -1,5 +1,5 @@
 use super::*;
-use crate::local::{Notice, NoticeKind};
+use crate::local::ControlNotice;
 use deskpane_i18n as tr;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 
@@ -16,7 +16,7 @@ thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     // The two tray roles run separate message loops. Keep only the public
     // notice text on the thread that owns the popup.
-    static NOTICE: RefCell<Option<Notice>> = const { RefCell::new(None) };
+    static NOTICE: RefCell<Option<ControlNotice>> = const { RefCell::new(None) };
 }
 
 pub(crate) unsafe fn create(main: HWND) -> Result<HWND> {
@@ -55,27 +55,25 @@ pub(crate) unsafe fn create(main: HWND) -> Result<HWND> {
 }
 
 pub(crate) fn target() -> Option<DisconnectTarget> {
-    NOTICE.with_borrow(|n| n.as_ref().and_then(Notice::target))
+    NOTICE.with_borrow(|n| n.as_ref().map(|n| DisconnectTarget::Desktop(n.id.clone())))
 }
 
-pub(crate) unsafe fn update(hwnd: HWND, notice: Option<Notice>) {
-    let Some(notice) = notice.filter(|n| n.remaining() > 0) else {
+pub(crate) unsafe fn update(hwnd: HWND, notice: Option<ControlNotice>) {
+    let Some(notice) = notice.filter(|n| n.elapsed < crate::local::NOTICE_SECONDS) else {
         NOTICE.set(None);
         hide(hwnd);
         return;
     };
     // A shell retry may repeat a stale status sample after the timer fired.
-    let same = NOTICE.with_borrow(|old| old.as_ref().is_some_and(|old| old.kind == notice.kind));
+    let same = NOTICE.with_borrow(|old| {
+        old.as_ref()
+            .is_some_and(|old| old.id == notice.id && old.acquisition == notice.acquisition)
+    });
     if !same {
         // Cancel a press and timer belonging to a previous controller.
         hide(hwnd);
-        // A still picture never shows an earlier notice about one. The Host
-        // also waits until this window is gone, which covers systems before
-        // Windows 10 2004, where the call fails.
-        let picture = matches!(notice.kind, NoticeKind::Picture { .. });
-        SetWindowDisplayAffinity(hwnd, if picture { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
     }
-    let remaining = notice.remaining();
+    let elapsed = notice.elapsed;
     NOTICE.set(Some(notice));
     if same && IsWindowVisible(hwnd) == 0 {
         return;
@@ -93,7 +91,7 @@ pub(crate) unsafe fn update(hwnd: HWND, notice: Option<Notice>) {
         SetTimer(
             hwnd,
             1,
-            remaining as u32 * 1000,
+            (crate::local::NOTICE_SECONDS - elapsed) as u32 * 1000,
             None,
         );
     }
@@ -132,7 +130,11 @@ unsafe fn paint(hwnd: HWND) {
         dpi: GetDpiForWindow(hwnd) as _,
         ..View::default()
     };
-    let notice = NOTICE.with_borrow(Clone::clone);
+    let (peer, elapsed) = NOTICE.with_borrow(|n| {
+        n.as_ref()
+            .map(|n| (n.name.clone(), n.elapsed))
+            .unwrap_or_default()
+    });
     let mut ps = zeroed();
     let front = BeginPaint(hwnd, &mut ps);
     let w = v.scale(WIDTH);
@@ -142,43 +144,37 @@ unsafe fn paint(hwnd: HWND) {
     let old = SelectObject(dc, bitmap);
     card(dc, v.rect(0, 0, WIDTH, HEIGHT), BLUE, BLUE, 0);
     card(dc, v.rect(16, 16, 8, 8), WHITE, WHITE, v.scale(8));
-    if let Some(notice) = notice {
-        let peer = if notice.name.is_empty() {
-            tr::paired_device()
-        } else {
-            &notice.name
-        };
-        let title = |w, s: &str| text(dc, v.rect(32, 0, w, HEIGHT), s, v.scale(14), WHITE, 1);
-        match &notice.kind {
-            NoticeKind::Control { .. } => {
-                title(128, tr::being_controlled());
-                text(
-                    dc,
-                    v.rect(164, 0, 84, HEIGHT),
-                    &format!("00:00:{:02}", notice.elapsed),
-                    v.scale(15),
-                    WHITE,
-                    4,
-                );
-                text(dc, v.rect(250, 0, 146, HEIGHT), peer, v.scale(13), WHITE, 0);
-                card(dc, v.rect(ACTION, 6, 92, 28), WHITE, WHITE, v.scale(10));
-                text(
-                    dc,
-                    v.rect(ACTION, 6, 92, 28),
-                    tr::disconnect(),
-                    v.scale(14),
-                    BLUE,
-                    3,
-                );
-            }
-            // Nothing to disconnect. A click opens the list of devices.
-            NoticeKind::Picture { device, .. } => {
-                title(180, tr::picture_taken());
-                text(dc, v.rect(218, 0, 128, HEIGHT), device, v.scale(13), WHITE, 0);
-                text(dc, v.rect(350, 0, 140, HEIGHT), peer, v.scale(13), WHITE, 0);
-            }
-        }
-    }
+    text(
+        dc,
+        v.rect(32, 0, 128, HEIGHT),
+        tr::being_controlled(),
+        v.scale(14),
+        WHITE,
+        1,
+    );
+    text(
+        dc,
+        v.rect(164, 0, 84, HEIGHT),
+        &format!("00:00:{elapsed:02}"),
+        v.scale(15),
+        WHITE,
+        4,
+    );
+    let peer = if peer.is_empty() {
+        tr::paired_device()
+    } else {
+        &peer
+    };
+    text(dc, v.rect(250, 0, 146, HEIGHT), peer, v.scale(13), WHITE, 0);
+    card(dc, v.rect(ACTION, 6, 92, 28), WHITE, WHITE, v.scale(10));
+    text(
+        dc,
+        v.rect(ACTION, 6, 92, 28),
+        tr::disconnect(),
+        v.scale(14),
+        BLUE,
+        3,
+    );
     BitBlt(front, 0, 0, w, h, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
     DeleteObject(bitmap);
@@ -241,7 +237,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 && (0..r.bottom).contains(&y)
             {
                 let main = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
-                let cmd = if x * WIDTH >= ACTION * r.right && target().is_some() {
+                let cmd = if x * WIDTH >= ACTION * r.right {
                     DISCONNECT_DESKTOP
                 } else {
                     OPEN

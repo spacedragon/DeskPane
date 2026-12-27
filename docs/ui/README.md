@@ -16,10 +16,11 @@ Code comments refer to the sections of this document by number. When adding or r
 
 | Part | Platform | Description |
 | --- | --- | --- |
-| Client | macOS | Main window, session window, terminal window |
-| Host | Windows | Service, desktop agent, tray process (panel, tray menu, floating bar, pairing review window) |
+| Client | macOS, Windows, Linux | Main window, session window, terminal window |
+| Host | Windows | App or system service with a desktop agent and tray process (panel, tray menu, floating bar, pairing review window) |
+| Host | Linux | App with one-time System sharing setup on KDE Wayland, or command-line Host |
 
-The Windows side only provides the Host function and has no client interface. The service runs in Session 0 and shows no interface. A separate process in the session of the logged-in user provides the panel and tray, and reads status over a named pipe. windows-host.md is authoritative for processes and privilege boundaries.
+The service runs in Session 0 and shows no interface. A separate process in the session of the logged-in user provides the panel and tray, and reads status over a named pipe. windows-host.md is authoritative for processes and privilege boundaries.
 
 ## 2. Artboard Index
 
@@ -223,17 +224,24 @@ Source: [Main.dc.html](mockups/Main.dc.html). Sidebar 248 on the left, content o
 
 **Sidebar**, from top to bottom: 52 left free for the window buttons; logo and “DeskPane”; search box; “my devices” (我的设备) and “+” (pair a new device); device list, followed by “nearby, not paired” (附近未配对的设备) while there are any; “connect by address” (通过地址连接) in the group “connection” (连接). “Nearby” lists devices that announce themselves on the LAN and are neither paired nor this computer. A click opens the pairing sheet with the device selected. Names are unverified claims, so pairing still needs the comparison on both sides. The **Settings** (设置) entry stays at the bottom, outside the scrolling device list. It opens language, privacy and About DeskPane in the main pane. While a newer release is known, the Settings entry shows the small tag “Update” (有更新). There is no popup. The About card offers **Update and restart** (更新并重启), then shows progress, the question before interrupting a session, the failure with its reason, or the new version. See [../updates.md](../updates.md). Capture cards and device settings remain specific to the selected device.
 
-**Header** (height 56): status tag, device name, “…” menu (copy address or connection code, unpair…). On the right the notification button, and “return to session” (返回会话) while there is a session.
+**Header** (height 56): status tag, device name, “…” menu (copy address or connection code, unpair… — available for every saved device, including when not found or after a failed connection). On the right the notification button, and “return to session” (返回会话) while there is a session.
 
-**Preview card**: the video area is at most 336 high and covered by a `rgba(9,11,16,0.55)` mask. In the middle “enter desktop →” (进入桌面 →), below it one line about the video source, for example “network video · 3840 × 2160 · 60 Hz” (网络视频 · 3840 × 2160 · 60 Hz). The card never starts a connection by itself. It shows the first of these that applies, with a tag at the top left:
+**Preview card**: the video area is at most 336 high and covered by a `rgba(9,11,16,0.55)` mask. In the middle “enter desktop →” (进入桌面 →), below it one line about the video source, for example “network video · 3840 × 2160 · 60 Hz” (网络视频 · 3840 × 2160 · 60 Hz). The card never starts a connection by itself and has no picture tag. It shows the first of these that applies:
 
-| Picture | Tag |
+| Situation | Picture |
 | --- | --- |
-| Live picture of a local capture card while no session is open | None |
-| Frosted preview of this Host, also during a session, under the same mask | “Preview · today 10:41” (预览 · 今天 10:41) |
-| None. Background `#203453` and one line that says why | None. No preview (暂无预览), or previews are off |
+| A local capture card is the video source of this device | Its live picture under the mask, read on this computer and not blurred |
+| The network desktop of this device is open and a valid preview has arrived | Blurred colors of that desktop, under the same mask |
+| The network desktop is open without a valid preview | Dark video background, no explanation |
+| Network video is not running | Background `#203453` and “Open the desktop to start video” (进入桌面后开始显示画面) |
 
-The Host blurs the preview before sending it, and sends one each time it comes online. The client keeps it in memory only and drops it as soon as the Host is locked, masked, paused or offline, ends the pairing, or cannot tell. Settings › Privacy turns it off.
+**Blurred preview**: the session window shows the desktop at normal quality. The device page never mirrors that picture. The Host reduces a new desktop image to 16 × 10 averaged cells, blurs them and only then sends this small color field (`VideoHealth.preview`) within the open session. Ordinary text and icons are averaged away, but the rough layout, large shapes and colors remain visible. View only is enough to receive it. Only Windows Hosts that support this feature produce one. Older Hosts and Linux Hosts leave the card without a preview.
+
+The Host sends a preview only while remote access is on, the pairing is valid, the client confirms that it is displaying the video, and Windows reports an unlocked ordinary desktop without protected content. If a check fails or cannot be completed, nothing is sent. A sample lasts at most 3 seconds, so a still desktop can lose its preview until a new image is captured. The client hides the preview when a report arrives without one, after about a second without reports, and when the video pauses or the session ends.
+
+Previews stay in memory and are never written to disk or shown after the session. Earlier versions saved a clear picture per device in `last_pictures`. The client no longer reads these files. It deletes them at startup and, if that fails, tries again every 10 seconds and on quitting. A file that stays locked can therefore remain on disk, but this version never shows it.
+
+Settings › Privacy › “Show blurred desktop previews” (显示模糊处理的桌面预览) is on by default. Turning it off hides the preview immediately. Turning it on takes effect with the next connection. It does not affect the session window or local capture cards.
 
 **Main action row**: height 64, four equal parts, icon and text centered, separated by vertical lines 24 high. From left to right:
 
@@ -259,12 +267,16 @@ All options are **saved per device**. Changing one device does not affect others
 
 | Card | Content |
 | --- | --- |
-| Display and clipboard (显示与剪贴板) | Display, clipboard sync |
-| Video and audio (视频与音频) | Video source (network video, each capture card, 4K test pattern), mute, volume, mute when the window loses focus, entry “capture and audio details” (采集与音频详情) |
+| Display and clipboard (显示与剪贴板) | Display, virtual display switch, clipboard sync. Show mode, resolution, refresh rate and actions only when the switch is on. |
+| Video and audio (视频与音频) | Video source (Network video and one External input dropdown for capture cards and built-in or virtual cameras), mute, volume, mute when the window loses focus, entry “capture and audio details” (采集与音频详情) |
 | Remote control (远程控制) | Hide the local cursor while controlling, forward system shortcuts, reconnect automatically |
 | About this client (关于此客户端) | Name of this computer, Client ID, network transport, configuration file path |
 
 The switches in the mockup only show their style. The code is authoritative for default values.
+
+The same selectors appear in the control center. Turn off original display temporarily disables the original main display. Mirror (the default) can use a lower shared mode. Extend adds desktop space.
+
+The macOS app exposes the synthetic 4K test pattern only when launched with `--test`. For example, launch the app executable with `--test --source test` to start with that pattern. A normal launch keeps it out of the device list, including after hot-plug.
 
 ### 6.2 Terminal Window
 
@@ -280,9 +292,9 @@ Source: [Local.dc.html](mockups/Local.dc.html). A single window with a fixed siz
 
 - **Top**: logo, “local Host” (本机 Host), service status tag.
 - **Status strip** (height 120): light blue while waiting, with “service running · waiting for connections” (服务运行中 · 等待连接) and “disconnect and pause control” (断开并暂停控制). When paused, the button becomes “allow remote control” (允许远程控制).
-- **Pair a new device**: 6-digit pairing code and countdown, “regenerate” (重新生成), “copy pairing information” (复制配对信息), the LAN address, the network connection (copy Ticket) and the certificate fingerprint. Without a pairing code it shows `------` and “generate pairing code” (生成配对码), and “copy pairing information” is disabled.
+- **Pair a new device** shows the LAN address, Ticket and certificate fingerprint. With the service installed, only an administrator can create or read the six-digit code and copy the pairing information. The ordinary panel shows the countdown and lets the user invalidate the code.
 - **Windows service**: install, start or stop the service, uninstall the service.
-- **Access policy**: terminal permission and clipboard sync. While there is a pairing request, the request card replaces this card (see section 9).
+- **Pairing warning** explains the access a paired device gets. A pending nearby request replaces this warning (see section 9).
 
 ### 7.1 Pairing Request Review
 
@@ -324,13 +336,13 @@ The keyboard and mouse tag of the former title bar could be clicked to toggle co
 **Control center**: top right, 16 from the edges, width 340, corner radius 12, `hud.bg`. Full content in [ControlCenter.dc.html](mockups/ControlCenter.dc.html).
 
 1. Title and close button. In full screen the close button is replaced by “leave full screen” (退出全屏).
-2. Display, clipboard sync.
-3. Video source: network video, capture cards.
+2. Display, virtual display switch and clipboard sync.
+3. Network video and the External input dropdown, as in Device Settings.
 4. Picture: fit to window or 1 : 1 original pixels, brightness.
 5. Audio: mute, volume. For network video only, audio quality (automatic, PCM, Opus 128, Opus 256) and the actual current format.
-6. Sync mode: automatic, game, media. While controlling, and if the Host recognized the foreground application, office, game or media can be remembered for that application, or the memory removed. Maximum video bitrate: automatic, 6, 12, 25, 50, 100, −, +, up to 240 Mbps. The steps are 1 Mbps below 20, 5 below 60 and 10 above. An older Host accepts 45 at most, so 45 replaces 50 and 100. Frame rate: automatic (the refresh rate of the display the window is on), 1.5× and 2×, labelled with the resulting number such as “120 fps”. The heading shows the rate the Host really uses. Both are saved per Host and apply to the running stream. Network video only.
+6. Sync mode: automatic, game, media. While controlling, and if the Host recognized the foreground application, office, game or media can be remembered for that application, or the memory removed. Maximum video bitrate: automatic, 6, 12, 25, 50, 100, −, +, up to 240 Mbps. The steps are 1 Mbps below 20, 5 below 60 and 10 above. An older Host accepts 45 at most, so 45 replaces 50 and 100. Frame rate can follow the client screen at 0.5×, 1× (default), 1.5× or 2× its refresh rate, or use a custom limit of 15–480 fps. The heading shows the active limit. Both settings are saved per Host. Hosts without live adjustment use the new frame rate at the next stream start. Network video only.
 7. Input: forward system shortcuts, hide the local cursor, relative mouse.
-8. Show performance statistics (network video only), Ctrl + Alt + Del (only while controlling).
+8. Performance statistics overlay for network video (Off / Minimal / Normal / Detailed). Outlined text on a translucent background sits in any corner or at the center of any edge. Top and bottom center use a horizontal layout. The overlay moves below overlapping hints. Ctrl + Alt + Del is available only while controlling.
 9. “Leave the desktop and disconnect the Host” (退出桌面并断开主机), **fixed at the bottom**, does not scroll with the content.
 
 If the content is taller than the window, only the middle part scrolls. Mouse events inside the panel are not forwarded to the Host, nor is the click outside the panel that closes it. In full screen the control center entry docks at the window edge.
@@ -359,18 +371,18 @@ Being controlled (本机被控中)                          disabled, dynamic st
 Network connection · … (网络连接 · …)                  disabled, shown when enabled
 ──────────
 Open DeskPane (打开 DeskPane)                         default item
-Copy pairing code (复制配对码)                         without a code: generate pairing code (生成配对码)
+Copy pairing code (复制配对码)                         when the code is visible to this user
+Create pairing code (生成配对码)                       requires administrator approval in service mode
+Invalidate code                                      while a code is active
 Copy pairing information / address / Ticket          hidden when unavailable
   (复制配对信息 / 复制地址 / 复制 Ticket)
 ──────────
 ✓ Allow remote control (允许远程控制)
 Disconnect now                                      Disconnect all for terminal-only visits
-✓ Allow clipboard sync (允许剪贴板同步)
 ──────────
 Stop service (停止服务)                                depending on state: start service (启动服务) or
                                                      install and start service (安装并启动服务)
 Uninstall service (卸载服务)                           hidden when not installed
-Independent terminal permission › (独立终端权限 ›)      shown when there are paired devices
 ──────────
 Quit tray (退出托盘)
 ```

@@ -17,14 +17,21 @@ use deskpane_protocol::{
 };
 use uuid::Uuid;
 
-type Offers = HashMap<(String, String), Vec<PathBuf>>;
+struct Offer {
+    update_id: String,
+    generation: u64,
+    paths: Vec<PathBuf>,
+    // Moving to the next copy keeps accepted downloads alive. Clearing
+    // permission drops the only strong reference, even on rapid re-grant.
+    grant: Arc<()>,
+}
 
 /// Host-wide authorized store of active file clipboard offers so a client's
 /// dedicated file-transfer connection can pull copied files without exposing
 /// raw Host paths or carrying bulk data over the desktop control stream.
 #[derive(Clone, Default)]
 pub struct FileClipboardOfferStore {
-    inner: Arc<Mutex<Offers>>,
+    inner: Arc<Mutex<HashMap<String, Offer>>>,
 }
 
 impl FileClipboardOfferStore {
@@ -33,25 +40,29 @@ impl FileClipboardOfferStore {
     }
 
     /// Registers the latest offer for `client_id`, replacing any previous offer for that client.
-    pub fn set_offer(&self, client_id: &str, update_id: String, paths: Vec<PathBuf>) {
+    pub fn set_offer(&self, client_id: &str, update_id: String, generation: u64, paths: Vec<PathBuf>) {
         let mut map = self.inner.lock().unwrap();
-        map.retain(|(cid, _), _| cid != client_id);
-        map.insert((client_id.to_string(), update_id), paths);
+        let grant = map.remove(client_id)
+            .filter(|offer| offer.generation == generation)
+            .map(|offer| offer.grant)
+            .unwrap_or_default();
+        map.insert(client_id.to_string(), Offer { update_id, generation, paths, grant });
     }
 
-    pub fn resolve(&self, client_id: &str, update_id: &str) -> Option<Vec<PathBuf>> {
-        self.inner
-            .lock()
-            .unwrap()
-            .get(&(client_id.to_string(), update_id.to_string()))
-            .cloned()
+    pub(super) fn resolve(
+        &self,
+        client_id: &str,
+        update_id: &str,
+        generation: u64,
+    ) -> Option<(Vec<PathBuf>, std::sync::Weak<()>)> {
+        let map = self.inner.lock().unwrap();
+        let offer = map.get(client_id)?;
+        (offer.update_id == update_id && offer.generation == generation)
+            .then(|| (offer.paths.clone(), Arc::downgrade(&offer.grant)))
     }
 
     pub fn clear_client(&self, client_id: &str) {
-        self.inner
-            .lock()
-            .unwrap()
-            .retain(|(cid, _), _| cid != client_id);
+        self.inner.lock().unwrap().remove(client_id);
     }
 
     pub fn clear_all(&self) {
@@ -127,6 +138,18 @@ impl FileClipboardCoordinator {
             applied: true,
             reason: None,
         }
+    }
+
+    /// False for the echo of a remote update and for repeated notifications,
+    /// as for text. A copy that may not be shared is news all the same.
+    pub(crate) fn is_news(&self, paths: &[PathBuf]) -> bool {
+        self.pending_echo_paths.as_deref() != Some(paths)
+            && self.last_broadcast_paths.as_deref() != Some(paths)
+    }
+
+    /// Something else replaced the last files, so copying them again counts.
+    pub(crate) fn forget_last(&mut self) {
+        self.last_broadcast_paths = None;
     }
 
     /// Processes a local OS file-clipboard change (e.g. Windows Explorer `CF_HDROP`).

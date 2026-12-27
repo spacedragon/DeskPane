@@ -9,6 +9,7 @@ use std::{
 
 /// Host-local, separate from pairing records. The session owns the only
 /// writer. Rotating the token also fences clicks delayed across Alt-Tab.
+#[derive(Clone)]
 pub(crate) struct Preferences {
     path: PathBuf,
     owner: String,
@@ -51,6 +52,14 @@ impl Preferences {
             };
         }
         self.state
+    }
+
+    /// Focus may have changed during the write. Keep the current token.
+    pub fn adopt(&mut self, saved: Self) {
+        self.entries = saved.entries;
+        if self.active != 0 {
+            self.state.mode = self.entries.get(&self.key()).copied();
+        }
     }
 
     pub fn update(&mut self, request: AppScene, s: Snapshot) -> io::Result<()> {

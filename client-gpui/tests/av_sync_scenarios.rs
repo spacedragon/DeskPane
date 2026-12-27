@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use deskpane_gpui::{
     model::{
         frame_rate::FrameRate,
+        stats_overlay::{StatsDetail, StatsSnapshot},
         store::{ClientPrefsData, ClientPrefsStore},
     },
     sync::{
@@ -531,7 +532,9 @@ fn chinese_ui_and_stats_labels_never_expose_underlying_library_names() {
             snap.offset_ms = Some(3.5);
             snap.uncertainty_ms = Some(7.0);
         }
-        let line = snap.overlay_line();
+        let line = StatsSnapshot { sampled: true, av_sync: snap, ..Default::default() }
+            .items(StatsDetail::Detailed)
+            .join("\n");
         let line_low = line.to_ascii_lowercase();
         for bad in forbidden {
             assert!(!line_low.contains(bad), "overlay line leaked '{bad}': {line}");
@@ -549,11 +552,11 @@ fn per_host_ceiling_survives_restart_and_does_not_leak() {
     let mut prefs = store.load();
     prefs.video_limits_mbps.insert("first".into(), 6);
     prefs.video_limits_mbps.insert("second".into(), 12);
-    prefs.frame_rates.insert("second".into(), FrameRate::Double);
+    prefs.set_frame_rate("second", FrameRate::Double);
     store.save(&prefs).unwrap();
     let mut loaded = store.load();
-    assert_eq!(loaded.frame_rates.get("first"), None);
-    assert_eq!(loaded.frame_rates.get("second"), Some(&FrameRate::Double));
+    assert_eq!(loaded.frame_rate("first"), FrameRate::Auto);
+    assert_eq!(loaded.frame_rate("second"), FrameRate::Double);
     // Preferences of an older version have no frame rate.
     assert!(serde_json::from_str::<ClientPrefsData>("{}").unwrap().frame_rates.is_empty());
     assert_eq!(loaded.video_limits_mbps.get("first"), Some(&6));

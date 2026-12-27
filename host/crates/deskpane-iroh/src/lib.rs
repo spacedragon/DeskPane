@@ -5,6 +5,8 @@ mod identity;
 pub mod in_flight;
 pub mod trace;
 use deskpane_protocol::messages::{TraceStage, VideoTrace};
+mod interfaces;
+pub use interfaces::lan_address;
 mod lan;
 use bytes::{BufMut, BytesMut};
 use deskpane_protocol::{MediaDatagramHeader, MAX_UNI_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN};
@@ -101,7 +103,20 @@ pub fn configure_file_transfer_stream(send: &SendStream) {
 /// Video uni-streams opt out of round-robin scheduling per stream (`set_incremental(false)`),
 /// so they are sent in FIFO order while higher-priority control preempts video.
 pub fn media_transport_config() -> QuicTransportConfig {
+    transport_config(None)
+}
+
+/// Ask for a prompt ACK of the last video packet without changing the
+/// packet threshold. Peers without ACK_FREQUENCY ignore this request.
+pub fn video_sender_transport_config() -> QuicTransportConfig {
+    let mut ack = iroh::endpoint::AckFrequencyConfig::default();
+    ack.max_ack_delay(Some(Duration::from_millis(3)));
+    transport_config(Some(ack))
+}
+
+fn transport_config(ack: Option<iroh::endpoint::AckFrequencyConfig>) -> QuicTransportConfig {
     QuicTransportConfig::builder()
+        .ack_frequency_config(ack)
         .datagram_receive_buffer_size(Some(64 * 1024))
         .datagram_send_buffer_size(64 * 1024)
         .send_window(4 * 1024 * 1024)

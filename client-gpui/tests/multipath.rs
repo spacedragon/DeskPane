@@ -54,6 +54,14 @@ fn socket(ep: &Endpoint) -> std::net::SocketAddr {
     ([127, 0, 0, 1], port).into()
 }
 
+// These deadlines measure QUIC. Creating a new device key includes a
+// synchronous flush and, on Windows, protecting it with DPAPI.
+fn session(dir: &tempfile::TempDir) -> (HostSessionClient, async_channel::Receiver<HostClientEvent>) {
+    let key = dir.path().join("client.key");
+    deskpane_iroh::load_secret(&key).unwrap();
+    HostSessionClient::new(Arc::new(IrohTransport::new(key)))
+}
+
 #[tokio::test]
 async fn simultaneous_cached_paths_without_discovery_send_just_one_hello() {
     let key = SecretKey::generate();
@@ -65,8 +73,7 @@ async fn simultaneous_cached_paths_without_discovery_send_just_one_hello() {
             .with_ip_addr(socket(&b)),
     );
     let dir = tempfile::tempdir().unwrap();
-    let (client, _events) =
-        HostSessionClient::new(Arc::new(IrohTransport::new(dir.path().join("client.key"))));
+    let (client, _events) = session(&dir);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = tokio::task::JoinSet::new();
     for ep in [a, b] {
@@ -156,8 +163,7 @@ async fn disconnect_cancels_pending_quic_before_hello() {
     let host = listener(SecretKey::generate(), RelayMode::Disabled).await;
     let peer = record(EndpointAddr::new(host.id()).with_ip_addr(socket(&host)));
     let dir = tempfile::tempdir().unwrap();
-    let (client, events) =
-        HostSessionClient::new(Arc::new(IrohTransport::new(dir.path().join("client.key"))));
+    let (client, events) = session(&dir);
     client.connect(peer, "legacy".into(), "Test".into());
     assert!(matches!(
         events.recv().await.unwrap(),
@@ -168,7 +174,6 @@ async fn disconnect_cancels_pending_quic_before_hello() {
         .unwrap()
         .unwrap();
     client.disconnect();
-    sleep(Duration::from_millis(100)).await;
     let got_stream = timeout(Duration::from_millis(800), async {
         let conn = incoming.await.ok()?;
         conn.accept_bi().await.ok()
@@ -233,7 +238,7 @@ async fn stale_ticket_recovers_through_discovery_and_refreshes_after_authenticat
     stale.set_port(1);
     let mut peer = record(EndpointAddr::new(live.0).with_ip_addr(stale));
     let pairs = PairingStore::new(path.join("pairs.json"));
-    pairs.upsert_host(peer.clone()).unwrap();
+    pairs.upsert_host(peer.clone(), &pairs.load()).unwrap();
     let (client, events) = HostSessionClient::new(Arc::new(IrohTransport::new(key)));
     client.connect(peer.clone(), "legacy".into(), "Test".into());
     assert!(matches!(

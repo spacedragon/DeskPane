@@ -1,6 +1,5 @@
 //! Real windows on a private, never displayed desktop. Explorer belongs to
 //! the user's desktop, so substitute only Shell_NotifyIconW and its callbacks.
-use super::super::NoticeKind;
 use super::*;
 use std::{
     cell::Cell,
@@ -97,11 +96,9 @@ fn private_desktop_tray_lifecycle() {
                 warning: false,
             },
             tip: "DeskPane test".into(),
-            notice: Some(Notice {
-                kind: NoticeKind::Control {
-                    id: "visit".into(),
-                    acquisition: 1,
-                },
+            notice: Some(ControlNotice {
+                id: "visit".into(),
+                acquisition: 1,
                 name: "Visitor".into(),
                 elapsed: 0,
             }),
@@ -211,39 +208,14 @@ fn private_desktop_tray_lifecycle() {
         assert!(shown.load(Ordering::Acquire));
         assert_eq!(ICONS.get(), 1);
         assert!(hide_minimized(main));
-        // A picture is announced in the same window. It takes no focus, stays
-        // out of captures and offers nothing to disconnect.
-        state.lock().unwrap().notice = Some(Notice {
-            kind: NoticeKind::Picture {
-                number: 1,
-                device: "12345678…abcdef".into(),
-            },
+        state.lock().unwrap().notice = Some(ControlNotice {
+            id: "visit".into(),
+            acquisition: 2,
             name: "Visitor".into(),
             elapsed: 0,
         });
         SendMessageW(tray, CHANGED, 0, 0);
         assert_ne!(IsWindowVisible(bar), 0);
-        let affinity = |hwnd| {
-            let mut affinity = 0;
-            GetWindowDisplayAffinity(hwnd, &mut affinity);
-            affinity
-        };
-        assert_eq!(affinity(bar), WDA_EXCLUDEFROMCAPTURE);
-        assert_eq!(GetActiveWindow(), focus);
-        assert_eq!(GetForegroundWindow(), foreground);
-        SendMessageW(tray, WM_COMMAND, DISCONNECT_DESKTOP, 0);
-        assert!(rx.try_recv().is_err());
-        state.lock().unwrap().notice = Some(Notice {
-            kind: NoticeKind::Control {
-                id: "visit".into(),
-                acquisition: 2,
-            },
-            name: "Visitor".into(),
-            elapsed: 0,
-        });
-        SendMessageW(tray, CHANGED, 0, 0);
-        assert_ne!(IsWindowVisible(bar), 0);
-        assert_eq!(affinity(bar), WDA_NONE);
         assert_eq!(IsWindowVisible(main), 0);
         assert_eq!(GetActiveWindow(), focus);
         assert_eq!(ICONS.get(), 1);

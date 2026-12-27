@@ -257,7 +257,7 @@ impl Updater {
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { staged.install() }).await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok(Started::Replaced | Started::HandedOver) => cx.quit(),
+                Ok(Started::Replaced | Started::HandedOver) => cx.dispatch_action(&super::controller::QuitApp),
                 Err(error) => this.fail(release, error, cx),
             });
         })

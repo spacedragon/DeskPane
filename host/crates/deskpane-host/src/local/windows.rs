@@ -31,7 +31,6 @@ use windows_sys::Win32::{
 /// the service. Upgrades and uninstallation remove it.
 pub const LEGACY_APPLICATION: &str = "deskpane-gpui.exe";
 pub const SERVICE_NAME: &str = "DeskPaneHost";
-pub use crate::role::ALLOW_TERMINAL;
 /// Held by whichever process shows the tray icon and relays the clipboard.
 pub const TRAY_MUTEX: &str = r"Local\DeskPane.Host.Tray.v1";
 type Result<T> = io::Result<T>;
@@ -286,6 +285,16 @@ pub fn connect(channel: Channel) -> Result<NamedPipeClient> {
     }
 }
 
+/// Full administrator tokens (including UAC disabled) already have access
+/// to the Admin pipe. The agent still checks the writer on each request.
+pub fn panel_request() -> Request {
+    if unsafe { administrator_member(null_mut()) } {
+        Request::CodeStatus {}
+    } else {
+        Request::PanelStatus {}
+    }
+}
+
 pub fn call(request: Request) -> Result<Snapshot> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -333,18 +342,10 @@ pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
     const SETUP: u32 = 240_000;
     let exe = match role {
         "--install" | "--upgrade" => return Ok((installer.to_path_buf(), SETUP)),
-        "--start" | "--stop" | "--uninstall" | "--resume" => installed()?,
+        "--start" | "--stop" | "--uninstall" | "--resume" | "--review-code" => installed()?,
         _ if role
             .strip_prefix("--review=")
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id)) =>
-        {
-            installed()?
-        }
-        _ if role
-            .strip_prefix(ALLOW_TERMINAL)
-            .or_else(|| role.strip_prefix(crate::role::ALLOW_GAMEPAD))
-            .or_else(|| role.strip_prefix(crate::role::ALLOW_FILE_TRANSFER))
-            .is_some_and(valid_device_id) =>
         {
             installed()?
         }
@@ -397,6 +398,15 @@ pub fn elevate_status(parent: HWND, role: &str, installer: &Path) -> Result<u32>
 /// Asks the user, through UAC, to run one service role, see `elevation`.
 /// Waits for it to finish, so never call this on a UI thread.
 pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
+    let generate = role == "--review-code";
+    if generate {
+        // An older installed program could mistake a new role for an app launch.
+        // Require support before elevating. Never retry Generate as Operator.
+        call(Request::PanelStatus {})?;
+        if unsafe { administrator_member(null_mut()) } {
+            return call(Request::Generate {}).map(drop);
+        }
+    }
     let (exe, timeout) = elevation(role, installer)?;
     let dir = wide(exe.parent().ok_or_else(denied)?);
     let path = wide(exe);
@@ -414,6 +424,10 @@ pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
         info.nShow = SW_SHOWNORMAL;
         checked(ShellExecuteExW(&mut info))?;
         let child = Handle::new(info.hProcess)?;
+        // The elevated panel can stay open until expiry. Do not block Pause.
+        if generate {
+            return Ok(());
+        }
         if WaitForSingleObject(child.0, timeout) != WAIT_OBJECT_0 {
             return Err(io::ErrorKind::TimedOut.into());
         }

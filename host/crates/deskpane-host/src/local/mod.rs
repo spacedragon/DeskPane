@@ -12,7 +12,10 @@ pub mod tray;
 pub mod windows;
 
 pub use foreground::{ForegroundHost, ForegroundOptions};
-pub use host::{lan_route, start_iroh, LocalHost};
+#[cfg(target_os = "linux")]
+pub use host::earlier_devices;
+pub(crate) use host::label;
+pub use host::{lan_route, revoke_offline, saved_devices, start_iroh, LocalHost};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,9 +26,9 @@ pub struct Snapshot {
     /// Only returned for TrayStatus. Legacy readers reject unknown fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<DesktopVisit>,
-    /// A device just got a still picture. Only for TrayStatus as well.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub picture: Option<PictureTaken>,
+    /// Always true since pairing alone decides, like the flags in `Device`.
+    /// Older applications still require these fields, and older services
+    /// still report what they withhold.
     pub clipboard_allowed: bool,
     pub clipboard_active: bool,
     pub input_error: Option<String>,
@@ -34,8 +37,14 @@ pub struct Snapshot {
     pub fingerprint: String,
     pub addresses: crate::session::HostAddresses,
     pub iroh: Option<crate::iroh_server::IrohStatus>,
+    /// Only new panel requests receive the short-lived success notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired: Option<String>,
     pub code: Option<String>,
+    /// Remaining validity, even on a panel that cannot read the code.
     pub seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_seconds: Option<u64>,
     pub controller: Option<String>,
     pub pending: Option<(String, String)>,
     pub comparison: Option<String>,
@@ -50,6 +59,47 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub file_transfers: usize,
     pub devices: Vec<Device>,
+    /// Only the Host in the Linux application has this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_sharing: Option<SystemSharing>,
+}
+
+/// Linux lets nobody see its desktop until the user has allowed it once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemSharing {
+    pub setup: SharingSetup,
+    /// A device asked for the desktop, but it was not set up.
+    pub wanted: bool,
+    /// It is set up, but the last attempt to share did not work.
+    pub failed: bool,
+    #[serde(default)]
+    pub retry_revoke: bool,
+    pub busy: bool,
+    /// Why the user could not set it up, in their language.
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharingSetup {
+    /// The system has not answered yet.
+    Unknown,
+    Missing,
+    Done,
+    // The rest cannot be set up here.
+    GamingMode,
+    X11,
+    OtherDesktop,
+    Root,
+    /// The desktop portal cannot be told to share without asking.
+    OldPortal,
+}
+
+impl SharingSetup {
+    pub fn supported(self) -> bool {
+        matches!(self, Self::Unknown | Self::Missing | Self::Done)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,9 +119,15 @@ fn is_zero(value: &usize) -> bool {
 }
 
 impl Device {
+    /// Video needs iroh. A device paired by address alone has no desktop where
+    /// that is the only picture, as on Linux.
+    pub fn over_iroh(&self) -> bool {
+        self.id.starts_with(deskpane_iroh::PREFIX)
+    }
+
     /// Names come from the visitor and may repeat. This does not.
     pub fn short_id(&self) -> String {
-        short_hex(self.id.trim_start_matches("iroh:"))
+        host::label(&short_hex(self.id.trim_start_matches("iroh:")))
     }
 }
 
@@ -94,46 +150,12 @@ pub struct DesktopVisit {
     pub control_seconds: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PictureTaken {
-    pub number: u64,
-    pub name: String,
-    /// `Device::short_id`, since names may repeat.
-    pub device: String,
-    pub seconds: u64,
-}
-
-/// What the active tray shows at the top of the screen for a moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Notice {
-    pub kind: NoticeKind,
+pub struct ControlNotice {
+    pub id: String,
+    pub acquisition: u64,
     pub name: String,
     pub elapsed: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NoticeKind {
-    Control { id: String, acquisition: u64 },
-    Picture { number: u64, device: String },
-}
-
-impl Notice {
-    /// Seconds left on the Host's monotonic clock.
-    pub fn remaining(&self) -> u64 {
-        let total = match self.kind {
-            NoticeKind::Control { .. } => NOTICE_SECONDS,
-            NoticeKind::Picture { .. } => PICTURE_SECONDS,
-        };
-        total.saturating_sub(self.elapsed)
-    }
-
-    pub fn target(&self) -> Option<DisconnectTarget> {
-        match &self.kind {
-            NoticeKind::Control { id, .. } => Some(DisconnectTarget::Desktop(id.clone())),
-            NoticeKind::Picture { .. } => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,7 +164,52 @@ pub enum DisconnectTarget {
     All,
 }
 
+/// Also guard plain text on systems without a private clipboard format or
+/// when a clipboard manager strips the marker and normalizes line endings.
+pub fn is_pairing_info(text: &str) -> bool {
+    let mut lines = text.lines();
+    lines.next().is_some_and(|code| {
+        code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+    }) && lines.next_back().and_then(|s| s.strip_prefix("SHA256 "))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl Snapshot {
+    /// The client accepts this block in one paste. Preserve the ticket and
+    /// certificate pin alongside the code so neither has to be retyped.
+    pub fn pairing_info(&self) -> String {
+        [
+            self.code.clone(),
+            self.addresses.lan.clone(),
+            self.addresses.ticket.clone(),
+            Some(format!("SHA256 {}", self.fingerprint)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\r\n")
+    }
+
+    /// Use only the private writer. A failed or stale copy must never look
+    /// successful or fall back to publishing an unmarked secret.
+    pub fn copy_pairing_info<E>(
+        &self,
+        write_private: impl FnOnce(String) -> Result<(), E>,
+    ) -> Result<(), &'static str> {
+        self.code.as_ref().ok_or_else(deskpane_i18n::copy_failed)?;
+        if self.addresses.lan.iter().chain(&self.addresses.ticket).all(|s| s.trim().is_empty()) {
+            return Err(deskpane_i18n::pairing_no_address());
+        }
+        write_private(self.pairing_info()).map_err(|_| deskpane_i18n::copy_failed())
+    }
+
+    /// Whether the Host is an earlier version that still withholds something
+    /// from a paired device.
+    pub fn withholds(&self) -> bool {
+        let everything = |d: &Device| d.gamepad && d.terminal && d.file_transfer;
+        !self.devices.is_empty() && !(self.clipboard_allowed && self.devices.iter().all(everything))
+    }
+
     pub fn disconnect_target(&self) -> Option<DisconnectTarget> {
         if self.controller.is_some() {
             self.desktop
@@ -153,35 +220,18 @@ impl Snapshot {
         }
     }
 
-    /// Control matters more than a picture taken before it.
-    pub fn notice(&self) -> Option<Notice> {
-        self.control_notice().or_else(|| self.picture_notice())
-    }
-
-    fn control_notice(&self) -> Option<Notice> {
-        let desktop = self.desktop.as_ref().filter(|_| !self.viewing)?;
-        let notice = Notice {
-            kind: NoticeKind::Control {
-                id: desktop.id.clone(),
-                acquisition: desktop.acquisition,
-            },
+    pub fn control_notice(&self) -> Option<ControlNotice> {
+        let desktop = self.desktop.as_ref()?;
+        let elapsed = desktop.control_seconds?;
+        if self.viewing || elapsed >= NOTICE_SECONDS {
+            return None;
+        }
+        Some(ControlNotice {
+            id: desktop.id.clone(),
+            acquisition: desktop.acquisition,
             name: self.controller.clone()?,
-            elapsed: desktop.control_seconds?,
-        };
-        (notice.remaining() > 0).then_some(notice)
-    }
-
-    fn picture_notice(&self) -> Option<Notice> {
-        let picture = self.picture.as_ref()?;
-        let notice = Notice {
-            kind: NoticeKind::Picture {
-                number: picture.number,
-                device: picture.device.clone(),
-            },
-            name: picture.name.clone(),
-            elapsed: picture.seconds,
-        };
-        (notice.remaining() > 0).then_some(notice)
+            elapsed,
+        })
     }
 }
 
@@ -200,9 +250,6 @@ impl DisconnectTarget {
 
 /// Both trays use the agent's monotonic control clock, independent of session age.
 pub const NOTICE_SECONDS: u64 = 3;
-/// Nobody asked for this one, so it stays a little longer. It must end before
-/// the Host takes another picture, see `snapshot.rs`.
-pub const PICTURE_SECONDS: u64 = 5;
 
 /// Device identities cross a command line and a pipe, so only the forms that
 /// pairing produces are accepted there.
@@ -217,6 +264,8 @@ pub fn valid_device_id(id: &str) -> bool {
 pub enum Channel {
     Audio,
     Clipboard,
+    /// Images only, so that a large one never holds up text.
+    ClipboardImage,
     Status,
     Operator,
     Admin,
@@ -226,17 +275,19 @@ pub enum Channel {
 #[serde(tag = "action", deny_unknown_fields)]
 pub enum Request {
     Clipboard {},
-    SetClipboard {
-        allowed: bool,
-    },
+    ClipboardImage {},
     Disconnect {},
     /// End the visitor's desktop without cancelling independent terminals.
     DisconnectDesktop {
         id: String,
     },
     TrayStatus {},
+    PanelStatus {},
     Status {},
     Generate {},
+    /// Only administrators may see an unspent service code.
+    CodeStatus {},
+    CancelCode {},
     Pause {},
     Review {
         id: String,
@@ -248,20 +299,9 @@ pub enum Request {
         id: String,
     },
     Resume {},
-    AllowGamepad { id: String },
-    DenyGamepad { id: String },
-    AllowTerminal {
-        id: String,
-    },
-    DenyTerminal {
-        id: String,
-    },
-    AllowFileTransfer {
-        id: String,
-    },
-    DenyFileTransfer {
-        id: String,
-    },
+    /// Lets the Linux desktop be shared without asking each time.
+    SetUpSharing {},
+    RevokeSharing {},
     /// Forgets a paired device and ends its sessions.
     Revoke {
         id: String,
@@ -272,23 +312,22 @@ impl Request {
     pub fn channel(&self) -> Channel {
         match self {
             Self::Clipboard {} => Channel::Clipboard,
-            Self::SetClipboard { .. } | Self::Disconnect {} | Self::DisconnectDesktop { .. } => {
-                Channel::Operator
-            }
-            Self::Status {} | Self::TrayStatus {} => Channel::Status,
-            Self::Review { .. }
-            | Self::Generate {}
+            Self::ClipboardImage {} => Channel::ClipboardImage,
+            Self::Status {} | Self::TrayStatus {} | Self::PanelStatus {} => Channel::Status,
+            Self::Disconnect {}
+            | Self::DisconnectDesktop { .. }
+            | Self::Review { .. }
+            | Self::CancelCode {}
             | Self::Pause {}
             | Self::Deny { .. }
-            | Self::DenyGamepad { .. }
-            | Self::DenyTerminal { .. }
-            | Self::DenyFileTransfer { .. }
             | Self::Revoke { .. } => Channel::Operator,
-            Self::Approve { .. }
+            // Whatever opens this computer to others.
+            Self::Generate {}
+            | Self::CodeStatus {}
+            | Self::Approve { .. }
             | Self::Resume {}
-            | Self::AllowGamepad { .. }
-            | Self::AllowTerminal { .. }
-            | Self::AllowFileTransfer { .. } => Channel::Admin,
+            | Self::SetUpSharing {}
+            | Self::RevokeSharing {} => Channel::Admin,
         }
     }
 }
@@ -313,6 +352,26 @@ pub fn authorize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_copy_reports_a_busy_clipboard_and_never_retries_as_plain_text() {
+        let mut s = Snapshot { code: Some("482913".into()), ..Default::default() };
+        assert_eq!(s.copy_pairing_info::<()>(|_| panic!("no route")), Err(deskpane_i18n::pairing_no_address()));
+        s.addresses.lan = Some("192.0.2.7:39450".into());
+        let mut attempts = 0;
+        let result = s.copy_pairing_info(|text| {
+            attempts += 1;
+            assert_eq!(text, s.pairing_info());
+            Err("clipboard busy")
+        });
+        assert_eq!(result, Err(deskpane_i18n::copy_failed()));
+        assert_eq!(attempts, 1);
+        s.addresses.lan = None;
+        s.addresses.ticket = Some("ticket".into());
+        assert_eq!(s.copy_pairing_info(|_| Ok::<_, ()>(())), Ok(()));
+        s.code = None;
+        assert_eq!(s.copy_pairing_info::<()>(|_| panic!("stale code")), Err(deskpane_i18n::copy_failed()));
+    }
 
     #[test]
     fn deny_cross_session_cross_channel_and_malformed() {
@@ -370,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn only_administrators_grant_terminals_and_replies_stay_bounded() {
+    fn only_administrators_open_the_service_and_replies_stay_bounded() {
         let id = format!("iroh:{}", "f".repeat(64));
         assert!(valid_device_id(&id));
         for bad in [
@@ -383,13 +442,32 @@ mod tests {
         ] {
             assert!(!valid_device_id(bad), "{bad:?}");
         }
-        let allow = serde_json::to_vec(&Request::AllowTerminal { id: id.clone() }).unwrap();
-        assert!(authorize(&allow, Channel::Admin, Some(3), 3, true).is_some());
-        assert!(authorize(&allow, Channel::Admin, Some(3), 3, false).is_none());
-        assert!(authorize(&allow, Channel::Operator, Some(3), 3, true).is_none());
-        let deny = serde_json::to_vec(&Request::DenyTerminal { id: "x".repeat(96) }).unwrap();
-        assert!(deny.len() <= MAX_REQUEST);
-        assert!(authorize(&deny, Channel::Operator, Some(3), 3, false).is_some());
+        for open in [
+            Request::Generate {},
+            Request::CodeStatus {},
+            Request::Approve { id },
+            Request::Resume {},
+            Request::SetUpSharing {},
+            Request::RevokeSharing {},
+        ] {
+            let open = serde_json::to_vec(&open).unwrap();
+            assert!(authorize(&open, Channel::Admin, Some(3), 3, true).is_some());
+            assert!(authorize(&open, Channel::Admin, Some(3), 3, false).is_none());
+            assert!(authorize(&open, Channel::Operator, Some(3), 3, true).is_none());
+            assert!(authorize(&open, Channel::Operator, Some(3), 3, false).is_none());
+            assert!(authorize(&open, Channel::Admin, Some(3), 4, true).is_none());
+            assert!(authorize(&open, Channel::Status, Some(3), 3, true).is_none());
+        }
+        // An application of an earlier version may still ask for these.
+        for gone in [
+            &br#"{"action":"AllowTerminal","id":"a"}"#[..],
+            br#"{"action":"DenyTerminal","id":"a"}"#,
+            br#"{"action":"SetClipboard","allowed":false}"#,
+        ] {
+            for channel in [Channel::Admin, Channel::Operator] {
+                assert!(authorize(gone, channel, Some(3), 3, true).is_none());
+            }
+        }
         // Taking access away never needs an administrator.
         let revoke = serde_json::to_vec(&Request::Revoke { id: "x".repeat(96) }).unwrap();
         assert!(revoke.len() <= MAX_REQUEST);
@@ -410,6 +488,22 @@ mod tests {
             ..Snapshot::default()
         };
         assert!(serde_json::to_vec(&full).unwrap().len() + 3000 < MAX_REPLY);
+    }
+
+    #[test]
+    fn a_service_of_an_earlier_version_is_recognized_by_what_it_withholds() {
+        let read = |clipboard: bool, device: &str| -> Snapshot {
+            let mut json = serde_json::to_value(Snapshot::default()).unwrap();
+            json["clipboard_allowed"] = clipboard.into();
+            json["devices"] = serde_json::from_str(device).unwrap();
+            serde_json::from_value(json).unwrap()
+        };
+        let full = r#"[{"id":"a","name":"A","gamepad":true,"terminal":true,"file_transfer":true}]"#;
+        assert!(!read(true, full).withholds());
+        assert!(read(false, full).withholds());
+        // Before file transfer and the gamepad existed, neither was reported.
+        assert!(read(true, r#"[{"id":"a","name":"A","terminal":true}]"#).withholds());
+        assert!(!read(false, "[]").withholds(), "nobody to withhold it from");
     }
 
     #[test]
@@ -435,9 +529,7 @@ mod tests {
                 let notice = snapshot.control_notice();
                 assert_eq!(notice.is_some(), seconds < NOTICE_SECONDS);
                 if let Some(notice) = notice {
-                    let id = "same-session".to_owned();
-                    assert_eq!(notice.kind, NoticeKind::Control { id, acquisition });
-                    assert_eq!(notice.elapsed, seconds);
+                    assert_eq!((notice.acquisition, notice.elapsed), (acquisition, seconds));
                 }
             }
         }
@@ -450,39 +542,15 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_is_announced_for_a_moment_but_never_instead_of_control() {
-        let mut snapshot = Snapshot {
-            picture: Some(PictureTaken {
-                number: 7,
-                name: "Laptop".into(),
-                device: "12345678…abcdef".into(),
-                seconds: 0,
-            }),
-            ..Snapshot::default()
-        };
-        let notice = snapshot.notice().unwrap();
-        assert_eq!((notice.name.as_str(), notice.remaining()), ("Laptop", PICTURE_SECONDS));
-        assert!(notice.target().is_none(), "there is nothing to disconnect");
-        snapshot.controller = Some("Visitor".into());
-        snapshot.desktop = Some(DesktopVisit {
-            id: "visit".into(),
-            acquisition: 1,
-            control_seconds: Some(0),
-        });
-        assert!(snapshot.notice().unwrap().target().is_some());
-        snapshot.desktop = None;
-        snapshot.picture.as_mut().unwrap().seconds = PICTURE_SECONDS;
-        assert!(snapshot.notice().is_none());
-    }
-
-    #[test]
     fn isolate_clipboard_and_disconnect_from_status_and_admin() {
         for request in [
             Request::Clipboard {},
+            Request::ClipboardImage {},
             Request::TrayStatus {},
+            Request::PanelStatus {},
+            Request::CancelCode {},
             Request::Disconnect {},
             Request::DisconnectDesktop { id: "visit".into() },
-            Request::SetClipboard { allowed: false },
         ] {
             let bytes = serde_json::to_vec(&request).unwrap();
             for channel in [
@@ -490,6 +558,7 @@ mod tests {
                 Channel::Operator,
                 Channel::Admin,
                 Channel::Clipboard,
+                Channel::ClipboardImage,
                 Channel::Audio,
             ] {
                 assert_eq!(

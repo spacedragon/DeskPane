@@ -156,13 +156,9 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
         HostOwner::Application(true) => Route::Direct,
         HostOwner::Service(true) if request.channel() != Channel::Admin => Route::Direct,
         HostOwner::Service(true) => match request {
+            Request::Generate {} => Route::Elevate(deskpane_host::role::Role::Generate.argument()),
             Request::Approve { id } => Route::Elevate(format!("--review={id}")),
             Request::Resume {} => Route::Elevate("--resume".into()),
-            Request::AllowGamepad { id } => Route::Elevate(format!("--allow-gamepad={id}")),
-            Request::AllowTerminal { id } => Route::Elevate(format!("--allow-terminal={id}")),
-            Request::AllowFileTransfer { id } => {
-                Route::Elevate(format!("--allow-file-transfer={id}"))
-            }
             _ => Route::Refuse,
         },
         _ => Route::Refuse,
@@ -295,18 +291,15 @@ mod tests {
         let grants = [
             Request::Approve { id: id.clone() },
             Request::Resume {},
-            Request::AllowGamepad { id: id.clone() },
-            Request::AllowTerminal { id: id.clone() },
+            Request::Generate {},
         ];
         let reductions = [
+            Request::CancelCode {},
             Request::Status {},
             Request::Disconnect {},
             Request::Pause {},
             Request::Deny { id: id.clone() },
-            Request::DenyGamepad { id: id.clone() },
-            Request::DenyTerminal { id: id.clone() },
             Request::Revoke { id },
-            Request::SetClipboard { allowed: false },
         ];
         for request in &grants {
             assert!(matches!(
@@ -315,6 +308,14 @@ mod tests {
             ));
             assert_eq!(route(HostOwner::Application(true), request), Route::Direct);
         }
+        assert_eq!(
+            route(HostOwner::Application(true), &Request::SetUpSharing {}),
+            Route::Direct
+        );
+        assert_eq!(
+            route(HostOwner::Service(true), &Request::SetUpSharing {}),
+            Route::Refuse
+        );
         for request in &reductions {
             assert_eq!(route(HostOwner::Service(true), request), Route::Direct);
         }
@@ -323,7 +324,11 @@ mod tests {
             HostOwner::Service(false),
             HostOwner::Application(false),
         ] {
-            for request in grants.iter().chain(&reductions) {
+            for request in grants
+                .iter()
+                .chain(&reductions)
+                .chain(std::iter::once(&Request::SetUpSharing {}))
+            {
                 assert_eq!(route(owner, request), Route::Refuse);
             }
         }

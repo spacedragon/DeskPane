@@ -53,17 +53,15 @@ pub fn run(id: u32) -> Result<()> {
     let (tx, rx) = mpsc::channel(1);
     let gate = watch::channel(state.control_enabled).0;
     let desktop = Arc::new(WindowsDesktopBackend::for_console(id));
-    let relay =
-        crate::service_clipboard::ServiceClipboard::new(!state.clipboard_blocked, ordinary);
+    // Pairing grants access. The session still requires the client's opt-in.
+    let relay = crate::service_clipboard::ServiceClipboard::new(true, ordinary);
     let mut rt = HostRuntime::new(store, state, desktop.clone(), false, Some(tx));
-    // The service, which outlives its agents, notes when the Host came online.
-    rt.snapshots.resume(rt.store.dir(), Instant::now());
     rt.audio_stream_provider = Some(Arc::new(
         crate::audio_stream::WindowsAudioStreamProvider(audio::source),
     ));
     rt.scene_source = Some(audio::scene);
     rt.service_clipboard = Some(relay);
-    rt.service_file_user = true;
+    rt.system_service = true;
     rt.service_gate = Some(gate.clone());
     let state_dir = root()?.join("state");
     // Earlier versions marked the adapter only by its friendly name, which
@@ -104,6 +102,7 @@ pub fn run(id: u32) -> Result<()> {
                 res = ipc::serve(id, Channel::Operator, &host) => res,
                 res = ipc::serve(id, Channel::Admin, &host) => res,
                 res = ipc::serve(id, Channel::Clipboard, &host) => res,
+                res = ipc::serve(id, Channel::ClipboardImage, &host) => res,
                 res = host.approvals(rx) => res,
                 () = confirm_ready(id) => unreachable!(),
                 () = wait_for_stop(id, &stop, server.local_addr.port(), &host) => Ok(()),

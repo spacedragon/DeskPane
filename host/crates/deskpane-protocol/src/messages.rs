@@ -10,7 +10,6 @@ use crate::file_transfer::{
     FileTransferMkdirResult, FileTransferStart, FileTransferWelcome,
 };
 use crate::input::{DisplayInfo, KeyCode, MouseButton};
-use crate::FrostedPreview;
 use crate::{
     MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_VERSION, TERMINAL_MAX_COLS, TERMINAL_MAX_INPUT_BYTES,
     TERMINAL_MAX_ROWS,
@@ -115,6 +114,9 @@ impl WireMessage {
             MessageBody::FileClipboardUpdate(update) => {
                 validate_file_clipboard_update(update)?;
             }
+            MessageBody::ClipboardImageOffer(offer) => {
+                crate::clipboard_image::validate_clipboard_image_offer(offer)?;
+            }
             _ => {}
         }
 
@@ -138,6 +140,9 @@ pub enum MessageBody {
     InputEvent(InputEventMessage),
     ReleaseAllInput(ReleaseAllInput),
     ClipboardToggle(ClipboardToggle),
+    /// Host-wide permission change. The client echoes the generation on this
+    /// stream before sending under the new permission. Only when negotiated.
+    ClipboardPolicy { generation: u64 },
     ClipboardUpdate(ClipboardUpdate),
     ClipboardAck(ClipboardAck),
     StartStream(StartStream),
@@ -176,10 +181,16 @@ pub enum MessageBody {
     FileTransferAck(FileTransferAck),
     FileTransferCancel(FileTransferCancel),
     FileTransferComplete(FileTransferComplete),
+    /// Effective desktop permission after this many ControlState and
+    /// ClipboardToggle frames on this stream. Only sent when negotiated.
+    FileClipboardState { revision: u64, enabled: bool },
     FileClipboardUpdate(FileClipboardUpdate),
     FileClipboardAck(FileClipboardAck),
     FileClipboardFetch(FileClipboardFetch),
-    DesktopSnapshot(DesktopSnapshot),
+    /// Like `FileClipboardState`, for images. Only sent when negotiated.
+    ClipboardImageState { revision: u64, enabled: bool },
+    ClipboardImageOffer(crate::ClipboardImageOffer),
+    ClipboardImageAck(crate::ClipboardImageAck),
     Error(ErrorMessage),
 }
 
@@ -234,6 +245,14 @@ pub struct Capabilities {
     pub mouse_absolute: bool,
     pub mouse_relative: bool,
     pub clipboard_text: bool,
+    /// Some(0) in Hello requests live Host policy. In Welcome zero denies
+    /// access and a positive generation allows it, independent of device sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_policy: Option<u64>,
+    /// Desktop Hello requests 0. Welcome returns the current control epoch
+    /// for text only (0 while paused). Absence means no negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_control_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub video_stream: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -267,6 +286,16 @@ pub struct Capabilities {
     /// value, and accepts `VideoPolicy::max_fps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_max_fps: Option<u16>,
+    /// The Host accepts `VideoPolicy::start_mbps` as the automatic-mode starting
+    /// bitrate hint (never a fixed ceiling).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub video_start_mbps: bool,
+    /// Running status retains desktop dimensions when an IDR changes coding size.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub adaptive_encoding: bool,
+    /// Both peers understand the intermediate 1080p and 1440p coding sizes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub adaptive_encoding_steps: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub terminal: bool,
     /// The client resolves stable diagnostic IDs in session errors and status reasons.
@@ -287,6 +316,12 @@ pub struct Capabilities {
     /// Optional authorized file clipboard copy/paste metadata sync support.
     #[serde(default, skip_serializing_if = "is_false")]
     pub file_clipboard: bool,
+    /// Desktop file offers require explicit, live Host confirmation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_clipboard_state: bool,
+    /// Copied images over their own connection, after live Host confirmation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clipboard_image: bool,
 }
 
 impl Default for Capabilities {
@@ -296,6 +331,8 @@ impl Default for Capabilities {
             mouse_absolute: true,
             mouse_relative: false,
             clipboard_text: true,
+            clipboard_policy: None,
+            text_control_epoch: None,
             video_stream: false,
             audio_stream: false,
             pcm_s16le: false,
@@ -310,6 +347,9 @@ impl Default for Capabilities {
             video_policy: false,
             video_max_mbps: None,
             video_max_fps: None,
+            video_start_mbps: false,
+            adaptive_encoding: false,
+            adaptive_encoding_steps: false,
             terminal: false,
             diagnostic_ids: false,
             control_state: false,
@@ -317,6 +357,8 @@ impl Default for Capabilities {
             virtual_display: false,
             file_transfer: false,
             file_clipboard: false,
+            file_clipboard_state: false,
+            clipboard_image: false,
         }
     }
 }
@@ -362,24 +404,21 @@ pub enum SessionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_hint: Option<String>,
     },
-    /// One frosted still of the desktop, then the connection ends. Hosts that
-    /// do not know it refuse the whole Hello and start nothing.
-    Snapshot,
+    /// One image of the desktop session of the same client. After `welcome`
+    /// the sender writes exactly the offered number of PNG bytes.
+    ClipboardImage {
+        update_id: String,
+        direction: crate::ClipboardImageDirection,
+    },
 }
 
 impl SessionRequest {
     pub fn terminal_size(&self) -> Option<(u16, u16)> {
         match self {
             Self::Terminal { cols, rows, .. } => Some((*cols, *rows)),
-            Self::Desktop | Self::FileTransfer { .. } | Self::Snapshot => None,
+            Self::Desktop | Self::FileTransfer { .. } | Self::ClipboardImage { .. } => None,
         }
     }
-}
-
-/// The answer to `SessionRequest::Snapshot`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesktopSnapshot {
-    pub preview: FrostedPreview,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,6 +487,10 @@ pub struct SelectDisplay {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlState {
+    /// Host permission, or the permission observed by the UI taking control.
+    /// This never changes the meaning of active or authorizes other formats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_control_epoch: Option<u64>,
     pub active: bool,
     pub reason: String,
 }
@@ -637,6 +680,11 @@ pub struct VideoPolicy {
     /// peers negotiated `Capabilities::office_chroma_444`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub office_chroma_444: bool,
+    /// Preferred starting bitrate in decimal Mbps for automatic mode (never a
+    /// hard cap). Sent only when `max_mbps` is `None` and the Host reports
+    /// `Capabilities::video_start_mbps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_mbps: Option<u16>,
 }
 
 impl Default for VideoPolicy {
@@ -646,6 +694,7 @@ impl Default for VideoPolicy {
             max_mbps: None,
             max_fps: None,
             office_chroma_444: false,
+            start_mbps: None,
         }
     }
 }
@@ -662,6 +711,16 @@ impl VideoPolicy {
     /// newer client cannot lose its session over it.
     pub fn valid(self) -> bool {
         self.max_mbps.is_none_or(|v| v >= Self::MIN)
+            && self.start_mbps.is_none_or(|v| v >= Self::MIN)
+    }
+
+    /// Preferred starting bitrate in bps for automatic mode. Never imposes a cap.
+    pub fn auto_start_bps(self) -> Option<u32> {
+        if self.max_mbps.is_some() {
+            return None;
+        }
+        self.start_mbps
+            .map(|mbps| u32::from(mbps.clamp(Self::MIN, Self::MAX)) * 1_000_000)
     }
 
     /// Manual caps leave 5% headroom for keyframe variation and control/audio.
@@ -968,12 +1027,6 @@ pub enum ErrorCode {
     FileTransferIntegrityMismatch,
     FileTransferCancelled,
     FileTransferNotFound,
-    /// No picture right now, for example while the screen is locked. An earlier
-    /// one must not be shown any longer.
-    SnapshotUnavailable,
-    /// This device already has the picture of this online period, is still
-    /// allowed to show it, and the desktop is neither locked nor masked.
-    SnapshotAlreadySent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1383,6 +1436,11 @@ pub struct HostWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<VideoStartup>,
     pub duration_ms: u64,
+    /// Desktop picture updates before frame limiting in this window. Count
+    /// surplus updates once, excluding idle polls, pointer-only and reused frames.
+    /// Zero means measured inactivity. Omit when the source cannot report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_updates: Option<u32>,
     pub captured: u32,
     pub idle: u32,
     pub reused: u32,
@@ -1453,4 +1511,19 @@ pub struct GamepadState {
     pub buttons: u16,
     pub sticks: [i16; 4],
     pub triggers: [u8; 2],
+}
+
+/// Preserve aspect ratio to even-pixel rounding, including portrait outputs.
+/// Both ends must agree exactly before mapping a picture to desktop coordinates.
+pub fn coding_step((w, h): (u32, u32), short: u32) -> Option<(u32, u32)> {
+    if !matches!(short, 1080 | 1440) {
+        return None;
+    }
+    let (x, y) = if w >= h { (short * 16 / 9, short) } else { (short, short * 16 / 9) };
+    if w == 0 || h == 0 || (w <= x && h <= y) {
+        return None;
+    }
+    let (w, h, x, y) = (u64::from(w), u64::from(h), u64::from(x), u64::from(y));
+    let size = ((x.min(w * y / h) as u32) & !1, (y.min(h * x / w) as u32) & !1);
+    (size.0.min(size.1) >= 16).then_some(size)
 }

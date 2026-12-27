@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::mpsc;
 
 use crate::config::HostStore;
 use crate::desktop::create_default_backend;
@@ -14,7 +13,7 @@ use crate::elevation::{
     ElevationError, ServeRelaunchParams,
 };
 use crate::iroh_server::{default_udp_port_for_listen, IrohServer};
-use crate::pairing::{PairingInfo, PendingPairingApproval};
+use crate::pairing::PairingInfo;
 use crate::server::start_tls_server;
 use crate::session::HostRuntime;
 
@@ -57,6 +56,10 @@ enum Commands {
         #[cfg(target_os = "linux")]
         #[arg(long, requires = "share_with")]
         share_input: bool,
+        /// Authorize plain-text clipboard sync for this device during control.
+        #[cfg(target_os = "linux")]
+        #[arg(long, requires = "share_input")]
+        share_clipboard: bool,
         /// Also authorize sharing the full default output mix with this device.
         #[cfg(target_os = "linux")]
         #[arg(long, requires = "share_with")]
@@ -74,11 +77,11 @@ enum Commands {
         #[arg(long)]
         pairing_code: Option<String>,
 
-        /// Pairing window TTL in seconds.
-        #[arg(long, default_value_t = 120)]
+        /// Pairing window in seconds (at most five minutes).
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=300))]
         pairing_ttl_secs: u64,
 
-        /// Auto-approve valid pairing codes without interactive confirmation.
+        /// Compatibility flag. A valid one-time code already completes pairing.
         #[arg(long)]
         auto_approve_pairing: bool,
 
@@ -102,20 +105,23 @@ enum Commands {
     Devices,
     /// Revoke a paired client by client_id.
     Revoke { client_id: String },
-    /// Allow or deny a paired device's virtual gamepad. Reconnect after granting.
+    // Scripts of earlier versions still use the following three.
+    /// Not needed any more: pairing includes the gamepad.
+    #[command(hide = true)]
     Gamepad {
         #[arg(value_enum)]
         access: DeviceAccess,
         client_id: String,
     },
-    /// Allow or deny independent terminals for a paired device. Takes effect
-    /// when the Host next starts; a running Host has its own `terminal` command.
+    /// Not needed any more: pairing includes terminals.
+    #[command(hide = true)]
     Terminal {
         #[arg(value_enum)]
         access: DeviceAccess,
         client_id: String,
     },
-    /// Allow or deny bidirectional file transfer and file clipboard for a paired device.
+    /// Not needed any more: pairing includes files.
+    #[command(hide = true)]
     Files {
         #[arg(value_enum)]
         access: DeviceAccess,
@@ -129,57 +135,55 @@ enum DeviceAccess {
     Deny,
 }
 
-async fn set_terminal_access(runtime: &HostRuntime, access: DeviceAccess, client_id: &str) -> String {
-    let allow = access == DeviceAccess::Allow;
-    match runtime.set_terminal_enabled(client_id, allow).await {
-        Ok(true) if allow => format!("Terminal allowed for {client_id}. It runs as the signed-in standard user."),
-        Ok(true) => format!("Terminal denied for {client_id}. Its open terminals were closed."),
-        Ok(false) => format!("Client {client_id} not found"),
-        Err(e) => format!("Error: {e}"),
+fn default_command() -> Commands {
+    // Keep both CLI entry points in sync with explicit "serve", even without stdin.
+    Cli::parse_from(["deskpane-host", "serve"]).command.unwrap()
+}
+
+fn revoke_id(line: &str) -> Option<String> {
+    let id = line.trim().strip_prefix("revoke")?.trim_start();
+    if id.starts_with('"') {
+        // Accept the exact JSON string from "devices", including escaped whitespace.
+        serde_json::from_str(id).ok()
+    } else {
+        (!id.is_empty()).then(|| id.to_owned())
     }
 }
 
-async fn set_file_transfer_access(runtime: &HostRuntime, access: DeviceAccess, client_id: &str) -> String {
-    let allow = access == DeviceAccess::Allow;
-    match runtime.set_file_transfer_enabled(client_id, allow).await {
-        Ok(true) if allow => format!("File transfer allowed for {client_id}."),
-        Ok(true) => format!("File transfer denied for {client_id}. Its active file transfers were closed."),
-        Ok(false) => format!("Client {client_id} not found"),
-        Err(e) => format!("Error: {e}"),
+/// The answer to a command that once granted one feature to one device. To
+/// allow it has nothing left to do. To deny it is an error, so that no script
+/// takes it for done.
+fn retired_grant(access: DeviceAccess, client_id: &str) -> Result<String, String> {
+    match access {
+        DeviceAccess::Allow => Ok(format!(
+            "Nothing to do: a paired device may use the gamepad, terminals and files. {client_id} needs no permission of its own."
+        )),
+        DeviceAccess::Deny => Err(format!(
+            "A paired device may always use the gamepad, terminals and files. Unpair it with 'revoke {client_id}' to end its access."
+        )),
     }
 }
 
-#[tokio::main]
-pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run_host(args));
+    // Signal shutdown may leave a blocking console read outstanding.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    let (writer, _log_guard) = crate::logging::start(std::io::stderr())?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(move || writer.clone())
         .init();
 
     let cli = Cli::parse_from(args);
-    let command = cli.command.unwrap_or(Commands::Serve {
-        #[cfg(target_os = "linux")]
-        share_with: None,
-        #[cfg(target_os = "linux")]
-        on_demand: false,
-        #[cfg(target_os = "linux")]
-        no_relay: false,
-        #[cfg(target_os = "linux")]
-        share_input: false,
-        #[cfg(target_os = "linux")]
-        share_audio: false,
-        listen: "0.0.0.0:39450".to_string(),
-        open_pairing: true,
-        pairing_code: None,
-        pairing_ttl_secs: 120,
-        auto_approve_pairing: false,
-        print_ready_json: false,
-        no_elevate: false,
-        elevated_child: false,
-    });
+    let command = cli.command.unwrap_or_else(default_command);
 
     match command {
         Commands::Displays => {
@@ -227,35 +231,10 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 }
             );
         }
-        Commands::Gamepad { access, client_id } => {
-            let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
-            let store = HostStore::new(state_dir)?;
-            let state = store.load_state()?;
-            let desktop = create_default_backend(cli.mock_desktop);
-            let runtime = HostRuntime::new(store, state, desktop, false, None);
-            if !runtime.set_gamepad_enabled(&client_id, access == DeviceAccess::Allow).await? {
-                return Err(format!("Unknown device: {client_id}").into());
-            }
-            println!("Gamepad permission updated for {client_id}.");
-        }
-        Commands::Terminal { access, client_id } => {
-            let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
-            let store = HostStore::new(state_dir)?;
-            let state = store.load_state()?;
-            let desktop = create_default_backend(cli.mock_desktop);
-            let runtime = HostRuntime::new(store, state, desktop, false, None);
-            println!("{}", set_terminal_access(&runtime, access, &client_id).await);
-        }
-        Commands::Files { access, client_id } => {
-            let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
-            let store = HostStore::new(state_dir)?;
-            let state = store.load_state()?;
-            let desktop = create_default_backend(cli.mock_desktop);
-            let runtime = HostRuntime::new(store, state, desktop, false, None);
-            println!(
-                "{}",
-                set_file_transfer_access(&runtime, access, &client_id).await
-            );
+        Commands::Gamepad { access, client_id }
+        | Commands::Terminal { access, client_id }
+        | Commands::Files { access, client_id } => {
+            println!("{}", retired_grant(access, &client_id)?);
         }
         Commands::Serve {
             #[cfg(target_os = "linux")]
@@ -266,6 +245,8 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
             no_relay,
             #[cfg(target_os = "linux")]
             share_input,
+            #[cfg(target_os = "linux")]
+            share_clipboard,
             #[cfg(target_os = "linux")]
             share_audio,
             listen,
@@ -359,7 +340,6 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
             let desktop = create_default_backend(cli.mock_desktop);
 
             let identity = store.load_or_generate_tls(&state.host_name)?;
-            let (approval_tx, mut approval_rx) = mpsc::channel::<PendingPairingApproval>(8);
 
             let host_id = state.host_id.clone();
             let host_name = state.host_name.clone();
@@ -369,11 +349,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 state,
                 desktop,
                 auto_approve_pairing,
-                if auto_approve_pairing {
-                    None
-                } else {
-                    Some(approval_tx)
-                },
+                None,
             );
             #[cfg(target_os = "linux")]
             let sharing = share_with.is_some();
@@ -385,14 +361,14 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 let mut runtime = runtime;
                 if on_demand {
                     runtime
-                        .enable_on_demand(&id, share_input, share_audio)
+                        .enable_on_demand(&id, share_input, share_audio, share_clipboard)
                         .map_err(std::io::Error::other)?;
                 } else {
                     if diagnostics {
                         eprintln!("deskpane-portal host requesting");
                     }
                     runtime
-                        .share_linux_desktop(&id, share_input, share_audio)
+                        .share_linux_desktop(&id, share_input, share_audio, share_clipboard)
                         .await
                         .inspect_err(|_| {
                             if diagnostics {
@@ -449,6 +425,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 ).into());
             }
 
+            let mut paired = runtime.last_pair.subscribe();
             let active_code = if open_pairing || pairing_code.is_some() {
                 Some(
                     runtime
@@ -459,6 +436,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 None
             };
 
+            let active_code = active_code.filter(|code| !code.is_empty());
             #[cfg(target_os = "linux")]
             if diagnostics {
                 eprintln!("deskpane-portal host ready");
@@ -504,10 +482,9 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 if on_demand {
                     println!("Desktop on demand: stop-share | forget-share");
                 }
-                println!("Commands: status | ticket | pair | approve | deny | displays | select <id> | control on|off | devices | revoke <id> | terminal allow|deny <id> | files allow|deny <id> | quit");
+                println!("Commands: status | ticket | pair | displays | select <id> | control on|off | devices | revoke <id> | quit");
             }
 
-            let mut pending_approval: Option<PendingPairingApproval> = None;
             let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
             let mut stdin_open = true;
             #[cfg(unix)]
@@ -529,12 +506,10 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                         tracing::info!("stopping DeskPane Host");
                         break;
                     }
-                    Some(req) = approval_rx.recv() => {
-                        println!(
-                            "Pairing request from '{}' ({}). Type 'approve' or 'deny':",
-                            req.client_name, req.client_id
-                        );
-                        pending_approval = Some(req);
+                    Ok(()) = paired.changed() => {
+                        if let Some((_, name)) = paired.borrow_and_update().as_ref() {
+                            eprintln!("{}", deskpane_i18n::paired_with(name));
+                        }
                     }
                     line_res = stdin_lines.next_line(), if stdin_open => {
                         match line_res {
@@ -562,27 +537,21 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                                         let code = runtime
                                             .start_pairing_window(None, Duration::from_secs(pairing_ttl_secs))
                                             .await;
+                                        if code.is_empty() {
+                                            let retry = runtime.pairing_codes.lock().unwrap().retry_seconds();
+                                            if retry > 0 {
+                                                println!("{}", deskpane_i18n::code_retry(retry));
+                                            } else {
+                                                println!("Remote access is off.");
+                                            }
+                                            continue;
+                                        }
                                         println!(
                                             "New pairing code: {code} | Fingerprint: {} | Valid: {pairing_ttl_secs}s",
                                             identity.formatted_fingerprint()
                                         );
                                     }
-                                    "approve" => {
-                                        if let Some(req) = pending_approval.take() {
-                                            let _ = req.responder.send(crate::pairing::Decision::Allow);
-                                            println!("Approved '{}'.", req.client_name);
-                                        } else {
-                                            println!("No pending pairing request.");
-                                        }
-                                    }
-                                    "deny" => {
-                                        if let Some(req) = pending_approval.take() {
-                                            let _ = req.responder.send(crate::pairing::Decision::Deny);
-                                            println!("Denied '{}'.", req.client_name);
-                                        } else {
-                                            println!("No pending pairing request.");
-                                        }
-                                    }
+                                    "approve" | "deny" => println!("No pending pairing request."),
                                     "displays" => {
                                         #[cfg(target_os = "linux")]
                                         let desktop = runtime.current_desktop();
@@ -594,14 +563,22 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                                         }
                                     }
                                     "select" if parts.len() >= 2 => {
-                                        match runtime.select_display(parts[1]).await {
+                                        let result = tokio::select! {
+                                            _ = &mut shutdown => break,
+                                            result = runtime.select_display(parts[1]) => result,
+                                        };
+                                        match result {
                                             Ok(d) => println!("Selected display {} ({}x{})", d.id, d.width, d.height),
                                             Err(e) => println!("Error: {e}"),
                                         }
                                     }
                                     "control" if parts.len() >= 2 => {
                                         let enabled = parts[1] == "on";
-                                        match runtime.set_control_enabled(enabled).await {
+                                        let result = tokio::select! {
+                                            _ = &mut shutdown => break,
+                                            result = runtime.set_control_enabled(enabled) => result,
+                                        };
+                                        match result {
                                             Ok(()) => println!("Remote control {}", if enabled { "ENABLED" } else { "PAUSED" }),
                                             Err(e) => println!("Failed to save control policy: {e}"),
                                         }
@@ -611,30 +588,30 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                                         println!("{}", serde_json::to_string_pretty(&st.paired_clients)?);
                                     }
                                     "revoke" if parts.len() >= 2 => {
-                                        match runtime.revoke_client(parts[1]).await {
-                                            Ok(true) => println!("Revoked {}", parts[1]),
-                                            Ok(false) => println!("Client {} not found", parts[1]),
+                                        let Some(id) = revoke_id(&line) else {
+                                            println!("Use the client_id JSON string from devices.");
+                                            continue;
+                                        };
+                                        let result = tokio::select! {
+                                            _ = &mut shutdown => break,
+                                            result = runtime.revoke_client(&id) => result,
+                                        };
+                                        match result {
+                                            Ok(true) => println!("Revoked {}", id.escape_default()),
+                                            Ok(false) => println!("Client {} not found", id.escape_default()),
                                             Err(e) => println!("Error: {e}"),
                                         }
                                     }
-                                    "terminal" if parts.len() >= 3 && matches!(parts[1], "allow" | "deny") => {
+                                    "terminal" | "files" if parts.len() >= 3 && matches!(parts[1], "allow" | "deny") => {
                                         let access = if parts[1] == "allow" {
                                             DeviceAccess::Allow
                                         } else {
                                             DeviceAccess::Deny
                                         };
-                                        println!("{}", set_terminal_access(&runtime, access, parts[2]).await);
-                                    }
-                                    "files" if parts.len() >= 3 && matches!(parts[1], "allow" | "deny") => {
-                                        let access = if parts[1] == "allow" {
-                                            DeviceAccess::Allow
-                                        } else {
-                                            DeviceAccess::Deny
-                                        };
-                                        println!("{}", set_file_transfer_access(&runtime, access, parts[2]).await);
+                                        println!("{}", retired_grant(access, parts[2]).unwrap_or_else(|e| format!("Error: {e}")));
                                     }
                                     _ => {
-                                        println!("Unknown command. Use: status | ticket | pair | approve | deny | displays | select <id> | control on|off | devices | revoke <id> | terminal allow|deny <id> | files allow|deny <id> | quit");
+                                        println!("Unknown command. Use: status | ticket | pair | displays | select <id> | control on|off | devices | revoke <id> | quit");
                                     }
                                 }
                             }
@@ -660,9 +637,126 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn dispatch_portal_encoder() {
+    #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+    crate::linux::vaapi::dispatch();
+}
+
+/// Dispatch before tracing and GUI initialization. Keep the old executable
+/// name as a symlink so existing scripts retain their complete argument list.
+#[cfg(target_os = "linux")]
+pub fn run_linux_host_if_requested() {
+    dispatch_portal_encoder();
+    let mut args = std::env::args_os();
+    let program = args.next().unwrap_or_default();
+    let legacy = std::path::Path::new(&program).file_name() == Some("deskpane-host".as_ref());
+    if !legacy {
+        match args.next().as_deref().and_then(|arg| arg.to_str()) {
+            Some("--host") => {}
+            Some("--version") => {
+                println!("deskpane {}", env!("DESKPANE_FULL_VERSION"));
+                std::process::exit(0);
+            }
+            _ => return,
+        }
+    }
+    let cli = std::iter::once(std::ffi::OsString::from("deskpane-host")).chain(args);
+    if let Err(error) = run(cli) {
+        eprintln!("deskpane-host: {error}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_requires_an_explicit_action_even_without_a_subcommand() {
+        for args in [vec!["deskpane-host"], vec!["deskpane-host", "serve"]] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.command.unwrap_or_else(default_command),
+                Commands::Serve { open_pairing: false, pairing_code: None, .. }));
+        }
+    }
+
+    #[test]
+    fn elevated_launcher_and_logon_task_require_explicit_pairing() {
+        // Inspect the argument builder without launching a Host or installing a task.
+        let script = include_str!("../../../../scripts/start-host-elevated.ps1");
+        let body = script.split_once("#>").unwrap().1;
+        assert!(body.lines().any(|line| line.trim() == "[switch]$OpenPairing"));
+        assert_eq!(body.matches("--open-pairing").count(), 1);
+        let (guard, _) = body.split_once(r#"$serveArgs.Add("--open-pairing")"#).unwrap();
+        assert!(guard.trim_end().ends_with("if ($OpenPairing -and -not $NoOpenPairing) {"));
+        assert!(body.contains("New-ScheduledTaskAction -Execute $exePath -Argument $argLine"));
+    }
+
+    #[test]
+    fn pairing_revocation_never_uses_just_a_prefix_of_a_legacy_id() {
+        assert_eq!(revoke_id("revoke abc def").as_deref(), Some("abc def"));
+        for id in ["abc", "abc def", " abc ", "a\nb", "", "\"quoted\""] {
+            let line = format!("revoke {}", serde_json::to_string(id).unwrap());
+            assert_eq!(revoke_id(&line).as_deref(), Some(id));
+        }
+    }
+
+    #[test]
+    fn pairing_smoke_example_is_isolated() {
+        let readme = include_str!("../../../../README.md");
+        let script = readme.split("End-to-End Local TLS Smoke Test").nth(1).unwrap()
+            .split("```bash").nth(1).unwrap().split("```").next().unwrap();
+        for required in [r#"STATE="$(mktemp -d)""#, r#"--state-dir "$STATE""#,
+                         r#"{"enabled":false}"#, r#""$STATE/iroh.json""#, "--listen 127.0.0.1:"] {
+            assert!(script.contains(required), "missing {required}");
+        }
+    }
+
+    #[test]
+    fn cli_pairing_defaults_to_five_minutes_with_or_without_the_old_flag() {
+        for flag in [None, Some("--auto-approve-pairing")] {
+            let args = ["deskpane-host", "serve"].into_iter().chain(flag);
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Serve {
+                    pairing_ttl_secs: 300,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn commands_of_earlier_versions_parse_and_say_that_pairing_is_enough() {
+        for feature in ["gamepad", "terminal", "files"] {
+            for (word, done) in [("allow", true), ("deny", false)] {
+                let cli = Cli::try_parse_from(["deskpane-host", feature, word, "phone"]).unwrap();
+                let Some(
+                    Commands::Gamepad { access, client_id }
+                    | Commands::Terminal { access, client_id }
+                    | Commands::Files { access, client_id },
+                ) = cli.command
+                else {
+                    panic!("{feature}")
+                };
+                let answer = retired_grant(access, &client_id);
+                assert_eq!(answer.is_ok(), done, "{feature} {word}");
+                assert!(answer.unwrap_or_else(|e| e).contains("phone"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_requires_local_input_consent() {
+        let args = ["deskpane-host", "serve", "--share-with", "fixture", "--share-clipboard"];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--share-input"])).is_ok());
+    }
 
     #[test]
     fn cli_parses_terminal_access() {
@@ -729,29 +823,4 @@ mod tests {
             other => panic!("expected Serve, got {other:?}"),
         }
     }
-}
-
-/// Dispatch before tracing and GUI initialization. Keep the old executable
-/// name as a symlink so existing scripts retain their complete argument list.
-#[cfg(target_os = "linux")]
-pub fn run_linux_host_if_requested() {
-    let mut args = std::env::args_os();
-    let program = args.next().unwrap_or_default();
-    let legacy = std::path::Path::new(&program).file_name() == Some("deskpane-host".as_ref());
-    if !legacy {
-        match args.next().as_deref().and_then(|arg| arg.to_str()) {
-            Some("--host") => {}
-            Some("--version") => {
-                println!("deskpane {}", env!("DESKPANE_FULL_VERSION"));
-                std::process::exit(0);
-            }
-            _ => return,
-        }
-    }
-    let cli = std::iter::once(std::ffi::OsString::from("deskpane-host")).chain(args);
-    if let Err(error) = run(cli) {
-        eprintln!("deskpane-host: {error}");
-        std::process::exit(1);
-    }
-    std::process::exit(0);
 }

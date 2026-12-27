@@ -80,11 +80,7 @@ impl crate::session::HostRuntime {
         capabilities.video_stream = self.video_stream_provider.is_some();
         capabilities.audio_stream = self.audio_stream_provider.is_some();
         #[cfg(target_os = "linux")]
-        let (portal_video_active, portal_audio_active) = match self
-            .linux_share
-            .clone()
-            .or_else(|| self.on_demand.as_ref()?.current())
-        {
+        let (portal_video_active, portal_audio_active) = match self.open_share() {
             Some(share) if share.live() => {
                 capabilities.video_stream = true;
                 capabilities.audio_stream = share.audio;

@@ -96,7 +96,7 @@ impl Rig {
             true,
             self.tx.clone(),
             status_tx,
-            (true, false),
+            (true, false, false, false),
         )
         .unwrap();
         let sink = provider.0.lock().unwrap().take().unwrap();
@@ -904,4 +904,70 @@ async fn periodic_key_stops_waiting_in_a_long_outage() {
             .count()
     };
     until("resumed", || fresh() == 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portal_format_switch_fences_old_video_and_keeps_the_rate_controller() {
+    let rig = Rig::new().await;
+    let live = rig.start();
+    live.push(true, KEY);
+    let (first, _) = next(&rig.rx).await.unwrap();
+    live.ack(&first);
+    assert!(live.sink.portal_presented());
+    live.sink.portal_updates(12, 30);
+    live.sink.portal_boundary();
+    live.ack(&first);
+    assert!(!live.sink.portal_presented());
+    live.sink.push(StreamPipelineEvent::Started {
+        stream_id: 0,
+        codec: VideoCodec::H264,
+        tier: EncoderTier::Vaapi,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+    });
+    let policy = |max_mbps| VideoPolicy { max_mbps, ..Default::default() };
+    let before = live.sink.portal_updates(1, 60);
+    live.video.set_policy(policy(Some(4)));
+    assert_eq!(live.sink.portal_updates(0, 60), before.min(3_800_000));
+    live.video.set_policy(policy(None));
+    assert_eq!(live.sink.portal_updates(0, 60), before);
+    {
+        let g = live.video.gate.lock().unwrap();
+        assert!(g.chain && !g.software && g.recovery.is_none());
+        assert_eq!(g.stats.source_updates, Some(1));
+        assert_eq!(g.format.as_ref().unwrap().width, Some(1920));
+    }
+    live.push(false, 200);
+    live.push(true, KEY);
+    let (next_key, _) = next(&rig.rx).await.unwrap();
+    assert!(next_key.is_idr());
+    assert_ne!(first.video_epoch(), next_key.video_epoch());
+    assert!(!live.sink.portal_presented());
+    live.ack(&next_key);
+    assert!(live.sink.portal_presented());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn coding_boundary_keeps_confirmed_input_and_desktop_geometry() {
+    let rig = Rig::new().await;
+    let live = rig.start();
+    live.push(true, KEY);
+    let (first, _) = next(&rig.rx).await.unwrap();
+    live.ack(&first);
+    let token = live.video.gate.lock().unwrap().input_epoch;
+    assert!(token.is_some());
+    live.sink.portal_coding_boundary();
+    {
+        let g = live.video.gate.lock().unwrap();
+        assert!(g.accepts_input(token, true));
+        let status = g.format.as_ref().unwrap();
+        assert_eq!((status.width, status.height), (Some(1280), Some(800)));
+    }
+    live.push(true, KEY);
+    let (new, _) = next(&rig.rx).await.unwrap();
+    assert!(new.is_idr());
+    assert_ne!(first.video_epoch(), new.video_epoch());
+    assert!(live.video.gate.lock().unwrap().accepts_input(token, true));
 }

@@ -221,6 +221,7 @@ pub fn spawn_iroh_media_receiver(
     on_need_idr: Arc<dyn Fn(u32) + Send + Sync>,
     on_metrics: Arc<dyn Fn(u16, NetworkVideoMetrics) + Send + Sync>,
     on_trace: Arc<dyn Fn(Vec<VideoTrace>) + Send + Sync>,
+    is_current: impl Fn() -> bool + Send + Sync + 'static,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let qpc = Arc::new(SharedQpcUnwrapper::new());
@@ -253,6 +254,7 @@ pub fn spawn_iroh_media_receiver(
                 };
                 for (h, payload) in audio.drain(packet, Instant::now()) {
                     let ts_us = qpc_audio.unwrap(h.capture_ts_us).unwrap_or(0);
+                    if !is_current() { return; }
                     let _ = bridge.push_network_audio_packet(
                         h.kind == MediaKind::PcmAudio,
                         h.stream_id,
@@ -323,6 +325,7 @@ pub fn spawn_iroh_media_receiver(
                                         | (u64::from(header.uses_ltr())<<61) | (u64::from(header.is_idr())<<60)
                                         | (u64::from(header.video_epoch().unwrap_or(0))<<16) | u64::from(header.frame_seq);
                                     let ts_us = qpc.unwrap(header.capture_ts_us).unwrap_or(0);
+                                    if !is_current() { return; }
                                     if bridge.push_network_video_au(0, header.video_codec().unwrap_or(VideoCodec::Hevc),
                                         &data, ts_us, tag, header.is_idr()).is_err() {
                                         order.fail();

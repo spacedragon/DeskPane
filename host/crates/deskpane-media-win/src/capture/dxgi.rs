@@ -4,7 +4,7 @@ use super::first_image::{checked_snapshot, classify, Acquired, FirstImage};
 use crate::pipeline::{AcquireSample, SnapshotResult};
 
 #[path = "snapshot.rs"]
-pub(super) mod snapshot;
+mod snapshot;
 use std::os::windows::ffi::OsStringExt;
 
 use deskpane_protocol::CaptureTarget;
@@ -301,6 +301,7 @@ pub struct DxgiCaptureBackend {
     pointer_scratch: Vec<u8>,
     output: IDXGIOutput,
     first: FirstImage,
+    missing_image: bool,
     first_poll: Option<Instant>,
     pub(crate) sample: AcquireSample,
     placement: Option<Placement>,
@@ -358,6 +359,7 @@ impl DxgiCaptureBackend {
             pointer_scratch: Vec::with_capacity(16 * 1024),
             output,
             first: FirstImage::default(),
+            missing_image: false,
             first_poll: None,
             sample: AcquireSample::default(),
             placement,
@@ -379,13 +381,6 @@ impl DxgiCaptureBackend {
         (self.width, self.height)
     }
 
-    /// Rounded refresh rate of the captured display, if the driver reports it.
-    pub fn refresh_hz(&self) -> Option<u32> {
-        let rate = unsafe { self.duplication.GetDesc() }.ModeDesc.RefreshRate;
-        let hz = (rate.Numerator + rate.Denominator / 2).checked_div(rate.Denominator)?;
-        (hz >= 24).then_some(hz)
-    }
-
     pub fn plan1_cursor_overlay(&self) -> Option<Plan1CursorOverlay> {
         self.cursor_provider.plan1_overlay()
     }
@@ -400,6 +395,23 @@ impl DxgiCaptureBackend {
             let _ = QueryPerformanceCounter(&mut counter);
         }
         ((counter.max(0) as u128) * 1_000_000 / (self.qpc_freq as u128)) as u64
+    }
+
+    fn present_instant(&self, last_present_qpc: i64, now: Instant) -> Option<Instant> {
+        if last_present_qpc <= 0 {
+            return None;
+        }
+        let mut now_qpc = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut now_qpc);
+        }
+        if now_qpc <= last_present_qpc {
+            return Some(now);
+        }
+        let delta_ticks = (now_qpc - last_present_qpc) as u128;
+        let age_ns = delta_ticks.saturating_mul(1_000_000_000) / (self.qpc_freq as u128);
+        let age = std::time::Duration::from_nanos(age_ns.min(u128::from(u64::MAX)) as u64);
+        now.checked_sub(age)
     }
 
     pub fn desktop_id(&self) -> u64 {
@@ -430,10 +442,10 @@ impl DxgiCaptureBackend {
         }
         unsafe { self.device.GetDeviceRemovedReason() }
             .map_err(|e| CaptureError::Backend(format!("snapshot upload failed: {e}")))?;
-        Ok(Some(self.frame()))
+        Ok(Some(self.frame(None)))
     }
 
-    fn frame(&mut self) -> CapturedGpuFrame {
+    fn frame(&mut self, present_at: Option<Instant>) -> CapturedGpuFrame {
         let force_idr = !self.first.ready();
         self.first.desktop();
         CapturedGpuFrame {
@@ -443,6 +455,7 @@ impl DxgiCaptureBackend {
             width: self.width,
             height: self.height,
             capture_ts_us: self.now_qpc_us(),
+            present_at,
             dirty_rects: Vec::new(),
             cursor_delta: self.cursor_provider.poll_cursor_delta(),
             force_idr,
@@ -450,17 +463,25 @@ impl DxgiCaptureBackend {
     }
 
     pub fn still_current(&self) -> bool {
-        current_desktop_id().is_ok_and(|id| id == self.desktop.id)
+        use crate::pipeline::monotonic_us;
+        let begin =
+            tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
+        let matches = current_desktop_id().is_ok_and(|id| id == self.desktop.id);
+        if let Some(begin_us) = begin {
+            tracing::trace!(target: "video_timing", site = "dxgi", stream_id = self.stream_id,
+                begin_us, end_us = monotonic_us(), matches, "desktop_query");
+        }
+        matches
     }
 }
 
 // Bind before enumerating adapters. Restore the original desktop before
 // closing the owned handle (CloseDesktop fails on an attached handle).
-pub(super) struct BoundDesktop {
+struct BoundDesktop {
     original: HDESK,
     attached: HDESK,
-    pub(super) id: u64,
-    pub(super) ordinary: bool,
+    id: u64,
+    ordinary: bool,
 }
 
 fn desktop_identity(handle: HDESK) -> Result<(u64, bool), String> {
@@ -514,7 +535,7 @@ pub fn current_desktop_id() -> Result<u64, String> {
 }
 
 impl BoundDesktop {
-    pub(super) fn attach() -> Result<Self, String> {
+    fn attach() -> Result<Self, String> {
         unsafe {
             let original =
                 GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId())
@@ -554,7 +575,7 @@ impl CaptureBackend for DxgiCaptureBackend {
 
     fn acquire_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedGpuFrame>, CaptureError> {
         self.first_poll.get_or_insert_with(Instant::now);
-        self.sample = AcquireSample::default();
+        self.sample = AcquireSample { source_updates: Some(0), ..Default::default() };
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_resource: Option<IDXGIResource> = None;
 
@@ -596,6 +617,9 @@ impl CaptureBackend for DxgiCaptureBackend {
             dupl: &self.duplication,
         };
 
+        // Count here, before a newer present replaces a parked image. DXGI
+        // reports zero for pointer-only updates and coalesces desktop presents.
+        self.sample.source_updates = Some(frame_info.AccumulatedFrames.max(u32::from(frame_info.LastPresentTime != 0)));
         self.sample.protected = frame_info.ProtectedContentMaskedOut.as_bool();
         self.first.observe_mask(self.sample.protected);
         self.cursor_provider.update_from_frame(
@@ -608,17 +632,21 @@ impl CaptureBackend for DxgiCaptureBackend {
         match classify(frame_info.LastPresentTime, frame_info.AccumulatedFrames, desktop_resource.is_some()) {
             Acquired::PointerOnly => {
                 self.sample.pointer_only = true;
+                if self.missing_image {
+                    return Ok(None);
+                }
                 drop(_release_guard);
                 if self.first.ready() {
-                    return Ok(Some(self.frame()));
+                    return Ok(Some(self.frame(None)));
                 }
                 return self.initial_snapshot();
             }
             Acquired::NoTexture => {
                 self.sample.missing_texture = true;
+                self.missing_image = true;
                 return Ok(None);
             }
-            Acquired::Image => (),
+            Acquired::Image => self.missing_image = false,
         }
         self.sample.foreground = match self.placement.zip(self.foreground) {
             Some((placement, window)) => {
@@ -643,8 +671,9 @@ impl CaptureBackend for DxgiCaptureBackend {
             self.context.CopyResource(&self.staging_gpu_tex, &src_tex);
         }
 
+        let present_at = self.present_instant(frame_info.LastPresentTime, Instant::now());
         drop(_release_guard);
-        Ok(Some(self.frame()))
+        Ok(Some(self.frame(present_at)))
     }
 
     fn handle_resize(&mut self, new_width: u32, new_height: u32) -> Result<(), CaptureError> {

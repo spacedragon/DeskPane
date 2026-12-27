@@ -4,7 +4,7 @@
 use deskpane_gpui::model::state::ControlState;
 use deskpane_gpui::platform::local_host::LocalHostControl;
 use deskpane_gpui::ui::chrome;
-use deskpane_gpui::ui::controller::AppController;
+use deskpane_gpui::ui::controller::{AppController, QuitApp};
 use deskpane_gpui::ui::local_host::LocalHostPanel;
 use deskpane_gpui::ui::main_window::MainWindowView;
 use deskpane_gpui::ui::theme::apply_deskpane_theme;
@@ -16,7 +16,7 @@ mod mac_menu;
 
 actions!(
     deskpane,
-    [QuitApp, ToggleFullscreen, ToggleControls, ToggleAudioMute]
+    [ToggleFullscreen, ToggleControls, ToggleAudioMute]
 );
 
 #[derive(Debug, Default)]
@@ -64,8 +64,8 @@ fn main() {
     // One program for every role. On Windows the service, its agent and tray
     // and the installer run from here too.
     if matches!(deskpane_host::role::Role::of_process(), deskpane_host::role::Role::App) {
-        let prefs = deskpane_gpui::model::store::ClientPrefsStore::open_default().load();
-        deskpane_i18n::initialize(&prefs.language);
+        let language = deskpane_gpui::model::store::ClientPrefsStore::open_default().read_language();
+        deskpane_i18n::initialize(&language);
     }
     deskpane_host::role::run_unless_app();
     tracing_subscriber::fmt()
@@ -85,6 +85,21 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     let connected = deskpane_gpui::platform::display::begin();
+
+    #[cfg(target_os = "linux")]
+    let (tray, tray_events) = if !chrome::hidden() {
+        use deskpane_gpui::platform::tray::{self, Instance};
+        // On an updated launch the new process queues for the instance name
+        // and continues immediately so it can show its window and signal ready
+        // before the old process exits.
+        match tray::start(updated) {
+            (Instance::First(tray), events) => (Some(std::rc::Rc::new(tray)), Some(events)),
+            // The running instance was asked to show its window instead.
+            (Instance::Running, _) => return,
+        }
+    } else {
+        (None, None)
+    };
 
     #[cfg(windows)]
     let (tray, tray_events) = {
@@ -155,12 +170,17 @@ fn main() {
             let local_control = std::sync::Arc::new(LocalHostControl::default());
             let local_host = cx.new(|cx| LocalHostPanel::new(local_control.clone(), cx));
 
-            #[cfg(windows)]
+            #[cfg(target_os = "linux")]
+            let linux_window_state = deskpane_gpui::platform::tray::MainWindowTrayState::default();
+
+            #[cfg(any(windows, target_os = "linux"))]
             if let Some(tray) = tray.clone() {
                 let panel = local_host.clone();
                 cx.subscribe(&controller, move |_, _: &deskpane_gpui::ui::controller::LanguageChanged, cx| {
                     panel.update(cx, |_, cx| cx.notify());
                 }).detach();
+                #[cfg(target_os = "linux")]
+                tray.set(local_host.read(cx).tray());
                 cx.observe(&local_host, move |panel, cx| tray.set(panel.read(cx).tray()))
                     .detach();
             }
@@ -189,21 +209,143 @@ fn main() {
                 })
                 .detach();
             }
+            #[cfg(target_os = "linux")]
+            if let Some(events) = tray_events {
+                use deskpane_gpui::platform::tray::TrayEvent;
+                let (
+                    controller,
+                    local_host,
+                    control,
+                    tray_ref,
+                    window_state,
+                ) = (
+                    controller.clone(),
+                    local_host.clone(),
+                    local_control.clone(),
+                    tray.clone(),
+                    linux_window_state.clone(),
+                );
+                cx.spawn(async move |cx| {
+                    while let Ok(event) = events.recv().await {
+                        match event {
+                            TrayEvent::Open(token) => {
+                                let (ctrl, host, control, tray_ref, window_state) = (
+                                    controller.clone(),
+                                    local_host.clone(),
+                                    control.clone(),
+                                    tray_ref.clone(),
+                                    window_state.clone(),
+                                );
+                                cx.update(|cx| {
+                                    show_or_reopen_linux_main_window(
+                                        ctrl,
+                                        host,
+                                        control,
+                                        tray_ref,
+                                        window_state,
+                                        true,
+                                        token,
+                                        cx,
+                                    );
+                                });
+                            }
+                            TrayEvent::Disconnect(target) => {
+                                let control = control.clone();
+                                cx.background_spawn(async move {
+                                    if let Err(e) = control.disconnect(target) {
+                                        tracing::warn!("disconnect failed: {e}");
+                                    }
+                                })
+                                .detach();
+                            }
+                            TrayEvent::Quit => {
+                                let window_state = window_state.clone();
+                                cx.update(|cx| {
+                                    window_state.set_hidden(false);
+                                    cx.set_quit_mode(QuitMode::LastWindowClosed);
+                                    cx.dispatch_action(&QuitApp);
+                                });
+                            }
+                            TrayEvent::Availability(true) => {
+                                window_state.bump_loss_generation();
+                            }
+                            TrayEvent::Availability(false) => {
+                                // Wait through a brief plasmashell/tray restart before
+                                // restoring a hidden window so it never stays stranded.
+                                let generation = window_state.bump_loss_generation();
+                                let (ctrl, host, control, tray_ref, window_state) = (
+                                    controller.clone(),
+                                    local_host.clone(),
+                                    control.clone(),
+                                    tray_ref.clone(),
+                                    window_state.clone(),
+                                );
+                                cx.spawn(async move |cx| {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_secs(3))
+                                        .await;
+                                    cx.update(|cx| {
+                                        if window_state.loss_generation() != generation
+                                            || tray_ref.as_ref().is_some_and(|t| t.shown())
+                                        {
+                                            return;
+                                        }
+                                        cx.set_quit_mode(QuitMode::LastWindowClosed);
+                                        if window_state.is_hidden() && !chrome::hidden() {
+                                            show_or_reopen_linux_main_window(
+                                                ctrl,
+                                                host,
+                                                control,
+                                                tray_ref,
+                                                window_state,
+                                                false,
+                                                None,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
+                        }
+                    }
+                })
+                .detach();
+            }
 
             let ctrl_quit = controller.clone();
-            cx.on_action(move |_: &QuitApp, cx| {
-                ctrl_quit.update(cx, |c, _| c.shutdown());
-                cx.quit();
-            });
+            let quit = move |cx: &mut App| ctrl_quit.update(cx, AppController::quit);
+            // Windows keeps its tray window alive. Linux removes it and
+            // switches to explicit quit. macOS stays open by default.
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                #[cfg(target_os = "linux")]
+                let quit_on_close = {
+                    let state = linux_window_state.clone();
+                    move || !state.is_hidden()
+                };
+                #[cfg(windows)]
+                let quit_on_close = || true;
+                AppController::watch_last_window(
+                    cx, controller.read(cx).host_client.clone(), quit_on_close, quit.clone(),
+                );
+            }
+            cx.on_action(move |_: &QuitApp, cx| quit(cx));
 
             #[cfg(target_os = "linux")]
             let panel_control = local_control.clone();
+            #[cfg(target_os = "linux")]
+            let quit_tray = tray.clone();
             let ctrl_app_quit = controller.clone();
             cx.on_app_quit(move |cx| {
-                ctrl_app_quit.update(cx, |c, _| c.shutdown());
+                let finished = ctrl_app_quit.update(cx, |c, _| c.shutdown());
                 // A Host inside this process ends with it, visitors included.
                 local_control.close_panel();
-                async {}
+                #[cfg(target_os = "linux")]
+                if let Some(tray) = &quit_tray {
+                    tray.close();
+                }
+                finished
             })
             .detach();
 
@@ -233,13 +375,14 @@ fn main() {
             let ctrl_main = controller.clone();
             let opening = gpui_kit::open_window(main_options, cx, move |window, cx| {
                 #[cfg(target_os = "linux")]
-                let main_handle = window.window_handle();
-                #[cfg(target_os = "linux")]
-                cx.on_window_closed(move |_, id| {
-                    if id == main_handle.window_id() {
-                        panel_control.close_panel();
-                    }
-                }).detach();
+                bind_linux_main_window(
+                    window,
+                    cx,
+                    local_host.clone(),
+                    panel_control,
+                    tray,
+                    linux_window_state,
+                );
                 #[cfg(windows)]
                 deskpane_gpui::platform::tray::bind_main_window(
                     window,
@@ -285,15 +428,112 @@ fn main() {
 }
 
 fn main_window_options(cx: &App) -> WindowOptions {
+    main_window_options_with_focus(cx, true)
+}
+
+fn main_window_options_with_focus(cx: &App, focus: bool) -> WindowOptions {
     let main_bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(main_bounds)),
         window_min_size: Some(size(px(960.0), px(640.0))),
         titlebar: Some(chrome::title_bar("DeskPane", point(px(20.0), px(20.0)))),
+        #[cfg(target_os = "linux")]
+        app_id: Some("deskpane".into()),
         show: !chrome::hidden(),
-        focus: !chrome::hidden(),
+        focus: !chrome::hidden() && focus,
         ..Default::default()
     }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_linux_main_window(
+    window: &mut Window,
+    cx: &mut App,
+    local_host: Entity<LocalHostPanel>,
+    panel_control: std::sync::Arc<LocalHostControl>,
+    tray: Option<std::rc::Rc<deskpane_gpui::platform::tray::Tray>>,
+    window_state: deskpane_gpui::platform::tray::MainWindowTrayState,
+) {
+    let main_handle = window.window_handle();
+    let closed_state = window_state.clone();
+    cx.on_window_closed(move |_, id| {
+        if id == main_handle.window_id() && !closed_state.is_hidden() {
+            panel_control.close_panel();
+        }
+    })
+    .detach();
+    deskpane_gpui::platform::tray::bind_main_window(window, cx, local_host, tray, window_state);
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn show_or_reopen_linux_main_window(
+    controller: Entity<AppController>,
+    local_host: Entity<LocalHostPanel>,
+    panel_control: std::sync::Arc<LocalHostControl>,
+    tray: Option<std::rc::Rc<deskpane_gpui::platform::tray::Tray>>,
+    window_state: deskpane_gpui::platform::tray::MainWindowTrayState,
+    focus: bool,
+    activation_token: Option<String>,
+    cx: &mut App,
+) {
+    if chrome::hidden() {
+        return;
+    }
+    cx.set_quit_mode(QuitMode::LastWindowClosed);
+    if let Some(handle) = controller.read(cx).main_window {
+        window_state.set_hidden(false);
+        let ok = handle
+            .update(cx, |_, window, _| {
+                if focus {
+                    gpui_linux::with_activation_token(activation_token.clone(), || {
+                        chrome::restore_main(window);
+                    });
+                }
+            })
+            .is_ok();
+        if ok {
+            if focus {
+                cx.activate(true);
+            }
+            return;
+        }
+    }
+    if !window_state.begin_reopen() {
+        return;
+    }
+    let options = main_window_options_with_focus(cx, focus);
+    let reopen_state = window_state.clone();
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        reopen_state.finish_reopen();
+        bind_linux_main_window(
+            window,
+            cx,
+            local_host.clone(),
+            panel_control,
+            tray,
+            reopen_state,
+        );
+        build_main_window(controller, local_host, window, cx)
+    });
+    cx.spawn(async move |cx| {
+        match opening.await {
+            Ok((handle, _)) if focus => cx.update(|cx| {
+                let _ = handle.update(cx, |_, window, _| {
+                    gpui_linux::with_activation_token(activation_token, || {
+                        window.activate_window();
+                    });
+                });
+                cx.activate(true);
+            }),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(?error, "failed to reopen main window from tray");
+                window_state.cancel_reopen();
+            }
+        }
+    })
+    .detach();
 }
 
 fn build_main_window(

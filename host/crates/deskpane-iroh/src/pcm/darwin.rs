@@ -19,13 +19,7 @@ fn eligible(flags: i32, neighbor: bool) -> bool {
     flags & required == required && flags & (RTF_GATEWAY | RTF_REJECT | RTF_BLACKHOLE) == 0
 }
 
-pub(super) fn physical_route(peer: SocketAddr, index: u32, name: &str, neighbor: bool) -> bool {
-    if name
-        .strip_prefix("en")
-        .is_none_or(|n| n.parse::<u32>().is_err())
-    {
-        return false;
-    }
+pub(crate) fn physical_route(peer: SocketAddr, index: u32, neighbor: bool) -> bool {
     static SEQUENCE: AtomicI32 = AtomicI32::new(1);
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let mut data = [0u8; 2048];

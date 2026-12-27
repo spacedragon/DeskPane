@@ -18,11 +18,8 @@ const DONE: u32 = WM_APP + 8;
 // 1 and 2 are reserved for IDOK / IDCANCEL by IsDialogMessageW.
 const GENERATE: usize = 13;
 const COLLAPSE: usize = 15;
-const CLIPBOARD: usize = 16;
 const COPY_CODE: usize = 17;
-const TERMINALS: usize = 19;
-/// One menu command per entry of `Snapshot::devices`.
-const DEVICE: usize = 100;
+const CANCEL_CODE: usize = 19;
 const COPY: usize = 3;
 const ADDRESS: usize = 4;
 const TOGGLE: usize = 5;
@@ -107,23 +104,24 @@ impl View {
             bottom: self.scale(y + h),
         }
     }
-    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 14] {
+    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 13] {
         let s = self.snapshot.as_ref();
         let can_pair = self.enabled();
         let pending = s.is_some_and(|s| s.pending.is_some());
-        let code = s.is_some_and(|s| s.code.is_some());
+        let active_code = s.is_some_and(|s| s.seconds > 0);
         [
             (
                 GENERATE,
-                if code {
+                if active_code {
                     tr::generate_again()
                 } else {
                     tr::generate_code()
                 },
                 self.rect(44, 300, 128, 36),
-                can_pair,
+                can_pair && s.is_some_and(|s| s.retry_seconds.is_none()),
             ),
-            (COPY, tr::copy_pairing_info(), self.rect(184, 300, 160, 36), code),
+            (COPY, tr::copy_pairing_info(), self.rect(180, 300, 148, 36), s.is_some_and(|s| s.code.is_some())),
+            (CANCEL_CODE, tr::cancel_code(), self.rect(336, 300, 116, 36), active_code),
             (
                 ADDRESS,
                 tr::copy_address(),
@@ -141,7 +139,7 @@ impl View {
                 if can_pair {
                     tr::disconnect_pause()
                 } else {
-                    tr::allow_remote_control()
+                    tr::turn_on_remote_access()
                 },
                 self.rect(646, if self.connected() { 132 } else { 110 }, 170, 40),
                 s.is_some(),
@@ -165,16 +163,6 @@ impl View {
                 !self.active() && self.terminals() > 0,
             ),
             (
-                CLIPBOARD,
-                if s.is_some_and(|s| s.clipboard_allowed) {
-                    tr::disable_clipboard()
-                } else {
-                    tr::allow_clipboard()
-                },
-                self.rect(520, 470, 170, 36),
-                s.is_some(),
-            ),
-            (
                 START,
                 match self.status {
                     None => tr::install_start(),
@@ -192,12 +180,6 @@ impl View {
             ),
             (DENY, tr::deny(), self.rect(520, 458, 122, 36), pending),
             (APPROVE, tr::review_request(), self.rect(654, 458, 162, 36), pending),
-            (
-                TERMINALS,
-                tr::terminal_permission(),
-                self.rect(730, 389, 86, 32),
-                s.is_some_and(|s| !s.devices.is_empty()),
-            ),
         ]
     }
 }
@@ -218,24 +200,21 @@ unsafe fn layout(hwnd: HWND, v: &View) {
             b,
             (enabled
                 && (!v.busy
-                    || matches!(id, TOGGLE | DISCONNECT_DESKTOP | DISCONNECT_ALL | COLLAPSE)))
+                    || matches!(id, TOGGLE | CANCEL_CODE | DISCONNECT_DESKTOP | DISCONNECT_ALL | COLLAPSE)))
                 as _,
         );
         let hidden = (!enabled
             && matches!(
                 id,
                 APPROVE
+                    | CANCEL_CODE
                     | DENY
                     | TICKET
                     | REMOVE
                     | DISCONNECT_DESKTOP
                     | DISCONNECT_ALL
                     | COLLAPSE
-                    | CLIPBOARD
-                    | TERMINALS
             ))
-            || (matches!(id, CLIPBOARD | TERMINALS)
-                && v.snapshot.as_ref().is_some_and(|s| s.pending.is_some()))
             || (id == TOGGLE && v.snapshot.is_none());
         ShowWindow(b, if hidden { SW_HIDE } else { SW_SHOWNA });
     }
@@ -250,7 +229,7 @@ unsafe fn refresh(hwnd: HWND) {
         return;
     }
     let snapshot = if matches!(status, Ok(Some(true))) {
-        call(Request::TrayStatus {}).ok()
+        call(panel_request()).ok()
     } else {
         None
     };
@@ -271,10 +250,17 @@ unsafe fn refresh(hwnd: HWND) {
     if v.installed_ui && pending(&v) != pending(&old) {
         let request = pending(&v);
         if v.added {
-            pairing_notice(hwnd, request.is_some());
+            pairing_notice(hwnd, request.is_some().then(tr::pair_request_hint));
         }
         if let Some((id, _)) = request {
             review::open(id);
+        }
+    }
+    if v.added && v.installed_ui {
+        if let Some(name) = v.snapshot.as_ref().and_then(|s| s.paired.as_deref()) {
+            if old.snapshot.as_ref().and_then(|s| s.paired.as_deref()) != Some(name) {
+                pairing_notice(hwnd, Some(&tr::paired_with(name)));
+            }
         }
     }
     // When the shell is down the GPUI client can provide its own taskbar
@@ -285,7 +271,7 @@ unsafe fn refresh(hwnd: HWND) {
     v.fallback = recover || (fallback && old.fallback && IsIconic(hwnd) != 0);
     VIEW.with_borrow_mut(|state| *state = v.clone());
     layout(hwnd, &v);
-    let notice = v.snapshot.as_ref().and_then(Snapshot::notice);
+    let notice = v.snapshot.as_ref().and_then(Snapshot::control_notice);
     if v.snapshot.is_some() || v.status != Some(true) {
         bar::update(v.bar, notice);
     }
@@ -298,18 +284,18 @@ unsafe fn refresh(hwnd: HWND) {
     }
 }
 
-// The notification contains no peer-provided text or comparison words.
+// Pairing requests never contain peer-provided text. Success uses the bounded device label.
 // Clearing szInfo removes a pending notice on cancellation or expiry.
-unsafe fn pairing_notice(hwnd: HWND, pending: bool) {
+unsafe fn pairing_notice(hwnd: HWND, message: Option<&str>) {
     let mut icon: NOTIFYICONDATAW = zeroed();
     icon.cbSize = size_of_val(&icon) as _;
     icon.hWnd = hwnd;
     icon.uID = 1;
     icon.uFlags = NIF_INFO;
-    if pending {
+    if let Some(message) = message {
         icon.dwInfoFlags = NIIF_INFO;
-        let title = wide(tr::pair_request_title());
-        let body = wide(tr::pair_request_hint());
+        let title = wide(TITLE);
+        let body = wide(message);
         icon.szInfoTitle[..title.len()].copy_from_slice(&title);
         icon.szInfo[..body.len()].copy_from_slice(&body);
     }
@@ -347,26 +333,6 @@ fn open_application(v: &View) -> bool {
         Ok(true)
     };
     start().unwrap_or(false)
-}
-
-/// Paired devices, checked when they may open independent terminals.
-unsafe fn device_menu(v: &View) -> HMENU {
-    let menu = CreatePopupMenu();
-    for (i, device) in v.snapshot.iter().flat_map(|s| &s.devices).enumerate() {
-        // Device names come from the peer. "&" would otherwise be an accelerator.
-        let name = format!(
-            "{} · {}",
-            device.name.replace('&', "&&"),
-            device.short_id()
-        );
-        AppendMenuW(
-            menu,
-            if device.terminal { MF_CHECKED } else { 0 },
-            DEVICE + i,
-            wide(name).as_ptr(),
-        );
-    }
-    menu
 }
 
 unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
@@ -449,11 +415,11 @@ unsafe fn menu(hwnd: HWND) {
         item(COPY_CODE, tr::copy_code(), 0);
     }
     for (id, name, _, enabled) in v.buttons() {
-        if matches!(id, DENY | APPROVE | COLLAPSE | TERMINALS)
+        if matches!(id, DENY | APPROVE | COLLAPSE)
             || (!enabled
                 && matches!(
                     id,
-                    REMOVE | TICKET | ADDRESS | COPY | DISCONNECT_DESKTOP | DISCONNECT_ALL
+                    REMOVE | TICKET | ADDRESS | COPY | CANCEL_CODE | DISCONNECT_DESKTOP | DISCONNECT_ALL
                 ))
             || (id == GENERATE && v.snapshot.as_ref().is_some_and(|s| s.code.is_some()))
         {
@@ -465,27 +431,16 @@ unsafe fn menu(hwnd: HWND) {
         item(
             id,
             match id {
-                TOGGLE => tr::allow_remote_control(),
-                CLIPBOARD => tr::allow_clipboard(),
+                TOGGLE => tr::remote_access(),
                 _ => name,
             },
             if !enabled {
                 MF_GRAYED
-            } else if (id == TOGGLE && v.enabled())
-                || (id == CLIPBOARD && v.snapshot.as_ref().is_some_and(|s| s.clipboard_allowed))
-            {
+            } else if id == TOGGLE && v.enabled() {
                 MF_CHECKED
             } else {
                 0
             },
-        );
-    }
-    if v.snapshot.as_ref().is_some_and(|s| !s.devices.is_empty()) {
-        AppendMenuW(
-            menu,
-            MF_POPUP,
-            device_menu(&v) as usize,
-            wide(tr::independent_terminal_access()).as_ptr(),
         );
     }
     item(0, "", MF_SEPARATOR);
@@ -493,7 +448,13 @@ unsafe fn menu(hwnd: HWND) {
     popup(hwnd, menu, &v);
 }
 
-pub(super) unsafe fn copy(hwnd: HWND, text: String) -> Result<()> {
+unsafe fn copy(hwnd: HWND, text: String, private: bool) -> Result<()> {
+    copy_on(hwnd, text, private, ordinary)
+}
+
+pub(super) unsafe fn copy_on(
+    hwnd: HWND, text: String, private: bool, ordinary: fn() -> bool,
+) -> Result<()> {
     let data = wide(text);
     checked(OpenClipboard(hwnd))?;
     let result = (|| {
@@ -501,6 +462,9 @@ pub(super) unsafe fn copy(hwnd: HWND, text: String) -> Result<()> {
             return Err(denied());
         }
         checked(EmptyClipboard())?;
+        if private {
+            crate::desktop::windows::mark_pairing_clipboard().map_err(io::Error::other)?;
+        }
         let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
         if mem.is_null() {
             return Err(io::Error::last_os_error());
@@ -523,26 +487,8 @@ pub(super) unsafe fn copy(hwnd: HWND, text: String) -> Result<()> {
 
 unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
     let v = view();
-    let grant;
     let s = v.snapshot.clone().unwrap_or_default();
     let role = match id {
-        TERMINALS => {
-            popup(hwnd, device_menu(&v), &v);
-            return Ok(());
-        }
-        _ if id >= DEVICE => {
-            let device = s.devices.get(id - DEVICE).ok_or_else(denied)?;
-            if device.terminal {
-                if confirm(&tr::revoke_terminal(&device.name)) {
-                    call(Request::DenyTerminal {
-                        id: device.id.clone(),
-                    })?;
-                }
-                return Ok(());
-            }
-            grant = format!("{ALLOW_TERMINAL}{}", device.id);
-            grant.as_str()
-        }
         OPEN => {
             if open_application(&v) {
                 return Ok(());
@@ -561,35 +507,22 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             }
             return Ok(());
         }
-        GENERATE => {
-            call(Request::Generate {})?;
-            return Ok(());
-        }
+        GENERATE => "--review-code",
         COLLAPSE => {
             ShowWindow(hwnd, if v.added { SW_HIDE } else { SW_SHOWMINNOACTIVE });
             return Ok(());
         }
         DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, clicked_target(id)),
-        CLIPBOARD => {
-            call(Request::SetClipboard {
-                allowed: !s.clipboard_allowed,
-            })?;
-            return Ok(());
+        CANCEL_CODE => return call(Request::CancelCode {}).map(drop),
+        COPY_CODE => {
+            return copy(hwnd, s.code.ok_or_else(denied)?, true)
+                .map_err(|_| io::Error::other(tr::copy_failed()));
         }
-        COPY_CODE => return copy(hwnd, s.code.ok_or_else(denied)?),
         COPY => {
-            let mut lines = vec![s.code.ok_or_else(denied)?];
-            if let Some(lan) = s.addresses.lan {
-                lines.push(lan);
-            }
-            if let Some(ticket) = s.addresses.ticket {
-                lines.push(ticket);
-            }
-            lines.push(format!("SHA256 {}", s.fingerprint));
-            return copy(hwnd, lines.join("\r\n"));
+            return s.copy_pairing_info(|text| copy(hwnd, text, true)).map_err(io::Error::other);
         }
-        ADDRESS => return copy(hwnd, s.addresses.lan.ok_or_else(denied)?),
-        TICKET => return copy(hwnd, s.addresses.ticket.ok_or_else(denied)?),
+        ADDRESS => return copy(hwnd, s.addresses.lan.ok_or_else(denied)?, false),
+        TICKET => return copy(hwnd, s.addresses.ticket.ok_or_else(denied)?, false),
         TOGGLE if s.enabled => {
             if confirm(tr::pause_warning()) {
                 call(Request::Pause {})?;
@@ -786,7 +719,7 @@ unsafe fn paint(hwnd: HWND) {
     label(44, 132, 585, 34, &detail, 14, secondary, 0);
     block(22, 208, 452, 316, WHITE, BORDER, 24);
     label(44, 221, 184, 34, tr::pair_new_device(), 16, INK, 1);
-    if s.code.is_some() {
+    if s.seconds > 0 {
         label(
             294,
             222,
@@ -799,13 +732,14 @@ unsafe fn paint(hwnd: HWND) {
         );
     }
     block(44, 256, 408, 38, 0xf4f4f5, 0xf4f4f5, 12);
+    let hint = pairing_hint(&s);
     label(
         44,
         256,
         408,
         38,
-        s.code.as_deref().unwrap_or("------"),
-        28,
+        s.code.as_deref().unwrap_or(&hint),
+        if s.code.is_some() { 28 } else { 14 },
         INK,
         7,
     );
@@ -888,24 +822,16 @@ unsafe fn paint(hwnd: HWND) {
         );
     } else {
         block(498, 378, 340, 146, WHITE, BORDER, 24);
-        label(520, 390, 95, 30, tr::access_policy(), 14, INK, 1);
-        label(616, 390, 104, 30, tr::admin_required(), 12, MUTED, 0);
         if v.snapshot.is_some() {
-            label(
-                700,
-                470,
-                120,
-                36,
-                if s.clipboard_active {
-                    tr::syncing()
-                } else if s.clipboard_allowed {
-                    tr::waiting_device()
-                } else {
-                    tr::disabled()
-                },
-                13,
-                MUTED,
-                0,
+            let area = rect(520, 390, 296, 120);
+            review::paragraph(
+                dc,
+                area,
+                tr::service_code_warning(),
+                v.scale(14),
+                INK,
+                false,
+                true,
             );
         } else {
             label(
@@ -1207,6 +1133,22 @@ pub fn run(show: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::local::DesktopVisit;
+
+    #[test]
+    fn invalidating_a_hidden_code_is_distinct_from_disconnect_and_copy() {
+        let view = View {
+            snapshot: Some(Snapshot { seconds: 60, ..Default::default() }),
+            ..Default::default()
+        };
+        let mut ids = std::collections::HashSet::new();
+        for (id, _, _, enabled) in view.buttons() {
+            assert!(ids.insert(id));
+            if id == COPY || id == CANCEL_CODE {
+                assert_eq!(enabled, id == CANCEL_CODE);
+            }
+        }
+        assert!(ids.contains(&CANCEL_CODE));
+    }
 
     thread_local! {
         static CLICKS: RefCell<Vec<DisconnectTarget>> = const { RefCell::new(Vec::new()) };

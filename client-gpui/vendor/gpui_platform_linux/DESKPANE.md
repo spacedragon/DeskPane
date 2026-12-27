@@ -16,3 +16,12 @@ To check hot-plug behavior, hold a repeating key, remove the keyboard capability
 and reattach with `NoKeymap`. Send modifiers and key events before installing an
 XKB map. The client should stay open without repeating or forwarding stale keys.
 After the map arrives, check that presses, releases and repeats work again.
+
+## External xdg-activation token
+
+DeskPane adds `with_activation_token(Option<String>, impl FnOnce() -> R)` so a
+one-shot token received over D-Bus (from `StatusNotifierItem.ProvideXdgActivationToken`
+or a second-instance launch carrying `XDG_ACTIVATION_TOKEN`) is passed directly to
+`xdg_activation_v1.activate` inside `WaylandWindow::activate` instead of requesting
+a fresh token without a recent input serial. When no external token is set, the
+original behavior is unchanged.

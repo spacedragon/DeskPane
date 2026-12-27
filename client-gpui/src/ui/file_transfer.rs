@@ -17,7 +17,11 @@ use deskpane_protocol::{
     ConflictDecision, ConflictPolicy, ErrorCode, FileEntryInfo, FileTransferDirection,
 };
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::{Disableable as _, Icon, button::Button, switch::Switch};
+use gpui_kit::component::{
+    Disableable as _, Icon,
+    button::{Button, ButtonVariants as _},
+    switch::Switch,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
@@ -148,6 +152,8 @@ pub struct FileTransferWorkspaceView {
     parent_remote_dir: Option<String>,
     remote_entries: Vec<FileEntryInfo>,
     selected_entry_path: Option<String>,
+    /// Local files dropped where no remote folder was named. Kept until the user picks one.
+    dropped: Vec<PathBuf>,
     local_download_dir: PathBuf,
     conflict_policy: ConflictPolicy,
     apply_conflict_to_all: bool,
@@ -177,10 +183,7 @@ impl FileTransferWorkspaceView {
             transport,
             video_pressure,
         );
-        let connection = Arc::new(conn);
-        connection.connect(None);
-
-        let event_task = Self::spawn_events(rx, cx);
+        conn.connect(None);
         let host_name = host.host_name.clone();
         let language_sub = cx.subscribe_in(
             &controller,
@@ -189,26 +192,37 @@ impl FileTransferWorkspaceView {
                 window.set_window_title(&tr::file_transfer_window_title(&host_name));
             },
         );
-        let focus_handle = cx.focus_handle();
+        let mut view = Self::with_connection(host, conn, rx, cx);
+        view._subscriptions.push(language_sub);
+        view
+    }
 
+    /// Shows a connection that was already started.
+    pub fn with_connection(
+        host: PairedHostRecord,
+        connection: FileTransferConnection,
+        rx: Receiver<FileTransferEvent>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             picker: PickerScope::default(),
             host,
-            connection,
+            connection: Arc::new(connection),
             status: ConnectionStatus::Connecting,
             current_remote_dir: String::new(),
             parent_remote_dir: None,
             remote_entries: Vec::new(),
             selected_entry_path: None,
+            dropped: Vec::new(),
             local_download_dir: default_transfer_dir(),
             conflict_policy: ConflictPolicy::Ask,
             apply_conflict_to_all: false,
             pending_conflicts: Vec::new(),
             transfers: Vec::new(),
             error_banner: None,
-            focus_handle,
-            _event_task: event_task,
-            _subscriptions: vec![language_sub],
+            focus_handle: cx.focus_handle(),
+            _event_task: Self::spawn_events(rx, cx),
+            _subscriptions: Vec::new(),
         }
     }
 
@@ -370,6 +384,7 @@ impl FileTransferWorkspaceView {
             FileTransferClientEvent::Disconnected { reason, code, .. } => {
                 self.picker.advance();
                 self.pending_conflicts.clear();
+                self.interrupt();
                 self.status = match code {
                     Some(ErrorCode::FileTransferPermissionDenied) => {
                         ConnectionStatus::PermissionDenied
@@ -381,8 +396,32 @@ impl FileTransferWorkspaceView {
         }
     }
 
+    /// Ends transfers that a lost or replaced connection can no longer report,
+    /// including commands that it never read.
+    fn interrupt(&mut self) {
+        for rec in &mut self.transfers {
+            if matches!(
+                rec.status,
+                TransferStatus::Running | TransferStatus::Resuming
+            ) {
+                rec.status = TransferStatus::Failed(tr::ft_disconnected().into());
+                rec.resumable = true;
+            }
+        }
+    }
+
+    /// The connection refuses commands only once it has ended.
+    fn start(&mut self, cmd: FileTransferCommand, cx: &mut Context<Self>) {
+        if !self.connection.send(cmd) {
+            self.interrupt();
+        }
+        cx.notify();
+    }
+
     fn reconnect(&mut self, cx: &mut Context<Self>) {
         self.picker.advance();
+        self.pending_conflicts.clear();
+        self.interrupt();
         self.status = ConnectionStatus::Connecting;
         self.error_banner = None;
         let hint = (!self.current_remote_dir.is_empty()).then(|| self.current_remote_dir.clone());
@@ -474,7 +513,46 @@ impl FileTransferWorkspaceView {
         }
     }
 
+    /// Holds dropped files until the user confirms a remote folder. Nothing about
+    /// them, not even a name, leaves this computer before that.
+    pub fn offer_dropped(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            if !self.dropped.contains(&path) {
+                self.dropped.push(path);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Files dropped on a remote folder shown in the list.
+    fn drop_into(&mut self, paths: Vec<PathBuf>, dir: String, cx: &mut Context<Self>) {
+        if self.status == ConnectionStatus::Connected && !dir.is_empty() {
+            self.start_upload_to(paths, dir, cx);
+        } else {
+            self.offer_dropped(paths, cx);
+        }
+    }
+
+    fn send_dropped(&mut self, dir: String, cx: &mut Context<Self>) {
+        if self.status == ConnectionStatus::Connected && !dir.is_empty() {
+            // One upload cannot hold two items of the same name. A later one stays
+            // pending, so that sending it next raises the usual conflict question.
+            let mut names = std::collections::HashSet::new();
+            let (paths, later) = std::mem::take(&mut self.dropped)
+                .into_iter()
+                .partition(|p| {
+                    names.insert(p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+                });
+            self.dropped = later;
+            self.start_upload_to(paths, dir, cx);
+        }
+    }
+
     fn start_upload(&mut self, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.start_upload_to(sources, self.current_remote_dir.clone(), cx);
+    }
+
+    fn start_upload_to(&mut self, sources: Vec<PathBuf>, dir: String, cx: &mut Context<Self>) {
         if sources.is_empty() || self.status != ConnectionStatus::Connected {
             return;
         }
@@ -506,19 +584,21 @@ impl FileTransferWorkspaceView {
                 resume_token: resume_token.clone(),
                 local_sources: sources.clone(),
                 remote_source_path: None,
-                remote_dest_dir: self.current_remote_dir.clone(),
+                remote_dest_dir: dir.clone(),
                 local_dest_dir: self.local_download_dir.clone(),
                 conflict_policy: self.conflict_policy,
             },
         );
-        self.connection.send(FileTransferCommand::Upload {
-            transfer_id,
-            local_sources: sources,
-            remote_dest_dir: self.current_remote_dir.clone(),
-            conflict_policy: self.conflict_policy,
-            resume_token: Some(resume_token),
-        });
-        cx.notify();
+        self.start(
+            FileTransferCommand::Upload {
+                transfer_id,
+                local_sources: sources,
+                remote_dest_dir: dir,
+                conflict_policy: self.conflict_policy,
+                resume_token: Some(resume_token),
+            },
+            cx,
+        );
     }
 
     fn start_download(&mut self, remote_path: String, cx: &mut Context<Self>) {
@@ -552,14 +632,16 @@ impl FileTransferWorkspaceView {
                 conflict_policy: self.conflict_policy,
             },
         );
-        self.connection.send(FileTransferCommand::Download {
-            transfer_id,
-            remote_source_path: remote_path,
-            local_dest_dir: self.local_download_dir.clone(),
-            conflict_policy: self.conflict_policy,
-            resume_token: Some(resume_token),
-        });
-        cx.notify();
+        self.start(
+            FileTransferCommand::Download {
+                transfer_id,
+                remote_source_path: remote_path,
+                local_dest_dir: self.local_download_dir.clone(),
+                conflict_policy: self.conflict_policy,
+                resume_token: Some(resume_token),
+            },
+            cx,
+        );
     }
 
     fn resume_transfer(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -595,8 +677,7 @@ impl FileTransferWorkspaceView {
                 }
             }
         };
-        self.connection.send(cmd);
-        cx.notify();
+        self.start(cmd, cx);
     }
 
     fn cancel_transfer(&mut self, transfer_id: String, cx: &mut Context<Self>) {
@@ -646,6 +727,63 @@ impl FileTransferWorkspaceView {
             .text_size(px(12.0))
             .child(div().size(px(8.0)).rounded_full().bg(rgb(color)))
             .child(label)
+    }
+
+    fn render_drop_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let count = self.dropped.len();
+        if count == 0 {
+            return None;
+        }
+        let ready =
+            self.status == ConnectionStatus::Connected && !self.current_remote_dir.is_empty();
+        // Send to the folder that this banner names, even if another listing arrives.
+        let dir = self.current_remote_dir.clone();
+        let text = if ready {
+            tr::ft_drop_choose(count, &dir)
+        } else {
+            tr::ft_drop_waiting(count)
+        };
+        Some(
+            div()
+                .mx(px(16.0))
+                .mb(px(10.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(rgb(tokens::PRIMARY))
+                .bg(rgb(tokens::PRIMARY_SOFT_BG))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .text_size(px(13.0))
+                .child(div().flex_1().min_w_0().child(text))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(
+                            Button::new("ft-drop-cancel")
+                                .debug_selector(|| "ft-drop-cancel".into())
+                                .label(tr::cancel())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dropped.clear();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("ft-drop-send")
+                                .debug_selector(|| "ft-drop-send".into())
+                                .primary()
+                                .label(tr::ft_drop_send())
+                                .disabled(!ready)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_dropped(dir.clone(), cx);
+                                })),
+                        ),
+                ),
+        )
     }
 
     fn render_conflict_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -737,6 +875,7 @@ impl Render for FileTransferWorkspaceView {
             .as_deref()
             .and_then(|p| self.remote_entries.iter().find(|e| e.path == p))
             .cloned();
+        let shown_dir = self.current_remote_dir.clone();
         let can_download = connected && selected_entry.as_ref().is_some_and(|e| !e.is_symlink);
 
         let policy_pill = |id: &'static str, label: &'static str, policy: ConflictPolicy| {
@@ -775,6 +914,10 @@ impl Render for FileTransferWorkspaceView {
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)
+            // Outside the list no remote folder is named, so ask for one.
+            .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
+                this.offer_dropped(files.paths().to_vec(), cx);
+            }))
             // Top bar
             .child(
                 div()
@@ -953,6 +1096,7 @@ impl Render for FileTransferWorkspaceView {
                             })),
                     ),
             )
+            .when_some(self.render_drop_banner(cx), |el, banner| el.child(banner))
             // Conflict resolution prompt
             .when_some(self.render_conflict_banner(cx), |el, banner| {
                 el.child(banner)
@@ -985,11 +1129,35 @@ impl Render for FileTransferWorkspaceView {
                                     .border_color(rgb(tokens::BORDER_SUBTLE))
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(tr::ft_remote_files()),
+                                    .flex()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(tr::ft_remote_files())
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(tokens::MUTED_FG))
+                                            .child(tr::ft_drop_list_hint()),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("ft-remote-list")
+                                    .drag_over::<ExternalPaths>(|s, _, _, _| {
+                                        s.bg(rgb(tokens::PRIMARY_SOFT_BG))
+                                    })
+                                    .on_drop(cx.listener(
+                                        move |this, files: &ExternalPaths, _, cx| {
+                                            this.drop_into(
+                                                files.paths().to_vec(),
+                                                shown_dir.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    ))
                                     .flex_1()
                                     .overflow_y_scroll()
                                     .p(px(6.0))
@@ -1011,6 +1179,7 @@ impl Render for FileTransferWorkspaceView {
                                                 == Some(entry.path.as_str());
                                             let path_click = entry.path.clone();
                                             let path_open = entry.path.clone();
+                                            let path_drop = entry.path.clone();
                                             let is_dir = entry.is_dir;
                                             let is_symlink = entry.is_symlink;
                                             let icon = if is_dir {
@@ -1032,6 +1201,20 @@ impl Render for FileTransferWorkspaceView {
                                                     el.bg(rgb(tokens::PRIMARY_SOFT_BG))
                                                 })
                                                 .hover(|s| s.bg(rgb(tokens::SIDEBAR)))
+                                                .when(is_dir && !is_symlink, |row| {
+                                                    row.drag_over::<ExternalPaths>(|s, _, _, _| {
+                                                        s.bg(rgb(tokens::BORDER))
+                                                    })
+                                                    .on_drop(cx.listener(
+                                                        move |this, files: &ExternalPaths, _, cx| {
+                                                            this.drop_into(
+                                                                files.paths().to_vec(),
+                                                                path_drop.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                })
                                                 .on_click(cx.listener(
                                                     move |this, ev: &ClickEvent, _, cx| {
                                                         if ev.click_count() >= 2
@@ -1278,6 +1461,9 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
+
+#[cfg(test)]
+mod drop_tests;
 
 #[cfg(test)]
 mod picker_tests {

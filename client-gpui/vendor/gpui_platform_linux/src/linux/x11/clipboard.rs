@@ -1025,7 +1025,19 @@ impl Clipboard {
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
-        let image_entries = ImageFormat::iter()
+        self.get_formats(selection, ImageFormat::iter())
+    }
+
+    pub(crate) fn get_text(&self) -> Result<ClipboardItem> {
+        self.get_formats(ClipboardKind::Clipboard, std::iter::empty())
+    }
+
+    fn get_formats(
+        &self,
+        selection: ClipboardKind,
+        images: impl Iterator<Item = ImageFormat>,
+    ) -> Result<ClipboardItem> {
+        let image_entries = images
             .map(|format| (self.image_format_atom(format), format))
             .collect::<Vec<_>>();
 
