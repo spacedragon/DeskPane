@@ -18,17 +18,18 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Hosts name the default relays with a final dot, which matters to browsers.
-sources='https://*.relay.n0.iroh.link https://*.relay.n0.iroh.link. wss://*.relay.n0.iroh.link wss://*.relay.n0.iroh.link.'
+sources='https://*.relay.n0.iroh.link wss://*.relay.n0.iroh.link'
 if [ ${#relays[@]} -gt 0 ]; then
   sources=
   for relay in "${relays[@]}"; do
-    if ! [[ $relay =~ ^(https?)://([A-Za-z0-9.-]+(:[0-9]+)?)/?$ ]]; then
+    if ! [[ $relay =~ ^(https?)://([A-Za-z0-9.-]*[A-Za-z0-9-])\.?(:[0-9]+)?/?$ ]]; then
       echo "Not a relay URL: $relay" >&2
       exit 2
     fi
+    # The page drops the final dot of a complete DNS name as well.
+    host=${BASH_REMATCH[2]}${BASH_REMATCH[3]}
     scheme=ws; [ "${BASH_REMATCH[1]}" = http ] || scheme=wss
-    sources+="${sources:+ }${BASH_REMATCH[1]}://${BASH_REMATCH[2]} $scheme://${BASH_REMATCH[2]}"
+    sources+="${sources:+ }${BASH_REMATCH[1]}://$host $scheme://$host"
   done
 fi
 

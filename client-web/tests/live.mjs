@@ -6,8 +6,8 @@
 //   node live.mjs clear        delete the temporary identity
 //
 // FILE holds what "Copy pairing info" gives, or a ticket and a code. It has to
-// be readable by this user only. Its content is never printed. WEB_BROWSER
-// chooses the browser and WEB_PAGE the unpacked package.
+// be readable by this user only. Its content is never printed. WEB_BROWSER is
+// chrome, edge, webkit or firefox, WEB_PAGE is the unpacked package.
 import { chmod, mkdir, open, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -33,7 +33,9 @@ async function until(what, check, limit = 20_000) {
 /** Reads the material once and removes it, also when it cannot be used. */
 async function takeMaterial(file) {
   const info = await stat(file);
-  if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0) {
+  // Windows has no such mode. There the folder of the file has to be private.
+  const shared = process.platform !== 'win32' && (info.uid !== process.getuid() || (info.mode & 0o077) !== 0);
+  if (!info.isFile() || shared) {
     throw new Error('the pairing file must belong to this user with mode 0600');
   }
   const text = await readFile(file, 'utf8');
@@ -57,10 +59,10 @@ async function start() {
   await new Promise((resolve) => server.listen(PORT, '127.0.0.1', resolve));
   await mkdir(PROFILE, { recursive: true, mode: 0o700 });
   await chmod(PROFILE, 0o700);
-  const chromium = BROWSER === 'chrome' || BROWSER === 'chromium';
-  const context = await playwright[chromium ? 'chromium' : BROWSER].launchPersistentContext(PROFILE, {
+  const channel = { chrome: 'chrome', edge: 'msedge' }[BROWSER];
+  const context = await playwright[channel ? 'chromium' : BROWSER].launchPersistentContext(PROFILE, {
     headless: !process.env.WEB_HEADED, viewport: { width: 1440, height: 900 }, locale: 'en-US',
-    ...(BROWSER === 'chrome' && { channel: 'chrome' }),
+    ...(channel && { channel }),
   });
   const page = context.pages()[0] ?? await context.newPage();
   page.setDefaultTimeout(20_000);

@@ -33,6 +33,12 @@ pub fn relay_route(ticket: &str) -> Result<(EndpointAddr, RelayUrl), &'static st
     if !trusted {
         return Err("invalid_ticket");
     }
+    // Default relays are named with the final dot of a complete DNS name. Safari
+    // finds no certificate for that spelling, although it is the same server.
+    let mut url = (*relay).clone();
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.').to_owned();
+    url.set_host(Some(&host)).map_err(|_| "invalid_ticket")?;
+    let relay = RelayUrl::from(url);
     let route = EndpointAddr::from_parts(addr.id, [TransportAddr::Relay(relay.clone())]);
     Ok((route, relay))
 }
@@ -84,7 +90,7 @@ mod tests {
         for lan in ["", "192.0.2.7:39450\r\n"] {
             let got = parse(&format!("123456\r\n{lan}{t}\r\nSHA256 {pin}")).unwrap();
             assert_eq!((got.code.as_deref(), &got.ticket, &got.endpoint_id), (Some("123456"), &t, &id));
-            assert_eq!(got.relay, "https://relay.example.org./");
+            assert_eq!(got.relay, "https://relay.example.org/");
         }
         assert_eq!(parse(&format!("  {t}\n")).unwrap().code, None);
     }
