@@ -110,6 +110,7 @@ struct Source {
     control: Option<Arc<RecoveryControl>>,
     masked: bool,
     cursor: bool,
+    initial_fps: u32,
 }
 
 impl Source {
@@ -154,10 +155,28 @@ impl Source {
 
     fn run(&mut self, mailbox: &Mailbox) {
         let timer = super::pacing::DueTimer::new();
+        let mut first = true;
         while !mailbox.stop.load(Ordering::Acquire) {
             // AcquireNextFrame can hold the protected immediate context for
             // the whole wait. Only block inside DXGI while the encoder is
             // asleep. During conversion/encode, wait outside the driver.
+            // Do not immediately poll again after publishing an update. Ask
+            // for at most a quarter of a frame interval between busy polls.
+            if !first && !mailbox.waiting.load(Ordering::Acquire) {
+                let fps = self
+                    .control
+                    .as_ref()
+                    .map(|ctrl| ctrl.target_fps.load(Ordering::Acquire))
+                    .filter(|fps| *fps != 0)
+                    .unwrap_or(self.initial_fps);
+                let idle = Duration::from_micros((250_000 / fps.max(1)).min(2_000).into());
+                if timer.is_high_resolution() {
+                    timer.sleep_for(idle);
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            first = false;
             let waiting = mailbox.waiting.load(Ordering::Acquire);
             let update = self.poll(if waiting { 8 } else { 0 });
             if mailbox.stop.load(Ordering::Acquire) {
@@ -169,14 +188,6 @@ impl Source {
                         && u.sample.wait_timeout
                         && u.sample.snapshot == SnapshotResult::NotAttempted
                     {
-                        if !waiting {
-                            let idle = Duration::from_millis(1);
-                            if timer.is_high_resolution() {
-                                timer.sleep_for(idle);
-                            } else {
-                                thread::sleep(idle);
-                            }
-                        }
                         continue;
                     }
                     let mask_edge = u.sample.protected && !self.masked;
@@ -251,6 +262,7 @@ impl Capture {
         masked: bool,
     ) -> Result<Self, String> {
         let id = config.stream_id;
+        let initial_fps = config.max_fps;
         let control = config.recovery.clone();
         let cursor = config.cursor_mode == deskpane_protocol::StreamCursorMode::RemoteOnly;
         let open = move |display| -> Result<Source, String> {
@@ -259,6 +271,7 @@ impl Capture {
                 control: control.clone(),
                 masked,
                 cursor,
+                initial_fps,
             })
         };
         let mailbox = Arc::new(Mailbox::default());
