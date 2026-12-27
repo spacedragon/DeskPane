@@ -185,6 +185,14 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.equal(await page.locator('#sound').getAttribute('aria-label'), 'Muted. Turn sound on');
   });
 
+  it('says that a Host shares no sound', async (t) => {
+    const { page } = await connected(t, { host: { codecs: ['h264', 'silent'] } });
+    assert.ok(await page.locator('#sound').isDisabled());
+    assert.equal(await page.locator('#sound').getAttribute('aria-label'), 'The Host does not share its sound');
+    await page.locator('#more').click();
+    await until('the reason', async () => /Sound\s+The Host does not share/.test(await page.locator('#stats').innerText()));
+  });
+
   it('a damaged picture is replaced by a new key frame', async (t) => {
     const { host, page } = await connected(t);
     const asked = await host('keys');

@@ -221,10 +221,11 @@ export class Viewer {
     control.querySelector('use').setAttribute('href', wanted ? '#i-pointer' : '#i-eye');
     control.querySelector('span').textContent = t(wanted ? 'control' : 'view_only');
     const sound = $('sound');
-    const playable = this.sound?.format != null;
+    const missing = this.#noSound();
+    const playable = !missing;
     sound.disabled = !playable;
     sound.querySelector('use').setAttribute('href', playable && !this.#settings.muted ? '#i-sound' : '#i-muted');
-    label(sound, t(!playable ? 'sound_unsupported' : this.#settings.muted ? 'sound_off' : 'sound_on'));
+    label(sound, t(missing ?? (this.#settings.muted ? 'sound_off' : 'sound_on')));
     label($('full'), t(this.#fullscreen ? 'exit_fullscreen' : 'fullscreen'));
     $('full').querySelector('use').setAttribute('href', this.#fullscreen ? '#i-unfull' : '#i-full');
     $('keyboard').hidden = !TOUCH;
@@ -249,6 +250,12 @@ export class Viewer {
     else if (!desktop.picturing) this.#cover({ title: t('waiting_picture'), busy: true });
     else this.#cover(null);
     this.#banner(desktop.picturing && paused && wanted ? t('host_paused') : null);
+  }
+
+  /** Why there is no sound, or null. */
+  #noSound() {
+    if (this.sound?.format == null) return 'sound_unsupported';
+    return { off: 'sound_not_shared', failed: 'sound_failed' }[this.#desktop?.hostSound] ?? null;
   }
 
   #options(select, options, value) {
@@ -302,7 +309,7 @@ export class Viewer {
       [t('stat_rtt'), rtt == null ? '–' : `${Math.round(rtt)} ms`],
       [t('stat_video'), desktop.picturing ? `${width} × ${height} ${{ h264: 'H.264', hevc: 'HEVC' }[codec] ?? ''}` : '–'],
       [t('stat_rate'), `${Math.round((frames - last.frames) / seconds)} fps · ${((bytes - last.bytes) * 8 / seconds / 1e6).toFixed(1)} Mbps`],
-      ...(this.sound.running ? [[t('stat_sound'), `${this.sound.buffered} ms`]] : []),
+      ...(this.#noSound() ? [[t('stat_no_sound'), t(this.#noSound())]] : this.sound.running ? [[t('stat_sound'), `${this.sound.buffered} ms`]] : []),
     ];
     $('stats').replaceChildren(...rows.flatMap((row) => row.map((text, i) => {
       const cell = document.createElement(i ? 'dd' : 'dt');

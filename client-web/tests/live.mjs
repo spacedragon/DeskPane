@@ -122,13 +122,14 @@ const observe = (page) => page.evaluate(async () => {
   const main = document.querySelector('script[type=module]').src;
   const load = (name) => import(main.replace('main.js', name));
   const [{ RelayTransport }, { Desktop }] = await Promise.all([load('transport.js'), load('desktop.js')]);
-  const seen = window.observed = { epochs: {}, health: [], requests: [], gaps: [] };
+  const seen = window.observed = { epochs: {}, health: [], requests: [], gaps: [], sound: { statuses: [], packets: 0 } };
   const now = () => Math.round(performance.now());
   const epoch = (id) => seen.epochs[id] ??= { from: now(), received: [], drawn: 0, keys: 0 };
   const { open } = RelayTransport.prototype;
   RelayTransport.prototype.open = async function (...options) {
     const link = await open.apply(this, options);
     const { listen, send } = link;
+    seen.sound.offered = link.welcome.capabilities.audio_stream === true;
     link.listen = (on) => listen({
       ...on,
       video(frame) {
@@ -139,7 +140,9 @@ const observe = (page) => page.evaluate(async () => {
         on.video(frame);
       },
       gap(id, why) { seen.gaps.push({ at: now(), epoch: id, why }); on.gap(id, why); },
+      audio(...packet) { seen.sound.packets++; on.audio(...packet); },
       message(message) {
+        if (message.type === 'audio_stream_status') seen.sound.statuses.push([message.payload.state, message.payload.reason ?? null]);
         if (message.type === 'video_health') {
           const { epoch: id, latest, input_epoch, window: w } = message.payload;
           if (w) seen.health.push({ at: now(), rtt: Math.round(link.rtt() ?? 0), epoch: id, latest, input_epoch, window: w });
@@ -159,7 +162,7 @@ const observe = (page) => page.evaluate(async () => {
 
 /** Sums up per epoch. All times are from this browser's clock. */
 const collect = (page) => page.evaluate(() => {
-  const { epochs, health, requests, gaps } = window.observed;
+  const { epochs, health, requests, gaps, sound } = window.observed;
   const FIELDS = ['duration_ms', 'captured', 'encoded', 'sent', 'bytes', 'idrs', 'expired', 'skipped', 'hold_skips', 'pressure_skips',
     'capture_max_us', 'encode_max_us', 'queue_max_us', 'send_max_us', 'target_bps', 'encoder_bps', 'recovery_trigger'];
   return {
@@ -171,7 +174,7 @@ const collect = (page) => page.evaluate(() => {
       };
     }),
     host: health.map(({ window: w, ...rest }) => ({ ...rest, ...Object.fromEntries(FIELDS.filter((f) => f in w).map((f) => [f, w[f]])) })),
-    requests, gaps,
+    requests, gaps, sound,
   };
 });
 
@@ -182,7 +185,7 @@ const spread = (values) => values.length
 async function confirmed(what) {
   console.error(`${what} is held${CONFIRM ? `, waiting for ${CONFIRM}` : ''}`);
   if (!CONFIRM) return wait(1500);
-  await until('the confirmation from the Host', () => stat(CONFIRM).catch(() => null), 180_000);
+  await until('the confirmation from the Host', () => stat(CONFIRM).catch(() => null), 600_000);
   await unlink(CONFIRM);
 }
 
@@ -304,7 +307,7 @@ async function run(file, seconds, report) {
     await stop();
   }
   const { pictures, ...summary } = result;
-  console.log(JSON.stringify({ ...summary, epochs: pictures?.epochs, requests: pictures?.requests.length, gaps: pictures?.gaps.length }, null, 2));
+  console.log(JSON.stringify({ ...summary, epochs: pictures?.epochs, sound: pictures?.sound, requests: pictures?.requests.length, gaps: pictures?.gaps.length }, null, 2));
   if (report) await writeFile(path.join(report, `${BROWSER}.json`), JSON.stringify(result, null, 2));
 }
 

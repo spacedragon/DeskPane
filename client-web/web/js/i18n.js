@@ -45,6 +45,8 @@ const TEXT = {
   sound_on: ['Sound is on. Mute', '声音已开启，点按静音', '聲音已開啟，點按靜音'],
   sound_off: ['Muted. Turn sound on', '已静音，点按开启声音', '已靜音，點按開啟聲音'],
   sound_unsupported: ['This browser cannot play the Host’s sound', '此浏览器无法播放主机的声音', '此瀏覽器無法播放主機的聲音'],
+  sound_not_shared: ['The Host does not share its sound', '主机没有共享声音', '主機沒有分享聲音'],
+  sound_failed: ['The Host could not start its sound', '主机无法启动声音', '主機無法啟動聲音'],
   keyboard: ['Keyboard', '键盘', '鍵盤'],
   fullscreen: ['Full screen', '全屏', '全螢幕'],
   exit_fullscreen: ['Exit full screen', '退出全屏', '結束全螢幕'],
@@ -63,6 +65,7 @@ const TEXT = {
   stat_rtt: ['Round trip', '往返延迟', '來回延遲'],
   stat_video: ['Picture', '画面', '畫面'],
   stat_rate: ['Rate', '速率', '速率'],
+  stat_no_sound: ['Sound', '声音', '聲音'],
   stat_sound: ['Sound buffer', '声音缓冲', '聲音緩衝'],
   key_bar: ['Special keys', '特殊按键', '特殊按鍵'],
   touch_help: [

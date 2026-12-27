@@ -253,13 +253,15 @@ fn main() {
 
 async fn run() {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: web-test-host MEDIA_DIR WIDTHxHEIGHT RELAY_PORT [h264|hevc …]";
+    let usage = "usage: web-test-host MEDIA_DIR WIDTHxHEIGHT RELAY_PORT [h264|hevc …] [silent]";
     let media = PathBuf::from(args.next().expect(usage));
     let size = args.next().expect(usage);
     let (w, h) = size.split_once('x').expect(usage);
     let size = (w.parse().expect(usage), h.parse().expect(usage));
     let port = args.next().and_then(|p| p.parse().ok()).expect(usage);
-    let mut codecs: Vec<_> = args
+    let (silent, codecs): (Vec<_>, Vec<_>) = args.partition(|arg| arg == "silent");
+    let mut codecs: Vec<_> = codecs
+        .into_iter()
         .map(|c| if c == "hevc" { VideoCodec::Hevc } else { VideoCodec::H264 })
         .collect();
     if codecs.is_empty() {
@@ -291,7 +293,10 @@ async fn run() {
     ]));
     let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
     runtime.video_stream_provider = Some(Arc::new(Scene(stage.clone())));
-    runtime.audio_stream_provider = Some(Arc::new(Scene(stage.clone())));
+    runtime.audio_stream_provider = None;
+    if silent.is_empty() {
+        runtime.audio_stream_provider = Some(Arc::new(Scene(stage.clone())));
+    }
     let runtime = Arc::new(runtime);
     let server = IrohServer::start_with_default_port(runtime.clone(), 0).await.unwrap().unwrap();
     // Loopback does not wait for the relay by itself.

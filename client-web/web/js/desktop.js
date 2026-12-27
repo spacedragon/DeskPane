@@ -281,6 +281,12 @@ export class Desktop {
     if (now - this.#ackedAt >= (pending ? 100 : 400) && (pending || still)) this.#ack();
   }
 
+  /** Whether the Host sends sound: `off` if it does not share any, `failed` or `on`. */
+  get hostSound() {
+    if (!this.capabilities.audio_stream) return 'off';
+    return ['unsupported', 'error'].includes(this.audio?.state) ? 'failed' : 'on';
+  }
+
   get rtt() {
     return this.#link.rtt();
   }
