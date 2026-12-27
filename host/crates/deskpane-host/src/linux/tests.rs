@@ -1489,3 +1489,129 @@ async fn isolated_kde_consent() {
     opens(after_revoke, id1).await.expect("re-setup failed");
     assert_eq!(std::fs::read_to_string(&theirs).unwrap(), broken);
 }
+
+#[tokio::test]
+async fn browser_audio_is_bound_to_the_redeemed_session() {
+    let (_dir, rt) = fixture("iroh:paired");
+    let rt = Arc::new(rt);
+    let allowed = |hello: Hello| {
+        let rt = rt.clone();
+        async move {
+            let state = rt.state.lock().await;
+            let audio = rt.temporary.lock().unwrap().allows_audio(&state, &hello);
+            audio
+        }
+    };
+    let mut browser = desktop_hello("iroh:browser");
+    let secret = rt.offer_session_with_audio(true).await.unwrap();
+    rt.withdraw_session_key();
+    assert!(rt.redeem_session(&browser.client_id, "Browser", &secret).await.is_err());
+    let secret = rt.offer_session_with_audio(true).await.unwrap();
+    browser.auth_token = rt.redeem_session(&browser.client_id, "Browser", &secret)
+        .await.unwrap().auth_token.unwrap();
+    assert!(allowed(browser.clone()).await);
+    assert!(!allowed(desktop_hello("iroh:paired")).await);
+    assert!(!allowed(desktop_hello(&browser.client_id)).await);
+    let silent = rt.offer_session().await.unwrap();
+    assert!(allowed(browser.clone()).await, "offering does not replace the visitor");
+    let mut replacement = browser.clone();
+    replacement.auth_token = rt.redeem_session(&browser.client_id, "Browser", &silent)
+        .await.unwrap().auth_token.unwrap();
+    assert!(!allowed(browser).await);
+    assert!(!allowed(replacement.clone()).await);
+    let unused = rt.offer_session_with_audio(true).await.unwrap();
+    assert!(!allowed(replacement).await);
+    let mut other = desktop_hello("iroh:other");
+    other.auth_token = rt.redeem_session(&other.client_id, "Other", &unused)
+        .await.unwrap().auth_token.unwrap();
+    assert!(allowed(other.clone()).await);
+    rt.end_session(None).await;
+    assert!(!allowed(other).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Python GI, GStreamer test sources and FFmpeg libx264"]
+async fn browser_audio_starts_on_request_and_stops_with_the_share() {
+    let (_dir, mut rt) = fixture("iroh:paired");
+    let mut sharing = Sharing::new(None);
+    sharing.ask = |_| fake_kde_json(r#"{"identity":"registered","allowed":true}"#);
+    sharing.helper = || {
+        let mut cmd = helper();
+        cmd.env_clear().env("PATH", "/usr/bin").arg("synthetic");
+        cmd
+    };
+    sharing.accept_synthetic_input = true;
+    rt.system_sharing = Some(sharing.into());
+    let rt = Arc::new(rt);
+    let sharing = rt.system_sharing.as_ref().unwrap();
+    let mut browser = desktop_hello("iroh:browser");
+    let key = rt.offer_session_with_audio(true).await.unwrap();
+    browser.auth_token = rt.redeem_session(&browser.client_id, "Browser", &key)
+        .await.unwrap().auth_token.unwrap();
+    let mut paired = desktop_hello("iroh:paired");
+    paired.capabilities.audio_stream = true;
+    for hello in [&paired, &browser] {
+        let portal = sharing.request(&rt, hello).await.unwrap();
+        assert!(portal.live() && !portal.audio);
+        assert!(AudioStreamProvider::start_stream(&*portal, Default::default(), mpsc::channel(4).0).is_err());
+        rt.end_linux_share(None);
+    }
+    browser.capabilities.audio_stream = true;
+    for disconnect in [true, false] {
+        let portal = sharing.request(&rt, &browser).await.unwrap();
+        assert!(portal.audio && !rt.status().await.portal_audio_active);
+        let (tx, mut rx) = mpsc::channel(16);
+        let producer = AudioStreamProvider::start_stream(&*portal, Default::default(), tx).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(matches!(rx.recv().await, Some(AudioPipelineEvent::Started { codec: AudioCodec::Opus, .. })));
+            assert!(matches!(rx.recv().await, Some(AudioPipelineEvent::Frame(f)) if !f.payload.is_empty()));
+        }).await.unwrap();
+        assert!(rt.status().await.portal_audio_active);
+        if disconnect {
+            producer.stop();
+            assert!(portal.live() && !rt.status().await.portal_audio_active);
+            let (tx, mut rx) = mpsc::channel(16);
+            let _resumed = AudioStreamProvider::start_stream(&*portal, Default::default(), tx).unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(),
+                Some(AudioPipelineEvent::Started { .. })
+            ));
+            rt.end_linux_share(None);
+        } else {
+            rt.end_session(None).await;
+        }
+        assert!(!portal.live());
+        assert!(!rt.status().await.portal_audio_active);
+    }
+    assert!(sharing.request(&rt, &browser).await.is_err());
+}
+
+#[tokio::test]
+async fn missing_audio_dependencies_leave_the_browser_desktop_available() {
+    let (_dir, mut rt) = fixture("iroh:paired");
+    let mut sharing = Sharing::new(None);
+    sharing.ask = |_| fake_kde_json(r#"{"identity":"registered","allowed":true}"#);
+    sharing.helper = || {
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.args(["-I", "-c", r#"
+import struct, sys
+audio = 'audio' in sys.argv
+body = b'preflight' if audio else b'[320,200,320,200,true]'
+sys.stdout.buffer.write(struct.pack('!cII', b'E' if audio else b'H', 0, len(body)) + body)
+sys.stdout.buffer.flush()
+sys.stdin.buffer.read()
+"#]);
+        cmd
+    };
+    rt.system_sharing = Some(sharing.into());
+    let rt = Arc::new(rt);
+    let mut browser = desktop_hello("iroh:browser");
+    browser.capabilities.audio_stream = true;
+    let key = rt.offer_session_with_audio(true).await.unwrap();
+    browser.auth_token = rt.redeem_session(&browser.client_id, "Browser", &key)
+        .await.unwrap().auth_token.unwrap();
+    let portal = rt.system_sharing.as_ref().unwrap().request(&rt, &browser).await.unwrap();
+    assert!(portal.live() && portal.input && !portal.audio);
+    rt.end_session(None).await;
+    assert!(!portal.live());
+}

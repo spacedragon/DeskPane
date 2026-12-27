@@ -2192,6 +2192,14 @@ message!(session_create,
     "Create and copy session key",
     "生成并复制临时连接码",
     "產生並複製臨時連線碼");
+message!(session_audio_scope,
+    "A key with sound lets this browser hear all apps playing through the default output during this session. It does not share the microphone.",
+    "带声音的连接码允许浏览器在本次会话中听到通过默认输出播放的所有应用混音。不会共享麦克风。",
+    "含聲音的連線碼允許瀏覽器在本次工作階段聽到透過預設輸出播放的所有應用程式混音。不會分享麥克風。");
+message!(session_create_audio,
+    "Create and copy key with sound",
+    "生成并复制带声音的临时连接码",
+    "產生並複製含聲音的臨時連線碼");
 message!(session_create_again,
     "Copy a new session key",
     "重新生成并复制",

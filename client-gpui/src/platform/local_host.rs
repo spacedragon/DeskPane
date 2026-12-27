@@ -251,11 +251,11 @@ impl LocalHostControl {
 
     /// Makes a key for one browser session. Returns it for the clipboard, or
     /// `None` if the UAC helper has already copied it.
-    pub fn offer_session(&self) -> io::Result<Option<String>> {
+    pub fn offer_session(&self, request: Request) -> io::Result<Option<String>> {
         let owner = self.owner();
-        match route(owner, &Request::OfferSession {}) {
+        match route(owner, &request) {
             Route::Direct => {
-                let answer = self.direct(owner, Request::OfferSession {})?;
+                let answer = self.direct(owner, request)?;
                 let key = answer.temporary.and_then(|t| t.key);
                 key.map(Some).ok_or_else(|| io::ErrorKind::Unsupported.into())
             }

@@ -425,7 +425,7 @@ impl LocalHostPanel {
     }
 
     /// The key goes from the Host to the clipboard. No window ever shows it.
-    fn share_session(&mut self, cx: &mut Context<Self>) {
+    fn share_session(&mut self, request: Request, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.busy, true) {
             return;
         }
@@ -433,7 +433,7 @@ impl LocalHostPanel {
         let control = self.control.clone();
         cx.spawn(async move |this, cx| {
             let offering = control.clone();
-            let offered = cx.background_spawn(async move { offering.offer_session() }).await;
+            let offered = cx.background_spawn(async move { offering.offer_session(request) }).await;
             let copied = offered.map(|key| key.is_none_or(|key| Self::copy_private(&key).is_ok()));
             let failed = matches!(copied, Ok(false));
             let status = cx
@@ -856,6 +856,16 @@ impl LocalHostPanel {
         let session = s.temporary.as_ref()?;
         let waiting = session.seconds > 0;
         let create = if waiting { tr::session_create_again() } else { tr::session_create() };
+        #[cfg(target_os = "linux")]
+        let sound = s.system_sharing.as_ref().map(|_| {
+            div().flex().flex_col().gap(px(6.0))
+                .child(muted(tr::session_audio_scope()))
+                .child(self.button("local-session-audio", tr::session_create_audio(), cx, |this, cx| {
+                    this.share_session(Request::OfferSessionWithAudio {}, cx)
+                }).disabled(!s.enabled || self.busy))
+        });
+        #[cfg(not(target_os = "linux"))]
+        let sound: Option<Div> = None;
         Some(
             card(tr::session_title())
                 .child(muted(tr::session_detail()))
@@ -871,7 +881,9 @@ impl LocalHostPanel {
                         .flex_wrap()
                         .gap(px(8.0))
                         .child(
-                            self.button("local-session", create, cx, Self::share_session)
+                            self.button("local-session", create, cx, |this, cx| {
+                                this.share_session(Request::OfferSession {}, cx)
+                            })
                                 .disabled(!s.enabled || self.busy),
                         )
                         .when(waiting, |row| {
@@ -884,7 +896,8 @@ impl LocalHostPanel {
                                 this.run(Action::plain(|_| Request::EndSession {}), cx)
                             }))
                         }),
-                ),
+                )
+                .children(sound),
         )
     }
 

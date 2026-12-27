@@ -312,6 +312,9 @@ pub enum Request {
     SessionStatus {},
     /// Makes a key for one browser session. The answer contains it.
     OfferSession {},
+    /// Local, single-use consent to share the default output mix on request.
+    #[cfg(target_os = "linux")]
+    OfferSessionWithAudio {},
     /// Takes back a key that nobody has used.
     WithdrawKey {},
     /// Ends the temporary session.
@@ -353,6 +356,8 @@ impl Request {
             | Self::Pause {}
             | Self::Deny { .. }
             | Self::Revoke { .. } => Channel::Operator,
+            #[cfg(target_os = "linux")]
+            Self::OfferSessionWithAudio {} => Channel::Admin,
             // Whatever opens this computer to others.
             Self::Generate {}
             | Self::OfferSession {}

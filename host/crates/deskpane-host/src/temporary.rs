@@ -23,9 +23,12 @@ pub const INVALID: &str = "session_key_invalid_or_expired";
 
 #[derive(Default)]
 pub(crate) struct Temporary {
-    offer: Option<(Secret, Instant)>,
+    offer: Option<(Secret, Instant, bool)>,
     /// The key of the current session and who redeemed it.
     spent: Option<(Secret, String)>,
+    // This applies to the single redeemed session, never a pending offer or a pairing.
+    #[cfg(target_os = "linux")]
+    system_audio: bool,
 }
 
 impl Temporary {
@@ -33,9 +36,22 @@ impl Temporary {
         self.offer = None;
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn allows_audio(
+        &self,
+        state: &crate::config::HostState,
+        hello: &deskpane_protocol::Hello,
+    ) -> bool {
+        // Called after authentication under the state lock. A paired identity
+        // with the same name, or an older token after a new offer, is not enough.
+        self.system_audio && state.temporary.iter().any(|c| {
+            c.client_id == hello.client_id && c.auth_token == hello.auth_token
+        })
+    }
+
     /// Validity of a key that nobody has redeemed yet.
     pub(crate) fn remaining_secs(&self) -> u64 {
-        self.offer.as_ref().map_or(0, |(_, until)| {
+        self.offer.as_ref().map_or(0, |(_, until, _)| {
             until.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64
         })
     }
@@ -49,12 +65,16 @@ impl HostRuntime {
     /// Only a local action calls this. A new key replaces an unused one, but
     /// not the session that is already open. `None` while access is off.
     pub async fn offer_session(&self) -> Option<Secret> {
+        self.offer_session_with_audio(false).await
+    }
+
+    pub(crate) async fn offer_session_with_audio(&self, audio: bool) -> Option<Secret> {
         let state = self.state.lock().await;
         if !self.accepts_sessions(state.control_enabled) {
             return None;
         }
         let secret = Secret::new(rand::rngs::OsRng.gen());
-        self.temporary.lock().unwrap().offer = Some((secret.clone(), Instant::now() + CODE_TTL));
+        self.temporary.lock().unwrap().offer = Some((secret.clone(), Instant::now() + CODE_TTL, audio));
         Some(secret)
     }
 
@@ -86,9 +106,13 @@ impl HostRuntime {
                 let open = state.temporary.iter().find(|c| c.client_id == client_id);
                 return open.map(|c| response(&c.auth_token)).ok_or(INVALID);
             }
-            let (_, until) = keys.offer.take_if(|(offer, _)| offer.matches(secret)).ok_or(INVALID)?;
+            let (_, until, _audio) = keys.offer.take_if(|(offer, ..)| offer.matches(secret)).ok_or(INVALID)?;
             if Instant::now() >= until {
                 return Err(INVALID);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                keys.system_audio = _audio;
             }
             keys.spent = Some((secret.clone(), client_id.into()));
         }

@@ -221,6 +221,15 @@ impl LocalHost {
         }
         let mut pending = self.pending.lock().await;
         expire(&mut pending, Instant::now());
+        #[cfg(target_os = "linux")]
+        let (req, audio) = match req {
+            Request::OfferSessionWithAudio {} if !pipe && rt.system_sharing.is_some() => {
+                (Request::OfferSession {}, true)
+            }
+            other => (other, false),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let audio = false;
         let about_session = matches!(
             req,
             Request::SessionStatus {}
@@ -282,7 +291,7 @@ impl LocalHost {
             Request::OfferSession {} if *gate.borrow() => {
                 let unreachable = || io::Error::other(deskpane_i18n::session_needs_relay());
                 let iroh = self.iroh.as_ref().ok_or_else(unreachable)?;
-                let secret = rt.offer_session().await.ok_or_else(denied)?;
+                let secret = rt.offer_session_with_audio(audio).await.ok_or_else(denied)?;
                 session_key = iroh.session_key(secret);
                 if session_key.is_none() {
                     rt.withdraw_session_key();
