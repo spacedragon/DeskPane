@@ -84,6 +84,23 @@ test('other systems forward their Windows key', () => {
   assert.deepEqual(log(), ['+meta_left', '+key_d', '-key_d', '-meta_left']);
 });
 
+test('the Win key of the key bar is one, also on a phone from Apple', () => {
+  const { input, log } = start({ mac: true });
+  input.modifier('meta_left', true);
+  assert.ok(input.held('meta_left'));
+  input.tap('key_r');
+  input.modifier('meta_left', false);
+  assert.deepEqual(log(), ['+meta_left', '+key_r', '-key_r', '-meta_left']);
+  assert.ok(!input.held('meta_left'));
+  input.tap('key_r');
+  assert.deepEqual(log(), ['+key_r', '-key_r'], 'nothing lingers');
+  // A real Command key keeps its meaning.
+  input.key('meta_left', true);
+  input.key('key_c', true);
+  input.key('meta_left', false);
+  assert.deepEqual(log(), ['+control_left', '+key_c', '-key_c', '-control_left']);
+});
+
 test('left Ctrl+Alt alone gives the keyboard back, shortcuts and AltGr do not', () => {
   const run = (...keys) => {
     const { input } = start();

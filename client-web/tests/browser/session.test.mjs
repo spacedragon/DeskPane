@@ -108,6 +108,14 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await moves(page);
   });
 
+  it('says before a key is spent that the browser cannot decode the picture', async (t) => {
+    const { page, site } = await setup(t);
+    await page.addInitScript(() => { VideoDecoder.isConfigSupported = async (config) => ({ config, supported: false }); });
+    await page.goto(site.url);
+    await page.getByText('This browser cannot decode the Host’s picture').waitFor();
+    assert.ok(await page.locator('#home').isHidden());
+  });
+
   it('of several browsers with the same key only one gets in', async (t) => {
     const { host, site, page } = await setup(t);
     const key = await host('key');
@@ -152,6 +160,32 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await page.keyboard.press('KeyX');
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.deepEqual(await host('inputs'), [], 'watching sends nothing');
+  });
+
+  it('a mouse button is pressed only on the picture, but let go anywhere', async (t) => {
+    const { host, page } = await connected(t);
+    const stage = await page.locator('#stage').boundingBox();
+    const picture = await page.locator('#picture').boundingBox();
+    const wide = picture.x - stage.x > 5;
+    assert.ok(wide || picture.y - stage.y > 5, 'there is a bar beside the picture');
+    const bar = wide ? [stage.x + 2, stage.y + 300] : [stage.x + 300, stage.y + 2];
+    const middle = [picture.x + picture.width / 2, picture.y + picture.height / 2];
+    await page.mouse.move(...bar);
+    await host('inputs');
+    await page.mouse.down();
+    await page.mouse.move(...middle, { steps: 3 });
+    let seen = '';
+    const sent = async (text) => (seen += (await host('inputs')).join('\n')).includes(text);
+    await until('the pointer', () => sent('desktop_x: 640'));
+    await page.mouse.up();
+    await page.mouse.down();
+    await page.mouse.move(...bar, { steps: 3 });
+    await page.mouse.up();
+    await until('the release', () => sent('Left, pressed: false'));
+    await page.waitForTimeout(200);
+    await sent('');
+    assert.equal(seen.split('Left, pressed: true').length, 2, 'pressed once');
+    assert.equal(seen.split('Left, pressed: false').length, 2, 'let go once');
   });
 
   it('disconnecting releases a held key and frees the Host at once', async (t) => {
@@ -285,7 +319,13 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await context.setOffline(true);
     const cut = await until('the loss is noticed', async () => (await cover(page).catch(() => '')).includes('Reconnecting'), 9000)
       .catch(() => false);
+    // Several reasons to hurry at once start attempts that overtake each other.
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await context.setOffline(false);
+    for (const ms of [30, 60, 200]) {
+      await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      await page.waitForTimeout(ms);
+    }
     if (!cut) return t.skip(`${BROWSER} keeps open sockets while offline`);
     await until('the picture is back', async () => page.locator('#cover').isHidden(), 20_000);
     assert.equal((await host('sessions')).length, 1);
@@ -350,5 +390,24 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.equal(await page.locator('#keys [data-key=control_left]').getAttribute('aria-pressed'), 'true');
     await page.locator('#keys [data-key=escape]').click();
     await until('Ctrl+Esc', async () => (await host('inputs')).join().includes('ControlLeft, pressed: false'));
+    await page.locator('#keys [data-key=meta_left]').click();
+    await page.keyboard.type('r');
+    let seen = '';
+    await until('Win+R', async () => (seen += (await host('inputs')).join('\n')).includes('MetaLeft, pressed: false'));
+    assert.deepEqual([...seen.matchAll(/(\w+), pressed: (\w+)/g)].map(([, key, down]) => `${key} ${down}`),
+      ['MetaLeft true', 'KeyR true', 'KeyR false', 'MetaLeft false']);
+    await page.locator('#keyboard').click();
+
+    await page.locator('#more').click();
+    await page.locator('#touch').selectOption('direct');
+    const picture = await page.locator('#picture').boundingBox();
+    await page.locator('#more').click();
+    await host('inputs');
+    await page.touchscreen.tap(stage.x + 100, picture.y - 20);
+    await page.touchscreen.tap(picture.x + picture.width / 2, picture.y + picture.height / 2);
+    seen = '';
+    await until('one tap', async () => (seen += (await host('inputs')).join('\n')).includes('Left, pressed: false'));
+    assert.equal(seen.split('Left, pressed: true').length, 2, seen);
+    assert.match(seen, /desktop_x: 6[34]\d/);
   });
 });

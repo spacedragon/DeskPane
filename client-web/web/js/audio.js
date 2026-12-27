@@ -67,7 +67,11 @@ export class Sound {
   }
 
   accept(seq, data) {
-    if (!this.#node || this.#muted || !this.running) return;
+    if (!this.#node || this.#muted || !this.running) {
+      // After a long pause the count may look like that of an old packet.
+      this.#last = null;
+      return;
+    }
     const step = this.#last === null ? 1 : (seq - this.#last) & 0xffff;
     if (step === 0 || step > 0x7fff) return;
     this.#last = seq;

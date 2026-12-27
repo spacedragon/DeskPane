@@ -147,6 +147,14 @@ export class Input {
     return this.#releaseChord(name, pressed);
   }
 
+  /** A modifier of the key bar. It means itself, also where Command exists. */
+  modifier(name, pressed) {
+    if (!this.active || pressed === this.#keys.has(name)) return;
+    if (/^control_/.test(name)) this.#control = pressed;
+    this.#chord.armed = false;
+    this.#key(name, pressed);
+  }
+
   #releaseChord(name, pressed) {
     const chord = this.#chord;
     if (name !== 'control_left' && name !== 'alt_left') {

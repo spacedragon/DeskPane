@@ -5,6 +5,7 @@
 //! packets. A later direct media path can deliver the same without changing it.
 use wasm_bindgen::prelude::*;
 
+mod attempt;
 mod key;
 mod link;
 mod order;

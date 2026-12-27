@@ -91,3 +91,42 @@ test('a second finger or the system ends a drag', () => {
   touch.reset();
   assert.equal(log().at(-1), 'lift left');
 });
+
+test('direct: a finger beside the picture presses nothing', () => {
+  const { touch, log, hold } = start(true);
+  touch.down(1, 5, 5, 0, false);
+  touch.up(1, 60);
+  touch.down(1, 5, 5, 1000, false);
+  hold();
+  touch.up(1, 1700);
+  touch.down(1, 5, 5, 3000, false);
+  touch.move(1, 80, 80);
+  touch.up(1, 3300);
+  assert.deepEqual(log(), []);
+  // Two fingers still zoom, but their tap has no place to click.
+  touch.down(1, 5, 5, 5000, false);
+  touch.down(2, 105, 5, 5010);
+  touch.up(1, 5050);
+  touch.up(2, 5060);
+  assert.deepEqual(log(), []);
+  touch.down(1, 0, 5, 6000, false);
+  touch.down(2, 100, 5, 6010);
+  touch.move(2, 150, 5);
+  assert.deepEqual(log(), ['zoom 1.5 75 5', 'pan 25 0']);
+});
+
+test('direct: a drag that began on the picture ends beside it', () => {
+  const { touch, log } = start(true);
+  touch.down(1, 10, 10, 0, true);
+  touch.move(1, 10, 40);
+  touch.move(1, 10, 900);
+  touch.up(1, 400);
+  assert.deepEqual(log(), ['moveTo 10 10', 'moveTo 10 10', 'press left', 'moveTo 10 40', 'moveTo 10 900', 'lift left']);
+});
+
+test('touchpad: the finger may be anywhere', () => {
+  const { touch, log } = start();
+  touch.down(1, 5, 5, 0, false);
+  touch.up(1, 60);
+  assert.deepEqual(log(), ['click left']);
+});

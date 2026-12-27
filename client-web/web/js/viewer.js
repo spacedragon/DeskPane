@@ -340,10 +340,7 @@ export class Viewer {
 
     const pointer = (event) => {
       if (event.pointerType === 'touch') return;
-      const point = view.locate(event.clientX, event.clientY);
-      // A button may be let go anywhere, but is pressed only on the picture.
-      if (event.type === 'pointerdown' && !view.inside(point)) return;
-      at(point);
+      at(view.locate(event.clientX, event.clientY));
       input.buttons(event.type === 'pointermove' && !stage.hasPointerCapture(event.pointerId) ? 0 : event.buttons);
     };
     stage.addEventListener('pointerdown', (event) => {
@@ -351,8 +348,11 @@ export class Viewer {
       if (document.activeElement !== $('typing') || event.pointerType !== 'touch') stage.focus({ preventScroll: true });
       this.#openPanel(false);
       this.sound.resume();
+      const inside = view.inside(view.locate(event.clientX, event.clientY));
+      // A button may be let go anywhere, but is pressed only on the picture.
+      if (event.pointerType !== 'touch' && !inside) return;
       stage.setPointerCapture(event.pointerId);
-      if (event.pointerType === 'touch') touch.down(event.pointerId, event.clientX, event.clientY, event.timeStamp);
+      if (event.pointerType === 'touch') touch.down(event.pointerId, event.clientX, event.clientY, event.timeStamp, inside);
       else pointer(event);
     });
     stage.addEventListener('pointermove', (event) => {
@@ -435,7 +435,7 @@ export class Viewer {
       button.addEventListener('pointerdown', (event) => event.preventDefault());
       button.addEventListener('click', () => {
         if (sticky) {
-          input.key(name, !input.held(name));
+          input.modifier(name, !input.held(name));
           this.#sticky = input.held(name) ? [...this.#sticky, name] : this.#sticky.filter((n) => n !== name);
           this.#strip();
         } else {
@@ -453,7 +453,7 @@ export class Viewer {
   /** Lets go of them once that key or click was sent. */
   #lift(name) {
     if (!this.#sticky.length || /^(control|alt|shift|meta)_/.test(name ?? '')) return;
-    for (const key of this.#sticky) this.input.key(key, false);
+    for (const key of this.#sticky) this.input.modifier(key, false);
     this.#sticky = [];
     this.#strip();
   }

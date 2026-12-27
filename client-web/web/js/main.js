@@ -120,6 +120,8 @@ async function start() {
   }
   viewer = new Viewer({ settings, save, message: (text) => hostMessage(language(), text), exit, toast });
   await viewer.prepare();
+  // Before a key is spent on a picture that never appears.
+  if (!viewer.codecs.length) return notice(t('e_undecodable'));
   render();
   show('home');
 }

@@ -20,6 +20,7 @@ export class Touch {
   #points = new Map();
   #most = 0;
   #began = 0;
+  #aimed = true;
   #moved = false;
   #dragging = false;
   #held = null;
@@ -30,7 +31,8 @@ export class Touch {
     Object.assign(this, { act, direct, later, cancel });
   }
 
-  down(id, x, y, t) {
+  /** `inside` tells whether the finger is on the picture. */
+  down(id, x, y, t, inside = true) {
     this.#points.set(id, { x, y, x0: x, y0: y });
     this.#most = Math.max(this.#most, this.#points.size);
     if (this.#points.size === 1) {
@@ -38,6 +40,10 @@ export class Touch {
       this.#began = t;
       this.#moved = false;
       this.#dragging = false;
+      this.#dragReady = false;
+      // Beside the picture there is nothing to point at. Two fingers still work.
+      this.#aimed = inside || !this.direct;
+      if (!this.#aimed) return;
       if (this.direct) this.act.moveTo(x, y);
       // A tap and then a touch that moves drags, as on a laptop.
       this.#dragReady = !this.direct && this.#tap !== null && t - this.#tap < TAP_MS;
@@ -87,13 +93,14 @@ export class Touch {
       if (Math.hypot(x - point.x0, y - point.y0) < SLOP) return;
       this.#moved = true;
       this.#stopHold();
-      if (this.#points.size === 1 && (this.direct || this.#dragReady)) {
+      if (this.#points.size === 1 && this.#aimed && (this.direct || this.#dragReady)) {
         if (this.direct) this.act.moveTo(point.x0, point.y0);
         this.#startDrag();
       }
     }
     [point.x, point.y] = [x, y];
     if (this.#points.size === 1 && this.#most === 1) {
+      if (!this.#aimed) return;
       if (this.direct) this.act.moveTo(x, y);
       else this.act.moveBy(dx, dy);
     } else if (this.#pair) {
@@ -125,7 +132,7 @@ export class Touch {
     this.#stopHold();
     this.#endDrag();
     this.#tap = null;
-    if (this.#moved || t - this.#began > HOLD_MS) return;
+    if (!this.#aimed || this.#moved || t - this.#began > HOLD_MS) return;
     if (this.#most === 1) {
       this.act.click('left');
       this.#tap = t;

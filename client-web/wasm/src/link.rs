@@ -23,6 +23,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
+    attempt::Slot,
     failure,
     key::Key,
     order::{patience, Frame, Order},
@@ -50,7 +51,7 @@ pub struct Client {
     token: RefCell<Option<String>>,
     name: String,
     /// Closing this ends a dial that is still running.
-    endpoint: RefCell<Option<Endpoint>>,
+    endpoint: RefCell<Slot<Endpoint>>,
 }
 
 fn release(endpoint: Endpoint) {
@@ -78,16 +79,17 @@ impl Client {
 
     /// Ends the current attempt, if any.
     pub fn abort(&self) {
-        if let Some(endpoint) = self.endpoint.take() {
+        if let Some(endpoint) = self.endpoint.borrow_mut().abort() {
             release(endpoint);
         }
     }
 
     /// Opens a desktop session, or opens it again after the connection was
     /// lost. A Linux Host may first ask someone sitting in front of it, which
-    /// `abort` can end.
+    /// `abort` can end. Opening again ends an attempt that is still running.
     pub async fn open(&self, sound: bool) -> Result<Session, JsValue> {
         self.abort();
+        let attempt = self.endpoint.borrow().newest();
         let transport = QuicTransportConfig::builder()
             .datagram_receive_buffer_size(Some(64 * 1024))
             .datagram_send_buffer_size(64 * 1024)
@@ -99,12 +101,17 @@ impl Client {
             .bind()
             .await
             .map_err(|_| refused("network_unavailable"))?;
-        self.endpoint.replace(Some(endpoint.clone()));
+        let held = self.endpoint.borrow_mut().hold(attempt, endpoint.clone());
+        if let Err(endpoint) = held {
+            release(endpoint);
+            return Err(refused("connection_lost"));
+        }
         let session = self.greet(&endpoint, sound).await;
-        if session.is_ok() {
-            self.endpoint.take();
-        } else {
-            self.abort();
+        // Whoever began a newer attempt has already released this endpoint.
+        let held = self.endpoint.borrow_mut().finish(attempt);
+        let Some(endpoint) = held else { return Err(refused("connection_lost")) };
+        if session.is_err() {
+            release(endpoint);
         }
         session
     }
