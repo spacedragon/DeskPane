@@ -43,7 +43,6 @@ pub struct RunningHostServer {
 }
 
 impl RunningHostServer {
-    #[cfg(windows)]
     pub(crate) fn listening(&self) -> bool {
         !self.join_handle.is_finished()
     }

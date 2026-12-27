@@ -792,10 +792,10 @@ impl HostSessionClient {
     }
 
     pub fn connect(&self, record: PairedHostRecord, client_id: String, client_name: String) {
-        self.connect_desktop(record, client_id, client_name, true, true, false);
+        self.connect_desktop(record, client_id, client_name, true, true, None);
     }
 
-    pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, explicit: bool, frosted_preview: bool, verify_update: bool) {
+    pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, explicit: bool, frosted_preview: bool, expected_update_host: Option<String>) {
         self.disconnect();
         let previous = self.wait_for_closing(Some(&record.host_id));
         let connecting = Instant::now();
@@ -920,7 +920,7 @@ impl HostSessionClient {
             capabilities.diagnostic_ids = true;
             capabilities.control_state = true;
             capabilities.host_update = Some(String::new());
-            capabilities.host_update_commit = verify_update;
+            capabilities.host_update_commit = expected_update_host.is_some();
             capabilities.file_transfer = true;
             // Legacy Hosts must not send offers before a confirmed grant.
             capabilities.file_clipboard_state = local_clipboard;
@@ -1008,6 +1008,18 @@ impl HostSessionClient {
             };
 
             if !is_current() {
+                return;
+            }
+
+            // A provisional process can reuse the transport key but have
+            // different Host state. Reject it before adopting routes, enabling
+            // control or accepting any messages from that desktop.
+            if expected_update_host.is_some_and(|expected| expected != welcome.host_id) {
+                emit(HostClientEvent::Disconnected {
+                    session_id,
+                    reason: tr::host_identity_changed().into(),
+                })
+                .await;
                 return;
             }
 

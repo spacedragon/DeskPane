@@ -339,6 +339,7 @@ impl LocalHost {
             .filter(|w| (panel || show_code) && w.remaining_secs() > 0);
         let (addresses, iroh) = self.current_addresses();
         Ok(Snapshot {
+            foreground: None,
             elapsed,
             desktop,
             clipboard_allowed: clipboard.allowed(),
@@ -385,7 +386,6 @@ impl LocalHost {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn live_quic(&self) -> Option<&IrohServer> {
         self.iroh.as_ref().filter(|listener| listener.listening())
     }

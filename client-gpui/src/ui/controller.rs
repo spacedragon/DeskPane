@@ -2110,12 +2110,9 @@ impl AppController {
                     self.host_client.disconnect();
                     return;
                 }
-                if let Some(routes) = routes
-                    && let Some(host) = self.store_data.hosts.iter_mut().find(|h| h.host_id == host_id)
-                    && routes.apply(&self.pairing_store, host).is_err()
-                {
-                    tracing::warn!("Could not persist updated Host routes");
-                }
+                self.host_update.connected(&host_id, &welcome.host_id, welcome.capabilities.host_update.clone()
+                    .filter(|v| !v.is_empty() && v.len() <= 128));
+                self.host_routes(routes);
                 adopt_unnamed_host(
                     &self.pairing_store,
                     &mut self.store_data,
@@ -2125,8 +2122,6 @@ impl AppController {
                 if let Err(err) = self.pairing_store.retry_unsaved_off() {
                     tracing::warn!(?err, "the clipboard preference is still not saved");
                 }
-                self.host_update.connected(&host_id, &welcome.host_id, welcome.capabilities.host_update.clone()
-                    .filter(|v| !v.is_empty() && v.len() <= 128));
                 self.last_connect_error = None;
                 self.desktop_access = DesktopAccess::negotiated(&welcome.capabilities, !welcome.displays.is_empty());
                 if !self.desktop_access.input {
@@ -2324,7 +2319,7 @@ impl AppController {
             }
             HostClientEvent::HostUpdateStatus(session, status) => {
                 if self.host_client.is_current_session(session) {
-                    self.host_update.report(status);
+                    self.report_host_update(status);
                 }
             }
             HostClientEvent::VirtualDisplayStatus(status) => {
@@ -2926,7 +2921,7 @@ impl AppController {
             self.store_data.client_name.clone(),
             explicit,
             self.keeps_last_picture(),
-            self.host_update.restarting(self.session_host_id()),
+            self.host_update.expected_identity(self.session_host_id()),
         );
     }
 

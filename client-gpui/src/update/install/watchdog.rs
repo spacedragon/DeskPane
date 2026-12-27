@@ -3,6 +3,7 @@
 //! answer a Host request using the same identity.
 use super::{READY, STAGING, exchange, quiet};
 use crate::{model::local_host::HostOwner, platform::local_host::LocalHostControl};
+use deskpane_host::local::ForegroundBinding;
 use std::{
     fs::{self, File},
     io,
@@ -24,7 +25,7 @@ pub fn attach(control: &Arc<LocalHostControl>) {
 
 // ForegroundHost is published only after binding TLS and starting QUIC.
 // A tray talking to a service or a panel still retrying a bind cannot pass.
-fn identity() -> Option<String> {
+fn identity() -> Option<ForegroundBinding> {
     let status = CONTROL.get()?.upgrade()?.status();
     let snapshot = status.snapshot?;
     if status.owner != HostOwner::Application(true)
@@ -33,13 +34,23 @@ fn identity() -> Option<String> {
     {
         return None;
     }
-    let endpoint = snapshot.iroh.map(|i| i.endpoint_id).unwrap_or_default();
-    Some(format!("{}\n{endpoint}", snapshot.fingerprint))
+    snapshot.foreground
+}
+
+fn matches_previous(expected: &ForegroundBinding, actual: &ForegroundBinding) -> bool {
+    !expected.host_id.is_empty()
+        && expected.host_id == actual.host_id
+        && !expected.fingerprint.is_empty()
+        && expected.fingerprint == actual.fingerprint
+        && expected.endpoint == actual.endpoint
+        && expected
+            .fixed_quic_port
+            .is_none_or(|port| actual.fixed_quic_port == Some(port))
 }
 
 pub(super) fn prepare(directory: &Path) -> io::Result<File> {
     let expected = identity().ok_or(io::ErrorKind::NotConnected)?;
-    fs::write(directory.join("identity"), expected)?;
+    fs::write(directory.join("identity"), serde_json::to_vec(&expected)?)?;
     let lease = File::create_new(directory.join("owner"))?;
     lease.lock()?;
     Ok(lease)
@@ -150,20 +161,27 @@ fn supervise(
 /// Called after the first frame. Only the watchdog decides when the rollback
 /// image can be removed, including when a status request stalls at the deadline.
 pub(super) fn confirm(directory: &Path) -> bool {
-    confirm_with(directory, identity)
+    confirm_with(directory, READY, identity)
 }
 
-fn confirm_with(directory: &Path, mut probe: impl FnMut() -> Option<String>) -> bool {
-    let Ok(expected) = fs::read_to_string(directory.join("identity")) else {
+fn confirm_with(
+    directory: &Path,
+    timeout: Duration,
+    mut probe: impl FnMut() -> Option<ForegroundBinding>,
+) -> bool {
+    let Ok(bytes) = fs::read(directory.join("identity")) else {
+        return false;
+    };
+    let Ok(expected) = serde_json::from_slice(&bytes) else {
         return false;
     };
     let start = Instant::now();
-    while start.elapsed() < READY {
-        if probe().as_ref() == Some(&expected) {
+    while start.elapsed() < timeout {
+        if probe().is_some_and(|actual| matches_previous(&expected, &actual)) {
             if fs::write(directory.join("host-ready"), b"").is_err() {
                 return false;
             }
-            while start.elapsed() < READY + Duration::from_secs(5) {
+            while start.elapsed() < timeout + Duration::from_secs(5) {
                 if directory.join("committed").is_file() {
                     return true;
                 }
@@ -180,6 +198,26 @@ fn confirm_with(directory: &Path, mut probe: impl FnMut() -> Option<String>) -> 
 // installation. Only the two application processes are stand-ins.
 #[cfg(all(test, unix))]
 pub(crate) fn exercise_replacement(healthy: bool) {
+    let expected = binding(Some(39450));
+    exercise_probe(expected.clone(), healthy.then_some(expected), healthy);
+}
+
+#[cfg(all(test, unix))]
+fn binding(fixed_quic_port: Option<u16>) -> ForegroundBinding {
+    ForegroundBinding {
+        host_id: "original".into(),
+        fingerprint: "tls".into(),
+        endpoint: Some("quic".into()),
+        fixed_quic_port,
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn exercise_probe(
+    expected: ForegroundBinding,
+    actual: Option<ForegroundBinding>,
+    healthy: bool,
+) {
     use std::os::unix::fs::PermissionsExt as _;
     let install = tempfile::tempdir().unwrap();
     let staging = tempfile::Builder::new()
@@ -211,32 +249,33 @@ echo updated > "$0.running""#
     let original = fs::read(&target).unwrap();
     exchange(&target, &previous).unwrap();
     let mut child = thread::scope(|scope| {
-        if healthy {
-            fs::write(directory.join("identity"), "original").unwrap();
-            scope.spawn(|| {
-                // The first frame precedes a successful retry after a busy
-                // port. Neither an absent Host nor another identity suffices.
-                let mut attempts = 0;
-                assert!(confirm_with(directory, || {
-                    assert!(!directory.join("committed").exists());
+        fs::write(
+            directory.join("identity"),
+            serde_json::to_vec(&expected).unwrap(),
+        )
+        .unwrap();
+        scope.spawn(|| {
+            let mut attempts = 0;
+            let confirmed = confirm_with(directory, Duration::from_secs(2), || {
+                assert!(!directory.join("committed").exists());
+                if !directory.join("ready").exists() {
+                    return None;
+                }
+                attempts += 1;
+                if attempts == 1 {
                     assert!(previous.is_file());
-                    if !directory.join("ready").exists() {
-                        return None;
-                    }
-                    attempts += 1;
-                    match attempts {
-                        1 => None,
-                        2 => Some("other".into()),
-                        _ => Some("original".into()),
-                    }
-                }));
-                assert_eq!(attempts, 3);
+                    return None;
+                }
+                actual.clone()
             });
-        }
+            assert!(attempts >= 2);
+            assert_eq!(confirmed, healthy);
+        });
         supervise(&target, &previous, directory, Duration::from_secs(2)).unwrap()
     });
     assert!(child.wait().unwrap().success());
     assert!(directory.join("ready").is_file());
+    assert_eq!(directory.join("host-ready").exists(), healthy);
     assert_eq!(directory.join("committed").exists(), healthy);
     assert_eq!(fs::read(&target).unwrap() == original, !healthy);
     assert_eq!(
@@ -252,4 +291,16 @@ echo updated > "$0.running""#
 fn only_host_readiness_commits_the_replacement() {
     exercise_replacement(true);
     exercise_replacement(false);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn losing_a_fixed_port_or_changing_only_the_host_id_restores_the_previous_program() {
+    let fixed = binding(Some(39450));
+    let mut changed = fixed.clone();
+    changed.host_id = "other".into();
+    exercise_probe(fixed.clone(), Some(changed), false);
+    exercise_probe(fixed, Some(binding(None)), false);
+    exercise_probe(binding(None), Some(binding(None)), true);
+    exercise_probe(binding(None), Some(binding(Some(39450))), true);
 }

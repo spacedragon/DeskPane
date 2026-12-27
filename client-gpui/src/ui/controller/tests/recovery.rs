@@ -363,9 +363,77 @@ fn loopback_with_updater(
     (dir, host, server, record, IrohTransport::new(key))
 }
 
+/// Use real bound sockets and local Host replies for the watchdog probes.
+/// Each restart shares the same temporary TLS and QUIC keys.
+fn check_foreground_bindings() {
+    use crate::update::install::watchdog::exercise_probe;
+    use deskpane_host::local::{ForegroundHost, ForegroundOptions, Request};
+    use std::net::UdpSocket;
+    assert!(deskpane_iroh::loopback_only());
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let original = store.load_state().unwrap();
+    let bind = |port| UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    let probe = |configured: u16| {
+        std::fs::write(dir.path().join("iroh.json"),
+            format!(r#"{{"relay_url":"off","bind_port":{configured}}}"#)).unwrap();
+        let host = ForegroundHost::start(ForegroundOptions {
+            dir: dir.path().to_owned(),
+            listen: ([127, 0, 0, 1], 0).into(),
+            desktop: Arc::new(MockDesktopBackend::default()),
+            input_error: Box::new(|| None),
+            ordinary: || true,
+            configure: Box::new(|_| {}),
+        }).unwrap();
+        let start = Instant::now();
+        loop {
+            let status = host.call(Request::PanelStatus {}).unwrap();
+            if let Some(ticket) = status.iroh.unwrap().ticket {
+                let addr = deskpane_iroh::parse_ticket(&ticket).unwrap();
+                let port = addr.ip_addrs().next().unwrap().port();
+                return (status.foreground.unwrap(), port);
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let port = bind(0).local_addr().unwrap().port();
+    let (fixed, actual) = probe(port);
+    assert_eq!(actual, port);
+    assert_eq!(fixed.fixed_quic_port, Some(port));
+    let mut changed = original.clone();
+    changed.host_id = "different-host".into();
+    store.save_state(&changed).unwrap();
+    let (wrong, _) = probe(port);
+    assert_eq!(wrong, deskpane_host::local::ForegroundBinding {
+        host_id: changed.host_id, ..fixed.clone()
+    });
+    exercise_probe(fixed.clone(), Some(wrong), false);
+    store.save_state(&original).unwrap();
+
+    let _busy = bind(port);
+    let (fallback, actual) = probe(port);
+    assert_ne!(actual, port);
+    assert_eq!(fallback, deskpane_host::local::ForegroundBinding {
+        fixed_quic_port: None, ..fixed.clone()
+    });
+    exercise_probe(fixed, Some(fallback.clone()), false);
+    let _previous = bind(actual);
+    let (next, changed_port) = probe(port);
+    assert_ne!(actual, changed_port);
+    exercise_probe(fallback, Some(next), true);
+
+    let (dynamic, actual) = probe(0);
+    let _previous = bind(actual);
+    let (next, changed_port) = probe(0);
+    assert_ne!(actual, changed_port);
+    assert_eq!(dynamic.fixed_quic_port, None);
+    exercise_probe(dynamic, Some(next), true);
+}
+
 /// Simulate an installer that had to put the previous executable back.
 /// The same paired Host comes back on the same loopback address. The
-/// controller must redial both times without changing its saved preference.
+/// controller must keep retrying without changing its saved preference.
 #[test]
 fn host_update_reconnects_and_detects_rollback() {
     use deskpane_host::update::{Outcome, Prepared};
@@ -373,6 +441,7 @@ fn host_update_reconnects_and_detects_rollback() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     isolate();
+    check_foreground_bindings();
     const TARGET: &str = "999.0.0";
     static INSTALLS: AtomicUsize = AtomicUsize::new(0);
     let (dir, host, server, record, transport) = loopback_with_updater(
@@ -393,7 +462,7 @@ fn host_update_reconnects_and_detects_rollback() {
     let trace = Arc::new(Mutex::new(Trace::default()));
     let (client, events) = HostSessionClient::new(Arc::new(Limited(transport, trace.clone())));
     client.set_local_clipboard(true);
-    // All three instances use one test binary. Give only the provisional
+    // All instances use one test binary. Give only the provisional
     // replacement its advertised version, retaining real session IDs,
     // authenticated transport, commit notices and disconnect events.
     let (tx, incoming) = async_channel::unbounded();
@@ -439,6 +508,7 @@ fn host_update_reconnects_and_detects_rollback() {
     s.until("restart announced", |ctrl| {
         ctrl.host_update.restarting(Some(id)) && INSTALLS.load(Ordering::SeqCst) == 1
     });
+    let pairing = s.ctrl.read_with(s.app, |ctrl, _| ctrl.store_data.hosts[0].clone());
     let port = server.bound_sockets()[0].port();
     let rt = shared_runtime();
     rt.block_on(server.shutdown());
@@ -459,6 +529,7 @@ fn host_update_reconnects_and_detects_rollback() {
     s.until("provisional Welcome", |ctrl| ctrl.is_host_connected_for(id));
     s.ctrl.read_with(s.app, |ctrl, _| {
         assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
+        assert_eq!(ctrl.store_data.hosts[0].address, pairing.address);
         assert_eq!(ctrl.host_software(id).0, Some(tr::host_update_version(TARGET)));
         assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_restart(TARGET)));
         assert_eq!(ctrl.host_software(id).2, None);
@@ -467,6 +538,38 @@ fn host_update_reconnects_and_detects_rollback() {
     s.until("rollback disconnect", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
     s.until("replacement retired", |_| candidate.active_session_client_id.try_lock().is_ok_and(|slot| slot.is_none()));
     drop(candidate);
+
+    // A different Host ID on the same authenticated endpoint cannot update
+    // the saved routes or satisfy verification, even if it claims commit.
+    let store = HostStore::new(dir.path()).unwrap();
+    let mut changed = store.load_state().unwrap();
+    changed.host_id = "different-host".into();
+    let provisional = tempfile::tempdir().unwrap();
+    let other = HostStore::new(provisional.path()).unwrap();
+    other.save_state(&changed).unwrap();
+    std::fs::copy(dir.path().join("host_iroh.key"), provisional.path().join("host_iroh.key")).unwrap();
+    let mut wrong = HostRuntime::new(other, changed, Arc::new(MockDesktopBackend::default()), false, None);
+    wrong.video_stream_provider = None;
+    wrong.audio_stream_provider = None;
+    wrong.scene_source = None;
+    wrong.gamepad_source = None;
+    let wrong = Arc::new(wrong);
+    let server = rt.block_on(IrohServer::start_with_options(wrong.clone(), port, true)).unwrap().unwrap();
+    s.until("reject the provisional Host ID", |ctrl| {
+        matches!(ctrl.host_link(), HostLink::Error(reason) if reason == tr::host_identity_changed())
+    });
+    s.ctrl.read_with(s.app, |ctrl, _| {
+        assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
+        assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_restart(TARGET)));
+        let saved = &ctrl.store_data.hosts[0];
+        assert_eq!(saved.host_id, pairing.host_id);
+        assert_eq!(saved.address, pairing.address);
+        assert_eq!(saved.cert_fingerprint, pairing.cert_fingerprint);
+        assert_eq!(saved.auth_token, pairing.auth_token);
+    });
+    rt.block_on(server.shutdown());
+    s.until("wrong Host retired", |_| wrong.active_session_client_id.try_lock().is_ok_and(|slot| slot.is_none()));
+    drop(wrong);
     // An unrelated listener can now occupy the former Host port. Even a
     // successful TCP connection and GUI frame must leave rollback available.
     let occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -498,7 +601,7 @@ fn host_update_reconnects_and_detects_rollback() {
     s.ctrl.update(s.app, |ctrl, _| {
         assert!(!ctrl.auto_reconnect);
         assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_mismatch(TARGET)));
-        assert_eq!(trace.lock().dials.len(), 3);
+        assert_eq!(trace.lock().dials.len(), 4);
         assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
         ctrl.disconnect_host();
     });

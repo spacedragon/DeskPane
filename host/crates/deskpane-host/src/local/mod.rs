@@ -19,9 +19,21 @@ pub use host::{lan_route, revoke_offline, saved_devices, start_iroh, LocalHost};
 
 use serde::{Deserialize, Serialize};
 
+/// In-process evidence for the application update watchdog. This never
+/// crosses the service pipe, whose legacy readers reject unknown fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundBinding {
+    pub host_id: String,
+    pub fingerprint: String,
+    pub endpoint: Option<String>,
+    pub fixed_quic_port: Option<u16>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
+    #[serde(skip)]
+    pub foreground: Option<ForegroundBinding>,
     pub elapsed: u64,
     /// Only returned for TrayStatus. Legacy readers reject unknown fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]

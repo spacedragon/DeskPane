@@ -46,7 +46,7 @@ async fn confirm_ready(
                             .iroh
                             .filter(|_| quic.is_some())
                             .map(|i| i.endpoint_id),
-                        fixed_quic_port: quic.and_then(|listener| listener.fixed_port()),
+                        fixed_quic_port: quic.and_then(|listener| listener.fixed_port(server.local_addr.port())),
                     };
                     if !status.enabled || !server.listening() || !check.expected.accepts(&actual) {
                         // Keep the installer's existing bounded readiness
@@ -139,7 +139,7 @@ pub fn run(id: u32) -> Result<()> {
                 fingerprint: identity.fingerprint_sha256.clone(),
                 tls_port: server.local_addr.port(),
                 endpoint: iroh.as_ref().map(|listener| listener.status().endpoint_id),
-                fixed_quic_port: iroh.as_ref().and_then(|listener| listener.fixed_port()),
+                fixed_quic_port: iroh.as_ref().and_then(|listener| listener.fixed_port(server.local_addr.port())),
             });
             let mut host = LocalHost::new(
                 runtime,

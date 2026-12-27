@@ -127,8 +127,7 @@ pub struct IrohServer {
     mdns: bool,
     _publisher: Option<deskpane_iroh::LanPublisher>,
     listener: tokio::task::JoinHandle<()>,
-    #[cfg(windows)]
-    target_port: u16,
+    configured_port: Option<u16>,
 }
 
 impl IrohServer {
@@ -258,20 +257,18 @@ impl IrohServer {
             mdns: advertising || publisher.is_some(),
             _publisher: publisher,
             listener,
-            #[cfg(windows)]
-            target_port,
+            configured_port: config.bind_port,
         })
     }
 
     /// A fixed route must survive replacement. Hosts already using
     /// ephemeral ports may acquire a different port after restarting.
-    #[cfg(windows)]
-    pub(crate) fn fixed_port(&self) -> Option<u16> {
-        self.bound_sockets().iter().any(|addr| addr.port() == self.target_port)
-            .then_some(self.target_port)
+    pub(crate) fn fixed_port(&self, default_port: u16) -> Option<u16> {
+        let port = self.configured_port.unwrap_or(default_port);
+        (port != 0 && self.bound_sockets().iter().any(|addr| addr.port() == port))
+            .then_some(port)
     }
 
-    #[cfg(windows)]
     pub(crate) fn listening(&self) -> bool {
         !self.listener.is_finished() && !self.bound_sockets().is_empty()
     }

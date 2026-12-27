@@ -1,5 +1,6 @@
 //! Remote updates belong to the authenticated desktop, never to the sidebar.
 use super::*;
+use crate::transport::RouteRefresh;
 use deskpane_protocol::{HostUpdate, HostUpdateStatus as Status, UpdateFailure as Failure};
 
 #[derive(Default)]
@@ -11,6 +12,7 @@ pub(super) struct Remote {
     result: Option<ResultState>,
     deadline: Option<Instant>,
     awaiting_commit: bool,
+    pending_routes: Option<Box<RouteRefresh>>,
 }
 
 enum ResultState {
@@ -21,17 +23,26 @@ enum ResultState {
 }
 
 impl Remote {
+    pub(super) fn expected_identity(&self, id: Option<&str>) -> Option<String> {
+        self.restarting(id).then(|| self.identity.clone())
+    }
+
     pub(super) fn connected(&mut self, id: &str, identity: &str, version: Option<String>) {
         // Welcome proves which binary answered, even while the watchdog
         // or the service installer can still restore its predecessor.
         self.expire(Instant::now());
-        if self.restarting(Some(id))
-            && identity == self.identity
-            && matches!(&self.status, Some(Status::Restarting { version: wanted }) if version.as_ref() == Some(wanted))
-        {
-            self.version = version;
-            self.awaiting_commit = true;
-            return;
+        self.pending_routes = None;
+        if self.restarting(Some(id)) {
+            if identity != self.identity {
+                self.awaiting_commit = false;
+                return;
+            }
+            if matches!(&self.status, Some(Status::Restarting { version: wanted }) if version.as_ref() == Some(wanted))
+            {
+                self.version = version;
+                self.awaiting_commit = true;
+                return;
+            }
         }
         let result = match self.status.take() {
             Some(Status::Restarting { version: wanted }) if self.host == id => {
@@ -54,6 +65,7 @@ impl Remote {
 
     pub(super) fn disconnected(&mut self) {
         self.awaiting_commit = false;
+        self.pending_routes = None;
         if self.deadline.is_some() && !matches!(self.status, Some(Status::Restarting { .. })) {
             self.status = None;
             self.deadline = None;
@@ -66,6 +78,7 @@ impl Remote {
             self.status = None;
             self.deadline = None;
             self.awaiting_commit = false;
+            self.pending_routes = None;
             self.result = Some(ResultState::Unverified);
         }
     }
@@ -142,6 +155,34 @@ fn explain(reason: Failure) -> &'static str {
 }
 
 impl AppController {
+    // A provisional ticket may supersede the only saved route back to the
+    // previous program. Publish it only after this session confirms commit.
+    pub(super) fn host_routes(&mut self, routes: Option<Box<RouteRefresh>>) {
+        let update = &mut self.host_update;
+        if update.awaiting_commit {
+            update.pending_routes = routes;
+            return;
+        }
+        if let Some(routes) = routes
+            && let Some(host) = self
+                .store_data
+                .hosts
+                .iter_mut()
+                .find(|h| h.host_id == update.host)
+            && routes.apply(&self.pairing_store, host).is_err()
+        {
+            tracing::warn!("Could not persist updated Host routes");
+        }
+    }
+
+    pub(super) fn report_host_update(&mut self, status: Status) {
+        self.host_update.report(status);
+        if matches!(self.host_update.result, Some(ResultState::Verified)) {
+            let routes = self.host_update.pending_routes.take();
+            self.host_routes(routes);
+        }
+    }
+
     pub(in crate::ui) fn host_software(
         &self,
         id: &str,
@@ -244,18 +285,33 @@ mod tests {
         state.report(committed);
         assert!(matches!(state.result, Some(ResultState::Verified)));
         assert!(!state.restarting(Some("iroh:device")));
-        for (id, version) in [
-            ("server", None),
-            ("server", Some("1.0.0")),
-            ("changed", Some("1.1.0")),
-        ] {
+        for version in [None, Some("1.0.0")] {
             let mut state = restarting();
-            state.connected("iroh:device", id, version.map(str::to_string));
+            state.connected("iroh:device", "server", version.map(str::to_string));
             assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
         }
         let mut state = restarting();
         state.connected("other", "server", Some("1.1.0".into()));
         assert!(state.result.is_none());
+    }
+
+    #[test]
+    fn a_different_host_cannot_confirm_or_extend_an_update() {
+        let mut state = restarting();
+        let deadline = state.deadline;
+        state.connected("iroh:device", "changed", Some("1.1.0".into()));
+        state.report(Status::Committed {
+            version: "1.1.0".into(),
+        });
+        assert_eq!(
+            state.expected_identity(Some("iroh:device")).as_deref(),
+            Some("server")
+        );
+        assert_eq!(state.deadline, deadline);
+        assert!(state.result.is_none() && !state.awaiting_commit);
+        state.disconnected();
+        state.connected("iroh:device", "server", Some("1.0.0".into()));
+        assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
     }
 
     #[test]
