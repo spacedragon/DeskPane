@@ -101,6 +101,7 @@ jobs:
           linux::tests::synthetic_portal_media_over_local_quic
           linux::tests::on_demand_reconnects_show_a_first_picture_each_time
           linux::tests::system_sharing_serves_multiple_paired_devices_in_turn
+          linux::tests::browser_audio_starts_on_request_and_stops_with_the_share
 
   macos:
     name: macOS (Rust + Swift + Smoke)
