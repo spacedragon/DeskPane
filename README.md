@@ -100,7 +100,7 @@ cargo run -p deskpane-host -- serve --listen 0.0.0.0:39450 --open-pairing
 Starting the Host without a subcommand behaves like `serve`. To issue a code, type `pair` in the console or pass `serve --open-pairing` explicitly. Keep console output private.
 
 Interactive console commands while serving
-`ticket` | `pair` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
+`ticket` | `pair` | `session-key` | `session-end` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
 
 #### GPUI pairing over iroh or TLS
 

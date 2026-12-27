@@ -150,6 +150,21 @@ fn revoke_id(line: &str) -> Option<String> {
     }
 }
 
+/// `revoke` is for pairings. The visitor of a session key has none, but its ID
+/// shows up in the status and the log, so say how to end that access.
+async fn revoke(runtime: &HostRuntime, id: &str) -> Result<String, String> {
+    let shown = id.escape_default();
+    if runtime.revoke_client(id).await? {
+        return Ok(format!("Revoked {shown}"));
+    }
+    let visiting = runtime.state.lock().await.temporary.iter().any(|c| c.client_id == id);
+    Ok(if visiting {
+        format!("{shown} is not paired and still has access through a session key. Enter 'session-end' to end it.")
+    } else {
+        format!("Client {shown} not found")
+    })
+}
+
 /// The answer to a command that once granted one feature to one device. To
 /// allow it has nothing left to do. To deny it is an error, so that no script
 /// takes it for done.
@@ -227,7 +242,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                 if removed {
                     format!("Revoked client {client_id}")
                 } else {
-                    format!("Client {client_id} not found")
+                    format!("Client {client_id} not found among the paired devices. To end a browser session, enter 'session-end' in the running Host.")
                 }
             );
         }
@@ -615,13 +630,9 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         };
                                         let result = tokio::select! {
                                             _ = &mut shutdown => break,
-                                            result = runtime.revoke_client(&id) => result,
+                                            result = revoke(&runtime, &id) => result,
                                         };
-                                        match result {
-                                            Ok(true) => println!("Revoked {}", id.escape_default()),
-                                            Ok(false) => println!("Client {} not found", id.escape_default()),
-                                            Err(e) => println!("Error: {e}"),
-                                        }
+                                        println!("{}", result.unwrap_or_else(|e| format!("Error: {e}")));
                                     }
                                     "terminal" | "files" if parts.len() >= 3 && matches!(parts[1], "allow" | "deny") => {
                                         let access = if parts[1] == "allow" {
@@ -723,6 +734,43 @@ mod tests {
             let line = format!("revoke {}", serde_json::to_string(id).unwrap());
             assert_eq!(revoke_id(&line).as_deref(), Some(id));
         }
+    }
+
+    #[tokio::test]
+    async fn revoking_a_browser_session_points_to_the_command_that_ends_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.paired_clients.push(serde_json::from_value(serde_json::json!({
+            "client_id": "iroh:paired",
+            "client_name": "Paired",
+            "auth_token": "paired-token",
+            "clipboard_enabled": false,
+            "paired_at_unix": 0,
+        })).unwrap());
+        store.save_state(&state).unwrap();
+        let runtime = Arc::new(HostRuntime::new(store, state, create_default_backend(true), false, None));
+        let access = || async {
+            let state = runtime.state.lock().await;
+            [&state.paired_clients, &state.temporary].map(|list| list.iter().map(|c| c.client_id.clone()).collect::<Vec<_>>())
+        };
+        let key = runtime.offer_session().await.unwrap();
+        runtime.redeem_session("iroh:visitor", "Browser", &key).await.unwrap();
+        let mut events = runtime.control_tx.subscribe();
+
+        let answer = revoke(&runtime, "iroh:visitor").await.unwrap();
+        assert!(answer.contains("not paired") && answer.contains("'session-end'"), "{answer}");
+        assert_eq!(access().await, [["iroh:paired"], ["iroh:visitor"]]);
+        assert_eq!(revoke(&runtime, "iroh:other").await.unwrap(), "Client iroh:other not found");
+        assert!(events.try_recv().is_err(), "no connection was told to end");
+
+        runtime.end_session(None).await;
+        assert!(matches!(events.try_recv(), Ok(crate::session::HostControlCommand::RevokeClient(id)) if id == "iroh:visitor"));
+        assert!(events.try_recv().is_err(), "only the browser is told to end");
+        assert!(runtime.redeem_session("iroh:visitor", "Browser", &key).await.is_err());
+        assert_eq!(access().await, [vec!["iroh:paired".to_owned()], vec![]]);
+        assert_eq!(revoke(&runtime, "iroh:visitor").await.unwrap(), "Client iroh:visitor not found");
+        assert_eq!(revoke(&runtime, "iroh:paired").await.unwrap(), "Revoked iroh:paired");
     }
 
     #[test]

@@ -14,11 +14,13 @@ You need the ZIP or a build of your own, Python 3 for the local server, and a Ho
 4. On the Host, turn on remote access. Under **Open in a browser**, select **Create and copy session key**.
 5. Paste it into the page and select **Connect**.
 
-The key works for one browser and for 5 minutes. The app never shows it, only copies it. A Host without the app offers `session-key` and `session-end` in its console.
+The key works for one browser and for 5 minutes. The app never shows it, only copies it. A Host without the app offers `session-key` and `session-end` in its console. `revoke` is for paired devices and does not end a browser session.
 
 A key without a relay is not given out, because a browser cannot connect without one. Wait until the Host is online and try again.
 
-On Linux the app asks to share the screen as usual. A Host that was started with `--share-with` limits sharing to the devices named there and refuses session keys.
+On Linux the app shares the screen as set up under **System sharing**. **Create and copy session key** gives a session without sound. **Create and copy key with sound** also lets that one browser hear the default output, which mixes all apps that play there, but never the microphone. The choice belongs to the key and ends with its session. Paired devices and later keys do not get it. The Host captures sound only while the page has it turned on. If the computer lacks the parts for sound, the session starts without it and the page says so.
+
+A Host that was started with `--share-with` limits sharing to the devices named there and refuses session keys.
 
 ### On a phone
 
@@ -30,7 +32,7 @@ Slide to move the pointer and tap to click. Two fingers scroll, a pinch zooms, a
 
 - **A key works once.** The first browser that uses it gets the session, also if several try at the same moment. Creating another key withdraws an unused one.
 - **The session is temporary.** The Host keeps it in memory only and does not list a paired device. After a lost connection the same page can come back within 3 minutes. **Disconnect**, closing or reloading the page, a new key that is used, **End browser session** and pausing remote access on the Host all end it for good.
-- **The rights are limited.** The session can see the screen, hear the sound and use the pointer and keyboard. The Host refuses it the terminal, files, the clipboard and gamepads.
+- **The rights are limited.** The session can see the screen, hear the sound if the Host shares it, and use the pointer and keyboard. The Host refuses it the terminal, files, the clipboard and gamepads.
 - **The Host is verified.** The key contains its public key, and the connection fails if the other side cannot prove that it owns it. The connection is encrypted from the browser to the Host. A relay forwards it without being able to read it.
 - **The browser stores no key.** The page makes up an identity for each session and keeps it and the key in memory only. Neither appears in the address, the log or a request to the web server, and the field is emptied at once. Only settings such as the bandwidth limit stay.
 - Whoever has an unused key can control the computer. Send it only over a way that you trust, and withdraw it if it went astray. Whoever can change the files on the web server could take it as well, so use the page only from an address that you trust.
@@ -46,7 +48,7 @@ Slide to move the pointer and tap to click. Two fingers scroll, a pinch zooms, a
 | Tabs | One at a time. A second tab offers to take over. |
 | Background | A hidden page stops the picture and releases all keys. It continues when it is shown again. |
 | iPhone | Safari has no full screen for pages. The button hides the bar. Add the page to the Home Screen for more room. |
-| Sound | Needs Safari 26, Chrome, Edge or Firefox. Older browsers show the picture without sound. |
+| Sound | Needs Safari 26, Chrome, Edge or Firefox. Older browsers show the picture without sound. On a slow connection parts of the sound are left out rather than played late. |
 
 ## Build
 
