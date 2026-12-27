@@ -3,6 +3,8 @@
 const TAP_MS = 250;
 const HOLD_MS = 500;
 const SLOP = 10;
+// Two fingers may pinch though neither moves far enough on its own.
+const PINCH = 16;
 
 const mid = ([a, b]) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 const span = ([a, b]) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -72,6 +74,10 @@ export class Touch {
     return { ...mid(points), span: span(points) };
   }
 
+  get #pinched() {
+    return this.#pair !== null && Math.abs(this.#shape().span - this.#pair.span) > PINCH;
+  }
+
   #stopHold() {
     this.cancel(this.#held);
     this.#held = null;
@@ -102,12 +108,14 @@ export class Touch {
     if (!point) return;
     const [dx, dy] = [x - point.x, y - point.y];
     if (!this.#moved) {
-      if (Math.hypot(x - point.x0, y - point.y0) < SLOP) return;
+      const far = Math.hypot(x - point.x0, y - point.y0) >= SLOP;
+      if (this.#pair) [point.x, point.y] = [x, y];
+      if (!far && !this.#pinched) return;
       this.#moved = true;
       this.#stopHold();
-      // The other finger left in place, so this one moves alone.
-      this.#pair = this.#gone ? null : this.#pair;
-      this.#gone = null;
+      // The other finger left more or less in place, so this one moves alone.
+      const gone = this.#gone;
+      if (gone && Math.hypot(gone.x - gone.x0, gone.y - gone.y0) <= PINCH - SLOP) this.#pair = this.#gone = null;
       if (this.#most === 1 && this.#aimed && this.#current && (this.direct || this.#dragReady)) {
         if (this.direct) this.act.moveTo(point.x0, point.y0);
         this.#startDrag();
@@ -186,8 +194,8 @@ export class Touch {
       this.#pair = null;
       return;
     }
-    if (Math.hypot(x - point.x0, y - point.y0) >= SLOP) this.#moved = true;
     [point.x, point.y] = [x, y];
+    if (Math.hypot(x - point.x0, y - point.y0) >= SLOP || this.#pinched) this.#moved = true;
     const { last } = this.#pair;
     if (this.#gone) {
       if (this.#moved) this.#last(id);

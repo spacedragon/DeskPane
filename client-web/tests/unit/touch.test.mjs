@@ -406,3 +406,77 @@ test('one finger that leaves elsewhere has moved, not tapped', () => {
   direct.touch.up(1, 1080, 103, 100);
   assert.deepEqual(direct.log(), ['moveTo 100 100', 'click left']);
 });
+
+/** Two fingers 100 px apart that spread by `one` and `two`, or close if negative. */
+function spread(direct, one, two, { moves = [], lifts = [1, 2], ms = 90 } = {}) {
+  const { touch, log } = start(direct);
+  const end = { 1: [100 - one, 100], 2: [200 + two, 100] };
+  touch.down(1, 100, 100, 0);
+  touch.down(2, 200, 100, 10);
+  log();
+  for (const id of moves) touch.move(id, ...end[id]);
+  touch.up(lifts[0], ms - 10, ...end[lifts[0]]);
+  touch.up(lifts[1], ms, ...end[lifts[1]]);
+  return log();
+}
+
+test('two fingers that change their distance by more than 16 px pinch, however little each moves', () => {
+  for (const direct of [true, false]) {
+    for (const moves of [[], [1, 2], [2, 1], [1], [2]]) {
+      for (const lifts of [[1, 2], [2, 1]]) {
+        const name = `direct ${direct}, moves ${moves}, lifts ${lifts}`;
+        const run = (one, two, ms) => spread(direct, one, two, { moves, lifts, ms });
+        for (const [one, two] of [[9, 9], [-9, -9], [8.5, 8], [-8, -8.5]]) {
+          const seen = run(one, two);
+          assert.deepEqual(seen.map((action) => action.split(' ')[0]), ['zoom', 'pan'], `${name}: ${one} and ${two}`);
+          assert.equal(Number(seen[0].split(' ')[1]), Math.round(100 + one + two) / 100, name);
+        }
+        for (const [one, two] of [[8, 8], [-8, -8], [8, 7.5], [9, 0], [0, -9], [9, -9], [0, 0]]) {
+          assert.deepEqual(run(one, two), ['click right'], `${name}: ${one} and ${two}`);
+        }
+        assert.deepEqual(run(8, 8, 700), [], `${name}: no tap after a while`);
+      }
+    }
+  }
+});
+
+test('a small pinch goes on smoothly and never turns into a click', () => {
+  const { touch, log } = start(true);
+  touch.down(1, 100, 100, 0);
+  touch.down(2, 200, 100, 10);
+  log();
+  let factor = 1;
+  for (const way of [3, 6, 9, 12, 20]) for (const id of [1, 2]) touch.move(id, id === 1 ? 100 - way : 200 + way, 100);
+  touch.up(1, 80, 80, 100);
+  touch.up(2, 90, 220, 100);
+  for (const [name, value] of log().map((action) => action.split(' '))) {
+    assert.match(name, /zoom|pan/);
+    if (name === 'zoom') factor *= value;
+  }
+  assert.ok(Math.abs(factor - 1.4) < 0.03, `${factor}`);
+});
+
+test('a finger that took part before it left counts, one that left in place does not', () => {
+  for (const [first, expected] of [[9, ['zoom 1.21 101.5 100', 'pan 1.5 0']], [2, []]]) {
+    const { touch, log } = start();
+    touch.down(1, 50, 100, 0);
+    touch.down(2, 150, 100, 10);
+    touch.up(1, 60, 50 - first, 100);
+    touch.move(2, 162, 100);
+    touch.up(2, 90, 162, 100);
+    assert.deepEqual(log(), expected);
+  }
+});
+
+test('a small pinch zooms while control is paused and across its return', () => {
+  for (const resume of ['before the lift', 'after it']) {
+    const { input, touch, log, zoomed } = controlled(true);
+    touch.down(1, 100, 100, 0);
+    touch.down(2, 200, 100, 10);
+    touch.move(1, 91, 100);
+    if (resume === 'before the lift') input.allow(7);
+    touch.up(1, 80, 91, 100);
+    touch.up(2, 90, 209, 100);
+    assert.deepEqual([zoomed(), log()], [1, []], resume);
+  }
+});

@@ -302,6 +302,39 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.ok((await page.locator('#picture').boundingBox()).width > picture.width * 1.5, 'one finger at rest still zooms');
   });
 
+  it('a small pinch zooms, and only a tap of two fingers clicks right', async (t) => {
+    if (BROWSER !== 'chrome') return t.skip('only Chrome lets a test hold a finger down');
+    const { host, page, context } = await connected(t, { context: { hasTouch: true } });
+    const width = async () => (await page.locator('#picture').boundingBox()).width;
+    const picture = await page.locator('#picture').boundingBox();
+    const [x, y] = [Math.round(picture.x + picture.width / 2), Math.round(picture.y + picture.height / 2)];
+    const cdp = await context.newCDPSession(page);
+    const touch = (type, ...points) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([px, py], id) => ({ x: px, y: py, id })) });
+    /** Each finger goes this far outwards, and both this far down. */
+    const fingers = (out, down = 0, forbidden = undefined) => attempt(page, host, async () => {
+      await touch('touchStart', [x - 50, y], [x + 50, y]);
+      for (const part of [0.5, 1]) await touch('touchMove', [x - 50 - out * part, y + down * part], [x + 50 + out * part, y + down * part]);
+      await touch('touchEnd');
+    }, { prepare: () => page.evaluate(() => document.getElementById('fit').click()), forbidden });
+    for (const mode of ['touchpad', 'direct']) {
+      await page.locator('#more').click();
+      await page.locator('#touch').selectOption(mode);
+      await page.locator('#more').click();
+      for (const out of [9, -9]) {
+        await fingers(out, 0, /pressed|Wheel/);
+        // Closing cannot make the picture smaller than the page.
+        if (out > 0) assert.ok(Math.abs(await width() / picture.width - 1.18) < 0.01, `${mode}: ${await width()}`);
+      }
+      for (const out of [0, 8, -8]) {
+        const tap = await fingers(out, 0, /Wheel|button: Left/);
+        assert.deepEqual([count(tap, 'Right, pressed: true'), count(tap, 'Right, pressed: false')], [1, 1], `${mode} ${out}: ${tap}`);
+        assert.equal(await width(), picture.width);
+      }
+      assert.match(await fingers(0, 40, /pressed/), /Wheel/);
+      assert.equal(await width(), picture.width);
+    }
+  });
+
   it('a key held in the typing field does not type on after a pause', async (t) => {
     const { host, page, context } = await connected(t);
     const click = (id) => page.evaluate((name) => document.getElementById(name).click(), id);
