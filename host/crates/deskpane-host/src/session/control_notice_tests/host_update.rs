@@ -126,6 +126,36 @@ async fn legacy_and_view_only_cannot_start_an_update() {
 }
 
 #[tokio::test]
+async fn a_temporary_session_cannot_update_the_host() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REACHED: AtomicBool = AtomicBool::new(false);
+    let caps = Capabilities {
+        control_state: true,
+        host_update: Some(String::new()),
+        host_update_commit: true,
+        ..Default::default()
+    };
+    let (mut visit, welcome) = Visit::configured(caps, false, false, Arc::default(), |runtime| {
+        runtime.updater = Some(|_, _| {
+            REACHED.store(true, Ordering::SeqCst);
+            panic!("temporary")
+        });
+        let state = runtime.state.get_mut();
+        state.temporary = std::mem::take(&mut state.paired_clients);
+    })
+    .await;
+    visit.mode(true).await;
+    assert!(visit.control().await.0, "it does control the desktop");
+    visit.send(CHECK).await;
+    visit.send(INSTALL).await;
+    visit.control().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!REACHED.load(Ordering::SeqCst));
+    assert_eq!(welcome.capabilities.host_update, None);
+    assert!(!welcome.capabilities.host_update_commit);
+}
+
+#[tokio::test]
 async fn update_is_exclusive_and_losing_control_aborts_preparation() {
     let mut visit = open(|progress, _| {
         Box::pin(async move {

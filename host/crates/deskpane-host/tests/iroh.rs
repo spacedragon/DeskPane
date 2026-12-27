@@ -258,6 +258,66 @@ async fn relay_only_ticket() {
 }
 
 #[tokio::test]
+async fn a_session_key_opens_the_desktop_for_one_identity_until_it_leaves() {
+    use deskpane_protocol::{session_key::END_CODE, SessionRequest};
+    let (dir, runtime, server) = fixture(false).await;
+    let addr = routes(&server, false).await;
+    let bind = || async {
+        let builder = Endpoint::builder(presets::Minimal);
+        deskpane_iroh::confine(builder, RelayMode::Disabled, 0).unwrap().bind().await.unwrap()
+    };
+    let (browser, thief) = (bind().await, bind().await);
+    let secret = runtime.offer_session().await.unwrap();
+    assert!(server.session_key(secret.clone()).is_none(), "useless without a relay");
+    let code = secret.redeem_code();
+    let token_of = |body| match body {
+        MessageBody::PairResponse(reply) => reply.auth_token,
+        other => panic!("unexpected answer {other:?}"),
+    };
+    assert!(matches!(roundtrip(&thief, &addr, pair(&browser, &code)).await, MessageBody::Error(_)));
+    let token = token_of(roundtrip(&browser, &addr, pair(&browser, &code)).await).unwrap();
+    assert_eq!(token_of(roundtrip(&thief, &addr, pair(&thief, &code)).await), None);
+    assert!(matches!(roundtrip(&thief, &addr, hello(&thief, &token)).await, MessageBody::Error(_)));
+    assert!(runtime.store.load_state().unwrap().paired_clients.is_empty());
+    assert!(!fs::read_to_string(dir.path().join("host_state.json")).unwrap().contains(&token));
+
+    let request = |session| match hello(&browser, &token) {
+        MessageBody::Hello(hello) => MessageBody::Hello(Hello { session: Some(session), ..hello }),
+        _ => unreachable!(),
+    };
+    let terminal = SessionRequest::Terminal { cols: 80, rows: 24, resume: None };
+    assert!(matches!(roundtrip(&browser, &addr, request(terminal)).await, MessageBody::Error(_)));
+
+    let visit = |leave: u32| {
+        let (browser, addr, runtime) = (browser.clone(), addr.clone(), runtime.clone());
+        let msg = request(SessionRequest::Desktop);
+        async move {
+            let conn = browser.connect(addr, ALPN).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            write_message(&mut send, &WireMessage::v1(msg)).await.unwrap();
+            let answer = read_message(&mut recv).await.unwrap().unwrap().body;
+            conn.close(leave.into(), b"");
+            while runtime.active_session_client_id.lock().await.is_some() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            answer
+        }
+    };
+    // A page that lost its connection comes back, one that left does not.
+    assert!(matches!(timeout(Duration::from_secs(12), visit(0)).await.unwrap(), MessageBody::Welcome(_)));
+    assert!(matches!(timeout(Duration::from_secs(12), visit(END_CODE)).await.unwrap(), MessageBody::Welcome(_)));
+    timeout(Duration::from_secs(5), async {
+        while !runtime.state.lock().await.temporary.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Host noticed that the browser left");
+    assert!(matches!(visit(0).await, MessageBody::Error(_)));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn invalid_codes_and_unauthenticated_messages_never_grant_access() {
     use deskpane_host::desktop::DesktopBackend;
     use deskpane_protocol::{ClipboardUpdate, InputEvent, InputEventMessage};

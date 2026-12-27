@@ -2176,6 +2176,54 @@ message!(pairing_no_address,
     "No address or connection code is available. Check the Host network and try copying again.",
     "没有可用的地址或连接码，请检查主机网络后重新复制。",
     "沒有可用的位址或連線碼，請檢查主機網路後重新複製。");
+message!(session_title,
+    "Open in a browser",
+    "在浏览器中打开",
+    "在瀏覽器中開啟");
+message!(session_detail,
+    "Copy a session key and paste it into the DeskPane web page. It lets one browser view and control this desktop once, without pairing, files or terminal.",
+    "复制临时连接码并粘贴到 DeskPane 网页。它只让一个浏览器查看和控制本机桌面一次，不会配对，也不含文件和终端。",
+    "複製臨時連線碼並貼到 DeskPane 網頁。它只讓一個瀏覽器檢視和控制本機桌面一次，不會配對，也不含檔案和終端機。");
+message!(session_secret,
+    "Whoever has the key gets in first. Give it only to someone you trust.",
+    "谁先拿到谁就能连接，请只交给你信任的人。",
+    "誰先拿到誰就能連線，請只交給你信任的人。");
+message!(session_create,
+    "Create and copy session key",
+    "生成并复制临时连接码",
+    "產生並複製臨時連線碼");
+message!(session_audio_scope,
+    "A key with sound lets this browser hear all apps playing through the default output during this session. It does not share the microphone.",
+    "带声音的连接码允许浏览器在本次会话中听到通过默认输出播放的所有应用混音。不会共享麦克风。",
+    "含聲音的連線碼允許瀏覽器在本次工作階段聽到透過預設輸出播放的所有應用程式混音。不會分享麥克風。");
+message!(session_create_audio,
+    "Create and copy key with sound",
+    "生成并复制带声音的临时连接码",
+    "產生並複製含聲音的臨時連線碼");
+message!(session_create_again,
+    "Copy a new session key",
+    "重新生成并复制",
+    "重新產生並複製");
+message!(session_ready(minutes: Display, seconds: Display),
+    "Session key copied. It works once and expires in {minutes}:{seconds:02}.",
+    "临时连接码已复制，只能使用一次，{minutes}:{seconds:02} 后失效。",
+    "臨時連線碼已複製，只能使用一次，{minutes}:{seconds:02} 後失效。");
+message!(session_open(name: Display),
+    "In use by {name}",
+    "{name} 正在使用",
+    "{name} 正在使用");
+message!(session_revoke_key,
+    "Withdraw key",
+    "撤销连接码",
+    "撤銷連線碼");
+message!(session_end,
+    "End browser session",
+    "结束浏览器会话",
+    "結束瀏覽器工作階段");
+message!(session_needs_relay,
+    "A browser can only connect through a relay, and none is connected. Check the network and the relay setting of this Host.",
+    "浏览器只能经中继连接，但目前没有可用的中继。请检查网络和本机的中继设置。",
+    "瀏覽器只能經中繼連線，但目前沒有可用的中繼。請檢查網路和本機的中繼設定。");
 message!(copy_failed,
     "Could not copy to this computer's clipboard",
     "无法复制到本机剪贴板",

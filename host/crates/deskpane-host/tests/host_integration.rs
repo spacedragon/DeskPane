@@ -679,6 +679,9 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
     assert!(!accepts!());
     write_message(&mut client, &toggle(true)).await.unwrap();
     assert!(!accepts!());
+    // A rejected copy can precede completion of the asynchronous grant.
+    // Wait for a later save on the same Host without superseding A’s grant.
+    running.set_clipboard_enabled("b", "b-token", true).await.unwrap_err();
     std::fs::rename(&kept, &path).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while saved("a") {
@@ -703,6 +706,9 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
         assert!(!accepts!());
         write_message(&mut client, &toggle(true)).await.unwrap();
         assert!(!accepts!());
+        // A rejected copy can precede completion of the asynchronous grant.
+        // Wait for a later save on the same Host without superseding A’s grant.
+        running.set_clipboard_enabled("b", "b-token", true).await.unwrap_err();
         assert!(saved("a") && saved("b"));
         writable(0o700);
         tokio::time::timeout(Duration::from_secs(5), async {

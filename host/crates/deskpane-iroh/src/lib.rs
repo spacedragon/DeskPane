@@ -114,11 +114,18 @@ pub fn video_sender_transport_config() -> QuicTransportConfig {
     transport_config(Some(ack))
 }
 
+const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
+
+/// Bytes of datagrams that still wait here because the path takes no more.
+pub fn queued_datagram_bytes(conn: &Connection) -> usize {
+    DATAGRAM_SEND_BUFFER.saturating_sub(conn.datagram_send_buffer_space())
+}
+
 fn transport_config(ack: Option<iroh::endpoint::AckFrequencyConfig>) -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .ack_frequency_config(ack)
         .datagram_receive_buffer_size(Some(64 * 1024))
-        .datagram_send_buffer_size(64 * 1024)
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER)
         .send_window(4 * 1024 * 1024)
         .build()
 }
@@ -511,6 +518,13 @@ pub async fn read_media_uni_frame(
         ));
     }
     Ok((header, payload))
+}
+
+/// Whether the visitor closed the connection to end a temporary session.
+pub fn ended_session(conn: &Connection) -> bool {
+    let code = VarInt::from_u32(deskpane_protocol::session_key::END_CODE);
+    matches!(conn.close_reason(),
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) if close.error_code == code)
 }
 
 pub fn device_id(id: EndpointId) -> String {

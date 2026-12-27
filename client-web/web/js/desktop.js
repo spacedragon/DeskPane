@@ -1,0 +1,340 @@
+// One desktop session: which messages follow from what the Host reports. No DOM
+// here, so tests can drive it with a fake link and a fake clock.
+
+/** The first sound stream. Each further one counts down. */
+const AUDIO_STREAM = 65535;
+
+export class Desktop {
+  #link;
+  #picture;
+  #input;
+  #sound;
+  #on;
+  #now;
+  #timer = null;
+  #pings = 0;
+  #lastPing = 0;
+  #heard;
+  #health = null;
+  #shown = null;
+  #acked = null;
+  #ackedAt = 0;
+  #ready = false;
+  #wanted;
+  #visible = true;
+  #streaming = null;
+  #listening;
+  #audioStream = AUDIO_STREAM + 1;
+  #ended = false;
+  #error = null;
+
+  /**
+   * @param link from `transport.js`
+   * @param options `{picture, input, sound, listening, codecs, control, policy, on, now}`.
+   *   `on` has `change()` and `ended({error, lost})`.
+   */
+  constructor(link, { picture, input, sound, listening = true, codecs, control, policy, on, now = () => performance.now() }) {
+    this.#link = link;
+    this.#picture = picture;
+    this.#input = input;
+    this.#sound = sound;
+    this.#listening = listening;
+    this.#on = on;
+    this.#now = now;
+    this.#wanted = control;
+    this.codecs = codecs;
+    this.policy = policy;
+    const { welcome } = link;
+    this.displays = welcome.displays;
+    this.display = welcome.selected_display?.id ?? null;
+    this.hostControl = welcome.control_enabled;
+    this.capabilities = welcome.capabilities;
+    /** What the Host last said about its picture and sound. */
+    this.video = null;
+    this.audio = null;
+    this.undecodable = false;
+    this.#heard = now();
+  }
+
+  start({ visible = true } = {}) {
+    this.#visible = visible;
+    this.#link.listen({
+      message: (message) => this.#receive(message),
+      video: (frame) => this.#frame(frame),
+      gap: (epoch) => this.#streaming && this.#picture.lost(epoch, 'frame_lost'),
+      // Packets of a stream that was stopped can still be on their way.
+      audio: (stream, seq, data) => stream === this.#audioStream && this.#sound?.accept(seq, data),
+      closed: () => this.#end(true),
+    });
+    this.#timer = setInterval(() => this.tick(), 100);
+    this.#announce(false);
+    this.#watch();
+    if (this.#listening) this.#startSound();
+  }
+
+  #send(type, payload) {
+    if (!this.#ended) this.#link.send(type, payload);
+  }
+
+  // Control ------------------------------------------------------------------
+
+  /** Whether the user wants to control the Host rather than watch. */
+  get control() {
+    return this.#wanted;
+  }
+
+  set control(wanted) {
+    if (wanted === this.#wanted) return;
+    this.#wanted = wanted;
+    if (!wanted) this.#input.allow(null, 'control_paused');
+    this.#ready = false;
+    if (!wanted || !this.#confirmed()) this.#announce(false);
+    this.#gate();
+    this.#on.change();
+  }
+
+  /** Whether input reaches the Host right now. */
+  get controlling() {
+    return this.#input.active;
+  }
+
+  #announce(active) {
+    const reason = active ? 'ready' : this.#wanted ? 'awaiting_picture' : 'user_toggle';
+    this.#send('control_state', { active, reason });
+  }
+
+  /** The Host accepts input only for the desktop that this page has shown. */
+  #confirmed() {
+    const epoch = this.#health?.input_epoch ?? null;
+    return this.#visible && this.#wanted && this.hostControl && this.#streaming !== null && epoch !== null
+      && this.#acked?.epoch === this.#health.epoch ? epoch : null;
+  }
+
+  #gate(reason) {
+    const epoch = this.#confirmed();
+    const before = this.#input.epoch;
+    if (epoch !== null && !this.#ready) {
+      this.#ready = true;
+      this.#announce(true);
+    }
+    this.#input.allow(epoch, reason);
+    if (before !== this.#input.epoch) this.#on.change();
+  }
+
+  // Picture ------------------------------------------------------------------
+
+  /** The display that is shown, or would be. */
+  get target() {
+    const { displays } = this;
+    return displays.find((d) => d.id === this.display) ?? displays.find((d) => d.is_primary) ?? displays[0] ?? null;
+  }
+
+  selectDisplay(id) {
+    if (id === this.display) return;
+    this.display = id;
+    this.#send('select_display', { display_id: id });
+    this.#on.change();
+  }
+
+  #watch() {
+    const target = this.target;
+    if (!this.#visible || !target || !this.capabilities.video_stream || !this.codecs.length) return;
+    this.#picture.stop();
+    this.#shown = this.#acked = null;
+    this.#streaming = target.id;
+    this.#send('start_stream', {
+      ...(this.capabilities.video_policy && { policy: this.policy }),
+      stream_id: 0,
+      target: { kind: 'display', display_id: target.id },
+      codec_prefs: this.codecs,
+      max_width: 3840,
+      max_height: 2160,
+      scale_factor: 1,
+      max_fps: 60,
+      cursor_mode: 'remote_only',
+    });
+  }
+
+  setPolicy(policy) {
+    this.policy = policy;
+    if (this.capabilities.video_policy) this.#send('set_video_policy', policy);
+  }
+
+  /** Nobody sees a hidden page, so the Host neither encodes nor is controlled. */
+  set visible(visible) {
+    if (visible === this.#visible) return;
+    this.#visible = visible;
+    this.#ready = false;
+    if (visible) {
+      // Timers and packets stood still too. Give the Host a moment to answer.
+      this.#heard = Math.max(this.#heard, this.#now() - 3000);
+      this.#watch();
+    } else {
+      this.#input.allow(null, 'window_blur');
+      this.#announce(false);
+      this.#send('stop_stream', { stream_id: 0 });
+      this.#streaming = null;
+      this.#picture.stop();
+    }
+    this.#on.change();
+  }
+
+  /** The decoder gave up on a codec. */
+  decoderFailed(codec) {
+    this.codecs = this.codecs.filter((c) => c !== codec);
+    this.#picture.stop();
+    if (this.codecs.length) this.#watch();
+    else {
+      this.undecodable = true;
+      this.#streaming = null;
+      this.#send('stop_stream', { stream_id: 0 });
+      this.#gate('signal_lost');
+    }
+    this.#on.change();
+  }
+
+  needKey(epoch, reason) {
+    if (this.#streaming !== null) this.#send('request_idr', { stream_id: 0, reason, ...(epoch && { epoch }) });
+  }
+
+  #frame(frame) {
+    this.#heard = this.#now();
+    if (this.#streaming !== null) this.#picture.accept(frame);
+  }
+
+  /** Called once the canvas holds the frame. */
+  shown({ epoch, seq, key }) {
+    const first = this.#shown === null;
+    const urgent = key || this.#acked?.epoch !== epoch;
+    this.#shown = { epoch, seq };
+    if (urgent || this.#now() - this.#ackedAt >= 100) this.#ack();
+    if (first) this.#on.change();
+  }
+
+  get picturing() {
+    return this.#shown !== null;
+  }
+
+  #ack() {
+    if (!this.#shown || this.#ended) return;
+    this.#acked = this.#shown;
+    this.#ackedAt = this.#now();
+    this.#send('video_presented', { epoch: this.#shown.epoch, seq: this.#shown.seq });
+    this.#gate();
+  }
+
+  // Messages -----------------------------------------------------------------
+
+  #receive({ type, payload }) {
+    this.#heard = this.#now();
+    switch (type) {
+      case 'ping':
+        return this.#send('pong', payload);
+      case 'video_health':
+        this.#health = payload;
+        return this.#gate();
+      case 'video_stream_status':
+        if (payload.stream_id !== 0) return;
+        // An answer to an earlier request can arrive after a new one.
+        if (payload.state === 'stopped' && this.#streaming !== null) return;
+        this.video = payload;
+        return this.#on.change();
+      case 'audio_stream_status':
+        if (payload.stream_id !== this.#audioStream) return;
+        this.audio = payload;
+        return this.#on.change();
+      case 'control_state':
+        if (payload.reason === 'display_changed' && !payload.active) {
+          // Confirmed again with the next picture that is shown.
+          this.#input.allow(null, 'display_changed');
+          this.#ready = false;
+          this.#acked = null;
+        } else {
+          if (payload.active && !this.hostControl) this.#ready = false;
+          this.hostControl = payload.active;
+        }
+        this.#gate('host_paused');
+        return this.#on.change();
+      case 'display_state': {
+        this.displays = payload.displays;
+        this.display = payload.selected_display_id ?? this.display;
+        // The same display can come back with another size or place.
+        if (this.target) this.#watch();
+        else this.#streaming = null;
+        this.#gate('display_changed');
+        return this.#on.change();
+      }
+      case 'error':
+        this.#error = payload;
+        if (payload.code === 'unauthorized') this.#end(true);
+        else this.#on.change();
+        return;
+      default:
+    }
+  }
+
+  tick() {
+    const now = this.#now();
+    if (now - this.#lastPing >= 2000) {
+      this.#lastPing = now;
+      this.#send('ping', { seq: ++this.#pings, sent_at_ms: Date.now() });
+    }
+    // The Host reports its state four times a second.
+    if (this.#visible && now - this.#heard > 6000) return this.#end(true);
+    if (!this.#shown) return;
+    const pending = this.#shown !== this.#acked;
+    const still = this.#health?.latest === this.#shown.seq && this.#health.epoch === this.#shown.epoch;
+    if (now - this.#ackedAt >= (pending ? 100 : 400) && (pending || still)) this.#ack();
+  }
+
+  get #audible() {
+    return this.#sound?.format && this.capabilities.audio_stream;
+  }
+
+  #startSound() {
+    if (this.#audible) this.#send('start_audio_stream', { stream_id: --this.#audioStream });
+  }
+
+  /** The Host captures and sends its sound only while someone wants to hear it. */
+  set listening(listening) {
+    if (listening === this.#listening) return;
+    this.#listening = listening;
+    if (listening) this.#startSound();
+    else if (this.#audible) this.#send('stop_audio_stream', { stream_id: this.#audioStream });
+  }
+
+  /** Whether the Host sends sound: `off` if it does not share any, `failed` or `on`. */
+  get hostSound() {
+    if (!this.capabilities.audio_stream) return 'off';
+    return ['unsupported', 'error'].includes(this.audio?.state) ? 'failed' : 'on';
+  }
+
+  get rtt() {
+    return this.#link.rtt();
+  }
+
+  get route() {
+    return this.#link.route;
+  }
+
+  // End ----------------------------------------------------------------------
+
+  /**
+   * Ends the session on request. Held keys are released first. With `end` the
+   * Host does not let this page come back.
+   */
+  stop({ end = false } = {}) {
+    this.#end(false, end);
+  }
+
+  #end(lost, end = false) {
+    if (this.#ended) return;
+    this.#input.allow(null, 'disconnect');
+    this.#ended = true;
+    clearInterval(this.#timer);
+    this.#link.close({ end });
+    this.#picture.stop();
+    this.#sound?.reset();
+    this.#on.ended({ lost, error: this.#error });
+  }
+}

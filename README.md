@@ -10,6 +10,7 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - [Glossary](CONTEXT.md) and architecture decisions — [graphical input control](docs/adr/0001-concurrent-host-sessions.md), [one connection per session](docs/adr/0002-connection-per-session.md)
 - [Windows unified client](docs/windows-client.md) — One application controls other devices and manages control of this computer: run modes, privilege boundaries, building and verification
 - [Releasing](docs/releasing.md) — Cut a release candidate or a final release
+- [Browser client](docs/web-client.md) — Preview: open a Host in Chrome, Edge, Safari or Firefox on a computer or phone with one session key, from static files
 - [What pairing allows](docs/pairing.md) — A paired device can view and control the computer, including its files and terminal
 - [Independent terminal](docs/terminal.md) — Open the command line of a paired Windows computer from the Mac: usage, reconnecting and security boundaries
 - `protocol/` — Versioned v1 wire protocol specification (`schema.md`) and shared cross-language golden test vectors (`test-vectors/v1-messages.json`)
@@ -23,6 +24,7 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - `scripts/package-macos.sh` — Packages the legacy AppKit client `dist/legacy/DeskPane.app` with `Info.plist` (`NSCameraUsageDescription`)
 - `scripts/package-macos-gpui.sh` — Packages the current macOS client `dist/DeskPane.app` (arm64)
 - `scripts/package-linux.sh` — Packages one Linux executable for the GUI and headless Host (x86_64, glibc 2.31 or later)
+- `scripts/package-web.sh` — Packages the static browser client and its ZIP
 - `scripts/package-windows.ps1` — Packages the single Windows program `deskpane.exe` (application, service, agent, tray and installer) and usage notes
 - [Windows service and tray](docs/windows-host.md) — Extract the ZIP to a trusted local directory and launch `deskpane.exe`. To install the system service, open “Remote access” (本机被控) and click **Install as system service** (安装为系统服务), then approve the standard UAC prompt. Service and foreground mode have independent identities. Use only one listener on TCP 39450.
 
@@ -98,7 +100,7 @@ cargo run -p deskpane-host -- serve --listen 0.0.0.0:39450 --open-pairing
 Starting the Host without a subcommand behaves like `serve`. To issue a code, type `pair` in the console or pass `serve --open-pairing` explicitly. Keep console output private.
 
 Interactive console commands while serving
-`ticket` | `pair` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
+`ticket` | `pair` | `session-key` | `session-end` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
 
 #### GPUI pairing over iroh or TLS
 

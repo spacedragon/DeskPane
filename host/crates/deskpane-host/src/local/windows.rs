@@ -333,6 +333,16 @@ pub(crate) async fn call_async(request: Request, expected_server: Option<u32>) -
     .await?
 }
 
+/// Needs an administrator. The key goes straight to the clipboard, marked so
+/// that Windows neither keeps nor synchronizes it, and is shown nowhere.
+pub fn copy_session_key() -> Result<()> {
+    let key = call(Request::OfferSession {})?.temporary.and_then(|t| t.key).ok_or_else(denied)?;
+    crate::desktop::windows::copy_pairing_text(&key).map_err(|_| {
+        let _ = call(Request::WithdrawKey {});
+        io::Error::other(deskpane_i18n::copy_failed())
+    })
+}
+
 /// The program that runs an elevated service role, and how long to wait for
 /// it. Installing and updating run `installer`, the program to install;
 /// every other role runs the installed executable.
@@ -342,7 +352,9 @@ pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
     const SETUP: u32 = 240_000;
     let exe = match role {
         "--install" | "--upgrade" => return Ok((installer.to_path_buf(), SETUP)),
-        "--start" | "--stop" | "--uninstall" | "--resume" | "--review-code" => installed()?,
+        "--start" | "--stop" | "--uninstall" | "--resume" | "--review-code" | "--session-key" => {
+            installed()?
+        },
         _ if role
             .strip_prefix("--review=")
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id)) =>
@@ -405,6 +417,12 @@ pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
         call(Request::PanelStatus {})?;
         if unsafe { administrator_member(null_mut()) } {
             return call(Request::Generate {}).map(drop);
+        }
+    }
+    if role == "--session-key" {
+        call(Request::SessionStatus {})?;
+        if unsafe { administrator_member(null_mut()) } {
+            return copy_session_key();
         }
     }
     let (exe, timeout) = elevation(role, installer)?;

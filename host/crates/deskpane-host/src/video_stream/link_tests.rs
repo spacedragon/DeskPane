@@ -514,6 +514,54 @@ async fn loopback_endpoint(addr: &str) -> Endpoint {
         .unwrap()
 }
 
+/// Two windows of 12 kB hold less than one picture here.
+#[tokio::test]
+async fn a_distant_path_takes_the_next_picture_once_the_last_one_has_arrived() {
+    let host = loopback_endpoint("127.0.0.1:0").await;
+    let client = loopback_endpoint("127.0.0.1:0").await;
+    let addr = deskpane_iroh::EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+    let (rx, tx) = tokio::join!(client.connect(addr, ALPN_V2), async {
+        host.accept().await.unwrap().await.unwrap()
+    });
+    let rx = rx.unwrap();
+    let ctrl = Arc::new(RecoveryControl::default());
+    let mut g = Gate::new(15);
+    g.recovery = Some(ctrl.clone());
+    g.rate = rate::Rate::new(8_000_000, 600);
+    let route = Route {
+        id: deskpane_iroh::iroh::endpoint::PathId::ZERO,
+        rtt: Duration::from_millis(600),
+        sent: 1,
+        lost: 0,
+        cwnd: 12_000,
+    };
+    g.select_route(route);
+    let blocked = || ctrl.backpressure.load(Ordering::Acquire);
+    let (events, mut delivered) = mpsc::unbounded_channel();
+    // The second one stands for a repair, the last for one of an earlier epoch.
+    for (seq, is_idr, epoch) in [(0, false, g.epoch), (1, true, g.epoch), (2, false, g.epoch + 1)] {
+        g.publish_rate();
+        assert!(!blocked(), "picture {seq} may go");
+        g.seq = seq;
+        g.sent.push_back(seq);
+        let mut stream = tx.open_uni().await.unwrap();
+        stream.write_all(&[0; 60_000]).await.unwrap();
+        stream.finish().unwrap();
+        g.tracker.register(
+            stream, epoch, seq, 60_000, is_idr, Instant::now(), Duration::from_secs(10), tx.clone(),
+            Some(events.clone()),
+        );
+        g.publish_rate();
+        assert!(blocked(), "the next one waits for picture {seq}");
+        let mut recv = rx.accept_uni().await.unwrap();
+        recv.read_to_end(60_000).await.unwrap();
+        let event = timeout(Duration::from_secs(5), delivered.recv()).await.unwrap().unwrap();
+        assert!(matches!(event, DeliveryEvent::Acked { .. }));
+        g.delivery(event);
+        assert!(!blocked(), "picture {seq} has arrived");
+    }
+}
+
 #[tokio::test]
 async fn send_return_samples_pressure_before_clearing_each_write() {
     use crate::file_transfer::VideoQueuePressure;

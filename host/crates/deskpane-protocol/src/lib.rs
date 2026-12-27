@@ -7,6 +7,7 @@ pub mod media;
 pub mod messages;
 pub mod priority;
 mod preview;
+pub mod session_key;
 pub use preview::FrostedPreview;
 
 pub const PROTOCOL_VERSION: u16 = 1;

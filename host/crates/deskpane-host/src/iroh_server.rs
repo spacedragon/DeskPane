@@ -241,8 +241,12 @@ impl IrohServer {
                     let mut stream = tokio::io::join(recv, &mut send);
                     let addr = deskpane_iroh::public_routes(local.addr());
                     let ticket = (!addr.is_empty()).then(|| EndpointTicket::new(addr).to_string());
-                    handle_peer(&mut stream, runtime, Some(conn.clone()), ticket).await;
+                    handle_peer(&mut stream, runtime.clone(), Some(conn.clone()), ticket).await;
                     let _ = send.finish();
+                    // The visitor left for good, unlike after a lost network.
+                    if deskpane_iroh::ended_session(&conn) {
+                        runtime.end_session(Some(&deskpane_iroh::device_id(conn.remote_id()))).await;
+                    }
                     // Allow the peer to receive the final response before dropping QUIC.
                     let _ = timeout(deskpane_iroh::approval::RESPONSE_DRAIN, send.stopped()).await;
                 });
@@ -288,6 +292,17 @@ impl IrohServer {
             relay_url,
             mdns: self.mdns,
         }
+    }
+
+    /// The text to paste into a browser, which can only reach this Host through
+    /// a relay. `None` while there is none.
+    pub fn session_key(&self, secret: deskpane_protocol::session_key::Secret) -> Option<String> {
+        let key = deskpane_protocol::session_key::SessionKey {
+            host: *self.endpoint.id().as_bytes(),
+            relay: self.status().relay_url?,
+            secret,
+        };
+        key.to_text()
     }
 
     pub async fn shutdown(self) {

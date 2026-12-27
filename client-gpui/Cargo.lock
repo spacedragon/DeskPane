@@ -1949,6 +1949,7 @@ name = "deskpane-protocol"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "data-encoding",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

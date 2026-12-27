@@ -146,14 +146,39 @@ fn frame_period(fps: u32) -> Duration {
     Duration::from_micros(1_000_000 / u64::from(fps.max(1)))
 }
 
-fn flight_limits(target: u32, rtt: Duration, period: Duration, key: bool) -> (u64, usize) {
-    let horizon = (rtt + slack(period) * 3).min(MAX_FLIGHT);
-    let most = MAX_FLIGHT.as_micros() / period.as_micros();
+/// How much longer than usual frames are on their way because of the path itself,
+/// such as a relay on another continent. `base_ms` is the shortest round trip
+/// seen, so a queue that builds up later never earns more room.
+fn distance(base_ms: u64) -> Duration {
+    Duration::from_millis(base_ms.min(1000).saturating_sub(150))
+}
+
+/// A long path takes seconds to open its congestion window, and frames beyond
+/// it only wait here until they are too old. Two windows keep it growing. One
+/// `frame` always fits an empty path, or nothing would ever open the window.
+fn open_window(bytes: u64, base_ms: u64, cwnd: u64, frame: u64) -> u64 {
+    if distance(base_ms).is_zero() { bytes } else { bytes.min(cwnd.saturating_mul(2).max(frame)) }
+}
+
+fn flight_limits(
+    target: u32,
+    rtt: Duration,
+    base_ms: u64,
+    period: Duration,
+    key: bool,
+) -> (u64, usize) {
+    // Round trips vary more on a long path. A quarter more covers that.
+    let far = distance(base_ms) * 5 / 4;
+    let max = MAX_FLIGHT + far;
+    let horizon = (rtt + slack(period) * 3 + distance(base_ms) / 4).min(max);
+    let most = max.as_micros() / period.as_micros();
     let frames = (horizon.as_micros() / period.as_micros()).clamp(4, most.max(4)) as usize;
     // 1 MiB holds 100 ms up to 84 Mbps. Beyond that keep the same time, so a
     // sudden drop of the path leaves no more than that in the network. Even
     // at the highest rate this stays below the 4 MiB QUIC send window.
     let cap = MAX_DELTA.max(u64::from(target) / 80);
+    // A long path holds more without any queue, still below that window.
+    let cap = cap.max((cap + u64::from(target) * far.as_millis() as u64 / 8000).min(3 * 1024 * 1024));
     let bytes = (u64::from(target) * horizon.as_millis() as u64 / 8000).clamp(256 * 1024, cap);
     // A random-access unit may exceed the whole delta budget. It borrows
     // the larger allowance only for itself, including its fixed header.
@@ -265,6 +290,7 @@ struct Route {
     rtt: Duration,
     sent: u64,
     lost: u64,
+    cwnd: u64,
 }
 
 fn selected_route(conn: &Connection) -> Option<Route> {
@@ -276,10 +302,13 @@ fn selected_route(conn: &Connection) -> Option<Route> {
         rtt: conn.rtt(path.id())?,
         sent: stats.sent_packets,
         lost: stats.lost_packets,
+        cwnd: stats.cwnd,
     })
 }
 
 struct Gate {
+    // Congestion window of the selected path in bytes.
+    cwnd: u64,
     software: bool,
     // An external encoder without repair feedback. Its chain can be cut, but
     // never repaired, so resetting an unfinished key only costs another one.
@@ -354,6 +383,7 @@ struct Gate {
 impl Gate {
     fn new(fps: u32) -> Self {
         Self {
+            cwnd: u64::MAX,
             software: false,
             chain: false,
             key: None,
@@ -419,6 +449,7 @@ impl Gate {
 
     fn select_route(&mut self, route: Route) {
         self.last_rtt = Some(route.rtt);
+        self.cwnd = route.cwnd;
         if self.route.replace(route.id).is_some_and(|old| old != route.id) {
             if let Some(r) = &mut self.repair {
                 r.local_game_cut = false;
@@ -522,11 +553,11 @@ impl Gate {
         // normal fits check below still enforces both limits on every write.
         if frames == 1 && self.repair.is_none() && self.rate.can_follow(now, rtt)
             && now.duration_since(due) < Duration::from_millis(25)
-            && total <= flight_limits(target, rtt, period, false).0
+            && total <= flight_limits(target, rtt, self.rate.base_ms, period, false).0
         {
             return false;
         }
-        total > flight_limits(target.min(rate::LARGE), rtt, period, false).0
+        total > flight_limits(target.min(rate::LARGE), rtt, self.rate.base_ms, period, false).0
     }
 
     // The producer changed the frame rate of a running stream.
@@ -563,7 +594,7 @@ impl Gate {
         let target = self.rate.effective();
         let pace = u64::from(target) * pacing_factor(false, target, rtt, self.rate.base_ms) / 100;
         let period = frame_period(self.stats.target_fps);
-        let max = flight_limits(target, MAX_FLIGHT, period, false).0;
+        let max = flight_limits(target, MAX_FLIGHT, 0, period, false).0;
         // Reserve up to one refresh for queueing and timing jitter. Never
         // grant more time to a low-refresh source than to a 60 Hz source.
         let period = period.min(frame_period(60));
@@ -595,7 +626,7 @@ impl Gate {
             ctrl.target_fps.store(self.policy.max_fps.map_or(0, u32::from), Ordering::Release);
             let period = frame_period(self.stats.target_fps);
             let limit = if self.policy.game && self.compact_hevc {
-                let (max, _) = flight_limits(self.rate.effective(), MAX_FLIGHT, period, false);
+                let (max, _) = flight_limits(self.rate.effective(), MAX_FLIGHT, 0, period, false);
                 let single = self.single_game_delta(Instant::now(), self.last_rtt.unwrap_or(MAX_FLIGHT));
                 max.min(MAX_DELTA).max(single) as u32 - deskpane_protocol::MEDIA_HEADER_LEN as u32
             } else {
@@ -605,11 +636,13 @@ impl Gate {
             let (bytes, frames) = flight_limits(
                 self.rate.effective(),
                 Duration::from_millis(self.rate.base_ms),
+                self.rate.base_ms,
                 period,
                 false,
             );
             let estimate =
                 u64::from(self.rate.effective()) / 8 / u64::from(self.stats.target_fps.max(1));
+            let bytes = open_window(bytes, self.rate.base_ms, self.cwnd, estimate);
             let blocked = (self.paced_media && self.reservation != Some(self.seq))
                 || self.tracker.in_flight_bytes() + estimate > bytes
                 || self.tracker.in_flight_frames() >= frames;
@@ -623,7 +656,7 @@ impl Gate {
         let estimate = u64::from(target) / 8 / u64::from(self.stats.target_fps.max(1));
         self.seq == seq && self.repair.is_none() && self.tracker.in_flight_frames() == 0
             && self.rate.can_follow(Instant::now(), rtt)
-            && bytes + estimate <= flight_limits(target, rtt, period, false).0
+            && bytes + estimate <= flight_limits(target, rtt, self.rate.base_ms, period, false).0
     }
 
     fn set_paced_media(&mut self, active: bool) {
@@ -689,7 +722,7 @@ impl Gate {
             .filter(|v| v.0 == self.epoch);
         let target = self.rate.effective();
         let rtt = self.last_rtt.unwrap_or(MAX_FLIGHT);
-        let window = flight_limits(target, rtt, frame_period(self.stats.target_fps), false).0;
+        let window = flight_limits(target, rtt, self.rate.base_ms, frame_period(self.stats.target_fps), false).0;
         let wire = (bytes + deskpane_protocol::MEDIA_HEADER_LEN) as u64;
         if !cut && wire <= window.min(MAX_DELTA) {
             return;
@@ -748,7 +781,9 @@ impl Gate {
             limit: limit as u32,
             target_bps,
             in_flight_bytes: self.tracker.in_flight_bytes(),
-            delta_window_bytes: self.last_rtt.map(|rtt| flight_limits(target_bps, rtt, period, false).0),
+            delta_window_bytes: self
+                .last_rtt
+                .map(|rtt| flight_limits(target_bps, rtt, self.rate.base_ms, period, false).0),
             additional: 0,
         });
     }
@@ -893,6 +928,8 @@ impl Gate {
     }
 
     fn delivery(&mut self, event: DeliveryEvent) {
+        // There is room again, also when nothing below concerns this frame.
+        self.publish_rate();
         let (epoch, seq, fault) = match event {
             DeliveryEvent::Acked { epoch, seq, .. } => (epoch, seq, None),
             DeliveryEvent::Expired { epoch, seq, bytes, .. } =>
@@ -1993,6 +2030,7 @@ impl ActiveVideoStream {
                 let is_key = frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_));
                 let route = selected_route(&conn);
                 let rtt = route.map_or(Duration::from_millis(20), |r| r.rtt);
+                let cwnd = route.map_or(u64::MAX, |r| r.cwnd);
                 if let Some(route) = route {
                     lock_gate(&shared, "route").select_route(route);
                 }
@@ -2108,7 +2146,10 @@ impl ActiveVideoStream {
                 let pace = if bytes > MAX_DELTA && bytes <= single {
                     pace.max(measured.min(pace_limit))
                 } else { pace };
-                let (mut byte_cap, frame_cap) = flight_limits(target_bps, rtt, period, is_key);
+                let (mut byte_cap, frame_cap) = flight_limits(target_bps, rtt, base_ms, period, is_key);
+                if !is_key {
+                    byte_cap = open_window(byte_cap, base_ms, cwnd, bytes);
+                }
                 if is_key && !recovery {
                     // Legacy producers have no compact repair contract.
                     byte_cap = LEGACY_KEY_BYTES;
@@ -2123,7 +2164,8 @@ impl ActiveVideoStream {
                         && tracker_task.in_flight_frames() < frame_cap
                 };
                 let wait_limit = if chain {
-                    CHAIN_WAIT
+                    // Room comes back only after a whole round trip.
+                    CHAIN_WAIT + distance(base_ms)
                 } else {
                     (slack(period) * 2).min(budget / 2)
                 };
@@ -2306,6 +2348,8 @@ impl ActiveVideoStream {
                         // and one wireless latency spike can exceed the delta
                         // limit without losing data. Byte and frame limits
                         // still bound what may be in flight.
+                        // On a long path a loss costs far more than waiting, and
+                        // two congestion windows need up to three round trips.
                         let max_age = if is_key || chain {
                             Duration::from_millis(650)
                                 .max(rtt * 4)
@@ -2314,7 +2358,7 @@ impl ActiveVideoStream {
                             Duration::from_millis(170)
                                 .max(rtt * 2)
                                 .min(Duration::from_millis(400))
-                        };
+                        } + distance(base_ms) * 3;
                         // Media deliberately spaces larger samples on every
                         // encoder tier. Their planned pacing is not congestion.
                         if !is_key {
@@ -2658,7 +2702,7 @@ mod tests {
         assert_eq!(g.rate.effective(), 95_000_000);
         g.set_policy(VideoPolicy { game: true, max_mbps: Some(12), ..Default::default() });
         assert_eq!(g.rate.effective(), 12_000_000 - rate::PCM_BPS);
-        let mut route = Route { id: PathId::ZERO, rtt: Duration::from_millis(3), sent: 1, lost: 0 };
+        let mut route = Route { id: PathId::ZERO, rtt: Duration::from_millis(3), sent: 1, lost: 0, cwnd: 12_000 };
         g.select_route(route);
         g.planned_ms.push_back((1, 2, true, Instant::now()));
         route.id = PathId::from(1u32);
@@ -2912,7 +2956,7 @@ mod tests {
         assert!(!budget.blocked(now + frame_period(60)));
         let rtt = g.last_rtt.unwrap();
         let single = g.single_game_delta(Instant::now(), rtt);
-        let normal = flight_limits(target, rtt, frame_period(60), false).0;
+        let normal = flight_limits(target, rtt, 0, frame_period(60), false).0;
         let wire = 1_051_367 + deskpane_protocol::MEDIA_HEADER_LEN as u64;
         assert_eq!(normal, 1_020_000);
         assert_eq!(single, 2_000_000);
@@ -3545,7 +3589,7 @@ mod tests {
     fn a_new_scene_may_go_alone_even_if_it_exceeds_the_window() {
         let frame = Duration::from_micros(16_666);
         let scene = 354_000;
-        let window = |target| flight_limits(target, Duration::from_millis(1), frame, false).0;
+        let window = |target| flight_limits(target, Duration::from_millis(1), 0, frame, false).0;
         assert!(window(45_000_000) < scene);
         assert_eq!(
             lone_delta_window(window(45_000_000), scene, 108_000_000),
@@ -3564,29 +3608,67 @@ mod tests {
     #[test]
     fn flight_budget_is_bounded_even_on_a_slow_path() {
         let frame = Duration::from_micros(16666);
-        let (bytes, frames) = flight_limits(45_000_000, Duration::from_millis(2), frame, false);
+        let (bytes, frames) = flight_limits(45_000_000, Duration::from_millis(2), 0, frame, false);
         assert!((3 * 93750..4 * 93750).contains(&bytes));
         assert_eq!(frames, 4);
         assert_eq!(
-            flight_limits(45_000_000, Duration::from_secs(1), frame, false),
+            flight_limits(45_000_000, Duration::from_secs(1), 0, frame, false),
             (1024 * 1024, 12)
         );
         assert_eq!(
-            flight_limits(2_000_000, Duration::from_millis(2), frame, true).0,
+            flight_limits(2_000_000, Duration::from_millis(2), 0, frame, true).0,
             (deskpane_media_win::pipeline::KEY_LIMIT + deskpane_protocol::MEDIA_HEADER_LEN) as u64
         );
         // Faster paths keep three periods plus the round trip, for at most 100 ms.
         let rtt = Duration::from_millis(5);
-        let fast = flight_limits(160_000_000, rtt, frame, false).0;
+        let fast = flight_limits(160_000_000, rtt, 0, frame, false).0;
         assert!((1_000_000..1_200_000).contains(&fast), "{fast}");
-        assert_eq!(flight_limits(240_000_000, MAX_FLIGHT, frame, false).0, 3_000_000);
-        assert!(flight_limits(240_000_000, rtt, frame, true).0 < 8 * 1024 * 1024);
+        assert_eq!(flight_limits(240_000_000, MAX_FLIGHT, 0, frame, false).0, 3_000_000);
+        assert!(flight_limits(240_000_000, rtt, 0, frame, true).0 < 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_distant_path_holds_what_is_on_its_way() {
+        let frame = Duration::from_micros(16_666);
+        let rtt = Duration::from_millis(600);
+        // A queue on a near path gets nothing; the same round trip as the
+        // shortest one ever seen gets room for all of it and three periods.
+        assert_eq!(flight_limits(8_000_000, rtt, 20, frame, false).1, 12);
+        let (bytes, frames) = flight_limits(8_000_000, rtt, 600, frame, false);
+        assert_eq!((bytes, frames), (762_000, 45));
+        assert!(flight_limits(u32::MAX, rtt, u64::MAX, frame, false).0 >= u64::from(u32::MAX) / 80);
+        assert_eq!(flight_limits(60_000_000, rtt, 600, frame, false).0, 3 * 1024 * 1024);
+        // Nothing changes up to an ordinary intercontinental round trip.
+        assert_eq!(distance(150), Duration::ZERO);
+        assert_eq!(distance(5000), Duration::from_millis(850));
+        // While the congestion window is small, it is the limit there.
+        assert_eq!(open_window(bytes, 600, 12_000, 9_000), 24_000);
+        assert_eq!(open_window(bytes, 600, 12_000, 66_666), 66_666);
+        assert_eq!(open_window(bytes, 600, 12_000, u64::MAX), bytes);
+        assert_eq!(open_window(bytes, 600, u64::MAX, 9_000), bytes);
+        assert_eq!(open_window(bytes, 20, 12_000, 9_000), bytes);
+    }
+
+    #[test]
+    fn an_empty_distant_path_never_pauses_the_producer() {
+        // A picture at 8 Mbps and 15 fps takes 66 666 bytes.
+        for (base_ms, cwnd) in [(100, 24_000), (200, 24_000), (200, 40_000), (1000, 1_200)] {
+            let ctrl = Arc::new(RecoveryControl::default());
+            let mut g = Gate::new(15);
+            g.recovery = Some(ctrl.clone());
+            g.rate = rate::Rate::new(8_000_000, base_ms);
+            let rtt = Duration::from_millis(base_ms);
+            g.select_route(Route { id: PathId::ZERO, rtt, sent: 1, lost: 0, cwnd });
+            g.publish_rate();
+            assert_eq!(ctrl.target_bps.load(Ordering::Acquire), 8_000_000);
+            assert!(!ctrl.backpressure.load(Ordering::Acquire), "{base_ms} ms, {cwnd} bytes");
+        }
     }
 
     #[test]
     fn time_allowances_do_not_shrink_above_60_fps() {
         let rtt = Duration::from_millis(40);
-        let at = |fps| flight_limits(60_000_000, rtt, frame_period(fps), false);
+        let at = |fps| flight_limits(60_000_000, rtt, 0, frame_period(fps), false);
         assert_eq!(at(60).0, at(240).0);
         // 40 ms round trip and three 60 fps periods, in frames of each rate.
         assert_eq!((at(30).1, at(60).1, at(120).1, at(240).1), (4, 5, 10, 21));

@@ -101,6 +101,7 @@ jobs:
           linux::tests::synthetic_portal_media_over_local_quic
           linux::tests::on_demand_reconnects_show_a_first_picture_each_time
           linux::tests::system_sharing_serves_multiple_paired_devices_in_turn
+          linux::tests::browser_audio_starts_on_request_and_stops_with_the_share
 
   macos:
     name: macOS (Rust + Swift + Smoke)
@@ -218,6 +219,66 @@ jobs:
             cat "$SMOKE_DIR/host.log" >&2 || true
             exit 1
           fi
+
+  # The packaged page in a real browser against the Host's session code, with
+  # test pictures, a temporary identity and a relay on 127.0.0.1.
+  web:
+    name: Browser client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: client-web
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install the WebAssembly compiler and FFmpeg
+        run: |
+          rustup target add wasm32-unknown-unknown
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm ffmpeg
+
+      - name: Rust clippy
+        working-directory: client-web
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Rust tests
+        working-directory: client-web
+        run: cargo test --locked
+
+      - name: Page tests
+        working-directory: client-web/tests
+        run: |
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+          npm run unit
+
+      - name: Package
+        run: |
+          scripts/package-web.sh
+          scripts/package-web.sh --name DeskPane-Web-Loopback --relay http://127.0.0.1:3340
+
+      - name: Browser tests (Chrome)
+        run: |
+          (cd client-web && cargo build --locked --release -p web-test-host)
+          cd client-web/tests
+          npx playwright install chrome
+          WEB_BROWSER=chrome npm run browser
 
   windows:
     name: Windows (Rust Win32 Host)

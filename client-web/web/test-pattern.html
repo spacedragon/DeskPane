@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>DeskPane test pattern</title>
+<!-- Open this on the Host during a test, so that nothing private is shared. -->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1c2333; color: #fff; font: 18px system-ui; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+  main { position: fixed; left: 24px; bottom: 24px; display: grid; gap: 8px; width: min(560px, 80vw); }
+  textarea { height: 90px; font: 16px monospace; }
+  button { font: inherit; padding: 6px 14px; justify-self: start; }
+</style>
+<canvas></canvas>
+<main>
+  <strong>Synthetic test picture. Click it for full screen.</strong>
+  <textarea placeholder="Typed keys appear here" spellcheck="false"></textarea>
+  <span id="log">No input yet</span>
+  <button>Test tone</button>
+</main>
+<script src="test-pattern.js"></script>
+</html>

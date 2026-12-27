@@ -35,7 +35,7 @@
 
 ### 1. Pairing & Session Handshake
 
-- `pair_request`: Client requests pairing with a time-limited one-time code.
+- `pair_request`: Client requests pairing with a time-limited one-time code, or a temporary session with the secret of a [session key](#temporary-session-keys).
   - `client_id`: string (legacy UUID or verified iroh identity)
   - `client_name`: string
   - `pairing_code`: string
@@ -67,6 +67,25 @@
   - `code`: string (`unsupported_version`, `unauthorized`, `pairing_expired`, `pairing_rejected`, `session_busy`, `invalid_message`, `payload_too_large`, `control_disabled`, `unsupported`, `terminal_unavailable`, `terminal_permission_denied`, `terminal_session_not_found`, `terminal_session_expired`, `terminal_closed`)
   - `message`: string
   - `fatal`: bool
+
+#### Temporary session keys
+
+A Host can give out one key that opens one session, for a client that is not paired, such as the [browser client](../docs/web-client.md). The text is `deskpanekey` followed by unpadded lowercase base32 of:
+
+| Bytes | |
+| --- | --- |
+| 1 | Version, `1` |
+| 32 | EndpointId of the Host |
+| 1 | Length of the relay URL |
+| 0–255 | Relay URL in UTF-8 |
+| 16 | Random secret |
+
+1. The client connects to that EndpointId with an identity made up for this session and sends `pair_request` with `pairing_code` = `session:` and the secret in the same base32.
+2. The first identity to present an unexpired secret within 5 minutes gets an `auth_token`. The same identity may ask again if the answer was lost. A key works for no other identity afterwards.
+3. The client opens the session with an ordinary `hello`. It may come back with the same token within 3 minutes after a connection was lost. The Host keeps the token in memory only.
+4. Closing the QUIC connection with application code `0x20` ends the session for good. So do another key that is redeemed, pausing remote access and ending it on the Host.
+
+A temporary session has no `terminal`, `clipboard_text`, file or gamepad rights and cannot update the Host, whatever its `hello` asks for. Hosts without this feature answer with the usual rejection of a wrong code.
 
 #### Updating a Host
 

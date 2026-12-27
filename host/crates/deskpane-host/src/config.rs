@@ -62,6 +62,9 @@ pub struct HostState {
     pub selected_display_id: Option<String>,
     pub control_enabled: bool,
     pub paired_clients: Vec<PairedClient>,
+    /// Whoever redeemed a session key. Never saved, see `temporary.rs`.
+    #[serde(skip)]
+    pub temporary: Vec<PairedClient>,
 }
 
 /// What earlier versions called a computer whose name they did not find, which
@@ -113,6 +116,7 @@ impl Default for HostState {
             selected_display_id: None,
             control_enabled: true,
             paired_clients: Vec::new(),
+            temporary: Vec::new(),
         }
     }
 }

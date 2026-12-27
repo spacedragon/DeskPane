@@ -35,6 +35,7 @@ pub mod scene;
 pub mod server;
 pub mod service_clipboard;
 pub mod session;
+mod temporary;
 mod session_images;
 pub mod terminal;
 pub mod update;

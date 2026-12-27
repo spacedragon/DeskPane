@@ -1,0 +1,213 @@
+// Starts the test Host, serves the packaged page and opens a real browser.
+// Everything stays on 127.0.0.1 and in temporary folders.
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import * as playwright from 'playwright';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+export const PAGE = process.env.WEB_PAGE ?? path.join(ROOT, 'dist/DeskPane-Web-Loopback');
+const MEDIA = process.env.WEB_TEST_MEDIA ?? path.join(os.tmpdir(), 'deskpane-web-media');
+const HOST = process.env.WEB_TEST_HOST ?? path.join(ROOT, 'client-web/target/release/web-test-host');
+/** The relay that `scripts/package-web.sh --relay` allowed in the tested page. */
+const PACKAGED = '127.0.0.1:3340';
+
+async function freePort() {
+  const server = net.createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address();
+  server.close();
+  await once(server, 'close');
+  return port;
+}
+
+export async function startHost({ size = '1280x720', codecs = ['h264'] } = {}) {
+  const port = await freePort();
+  const child = spawn(HOST, [MEDIA, size, String(port), ...codecs], {
+    stdio: ['pipe', 'pipe', process.env.WEB_TEST_LOG ? 'inherit' : 'ignore'],
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const next = async () => {
+    const { value, done } = await lines.next();
+    if (done) throw new Error('the test Host ended');
+    return JSON.parse(value);
+  };
+  await next();
+  let queue = Promise.resolve();
+  /** Sends one command, for example `host('key')`. */
+  const host = (command, argument = '') => {
+    const reply = queue.then(async () => {
+      child.stdin.write(`${command} ${argument}`.trim() + '\n');
+      return (await next())[command];
+    });
+    queue = reply.catch(() => {});
+    return reply;
+  };
+  return Object.assign(host, {
+    relay: `127.0.0.1:${port}`,
+    size: size.split('x').map(Number),
+    async stop() {
+      if (child.exitCode !== null) return;
+      const exit = once(child, 'exit');
+      child.stdin.write('quit\n');
+      // It would wait long for a connection that a test has cut.
+      const timer = setTimeout(() => child.kill(), 1000);
+      await exit;
+      clearTimeout(timer);
+    },
+  });
+}
+
+/** Passes everything on to the relay, each way later by `ms`. */
+export async function slowLine(relay, ms) {
+  const [host, port] = relay.split(':');
+  const sockets = new Set();
+  const server = net.createServer((near) => {
+    const far = net.connect(Number(port), host);
+    for (const [from, to] of [[near, far], [far, near]]) {
+      sockets.add(from);
+      from.setNoDelay(true);
+      from.on('data', (data) => setTimeout(() => to.writable && to.write(data), ms));
+      from.on('error', () => {});
+      from.on('close', () => setTimeout(() => to.destroy(), ms));
+    }
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port: entry } = server.address();
+  return { port: entry, relay: `${host}:${entry}`, stop() { for (const s of sockets) s.destroy(); server.close(); } };
+}
+
+const TYPES = {
+  '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json',
+};
+
+/** Serves the package. Only the port of the relay changes in its policy. */
+export async function serve(relay) {
+  const requests = [];
+  /** Ends of addresses to refuse once each. */
+  const refuse = [];
+  const server = http.createServer(async (request, response) => {
+    requests.push(request.url);
+    const refused = refuse.findIndex((end) => request.url.endsWith(end));
+    if (refused >= 0) {
+      refuse.splice(refused, 1);
+      return response.writeHead(503).end();
+    }
+    const file = path.join(PAGE, path.normalize(new URL(request.url, 'http://x').pathname).replace(/\/$/, '/index.html'));
+    try {
+      let data = await readFile(file);
+      if (file.endsWith('index.html')) data = data.toString().replaceAll(PACKAGED, relay);
+      response.writeHead(200, { 'content-type': TYPES[path.extname(file)] ?? 'text/plain' }).end(data);
+    } catch {
+      response.writeHead(404).end();
+    }
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    url: `http://127.0.0.1:${server.address().port}/`,
+    requests,
+    refuse,
+    stop() { server.closeAllConnections(); server.close(); },
+  };
+}
+
+export const BROWSER = process.env.WEB_BROWSER ?? 'chrome';
+
+export async function launch(options = {}) {
+  const chromium = BROWSER === 'chrome' || BROWSER === 'chromium';
+  const args = chromium ? ['--autoplay-policy=user-gesture-required'] : [];
+  // Chromium without the brand has no H.264 decoder of its own on every system.
+  const channel = BROWSER === 'chrome' ? { channel: 'chrome' } : {};
+  return playwright[chromium ? 'chromium' : BROWSER].launch({ args, ...channel, ...options });
+}
+
+/** Records everything a page could leak, to search it later. */
+export function watch(page) {
+  const seen = [];
+  page.on('console', (message) => seen.push(`console ${message.text()}`));
+  page.on('pageerror', (error) => seen.push(`error ${error}`));
+  page.on('request', (request) => seen.push(`request ${request.url()} ${request.postData() ?? ''}`));
+  page.on('framenavigated', (frame) => seen.push(`url ${frame.url()}`));
+  page.on('websocket', (socket) => seen.push(`socket ${socket.url()}`));
+  return seen;
+}
+
+/** Pastes a session key and waits for the picture. */
+export async function connect(page, key) {
+  await enter(page, key);
+  await page.locator('#picture.live').waitFor();
+}
+
+export async function enter(page, key) {
+  await page.locator('#home').waitFor();
+  await page.fill('#key', key);
+  await page.click('#go');
+}
+
+/** The number in the bar code of the picture on the canvas. */
+export const barcode = (page) => page.evaluate(() => {
+  const canvas = document.getElementById('picture');
+  const context = canvas.getContext('2d');
+  let value = 0;
+  for (let bit = 0; bit < 16; bit++) {
+    if (context.getImageData(bit * 48 + 24, 24, 1, 1).data[1] > 128) value |= 1 << bit;
+  }
+  return value;
+});
+
+export async function until(what, check, limit = 8000) {
+  const end = Date.now() + limit;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+/**
+ * Lets a test wait until the Host has handled everything that the page sent so
+ * far. Messages keep their order, and the Host answers a ping only after the
+ * input before it. Call this before the page connects.
+ */
+export const acknowledge = (page) => page.evaluate(async () => {
+  const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+  const { open } = RelayTransport.prototype;
+  const waiting = new Map();
+  let link = null;
+  let marks = 1e9;
+  RelayTransport.prototype.open = async function (...options) {
+    const opened = await open.apply(this, options);
+    link = opened;
+    return {
+      ...opened,
+      listen: (handlers) => opened.listen({
+        ...handlers,
+        message(message) {
+          const done = message.type === 'pong' && waiting.get(message.payload.seq);
+          if (!done) return handlers.message(message);
+          waiting.delete(message.payload.seq);
+          done();
+        },
+      }),
+    };
+  };
+  window.flush = async () => {
+    // Events of this moment first, and what they put off until the next one.
+    for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);
+    await new Promise((resolve) => setTimeout(resolve));
+    await new Promise((resolve, reject) => {
+      const seq = ++marks;
+      waiting.set(seq, resolve);
+      setTimeout(() => reject(new Error('the Host did not answer')), 8000);
+      link.send('ping', { seq, sent_at_ms: 0 });
+    });
+  };
+});

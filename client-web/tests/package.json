@@ -1,0 +1,12 @@
+{
+  "name": "deskpane-web-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "unit": "node --test 'unit/*.test.mjs'",
+    "browser": "node --test --test-timeout=60000 'browser/*.test.mjs'"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}

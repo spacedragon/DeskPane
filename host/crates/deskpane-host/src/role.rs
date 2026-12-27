@@ -43,6 +43,8 @@ pub enum Role {
     Review(String),
     /// Opens the administrator review window. Never grants from argv.
     Generate,
+    /// Copies a key for one browser session. The UAC prompt is the consent.
+    SessionKey,
     /// The whole argument of a grant that no longer exists. An application of
     /// an earlier version may still ask the installed program for one.
     Grant(String),
@@ -70,6 +72,7 @@ impl Role {
             "--stop" => Self::Stop,
             "--resume" => Self::Resume,
             "--review-code" => Self::Generate,
+            "--session-key" => Self::SessionKey,
             _ => {
                 if let Some(id) = arg.strip_prefix(REVIEW) {
                     Self::Review(id.into())
@@ -107,6 +110,7 @@ impl Role {
             Self::Stop => "--stop".into(),
             Self::Resume => "--resume".into(),
             Self::Generate => "--review-code".into(),
+            Self::SessionKey => "--session-key".into(),
             Self::Review(id) => format!("{REVIEW}{id}"),
             Self::Grant(argument) => argument.clone(),
             Self::DisplayDriver(path) => format!("{DISPLAY_DRIVER}{path}"),
@@ -196,6 +200,7 @@ mod tests {
             Role::Stop,
             Role::Resume,
             Role::Generate,
+            Role::SessionKey,
             Role::Review(id.clone()),
             Role::Grant(format!("--allow-gamepad={id}")),
             Role::Grant(format!("--allow-terminal={id}")),

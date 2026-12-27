@@ -192,9 +192,15 @@ impl LocalHost {
         let clipboard = rt.service_clipboard.as_ref().expect("managed clipboard");
         if let Request::DisconnectDesktop { id } = &req {
             // Recheck at the authority even if the UI just read the same ID.
-            let visit = rt.desktop_session.lock().unwrap();
-            if let Some(current) = visit.as_ref().filter(|v| &v.id == id) {
-                current.stop.send_replace(());
+            let visitor = rt.active_session_client_id.lock().await.clone();
+            let found = {
+                let visit = rt.desktop_session.lock().unwrap();
+                let current = visit.as_ref().filter(|v| &v.id == id);
+                current.map(|v| v.stop.send_replace(())).is_some()
+            };
+            // It would come back by itself. A paired device may do so.
+            if found {
+                rt.end_session(visitor.as_deref()).await;
             }
         } else if matches!(req, Request::Disconnect {}) {
             // Cancel every stream from the current generation. Do not turn
@@ -211,10 +217,31 @@ impl LocalHost {
             // Otherwise a client could resume its shell right after the local
             // user ended the connection.
             rt.terminals.close_all();
+            rt.end_session(None).await;
         }
         let mut pending = self.pending.lock().await;
         expire(&mut pending, Instant::now());
-        let panel = matches!(req, Request::PanelStatus {} | Request::CodeStatus {});
+        #[cfg(target_os = "linux")]
+        let (req, audio) = match req {
+            Request::OfferSessionWithAudio {} if !pipe && rt.system_sharing.is_some() => {
+                (Request::OfferSession {}, true)
+            }
+            other => (other, false),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let audio = false;
+        let about_session = matches!(
+            req,
+            Request::SessionStatus {}
+                | Request::OfferSession {}
+                | Request::WithdrawKey {}
+                | Request::EndSession {}
+        );
+        let mut session_key = None;
+        let panel = matches!(
+            req,
+            Request::PanelStatus {} | Request::CodeStatus {} | Request::SessionStatus {}
+        );
         let tray = panel || matches!(req, Request::TrayStatus {});
         let show_code = !pipe || matches!(req, Request::Generate {} | Request::CodeStatus {});
         match req {
@@ -261,6 +288,18 @@ impl LocalHost {
             Request::CancelCode {} => {
                 rt.pairing_codes.lock().unwrap().active = None;
             }
+            Request::OfferSession {} if *gate.borrow() => {
+                let unreachable = || io::Error::other(deskpane_i18n::session_needs_relay());
+                let iroh = self.iroh.as_ref().ok_or_else(unreachable)?;
+                let secret = rt.offer_session_with_audio(audio).await.ok_or_else(denied)?;
+                session_key = iroh.session_key(secret);
+                if session_key.is_none() {
+                    rt.withdraw_session_key();
+                    return Err(unreachable());
+                }
+            }
+            Request::WithdrawKey {} => rt.withdraw_session_key(),
+            Request::EndSession {} => rt.end_session(None).await,
             Request::Review { id } => {
                 pending
                     .as_mut()
@@ -303,6 +342,7 @@ impl LocalHost {
             Request::Status {}
             | Request::TrayStatus {}
             | Request::PanelStatus {}
+            | Request::SessionStatus {}
             | Request::CodeStatus {} => (),
             _ => return Err(denied()),
         }
@@ -320,17 +360,19 @@ impl LocalHost {
             });
             (active.clone(), elapsed, viewing, desktop)
         };
-        let (host, controller, devices) = {
+        let (host, controller, devices, visitor) = {
             let st = rt.state.lock().await;
             let controller = active.map(|id| {
                 st.paired_clients
                     .iter()
+                    .chain(&st.temporary)
                     .find(|c| c.client_id == id)
                     .map(|c| label(&c.client_name))
                     .unwrap_or_default()
             });
             let devices = devices_from_state(&st, pipe);
-            (label(&st.host_name), controller, devices)
+            let visitor = st.temporary.first().map(|c| label(&c.client_name));
+            (label(&st.host_name), controller, devices, visitor)
         };
         let pairing = rt.pairing_codes.lock().unwrap();
         let win = pairing
@@ -383,6 +425,11 @@ impl LocalHost {
             system_sharing: rt.sharing_status(),
             #[cfg(not(target_os = "linux"))]
             system_sharing: None,
+            temporary: (!pipe || about_session).then(|| TemporarySession {
+                key: session_key,
+                seconds: rt.temporary.lock().unwrap().remaining_secs(),
+                visitor,
+            }),
         })
     }
 
@@ -460,6 +507,30 @@ mod tests {
             || true,
         ));
         LocalHost::new(Arc::new(rt), String::new(), None, || None)
+    }
+
+    #[tokio::test]
+    async fn a_temporary_session_is_reported_only_to_those_who_know_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        assert!(host.apply(Request::OfferSession {}).await.is_err(), "a browser needs a relay");
+        let secret = host.runtime.offer_session().await.unwrap();
+        for req in [Request::Status {}, Request::TrayStatus {}, Request::PanelStatus {}, Request::CodeStatus {}] {
+            assert!(!serde_json::to_string(&host.apply(req).await.unwrap()).unwrap().contains("temporary"));
+        }
+        let session = |s: Snapshot| s.temporary.map(|t| (t.key, t.seconds, t.visitor)).unwrap();
+        let status = || async { session(host.apply(Request::SessionStatus {}).await.unwrap()) };
+        assert_eq!(status().await, (None, 300, None));
+        host.runtime.redeem_session("iroh:a", "Safari", &secret).await.unwrap();
+        assert_eq!(status().await, (None, 0, Some("Safari".into())));
+        assert!(host.apply(Request::PanelStatus {}).await.unwrap().devices.is_empty());
+        host.runtime.offer_session().await.unwrap();
+        host.apply(Request::Disconnect {}).await.unwrap();
+        assert_eq!(status().await, (None, 300, None), "the unused key was not part of the visit");
+        assert_eq!(session(host.apply(Request::WithdrawKey {}).await.unwrap()), (None, 0, None));
+        assert!(session(host.apply_request(Request::Status {}, false).await.unwrap()).0.is_none());
+        host.apply(Request::Pause {}).await.unwrap();
+        assert!(host.apply(Request::OfferSession {}).await.is_err());
     }
 
     #[tokio::test]

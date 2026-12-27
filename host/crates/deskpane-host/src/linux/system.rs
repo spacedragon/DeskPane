@@ -242,16 +242,27 @@ impl Sharing {
         self.stop(client);
     }
 
-    async fn open(&self, client: &str) -> Result<Portal, String> {
+    async fn open(&self, client: &str, audio: bool) -> Result<Portal, String> {
+        match self.launch(client, audio).await {
+            // An unavailable audio plugin must not prevent a silent desktop.
+            Err(e) if audio && e == "portal_media_preflight_failed" => self.launch(client, false).await,
+            result => result,
+        }
+    }
+
+    async fn launch(&self, client: &str, audio: bool) -> Result<Portal, String> {
         #[cfg(not(test))]
         let mut command = helper();
         #[cfg(test)]
         let mut command = (self.helper)();
         command.args(["input", "system"]);
+        if audio {
+            command.arg("audio");
+        }
         let consent = Consent::System {
             probe: client == "setup",
         };
-        let (portal, _) = Portal::launch(command, client, true, false, consent).await?;
+        let (portal, _) = Portal::launch(command, client, true, audio, consent).await?;
         #[cfg(test)]
         let mut portal = portal;
         #[cfg(test)]
@@ -298,7 +309,12 @@ impl Sharing {
             }
         };
         let mut changed = self.changed.subscribe();
-        may(&mut *runtime.state.lock().await)?;
+        let audio = {
+            let mut state = runtime.state.lock().await;
+            may(&mut state)?;
+            hello.capabilities.audio_stream
+                && runtime.temporary.lock().unwrap().allows_audio(&state, hello)
+        };
         let opened = async {
             let turn = self.turn.lock().await;
             let lock = self.lock(false)?;
@@ -316,7 +332,7 @@ impl Sharing {
                 }
                 return Err(reason);
             }
-            let portal = self.open(&hello.client_id).await.map_err(|e| {
+            let portal = self.open(&hello.client_id, audio).await.map_err(|e| {
                 tracing::warn!("the desktop could not be shared: {e}");
                 let why = open_error(&e);
                 *self.failure.lock().unwrap() = Some(why);
@@ -388,7 +404,7 @@ impl Sharing {
                 always::Identity::Unsupported => return Err(tr::sharing_old_portal().into()),
                 _ => return Err(tr::kde_permission_failed().into()),
             }
-            self.open("setup")
+            self.open("setup", false)
                 .await
                 .map_err(|e| {
                     let why = open_error(&e);

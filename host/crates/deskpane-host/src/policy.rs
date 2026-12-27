@@ -280,6 +280,8 @@ impl HostRuntime {
         mut latest: HostState,
         completed: Option<&Arc<Withdrawal>>,
     ) {
+        // The state file knows nothing about these.
+        latest.temporary.clone_from(&current.temporary);
         {
             let mut pending = self.unsaved.lock().unwrap();
             if let Some(done) = completed {
@@ -589,16 +591,19 @@ impl HostRuntime {
 
     /// Ends everything that `next` no longer permits. The caller holds the
     /// state lock, so a connection authorized later never sees these commands.
-    fn adopt(&self, current: &mut HostState, next: HostState) {
+    pub(crate) fn adopt(&self, current: &mut HostState, mut next: HostState) {
         if current.control_enabled && !next.control_enabled {
             self.pairing_codes.lock().unwrap().active = None;
+            self.temporary.lock().unwrap().withdraw();
+            next.temporary.clear();
             self.revoke_text_control();
         }
         let mut terminal_access_changed = false;
-        for old in &current.paired_clients {
+        for old in current.paired_clients.iter().chain(&current.temporary) {
             let kept = next
                 .paired_clients
                 .iter()
+                .chain(&next.temporary)
                 .find(|c| c.client_id == old.client_id && c.auth_token == old.auth_token);
             // End the source under the policy lock even if control or the
             // device switch is back on by the time the session reads its mail.
