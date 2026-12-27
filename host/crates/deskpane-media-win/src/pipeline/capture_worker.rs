@@ -1,0 +1,407 @@
+//! One desktop binding per worker. Only the D3D device, protected immediate
+//! context and leased copies cross threads, never an acquired DXGI resource.
+use super::{AcquireSample, RecoveryControl, SnapshotResult, StreamPipelineConfig};
+use crate::{
+    capture::{
+        dxgi::{current_desktop_id, DxgiCaptureBackend},
+        CaptureError,
+    },
+    color::d3d11_nv12::Plan1CursorOverlay,
+    CaptureBackend,
+};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
+    System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+};
+
+pub(super) struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub texture: Arc<ID3D11Texture2D>,
+    pub capture_ts_us: u64,
+    pub present_at: Option<Instant>,
+    pub force_idr: bool,
+    pub overlay: Option<Plan1CursorOverlay>,
+}
+
+struct Update {
+    sample: AcquireSample,
+    image: Option<Image>,
+}
+
+impl Update {
+    fn idle() -> Self {
+        Self {
+            sample: AcquireSample {
+                wait_timeout: true,
+                source_updates: Some(0),
+                ..Default::default()
+            },
+            image: None,
+        }
+    }
+
+    fn replace(&mut self, older: Self) {
+        self.sample.source_updates = Some(
+            self.sample
+                .source_updates
+                .unwrap_or(0)
+                .saturating_add(older.sample.source_updates.unwrap_or(0)),
+        );
+        if let (Some(image), Some(old)) = (&mut self.image, older.image) {
+            image.force_idr |= old.force_idr;
+            if self.sample.pointer_only && !older.sample.pointer_only {
+                // The pointer refers to the same backing image. Account for
+                // its desktop update even when the encoder was busy.
+                self.sample.pointer_only = false;
+                self.sample.foreground = older.sample.foreground;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Mailbox {
+    pending: Mutex<Option<Result<Update, CaptureError>>>,
+    ready: Condvar,
+    stop: AtomicBool,
+    invalid: AtomicBool,
+}
+
+impl Mailbox {
+    fn publish(&self, mut update: Result<Update, CaptureError>) {
+        let mut pending = self.pending.lock().unwrap();
+        if let (Ok(new), Some(Ok(old))) = (&mut update, pending.take()) {
+            new.replace(old);
+        }
+        *pending = Some(update);
+        self.ready.notify_one();
+    }
+
+    fn take(&self, ms: u32) -> Result<Update, CaptureError> {
+        let mut pending = self.pending.lock().unwrap();
+        if ms != 0 && pending.is_none() {
+            pending = self
+                .ready
+                .wait_timeout_while(pending, Duration::from_millis(ms.into()), |slot| {
+                    slot.is_none() && !self.invalid.load(Ordering::Acquire)
+                })
+                .unwrap()
+                .0;
+        }
+        pending.take().unwrap_or_else(|| Ok(Update::idle()))
+    }
+}
+
+struct Source {
+    dxgi: DxgiCaptureBackend,
+    control: Option<Arc<RecoveryControl>>,
+    masked: bool,
+    cursor: bool,
+}
+
+impl Source {
+    fn poll(&mut self, ms: u32) -> Result<Update, CaptureError> {
+        let capture = &mut self.dxgi;
+        let control = self.control.as_deref();
+        capture.foreground = control.and_then(RecoveryControl::foreground);
+        let ticket = control
+            .filter(|_| capture.ordinary() && !self.masked)
+            .and_then(|c| c.preview.begin());
+        let fresh = capture.acquire_frame(ms)?;
+        let sample = capture.sample;
+        if let Some(c) = control {
+            if !capture.ordinary() || sample.protected || sample.missing_texture {
+                c.preview.clear();
+            } else if let Some((ticket, frame)) = ticket
+                .zip(fresh.as_ref())
+                .filter(|_| sample.new_preview_image())
+            {
+                c.preview.sample(ticket, || {
+                    if !capture.still_current() {
+                        return None;
+                    }
+                    crate::preview::readback(&frame.texture).filter(|_| capture.still_current())
+                });
+            }
+        }
+        let image = fresh.map(|frame| Image {
+            width: frame.width,
+            height: frame.height,
+            texture: capture.lease(),
+            capture_ts_us: frame.capture_ts_us,
+            present_at: frame.present_at,
+            force_idr: frame.force_idr,
+            overlay: self
+                .cursor
+                .then(|| capture.plan1_cursor_overlay())
+                .flatten(),
+        });
+        Ok(Update { sample, image })
+    }
+
+    fn run(&mut self, mailbox: &Mailbox) {
+        while !mailbox.stop.load(Ordering::Acquire) {
+            let update = self.poll(8);
+            if mailbox.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let terminal = match &update {
+                Ok(u) => {
+                    if u.image.is_none()
+                        && u.sample.wait_timeout
+                        && u.sample.snapshot == SnapshotResult::NotAttempted
+                    {
+                        continue;
+                    }
+                    let mask_edge = u.sample.protected && !self.masked;
+                    if !u.sample.wait_timeout {
+                        self.masked = u.sample.protected;
+                    }
+                    mask_edge || u.sample.missing_texture
+                }
+                Err(_) => true,
+            };
+            if terminal {
+                if let Some(control) = &self.control {
+                    control.preview.clear();
+                }
+                // Fence delayed encoder output before notifying the consumer.
+                mailbox.invalid.store(true, Ordering::Release);
+            }
+            mailbox.publish(update);
+            if terminal {
+                break;
+            }
+        }
+    }
+}
+
+struct Binding {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    dimensions: (u32, u32),
+    desktop: u64,
+    ordinary: bool,
+}
+
+impl From<&DxgiCaptureBackend> for Binding {
+    fn from(c: &DxgiCaptureBackend) -> Self {
+        Self {
+            device: c.device().clone(),
+            context: c.context().clone(),
+            dimensions: c.dimensions(),
+            desktop: c.desktop_id(),
+            ordinary: c.ordinary(),
+        }
+    }
+}
+
+enum Driver {
+    Worker(Arc<Mailbox>, Option<JoinHandle<()>>),
+    Inline(Box<Source>),
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        if let Self::Worker(mailbox, handle) = self {
+            mailbox.stop.store(true, Ordering::Release);
+            if let Some(handle) = handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+pub(super) struct Capture {
+    driver: Driver,
+    binding: Binding,
+    pub sample: AcquireSample,
+}
+
+impl Capture {
+    pub fn new(
+        config: &StreamPipelineConfig,
+        display: String,
+        masked: bool,
+    ) -> Result<Self, String> {
+        let id = config.stream_id;
+        let control = config.recovery.clone();
+        let cursor = config.cursor_mode == deskpane_protocol::StreamCursorMode::RemoteOnly;
+        let open = move |display| -> Result<Source, String> {
+            Ok(Source {
+                dxgi: DxgiCaptureBackend::new(id, display)?,
+                control: control.clone(),
+                masked,
+                cursor,
+            })
+        };
+        let mailbox = Arc::new(Mailbox::default());
+        let target = mailbox.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let start = open.clone();
+        let output = display.clone();
+        let worker = thread::Builder::new()
+            .name(format!("deskpane-dxgi-s{id}"))
+            .spawn(move || {
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    return;
+                }
+                struct Com;
+                impl Drop for Com {
+                    fn drop(&mut self) {
+                        unsafe { CoUninitialize() }
+                    }
+                }
+                let _com = Com;
+                let mut source = match start(output) {
+                    Ok(source) => source,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                if !source.dxgi.parallel_safe() {
+                    return;
+                }
+                if tx.send(Ok(Binding::from(&source.dxgi))).is_ok() {
+                    // A panic must not leave a reusable picture behind.
+                    struct Invalidate<'a>(&'a Mailbox);
+                    impl Drop for Invalidate<'_> {
+                        fn drop(&mut self) {
+                            self.0.invalid.store(true, Ordering::Release);
+                            self.0.ready.notify_one();
+                        }
+                    }
+                    let _invalidate = Invalidate(&target);
+                    source.run(&target);
+                }
+            });
+        if let Ok(worker) = worker {
+            if let Ok(result) = rx.recv() {
+                let driver = Driver::Worker(mailbox, Some(worker));
+                return Ok(Self {
+                    driver,
+                    binding: result?,
+                    sample: Default::default(),
+                });
+            }
+            let _ = worker.join();
+        }
+        tracing::warn!("parallel capture unavailable, using inline DXGI");
+        let source = open(display)?;
+        Ok(Self {
+            binding: Binding::from(&source.dxgi),
+            driver: Driver::Inline(Box::new(source)),
+            sample: Default::default(),
+        })
+    }
+
+    pub fn acquire_frame(&mut self, ms: u32) -> Result<Option<Image>, CaptureError> {
+        let update = match &mut self.driver {
+            Driver::Worker(mailbox, worker) => {
+                let update = mailbox.take(ms)?;
+                if update.sample.missing_texture
+                    || (!update.sample.protected
+                        && worker.as_ref().is_some_and(|w| w.is_finished()))
+                {
+                    return Err(CaptureError::AccessLost("capture worker stopped".into()));
+                }
+                update
+            }
+            Driver::Inline(source) => {
+                let update = source.poll(ms)?;
+                if !update.sample.wait_timeout {
+                    source.masked = update.sample.protected;
+                }
+                update
+            }
+        };
+        self.sample = update.sample;
+        Ok(update.image)
+    }
+
+    pub fn still_current(&self) -> bool {
+        !matches!(&self.driver, Driver::Worker(m, _) if m.invalid.load(Ordering::Acquire))
+            && current_desktop_id() == Ok(self.binding.desktop)
+    }
+
+    pub fn ordinary(&self) -> bool {
+        self.binding.ordinary
+    }
+    pub fn desktop_id(&self) -> u64 {
+        self.binding.desktop
+    }
+    pub fn device(&self) -> &ID3D11Device {
+        &self.binding.device
+    }
+    pub fn context(&self) -> &ID3D11DeviceContext {
+        &self.binding.context
+    }
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.binding.dimensions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(count: u32) -> Update {
+        Update {
+            sample: AcquireSample {
+                source_updates: Some(count),
+                fps: count,
+                ..Default::default()
+            },
+            image: None,
+        }
+    }
+
+    #[test]
+    fn slow_consumer_sees_only_the_latest_poll_and_all_present_counts() {
+        let mailbox = Mailbox::default();
+        for n in 1..=100 {
+            mailbox.publish(Ok(update(n)));
+        }
+        let sample = mailbox.take(0).unwrap().sample;
+        assert_eq!(sample.fps, 100);
+        assert_eq!(sample.source_updates, Some(5050));
+        assert!(mailbox.take(0).unwrap().sample.wait_timeout);
+    }
+
+    #[test]
+    fn invalidation_discards_backlog_and_wakes_an_idle_consumer() {
+        let mailbox = Arc::new(Mailbox::default());
+        mailbox.publish(Ok(update(1)));
+        mailbox.publish(Err(CaptureError::AccessLost("gone".into())));
+        assert!(matches!(mailbox.take(0), Err(CaptureError::AccessLost(_))));
+        let waiter = mailbox.clone();
+        let worker = thread::spawn(move || waiter.take(1000).unwrap().sample);
+        mailbox.publish(Ok(update(2)));
+        assert_eq!(worker.join().unwrap().source_updates, Some(2));
+    }
+
+    #[test]
+    fn teardown_stops_and_joins_the_producer_even_with_a_full_slot() {
+        let mailbox = Arc::new(Mailbox::default());
+        let worker = mailbox.clone();
+        let handle = thread::spawn(move || {
+            worker.publish(Ok(update(1)));
+            while !worker.stop.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+        });
+        drop(Driver::Worker(mailbox.clone(), Some(handle)));
+        assert_eq!(Arc::strong_count(&mailbox), 1);
+        assert_eq!(mailbox.take(0).unwrap().sample.fps, 1);
+    }
+}

@@ -10,6 +10,8 @@ use crate::{ColorMatrix, EncodedVideoFrame, EncoderTier};
 mod budget;
 mod cadence;
 mod pacing;
+#[cfg(windows)]
+mod capture_worker;
 #[cfg(any(windows, target_os = "linux", test))]
 pub mod scale;
 pub mod quality;
@@ -242,7 +244,7 @@ where
     let idr_thread = force_idr.clone();
 
     let join = std::thread::Builder::new()
-        .name(format!("deskpane-capture-s{}", config.stream_id))
+        .name(format!("deskpane-encode-s{}", config.stream_id))
         .spawn(move || {
             run_windows_display_pipeline(
                 config,
@@ -340,7 +342,7 @@ fn run_windows_display_pipeline<F>(
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     use crate::{
-        capture::dxgi::DxgiCaptureBackend,
+        pipeline::capture_worker::Capture,
         color::{
             d3d11_ayuv::D3d11AyuvConverter,
             d3d11_nv12::{D3d11Nv12Converter, Plan1CursorOverlay},
@@ -348,7 +350,7 @@ fn run_windows_display_pipeline<F>(
         encode::{
             create_encoder_with_diagnostics, policy, reopen_at_rate, EncodeError,
         },
-        CaptureBackend, HardwareVideoEncoder,
+        HardwareVideoEncoder,
     };
 
     enum SurfaceConverter {
@@ -379,7 +381,7 @@ fn run_windows_display_pipeline<F>(
     // Prepare a complete pair before retiring the old encoder. A failed
     // allocation or an unsupported driver size leaves live output intact.
     fn resize(
-        capture: &DxgiCaptureBackend,
+        capture: &Capture,
         current: &dyn HardwareVideoEncoder,
         size: (u32, u32),
         half: bool,
@@ -426,7 +428,7 @@ fn run_windows_display_pipeline<F>(
     );
     type ChromaOpenError = (String, Option<Box<policy::EncoderDiagnostics>>);
     let open_chroma_pipeline =
-        |capture: &DxgiCaptureBackend,
+        |capture: &Capture,
          width: u32,
          height: u32,
          opened_fps: u32,
@@ -531,7 +533,7 @@ fn run_windows_display_pipeline<F>(
             ))
         };
 
-    // Dedicated windowless MTA thread for DXGI + D3D11 + Media Foundation / NVENC.
+    // Encoder MTA. The DXGI worker binds its own input desktop.
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let com_initialized = com_hr.is_ok();
 
@@ -550,7 +552,7 @@ fn run_windows_display_pipeline<F>(
         // Scope all desktop-dependent state together. Even initial access
         // denial is retryable. Never retry Acquire on a poisoned duplication.
         let attempt = (|| -> Result<(), String> {
-            let mut capture = DxgiCaptureBackend::new(config.stream_id, display_id.clone())
+            let mut capture = Capture::new(&config, display_id.clone(), masked)
                 .inspect_err(|_| {
                     // Escalate an earlier codec-only warning on failed desktop access.
                     if media_outage {
@@ -645,7 +647,7 @@ fn run_windows_display_pipeline<F>(
             let mut last_compact = None::<std::time::Instant>;
             let mut stalled_since = None;
             let mut media_only = false;
-            let mut last_bgra: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
+            let mut last_bgra: Option<capture_worker::Image> = None;
             let run = (|| -> Result<(), String> {
                 while !stop.load(Ordering::Acquire) {
                     let before = std::time::Instant::now();
@@ -659,7 +661,7 @@ fn run_windows_display_pipeline<F>(
                     }
                     let restarted = key.replacement.is_some();
                     media_only = false;
-                    capture.foreground = config.recovery.as_ref().and_then(|c| c.foreground());
+
                     let game_mode = config
                         .recovery
                         .as_ref()
@@ -786,28 +788,13 @@ fn run_windows_display_pipeline<F>(
                         cadence.fps(),
                         due_timer.is_high_resolution(),
                     );
-                    let ticket = config.recovery.as_ref()
-                        .filter(|_| capture.ordinary() && !masked)
-                        .and_then(|ctrl| ctrl.preview.begin());
+
                     tracing::trace!(target: "video_timing", stream_id = config.stream_id,
                         mono_us = monotonic_us(), "capture_start");
                     let fresh = capture.acquire_frame(timeout).map_err(|e| {
                         media_only = matches!(&e, crate::capture::CaptureError::AccessLost(s) if s == "DXGI_ERROR_ACCESS_LOST");
                         e.to_string()
                     })?;
-                    // Only a new DXGI image from this poll. Exclude the initial
-                    // GDI fallback, pointer-only repeats and the encoder's backlog.
-                    if let Some(control) = config.recovery.as_ref() {
-                        if !capture.ordinary() || capture.sample.protected || capture.sample.missing_texture {
-                            control.preview.clear();
-                        } else if let Some((ticket, frame)) = ticket.zip(fresh.as_ref())
-                            .filter(|_| capture.sample.new_preview_image()) {
-                            control.preview.sample(ticket, || {
-                                if !capture.still_current() {return None;}
-                                crate::preview::readback(&frame.texture).filter(|_| capture.still_current())
-                            });
-                        }
-                    }
                     if capture.sample.protected && !masked {
                         // Retire the converter and delayed encoder output, including
                         // any cached unmasked texture. Never bootstrap from it.
@@ -1028,15 +1015,12 @@ fn run_windows_display_pipeline<F>(
                     let sample = if fresh.is_none() && !reuse {
                         None
                     } else if fresh.is_none() && converter.last_output_texture().is_some() {
-                        converter.last_output_texture().cloned().map(|tex| (tex, capture.now_qpc_us()))
+                        converter.last_output_texture().cloned().map(|tex| (tex, crate::capture::dxgi::qpc_us()))
                     } else if fresh.is_some() || last_bgra.is_some() {
-                        let ts = fresh.as_ref().map_or_else(|| capture.now_qpc_us(), |f| f.capture_ts_us);
-                        let overlay = (config.cursor_mode == StreamCursorMode::RemoteOnly)
-                            .then(|| capture.plan1_cursor_overlay())
-                            .flatten();
+                        let ts = fresh.as_ref().map_or_else(crate::capture::dxgi::qpc_us, |f| f.capture_ts_us);
                         let Some(tex) = conversion.convert(
-                            active_chroma, fresh.map(|frame| frame.texture), &mut last_bgra,
-                            |bgra| converter.convert(bgra, overlay.as_ref()),
+                            active_chroma, fresh, &mut last_bgra,
+                            |image| converter.convert(&image.texture, image.overlay.as_ref()),
                         )? else {
                             // Re-enter the normal switch path. It checks desktop protection
                             // before using the cached BGRA image and forces a new key.

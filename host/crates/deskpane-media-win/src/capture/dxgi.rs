@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::sync::Arc;
 use std::time::Instant;
 use super::first_image::{checked_snapshot, classify, Acquired, FirstImage};
 use crate::pipeline::{AcquireSample, SnapshotResult};
@@ -293,7 +294,8 @@ pub struct DxgiCaptureBackend {
     duplication: IDXGIOutputDuplication,
     /// Stable GPU-resident copy of the acquired desktop frame so we can immediately release
     /// DXGI's frame slot (`ReleaseFrame`) before color conversion & hardware encoding.
-    staging_gpu_tex: ID3D11Texture2D,
+    staging_gpu_tex: Arc<ID3D11Texture2D>,
+    spare: Vec<Arc<ID3D11Texture2D>>,
     width: u32,
     height: u32,
     qpc_freq: i64,
@@ -351,7 +353,8 @@ impl DxgiCaptureBackend {
             context,
             desktop,
             duplication,
-            staging_gpu_tex,
+            staging_gpu_tex: Arc::new(staging_gpu_tex),
+            spare: Vec::new(),
             width,
             height,
             qpc_freq,
@@ -373,6 +376,18 @@ impl DxgiCaptureBackend {
         &self.device
     }
 
+    /// Retain the pixels, not just the COM object, until conversion finishes.
+    pub(crate) fn lease(&self) -> Arc<ID3D11Texture2D> {
+        self.staging_gpu_tex.clone()
+    }
+
+    pub(crate) fn parallel_safe(&self) -> bool {
+        self.context.cast::<ID3D11Multithread>().is_ok_and(|mt| unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+            mt.GetMultithreadProtected().as_bool()
+        })
+    }
+
     pub fn context(&self) -> &ID3D11DeviceContext {
         &self.context
     }
@@ -390,11 +405,7 @@ impl DxgiCaptureBackend {
     }
 
     pub fn now_qpc_us(&self) -> u64 {
-        let mut counter = 0i64;
-        unsafe {
-            let _ = QueryPerformanceCounter(&mut counter);
-        }
-        ((counter.max(0) as u128) * 1_000_000 / (self.qpc_freq as u128)) as u64
+        qpc_us()
     }
 
     fn present_instant(&self, last_present_qpc: i64, now: Instant) -> Option<Instant> {
@@ -450,7 +461,7 @@ impl DxgiCaptureBackend {
         self.first.desktop();
         CapturedGpuFrame {
             stream_id: self.stream_id,
-            texture: self.staging_gpu_tex.clone(),
+            texture: (*self.staging_gpu_tex).clone(),
             keyed_mutex: None,
             width: self.width,
             height: self.height,
@@ -666,9 +677,23 @@ impl CaptureBackend for DxgiCaptureBackend {
             return Err(CaptureError::AccessLost("display resized".into()));
         }
 
-        // GPU-to-GPU copy into our owned texture so DXGI's swapchain frame can be released immediately.
+        // Only the producer can create new leases. The encoder retains the
+        // cached image and possibly a parked sample. Never write either one.
+        if Arc::strong_count(&self.staging_gpu_tex) > 1 {
+            let next = if let Some(i) = self.spare.iter().position(|t| Arc::strong_count(t) == 1) {
+                self.spare.swap_remove(i)
+            } else {
+                // Cache, parked sample, in-flight poll, mailbox and this copy.
+                if self.spare.len() >= 4 {
+                    return Err(CaptureError::Backend("capture surface pool exhausted".into()));
+                }
+                Arc::new(create_bgra_gpu_texture(&self.device, self.width, self.height)
+                    .map_err(CaptureError::Backend)?)
+            };
+            self.spare.push(std::mem::replace(&mut self.staging_gpu_tex, next));
+        }
         unsafe {
-            self.context.CopyResource(&self.staging_gpu_tex, &src_tex);
+            self.context.CopyResource(&*self.staging_gpu_tex, &src_tex);
         }
 
         let present_at = self.present_instant(frame_info.LastPresentTime, Instant::now());
@@ -791,6 +816,18 @@ fn find_adapter_and_output(display_id: &str) -> Result<(IDXGIAdapter1, IDXGIOutp
         return Err(format!("DXGI display unavailable: {display_id}"));
     }
     fallback.ok_or_else(|| format!("no desktop-attached DXGI output found for '{display_id}'"))
+}
+
+pub(crate) fn qpc_us() -> u64 {
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let freq = *FREQUENCY.get_or_init(|| {
+        let mut freq = 0;
+        unsafe { let _ = QueryPerformanceFrequency(&mut freq); }
+        freq.max(1)
+    });
+    let mut counter = 0;
+    unsafe { let _ = QueryPerformanceCounter(&mut counter); }
+    ((counter.max(0) as u128) * 1_000_000 / (freq as u128)) as u64
 }
 
 fn create_shared_d3d11_device(
