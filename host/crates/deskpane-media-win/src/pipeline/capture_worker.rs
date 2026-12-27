@@ -74,6 +74,7 @@ struct Mailbox {
     ready: Condvar,
     stop: AtomicBool,
     invalid: AtomicBool,
+    waiting: AtomicBool,
 }
 
 impl Mailbox {
@@ -83,12 +84,14 @@ impl Mailbox {
             new.replace(old);
         }
         *pending = Some(update);
+        self.waiting.store(false, Ordering::Release);
         self.ready.notify_one();
     }
 
     fn take(&self, ms: u32) -> Result<Update, CaptureError> {
         let mut pending = self.pending.lock().unwrap();
         if ms != 0 && pending.is_none() {
+            self.waiting.store(true, Ordering::Release);
             pending = self
                 .ready
                 .wait_timeout_while(pending, Duration::from_millis(ms.into()), |slot| {
@@ -96,6 +99,7 @@ impl Mailbox {
                 })
                 .unwrap()
                 .0;
+            self.waiting.store(false, Ordering::Release);
         }
         pending.take().unwrap_or_else(|| Ok(Update::idle()))
     }
@@ -149,8 +153,13 @@ impl Source {
     }
 
     fn run(&mut self, mailbox: &Mailbox) {
+        let timer = super::pacing::DueTimer::new();
         while !mailbox.stop.load(Ordering::Acquire) {
-            let update = self.poll(8);
+            // AcquireNextFrame can hold the protected immediate context for
+            // the whole wait. Only block inside DXGI while the encoder is
+            // asleep. During conversion/encode, wait outside the driver.
+            let waiting = mailbox.waiting.load(Ordering::Acquire);
+            let update = self.poll(if waiting { 8 } else { 0 });
             if mailbox.stop.load(Ordering::Acquire) {
                 break;
             }
@@ -160,6 +169,14 @@ impl Source {
                         && u.sample.wait_timeout
                         && u.sample.snapshot == SnapshotResult::NotAttempted
                     {
+                        if !waiting {
+                            let idle = Duration::from_millis(1);
+                            if timer.is_high_resolution() {
+                                timer.sleep_for(idle);
+                            } else {
+                                thread::sleep(idle);
+                            }
+                        }
                         continue;
                     }
                     let mask_edge = u.sample.protected && !self.masked;
@@ -385,9 +402,27 @@ mod tests {
         mailbox.publish(Err(CaptureError::AccessLost("gone".into())));
         assert!(matches!(mailbox.take(0), Err(CaptureError::AccessLost(_))));
         let waiter = mailbox.clone();
-        let worker = thread::spawn(move || waiter.take(1000).unwrap().sample);
+        let worker = thread::spawn(move || waiter.take(5000).unwrap().sample);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !mailbox.waiting.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "consumer did not enter wait");
+            thread::yield_now();
+        }
         mailbox.publish(Ok(update(2)));
+        assert!(!mailbox.waiting.load(Ordering::Acquire));
         assert_eq!(worker.join().unwrap().source_updates, Some(2));
+    }
+
+    #[test]
+    fn busy_encoder_never_requests_a_blocking_driver_wait() {
+        let mailbox = Mailbox::default();
+        mailbox.publish(Ok(update(1)));
+        assert_eq!(mailbox.take(8).unwrap().sample.fps, 1);
+        assert!(!mailbox.waiting.load(Ordering::Acquire));
+        assert!(mailbox.take(0).unwrap().sample.wait_timeout);
+        assert!(!mailbox.waiting.load(Ordering::Acquire));
+        assert!(mailbox.take(1).unwrap().sample.wait_timeout);
+        assert!(!mailbox.waiting.load(Ordering::Acquire));
     }
 
     #[test]
