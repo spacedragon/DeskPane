@@ -45,6 +45,7 @@ impl AppController {
         if !keep {
             // Hide immediately even if the preference cannot be persisted.
             self.preview.clear();
+            self.previews.restart(std::time::Instant::now());
             self.desktop_access.frosted_preview = false;
             self.prefs.skip_last_picture = true;
         }
@@ -80,7 +81,7 @@ impl AppController {
         {
             self.preview.clear();
         }
-        self.preview.drop_retired(cx)
+        self.preview.drop_retired(cx) | self.previews.drop_retired(cx)
     }
 
     pub(in crate::ui) fn remote_preview(&self) -> Option<Arc<RenderImage>> {

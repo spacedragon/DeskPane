@@ -1524,14 +1524,22 @@ message!(last_session_image(time: Display),
     "Last session · {time}",
     "上次画面 · {time}",
     "上次畫面 · {time}");
+message!(no_preview_hint,
+    "No preview yet. An up-to-date Windows Host sends one while it is online",
+    "暂无预览，最新版本的 Windows 主机在线时会自动发送",
+    "尚無預覽，最新版本的 Windows 主機在線時會自動傳送");
+message!(preview_at(time: Display),
+    "Preview · {time}",
+    "预览 · {time}",
+    "預覽 · {time}");
 message!(keep_last_picture,
     "Show blurred desktop previews",
     "显示模糊处理的桌面预览",
     "顯示模糊處理的桌面預覽");
 message!(keep_last_picture_hint,
-    "The Host blurs the preview before sending it. Turning this off hides it immediately. Turn it on for the next connection.",
-    "主机会在发送前模糊处理预览。关闭后立即隐藏，开启后下次连接时生效。",
-    "主機會在傳送前模糊處理預覽。關閉後立即隱藏，開啟後下次連線時生效。");
+    "The Host sends one blurred still when it comes online. It is never saved. Turning this off hides it immediately.",
+    "主机上线时发送一张模糊处理的静态预览，不会保存到磁盘。关闭后立即隐藏。",
+    "主機上線時傳送一張模糊處理的靜態預覽，不會儲存到磁碟。關閉後立即隱藏。");
 message!(preferences_recovered,
     "The settings file was damaged. A backup was saved and defaults were restored.",
     "设置文件损坏，已备份并恢复默认",

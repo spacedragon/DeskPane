@@ -40,15 +40,17 @@ When you switch to another window with control and sync enabled, DeskPane retrie
 
 ### Desktop previews and connection details
 
-Network video starts when you open a desktop and ends when you leave it. Looking at the device page never opens a connection.
+Network video starts when you open a desktop and ends when you leave it.
 
-While a network desktop is open, its device page can show a blurred preview. The Host shrinks the desktop to 16 × 10 averaged cells and blurs them before sending. Ordinary text and icons are averaged away, but the rough layout, large shapes and colors remain visible. The session window still shows the normal picture. A local capture card also appears on the device page. That picture stays on this computer and is dimmed, not blurred.
+The device page shows a blurred still of each paired computer that is online, labeled **Preview** with its time. You do not have to open the desktop first. The client asks for it once when the computer comes online or has just been paired. That starts no stream and takes no control. The Host shrinks the desktop to 16 × 10 averaged cells and blurs them before sending, so ordinary text and icons are averaged away, but the rough layout, large shapes and colors remain visible. No sharp picture is sent for the page. The session window still shows the normal picture. A local capture card also appears on the device page. That picture stays on this computer and is dimmed, not blurred.
 
-Previews need an updated client and an updated Windows Host. Linux Hosts do not send them. The Host withholds the preview when remote access is off, the pairing is no longer valid, or its checks do not confirm an unlocked desktop without protected content. The preview can also disappear while the desktop is still, because each sample expires after 3 seconds.
+The still stays as it is until the computer goes offline, also while a desktop is open, after you leave it, and while that computer is locked. If the screen is locked or blank when the client asks, it asks again about once a minute while its window is visible. Only paired devices get a preview, and only while remote access is on. The client drops it when you unpair the computer, and when the computer refuses this device because it was unpaired there.
 
-The client keeps previews in memory only and shows none after the session. Earlier versions saved one clear picture per device in `last_pictures` in the client's data folder (`~/.deskpane`, on Windows `%LOCALAPPDATA%\DeskPane\Client`). The updated client no longer reads or writes pictures there and deletes the old ones at startup. If a file is locked, it stays on disk while DeskPane retries every 10 seconds and on quitting. Clients that have not been updated can keep their saved pictures and still show the clear picture on the device page.
+Previews need an updated client and an updated Windows Host. Linux Hosts and older Windows Hosts do not send this still. While a desktop on a Windows Host from 0.2.3 is open, its device page can show the blurred preview of that session instead.
 
-**Settings → Privacy → Show blurred desktop previews** is on by default. Turning it off hides the preview immediately. Turning it on takes effect with the next connection. It does not change the session window or local capture cards.
+The client keeps previews in memory only and shows none after a restart until the computer sends a new one. Earlier versions saved one clear picture per device in `last_pictures` in the client's data folder (`~/.deskpane`, on Windows `%LOCALAPPDATA%\DeskPane\Client`). The updated client no longer reads or writes pictures there and deletes the old ones at startup. If a file is locked, it stays on disk while DeskPane retries every 10 seconds and on quitting. Clients that have not been updated can keep their saved pictures and still show the clear picture on the device page.
+
+**Settings → Privacy → Show blurred desktop previews** is on by default. Turning it off hides all previews immediately and stops asking. Turning it on asks every computer that is online once more. It does not change the session window or local capture cards.
 
 Click the signal icon in a session to inspect round-trip time, video rates and, where available, the client's QUIC send losses since the last probe. A still desktop or a picture being repaired does not lower the connection rating. Press Esc to close the details.
 

@@ -7,6 +7,7 @@ pub mod tls;
 mod iroh;
 pub mod presence;
 mod routes;
+pub mod snapshot;
 pub use routes::RouteRefresh;
 pub use iroh::{DeskPaneTransport, IrohTransport, discover};
 pub use media::{NetworkVideoMetrics, spawn_iroh_media_receiver};

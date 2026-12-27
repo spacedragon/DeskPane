@@ -36,6 +36,7 @@ pub mod server;
 pub mod service_clipboard;
 pub mod session;
 mod session_images;
+mod snapshot;
 pub mod terminal;
 pub mod video_stream;
 pub mod virtual_display;

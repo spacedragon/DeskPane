@@ -6,6 +6,7 @@ mod clipboard_access;
 mod images;
 #[cfg(test)]
 mod paste_tests;
+mod online_preview;
 mod preview;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "controller/tests/remote_clipboard_tests.rs"]
@@ -237,6 +238,7 @@ pub struct AppController {
     pub video_signal: VideoSignal,
     pub current_frame: Option<ActiveVideoFrame>,
     preview: preview::Preview,
+    previews: online_preview::OnlinePreviews,
     picture_cleanup: crate::model::last_picture::Cleanup,
     pub received_frames: u64,
     pub presented_frames: u64,
@@ -603,6 +605,7 @@ impl AppController {
             video_signal: VideoSignal::NoDevice,
             current_frame: None,
             preview: preview::Preview::default(),
+            previews: Default::default(),
             picture_cleanup: crate::model::last_picture::Cleanup::start(crate::platform::profile_dir()),
             received_frames: 0,
             presented_frames: 0,
@@ -2675,7 +2678,10 @@ impl AppController {
                 if !self.host_client.is_current_session(session_id) => {}
             // If fatal, `Disconnected` is next and offers the retry. Until
             // then nothing here may dial again and miss the cleanup below.
-            HostClientEvent::HostError { message, fatal, .. } => {
+            HostClientEvent::HostError { message, fatal, revoked, .. } => {
+                if revoked {
+                    self.session_revoked();
+                }
                 self.lifecycle.on_host_error(fatal);
                 self.preview.clear();
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
@@ -2855,6 +2861,9 @@ impl AppController {
                 self.select_host(record.host_id.clone());
                 self.last_connect_error = None;
                 let _ = self.lifecycle.on_host_paired(&record.host_id);
+                // It has just answered.
+                self.host_online(&record.host_id, None);
+                self.fetch_previews(cx);
                 self.pairing_status = Some(Ok(tr::paired_open_desktop(&record.host_name)));
                 self.push_notice(
                     NoticeLevel::Success,
@@ -3550,6 +3559,7 @@ impl AppController {
             cx,
         );
         self.file_transfer_views.remove(host_id);
+        self.host_offline(host_id);
         self.cached_displays_by_host.remove(host_id);
         if self
             .last_connect_error

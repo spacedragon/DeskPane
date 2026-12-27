@@ -170,6 +170,8 @@ pub enum HostClientEvent {
         session_id: u64,
         message: String,
         fatal: bool,
+        /// The Host no longer accepts this device.
+        revoked: bool,
     },
     /// Can still wait for the UI when another session has replaced this one.
     Disconnected {
@@ -960,6 +962,7 @@ impl HostSessionClient {
                             session_id,
                             message: tr::peer_message(&err.message).to_owned(),
                             fatal: err.fatal,
+                            revoked: super::snapshot::unpaired(&err),
                         })
                         .await;
                         emit(HostClientEvent::Disconnected {
@@ -1328,6 +1331,7 @@ impl HostSessionClient {
                                             session_id,
                                             message: msg_text.clone(),
                                             fatal,
+                                            revoked: super::snapshot::unpaired(&err),
                                         }).await;
                                         if fatal {
                                             break Err(tr::host_error(&msg_text));

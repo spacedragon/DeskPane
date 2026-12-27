@@ -812,7 +812,8 @@ impl MainWindowView {
         } else if let Some(reason) = &last_error
             && !host_link.is_connected() && !host_link.is_connecting() {
             reason.clone()
-        } else if network_selected && !network_active {
+        } else if network_selected
+            && !(network_active && matches!(video_signal, VideoSignal::Signal { .. })) {
             format!("{display_label} · {source}")
         } else if let VideoSignal::Signal {
             width, height, fps, ..
@@ -824,9 +825,12 @@ impl MainWindowView {
         };
 
         let picture = ctrl.local_preview();
-        let preview = ctrl.remote_preview();
-        let empty_hint = (network_selected && selected_host.is_some() && !network_active)
-            .then(tr::standby_video_hint);
+        // A local capture card shows its own picture.
+        let preview = if network_selected { ctrl.home_preview() } else { None };
+        let preview_tag = preview.as_ref().and_then(|(_, at)| *at)
+            .map(|at| tr::preview_at(format_relative_time(at)));
+        let empty_hint = (network_selected && selected_host.is_some() && preview.is_none())
+            .then(|| if ctrl.keeps_last_picture() { tr::no_preview_hint() } else { tr::standby_video_hint() });
         let recent_sessions: Vec<_> = ctrl
             .session_history
             .iter()
@@ -950,7 +954,7 @@ impl MainWindowView {
                                                 .size_full(),
                                         )
                                     })
-                                    .when_some(preview, |el, image| el.child(still_picture(image).size_full()))
+                                    .when_some(preview, |el, (image, _)| el.child(still_picture(image).size_full()))
                                     // Scrim overlay rgba(9,11,16,0.55)
                                     .child(
                                         div()
@@ -959,6 +963,12 @@ impl MainWindowView {
                                             .rounded_t(px(11.)).bg(tokens::hero_scrim())
                                             .when(empty_hint.is_some(), |el| el.bg(rgb(0x203453))),
                                     )
+                                    .when_some(preview_tag, |el, tag| el.child(
+                                        div().absolute().top(px(14.)).left(px(14.))
+                                            .rounded(px(6.)).px(px(10.)).py(px(5.))
+                                            .bg(tokens::hud_bg()).text_color(rgb(tokens::BG))
+                                            .text_size(px(13.)).child(tag),
+                                    ))
                                     // Center CTA: enter the desktop + display/capture subtitle
                                     .child(
                                         div()

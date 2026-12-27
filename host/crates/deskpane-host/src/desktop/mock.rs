@@ -2,7 +2,7 @@ use crate::clipboard_image::{ClipboardImage, EncodedImage};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
+use deskpane_protocol::{DisplayInfo, FrostedPreview, KeyCode, MouseButton, VirtualPoint};
 use tokio::sync::broadcast;
 
 use super::DesktopBackend;
@@ -24,6 +24,9 @@ pub enum RecordedInput {
         delta_y: i32,
     },
 }
+
+/// Runs for every preview, so that a test can act during the capture.
+pub type PreviewSource = Box<dyn Fn() -> Result<FrostedPreview, String> + Send>;
 
 /// Deterministic in-memory desktop backend for automated tests and macOS loopback smoke tests.
 pub struct MockDesktopBackend {
@@ -47,6 +50,8 @@ pub struct MockDesktopBackend {
     /// Fails image writes, as when another program holds the clipboard.
     pub clipboard_busy: std::sync::atomic::AtomicBool,
     wakes: std::sync::atomic::AtomicUsize,
+    /// What `preview` returns. Without one, previews are not supported.
+    pub preview: Mutex<Option<PreviewSource>>,
 }
 
 impl Default for MockDesktopBackend {
@@ -92,6 +97,7 @@ impl Default for MockDesktopBackend {
             after_image_read: Default::default(),
             clipboard_busy: Default::default(),
             wakes: Default::default(),
+            preview: Mutex::new(None),
         }
     }
 }
@@ -154,6 +160,14 @@ impl MockDesktopBackend {
 impl DesktopBackend for MockDesktopBackend {
     fn simulated(&self) -> bool {
         true
+    }
+
+    fn preview_supported(&self) -> bool {
+        self.preview.lock().unwrap().is_some()
+    }
+
+    fn preview(&self, _display_id: &str) -> Result<FrostedPreview, String> {
+        self.preview.lock().unwrap().as_ref().expect("supported")()
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
