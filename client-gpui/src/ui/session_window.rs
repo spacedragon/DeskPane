@@ -2437,6 +2437,12 @@ impl Render for SessionWindowView {
         let dim_alpha = ((1.0 - brightness).clamp(0.0, 0.8) * 255.0).round() as u32;
         let dim_color = rgba(dim_alpha);
 
+        // The bounds observer also runs sync_fullscreen, but only render
+        // has a current GPUI view for the corner's animation frame request.
+        if is_fs {
+            self.corner.sync(window, hud_visible, cx);
+        }
+
         div()
             .track_focus(&self.focus_handle)
             .size_full()

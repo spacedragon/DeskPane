@@ -186,7 +186,7 @@ impl Corner {
         }
     }
 
-    fn sync<V: 'static>(&mut self, window: &Window, hud_open: bool, cx: &mut Context<V>) {
+    pub(super) fn sync<V: 'static>(&mut self, window: &Window, hud_open: bool, cx: &mut Context<V>) {
         self.safe = window.fully_visible_bounds();
         self.window_height = window.viewport_size().height;
         let now = Instant::now();
@@ -369,10 +369,6 @@ impl SessionWindowView {
             width: f64::from(vp.width).max(1.),
             height: (f64::from(vp.height) - if active { 0. } else { TITLEBAR_HEIGHT }).max(1.),
         };
-        if active {
-            self.corner
-                .sync(window, self.controller.read(cx).hud_visible, cx);
-        }
     }
 
     pub(super) fn corner_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -452,6 +448,61 @@ mod tests {
                     ))
                 })
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fullscreen_screen_change_during_corner_slide() {
+        use super::{AppController, SessionWindowView};
+        use crate::model::store::{ClientPrefsData, ClientPrefsStore};
+        use crate::platform::TEST_PROFILE;
+        use gpui_kit::AppContext;
+
+        crate::bridge::NativeBridge::isolate_test_process();
+        let profile = tempfile::tempdir().unwrap();
+        TEST_PROFILE.set(Some(profile.path().to_owned()));
+        ClientPrefsStore::open_default()
+            .save(&ClientPrefsData {
+                skip_update_check: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let ctrl = app.update(|cx| cx.new(|cx| AppController::new(Some("test".into()), None, cx)));
+        let (view, cx) =
+            app.add_window_view(|window, cx| SessionWindowView::new(ctrl.clone(), window, cx));
+
+        for scale in [2., 1., 2.] {
+            cx.update(|window, _| window.toggle_fullscreen());
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(ctrl.read_with(cx, |c, _| c.fullscreen_chrome.is_fullscreen));
+            // Expire the idle timer without drawing. AppKit's screen-change
+            // callback can be the first update after the deadline.
+            view.update(cx, |s, _| {
+                assert!(s.corner.slide.deadline.is_some());
+                s.corner.slide.deadline = Some(Instant::now() - IDLE);
+            });
+            cx.simulate_scale_factor_change(scale);
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            view.read_with(cx, |s, _| assert!(s.corner.slide.motion.is_some()));
+            assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+            cx.simulate_resize(size(px(1200.), px(800.)));
+            view.update(cx, |s, _| {
+                if let Some((start, _, _)) = &mut s.corner.slide.motion {
+                    *start -= SLIDE;
+                }
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            view.read_with(cx, |s, _| assert_eq!(s.corner.slide.offset, 1.));
+            cx.update(|window, _| window.toggle_fullscreen());
+            cx.run_until_parked();
+            assert!(!ctrl.read_with(cx, |c, _| c.fullscreen_chrome.is_fullscreen));
+            view.read_with(cx, |s, _| assert_eq!(s.corner.slide.offset, 0.));
+        }
+        drop(app);
+        TEST_PROFILE.set(None);
     }
 
     #[test]
