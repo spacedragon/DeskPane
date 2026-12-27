@@ -171,3 +171,43 @@ export async function until(what, check, limit = 8000) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
+
+/**
+ * Lets a test wait until the Host has handled everything that the page sent so
+ * far. Messages keep their order, and the Host answers a ping only after the
+ * input before it. Call this before the page connects.
+ */
+export const acknowledge = (page) => page.evaluate(async () => {
+  const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+  const { open } = RelayTransport.prototype;
+  const waiting = new Map();
+  let link = null;
+  let marks = 1e9;
+  RelayTransport.prototype.open = async function (...options) {
+    const opened = await open.apply(this, options);
+    link = opened;
+    return {
+      ...opened,
+      listen: (handlers) => opened.listen({
+        ...handlers,
+        message(message) {
+          const done = message.type === 'pong' && waiting.get(message.payload.seq);
+          if (!done) return handlers.message(message);
+          waiting.delete(message.payload.seq);
+          done();
+        },
+      }),
+    };
+  };
+  window.flush = async () => {
+    // Events of this moment first, and what they put off until the next one.
+    for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);
+    await new Promise((resolve) => setTimeout(resolve));
+    await new Promise((resolve, reject) => {
+      const seq = ++marks;
+      waiting.set(seq, resolve);
+      setTimeout(() => reject(new Error('the Host did not answer')), 8000);
+      link.send('ping', { seq, sent_at_ms: 0 });
+    });
+  };
+});

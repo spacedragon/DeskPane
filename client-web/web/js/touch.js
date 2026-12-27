@@ -105,6 +105,9 @@ export class Touch {
       if (Math.hypot(x - point.x0, y - point.y0) < SLOP) return;
       this.#moved = true;
       this.#stopHold();
+      // The other finger left in place, so this one moves alone.
+      this.#pair = this.#gone ? null : this.#pair;
+      this.#gone = null;
       if (this.#most === 1 && this.#aimed && this.#current && (this.direct || this.#dragReady)) {
         if (this.direct) this.act.moveTo(point.x0, point.y0);
         this.#startDrag();
@@ -124,18 +127,18 @@ export class Touch {
 
   /** The last report about two fingers. */
   #last(id) {
-    this.#two(id);
+    this.#two(id, true);
     this.#pair = this.#gone = null;
   }
 
-  #two(id) {
+  #two(id, last = false) {
     const [was, now] = [this.#pair, this.#shape()];
     if (!was.kind) {
       // Fingers that move together still report one after the other, and the
       // first report alone looks like a pinch. So wait for the other finger, or
       // for the same one again, which shows that the other was at rest.
       const rested = was.last === id;
-      const shape = rested ? was.seen : was.last === null ? null : now;
+      const shape = last ? now : rested ? was.seen : was.last === null ? null : now;
       [was.last, was.seen] = [shape === now ? null : id, now];
       if (!shape) return;
       const travel = Math.hypot(shape.x - was.x, shape.y - was.y);
@@ -156,7 +159,10 @@ export class Touch {
   up(id, t, x, y) {
     const point = this.#points.get(id);
     if (!point) return;
-    this.#part(id, point, x ?? point.x, y ?? point.y);
+    x ??= point.x;
+    y ??= point.y;
+    if (this.#most > 1) this.#part(id, point, x, y);
+    else if (x !== point.x || y !== point.y) this.move(id, x, y);
     this.#points.delete(id);
     if (this.#points.size) return;
     this.#stopHold();
@@ -171,23 +177,26 @@ export class Touch {
     }
   }
 
-  /** One of two fingers leaves, perhaps before both have reported. */
+  /**
+   * One of two fingers leaves, perhaps before both have reported. Where both
+   * have left decides at the latest.
+   */
   #part(id, point, x, y) {
     if (!this.#pair || this.#pair.kind) {
       this.#pair = null;
       return;
     }
     if (Math.hypot(x - point.x0, y - point.y0) >= SLOP) this.#moved = true;
-    if (!this.#moved) {
-      this.#pair = null;
+    [point.x, point.y] = [x, y];
+    const { last } = this.#pair;
+    if (this.#gone) {
+      if (this.#moved) this.#last(id);
+      else this.#pair = this.#gone = null;
       return;
     }
-    [point.x, point.y] = [x, y];
-    if (this.#gone) return this.#last(id);
-    // Its own second report would not show that the other finger was at rest.
-    if (this.#pair.last !== id) this.#two(id);
-    if (!this.#pair.kind && this.#pair.last === id) this.#gone = point;
-    else this.#pair = null;
+    if (last !== null && last !== id) this.#two(id);
+    if (this.#pair.kind) this.#pair = null;
+    else this.#gone = point;
   }
 
   /** The system took the touches over, or control ended. */

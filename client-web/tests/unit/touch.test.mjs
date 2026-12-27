@@ -369,3 +369,40 @@ test('a pinch that began while paused still zooms and pans after it', () => {
   touch.up(2, 110, 250, 100);
   assert.deepEqual([zoomed(), panned(), log()], [1, 1, []]);
 });
+
+test('where two fingers leave decides between a pinch, a scroll and a tap', () => {
+  for (const direct of [true, false]) {
+    for (const [first, second] of [[1, 2], [2, 1]]) {
+      const run = (one, two) => {
+        const { touch, log } = start(direct);
+        const end = { 1: one, 2: two };
+        touch.down(1, 100, 100, 0);
+        touch.down(2, 200, 100, 10);
+        log();
+        touch.up(first, 80, ...end[first]);
+        touch.up(second, 95, ...end[second]);
+        return log();
+      };
+      const name = `direct ${direct}, finger ${first} first`;
+      assert.deepEqual(run([100, 100], [250, 100]), ['zoom 1.5 175 100', 'pan 25 0'], name);
+      assert.deepEqual(run([50, 100], [200, 100]), ['zoom 1.5 125 100', 'pan -25 0'], name);
+      assert.deepEqual(run([100, 140], [200, 140]), ['scroll 0 40'], name);
+      assert.deepEqual(run([100, 100], [200, 100]), ['click right'], name);
+      assert.deepEqual(run([103, 100], [200, 104]), ['click right'], `${name}, a little unsteady`);
+    }
+  }
+});
+
+test('one finger that leaves elsewhere has moved, not tapped', () => {
+  const touchpad = start();
+  touchpad.touch.down(1, 100, 100, 0);
+  touchpad.touch.up(1, 80, 140, 100);
+  assert.deepEqual(touchpad.log(), ['moveBy 40 0']);
+  const direct = start(true);
+  direct.touch.down(1, 100, 100, 0);
+  direct.touch.up(1, 80, 140, 100);
+  assert.deepEqual(direct.log(), ['moveTo 100 100', 'moveTo 100 100', 'press left', 'moveTo 140 100', 'lift left']);
+  direct.touch.down(1, 100, 100, 1000);
+  direct.touch.up(1, 1080, 103, 100);
+  assert.deepEqual(direct.log(), ['moveTo 100 100', 'click left']);
+});

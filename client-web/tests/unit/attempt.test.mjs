@@ -2,46 +2,83 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { down, undisturbed } from '../browser/attempt.mjs';
 
-/** Every attempt delivers one entry of `attempts`: `[lines, whether control changed]`. */
-function fake(...attempts) {
+const WHEEL = 'MouseWheel { delta_y: 40 }';
+const PRESS = 'Key { key: KeyW, pressed: true }';
+const RELEASE = 'Key { key: KeyW, pressed: false }';
+
+/** A Host that has only what was acknowledged. Everything else is on its way. */
+function fake() {
   let turn = 0;
-  let waiting = [];
-  let runs = 0;
-  const host = { turns: async () => turn, read: async () => waiting.splice(0), settle: async () => {} };
-  const action = async () => {
-    const [lines, disturbed] = attempts[Math.min(runs++, attempts.length - 1)];
-    waiting.push(...lines);
-    if (disturbed) turn++;
+  let sent = [];
+  let arrived = [];
+  return {
+    send: (...lines) => sent.push(...lines),
+    disturb: () => turn++,
+    turns: async () => turn,
+    flush: async () => { arrived.push(...sent.splice(0)); },
+    read: async () => arrived.splice(0),
   };
-  return { host, action, runs: () => runs };
 }
 
-test('only the attempt that counts is evidence', async () => {
-  const wheel = 'MouseWheel { delta_y: 40 }';
-  const lost = fake([[wheel], true], [[], false]);
-  const log = await undisturbed(lost.host, lost.action);
-  assert.equal(lost.runs(), 2);
-  assert.throws(() => assert.match(log, /Wheel/), 'the wheel came in the discarded attempt');
-  const kept = fake([[], true], [[wheel], false]);
-  assert.match(await undisturbed(kept.host, kept.action), /Wheel/);
+test('only the attempt that counts is evidence, however late events arrive', async () => {
+  const host = fake();
+  let runs = 0;
+  const log = await undisturbed(host, async () => { if (!runs++) { host.send(WHEEL); host.disturb(); } });
+  assert.equal(runs, 2);
+  assert.throws(() => assert.match(log, /Wheel/), 'the wheel belongs to the discarded attempt');
+  assert.match(await undisturbed(host, async () => host.send(WHEEL)), /Wheel/);
+});
+
+test('an event on its way between two steps belongs to neither, but is still checked', async () => {
+  const host = fake();
+  await undisturbed(host, async () => {});
+  host.send(WHEEL);
+  assert.equal(await undisturbed(host, async () => {}), '', 'it does not satisfy the next step');
+  host.send(WHEEL);
+  await assert.rejects(undisturbed(host, async () => {}, { forbidden: /Wheel/ }), assert.AssertionError);
+});
+
+test('what is forbidden counts in every attempt and in its preparation', async () => {
+  for (const when of ['prepare', 'action']) {
+    const host = fake();
+    let runs = 0;
+    const step = (name) => async () => {
+      if (name === when && !runs++) { host.send(WHEEL); host.disturb(); }
+    };
+    const run = undisturbed(host, step('action'), { prepare: step('prepare'), forbidden: /Wheel/ });
+    await assert.rejects(run, assert.AssertionError, when);
+  }
+});
+
+test('a preparation can take what it expects in an attempt of its own', async () => {
+  const host = fake();
+  const log = await undisturbed(host, async () => host.send(RELEASE), {
+    prepare: async () => {
+      assert.ok(down(await undisturbed(host, async () => host.send(PRESS)), 'KeyW'));
+      host.disturb();
+    },
+    forbidden: /pressed: true/,
+  });
+  assert.equal(log, `${RELEASE}\n`);
 });
 
 test('a key that was let go again is not held', async () => {
-  const [press, release] = ['Key { key: KeyW, pressed: true }', 'Key { key: KeyW, pressed: false }'];
-  const old = fake([[press, release], true], [[release], false]);
-  assert.ok(!down(await undisturbed(old.host, old.action), 'KeyW'));
-  assert.ok(!down(`${press}\n${release}\n`, 'KeyW'));
+  const host = fake();
+  let runs = 0;
+  const log = await undisturbed(host, async () => {
+    if (runs++) return host.send(RELEASE);
+    host.send(PRESS);
+    host.disturb();
+  });
+  assert.ok(!down(log, 'KeyW'));
+  assert.ok(!down(`${PRESS}\n${RELEASE}\n`, 'KeyW'));
   assert.ok(!down('', 'KeyW'));
-  assert.ok(down(`${release}\n${press}\n`, 'KeyW'));
-});
-
-test('what is forbidden counts in every attempt', async () => {
-  const bad = fake([['MouseButton { pressed: true }'], true], [[], false]);
-  await assert.rejects(undisturbed(bad.host, bad.action, { forbidden: /pressed: true/ }), assert.AssertionError);
+  assert.ok(down(`${RELEASE}\n${PRESS}\n`, 'KeyW'));
 });
 
 test('it gives up when control never lasts', async () => {
-  const never = fake([[], true]);
-  await assert.rejects(undisturbed(never.host, never.action), /never lasted/);
-  assert.equal(never.runs(), 10);
+  const host = fake();
+  let runs = 0;
+  await assert.rejects(undisturbed(host, async () => { runs++; host.disturb(); }), /never lasted/);
+  assert.equal(runs, 10);
 });

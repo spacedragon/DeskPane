@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, describe, it } from 'node:test';
 import { down, undisturbed } from './attempt.mjs';
-import { barcode, BROWSER, connect, enter, launch, serve, slowLine, startHost, until, watch } from './fixture.mjs';
+import { acknowledge, barcode, BROWSER, connect, enter, launch, serve, slowLine, startHost, until, watch } from './fixture.mjs';
 
 const browser = await launch();
 after(() => browser.close());
@@ -22,6 +22,7 @@ async function setup(t, { host: options, context: contextOptions, from = browser
     await host.stop();
   });
   await page.goto(site.url);
+  await acknowledge(page);
   return { host, site, context, page, seen };
 }
 
@@ -33,7 +34,7 @@ async function connected(t, options) {
 }
 
 /** What one undisturbed `action` on the page brought to the Host. */
-const attempt = (page, host, action, { settle = 250, ...options } = {}) => undisturbed({
+const attempt = (page, host, action, options) => undisturbed({
   turns: () => until('control', async () => {
     const [turn, controlling] = await page.evaluate(() => {
       const stage = document.getElementById('stage');
@@ -46,15 +47,15 @@ const attempt = (page, host, action, { settle = 250, ...options } = {}) => undis
     return controlling && `turn ${turn}`;
   }),
   read: () => host('inputs'),
-  settle: () => page.waitForTimeout(settle),
+  flush: () => page.evaluate(() => window.flush()),
 }, action, options);
 
 /** Ends with W down on the Host. */
-async function holdW(page, host, settle) {
+async function holdW(page, host) {
   const log = await attempt(page, host, async () => {
     await page.keyboard.up('KeyW');
     await page.keyboard.down('KeyW');
-  }, { settle });
+  });
   assert.ok(down(log, 'KeyW'), log);
 }
 
@@ -203,7 +204,6 @@ describe(BROWSER, { concurrency: 4 }, () => {
       await page.mouse.move(...bar);
       await page.mouse.down();
       await page.mouse.move(...middle, { steps: 3 });
-      await page.waitForTimeout(250);
       assert.doesNotMatch(await seen(), /MouseButton/, 'a press in the bar is none');
       await page.mouse.up();
       await page.mouse.down();
@@ -226,29 +226,30 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const toggle = () => page.evaluate(() => document.getElementById('control').click());
     const pause = async () => { await toggle(); await controlling(false); };
     const resume = async () => { await toggle(); await controlling(true); };
-    // Nothing that began before the pause may press or scroll, in any attempt.
-    const nothing = { forbidden: /pressed: true|Wheel/ };
+    // The rest of a gesture from before the pause, up to its release. It may
+    // move the pointer, but neither press nor scroll.
+    const stale = (prepare, action) => attempt(page, host, action, { prepare, forbidden: /pressed: true|Wheel/ });
+    const clicked = (log) => assert.deepEqual([count(log, 'Left, pressed: true'), count(log, 'Left, pressed: false')], [1, 1], log);
 
     await page.mouse.move(x, y);
     for (const first of ['paused', 'controlling']) {
-      if (first === 'paused') {
-        await pause();
-        await page.mouse.down();
-      } else {
-        const held = await attempt(page, host, async () => { await page.mouse.up(); await page.mouse.down(); });
-        assert.ok(down(held, 'Left'), held);
-        await pause();
-      }
-      await resume();
-      await host('inputs');
-      const stale = await attempt(page, host, async () => {
+      const log = await stale(async () => {
+        if (first === 'paused') {
+          await pause();
+          await page.mouse.down();
+        } else {
+          const held = await attempt(page, host, async () => { await page.mouse.up(); await page.mouse.down(); });
+          assert.ok(down(held, 'Left'), held);
+          await pause();
+        }
+        await resume();
+      }, async () => {
         await page.mouse.move(x, y);
         await page.mouse.move(x + 40, y, { steps: 4 });
-      }, nothing);
-      assert.match(stale, /desktop_x/);
-      await attempt(page, host, () => page.mouse.up(), nothing);
-      const fresh = await attempt(page, host, () => page.mouse.click(x, y));
-      assert.deepEqual([count(fresh, 'Left, pressed: true'), count(fresh, 'Left, pressed: false')], [1, 1], fresh);
+        await page.mouse.up();
+      });
+      assert.match(log, /desktop_x/);
+      clicked(await attempt(page, host, () => page.mouse.click(x, y)));
     }
 
     // Only Chrome lets a test hold a finger down.
@@ -261,29 +262,30 @@ describe(BROWSER, { concurrency: 4 }, () => {
       await page.locator('#touch').selectOption(mode);
       await page.locator('#more').click();
       for (const move of [false, true]) {
-        await pause();
-        await touch('touchStart', [x, y]);
-        await resume();
-        await host('inputs');
-        await attempt(page, host, async () => {
+        await stale(async () => {
+          await pause();
+          await touch('touchStart', [x, y]);
+          await resume();
+        }, async () => {
           if (move) for (const way of [20, 40, 60]) await touch('touchMove', [x + way, y]);
           else await page.waitForTimeout(600);
-        }, nothing);
-        await attempt(page, host, () => touch('touchEnd'), nothing);
-        const fresh = await attempt(page, host, async () => { await touch('touchStart', [x, y]); await touch('touchEnd'); });
-        assert.deepEqual([count(fresh, 'Left, pressed: true'), count(fresh, 'Left, pressed: false')], [1, 1], fresh);
+          await touch('touchEnd');
+        });
+        clicked(await attempt(page, host, async () => { await touch('touchStart', [x, y]); await touch('touchEnd'); }));
         // Not a tap and drag with what follows.
         await page.waitForTimeout(300);
       }
 
       // Two fingers that began to scroll while paused, and go on after it.
-      await pause();
-      await touch('touchStart', ...both(0));
-      for (const way of [20, 40]) await touch('touchMove', ...both(way));
-      await resume();
-      await host('inputs');
-      await attempt(page, host, async () => { for (const way of [60, 80]) await touch('touchMove', ...both(way)); }, nothing);
-      await attempt(page, host, () => touch('touchEnd'), nothing);
+      await stale(async () => {
+        await pause();
+        await touch('touchStart', ...both(0));
+        for (const way of [20, 40]) await touch('touchMove', ...both(way));
+        await resume();
+      }, async () => {
+        for (const way of [60, 80]) await touch('touchMove', ...both(way));
+        await touch('touchEnd');
+      });
 
       // Both fingers of one event arrive one after the other.
       const scrolled = await attempt(page, host, async () => {
@@ -312,17 +314,21 @@ describe(BROWSER, { concurrency: 4 }, () => {
         await page.keyboard.down(key);
         await page.keyboard.down(key);
       };
-      assert.equal(count(await attempt(page, host, twice), `${name}, pressed: true`), 2, 'the key and its repeat');
-      await click('control');
-      await controlling(false);
-      await page.keyboard.down(key);
-      await click('control');
-      await controlling(true);
-      await host('inputs');
       await attempt(page, host, async () => {
         await page.keyboard.down(key);
         await page.keyboard.down(key);
-      }, { forbidden: /pressed: true/ });
+      }, {
+        prepare: async () => {
+          assert.equal(count(await attempt(page, host, twice), `${name}, pressed: true`), 2, 'the key and its repeat');
+          // Still down during the pause and after it.
+          await click('control');
+          await controlling(false);
+          await page.keyboard.down(key);
+          await click('control');
+          await controlling(true);
+        },
+        forbidden: /pressed: true/,
+      });
       assert.ok(await page.locator('#typing').evaluate((node) => node === document.activeElement));
       assert.equal(count(await attempt(page, host, twice), `${name}, pressed: true`), 2, 'a new press and its repeat');
       await page.keyboard.up(key);
@@ -333,7 +339,6 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const typed = await attempt(page, host, async (seen) => {
       await cdp.send('Input.imeSetComposition', { text: 'x', selectionStart: 1, selectionEnd: 1 });
       await cdp.send('Input.imeSetComposition', { text: 'xy', selectionStart: 2, selectionEnd: 2 });
-      await page.waitForTimeout(250);
       assert.equal(await seen(), '', 'nothing is typed while composing');
       await cdp.send('Input.insertText', { text: 'xy' });
     });
@@ -507,6 +512,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     });
     const page = await context.newPage();
     await page.goto(site.url);
+    await acknowledge(page);
     await enter(page, await host('key', line.port));
     await page.locator('#picture.live').waitFor({ timeout: 20_000 });
     await until('control', () => page.locator('#stage.controlling').count());
@@ -519,7 +525,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await page.locator('#stage').focus();
 
     // Input counts when it arrives, however late the picture shows the effect.
-    await holdW(page, host, 1500);
+    await holdW(page, host);
     const asked = await host('keys');
     const seen = new Set();
     for (const end = Date.now() + 7000; Date.now() < end;) {
@@ -565,7 +571,6 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await page.locator('#more').click();
     const taps = await attempt(page, host, async (seen) => {
       await page.touchscreen.tap(stage.x + 100, picture.y - 20);
-      await page.waitForTimeout(250);
       assert.doesNotMatch(await seen(), /MouseButton/, 'a tap in the bar is none');
       await page.touchscreen.tap(picture.x + picture.width / 2, picture.y + picture.height / 2);
     });
