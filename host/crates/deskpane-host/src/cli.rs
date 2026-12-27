@@ -482,7 +482,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                 if on_demand {
                     println!("Desktop on demand: stop-share | forget-share");
                 }
-                println!("Commands: status | ticket | pair | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                println!("Commands: status | ticket | pair | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
             }
 
             let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
@@ -551,6 +551,27 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             identity.formatted_fingerprint()
                                         );
                                     }
+                                    "session-key" => {
+                                        let Some(secret) = runtime.offer_session().await else {
+                                            println!("Remote access is off.");
+                                            continue;
+                                        };
+                                        match iroh.as_ref().and_then(|iroh| iroh.session_key(secret)) {
+                                            Some(key) => println!(
+                                                "Session key, works once, valid {}s: {key}",
+                                                crate::pairing::CODE_TTL.as_secs()
+                                            ),
+                                            None => {
+                                                runtime.withdraw_session_key();
+                                                println!("{}", deskpane_i18n::session_needs_relay());
+                                            }
+                                        }
+                                    }
+                                    "session-end" => {
+                                        runtime.withdraw_session_key();
+                                        runtime.end_session(None).await;
+                                        println!("No browser has access any more.");
+                                    }
                                     "approve" | "deny" => println!("No pending pairing request."),
                                     "displays" => {
                                         #[cfg(target_os = "linux")]
@@ -611,7 +632,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         println!("{}", retired_grant(access, parts[2]).unwrap_or_else(|e| format!("Error: {e}")));
                                     }
                                     _ => {
-                                        println!("Unknown command. Use: status | ticket | pair | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                                        println!("Unknown command. Use: status | ticket | pair | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
                                     }
                                 }
                             }

@@ -141,6 +141,9 @@ fn run(role: &Role) -> Result<()> {
         Role::Generate if admin() && !is_system()? && installed_program()? => {
             ui::review::show(None, true)
         }
+        Role::SessionKey if admin() && !is_system()? && installed_program()? => {
+            crate::local::windows::copy_session_key()
+        }
         Role::DisplayDriver(path) if admin() && installed_program()? => {
             use crate::display_driver::windows as driver;
             // The application turns the code into a message.

@@ -62,6 +62,22 @@ pub struct Snapshot {
     /// Only the Host in the Linux application has this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_sharing: Option<SystemSharing>,
+    /// Over a pipe, only for the requests about it. Earlier readers reject it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary: Option<TemporarySession>,
+}
+
+/// Access for one browser that is not paired.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemporarySession {
+    /// Only in the answer to `OfferSession`, to be copied and never shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// How long the unused key is still valid.
+    pub seconds: u64,
+    /// The browser that used the key, for as long as it may come back.
+    pub visitor: Option<String>,
 }
 
 /// Linux lets nobody see its desktop until the user has allowed it once.
@@ -164,9 +180,13 @@ pub enum DisconnectTarget {
     All,
 }
 
+/// Whether copied text gives access to this computer.
 /// Also guard plain text on systems without a private clipboard format or
 /// when a clipboard manager strips the marker and normalizes line endings.
 pub fn is_pairing_info(text: &str) -> bool {
+    if deskpane_protocol::session_key::is_session_key(text) {
+        return true;
+    }
     let mut lines = text.lines();
     lines.next().is_some_and(|code| {
         code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
@@ -288,6 +308,14 @@ pub enum Request {
     /// Only administrators may see an unspent service code.
     CodeStatus {},
     CancelCode {},
+    /// `PanelStatus` with the temporary session.
+    SessionStatus {},
+    /// Makes a key for one browser session. The answer contains it.
+    OfferSession {},
+    /// Takes back a key that nobody has used.
+    WithdrawKey {},
+    /// Ends the temporary session.
+    EndSession {},
     Pause {},
     Review {
         id: String,
@@ -313,16 +341,21 @@ impl Request {
         match self {
             Self::Clipboard {} => Channel::Clipboard,
             Self::ClipboardImage {} => Channel::ClipboardImage,
-            Self::Status {} | Self::TrayStatus {} | Self::PanelStatus {} => Channel::Status,
+            Self::Status {} | Self::TrayStatus {} | Self::PanelStatus {} | Self::SessionStatus {} => {
+                Channel::Status
+            }
             Self::Disconnect {}
             | Self::DisconnectDesktop { .. }
             | Self::Review { .. }
             | Self::CancelCode {}
+            | Self::WithdrawKey {}
+            | Self::EndSession {}
             | Self::Pause {}
             | Self::Deny { .. }
             | Self::Revoke { .. } => Channel::Operator,
             // Whatever opens this computer to others.
             Self::Generate {}
+            | Self::OfferSession {}
             | Self::CodeStatus {}
             | Self::Approve { .. }
             | Self::Resume {}

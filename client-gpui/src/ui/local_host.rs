@@ -360,7 +360,11 @@ impl LocalHostPanel {
         // Ending a session must work even while a UAC prompt is open.
         let urgent = matches!(&action, Action::Disconnect(_) | Action::TurnOff)
             || matches!(&action, Action::Request(make, id)
-            if matches!(make(id.clone()), Request::Disconnect {} | Request::CancelCode {} | Request::Deny { .. }));
+            if matches!(make(id.clone()), Request::Disconnect {}
+                | Request::CancelCode {}
+                | Request::WithdrawKey {}
+                | Request::EndSession {}
+                | Request::Deny { .. }));
         if self.busy && !urgent {
             return;
         }
@@ -411,14 +415,52 @@ impl LocalHostPanel {
             .on_click(cx.listener(move |this, _, _, cx| click(this, cx)))
     }
 
+    /// Keeps the text out of the clipboard history where the system can.
+    fn copy_private(text: &str) -> Result<(), ()> {
+        #[cfg(windows)]
+        if !crate::platform::local_host::mock() {
+            return deskpane_host::desktop::windows::copy_pairing_text(text).map_err(|_| ());
+        }
+        NativeBridge::local_clipboard_write_string(text).then_some(()).ok_or(())
+    }
+
+    /// The key goes from the Host to the clipboard. No window ever shows it.
+    fn share_session(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.busy, true) {
+            return;
+        }
+        self.error = None;
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let offering = control.clone();
+            let offered = cx.background_spawn(async move { offering.offer_session() }).await;
+            let copied = offered.map(|key| key.is_none_or(|key| Self::copy_private(&key).is_ok()));
+            let failed = matches!(copied, Ok(false));
+            let status = cx
+                .background_spawn(async move {
+                    if failed {
+                        let _ = control.request(Request::WithdrawKey {});
+                    }
+                    control.status()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                const CANCELLED: i32 = 1223;
+                this.error = match copied {
+                    Ok(true) => None,
+                    Ok(false) => Some(tr::copy_failed().into()),
+                    Err(e) => (e.raw_os_error() != Some(CANCELLED)).then(|| e.to_string()),
+                };
+                this.apply(status, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn copy_pairing(&mut self, cx: &mut Context<Self>) {
-        let result = self.snapshot().copy_pairing_info(|text| {
-            #[cfg(windows)]
-            if !crate::platform::local_host::mock() {
-                return deskpane_host::desktop::windows::copy_pairing_text(&text).map_err(|_| ());
-            }
-            NativeBridge::local_clipboard_write_string(&text).then_some(()).ok_or(())
-        });
+        let result = self.snapshot().copy_pairing_info(|text| Self::copy_private(&text));
         self.error = result.err().map(String::from);
         cx.notify();
     }
@@ -524,6 +566,7 @@ impl LocalHostPanel {
                                 .as_ref()
                                 .map(|sharing| self.render_system_sharing(&s, sharing, cx)),
                         )
+                        .children(self.render_session(&s, cx))
                         .child(self.render_pairing(&s, cx))
                     })
                     .when(
@@ -806,6 +849,43 @@ impl LocalHostPanel {
                         })))
                 })
             }))
+    }
+
+    /// `None` with a service of an earlier version.
+    fn render_session(&self, s: &Snapshot, cx: &mut Context<Self>) -> Option<Div> {
+        let session = s.temporary.as_ref()?;
+        let waiting = session.seconds > 0;
+        let create = if waiting { tr::session_create_again() } else { tr::session_create() };
+        Some(
+            card(tr::session_title())
+                .child(muted(tr::session_detail()))
+                .children(session.visitor.as_ref().map(|name| muted(tr::session_open(name))))
+                .child(muted(if waiting {
+                    tr::session_ready(session.seconds / 60, session.seconds % 60)
+                } else {
+                    tr::session_secret().into()
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            self.button("local-session", create, cx, Self::share_session)
+                                .disabled(!s.enabled || self.busy),
+                        )
+                        .when(waiting, |row| {
+                            row.child(self.button("local-session-withdraw", tr::session_revoke_key(), cx, |this, cx| {
+                                this.run(Action::plain(|_| Request::WithdrawKey {}), cx)
+                            }))
+                        })
+                        .when(session.visitor.is_some(), |row| {
+                            row.child(self.button("local-session-end", tr::session_end(), cx, |this, cx| {
+                                this.run(Action::plain(|_| Request::EndSession {}), cx)
+                            }))
+                        }),
+                ),
+        )
     }
 
     fn render_pairing(&self, s: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement {

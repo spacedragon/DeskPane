@@ -522,6 +522,7 @@ async fn end_to_end_tls13_pair_connect_and_control_against_real_deskpane_host() 
         control_enabled: true,
         selected_display_id: Some("DISPLAY1".into()),
         paired_clients: vec![],
+        temporary: vec![],
     };
     let desktop = Arc::new(MockDesktopBackend::default());
     store.save_state(&state).unwrap();
@@ -678,6 +679,7 @@ async fn end_to_end_session_lifecycle_binds_tls_host_link_to_desktop_session() {
         control_enabled: true,
         selected_display_id: Some("DISPLAY1".into()),
         paired_clients: vec![],
+        temporary: vec![],
     };
     let desktop = Arc::new(MockDesktopBackend::default());
     store.save_state(&state).unwrap();

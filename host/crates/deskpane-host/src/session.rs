@@ -19,6 +19,7 @@ use crate::config::{now_unix_secs, HostState, HostStore, PairedClient};
 use crate::desktop::{text_samples::{TextQueue, TextSamples}, DesktopBackend};
 use crate::input_state::InputStateTracker;
 use crate::pairing::Decision;
+use deskpane_protocol::session_key::Secret;
 use crate::pairing::{constant_time_eq, generate_auth_token, PairingCodes, PendingPairingApproval};
 use crate::policy::{Credential, Withdrawal};
 use crate::video_stream::{default_video_stream_provider, ActiveVideoStream, VideoStreamProvider};
@@ -744,6 +745,7 @@ pub struct HostRuntime {
     pub(crate) saves: crate::policy::Saves,
     pub desktop: Arc<dyn DesktopBackend>,
     pub(crate) pairing_codes: std::sync::Mutex<PairingCodes>,
+    pub(crate) temporary: std::sync::Mutex<crate::temporary::Temporary>,
     pub(crate) last_pair: tokio::sync::watch::Sender<Option<(Instant, String)>>,
     /// Legacy unattended mode disables nearby prompts. Codes never use them.
     pub auto_approve_pairing: bool,
@@ -813,6 +815,7 @@ impl HostRuntime {
             saves: Default::default(),
             desktop,
             pairing_codes: Default::default(),
+            temporary: Default::default(),
             last_pair: tokio::sync::watch::channel(None).0,
             lan_prompts: Default::default(),
             lan_slot: tokio::sync::Semaphore::new(1),
@@ -1018,7 +1021,10 @@ impl HostRuntime {
         let Ok(mut saved) = self.store.read_state() else { return false };
         let Ok(mut state) = self.state.try_lock() else {return false};
         state.control_enabled && saved.control_enabled
-            && paired(&mut state, hello).is_some() && paired(&mut saved, hello).is_some()
+            && paired(&mut state, hello).is_some()
+            // Temporary sessions are never in the file.
+            && (paired(&mut saved, hello).is_some()
+                || state.temporary.iter().any(|c| c.client_id == hello.client_id))
     }
 
     /// Checked when a terminal opens or resumes and again whenever pairing,
@@ -1247,12 +1253,13 @@ impl HostRuntime {
     }
 }
 
-/// Whether the credential of this connection is still the paired one.
+/// Whether the credential of this connection is still the paired one, or that
+/// of the temporary session.
 pub(crate) fn paired<'a>(
     state: &'a mut HostState,
     hello: &deskpane_protocol::Hello,
 ) -> Option<&'a mut PairedClient> {
-    state.paired_clients.iter_mut().find(|c| {
+    state.paired_clients.iter_mut().chain(&mut state.temporary).find(|c| {
         c.client_id == hello.client_id
             && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes())
     })
@@ -1369,6 +1376,27 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
 
     match first_msg.body {
         MessageBody::PairRequest(req) => {
+            // Only iroh proves who redeems the key.
+            let secret = peer.and_then(|_| Secret::from_redeem_code(&req.pairing_code));
+            if let Some(secret) = secret {
+                let answer = runtime.redeem_session(&req.client_id, &req.client_name, &secret).await;
+                let answer = match answer {
+                    Ok(answer) => answer,
+                    Err(reason) => {
+                        let state = runtime.state.lock().await;
+                        deskpane_protocol::PairResponse {
+                            approved: false,
+                            host_id: state.host_id.clone(),
+                            host_name: state.host_name.clone(),
+                            auth_token: None,
+                            reason: Some(reason.into()),
+                        }
+                    }
+                };
+                let answer = WireMessage::v1(MessageBody::PairResponse(answer));
+                let _ = write_message(&mut stream, &answer).await;
+                return;
+            }
             complete_pairing(
                 &mut stream,
                 &runtime,

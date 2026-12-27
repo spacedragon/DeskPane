@@ -513,6 +513,13 @@ pub async fn read_media_uni_frame(
     Ok((header, payload))
 }
 
+/// Whether the visitor closed the connection to end a temporary session.
+pub fn ended_session(conn: &Connection) -> bool {
+    let code = VarInt::from_u32(deskpane_protocol::session_key::END_CODE);
+    matches!(conn.close_reason(),
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) if close.error_code == code)
+}
+
 pub fn device_id(id: EndpointId) -> String {
     format!("{PREFIX}{id}")
 }

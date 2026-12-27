@@ -182,6 +182,13 @@ impl LocalHostControl {
                 upgrade
                     .then(|| self.direct(owner, Request::Status {}).ok())
                     .flatten()
+            }).map(|mut snapshot| {
+                // An older service rejects the question.
+                if matches!(owner, HostOwner::Service(_)) && !upgrade {
+                    let session = self.direct(owner, Request::SessionStatus {});
+                    snapshot.temporary = session.ok().and_then(|s| s.temporary);
+                }
+                snapshot
             })
         })
         .flatten();
@@ -238,6 +245,21 @@ impl LocalHostControl {
         match route(owner, &request) {
             Route::Direct => self.direct(owner, request).map(drop),
             Route::Elevate(role) => elevate(&role),
+            Route::Refuse => Err(io::Error::other(tr::local_host_not_running())),
+        }
+    }
+
+    /// Makes a key for one browser session. Returns it for the clipboard, or
+    /// `None` if the UAC helper has already copied it.
+    pub fn offer_session(&self) -> io::Result<Option<String>> {
+        let owner = self.owner();
+        match route(owner, &Request::OfferSession {}) {
+            Route::Direct => {
+                let answer = self.direct(owner, Request::OfferSession {})?;
+                let key = answer.temporary.and_then(|t| t.key);
+                key.map(Some).ok_or_else(|| io::ErrorKind::Unsupported.into())
+            }
+            Route::Elevate(role) => elevate(&role).map(|()| None),
             Route::Refuse => Err(io::Error::other(tr::local_host_not_running())),
         }
     }
