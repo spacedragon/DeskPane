@@ -61,6 +61,8 @@ export class Sound {
 
   set muted(muted) {
     this.#muted = muted;
+    // The Host counts from the start again.
+    this.#last = null;
     this.#node?.port.postMessage(null);
   }
 
@@ -94,7 +96,8 @@ export class Sound {
       return plane;
     });
     sound.close();
-    this.#node?.port.postMessage(planes, planes.map((plane) => plane.buffer));
+    // The decoder still held this when the sound was turned off.
+    if (!this.#muted) this.#node?.port.postMessage(planes, planes.map((plane) => plane.buffer));
   }
 
   /** Between two connections. The permission to play stays. */

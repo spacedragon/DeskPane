@@ -44,6 +44,8 @@ struct Stage {
     tone: Vec<Vec<u8>>,
     /// The desktop does not change, so no frames are sent.
     still: AtomicBool,
+    /// Whether anyone asked for the tone and has not stopped it.
+    sounding: AtomicBool,
     /// Counts up with every simulated switch of the input desktop.
     desktop: AtomicU32,
     corrupt: AtomicBool,
@@ -195,6 +197,7 @@ impl AudioStreamProvider for Scene {
                 bitrate_bps: 128_000,
                 device_name: "Synthetic tone".into(),
             };
+            stage.sounding.store(true, SeqCst);
             let mut open = events.send(started).await.is_ok();
             let mut tick = tokio::time::interval(Duration::from_millis(5));
             for payload in stage.tone.iter().cycle() {
@@ -214,6 +217,7 @@ impl AudioStreamProvider for Scene {
                 };
                 open = events.send(AudioPipelineEvent::Frame(frame)).await.is_ok();
             }
+            stage.sounding.store(false, SeqCst);
         });
         Ok(Box::new(handle))
     }
@@ -341,6 +345,7 @@ async fn run() {
             "saved" => json!(std::fs::read_to_string(dir.path().join("host_state.json")).unwrap()),
             "control" => json!(runtime.set_control_enabled(argument == "on").await.is_ok()),
             "active" => json!(*runtime.active_session_client_id.lock().await),
+            "sounding" => json!(stage.sounding.load(SeqCst)),
             "still" => {
                 stage.still.store(argument == "on", SeqCst);
                 Value::Null

@@ -107,6 +107,7 @@ export class Viewer {
       picture: this.picture,
       input: this.input,
       sound: this.sound,
+      listening: !this.#settings.muted,
       codecs: this.codecs,
       control: this.#settings.control,
       policy: this.#policy(),
@@ -485,6 +486,7 @@ export class Viewer {
     $('sound').onclick = () => {
       store({ muted: !settings.muted });
       this.sound.muted = settings.muted;
+      if (this.#desktop) this.#desktop.listening = !settings.muted;
       if (!settings.muted) this.sound.unlock().catch(() => {});
     };
     $('full').onclick = () => (this.#fullscreen ? this.#exitFullscreen() : this.#enterFullscreen());

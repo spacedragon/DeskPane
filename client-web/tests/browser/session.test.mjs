@@ -176,18 +176,35 @@ describe(BROWSER, { concurrency: 4 }, () => {
   });
 
   it('sound is decoded and played', async (t) => {
-    const { page } = await connected(t);
+    const { host, page } = await connected(t);
     assert.ok(await page.locator('#sound').isEnabled());
     await page.locator('#more').click();
     await until('buffered sound', async () => /Sound buffer\s+[1-9]\d* ms/.test(await page.locator('#stats').innerText()));
     await page.locator('#more').click();
     await page.locator('#sound').click();
     assert.equal(await page.locator('#sound').getAttribute('aria-label'), 'Muted. Turn sound on');
+    await until('the Host stops its sound', async () => !(await host('sounding')));
+    // The choice stays, so a muted page does not even ask for sound.
+    await page.locator('#leave').click();
+    await connect(page, await host('key'));
+    await moves(page);
+    assert.equal(await host('sounding'), false);
+    await page.locator('#sound').click();
+    await until('the Host sends sound again', () => host('sounding'));
+    await page.locator('#more').click();
+    const buffered = (ms) => until(`${ms} ms buffered`, async () => new RegExp(`Sound buffer\\s+${ms} ms`).test(await page.locator('#stats').innerText()));
+    await buffered('[1-9]\\d*');
+    await page.locator('#sound').click();
+    await buffered(0);
+    await until('the Host stops again', async () => !(await host('sounding')));
+    await page.locator('#sound').click();
+    await buffered('[1-9]\\d*');
   });
 
   it('says that a Host shares no sound', async (t) => {
-    const { page } = await connected(t, { host: { codecs: ['h264', 'silent'] } });
+    const { host, page } = await connected(t, { host: { codecs: ['h264', 'silent'] } });
     assert.ok(await page.locator('#sound').isDisabled());
+    assert.equal(await host('sounding'), false);
     assert.equal(await page.locator('#sound').getAttribute('aria-label'), 'The Host does not share its sound');
     await page.locator('#more').click();
     await until('the reason', async () => /Sound\s+The Host does not share/.test(await page.locator('#stats').innerText()));

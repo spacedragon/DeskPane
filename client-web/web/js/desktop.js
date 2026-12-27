@@ -22,19 +22,21 @@ export class Desktop {
   #wanted;
   #visible = true;
   #streaming = null;
+  #listening;
   #ended = false;
   #error = null;
 
   /**
    * @param link from `transport.js`
-   * @param options `{picture, input, sound, codecs, control, policy, on, now}`.
+   * @param options `{picture, input, sound, listening, codecs, control, policy, on, now}`.
    *   `on` has `change()` and `ended({error, lost})`.
    */
-  constructor(link, { picture, input, sound, codecs, control, policy, on, now = () => performance.now() }) {
+  constructor(link, { picture, input, sound, listening = true, codecs, control, policy, on, now = () => performance.now() }) {
     this.#link = link;
     this.#picture = picture;
     this.#input = input;
     this.#sound = sound;
+    this.#listening = listening;
     this.#on = on;
     this.#now = now;
     this.#wanted = control;
@@ -64,7 +66,7 @@ export class Desktop {
     this.#timer = setInterval(() => this.tick(), 100);
     this.#announce(false);
     this.#watch();
-    if (this.#sound?.format && this.capabilities.audio_stream) this.#link.send('start_audio_stream', { stream_id: AUDIO_STREAM });
+    if (this.#listening) this.#listen('start_audio_stream');
   }
 
   #send(type, payload) {
@@ -279,6 +281,17 @@ export class Desktop {
     const pending = this.#shown !== this.#acked;
     const still = this.#health?.latest === this.#shown.seq && this.#health.epoch === this.#shown.epoch;
     if (now - this.#ackedAt >= (pending ? 100 : 400) && (pending || still)) this.#ack();
+  }
+
+  #listen(type) {
+    if (this.#sound?.format && this.capabilities.audio_stream) this.#send(type, { stream_id: AUDIO_STREAM });
+  }
+
+  /** The Host captures and sends its sound only while someone wants to hear it. */
+  set listening(listening) {
+    if (listening === this.#listening) return;
+    this.#listening = listening;
+    this.#listen(listening ? 'start_audio_stream' : 'stop_audio_stream');
   }
 
   /** Whether the Host sends sound: `off` if it does not share any, `failed` or `on`. */
