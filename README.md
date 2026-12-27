@@ -10,7 +10,7 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - [Glossary](CONTEXT.md) and architecture decisions — [graphical input control](docs/adr/0001-concurrent-host-sessions.md), [one connection per session](docs/adr/0002-connection-per-session.md)
 - [Windows unified client](docs/windows-client.md) — One application controls other devices and manages control of this computer: run modes, privilege boundaries, building and verification
 - [Releasing](docs/releasing.md) — Cut a release candidate or a final release
-- [Browser client](docs/web-client.md) — Preview: open a paired Host in Chrome, Edge, Safari or Firefox on a computer or phone, from static files
+- [Browser client](docs/web-client.md) — Preview: open a Host in Chrome, Edge, Safari or Firefox on a computer or phone with one session key, from static files
 - [What pairing allows](docs/pairing.md) — A paired device can view and control the computer, including its files and terminal
 - [Independent terminal](docs/terminal.md) — Open the command line of a paired Windows computer from the Mac: usage, reconnecting and security boundaries
 - `protocol/` — Versioned v1 wire protocol specification (`schema.md`) and shared cross-language golden test vectors (`test-vectors/v1-messages.json`)

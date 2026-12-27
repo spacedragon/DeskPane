@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, describe, it } from 'node:test';
-import { barcode, BROWSER, connect, launch, pair, serve, startHost, until, watch } from './fixture.mjs';
+import { barcode, BROWSER, connect, enter, launch, serve, slowLine, startHost, until, watch } from './fixture.mjs';
 
 const browser = await launch();
 after(() => browser.close());
@@ -8,10 +8,10 @@ after(() => browser.close());
 await (await startHost()).stop();
 
 /** One test Host, one page and a fresh browser profile. */
-async function setup(t, { host: options, context: contextOptions } = {}) {
+async function setup(t, { host: options, context: contextOptions, from = browser } = {}) {
   const host = await startHost(options);
   const site = await serve(host.relay);
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US', ...contextOptions });
+  const context = await from.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US', ...contextOptions });
   const page = await context.newPage();
   page.setDefaultTimeout(12_000);
   const seen = watch(page);
@@ -24,51 +24,43 @@ async function setup(t, { host: options, context: contextOptions } = {}) {
   return { host, site, context, page, seen };
 }
 
-async function paired(t, options) {
-  const all = await setup(t, options);
-  await pair(all.page, all.host);
-  await all.page.locator('#pair-status.good').waitFor();
-  return all;
-}
-
 async function connected(t, options) {
-  const all = await paired(t, options);
-  await connect(all.page);
+  const all = await setup(t, options);
+  await connect(all.page, await all.host('key'));
   await until('control', () => all.page.evaluate(() => document.getElementById('stage').classList.contains('controlling')));
   return all;
 }
 
+const moves = async (page) => {
+  const before = await barcode(page);
+  await until('the picture moves', async () => (await barcode(page)) !== before);
+};
 const cover = (page) => page.locator('#cover').innerText();
 
 // Every test has its own Host, relay and browser profile.
 describe(BROWSER, { concurrency: 4 }, () => {
-  it('pairs, shows the picture and keeps credentials to itself', async (t) => {
+  it('one pasted key shows the picture and is kept nowhere', async (t) => {
     const { host, page, seen, site } = await setup(t);
-    const code = await host('pair');
-    await pair(page, host, { code });
-    await page.locator('#pair-status.good').waitFor();
-    const id = await page.inputValue('#device-id');
-    assert.match(id, /^iroh:[0-9a-f]{64}$/);
-    assert.deepEqual((await host('devices')).map(([device]) => device), [id]);
-    assert.equal(await page.inputValue('#ticket') + await page.inputValue('#code'), '');
-
-    await connect(page);
-    const first = await barcode(page);
-    await until('the picture moves', async () => (await barcode(page)) !== first);
+    const key = await host('key');
+    await page.locator('#home').waitFor();
+    assert.equal(await page.locator('#home input').count(), 1, 'nothing else to fill in');
+    await page.fill('#key', key);
+    assert.equal(await page.locator('#key').evaluate((node) => getComputedStyle(node).webkitTextSecurity), 'disc');
+    await page.keyboard.press('Enter');
+    await page.locator('#picture.live').waitFor();
+    await moves(page);
     assert.ok((await barcode(page)) < 240, 'the bar code is a number that the Host sent');
+    const [[id, name]] = await host('sessions');
+    assert.match(id, /^iroh:[0-9a-f]{64}$/);
+    assert.match(name, / · /);
 
-    const secrets = await page.evaluate(async () => {
-      const db = await new Promise((resolve) => { indexedDB.open('deskpane').onsuccess = (e) => resolve(e.target.result); });
-      const get = (key) => new Promise((resolve) => { db.transaction('entries').objectStore('entries').get(key).onsuccess = (e) => resolve(e.target.result); });
-      const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
-      const found = [(await get('hosts'))[0].token, hex(await get('key'))];
-      db.close();
-      return found;
-    });
-    assert.ok(secrets.every((s) => s.length >= 32));
-    const text = seen.join('\n') + site.requests.join('\n');
-    for (const secret of [code, host.ticket, ...secrets]) assert.ok(!text.includes(secret));
-    assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length + document.cookie.length), 0);
+    assert.deepEqual(JSON.parse(await host('saved')).paired_clients, []);
+    const kept = await page.evaluate(async () => [
+      JSON.stringify({ ...localStorage, ...sessionStorage }), document.cookie, location.href, document.documentElement.outerHTML,
+      JSON.stringify(await indexedDB.databases?.() ?? []), document.getElementById('key').value,
+    ].join('\n'));
+    const text = seen.join('\n') + site.requests.join('\n') + kept + (await host('saved'));
+    for (const secret of [key, key.slice(-26), id, id.slice(5)]) assert.ok(!text.includes(secret));
     for (const line of seen.filter((l) => /^(request|socket) /.test(l))) {
       // Besides the page itself only the relay of the Host is contacted.
       const relay = [`socket ws://${host.relay}/relay`, `request http://${host.relay}/ping`];
@@ -77,21 +69,62 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.deepEqual(seen.filter((l) => l.startsWith('error ')), []);
   });
 
-  it('explains a wrong code and unusable pairing info', async (t) => {
-    const { host, page } = await setup(t);
-    const right = await host('pair');
-    const wrong = right === '123456' ? '654321' : '123456';
-    await pair(page, host, { code: wrong });
-    await page.locator('#pair-status.bad').waitFor();
-    assert.match(await page.locator('#pair-status').textContent(), /wrong or has expired/);
-    await page.selectOption('#language', 'zh-Hans');
+  it('explains unusable, withdrawn, replaced and used keys', async (t) => {
+    const { host, page, site } = await setup(t);
+    await page.locator('#home').waitFor();
+    const key = await host('key');
+    const problem = () => page.locator('#key-status').textContent();
     for (const [text, reason] of [
-      ['192.168.1.5:39400', /IP 地址/], ['endpointabc', /不是完整的配对信息/],
+      ['hello', /not a complete session key/], [key.slice(0, -1), /not a complete session key/],
+      ['endpointabc', /for pairing the DeskPane app/], [`123456 192.168.1.5:39400`, /for pairing the DeskPane app/],
     ]) {
-      await page.fill('#ticket', text);
-      assert.match(await page.locator('#pair-status').textContent(), reason);
+      await page.fill('#key', text);
+      assert.match(await problem(), reason);
     }
-    assert.equal((await host('devices')).length, 0);
+    await page.selectOption('#language', 'zh-Hans');
+    assert.match(await problem(), /用于配对 DeskPane 应用/);
+    await page.selectOption('#language', 'en');
+    await page.fill('#key', '');
+    await page.click('#go');
+    assert.match(await problem(), /Paste the session key first/);
+
+    const refused = async (text) => {
+      await enter(page, text);
+      await until('the reason', async () => /was used, withdrawn or has expired/.test(await cover(page)));
+      assert.equal(await page.getByRole('button', { name: 'Try again' }).count(), 0);
+      await page.getByRole('button', { name: 'Enter a new key' }).click();
+    };
+    const newer = await host('key');
+    await refused(key);
+    await host('withdraw');
+    await refused(newer);
+    const used = await host('key');
+    await connect(page, used);
+    const other = await (await browser.newContext({ locale: 'en-US' })).newPage();
+    t.after(() => other.context().close());
+    await other.goto(site.url);
+    await enter(other, used);
+    await until('the reason', async () => /was used, withdrawn or has expired/.test(await cover(other)));
+    await moves(page);
+  });
+
+  it('of several browsers with the same key only one gets in', async (t) => {
+    const { host, site, page } = await setup(t);
+    const key = await host('key');
+    const pages = [page];
+    for (let i = 0; i < 2; i++) {
+      const context = await browser.newContext({ locale: 'en-US' });
+      t.after(() => context.close());
+      pages.push(await context.newPage());
+      await pages.at(-1).goto(site.url);
+    }
+    await Promise.all(pages.map((p) => enter(p, key)));
+    const outcomes = await Promise.all(pages.map((p) => until('an outcome', async () => {
+      if (await p.locator('#picture.live').count()) return 'in';
+      return /was used/.test(await cover(p)) && 'out';
+    }, 12_000)));
+    assert.deepEqual(outcomes.sort(), ['in', 'out', 'out']);
+    assert.equal((await host('sessions')).length, 1);
   });
 
   it('keyboard, mouse and wheel reach the Host, and nothing sticks', async (t) => {
@@ -130,7 +163,8 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await until('the Host is free', async () => (await host('active')) === null, 1500);
     assert.ok(await page.locator('#home').isVisible());
     await page.keyboard.up('KeyW');
-    await connect(page);
+    await until('the session is forgotten', async () => (await host('sessions')).length === 0, 1500);
+    await connect(page, await host('key'));
   });
 
   it('closing the page releases a held key', async (t) => {
@@ -181,8 +215,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await page.selectOption('#display', { index: 1 });
     await until('the second display', async () => (await host('starts')).at(-1).target.display_id === 'DISPLAY2');
     await page.locator('#more').click();
-    const before = await barcode(page);
-    await until('the picture moves', async () => (await barcode(page)) !== before);
+    await moves(page);
     await host('inputs');
     await until('input goes to it', async () => {
       const box = await page.locator('#picture').boundingBox();
@@ -192,80 +225,86 @@ describe(BROWSER, { concurrency: 4 }, () => {
     });
   });
 
-  it('revoking ends the session and leads to a new pairing', async (t) => {
+  it('the Host can end the session for good', async (t) => {
     const { host, page } = await connected(t);
-    const [[id]] = await host('devices');
-    await host('revoke', id);
-    await until('the reason', async () => (await cover(page)).includes('The Host unpaired this device'));
-    await page.getByRole('button', { name: 'Remove and pair again' }).click();
-    await until('the Host is gone', async () => (await page.locator('#hosts li').count()) === 0);
-    await pair(page, host);
-    await page.locator('#pair-status.good').waitFor();
-    await connect(page);
+    await page.keyboard.down('KeyW');
+    await until('W is held', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
+    await host('end');
+    await until('the reason', async () => (await cover(page)).includes('was used, withdrawn or has expired'));
+    await until('W is released', async () => (await host('inputs')).join().includes('KeyW, pressed: false'));
+    await page.keyboard.up('KeyW');
+    await page.getByRole('button', { name: 'Enter a new key' }).click();
+    await connect(page, await host('key'));
   });
 
-  it('a busy Host is named and does not lose its viewer', async (t) => {
+  it('a new key moves the session to another page, also after a reload', async (t) => {
     const { host, page, site } = await connected(t);
-    const other = await browser.newContext({ locale: 'en-US' });
-    t.after(() => other.close());
-    const second = await other.newPage();
-    await second.goto(site.url);
-    await pair(second, host);
-    await second.locator('#pair-status.good').waitFor();
-    await second.locator('#hosts .primary').click();
-    await until('the reason', async () => /Try again/.test(await cover(second)), 20_000);
-    assert.match(await cover(second), /Another device/);
-    const before = await barcode(page);
-    await until('the first picture moves', async () => (await barcode(page)) !== before);
-  });
-
-  it('reloading the page connects again without pairing', async (t) => {
-    const { page, host } = await connected(t);
-    await page.reload();
-    await connect(page);
-    assert.equal((await host('devices')).length, 1);
+    const other = await (await browser.newContext({ locale: 'en-US' })).newPage();
+    t.after(() => other.context().close());
+    await other.goto(site.url);
+    await connect(other, await host('key'));
+    await until('the first page is told', async () => (await cover(page)).includes('was used, withdrawn or has expired'));
+    await moves(other);
+    await other.reload();
+    await other.locator('#home').waitFor();
+    assert.equal(await other.inputValue('#key'), '');
+    await connect(other, await host('key'));
+    assert.equal((await host('sessions')).length, 1);
   });
 
   it('a session comes back by itself after the network was gone', async (t) => {
-    const { page, context } = await connected(t);
+    // Chrome also disturbs the other pages of a browser that has one offline.
+    const own = await launch();
+    t.after(() => own.close());
+    const { host, page, context } = await connected(t, { from: own });
     await context.setOffline(true);
     const cut = await until('the loss is noticed', async () => (await cover(page).catch(() => '')).includes('Reconnecting'), 9000)
       .catch(() => false);
     await context.setOffline(false);
     if (!cut) return t.skip(`${BROWSER} keeps open sockets while offline`);
     await until('the picture is back', async () => page.locator('#cover').isHidden(), 20_000);
-    const before = await barcode(page);
-    await until('the picture moves', async () => (await barcode(page)) !== before);
+    assert.equal((await host('sessions')).length, 1);
+    await moves(page);
   });
 
-  it('clearing the identity forgets the Hosts and makes a new device', async (t) => {
-    const { host, page } = await paired(t);
-    const old = await page.inputValue('#device-id');
-    await page.locator('#clear').click();
-    assert.ok((await page.locator('#confirm').innerText()).includes(old), 'names the device to remove on the Host');
-    await page.locator('#confirm-no').click();
-    assert.equal(await page.locator('#hosts li').count(), 1);
-    await page.locator('#clear').click();
-    await page.locator('#confirm-yes').click();
-    await until('the list is empty', async () => (await page.locator('#hosts li').count()) === 0);
-    assert.notEqual(await page.inputValue('#device-id'), old);
-    await page.reload();
-    await page.locator('#home').waitFor();
-    assert.notEqual(await page.inputValue('#device-id'), old);
-    assert.equal(await page.locator('#hosts li').count(), 0);
-    assert.deepEqual((await host('devices')).map(([id]) => id), [old], 'only the Host itself can withdraw access');
-  });
+  it('a slow line delays the picture but neither breaks it nor drops input', async (t) => {
+    const host = await startHost();
+    const line = await slowLine(host.relay, 300);
+    const site = await serve(line.relay);
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US' });
+    t.after(async () => {
+      await context.close();
+      site.stop();
+      line.stop();
+      await host.stop();
+    });
+    const page = await context.newPage();
+    await page.goto(site.url);
+    await enter(page, await host('key', line.port));
+    await page.locator('#picture.live').waitFor({ timeout: 20_000 });
+    await until('control', () => page.locator('#stage.controlling').count());
+    const stats = async () => {
+      await page.waitForTimeout(1100);
+      return page.locator('#stats').innerText();
+    };
+    await page.locator('#more').click();
+    assert.ok(Number(/Round trip\s+(\d+) ms/.exec(await stats())[1]) > 500);
+    await page.locator('#stage').focus();
 
-  it('only one tab uses the identity at a time', async (t) => {
-    const { context, page, site } = await connected(t);
-    const second = await context.newPage();
-    await second.goto(site.url);
-    await until('the hint', async () => (await second.locator('#notice').innerText()).includes('another tab'));
-    await second.locator('#notice-go').click();
-    await second.locator('#home').waitFor();
-    await until('the first tab stops', async () => (await page.locator('#notice').innerText()).includes('another tab'));
-    await second.locator('#hosts .primary').click();
-    await second.locator('#picture.live').waitFor({ timeout: 20_000 });
+    // Input counts when it arrives, however late the picture shows the effect.
+    await page.keyboard.down('KeyW');
+    await until('W is held', async () => (await host('inputs')).join().includes('KeyW, pressed: true'), 3000);
+    const asked = await host('keys');
+    const seen = new Set();
+    for (const end = Date.now() + 7000; Date.now() < end;) {
+      seen.add(await barcode(page));
+      await page.waitForTimeout(15);
+    }
+    assert.equal(await host('keys'), asked, 'late pictures are not taken for lost ones');
+    assert.ok(seen.size > 60, `${seen.size} pictures`);
+    assert.deepEqual(await host('inputs'), [], 'the key stays down all the time');
+    await page.keyboard.up('KeyW');
+    await until('W is released', async () => (await host('inputs')).join().includes('KeyW, pressed: false'), 3000);
   });
 
   it('a phone can point, type and scroll', async (t) => {

@@ -38,9 +38,9 @@ export async function startHost({ size = '1280x720', codecs = ['h264'] } = {}) {
     if (done) throw new Error('the test Host ended');
     return JSON.parse(value);
   };
-  const { ticket } = await next();
+  await next();
   let queue = Promise.resolve();
-  /** Sends one command, for example `host('revoke', id)`. */
+  /** Sends one command, for example `host('key')`. */
   const host = (command, argument = '') => {
     const reply = queue.then(async () => {
       child.stdin.write(`${command} ${argument}`.trim() + '\n');
@@ -50,7 +50,6 @@ export async function startHost({ size = '1280x720', codecs = ['h264'] } = {}) {
     return reply;
   };
   return Object.assign(host, {
-    ticket,
     relay: `127.0.0.1:${port}`,
     size: size.split('x').map(Number),
     async stop() {
@@ -63,6 +62,25 @@ export async function startHost({ size = '1280x720', codecs = ['h264'] } = {}) {
       clearTimeout(timer);
     },
   });
+}
+
+/** Passes everything on to the relay, each way later by `ms`. */
+export async function slowLine(relay, ms) {
+  const [host, port] = relay.split(':');
+  const sockets = new Set();
+  const server = net.createServer((near) => {
+    const far = net.connect(Number(port), host);
+    for (const [from, to] of [[near, far], [far, near]]) {
+      sockets.add(from);
+      from.setNoDelay(true);
+      from.on('data', (data) => setTimeout(() => to.writable && to.write(data), ms));
+      from.on('error', () => {});
+      from.on('close', () => setTimeout(() => to.destroy(), ms));
+    }
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port: entry } = server.address();
+  return { port: entry, relay: `${host}:${entry}`, stop() { for (const s of sockets) s.destroy(); server.close(); } };
 }
 
 const TYPES = {
@@ -113,17 +131,16 @@ export function watch(page) {
   return seen;
 }
 
-export async function pair(page, host, { code, language = 'en' } = {}) {
-  await page.locator('#home').waitFor();
-  await page.selectOption('#language', language);
-  await page.fill('#ticket', host.ticket);
-  await page.fill('#code', code ?? await host('pair'));
-  await page.click('#pair-go');
+/** Pastes a session key and waits for the picture. */
+export async function connect(page, key) {
+  await enter(page, key);
+  await page.locator('#picture.live').waitFor();
 }
 
-export async function connect(page, index = 0) {
-  await page.locator('#hosts .primary').nth(index).click();
-  await page.locator('#picture.live').waitFor();
+export async function enter(page, key) {
+  await page.locator('#home').waitFor();
+  await page.fill('#key', key);
+  await page.click('#go');
 }
 
 /** The number in the bar code of the picture on the canvas. */

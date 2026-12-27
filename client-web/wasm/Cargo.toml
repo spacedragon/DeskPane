@@ -14,7 +14,6 @@ deskpane-i18n = { path = "../../host/crates/deskpane-i18n" }
 deskpane-protocol = { path = "../../host/crates/deskpane-protocol" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
-iroh-tickets = "1"
 js-sys = "0.3"
 n0-future = "0.3"
 serde_json = "1"

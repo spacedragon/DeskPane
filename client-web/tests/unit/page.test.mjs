@@ -25,7 +25,7 @@ test('every text exists in three languages with the same values', () => {
     }
   }
   setLanguage('zh-Hant');
-  assert.equal(t('paired', { name: 'A' }), '已與 A 配對');
+  assert.equal(t('connect'), '連線');
   setLanguage('en');
 });
 
@@ -52,7 +52,7 @@ test('a lost session is retried, a refused one is not', () => {
   assert.deepEqual([1, 2, 3, 4, 5, 9].map((n) => at(n)), [500, 1000, 2000, 4000, 8000, 8000]);
   assert.equal(at(3, GIVE_UP_MS), null);
   assert.equal(retryDelay(lost, { attempt: 1, elapsed: 0, resuming: false }), null);
-  for (const error of [{ kind: 'host', code: 'unauthorized' }, { kind: 'client', code: 'identity_damaged' }]) {
+  for (const error of [{ kind: 'host', code: 'unauthorized' }, { kind: 'client', code: 'key_spent' }]) {
     assert.equal(retryDelay(error, { attempt: 1, elapsed: 0, resuming: true }), null);
   }
   const busy = { kind: 'host', code: 'session_busy' };

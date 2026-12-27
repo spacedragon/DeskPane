@@ -36,46 +36,14 @@
     <label class="language"><span class="unseen" data-t="language"></span><select id="language"></select></label>
   </header>
 
-  <section aria-labelledby="hosts-title">
-    <h2 id="hosts-title" data-t="hosts"></h2>
-    <ul id="hosts"></ul>
-    <div id="no-hosts" class="empty" hidden><strong data-t="no_hosts"></strong><p data-t="no_hosts_hint"></p></div>
-  </section>
-
-  <section aria-labelledby="add-title">
-    <h2 id="add-title" data-t="add_host"></h2>
-    <form id="pair" class="card" autocomplete="off" novalidate>
-      <label for="ticket" data-t="pairing_info"></label>
-      <textarea id="ticket" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="ticket-hint pair-status"></textarea>
-      <p id="ticket-hint" class="hint" data-t="pairing_info_hint"></p>
-      <div class="row">
-        <div>
-          <label for="code" data-t="pairing_code"></label>
-          <input id="code" inputmode="numeric" maxlength="6" autocomplete="off" aria-describedby="pair-status">
-        </div>
-        <div>
-          <label for="name" data-t="device_name"></label>
-          <input id="name" maxlength="60" autocomplete="off" spellcheck="false">
-        </div>
-      </div>
-      <p id="pair-status" role="status"></p>
-      <div class="actions">
-        <button id="pair-cancel" type="button" data-t="cancel" hidden></button>
-        <button id="pair-go" class="primary" data-t="pair"></button>
-      </div>
-    </form>
-  </section>
-
-  <section aria-labelledby="browser-title">
-    <h2 id="browser-title" data-t="this_browser"></h2>
-    <div class="card">
-      <label for="device-id" data-t="device_id"></label>
-      <div class="copy"><input id="device-id" readonly spellcheck="false"><button id="copy-id" type="button" data-t="copy"></button></div>
-      <p class="hint" data-t="identity_hint"></p>
-      <p class="hint" id="storage-hint" data-t="storage_hint" hidden></p>
-      <div class="actions"><button id="clear" type="button" class="danger" data-t="clear"></button></div>
-    </div>
-  </section>
+  <form id="connect" class="card" autocomplete="off" novalidate>
+    <label for="key" data-t="key"></label>
+    <input id="key" class="secret" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="key-status key-hint">
+    <p id="key-status" class="bad" role="status"></p>
+    <p id="key-hint" class="hint" data-t="key_hint"></p>
+    <div class="actions"><button id="go" class="primary" data-t="connect"></button></div>
+  </form>
+  <p class="hint" data-t="key_private"></p>
 </main>
 
 <main id="session" hidden>
@@ -118,12 +86,6 @@
 
 <main id="notice" class="notice"><h1 id="notice-title">DeskPane</h1><p id="notice-text" role="status"></p><button id="notice-go" class="primary" hidden></button></main>
 
-<dialog id="confirm" aria-labelledby="confirm-title">
-  <h2 id="confirm-title"></h2>
-  <p id="confirm-text"></p>
-  <code id="confirm-id"></code>
-  <div class="actions"><button id="confirm-no" data-t="cancel"></button><button id="confirm-yes" class="primary danger"></button></div>
-</dialog>
 <div id="toast" role="status" hidden></div>
 <noscript>DeskPane needs JavaScript.</noscript>
 </body>

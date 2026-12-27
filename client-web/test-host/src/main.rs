@@ -26,7 +26,7 @@ use deskpane_media_win::{
     pipeline::AcquireSample,
     EncodedVideoFrame, EncoderTier, StreamPipelineConfig, StreamPipelineEvent,
 };
-use deskpane_protocol::{DisplayInfo, VideoCodec};
+use deskpane_protocol::{session_key::SessionKey, DisplayInfo, VideoCodec};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -115,17 +115,21 @@ impl VideoStreamProvider for Scene {
             while !stop.load(SeqCst) {
                 tick.tick().await;
                 let mut asked = key.swap(false, SeqCst);
+                let (mut held, mut full) = (false, false);
                 if let Some(recovery) = &config.recovery {
                     asked |= std::mem::take(&mut *recovery.pending.lock().unwrap()) != Default::default();
-                    recovery.hold.store(false, SeqCst);
+                    // Real encoders also wait until a key frame has arrived,
+                    // and while the path holds all the frames it may.
+                    held = recovery.hold.load(SeqCst) && !asked;
+                    full = recovery.backpressure.load(SeqCst) && !asked;
                 }
                 if asked {
                     stage.keys_asked.fetch_add(1, SeqCst);
                     index = index.next_multiple_of(120) % units.len();
                 }
-                let idle = stage.still.load(SeqCst) && shown && !asked;
+                let idle = held || full || stage.still.load(SeqCst) && shown && !asked;
                 let captured = sink.push(StreamPipelineEvent::Capture {
-                    acquire: AcquireSample { ordinary: Some(true), fps, ..Default::default() },
+                    acquire: AcquireSample { ordinary: Some(true), fps, hold_skip: held, pressure_skip: full, ..Default::default() },
                     polled_at: Instant::now(),
                     desktop_id: u64::from(stage.desktop.load(SeqCst)) + 1,
                     idle,
@@ -294,14 +298,25 @@ async fn run() {
     while server.status().relay_url.is_none() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    println!("{}", json!({ "ticket": server.status().ticket, "relay": url }));
+    println!("{}", json!({ "relay": url }));
 
     let mut reported = 0;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let (command, argument) = line.split_once(' ').unwrap_or((&line, ""));
         let reply = match command {
-            "pair" => json!(runtime.start_pairing_window(None, Duration::from_secs(300)).await),
+            "key" => match runtime.offer_session().await {
+                // A test can put a slow line in front of the relay.
+                Some(secret) if !argument.is_empty() => {
+                    let key = server.session_key(secret).unwrap();
+                    let mut key = SessionKey::parse(&key).unwrap();
+                    key.relay = format!("http://127.0.0.1:{argument}/");
+                    json!(key.to_text())
+                }
+                Some(secret) => json!(server.session_key(secret)),
+                None => Value::Null,
+            },
+            "withdraw" => json!(runtime.withdraw_session_key()),
             "inputs" => {
                 // Clearing the record could drop one that arrives meanwhile.
                 let all = desktop.recorded_inputs();
@@ -309,15 +324,16 @@ async fn run() {
                 reported = all.len();
                 json!(new)
             }
-            "devices" => json!(runtime
+            "sessions" => json!(runtime
                 .state
                 .lock()
                 .await
-                .paired_clients
+                .temporary
                 .iter()
                 .map(|c| json!([c.client_id, c.client_name]))
                 .collect::<Vec<_>>()),
-            "revoke" => json!(runtime.revoke_client(argument).await.unwrap()),
+            "end" => json!(runtime.end_session(None).await),
+            "saved" => json!(std::fs::read_to_string(dir.path().join("host_state.json")).unwrap()),
             "control" => json!(runtime.set_control_enabled(argument == "on").await.is_ok()),
             "active" => json!(*runtime.active_session_client_id.lock().await),
             "still" => {

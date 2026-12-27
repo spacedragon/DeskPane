@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "unit": "node --test unit/",
+    "unit": "node --test 'unit/*.test.mjs'",
     "browser": "node --test browser/"
   },
   "devDependencies": {

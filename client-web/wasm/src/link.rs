@@ -7,7 +7,7 @@ use std::{
 };
 
 use deskpane_protocol::{
-    encode_frame, framing::read_next, read_message, write_message, Capabilities, FrameError, Hello,
+    encode_frame, framing::read_next, read_message, session_key::END_CODE, write_message, Capabilities, FrameError, Hello,
     MediaDatagramHeader, MediaKind, MessageBody, PairRequest, SessionRequest, WireMessage,
     MAX_UNI_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN,
 };
@@ -24,9 +24,9 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     failure,
+    key::Key,
     order::{patience, Frame, Order},
     outbox::Outbox,
-    pairing::relay_route,
     refused,
 };
 
@@ -37,14 +37,17 @@ const CONTROL_PRIORITY: i32 = 10;
 
 const RELAY_LIMIT: Duration = Duration::from_secs(10);
 const HOST_LIMIT: Duration = Duration::from_secs(12);
-const PAIR_LIMIT: Duration = Duration::from_secs(20);
+const REDEEM_LIMIT: Duration = Duration::from_secs(20);
 /// Frames read at the same time. A relay path can hold many at 60 fps.
 const READS: usize = 32;
 
-/// This browser as a DeskPane device.
+/// One temporary session. Its key pair and token exist only in the memory of
+/// this page and are never handed to JavaScript.
 #[wasm_bindgen]
 pub struct Client {
-    key: SecretKey,
+    identity: SecretKey,
+    key: Key,
+    token: RefCell<Option<String>>,
     name: String,
     /// Closing this ends a dial that is still running.
     endpoint: RefCell<Option<Endpoint>>,
@@ -61,88 +64,61 @@ fn rtt(conn: &Connection) -> Option<Duration> {
 
 #[wasm_bindgen]
 impl Client {
+    /// `name` is what the Host shows for this browser.
     #[wasm_bindgen(constructor)]
-    pub fn new(key: &[u8], name: String) -> Result<Client, JsValue> {
-        let key: &[u8; 32] = key.try_into().map_err(|_| refused("identity_damaged"))?;
-        Ok(Self { key: SecretKey::from_bytes(key), name, endpoint: RefCell::default() })
+    pub fn new(key: &str, name: String) -> Result<Client, JsValue> {
+        Ok(Self {
+            identity: SecretKey::generate(),
+            key: crate::key::parse(key).map_err(refused)?,
+            token: RefCell::default(),
+            name,
+            endpoint: RefCell::default(),
+        })
     }
 
-    /// The ID that a Host lists for this browser.
-    pub fn device_id(&self) -> String {
-        format!("{DEVICE_PREFIX}{}", self.key.public())
-    }
-
-    /// Ends the current dial or pairing request, if any.
+    /// Ends the current attempt, if any.
     pub fn abort(&self) {
         if let Some(endpoint) = self.endpoint.take() {
             release(endpoint);
         }
     }
 
-    /// QUIC checks that the Host owns the key in the ticket, so a relay can
-    /// neither read nor redirect the connection.
-    async fn dial(&self, ticket: &str) -> Result<(Endpoint, Connection), JsValue> {
+    /// Opens a desktop session, or opens it again after the connection was
+    /// lost. A Linux Host may first ask someone sitting in front of it, which
+    /// `abort` can end.
+    pub async fn open(&self, sound: bool) -> Result<Session, JsValue> {
         self.abort();
-        let (addr, relay) = relay_route(ticket).map_err(refused)?;
-        let host = addr.id;
         let transport = QuicTransportConfig::builder()
             .datagram_receive_buffer_size(Some(64 * 1024))
             .datagram_send_buffer_size(64 * 1024)
             .build();
         let endpoint = Endpoint::builder(presets::Minimal)
             .transport_config(transport)
-            .secret_key(self.key.clone())
-            .relay_mode(RelayMode::custom([relay]))
+            .secret_key(self.identity.clone())
+            .relay_mode(RelayMode::custom([self.key.relay.clone()]))
             .bind()
             .await
             .map_err(|_| refused("network_unavailable"))?;
         self.endpoint.replace(Some(endpoint.clone()));
-        if timeout(RELAY_LIMIT, endpoint.online()).await.is_err() {
+        let session = self.greet(&endpoint, sound).await;
+        if session.is_ok() {
+            self.endpoint.take();
+        } else {
             self.abort();
+        }
+        session
+    }
+
+    async fn greet(&self, endpoint: &Endpoint, sound: bool) -> Result<Session, JsValue> {
+        if timeout(RELAY_LIMIT, endpoint.online()).await.is_err() {
             return Err(refused("relay_unreachable"));
         }
-        let conn = match timeout(HOST_LIMIT, endpoint.connect(addr, ALPN)).await {
-            Ok(Ok(conn)) if conn.remote_id() == host => conn,
-            _ => {
-                self.abort();
-                return Err(refused("host_unreachable"));
-            }
+        let known = self.token.borrow().clone();
+        let token = match known {
+            Some(token) => token,
+            None => self.redeem(endpoint).await?,
         };
-        Ok((endpoint, conn))
-    }
-
-    /// Redeems a pairing code. Returns the `PairResponse` as JSON. Its token
-    /// belongs into the browser's storage only.
-    pub async fn pair(&self, ticket: String, code: String) -> Result<String, JsValue> {
-        let (_endpoint, conn) = self.dial(&ticket).await?;
-        let request = WireMessage::v1(MessageBody::PairRequest(PairRequest {
-            client_id: self.device_id(),
-            client_name: self.name.clone(),
-            pairing_code: code,
-        }));
-        let reply = timeout(PAIR_LIMIT, async {
-            let (mut send, mut recv) = conn.open_bi().await.ok()?;
-            write_message(&mut send, &request).await.ok()?;
-            read_message(&mut recv).await.ok()?
-        })
-        .await;
-        conn.close(0u32.into(), b"paired");
-        self.abort();
-        match reply.map(|msg| msg.map(|msg| msg.body)) {
-            Ok(Some(MessageBody::PairResponse(reply))) => {
-                Ok(serde_json::to_string(&reply).expect("a reply is valid JSON"))
-            }
-            Ok(Some(MessageBody::Error(e))) => Err(host_error(&e)),
-            // The Host closes without an answer while remote access is off.
-            Ok(_) => Err(refused("pairing_closed")),
-            Err(_) => Err(refused("host_timeout")),
-        }
-    }
-
-    /// Opens a desktop session. A Linux Host may first ask someone sitting in
-    /// front of it, which `abort` can end.
-    pub async fn open(&self, ticket: String, token: String, sound: bool) -> Result<Session, JsValue> {
-        let (endpoint, conn) = self.dial(&ticket).await?;
+        let conn = self.dial(endpoint).await?;
         let hello = WireMessage::v1(MessageBody::Hello(Hello {
             client_id: self.device_id(),
             client_name: self.name.clone(),
@@ -155,7 +131,7 @@ impl Client {
             let _ = send.set_priority(CONTROL_PRIORITY);
             write_message(&mut send, &hello).await.ok()?;
             loop {
-                match read_message(&mut recv).await.ok()?? .body {
+                match read_message(&mut recv).await.ok()??.body {
                     // Sent while the Host waits for consent. It takes any
                     // answer before `welcome` for a cancellation.
                     MessageBody::Ping(_) => {}
@@ -166,19 +142,53 @@ impl Client {
         .await;
         match greeting {
             Some((send, recv, MessageBody::Welcome(welcome))) => {
-                self.endpoint.take();
                 let welcome = serde_json::to_string(&welcome).expect("a welcome is valid JSON");
-                Ok(Session::start(endpoint, conn, send, recv, welcome))
+                Ok(Session::start(endpoint.clone(), conn, send, recv, welcome))
             }
-            Some((.., MessageBody::Error(e))) => {
-                self.abort();
-                Err(host_error(&e))
-            }
-            _ => {
-                self.abort();
-                Err(refused("connection_lost"))
-            }
+            Some((.., MessageBody::Error(e))) => Err(host_error(&e)),
+            _ => Err(refused("connection_lost")),
         }
+    }
+
+    /// QUIC checks that the Host owns the public key in the session key, so a
+    /// relay can neither read nor redirect the connection.
+    async fn dial(&self, endpoint: &Endpoint) -> Result<Connection, JsValue> {
+        match timeout(HOST_LIMIT, endpoint.connect(self.key.host.clone(), ALPN)).await {
+            Ok(Ok(conn)) if conn.remote_id() == self.key.host.id => Ok(conn),
+            _ => Err(refused("host_unreachable")),
+        }
+    }
+
+    /// Exchanges the secret for a token that only this identity can use. The
+    /// Host repeats its answer to this identity if the first one gets lost.
+    async fn redeem(&self, endpoint: &Endpoint) -> Result<String, JsValue> {
+        let conn = self.dial(endpoint).await?;
+        let request = WireMessage::v1(MessageBody::PairRequest(PairRequest {
+            client_id: self.device_id(),
+            client_name: self.name.clone(),
+            pairing_code: self.key.secret.redeem_code(),
+        }));
+        let reply = timeout(REDEEM_LIMIT, async {
+            let (mut send, mut recv) = conn.open_bi().await.ok()?;
+            write_message(&mut send, &request).await.ok()?;
+            read_message(&mut recv).await.ok()?
+        })
+        .await;
+        conn.close(0u32.into(), b"redeemed");
+        match reply.map(|msg| msg.map(|msg| msg.body)) {
+            Ok(Some(MessageBody::PairResponse(reply))) => {
+                let token = reply.auth_token.filter(|_| reply.approved).ok_or_else(|| refused("key_spent"))?;
+                self.token.replace(Some(token.clone()));
+                Ok(token)
+            }
+            Ok(Some(MessageBody::Error(e))) => Err(host_error(&e)),
+            Ok(_) => Err(refused("connection_lost")),
+            Err(_) => Err(refused("host_timeout")),
+        }
+    }
+
+    fn device_id(&self) -> String {
+        format!("{DEVICE_PREFIX}{}", self.identity.public())
     }
 }
 
@@ -242,7 +252,7 @@ impl Session {
     }
 
     /// Starts delivery. The callbacks get `message(json)`,
-    /// `video(epoch, seq, key, codec, capture_us, bytes)`, `gap(epoch)`,
+    /// `video(epoch, seq, key, codec, capture_us, bytes)`, `gap(epoch, why)`,
     /// `audio(seq, bytes)` and once `closed()`.
     pub fn listen(
         &self,
@@ -294,9 +304,11 @@ impl Session {
 
     /// The Host releases held keys and frees the desktop as soon as this
     /// arrives. If it cannot arrive, the Host does so after its own time limit.
-    pub fn close(&self) {
+    /// With `end` it also forgets this browser, which then needs a new key.
+    pub fn close(&self, end: bool) {
         self.shared.stop();
-        self.shared.conn.close(0u32.into(), b"session ended");
+        let code = if end { END_CODE } else { 0 };
+        self.shared.conn.close(code.into(), b"session ended");
         release(self.endpoint.clone());
     }
 }
@@ -384,7 +396,7 @@ async fn pictures(conn: &Connection, video: &Function, gap: &Function) {
                 None => std::future::pending().await,
             }
         };
-        let mut lost = false;
+        let mut lost = None;
         tokio::select! {
             biased;
             Some(read) = reads.next(), if !reads.is_empty() => match read {
@@ -401,7 +413,9 @@ async fn pictures(conn: &Connection, video: &Function, gap: &Function) {
                         let _ = video.apply(&JsValue::NULL, &args);
                     }
                 }
-                Read::Cancelled(epoch, seq) => lost = order.cancelled(epoch, seq),
+                Read::Cancelled(epoch, seq) => if order.cancelled(epoch, seq) {
+                    lost = Some("cancelled");
+                },
                 Read::Nothing => {}
             },
             incoming = conn.accept_uni(), if reads.len() < READS => match incoming {
@@ -410,11 +424,11 @@ async fn pictures(conn: &Connection, video: &Function, gap: &Function) {
             },
             _ = expired => {
                 order.give_up();
-                lost = true;
+                lost = Some("late");
             }
         }
-        if lost {
-            let _ = gap.call1(&JsValue::NULL, &order.epoch().unwrap_or(0).into());
+        if let Some(why) = lost {
+            let _ = gap.call2(&JsValue::NULL, &order.epoch().unwrap_or(0).into(), &why.into());
         }
     }
 }

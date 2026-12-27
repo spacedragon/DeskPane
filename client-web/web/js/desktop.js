@@ -291,17 +291,20 @@ export class Desktop {
 
   // End ----------------------------------------------------------------------
 
-  /** Ends the session on request. Held keys are released first. */
-  stop() {
-    this.#end(false);
+  /**
+   * Ends the session on request. Held keys are released first. With `end` the
+   * Host does not let this page come back.
+   */
+  stop({ end = false } = {}) {
+    this.#end(false, end);
   }
 
-  #end(lost) {
+  #end(lost, end = false) {
     if (this.#ended) return;
     this.#input.allow(null, 'disconnect');
     this.#ended = true;
     clearInterval(this.#timer);
-    this.#link.close();
+    this.#link.close({ end });
     this.#picture.stop();
     this.#sound?.reset();
     this.#on.ended({ lost, error: this.#error });

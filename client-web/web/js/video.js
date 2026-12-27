@@ -42,7 +42,8 @@ export class Picture {
 
   /**
    * @param canvas where to draw
-   * @param on `shown(frame)`, `needKey(epoch, reason)` and `failed(codec)`
+   * @param on `shown(frame)`, `needKey(epoch, reason)`, `failed(codec)` and
+   *   `rtt()` in milliseconds or null
    */
   constructor(canvas, on) {
     this.canvas = canvas;
@@ -133,10 +134,13 @@ export class Picture {
     this.ask(epoch, reason);
   }
 
-  /** Asks again while waiting, but never floods a slow path. */
+  /**
+   * Asks again while waiting. Each request makes the Host discard the key frame
+   * that is on its way, so the answer to the last one gets the time it needs.
+   */
   ask(epoch, reason) {
     const now = performance.now();
-    if (now - this.#asked < 500) return;
+    if (now - this.#asked < 500 + 2 * (this.on.rtt?.() ?? 0)) return;
     this.#asked = now;
     this.on.needKey(epoch, reason);
   }

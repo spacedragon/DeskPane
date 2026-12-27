@@ -93,7 +93,7 @@ Components
   blocking 1.7.0  [Linux, Windows, macOS]  MIT
   bstr 1.14.0  [Linux, Windows, macOS]  MIT
   bytemuck 1.25.2  [Linux, Windows, macOS]  MIT
-  byteorder 1.5.1  [Linux, Web, Windows, macOS]  MIT
+  byteorder 1.5.1  [Linux, Windows, macOS]  MIT
   byteorder-lite 0.1.0  [Linux, Windows, macOS]  MIT
   bytes 1.12.2  [Linux, Web, Windows, macOS]  MIT
   calloop 0.14.5  [Linux]  MIT
@@ -240,12 +240,12 @@ Components
   half 2.7.1  [Linux, Windows, macOS]  MIT
   harfrust 0.12.0  [Linux, Windows, macOS]  MIT
   harfrust 0.5.2  [Linux]  MIT
-  hash32 0.2.1  [Linux, Web, Windows, macOS]  MIT
+  hash32 0.2.1  [Linux, Windows, macOS]  MIT
   hash32 0.3.1  [Linux, Windows, macOS]  MIT
   hashbrown 0.14.5  [Linux]  MIT
   hashbrown 0.16.1  [Linux, Windows, macOS]  MIT
   hashbrown 0.17.2  [Linux, Web, Windows, macOS]  MIT
-  heapless 0.7.17  [Linux, Web, Windows, macOS]  MIT
+  heapless 0.7.17  [Linux, Windows, macOS]  MIT
   heapless 0.9.4  [Linux, Windows, macOS]  MIT
   hex 0.4.3  [Linux]  MIT
   hickory-proto 0.26.4  [Linux, Windows, macOS]  MIT
@@ -294,7 +294,7 @@ Components
   iroh-mdns-address-lookup 0.6.1  [Linux, Windows, macOS]  MIT
   iroh-metrics 1.0.3  [Linux, Web, Windows, macOS]  MIT
   iroh-relay 1.7.0  [Linux, Web, Windows, macOS]  MIT
-  iroh-tickets 1.0.0  [Linux, Web, Windows, macOS]  MIT
+  iroh-tickets 1.0.0  [Linux, Windows, macOS]  MIT
   is-docker 0.2.0  [Linux]  MIT
   is-wsl 0.4.0  [Linux]  MIT
   is_terminal_polyfill 1.70.2  [Linux, Windows, macOS]  MIT

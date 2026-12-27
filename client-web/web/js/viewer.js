@@ -20,6 +20,10 @@ const STRIP = [
   ...Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, `f${i + 1}`]),
 ];
 
+/** Whether the Host no longer knows this session, so that only a new key helps. */
+const over = ({ code, message }) => code === 'key_spent'
+  || ['deskpane:invalid_token', 'deskpane:revoked'].includes(message);
+
 export class Viewer {
   #run = null;
   #desktop = null;
@@ -32,7 +36,7 @@ export class Viewer {
   #wakeLock = null;
   #fullscreen = false;
 
-  /** `message(text)` translates what a Host said, `exit(action)` leaves. */
+  /** `message(text)` translates what a Host said, `exit()` leaves. */
   constructor({ settings, save, message, exit, toast }) {
     this.#settings = settings;
     this.#save = save;
@@ -47,6 +51,7 @@ export class Viewer {
       shown: (frame) => this.#shown(frame),
       needKey: (epoch, reason) => this.#desktop?.needKey(epoch, reason),
       failed: (codec) => this.#desktop?.decoderFailed(codec),
+      rtt: () => this.#desktop?.rtt,
     });
     this.#bindPointer();
     this.#bindKeyboard();
@@ -68,17 +73,16 @@ export class Viewer {
   }
 
   /** Must be called from a click, which also allows sound. */
-  connect(transport, host, { connected }) {
+  connect(transport) {
     this.leave();
-    const run = { transport, host, connected, tries: 0, since: 0, resuming: false, wait: null };
+    const run = { transport, name: '', tries: 0, since: 0, resuming: false, wait: null };
     this.#run = run;
     this.canvas.classList.remove('live');
     this.view.fit();
     this.input.release('disconnect');
     this.sound.unlock().catch(() => {});
     this.sound.muted = this.#settings.muted;
-    $('host-name').textContent = host.name;
-    $('stage').setAttribute('aria-label', host.name);
+    $('host-name').textContent = '';
     this.#openPanel(false);
     this.#cover({ title: t('connecting'), text: t('connecting_hint'), busy: true });
     this.render();
@@ -91,13 +95,13 @@ export class Viewer {
     const attempt = run.attempt = {};
     let link;
     try {
-      link = await run.transport.open(run.host, { sound: this.sound.format !== null });
+      link = await run.transport.open({ sound: this.sound.format !== null });
     } catch (error) {
       if (run === this.#run && run.attempt === attempt) this.#failed(run, error);
       return;
     }
     // Someone left while the Host was still answering.
-    if (run !== this.#run || run.attempt !== attempt) return link.close();
+    if (run !== this.#run || run.attempt !== attempt) return link.close({ end: run !== this.#run });
     this.#link = link;
     const desktop = new Desktop(link, {
       picture: this.picture,
@@ -119,10 +123,10 @@ export class Viewer {
       },
     });
     this.#desktop = desktop;
-    run.host.name = link.welcome.host_name || run.host.name;
-    $('host-name').textContent = run.host.name;
+    const name = link.welcome.host_name || 'DeskPane';
+    $('host-name').textContent = name;
+    $('stage').setAttribute('aria-label', name);
     desktop.start({ visible: !document.hidden });
-    run.connected(run.host);
     this.render();
     $('stage').focus({ preventScroll: true });
   }
@@ -148,21 +152,22 @@ export class Viewer {
   }
 
   #stopped(error) {
-    const { host } = this.#run;
-    const pairingGone = error.kind === 'host' && error.code === 'unauthorized';
-    this.#run.stopped = true;
+    const run = this.#run;
+    run.stopped = true;
     this.#exitFullscreen();
     this.#sleep();
-    const actions = [{ text: t('back'), go: () => this.#exit() }];
-    if (pairingGone) actions.push({ text: t('pair_again'), main: true, go: () => this.#exit('forget', host) });
-    else actions.push({ text: t('retry'), main: true, go: () => this.connect(this.#run.transport, host, this.#run) });
+    const back = { text: t('new_key'), go: () => this.#exit() };
+    const again = () => { this.#run = null; this.connect(run.transport); };
+    const actions = over(error) ? [{ ...back, main: true }] : [back, { text: t('retry'), main: true, go: again }];
     this.#cover({
-      title: t(this.#run.resuming ? 'session_ended' : 'cannot_connect'), text: this.explain(error), actions,
+      title: t(run.resuming ? 'session_ended' : 'cannot_connect'), text: this.explain(error), actions,
     });
   }
 
   /** What went wrong, in the user's language. */
-  explain({ kind, code, message }) {
+  explain(error) {
+    if (over(error)) return t('e_key_spent');
+    const { kind, code, message } = error;
     if (kind === 'host') {
       const text = this.#message(message);
       if (text !== message || !known(`e_${code}`)) return text || code;
@@ -170,13 +175,13 @@ export class Viewer {
     return known(`e_${code}`) ? t(`e_${code}`) : t('e_connection_lost');
   }
 
-  /** Disconnects, or gives up connecting. */
+  /** Ends the session, or gives up connecting. */
   leave() {
     const run = this.#run;
     if (!run) return;
     this.#run = null;
     clearTimeout(run.wait);
-    this.#desktop?.stop();
+    this.#desktop?.stop({ end: true });
     run.transport.abort();
     this.picture.stop({ clear: true });
     this.sound.close();
@@ -558,7 +563,7 @@ export class Viewer {
       if (!document.fullscreenElement && this.#fullscreen) this.#exitFullscreen();
     });
     // The Host lets go of keys at once if this still gets out.
-    window.addEventListener('pagehide', () => this.#desktop?.stop());
+    window.addEventListener('pagehide', () => this.#desktop?.stop({ end: true }));
     // The keyboard of a phone covers the page instead of resizing it.
     const viewport = window.visualViewport;
     const resize = () => {

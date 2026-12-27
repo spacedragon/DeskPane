@@ -7,9 +7,9 @@ use n0_future::time::Instant;
 
 pub type Frame = (MediaDatagramHeader, Vec<u8>);
 
-/// Frames held back while an earlier one is still arriving. The Host stops
-/// waiting long before this at any frame rate it offers.
-const MAX_WAITING: usize = 64;
+/// Frames held back while an earlier one is still arriving: two seconds at the
+/// highest frame rate.
+const MAX_WAITING: usize = 128;
 
 #[derive(Default)]
 pub struct Order {
@@ -20,11 +20,13 @@ pub struct Order {
     since: Option<Instant>,
 }
 
-/// How long a missing frame may still arrive. The path always goes through a
-/// relay, so a repeated packet takes at least one more round trip.
+/// How long a missing frame may still arrive. A new key frame takes more than
+/// one round trip, so giving up earlier than that never pays off: the picture
+/// would stand still for longer, and a key frame loads a slow path even more.
+/// The minimum covers a phone that is busy drawing, where nothing is lost.
 pub fn patience(rtt: Option<Duration>) -> Duration {
-    let rtt = rtt.unwrap_or(Duration::from_millis(100));
-    (rtt * 5 / 2).clamp(Duration::from_millis(80), Duration::from_millis(500))
+    let rtt = rtt.unwrap_or(Duration::from_millis(200));
+    (rtt * 3 / 2 + Duration::from_millis(100)).clamp(Duration::from_millis(250), Duration::from_secs(2))
 }
 
 /// Whether `a` comes after `b`, across the wrap.
@@ -151,12 +153,20 @@ mod tests {
     }
 
     #[test]
+    fn a_late_frame_is_awaited_for_longer_than_a_round_trip() {
+        for ms in [0, 2, 90, 600, 1200] {
+            assert!(patience(Some(Duration::from_millis(ms))) > Duration::from_millis(ms));
+        }
+        assert!(patience(Some(Duration::from_secs(9))) <= Duration::from_secs(2));
+    }
+
+    #[test]
     fn waiting_frames_are_bounded() {
         let (mut q, now) = (Order::default(), Instant::now());
-        for seq in 1..=200 {
+        for seq in 1..=300 {
             assert!(q.accept(frame(1, seq, false), now).is_empty());
         }
         assert_eq!(q.waiting.len(), MAX_WAITING);
-        assert_eq!(q.accept(frame(1, 136, true), now).len(), 1 + 64);
+        assert_eq!(q.accept(frame(1, 172, true), now).len(), 1 + 128);
     }
 }

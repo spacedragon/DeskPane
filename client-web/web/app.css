@@ -27,8 +27,6 @@ button:hover { background: #f4f4f5; }
 button:disabled { opacity: .5; cursor: default; }
 button.primary { color: #fff; background: var(--primary); border-color: var(--primary); }
 button.primary:hover { background: #1d4ed8; }
-button.danger { color: var(--danger); }
-button.primary.danger { color: #fff; background: var(--danger); border-color: var(--danger); }
 input, textarea { width: 100%; padding: 8px 12px; }
 textarea { display: block; border: 1px solid var(--line); border-radius: 8px; background: var(--card); resize: vertical; overflow-wrap: anywhere; }
 :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
@@ -37,46 +35,32 @@ textarea { display: block; border: 1px solid var(--line); border-radius: 8px; ba
   max-width: 680px; margin: 0 auto; display: grid; gap: 28px;
   padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(40px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
-#home > *, .row > * { min-width: 0; }
+#home > * { min-width: 0; }
 .top { display: flex; align-items: center; gap: 10px; }
 .top h1 { font-size: 20px; }
 .language { margin-left: auto; }
-section { display: grid; gap: 10px; }
 h2 { font-size: 16px; }
 h3 { font-size: 13px; color: var(--muted); }
 label { display: block; font-weight: 500; margin-bottom: 4px; }
-.card { display: grid; gap: 12px; padding: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+.card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
 .card > label { margin-bottom: -8px; }
 .hint { font-size: 13px; color: var(--muted); }
-.row { display: grid; gap: 12px; grid-template-columns: 180px 1fr; align-items: end; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
-.empty { padding: 20px; border: 1px dashed #d4d4d8; border-radius: 12px; color: var(--muted); }
-.empty strong { color: var(--text); }
-.copy { display: flex; gap: 8px; }
-.copy input { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; text-overflow: ellipsis; }
-#code { font-variant-numeric: tabular-nums; letter-spacing: .2em; }
-#pair-status { min-height: 1.5em; overflow-wrap: anywhere; }
-#pair-status:empty { display: none; }
-.good { color: var(--success); }
+/* The key gives access, so it is not readable over a shoulder or in a screenshot. */
+.secret { -webkit-text-security: disc; }
+#key-status:empty { display: none; }
 .bad { color: var(--danger); }
-
-#hosts { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-#hosts li { display: flex; align-items: center; gap: 8px; padding: 12px 12px 12px 16px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
-#hosts div { flex: 1; min-width: 0; }
-#hosts strong, #hosts span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#hosts span { font-size: 13px; color: var(--muted); }
 
 .notice { min-height: 100vh; min-height: 100dvh; display: grid; gap: 12px; place-content: center; justify-items: center; text-align: center; padding: 24px; }
 .notice p { max-width: 44ch; color: var(--muted); }
 
-dialog { max-width: min(440px, calc(100vw - 32px)); padding: 20px; border: 0; border-radius: 14px; box-shadow: 0 20px 60px #0005; }
-dialog[open] { display: grid; gap: 12px; }
-dialog::backdrop { background: #0f142099; }
-dialog code { font-size: 12px; overflow-wrap: anywhere; padding: 8px 10px; background: var(--page); border-radius: 8px; user-select: all; -webkit-user-select: all; }
 #toast {
   position: fixed; z-index: 9; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom)); translate: -50%;
   max-width: calc(100vw - 32px); width: max-content; padding: 10px 16px; color: #fff; background: #27272aee; border-radius: 10px; text-align: center;
 }
+
+/* A phone keyboard can leave a gap below the session. */
+body:has(#session:not([hidden])) { background: var(--chrome); }
 
 /* Session. The bar never covers the picture unless it is in full screen. */
 #session {
@@ -146,5 +130,4 @@ dialog code { font-size: 12px; overflow-wrap: anywhere; padding: 8px 10px; backg
 }
 @media (max-width: 640px) {
   #control span { display: none; }
-  .row { grid-template-columns: 1fr; }
 }

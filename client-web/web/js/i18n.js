@@ -9,64 +9,18 @@ const TEXT = {
   loading: ['Starting…', '正在启动…', '正在啟動…'],
   cancel: ['Cancel', '取消', '取消'],
   retry: ['Try again', '重试', '重試'],
-  back: ['Back to Hosts', '返回主机列表', '返回主機清單'],
-  copy: ['Copy', '复制', '複製'],
-  copied: ['Copied', '已复制', '已複製'],
-  copy_failed: ['Could not copy. Select the text instead', '无法复制，请手动选择文本', '無法複製，請手動選取文字'],
 
-  hosts: ['Hosts', '主机', '主機'],
-  no_hosts: ['No paired Hosts yet', '还没有已配对的主机', '尚無已配對的主機'],
-  no_hosts_hint: [
-    'On the computer you want to reach, open DeskPane, turn on remote access and copy the pairing info. Then add it here.',
-    '在要访问的电脑上打开 DeskPane，开启“本机被控”，复制配对信息，然后在这里添加。',
-    '在要存取的電腦上開啟 DeskPane，啟用「本機受控」，複製配對資訊，然後在這裡新增。'],
+  key: ['Session key', '临时连接码', '臨時連線碼'],
+  key_hint: [
+    'On the computer you want to reach, open DeskPane, turn on remote access and choose “Create and copy session key”.',
+    '在要访问的电脑上打开 DeskPane，开启“本机被控”，然后选择“生成并复制临时连接码”。',
+    '在要存取的電腦上開啟 DeskPane，啟用「本機受控」，然後選擇「產生並複製臨時連線碼」。'],
+  key_private: [
+    'The key works once and only for this page. Nothing is saved in this browser, and closing or reloading the page ends the session.',
+    '临时连接码只能使用一次，且只对此页面有效。此浏览器不会保存任何凭据，关闭或刷新页面即结束会话。',
+    '臨時連線碼只能使用一次，且只對此頁面有效。此瀏覽器不會儲存任何憑證，關閉或重新整理頁面即結束工作階段。'],
   connect: ['Connect', '连接', '連線'],
-  remove: ['Remove', '移除', '移除'],
-  remove_label: ['Remove {name}', '移除 {name}', '移除 {name}'],
-  connect_label: ['Connect to {name}', '连接到 {name}', '連線到 {name}'],
-  never_used: ['Not connected yet', '尚未连接过', '尚未連線過'],
-  last_used: ['Last connected {time}', '上次连接：{time}', '上次連線：{time}'],
-
-  add_host: ['Add a Host', '添加主机', '新增主機'],
-  pairing_info: ['Pairing info or connection code', '配对信息或连接码', '配對資訊或連線碼'],
-  pairing_info_hint: [
-    'Paste everything that “Copy pairing info” gave you. It is not sent anywhere except to that Host.',
-    '粘贴“复制配对信息”得到的全部内容。它只会发送给该主机。',
-    '貼上「複製配對資訊」取得的完整內容。它只會傳送給該主機。'],
-  pairing_code: ['6-digit pairing code', '6 位配对码', '6 位數配對碼'],
-  device_name: ['Name of this browser on the Host', '此浏览器在主机上显示的名称', '此瀏覽器在主機上顯示的名稱'],
-  pair: ['Pair', '配对', '配對'],
-  pairing: ['Pairing…', '正在配对…', '正在配對…'],
-  paired: ['Paired with {name}', '已与 {name} 配对', '已與 {name} 配對'],
-  paired_linux: [
-    'If this is a Linux Host that lists allowed devices, add the device ID below there before you connect.',
-    '如果这是限定共享设备的 Linux 主机，请先在主机上加入下方的设备 ID，再连接。',
-    '如果這是限定共享裝置的 Linux 主機，請先在主機上加入下方的裝置 ID，再連線。'],
-  found_host: ['Host ID {id}', '主机 ID {id}', '主機 ID {id}'],
-  code_needed: ['Enter the 6-digit pairing code', '请输入 6 位配对码', '請輸入 6 位數配對碼'],
-
-  this_browser: ['This browser', '此浏览器', '此瀏覽器'],
-  device_id: ['Device ID', '设备 ID', '裝置 ID'],
-  identity_hint: [
-    'The key and the pairings are stored only in this browser. Anyone who can use this browser profile can use them. On a shared computer, clear them when you are done.',
-    '密钥和配对只保存在此浏览器中。能使用此浏览器配置文件的人都能使用它们。在共用电脑上，用完请清除。',
-    '金鑰和配對只儲存在此瀏覽器中。能使用此瀏覽器設定檔的人都能使用它們。在共用電腦上，用完請清除。'],
-  storage_hint: [
-    'Safari may delete them after 7 days without a visit. Adding this page to the Home Screen avoids that.',
-    'Safari 可能在 7 天未访问后删除它们。把此页面添加到主屏幕可以避免。',
-    'Safari 可能在 7 天未造訪後刪除它們。將此頁面加入主畫面可以避免。'],
-  clear: ['Clear this browser’s identity', '清除此浏览器的身份', '清除此瀏覽器的身分'],
-  clear_title: ['Clear the identity and all pairings?', '清除身份和所有配对？', '清除身分和所有配對？'],
-  clear_text: [
-    'This browser will get a new device ID and has to be paired again. The Hosts still list the old device until you remove it there:',
-    '此浏览器将获得新的设备 ID，需要重新配对。主机仍会列出旧设备，请在主机上移除：',
-    '此瀏覽器將取得新的裝置 ID，需要重新配對。主機仍會列出舊裝置，請在主機上移除：'],
-  clear_done: ['Identity and pairings cleared', '已清除身份和配对', '已清除身分和配對'],
-  remove_title: ['Remove {name}?', '移除 {name}？', '移除 {name}？'],
-  remove_text: [
-    'This browser forgets the pairing. To withdraw its access as well, remove this device on the Host:',
-    '此浏览器将忘记该配对。如需同时撤销访问权限，请在主机上移除此设备：',
-    '此瀏覽器將忘記該配對。如需同時撤銷存取權，請在主機上移除此裝置：'],
+  new_key: ['Enter a new key', '输入新的连接码', '輸入新的連線碼'],
 
   connecting: ['Connecting…', '正在连接…', '正在連線…'],
   connecting_hint: [
@@ -79,7 +33,6 @@ const TEXT = {
   disconnect: ['Disconnect', '断开连接', '中斷連線'],
   cannot_connect: ['Cannot connect', '无法连接', '無法連線'],
   session_ended: ['The session has ended', '会话已结束', '工作階段已結束'],
-  pair_again: ['Remove and pair again', '移除并重新配对', '移除並重新配對'],
 
   control: ['Control', '键鼠控制', '鍵盤與滑鼠控制'],
   view_only: ['View only', '仅观看', '僅觀看'],
@@ -127,13 +80,6 @@ const TEXT = {
     '部分字符无法作为按键发送，请使用主机上的输入法',
     '部分字元無法作為按鍵傳送，請使用主機上的輸入法'],
 
-  other_page: ['DeskPane is open in another tab', 'DeskPane 已在另一个标签页中打开', 'DeskPane 已在另一個分頁中開啟'],
-  other_page_hint: [
-    'Only one tab at a time can use this browser’s identity.',
-    '此浏览器的身份同一时间只能在一个标签页中使用。',
-    '此瀏覽器的身分同一時間只能在一個分頁中使用。'],
-  use_here: ['Use it here', '在此处使用', '在此處使用'],
-
   e_insecure: [
     'This page needs HTTPS, or http://localhost on this computer',
     '此页面需要通过 HTTPS 或本机的 http://localhost 打开',
@@ -143,29 +89,21 @@ const TEXT = {
     '此浏览器版本过旧，请使用新版 Chrome、Edge、Safari 或 Firefox',
     '此瀏覽器版本過舊，請使用新版 Chrome、Edge、Safari 或 Firefox'],
   e_load: ['The page could not be loaded completely. Reload it', '页面未能完整加载，请刷新', '頁面未能完整載入，請重新整理'],
-  e_storage: [
-    'This browser does not let the page store its identity. Leave private browsing or allow site data',
-    '此浏览器不允许页面保存身份，请退出无痕模式或允许网站数据',
-    '此瀏覽器不允許頁面儲存身分，請離開無痕模式或允許網站資料'],
   e_undecodable: ['This browser cannot decode the Host’s picture', '此浏览器无法解码主机的画面', '此瀏覽器無法解碼主機的畫面'],
   e_no_video: ['This Host does not offer network video', '此主机不提供网络视频', '此主機不提供網路視訊'],
-  e_empty: ['Paste the pairing info first', '请先粘贴配对信息', '請先貼上配對資訊'],
-  e_invalid_ticket: [
-    'This is not a complete pairing info or connection code. Copy it again on the Host',
-    '这不是完整的配对信息或连接码，请在主机上重新复制',
-    '這不是完整的配對資訊或連線碼，請在主機上重新複製'],
-  e_no_relay: [
-    'This connection code works only in the same network. The Host has to be online to add its relay. Copy it again later',
-    '此连接码只能在同一网络内使用。主机联网后才会加入中继信息，请稍后重新复制',
-    '此連線碼只能在同一網路內使用。主機連上網路後才會加入中繼資訊，請稍後重新複製'],
-  e_address_only: [
-    'A browser cannot connect to an IP address. Use the pairing info of the Host',
-    '浏览器无法直接连接 IP 地址，请使用主机的配对信息',
-    '瀏覽器無法直接連線到 IP 位址，請使用主機的配對資訊'],
-  e_identity_damaged: [
-    'This browser’s identity is damaged. Clear it and pair again',
-    '此浏览器的身份已损坏，请清除后重新配对',
-    '此瀏覽器的身分已損毀，請清除後重新配對'],
+  e_empty: ['Paste the session key first', '请先粘贴临时连接码', '請先貼上臨時連線碼'],
+  e_invalid_key: [
+    'This is not a complete session key. Copy it again on the Host',
+    '这不是完整的临时连接码，请在主机上重新复制',
+    '這不是完整的臨時連線碼，請在主機上重新複製'],
+  e_pairing_info: [
+    'This is for pairing the DeskPane app. For a browser, create a session key on the Host',
+    '这是用于配对 DeskPane 应用的信息。在浏览器中使用时，请在主机上生成临时连接码',
+    '這是用於配對 DeskPane 應用程式的資訊。在瀏覽器中使用時，請在主機上產生臨時連線碼'],
+  e_key_spent: [
+    'This key was used, withdrawn or has expired. Create a new one on the Host',
+    '此连接码已使用、已撤销或已过期，请在主机上重新生成',
+    '此連線碼已使用、已撤銷或已過期，請在主機上重新產生'],
   e_network_unavailable: ['No network connection', '没有网络连接', '沒有網路連線'],
   e_relay_unreachable: [
     'The relay cannot be reached. Check the network, a proxy or a content blocker',
@@ -175,11 +113,6 @@ const TEXT = {
     'The Host does not answer. Make sure it is on, online and allows remote access',
     '主机没有响应，请确认它已开机、联网并开启“本机被控”',
     '主機沒有回應，請確認它已開機、連上網路並啟用「本機受控」'],
-  e_pairing_closed: [
-    'The Host closed the connection. Turn on remote access there and get a new code',
-    '主机关闭了连接，请在主机上开启“本机被控”并重新获取配对码',
-    '主機關閉了連線，請在主機上啟用「本機受控」並重新取得配對碼'],
-  e_pairing_incomplete: ['Pairing was not completed. Try again', '配对未完成，请重试', '配對未完成，請重試'],
   e_host_timeout: ['The Host did not answer in time', '主机未及时响应', '主機未及時回應'],
   e_connection_lost: ['The connection was lost', '连接已中断', '連線已中斷'],
   e_session_busy: [

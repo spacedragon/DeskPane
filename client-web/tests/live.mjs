@@ -1,24 +1,25 @@
 // Tests the packaged page against a real Host that shows test-pattern.html.
 //
-//   node live.mjs pair FILE    pair with the material in FILE, then delete it
-//   node live.mjs run [SECONDS] [REPORT_DIR]
-//                              connect, measure, press keys, take a picture
-//   node live.mjs clear        delete the temporary identity
+//   node live.mjs KEYFILE [SECONDS] [REPORT_DIR]
 //
-// FILE holds what "Copy pairing info" gives, or a ticket and a code. It has to
-// be readable by this user only. Its content is never printed. WEB_BROWSER is
-// chrome, edge, webkit or firefox, WEB_PAGE is the unpacked package.
-import { chmod, mkdir, open, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
+// Opens a session, measures, presses keys, cuts the network with a key held,
+// comes back, leaves with a key held and tries the used key again. KEYFILE
+// holds one session key of the Host. It has to be readable by this user only,
+// is deleted at once and never printed. The browser keeps nothing either.
+//
+// WEB_BROWSER   chrome, edge, webkit or firefox
+// WEB_PAGE      the unpacked package
+// WEB_CONFIRM   a file. Before each cut the test waits until someone who has
+//               seen the held key on the Host creates it, and then removes it.
+import { mkdir, open, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
-import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import * as playwright from 'playwright';
 
 const BROWSER = process.env.WEB_BROWSER ?? 'chrome';
 const PAGE = path.resolve(process.env.WEB_PAGE ?? '../../dist/DeskPane-Web');
-const PROFILE = path.join(os.homedir(), '.cache', 'deskpane-web-live', BROWSER);
-/** Storage belongs to the address, so this has to stay the same. */
-const PORT = 8789;
+const CONFIRM = process.env.WEB_CONFIRM;
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm' };
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -36,9 +37,9 @@ async function takeMaterial(file) {
   // Windows has no such mode. There the folder of the file has to be private.
   const shared = process.platform !== 'win32' && (info.uid !== process.getuid() || (info.mode & 0o077) !== 0);
   if (!info.isFile() || shared) {
-    throw new Error('the pairing file must belong to this user with mode 0600');
+    throw new Error('the key file must belong to this user with mode 0600');
   }
-  const text = await readFile(file, 'utf8');
+  const text = (await readFile(file, 'utf8')).trim();
   const handle = await open(file, 'r+');
   await handle.write(Buffer.alloc(info.size));
   await handle.sync();
@@ -47,82 +48,173 @@ async function takeMaterial(file) {
   return text;
 }
 
+/**
+ * Serves the page and is also the browser's proxy, so that the network can go
+ * away in every browser in the same way. It cannot read what it passes on.
+ */
 async function start() {
+  const tunnels = new Set();
+  let online = true;
   const server = http.createServer(async (request, response) => {
-    const file = path.join(PAGE, path.normalize(new URL(request.url, 'http://x').pathname).replace(/\/$/, '/index.html'));
+    const to = new URL(request.url, 'http://x');
+    // Only a relay for tests has no TLS. All others come as a tunnel below.
+    if (to.host !== 'x' && Number(to.port) !== server.address().port) {
+      if (!online) return response.destroy();
+      const passed = http.request(to, { method: request.method, headers: request.headers }, (answer) => {
+        response.writeHead(answer.statusCode, answer.headers);
+        answer.pipe(response);
+      });
+      passed.on('error', () => response.destroy());
+      return request.pipe(passed);
+    }
+    const file = path.join(PAGE, path.normalize(to.pathname).replace(/\/$/, '/index.html'));
     try {
       response.writeHead(200, { 'content-type': TYPES[path.extname(file)] ?? 'application/octet-stream' }).end(await readFile(file));
     } catch {
       response.end();
     }
   });
-  await new Promise((resolve) => server.listen(PORT, '127.0.0.1', resolve));
-  await mkdir(PROFILE, { recursive: true, mode: 0o700 });
-  await chmod(PROFILE, 0o700);
-  const channel = { chrome: 'chrome', edge: 'msedge' }[BROWSER];
-  const context = await playwright[channel ? 'chromium' : BROWSER].launchPersistentContext(PROFILE, {
-    headless: !process.env.WEB_HEADED, viewport: { width: 1440, height: 900 }, locale: 'en-US',
-    ...(channel && { channel }),
+  const tunnel = (near, hostname, port, opened) => {
+    if (!online) return near.destroy();
+    const far = net.connect(Number(port), hostname, () => {
+      opened(far);
+      near.pipe(far).pipe(near);
+    });
+    for (const socket of [near, far]) {
+      socket.setNoDelay(true);
+      tunnels.add(socket);
+      socket.on('error', () => {});
+      socket.on('close', () => { tunnels.delete(socket); near.destroy(); far.destroy(); });
+    }
+  };
+  server.on('connect', (request, near) => {
+    const { hostname, port } = new URL(`http://${request.url}`);
+    tunnel(near, hostname, port || 443, () => near.write('HTTP/1.1 200 OK\r\n\r\n'));
   });
-  const page = context.pages()[0] ?? await context.newPage();
+  // WebKit asks for sockets without TLS like this.
+  server.on('upgrade', (request, near) => {
+    const { hostname, port, pathname, search } = new URL(request.url);
+    const headers = request.rawHeaders.map((text, i) => text + (i % 2 ? '\r\n' : ': ')).join('');
+    tunnel(near, hostname, port || 80, (far) => far.write(`GET ${pathname}${search} HTTP/1.1\r\n${headers}\r\n`));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const channel = { chrome: 'chrome', edge: 'msedge' }[BROWSER];
+  const browser = await playwright[channel ? 'chromium' : BROWSER].launch({
+    headless: !process.env.WEB_HEADED, proxy: { server: `http://127.0.0.1:${port}`, bypass: '<-loopback>' }, ...(channel && { channel }),
+  });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: 'en-US' });
   page.setDefaultTimeout(20_000);
-  await page.goto(`http://127.0.0.1:${PORT}/`);
+  await page.goto(`http://127.0.0.1:${port}/`);
   await page.locator('#home').waitFor();
-  return { page, stop: async () => { await context.close(); server.closeAllConnections(); server.close(); } };
+  return {
+    browser, page,
+    network(on) {
+      online = on;
+      if (!on) for (const socket of tunnels) socket.destroy();
+    },
+    async stop() { await browser.close(); server.closeAllConnections(); server.close(); },
+  };
 }
+
+/** Counts pictures by the numbers that the Host gave them. */
+const observe = (page) => page.evaluate(async () => {
+  const main = document.querySelector('script[type=module]').src;
+  const load = (name) => import(main.replace('main.js', name));
+  const [{ RelayTransport }, { Desktop }] = await Promise.all([load('transport.js'), load('desktop.js')]);
+  const seen = window.observed = { epochs: {}, health: [], requests: [], gaps: [] };
+  const now = () => Math.round(performance.now());
+  const epoch = (id) => seen.epochs[id] ??= { from: now(), received: [], drawn: 0, keys: 0 };
+  const { open } = RelayTransport.prototype;
+  RelayTransport.prototype.open = async function (...options) {
+    const link = await open.apply(this, options);
+    const { listen, send } = link;
+    link.listen = (on) => listen({
+      ...on,
+      video(frame) {
+        const into = epoch(frame.epoch);
+        into.received.push(frame.seq);
+        into.keys += frame.key ? 1 : 0;
+        into.to = now();
+        on.video(frame);
+      },
+      gap(id, why) { seen.gaps.push({ at: now(), epoch: id, why }); on.gap(id, why); },
+      message(message) {
+        if (message.type === 'video_health') {
+          const { epoch: id, latest, input_epoch, window: w } = message.payload;
+          if (w) seen.health.push({ at: now(), rtt: Math.round(link.rtt() ?? 0), epoch: id, latest, input_epoch, window: w });
+        }
+        on.message(message);
+      },
+    });
+    link.send = (type, payload) => {
+      if (type === 'request_idr') seen.requests.push({ at: now(), ...payload });
+      return send(type, payload);
+    };
+    return link;
+  };
+  const { shown } = Desktop.prototype;
+  Desktop.prototype.shown = function (frame) { epoch(frame.epoch).drawn++; return shown.call(this, frame); };
+});
+
+/** Sums up per epoch. All times are from this browser's clock. */
+const collect = (page) => page.evaluate(() => {
+  const { epochs, health, requests, gaps } = window.observed;
+  const FIELDS = ['duration_ms', 'captured', 'encoded', 'sent', 'bytes', 'idrs', 'expired', 'skipped', 'hold_skips', 'pressure_skips',
+    'capture_max_us', 'encode_max_us', 'queue_max_us', 'send_max_us', 'target_bps', 'encoder_bps', 'recovery_trigger'];
+  return {
+    epochs: Object.entries(epochs).map(([id, { from, to, received, drawn, keys }]) => {
+      const steps = received.slice(1).map((seq, i) => (seq - received[i]) & 0xffff);
+      return {
+        epoch: Number(id), ms: to - from, first: received[0], last: received.at(-1), received: received.length, keys, drawn,
+        not_received: steps.filter((s) => s < 0x8000).reduce((sum, s) => sum + s - 1, 0),
+      };
+    }),
+    host: health.map(({ window: w, ...rest }) => ({ ...rest, ...Object.fromEntries(FIELDS.filter((f) => f in w).map((f) => [f, w[f]])) })),
+    requests, gaps,
+  };
+});
 
 const quantile = (values, q) => values.toSorted((a, b) => a - b)[Math.floor((values.length - 1) * q)];
+const spread = (values) => values.length
+  ? { median: Math.round(quantile(values, 0.5)), p95: Math.round(quantile(values, 0.95)), min: Math.min(...values), count: values.length } : null;
 
-async function pair(file) {
-  const text = await takeMaterial(file);
-  const { page, stop } = await start();
-  try {
-    await page.fill('#ticket', text);
-    const lines = text.trim().split(/\s+/);
-    const code = lines.find((part) => /^\d{6}$/.test(part));
-    // A ticket and a code without the rest of the pairing info.
-    if (!text.includes('SHA256')) {
-      await page.fill('#ticket', lines.find((part) => !/^\d{6}$/.test(part)));
-      await page.fill('#code', code ?? '');
-    }
-    await page.fill('#name', `DeskPane web test (${BROWSER})`);
-    await page.click('#pair-go');
-    await page.locator('#pair-status.good, #pair-status.bad').first().waitFor();
-    const paired = await page.locator('#hosts li').count() > 0;
-    console.log(JSON.stringify({ paired, status: await page.locator('#pair-status').textContent(), device: await page.inputValue('#device-id') }));
-    if (!paired) process.exitCode = 1;
-  } finally {
-    await stop();
-  }
+async function confirmed(what) {
+  console.error(`${what} is held${CONFIRM ? `, waiting for ${CONFIRM}` : ''}`);
+  if (!CONFIRM) return wait(1500);
+  await until('the confirmation from the Host', () => stat(CONFIRM).catch(() => null), 180_000);
+  await unlink(CONFIRM);
 }
 
-async function run(seconds, report) {
-  const { page, stop } = await start();
-  const result = { browser: BROWSER, version: page.context().browser()?.version() };
-  try {
-    const began = Date.now();
-    await page.locator('#hosts .primary').first().click();
-    // Someone may have to allow it on the Host.
+async function run(file, seconds, report) {
+  if (report) await mkdir(report, { recursive: true });
+  const key = await takeMaterial(file);
+  const { browser, page, network, stop } = await start();
+  const result = { browser: BROWSER, version: browser.version() };
+  const covered = async () => (await page.locator('#cover').innerText()).replace(/\s+/g, ' ').trim();
+  const enter = async () => { await page.fill('#key', key); await page.click('#go'); };
+  const live = async (limit) => {
     await until('the picture', async () => {
-      if (await page.locator('#cover-spinner').isHidden() && await page.locator('#cover').isVisible()) {
-        throw new Error((await page.locator('#cover').innerText()).replace(/\s+/g, ' '));
-      }
-      return page.locator('#picture.live').count();
-    }, 120_000);
+      if (await page.locator('#cover').isVisible() && await page.locator('#cover-spinner').isHidden()) throw new Error(await covered());
+      return page.locator('#stage.controlling').count();
+    }, limit);
+  };
+  try {
+    await observe(page);
+    const began = Date.now();
+    await enter();
+    // Someone may have to allow it on the Host.
+    await live(120_000);
     result.first_picture_ms = Date.now() - began;
-    await until('control', () => page.locator('#stage.controlling').count());
     result.size = await page.evaluate(() => [picture.width, picture.height]);
     await page.click('#more');
-    const stats = [];
+    const rows = [];
     for (const end = Date.now() + seconds * 1000; Date.now() < end; await wait(1000)) {
-      const [rtt, rate] = await page.evaluate(() => [...stats.querySelectorAll('dd')].map((d) => d.textContent)).then((d) => [d[1], d[3]]);
-      if (parseFloat(rtt)) stats.push({ rtt: parseFloat(rtt), fps: parseFloat(rate), mbps: parseFloat(rate.split('·')[1]) });
+      const cells = await page.evaluate(() => [...stats.querySelectorAll('dd')].map((d) => d.textContent));
+      if (parseFloat(cells[1])) rows.push({ rtt: parseFloat(cells[1]), fps: parseFloat(cells[3]), mbps: parseFloat(cells[3].split('·')[1]) });
     }
     result.details = (await page.locator('#stats').innerText()).replace(/\s+/g, ' ');
-    for (const key of ['rtt', 'fps', 'mbps']) {
-      const values = stats.map((s) => s[key]);
-      result[key] = { median: quantile(values, 0.5), p95: quantile(values, 0.95), min: Math.min(...values) };
-    }
+    for (const name of ['rtt', 'fps', 'mbps']) result[name] = spread(rows.map((r) => r[name]));
     await page.click('#more');
 
     // The counter of the test pattern: which pictures arrive, and in order.
@@ -180,30 +272,45 @@ async function run(seconds, report) {
     await page.keyboard.press('Shift+KeyB');
     await page.mouse.wheel(0, 200);
     await wait(700);
-    if (report) {
-      await mkdir(report, { recursive: true });
-      await page.screenshot({ path: path.join(report, `${BROWSER}.png`) });
-    }
+    if (report) await page.screenshot({ path: path.join(report, `${BROWSER}.png`) });
+
     await page.keyboard.down('KeyW');
-    await wait(200);
+    await confirmed('W');
+    network(false);
+    console.error('the network is gone');
+    await wait(12_000);
+    network(true);
+    const back = Date.now();
+    await live(60_000);
+    result.back_after_ms = Date.now() - back;
+    await page.keyboard.up('KeyW');
+    await page.locator('#stage').focus();
+    await page.keyboard.down('KeyE');
+    await confirmed('E');
+    await page.click('#leave');
+    console.error('left with E held');
+    await page.locator('#home').waitFor();
+    await enter();
+    await until('an answer to the used key', () => page.locator('#cover-spinner').isHidden(), 60_000);
+    result.used_key = await covered();
   } catch (error) {
     result.error = error.message;
     process.exitCode = 1;
   } finally {
-    // With W still held, so that the Host has something to release.
+    result.pictures = await collect(page).catch(() => null);
+    network(true);
     await page.locator('#leave').click({ timeout: 2000 }).catch(() => {});
     await wait(500);
     await stop();
   }
-  console.log(JSON.stringify(result, null, 2));
+  const { pictures, ...summary } = result;
+  console.log(JSON.stringify({ ...summary, epochs: pictures?.epochs, requests: pictures?.requests.length, gaps: pictures?.gaps.length }, null, 2));
   if (report) await writeFile(path.join(report, `${BROWSER}.json`), JSON.stringify(result, null, 2));
 }
 
-const [command, ...args] = process.argv.slice(2);
-if (command === 'pair' && args[0]) await pair(args[0]);
-else if (command === 'run') await run(Number(args[0]) || 15, args[1] && path.resolve(args[1]));
-else if (command === 'clear') await rm(PROFILE, { recursive: true, force: true });
+const [file, seconds, report] = process.argv.slice(2);
+if (file) await run(file, Number(seconds) || 15, report && path.resolve(report));
 else {
-  console.error('usage: live.mjs pair FILE | run [SECONDS] [REPORT_DIR] | clear');
+  console.error('usage: live.mjs KEYFILE [SECONDS] [REPORT_DIR]');
   process.exitCode = 2;
 }
