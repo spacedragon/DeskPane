@@ -39,6 +39,58 @@ const DENIED: Status = Status::Failed {
 };
 
 #[tokio::test]
+async fn matching_welcome_waits_for_the_installer_commit() {
+    let caps = Capabilities {
+        control_state: true,
+        host_update: Some(String::new()),
+        host_update_commit: true,
+        ..Default::default()
+    };
+    let (commit, pending) = tokio::sync::watch::channel(false);
+    let (mut visit, welcome) = Visit::configured(caps, false, false, Arc::default(), |runtime| {
+        runtime.update_committed = pending;
+    })
+    .await;
+    assert!(welcome.capabilities.host_update_commit);
+    assert_eq!(
+        welcome.capabilities.host_update.as_deref(),
+        Some(crate::VERSION)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), status(&mut visit))
+            .await
+            .is_err()
+    );
+    visit.mode(true).await;
+    visit.send(INSTALL).await;
+    assert_eq!(status(&mut visit).await, DENIED);
+    commit.send_replace(true);
+    assert_eq!(
+        status(&mut visit).await,
+        Status::Committed {
+            version: crate::VERSION.into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_reconnect_after_commit_receives_confirmation_immediately() {
+    let caps = Capabilities {
+        control_state: true,
+        host_update: Some(String::new()),
+        host_update_commit: true,
+        ..Default::default()
+    };
+    let (mut visit, _) = Visit::open(caps, false, false).await;
+    assert_eq!(
+        status(&mut visit).await,
+        Status::Committed {
+            version: crate::VERSION.into()
+        }
+    );
+}
+
+#[tokio::test]
 async fn legacy_and_view_only_cannot_start_an_update() {
     let (mut old, welcome) = Visit::open(Capabilities::default(), false, false).await;
     assert_eq!(welcome.capabilities.host_update, None);

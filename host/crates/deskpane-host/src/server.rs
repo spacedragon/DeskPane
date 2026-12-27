@@ -43,6 +43,11 @@ pub struct RunningHostServer {
 }
 
 impl RunningHostServer {
+    #[cfg(windows)]
+    pub(crate) fn listening(&self) -> bool {
+        !self.join_handle.is_finished()
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());

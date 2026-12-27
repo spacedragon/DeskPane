@@ -385,6 +385,11 @@ impl LocalHost {
         })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn live_quic(&self) -> Option<&IrohServer> {
+        self.iroh.as_ref().filter(|listener| listener.listening())
+    }
+
     fn current_addresses(&self) -> (HostAddresses, Option<IrohStatus>) {
         let iroh = self.iroh.as_ref().map(IrohServer::status);
         let current = self.runtime.addresses.borrow().clone();

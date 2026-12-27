@@ -258,6 +258,8 @@ pub enum HostUpdateStatus {
     Downloading { version: String, percent: Option<u8> },
     Verifying { version: String },
     Restarting { version: String },
+    /// Sent only on a desktop that requested installation confirmation.
+    Committed { version: String },
     Failed { reason: UpdateFailure },
 }
 
@@ -284,6 +286,9 @@ pub struct Capabilities {
     /// Empty in a desktop Hello, running version in Welcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_update: Option<String>,
+    /// Request a post-commit notice on this authenticated reconnect.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub host_update_commit: bool,
     pub keyboard: bool,
     pub mouse_absolute: bool,
     pub mouse_relative: bool,
@@ -371,6 +376,7 @@ impl Default for Capabilities {
     fn default() -> Self {
         Self {
             host_update: None,
+            host_update_commit: false,
             keyboard: true,
             mouse_absolute: true,
             mouse_relative: false,

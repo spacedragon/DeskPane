@@ -170,7 +170,7 @@ pub trait UpgradeOps {
     fn verify_previous(&mut self) -> Result<(), Self::Error>;
     fn restart_previous(&mut self) -> Result<(), Self::Error>;
     /// Removes the previous programs after a successful update.
-    fn commit(&mut self);
+    fn commit(&mut self) -> Result<(), Self::Error>;
 }
 
 /// Updates the installed service. If any step fails, the previous programs
@@ -198,8 +198,7 @@ pub fn upgrade<O: UpgradeOps>(ops: &mut O) -> Result<(), Vec<O::Error>> {
             return Err(recover(ops, error));
         }
     }
-    ops.commit();
-    Ok(())
+    ops.commit().map_err(|error| recover(ops, error))
 }
 
 fn recover<O: UpgradeOps>(ops: &mut O, error: O::Error) -> Vec<O::Error> {
@@ -471,6 +470,36 @@ pub fn to_close(running: &[Running], own: u32) -> Result<Vec<u32>, CloseRefusal>
     Ok(running.iter().map(|p| p.id).collect())
 }
 
+/// Captured by the running agent, never supplied by a client. An Iroh
+/// listener is optional only when the predecessor itself was TLS-only.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ServiceIdentity {
+    pub console: u32,
+    pub host: String,
+    pub fingerprint: String,
+    pub tls_port: u16,
+    pub endpoint: Option<String>,
+    pub fixed_quic_port: Option<u16>,
+}
+
+impl ServiceIdentity {
+    pub fn accepts(&self, actual: &Self) -> bool {
+        self.console == actual.console
+            && !self.host.is_empty()
+            && self.host == actual.host
+            && !self.fingerprint.is_empty()
+            && self.fingerprint == actual.fingerprint
+            && self.tls_port == actual.tls_port
+            && self
+                .fixed_quic_port
+                .is_none_or(|port| actual.fixed_quic_port == Some(port))
+            && self
+                .endpoint
+                .as_ref()
+                .is_none_or(|id| !id.is_empty() && actual.endpoint.as_ref() == Some(id))
+    }
+}
+
 /// Only the live agent of the current console can confirm this service start.
 pub fn agent_ready(console: u32, session: u32, alive: bool, answered: bool) -> bool {
     console != 0 && console != u32::MAX && console == session && alive && answered
@@ -572,6 +601,7 @@ mod tests {
         stopped_meanwhile: bool,
         // (console session, child answered) on successive supervisor polls.
         startup: Vec<(u32, bool)>,
+        remote: Option<(ServiceIdentity, ServiceIdentity)>,
     }
 
     impl Fake {
@@ -728,15 +758,18 @@ mod tests {
             self.step("ready")?;
             for &(console, answered) in &self.startup {
                 assert!(!self.committed && self.aside.contains(&"old"));
-                if agent_ready(console, 4, true, answered) {
+                let transport = self.remote.as_ref().is_none_or(|(old, new)| old.accepts(new));
+                if agent_ready(console, 4, true, answered && transport) {
                     return Ok(());
                 }
             }
             Err("agent timeout")
         }
-        fn commit(&mut self) {
+        fn commit(&mut self) -> Result<(), Self::Error> {
+            self.step("commit")?;
             self.aside.clear();
             self.committed = true;
+            Ok(())
         }
     }
 
@@ -761,6 +794,66 @@ mod tests {
             ("new", false, Some("new"))
         );
         assert!(f.committed && f.aside.is_empty() && !f.staged);
+    }
+
+    #[test]
+    fn healthy_ipc_cannot_commit_a_lost_transport_or_different_identity() {
+        let old = ServiceIdentity {
+            console: 4,
+            host: "paired".into(),
+            fingerprint: "tls".into(),
+            tls_port: 39450,
+            endpoint: Some("quic".into()),
+            fixed_quic_port: Some(39450),
+        };
+        let tls = ServiceIdentity {
+            endpoint: None,
+            fixed_quic_port: None,
+            ..old.clone()
+        };
+        for new in [
+            tls.clone(),
+            ServiceIdentity {
+                tls_port: 39451,
+                ..old.clone()
+            },
+            ServiceIdentity {
+                fixed_quic_port: None,
+                ..old.clone()
+            },
+            ServiceIdentity {
+                endpoint: Some("different".into()),
+                ..old.clone()
+            },
+            ServiceIdentity {
+                fingerprint: "other".into(),
+                ..old.clone()
+            },
+            ServiceIdentity {
+                host: "other".into(),
+                ..old.clone()
+            },
+            ServiceIdentity {
+                console: 5,
+                ..old.clone()
+            },
+        ] {
+            let mut f = Fake::old();
+            f.remote = Some((old.clone(), new));
+            assert_eq!(upgrade(&mut f), Err(vec!["agent timeout"]));
+            previous_service_runs(&f);
+        }
+        let mut lost = Fake::old();
+        lost.remote = Some((old.clone(), old.clone()));
+        lost.fail.push("commit");
+        assert_eq!(upgrade(&mut lost), Err(vec!["commit"]));
+        previous_service_runs(&lost);
+        for new in [old, tls] {
+            let mut f = Fake::old();
+            f.remote = Some((new.clone(), new));
+            assert_eq!(upgrade(&mut f), Ok(()));
+            assert!(f.committed);
+        }
     }
 
     #[test]

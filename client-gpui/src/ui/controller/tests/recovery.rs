@@ -365,7 +365,7 @@ fn loopback_with_updater(
 
 /// Simulate an installer that had to put the previous executable back.
 /// The same paired Host comes back on the same loopback address. The
-/// controller must redial once without changing its saved preference.
+/// controller must redial both times without changing its saved preference.
 #[test]
 fn host_update_reconnects_and_detects_rollback() {
     use deskpane_host::update::{Outcome, Prepared};
@@ -393,12 +393,31 @@ fn host_update_reconnects_and_detects_rollback() {
     let trace = Arc::new(Mutex::new(Trace::default()));
     let (client, events) = HostSessionClient::new(Arc::new(Limited(transport, trace.clone())));
     client.set_local_clipboard(true);
+    // All three instances use one test binary. Give only the provisional
+    // replacement its advertised version, retaining real session IDs,
+    // authenticated transport, commit notices and disconnect events.
+    let (tx, incoming) = async_channel::unbounded();
+    shared_runtime().spawn(async move {
+        let mut welcomes = 0;
+        while let Ok(mut event) = events.recv().await {
+            if let HostClientEvent::Connected { welcome, .. } = &mut event {
+                welcomes += 1;
+                if welcomes == 2 {
+                    assert!(welcome.capabilities.host_update_commit);
+                    welcome.capabilities.host_update = Some(TARGET.to_owned());
+                }
+            }
+            if tx.try_send(event).is_err() {
+                break;
+            }
+        }
+    });
     let mut app = TestAppContext::single();
     app.update(gpui_kit::init);
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
     ctrl.update(&mut app, |ctrl, cx| {
         ctrl.host_client = Arc::new(client);
-        ctrl._host_task = AppController::spawn_host_events(events, cx);
+        ctrl._host_task = AppController::spawn_host_events(incoming, cx);
         ctrl.local_clipboard = Box::new(Board::default());
     });
     let mut s = Session { app: &mut app, ctrl, host: () };
@@ -426,6 +445,28 @@ fn host_update_reconnects_and_detects_rollback() {
     s.until("link lost", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
     s.until("Host retired", |_| host.active_session_client_id.try_lock().is_ok_and(|slot| slot.is_none()));
     drop(host);
+    let store = HostStore::new(dir.path()).unwrap();
+    let state = store.load_state().unwrap();
+    let mut candidate = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+    let (_uncommitted, pending) = tokio::sync::watch::channel(false);
+    candidate.update_committed = pending;
+    candidate.video_stream_provider = None;
+    candidate.audio_stream_provider = None;
+    candidate.scene_source = None;
+    candidate.gamepad_source = None;
+    let candidate = Arc::new(candidate);
+    let server = rt.block_on(IrohServer::start_with_options(candidate.clone(), port, true)).unwrap().unwrap();
+    s.until("provisional Welcome", |ctrl| ctrl.is_host_connected_for(id));
+    s.ctrl.read_with(s.app, |ctrl, _| {
+        assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
+        assert_eq!(ctrl.host_software(id).0, Some(tr::host_update_version(TARGET)));
+        assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_restart(TARGET)));
+        assert_eq!(ctrl.host_software(id).2, None);
+    });
+    rt.block_on(server.shutdown());
+    s.until("rollback disconnect", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
+    s.until("replacement retired", |_| candidate.active_session_client_id.try_lock().is_ok_and(|slot| slot.is_none()));
+    drop(candidate);
     // An unrelated listener can now occupy the former Host port. Even a
     // successful TCP connection and GUI frame must leave rollback available.
     let occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -457,7 +498,7 @@ fn host_update_reconnects_and_detects_rollback() {
     s.ctrl.update(s.app, |ctrl, _| {
         assert!(!ctrl.auto_reconnect);
         assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_mismatch(TARGET)));
-        assert_eq!(trace.lock().dials.len(), 2);
+        assert_eq!(trace.lock().dials.len(), 3);
         assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
         ctrl.disconnect_host();
     });

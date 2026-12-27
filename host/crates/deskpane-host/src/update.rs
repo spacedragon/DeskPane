@@ -21,6 +21,14 @@ pub type ResultOfCheck = Result<Outcome, Failure>;
 pub type Prepare =
     fn(watch::Sender<Status>, HostUpdate) -> Pin<Box<dyn Future<Output = ResultOfCheck> + Send>>;
 
+// Set to pending before the replacement opens any listening socket. A
+// failed installation exits without publishing a positive confirmation.
+static COMMITTED: std::sync::OnceLock<watch::Sender<bool>> = std::sync::OnceLock::new();
+
+pub fn installation() -> &'static watch::Sender<bool> {
+    COMMITTED.get_or_init(|| watch::channel(true).0)
+}
+
 static UPDATER: std::sync::OnceLock<Prepare> = std::sync::OnceLock::new();
 
 pub fn register(prepare: Prepare) {

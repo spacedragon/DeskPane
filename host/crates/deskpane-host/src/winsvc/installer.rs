@@ -608,6 +608,8 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 /// Carries out the steps of `crate::winsvc_model::upgrade`.
 struct Updater<'a> {
     service: &'a Service,
+    expected: Option<ServiceIdentity>,
+    verification: Option<update::Verification>,
     source: fs::File,
     previous: [u8; 32],
     staged: PathBuf,
@@ -677,6 +679,12 @@ impl UpgradeOps for Updater<'_> {
     }
 
     fn swap(&mut self) -> Result<()> {
+        if let Some(expected) = self.expected.take() {
+            if !self.stopped_running {
+                return Err(denied());
+            }
+            self.verification = Some(update::Verification::begin(expected)?);
+        }
         for program in [installed()?, legacy_application()?] {
             if program.try_exists()? {
                 let meta = fs::symlink_metadata(&program)?;
@@ -695,6 +703,7 @@ impl UpgradeOps for Updater<'_> {
     }
 
     fn unswap(&mut self) -> Result<()> {
+        self.verification = None;
         let mut failed = Vec::new();
         if self.swapped {
             match fs::rename(installed()?, &self.staged) {
@@ -730,17 +739,23 @@ impl UpgradeOps for Updater<'_> {
         self.service.start_and_verify(true, &mut false)
     }
 
-    fn commit(&mut self) {
+    fn commit(&mut self) -> Result<()> {
+        if let Some(check) = &self.verification {
+            update::console()?;
+            check.commit()?;
+            self.verification = None;
+        }
         for (_, aside) in self.kept.drain(..) {
             let _ = retire(&aside);
         }
+        Ok(())
     }
 }
 
 /// Replaces the program of an installed service and keeps its state, so that
 /// paired devices stay paired. A failed update starts the previous program
 /// again, see `crate::winsvc_model::upgrade`.
-fn upgrade(service: &Service) -> Result<()> {
+fn upgrade(service: &Service, expected: Option<ServiceIdentity>) -> Result<()> {
     let mut source = source_image()?;
     // Let a start or stop in progress finish first. Whether the service runs
     // afterwards is decided by whether this update's stop request stopped
@@ -756,6 +771,8 @@ fn upgrade(service: &Service) -> Result<()> {
     }
     let mut updater = Updater {
         service,
+        expected,
+        verification: None,
         source,
         previous: image_digest(&installed()?)?,
         staged: root()?.join(format!("deskpane.exe.{}.new", uuid::Uuid::new_v4())),
@@ -849,9 +866,9 @@ pub fn manage(role: &Role) -> Result<()> {
     }
     // A service handoff is upgrade-only. Recheck the installed predecessor
     // under the same setup mutex as local updates before touching the service.
-    if role == &Role::ServiceUpdate {
-        update::verify_predecessor()?;
-    }
+    let expected = (role == &Role::ServiceUpdate)
+        .then(update::verify_predecessor)
+        .transpose()?;
     let cmd = wide(format!("\"{}\" --service", installed()?.display()));
     let manager = Service::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     let rights =
@@ -885,13 +902,13 @@ pub fn manage(role: &Role) -> Result<()> {
                 rule
             }
             Role::ServiceUpdate => {
-                let result = upgrade(service);
+                let result = upgrade(service, expected);
                 // The helper is still mapped. Use the installer's normal
                 // retirement path after it has released its source handle.
                 let _ = retire(&std::env::current_exe()?);
                 result
             }
-            Role::Install | Role::Upgrade => upgrade(service),
+            Role::Install | Role::Upgrade => upgrade(service, None),
             Role::Start => service.switch(true),
             _ => Err(denied()),
         };

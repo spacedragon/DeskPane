@@ -450,6 +450,9 @@ impl Arrival {
             return None;
         }
         let _ = fs::write(directory.join("started"), std::process::id().to_string());
+        if host.is_some() {
+            deskpane_host::update::installation().send_replace(false);
+        }
         Some(Self { directory, host })
     }
 
@@ -469,6 +472,7 @@ impl Arrival {
                     return;
                 }
                 drop(self.host);
+                deskpane_host::update::installation().send_replace(true);
             } else {
                 let _ = fs::remove_dir_all(super::downloads());
             }

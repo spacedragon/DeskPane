@@ -10,6 +10,7 @@ pub(super) struct Remote {
     status: Option<Status>,
     result: Option<ResultState>,
     deadline: Option<Instant>,
+    awaiting_commit: bool,
 }
 
 enum ResultState {
@@ -21,14 +22,21 @@ enum ResultState {
 
 impl Remote {
     pub(super) fn connected(&mut self, id: &str, identity: &str, version: Option<String>) {
+        // Welcome proves which binary answered, even while the watchdog
+        // or the service installer can still restore its predecessor.
+        self.expire(Instant::now());
+        if self.restarting(Some(id))
+            && identity == self.identity
+            && matches!(&self.status, Some(Status::Restarting { version: wanted }) if version.as_ref() == Some(wanted))
+        {
+            self.version = version;
+            self.awaiting_commit = true;
+            return;
+        }
         let result = match self.status.take() {
-            Some(Status::Restarting { version: wanted }) if self.host == id => Some(
-                if identity == self.identity && Some(&wanted) == version.as_ref() {
-                    ResultState::Verified
-                } else {
-                    ResultState::Mismatch(wanted)
-                },
-            ),
+            Some(Status::Restarting { version: wanted }) if self.host == id => {
+                Some(ResultState::Mismatch(wanted))
+            }
             _ => None,
         };
         *self = Self {
@@ -45,6 +53,7 @@ impl Remote {
     }
 
     pub(super) fn disconnected(&mut self) {
+        self.awaiting_commit = false;
         if self.deadline.is_some() && !matches!(self.status, Some(Status::Restarting { .. })) {
             self.status = None;
             self.deadline = None;
@@ -56,15 +65,27 @@ impl Remote {
         if self.deadline.is_some_and(|d| now >= d) {
             self.status = None;
             self.deadline = None;
+            self.awaiting_commit = false;
             self.result = Some(ResultState::Unverified);
         }
     }
 
     pub(super) fn report(&mut self, status: Status) {
+        self.expire(Instant::now());
         if self.deadline.is_none() {
             return;
         }
-        let seconds = match status {
+        let seconds = match &status {
+            Status::Committed { version } => {
+                if self.awaiting_commit && self.version.as_ref() == Some(version) {
+                    self.awaiting_commit = false;
+                    self.status = None;
+                    self.deadline = None;
+                    self.result = Some(ResultState::Verified);
+                }
+                return;
+            }
+            _ if self.awaiting_commit => return,
             Status::Current | Status::Available { .. } | Status::Failed { .. } => None,
             Status::Checking => Some(45),
             Status::Downloading { .. } | Status::Verifying { .. } => Some(920),
@@ -84,6 +105,7 @@ impl Remote {
             });
         }
         Some(match self.status.as_ref()? {
+            Status::Committed { .. } => return None,
             Status::Checking => tr::checking_for_updates().into(),
             Status::Current => tr::updates_up_to_date().into(),
             Status::Available { version } => tr::update_available(version),
@@ -203,7 +225,23 @@ mod tests {
     #[test]
     fn only_the_expected_host_and_version_confirm_success() {
         let mut state = restarting();
+        let deadline = state.deadline;
+        let committed = Status::Committed {
+            version: "1.1.0".into(),
+        };
+        state.report(committed.clone());
         state.connected("iroh:device", "server", Some("1.1.0".into()));
+        state.report(Status::Committed {
+            version: "wrong".into(),
+        });
+        assert_eq!(state.deadline, deadline);
+        assert!(state.result.is_none() && state.restarting(Some("iroh:device")));
+        state.disconnected();
+        state.report(committed.clone());
+        assert_eq!(state.deadline, deadline);
+        assert!(state.result.is_none());
+        state.connected("iroh:device", "server", Some("1.1.0".into()));
+        state.report(committed);
         assert!(matches!(state.result, Some(ResultState::Verified)));
         assert!(!state.restarting(Some("iroh:device")));
         for (id, version) in [
@@ -221,6 +259,22 @@ mod tests {
     }
 
     #[test]
+    fn matching_welcome_without_commit_can_still_roll_back_or_time_out() {
+        let mut state = restarting();
+        state.connected("iroh:device", "server", Some("1.1.0".into()));
+        state.disconnected();
+        state.connected("iroh:device", "server", Some("1.0.0".into()));
+        assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
+        let mut state = restarting();
+        state.connected("iroh:device", "server", Some("1.1.0".into()));
+        state.expire(Instant::now() + Duration::from_secs(151));
+        state.report(Status::Committed {
+            version: "1.1.0".into(),
+        });
+        assert!(matches!(state.result, Some(ResultState::Unverified)));
+    }
+
+    #[test]
     fn disconnect_or_timeout_is_never_success_or_an_install_retry() {
         let mut state = restarting();
         state.expire(Instant::now() + Duration::from_secs(151));
@@ -230,7 +284,7 @@ mod tests {
             version: "1.1.0".into(),
         });
         assert!(state.status.is_none());
-        state.deadline = Some(Instant::now());
+        state.deadline = Some(Instant::now() + Duration::from_secs(45));
         state.report(Status::Verifying {
             version: "1.1.0".into(),
         });

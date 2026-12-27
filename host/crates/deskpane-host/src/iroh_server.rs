@@ -127,6 +127,8 @@ pub struct IrohServer {
     mdns: bool,
     _publisher: Option<deskpane_iroh::LanPublisher>,
     listener: tokio::task::JoinHandle<()>,
+    #[cfg(windows)]
+    target_port: u16,
 }
 
 impl IrohServer {
@@ -256,7 +258,22 @@ impl IrohServer {
             mdns: advertising || publisher.is_some(),
             _publisher: publisher,
             listener,
+            #[cfg(windows)]
+            target_port,
         })
+    }
+
+    /// A fixed route must survive replacement. Hosts already using
+    /// ephemeral ports may acquire a different port after restarting.
+    #[cfg(windows)]
+    pub(crate) fn fixed_port(&self) -> Option<u16> {
+        self.bound_sockets().iter().any(|addr| addr.port() == self.target_port)
+            .then_some(self.target_port)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn listening(&self) -> bool {
+        !self.listener.is_finished() && !self.bound_sockets().is_empty()
     }
 
     /// Returns the local UDP socket addresses currently bound by this QUIC endpoint.

@@ -2926,6 +2926,7 @@ impl AppController {
             self.store_data.client_name.clone(),
             explicit,
             self.keeps_last_picture(),
+            self.host_update.restarting(self.session_host_id()),
         );
     }
 

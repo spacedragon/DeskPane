@@ -760,6 +760,7 @@ pub struct HostRuntime {
     #[cfg(test)]
     first_clipboard_event: Option<control_notice_tests::First>,
     pub updater: Option<crate::update::Prepare>,
+    pub update_committed: tokio::sync::watch::Receiver<bool>,
     pub heartbeat_timeout: Duration,
     /// Service only. Changing the generation cancels even a blocked read/write.
     pub service_gate: Option<tokio::sync::watch::Sender<bool>>,
@@ -828,6 +829,7 @@ impl HostRuntime {
             #[cfg(test)]
             first_clipboard_event: None,
             updater: crate::update::registered(),
+            update_committed: crate::update::installation().subscribe(),
             heartbeat_timeout: Duration::from_millis(DEFAULT_HEARTBEAT_TIMEOUT_MS as u64),
             service_gate: None,
             service_clipboard: None,
@@ -2351,8 +2353,11 @@ async fn handle_control_session<S>(
     let updates = hello.capabilities.host_update.as_deref() == Some("")
         && hello.capabilities.control_state;
     let mut update = crate::update::Visit::default();
+    let mut confirm_update = updates && hello.capabilities.host_update_commit;
+    let mut committed = runtime.update_committed.clone();
     let negotiated_caps = Capabilities {
         host_update: updates.then(|| crate::VERSION.to_owned()),
+        host_update_commit: confirm_update,
         gamepad: slot_guard.gamepad.is_some(),
         app_scene: preferences.is_some(),
         host_scene,
@@ -2559,7 +2564,7 @@ async fn handle_control_session<S>(
         // visible controller has reconfirmed text after a Host pause.
         let current_control = || text_epoch != 0 && text_epoch == *runtime.text_epoch.borrow();
         let update_allowed = |controlling: bool| {
-            updates && controlling && supports_desktop_input
+            updates && *runtime.update_committed.borrow() && controlling && supports_desktop_input
                 && hello.capabilities.keyboard && hello.capabilities.mouse_absolute
                 && host_control_enabled && !control_paused_for_display_change && current_control()
                 && runtime.service_gate.as_ref().is_none_or(|gate| *gate.borrow())
@@ -2828,6 +2833,15 @@ async fn handle_control_session<S>(
         discard_copies &= !deferred.is_empty();
         let can_replay = toggling.is_none() || discard_copies;
         tokio::select! {
+            ready = async { committed.wait_for(|ready| *ready).await.is_ok() }, if confirm_update => {
+                confirm_update = false;
+                if ready {
+                    let status = deskpane_protocol::HostUpdateStatus::Committed {
+                        version: crate::VERSION.to_owned(),
+                    };
+                    outbound.push(WireMessage::v1(MessageBody::HostUpdateStatus(status)));
+                }
+            }
             event = update.next() => {
                 use crate::update::Event;
                 let status = match event {
