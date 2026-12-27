@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -121,10 +122,41 @@ fn pcm_allowed(
     approved.is_some() && monitored == approved && current == approved
 }
 
-/// Whether sound of more than `MAX_QUEUE_MS` is still waiting to be sent.
-fn overdue(queued: usize, packet: usize, frame_ms: u16) -> bool {
-    const MAX_QUEUE_MS: usize = 100;
-    queued * usize::from(frame_ms.max(1)) > MAX_QUEUE_MS * packet
+/// Sound that the path does not take yet. The QUIC send buffer would hold
+/// seconds of Opus, and all of it would be heard late. Players skip what is
+/// late, so the newest is worth keeping.
+struct Backlog<T> {
+    frames: VecDeque<T>,
+    frame_ms: usize,
+    skipped: u64,
+}
+
+impl<T> Backlog<T> {
+    /// What waits here at most, and in the send buffer before it.
+    const KEPT_MS: usize = 80;
+    const AHEAD_MS: usize = 20;
+
+    fn new(frame_ms: u16) -> Self {
+        Self { frames: VecDeque::new(), frame_ms: usize::from(frame_ms.max(1)), skipped: 0 }
+    }
+
+    fn push(&mut self, frame: T) {
+        self.frames.push_back(frame);
+        while self.frames.len() * self.frame_ms > Self::KEPT_MS {
+            self.frames.pop_front();
+            self.skipped += 1;
+        }
+    }
+
+    /// The next frame, if the send buffer with `queued` bytes is short enough.
+    fn next(&mut self, queued: usize, size: impl Fn(&T) -> usize) -> Option<T> {
+        // Silence takes only a few bytes and says little about the buffer.
+        let packet = size(self.frames.front()?).max(96);
+        if queued * self.frame_ms > Self::AHEAD_MS * packet {
+            return None;
+        }
+        self.frames.pop_front()
+    }
 }
 
 impl ActiveAudioStream {
@@ -181,7 +213,7 @@ impl ActiveAudioStream {
 
         let sender_task = tokio::spawn(async move {
             let mut frame_seq: u16 = 0;
-            let mut skipped = 0u64;
+            let mut waiting = Backlog::new(frame_duration_ms);
             let mut stats = DatagramMediaSendStats::default();
             let mut unsupported_logged = false;
             let mut mtu_logged = false;
@@ -190,7 +222,7 @@ impl ActiveAudioStream {
             let mut window_bytes = 0u64;
             let mut window_peak = 0.0f32;
 
-            while let Some(ev) = event_rx.recv().await {
+            'stream: while let Some(ev) = event_rx.recv().await {
                 match ev {
                     AudioPipelineEvent::Started {
                         stream_id,
@@ -222,6 +254,7 @@ impl ActiveAudioStream {
                                 deskpane_iroh::pcm::candidate(&conn),
                             )
                         {
+                            waiting.frames.clear();
                             continue;
                         }
                         let header = MediaDatagramHeader::audio_datagram(
@@ -232,78 +265,73 @@ impl ActiveAudioStream {
                             frame.payload.len(),
                         );
 
-                        // The send buffer holds seconds of Opus. Whatever waits there
-                        // is heard late, and so is everything behind it.
-                        if overdue(
+                        waiting.push((header, frame));
+                        while let Some((header, frame)) = waiting.next(
                             deskpane_iroh::queued_datagram_bytes(&conn),
-                            deskpane_protocol::MEDIA_HEADER_LEN + frame.payload.len(),
-                            frame_duration_ms,
+                            |(_, frame)| deskpane_protocol::MEDIA_HEADER_LEN + frame.payload.len(),
                         ) {
-                            skipped += 1;
-                            continue;
-                        }
-
-                        match send_media_datagram(&conn, &header, &frame.payload, &mut stats) {
-                            Ok(DatagramMediaSendOutcome::Sent) => {
-                                window_packets = window_packets.saturating_add(1);
-                                window_bytes = window_bytes
-                                    .saturating_add(frame.payload.len() as u64);
-                                if frame.input_peak_linear > window_peak {
-                                    window_peak = frame.input_peak_linear;
+                            match send_media_datagram(&conn, &header, &frame.payload, &mut stats) {
+                                Ok(DatagramMediaSendOutcome::Sent) => {
+                                    window_packets = window_packets.saturating_add(1);
+                                    window_bytes = window_bytes
+                                        .saturating_add(frame.payload.len() as u64);
+                                    if frame.input_peak_linear > window_peak {
+                                        window_peak = frame.input_peak_linear;
+                                    }
+                                    let elapsed = window_start.elapsed();
+                                    if elapsed >= Duration::from_secs(5) {
+                                        let secs = elapsed.as_secs_f64().max(0.001);
+                                        let pkt_per_sec = window_packets as f64 / secs;
+                                        let kbps = (window_bytes as f64 * 8.0) / (secs * 1_000.0);
+                                        let peak_dbfs = if window_peak > 1.5848932e-5 {
+                                            20.0 * (window_peak as f64).log10()
+                                        } else {
+                                            -96.0
+                                        };
+                                        tracing::info!(
+                                            stream_id,
+                                            total_packets = stats.packets_sent,
+                                            pkt_per_sec = format_args!("{pkt_per_sec:.1}"),
+                                            bitrate_kbps = format_args!("{kbps:.1}"),
+                                            peak_dbfs = format_args!("{peak_dbfs:.1}"),
+                                            dropped_mtu = stats.packets_dropped_mtu,
+                                            unsupported = stats.packets_unsupported,
+                                            skipped = waiting.skipped,
+                                            "host audio datagram stats"
+                                        );
+                                        window_start = Instant::now();
+                                        window_packets = 0;
+                                        window_bytes = 0;
+                                        window_peak = 0.0;
+                                    }
                                 }
-                                let elapsed = window_start.elapsed();
-                                if elapsed >= Duration::from_secs(5) {
-                                    let secs = elapsed.as_secs_f64().max(0.001);
-                                    let pkt_per_sec = window_packets as f64 / secs;
-                                    let kbps = (window_bytes as f64 * 8.0) / (secs * 1_000.0);
-                                    let peak_dbfs = if window_peak > 1.5848932e-5 {
-                                        20.0 * (window_peak as f64).log10()
-                                    } else {
-                                        -96.0
-                                    };
-                                    tracing::info!(
-                                        stream_id,
-                                        total_packets = stats.packets_sent,
-                                        pkt_per_sec = format_args!("{pkt_per_sec:.1}"),
-                                        bitrate_kbps = format_args!("{kbps:.1}"),
-                                        peak_dbfs = format_args!("{peak_dbfs:.1}"),
-                                        dropped_mtu = stats.packets_dropped_mtu,
-                                        unsupported = stats.packets_unsupported,
-                                        skipped,
-                                        "host audio datagram stats"
-                                    );
-                                    window_start = Instant::now();
-                                    window_packets = 0;
-                                    window_bytes = 0;
-                                    window_peak = 0.0;
+                                Ok(DatagramMediaSendOutcome::DroppedTooLarge {
+                                    packet_len,
+                                    max_datagram_size,
+                                }) => {
+                                    if !mtu_logged {
+                                        mtu_logged = true;
+                                        tracing::warn!(
+                                            stream_id,
+                                            packet_len,
+                                            max_datagram_size,
+                                            "audio datagram exceeded QUIC MTU"
+                                        );
+                                    }
                                 }
-                            }
-                            Ok(DatagramMediaSendOutcome::DroppedTooLarge {
-                                packet_len,
-                                max_datagram_size,
-                            }) => {
-                                if !mtu_logged {
-                                    mtu_logged = true;
-                                    tracing::warn!(
-                                        stream_id,
-                                        packet_len,
-                                        max_datagram_size,
-                                        "audio datagram exceeded QUIC MTU"
-                                    );
+                                Ok(DatagramMediaSendOutcome::Unsupported) => {
+                                    if !unsupported_logged {
+                                        unsupported_logged = true;
+                                        tracing::warn!(
+                                            stream_id,
+                                            "peer QUIC connection does not support unreliable datagrams"
+                                        );
+                                    }
                                 }
-                            }
-                            Ok(DatagramMediaSendOutcome::Unsupported) => {
-                                if !unsupported_logged {
-                                    unsupported_logged = true;
-                                    tracing::warn!(
-                                        stream_id,
-                                        "peer QUIC connection does not support unreliable datagrams"
-                                    );
+                                Err(e) => {
+                                    tracing::debug!(stream_id, "audio datagram send stopped: {e}");
+                                    break 'stream;
                                 }
-                            }
-                            Err(e) => {
-                                tracing::debug!(stream_id, "audio datagram send stopped: {e}");
-                                break;
                             }
                         }
                     }
@@ -346,6 +374,7 @@ impl ActiveAudioStream {
                 dropped_mtu = stats.packets_dropped_mtu,
                 unsupported = stats.packets_unsupported,
                 failed = stats.packets_failed,
+                skipped = waiting.skipped,
                 "audio datagram sender finished"
             );
         });
@@ -414,14 +443,28 @@ mod tests {
     }
 
     #[test]
-    fn sound_waits_a_tenth_of_a_second_at_most() {
+    fn a_blocked_path_keeps_only_the_newest_sound() {
         // Opus at 128 kbps and PCM, each in packets of 5 ms.
-        for packet in [96, 976] {
-            assert!(!overdue(0, packet, 5));
-            assert!(!overdue(packet * 20, packet, 5));
-            assert!(overdue(packet * 21, packet, 5));
+        for size in [96, 976] {
+            let mut waiting = Backlog::new(5);
+            // A free path takes everything at once.
+            for seq in 0..100 {
+                waiting.push(seq);
+                assert_eq!(waiting.next(32, |_| size), Some(seq));
+            }
+            assert_eq!(waiting.next(0, |_| size), None);
+            // After half a second without room, 80 ms are left, in order.
+            for seq in 0..100 {
+                waiting.push(seq);
+                assert_eq!(waiting.next(size * 5, |_| size), None);
+            }
+            assert_eq!(waiting.skipped, 84);
+            let rest: Vec<_> = std::iter::from_fn(|| waiting.next(size * 4, |_| size)).collect();
+            assert_eq!(rest, (84..100).collect::<Vec<_>>());
         }
-        assert!(overdue(96 * 11, 96, 10));
+        let mut long = Backlog::new(20);
+        (0..10).for_each(|seq| long.push(seq));
+        assert_eq!((long.frames.len(), long.next(96, |_| 3)), (4, Some(6)));
     }
 
     #[test]
