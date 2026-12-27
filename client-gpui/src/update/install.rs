@@ -1,8 +1,10 @@
 //! Replaces the running installation with a downloaded package.
 //!
 //! The new version is unpacked and checked beside the old one, takes its place
-//! in one step and is started. The old version only leaves after the new one
-//! reports that it runs. Otherwise it takes its place back.
+//! in one step and is started. For remote updates the old executable remains
+//! as a watchdog until the replacement Host can answer status requests.
+
+pub mod watchdog;
 
 use super::{Error, Release, archive};
 use std::{
@@ -76,6 +78,24 @@ impl Installation {
         #[cfg(not(windows))]
         let service = false;
         Ok(Self { target: program.into(), service })
+    }
+
+    /// SYSTEM downloads and extracts only in the service's protected state.
+    /// A foreground app launched from Program Files cannot elevate remotely.
+    pub(super) fn remote_directory(&self) -> Result<tempfile::TempDir, Error> {
+        #[cfg(windows)]
+        {
+            use deskpane_host::{local::windows, role::Role};
+            let state = windows::root()?.join("state");
+            let agent = Role::of_process() == Role::Agent;
+            if agent != self.service || agent != windows::is_system()? {
+                return Err(Error::ReadOnly(state));
+            }
+            if agent {
+                return Ok(tempfile::tempdir_in(state)?);
+            }
+        }
+        Ok(tempfile::tempdir()?)
     }
 
     /// Removes what an earlier update left beside the installation, for example
@@ -292,6 +312,25 @@ fn exchange(a: &Path, b: &Path) -> io::Result<()> {
 }
 
 impl Staged {
+    pub(super) fn install_remote(self, downloads: tempfile::TempDir) -> Result<Started, Error> {
+        #[cfg(windows)]
+        if self.installation.service {
+            deskpane_host::winsvc::handoff_update(&self.new, || {
+                drop(self.directory);
+                drop(downloads);
+            })?;
+            return Ok(Started::HandedOver);
+        }
+        drop(downloads);
+        let mut staged = self;
+        let name = staged.installation.target.file_name().ok_or(Error::NotInstalled)?;
+        let previous = staged.directory.path().join(name);
+        fs::rename(&staged.new, &previous)?;
+        staged.new = previous;
+        let lease = watchdog::prepare(staged.directory.path())?;
+        staged.replace(Some(lease))
+    }
+
     /// Puts the new version in place and starts it. Blocks until it runs. On
     /// any error the old version is back where it was.
     pub fn install(self) -> Result<Started, Error> {
@@ -302,6 +341,10 @@ impl Staged {
             let _ = self.directory.keep();
             return Ok(Started::HandedOver);
         }
+        self.replace(None)
+    }
+
+    fn replace(self, lease: Option<fs::File>) -> Result<Started, Error> {
         let target = self.installation.target.clone();
         exchange(&target, &self.new).map_err(|error| match error.kind() {
             io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
@@ -309,9 +352,13 @@ impl Staged {
             }
             _ => error.into(),
         })?;
-        if let Err(error) = start(&target, self.directory.path()) {
+        let result = if let Some(lease) = lease {
+            watchdog::handoff(&self.new, self.directory.path(), lease)
+        } else {
+            start(&target, self.directory.path()).inspect_err(|_| stop(self.directory.path()))
+        };
+        if let Err(error) = result {
             tracing::warn!(%error, "the new version did not start");
-            stop(self.directory.path());
             return match exchange(&target, &self.new) {
                 Ok(()) => Err(Error::RolledBack),
                 Err(error) => {
@@ -380,34 +427,58 @@ fn stop(directory: &Path) {
 }
 
 /// The new version's side of an update.
-pub struct Arrival(PathBuf);
+pub struct Arrival {
+    directory: PathBuf,
+    host: Option<super::remote::Exclusive>,
+}
 
 impl Arrival {
     /// Set if an update started this process. Call early.
     pub fn of_process() -> Option<Self> {
         let mut args = std::env::args_os().skip(1);
-        if args.next()? != UPDATED {
+        let arg = args.next()?;
+        let host = if arg == watchdog::UPDATED_HOST {
+            Some(super::remote::Exclusive::acquire()?)
+        } else if arg == UPDATED {
+            None
+        } else {
             return None;
-        }
+        };
         let directory = PathBuf::from(args.next()?);
         let ours = directory.file_name()?.to_string_lossy().starts_with(STAGING);
         if !ours || !directory.is_absolute() || !directory.is_dir() {
             return None;
         }
         let _ = fs::write(directory.join("started"), std::process::id().to_string());
-        Some(Self(directory))
+        if host.is_some() {
+            deskpane_host::update::installation().send_replace(false);
+        }
+        Some(Self { directory, host })
     }
 
-    /// The old version quits now. Remove it once it has.
+    pub fn requires_host(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// A local update releases the old instance. A remote update needs
+    /// separate confirmation from the Host before removing the old image.
     pub fn ready(self) {
-        if let Err(error) = fs::write(self.0.join("ready"), b"") {
+        if !self.requires_host() && let Err(error) = fs::write(self.directory.join("ready"), b"") {
             tracing::warn!(%error, "could not confirm the update");
         }
         std::thread::spawn(move || {
-            let _ = fs::remove_dir_all(super::downloads());
+            if self.requires_host() {
+                if !watchdog::confirm(&self.directory) {
+                    return;
+                }
+                drop(self.host);
+                deskpane_host::update::installation().send_replace(true);
+            } else {
+                let _ = fs::remove_dir_all(super::downloads());
+            }
             for _ in 0..12 {
                 std::thread::sleep(Duration::from_secs(5));
-                if fs::remove_dir_all(&self.0).is_ok() {
+                if fs::remove_dir_all(&self.directory).is_ok() {
                     return;
                 }
             }
@@ -534,6 +605,40 @@ mod tests {
                 .map(|(name, data)| (name.as_str(), data.as_slice(), 0o100_755))
                 .collect();
             make_zip(&files)
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[tokio::test]
+        async fn remote_update_checks_and_stages_without_replacing_before_commit() {
+            use crate::update::{remote, tests::server};
+            use deskpane_host::update::Outcome;
+            use deskpane_protocol::HostUpdate;
+            use sha2::{Digest, Sha256};
+            let dir = tempfile::tempdir().unwrap();
+            let current = make(&dir.path().join("Applications"), "test.app", "1.0.0", "1.0.0");
+            let installation = Installation { target: current.clone(), service: false };
+            let body = pack(&make(&dir.path().join("Release"), "test.app", "999.0.0", "999.0.0"), false);
+            let sums = format!("{:x}  DeskPane-v999.0.0-macos-arm64.zip\n", Sha256::digest(&body));
+            let list = br#"[{"tag_name":"v999.0.0","draft":false}]"#.to_vec();
+            let (source, seen) = server(vec![
+                ("200 OK", list.clone(), None),
+                ("200 OK", list, None),
+                ("200 OK", sums.into_bytes(), None),
+                ("200 OK", body, None),
+            ]).await;
+            let (progress, _) = tokio::sync::watch::channel(deskpane_protocol::HostUpdateStatus::Checking);
+            let result = remote::prepare(source.clone(), installation.clone(), progress.clone(),
+                HostUpdate::Check, remote::Exclusive::acquire().unwrap()).await.unwrap();
+            assert!(matches!(result, Outcome::Available(v) if v == "999.0.0"));
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            let prepared = remote::prepare(source, installation, progress, HostUpdate::Install,
+                remote::Exclusive::acquire().unwrap()).await.unwrap();
+            assert!(matches!(&prepared, Outcome::Ready(p) if p.version == "999.0.0"));
+            assert!(remote::Exclusive::acquire().is_none());
+            drop(prepared);
+            assert!(remote::Exclusive::acquire().is_some());
+            assert_eq!(super::super::plist(&current, "CFBundleShortVersionString").as_deref(), Some("1.0.0"));
+            assert_eq!(seen.lock().unwrap().len(), 4);
         }
 
         #[test]

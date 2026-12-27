@@ -156,6 +156,11 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
                 confirm = None;
             }
         }
+        if let Some(agent) = child.as_mut() {
+            if let Some(update) = agent.update.as_mut() {
+                update.poll(agent.id, confirm.is_none());
+            }
+        }
         // While an installer still checks this start, the update may roll
         // back. A tray opened now would outlive this service and keep the
         // single instance from the restored one, so it waits for the check.
@@ -183,6 +188,7 @@ struct Agent {
     process: Handle,
     stop: Handle,
     ready: Option<Handle>,
+    update: Option<update::Handoff>,
     _job: Handle,
 }
 
@@ -201,6 +207,9 @@ impl Agent {
             };
             let stop = event(stop_event(id))?;
             let ready = checking.then(|| event(ready_event(id))).transpose()?;
+            // Update events are optional. A name collision must never
+            // prevent the agent from starting.
+            let update = update::Handoff::new(id, event).ok();
             let job = Handle::new(CreateJobObjectW(null(), null()))?;
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -239,6 +248,7 @@ impl Agent {
                 process,
                 stop,
                 ready,
+                update,
                 _job: job,
             })
         }
@@ -247,12 +257,18 @@ impl Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
-        unsafe {
-            SetEvent(self.stop.0);
-            if WaitForSingleObject(self.process.0, 2500) != WAIT_OBJECT_0 {
-                TerminateJobObject(self._job.0, 1);
-                WaitForSingleObject(self.process.0, 500);
-            }
+        stop_agent(&self.stop, &self.process, || unsafe {
+            TerminateJobObject(self._job.0, 1);
+        });
+    }
+}
+
+pub(super) fn stop_agent(stop: &Handle, process: &Handle, force: impl FnOnce()) {
+    unsafe {
+        SetEvent(stop.0);
+        if WaitForSingleObject(process.0, 2500) != WAIT_OBJECT_0 {
+            force();
+            WaitForSingleObject(process.0, 500);
         }
     }
 }

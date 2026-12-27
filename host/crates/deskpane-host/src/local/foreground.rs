@@ -170,7 +170,21 @@ async fn run(
         () = publish_route(&host, server.local_addr) => (),
         () = async {
             while let Some((request, reply)) = inbox.recv().await {
-                let _ = reply.send(host.apply_request(request, false).await);
+                let mut result = host.apply_request(request, false).await;
+                if let Ok(status) = &mut result {
+                    let quic = host.live_quic();
+                    if server.listening() && (status.iroh.is_none() || quic.is_some()) {
+                        status.foreground = Some(ForegroundBinding {
+                            host_id: host.runtime.state.lock().await.host_id.clone(),
+                            fingerprint: status.fingerprint.clone(),
+                            endpoint: status.iroh.as_ref().map(|i| i.endpoint_id.clone()),
+                            // A loopback default of zero can also be a dynamic
+                            // TCP port reused by QUIC. Honor explicit overrides.
+                            fixed_quic_port: quic.and_then(|q| q.fixed_port(options.listen.port())),
+                        });
+                    }
+                }
+                let _ = reply.send(result);
             }
         } => (),
     }

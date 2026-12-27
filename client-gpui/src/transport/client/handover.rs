@@ -20,9 +20,35 @@ struct Sessions {
     _dir: tempfile::TempDir,
 }
 
+#[track_caller]
 fn turn_to(owner: &mut ClipboardOwner) -> Arc<Claim> {
     assert!(!matches!(owner.check(|| true, None, false), Turn::Taken { .. }));
-    assert!(matches!(owner.check(|| true, None, true), Turn::Taken { .. }));
+    focused_turn(owner)
+}
+
+#[track_caller]
+fn focused_turn(owner: &mut ClipboardOwner) -> Arc<Claim> {
+    // Narrow can report a blocked write before Permit::submit drops its
+    // claim. Poll the original focus like the UI, without creating a new
+    // ticket or treating an existing lease as a successful takeover.
+    let started = Instant::now();
+    let mut turn = owner.check(|| true, None, true);
+    if matches!(turn, Turn::Theirs) {
+        let ticket = owner.pending_focus_ticket().unwrap_or_else(|| {
+            panic!("takeover denied after {:?}: {}", started.elapsed(), owner.diagnostics())
+        });
+        loop {
+            std::thread::sleep(Duration::from_millis(25));
+            assert!(started.elapsed() < Duration::from_secs(1), "takeover timed out: {}", owner.diagnostics());
+            assert_eq!(owner.pending_focus_ticket(), Some(ticket), "{}", owner.diagnostics());
+            turn = owner.check(|| true, None, true);
+            if !matches!(turn, Turn::Theirs) {
+                break;
+            }
+            assert_eq!(owner.pending_focus_ticket(), Some(ticket), "{}", owner.diagnostics());
+        }
+    }
+    assert!(matches!(turn, Turn::Taken { .. }), "expected a new turn, got {turn:?}");
     owner.claim().unwrap().clone()
 }
 

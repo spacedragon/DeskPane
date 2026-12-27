@@ -3555,6 +3555,62 @@ message!(app_version(version: Display),
     "Version {version}",
     "版本 {version}",
     "版本 {version}");
+message!(host_update_title,
+    "Host software",
+    "主机程序",
+    "主機程式");
+message!(host_update_version(version: Display),
+    "Installed on Host  ·  {version}",
+    "主机当前版本  ·  {version}",
+    "主機目前版本  ·  {version}");
+message!(host_update_now,
+    "Update Host",
+    "升级主机",
+    "升級主機");
+message!(host_update_control,
+    "Connect and take control of this desktop to update the Host.",
+    "请连接并控制此桌面，再升级主机。",
+    "請連線並控制此桌面，再升級主機。");
+message!(host_update_old,
+    "This Host does not support remote updates. Update it locally first.",
+    "此主机不支持远程升级，请先在主机上手动更新。",
+    "此主機不支援遠端升級，請先在主機上手動更新。");
+message!(host_update_permission,
+    "The Host cannot replace this installation with its current permissions. Update it locally.",
+    "主机当前权限不足，无法替换此安装，请在主机上手动更新。",
+    "主機目前權限不足，無法取代此安裝，請在主機上手動更新。");
+message!(host_update_busy,
+    "Another update is in progress. Try again later.",
+    "正在进行另一项更新，请稍后重试。",
+    "正在進行另一項更新，請稍後再試。");
+message!(host_update_package,
+    "The downloaded Host package failed verification.",
+    "主机安装包未通过验证。",
+    "主機安裝套件未通過驗證。");
+message!(host_update_failed,
+    "The Host could not complete the installation. Check the service and running applications on the Host.",
+    "主机无法完成安装，请检查主机上的服务和正在运行的程序。",
+    "主機無法完成安裝，請檢查主機上的服務和正在執行的程式。");
+message!(host_update_interrupts,
+    "Restarting DeskPane on the Host will interrupt its sessions and terminals.",
+    "重启主机上的 DeskPane 会中断该主机上的会话和终端。",
+    "重新啟動主機上的 DeskPane 會中斷該主機上的工作階段和終端機。");
+message!(host_update_restart(version: Display),
+    "Restarting DeskPane on the Host. Reconnecting to verify {version}…",
+    "主机上的 DeskPane 正在重启，将自动重连并核实版本 {version}…",
+    "主機上的 DeskPane 正在重新啟動，將自動重新連線並核實版本 {version}…");
+message!(host_update_unverified,
+    "Could not verify the new Host version. Reconnect to check.",
+    "未能核实主机的新版本，请重新连接查看。",
+    "未能核實主機的新版本，請重新連線查看。");
+message!(host_update_mismatch(version: Display),
+    "The Host reconnected without the expected version {version}. The update may have rolled back.",
+    "重连后主机版本与预期的 {version} 不符，升级可能已回退。",
+    "重新連線後主機版本與預期的 {version} 不符，升級可能已還原。");
+message!(host_update_offline,
+    "Connection lost during the update. Reconnect and check the Host version.",
+    "更新期间连接中断，请重连并检查主机版本。",
+    "更新期間連線中斷，請重新連線並檢查主機版本。");
 message!(check_for_updates,
     "Check for updates",
     "检查更新",

@@ -6,6 +6,7 @@
 
 pub mod archive;
 pub mod install;
+pub mod remote;
 
 use semver::Version;
 use serde::Deserialize;
@@ -99,15 +100,19 @@ impl Default for Source {
         if let Ok(base) = std::env::var("DESKPANE_UPDATE_SERVER") {
             return Self::local(&base);
         }
+        Self::official()
+    }
+}
+
+impl Source {
+    fn official() -> Self {
         Self {
             list: format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=100"),
             files: format!("https://github.com/{REPOSITORY}/releases/download"),
             https: true,
         }
     }
-}
 
-impl Source {
     pub fn is_public(&self) -> bool {
         self.https
     }
@@ -136,6 +141,20 @@ impl Source {
             .tls_backend_preconfigured(tls)
             .user_agent(format!("DeskPane/{}", deskpane_host::VERSION))
             .https_only(self.https)
+            .redirect(reqwest::redirect::Policy::custom({
+                let official = self.https;
+                move |attempt| {
+                    let url = attempt.url();
+                    if attempt.previous().len() >= 5 || (official && (
+                        url.scheme() != "https" || url.port().is_some() ||
+                        !matches!(url.host_str(), Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
+                    )) {
+                        attempt.error("unexpected release redirect")
+                    } else {
+                        attempt.follow()
+                    }
+                }
+            }))
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(STALL)
             .build()
@@ -438,7 +457,7 @@ mod tests {
 
     /// Answers each request in turn: head lines, body, and how much of the
     /// body is sent before the connection closes. Returns the request lines.
-    async fn server(answers: Vec<Answer>) -> (Source, Arc<Mutex<Vec<String>>>) {
+    pub(super) async fn server(answers: Vec<Answer>) -> (Source, Arc<Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let source = Source::local(&format!("http://{}", listener.local_addr().unwrap()));
         let seen = Arc::new(Mutex::new(Vec::new()));
