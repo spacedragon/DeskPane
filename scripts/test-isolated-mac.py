@@ -149,6 +149,7 @@ CASES = {
     )},
     "still": ("deskpane_gpui", "bridge::macos::tests::macos_444f_still_roundtrip", 1),
     "paste": ("deskpane_gpui", "ui::controller::paste_tests::confirmations_reach_the_controller_before_the_next_poll", 2),
+    "host-update-expiry": ("deskpane_gpui", "ui::controller::remote_clipboard_tests::recovery::host_update_expiry_discards_late_welcome_routes_and_commit", 1),
     "host-update": ("deskpane_gpui", "ui::controller::remote_clipboard_tests::recovery::host_update_reconnects_and_detects_rollback", 1),
     "recovery": ("deskpane_gpui", "ui::controller::remote_clipboard_tests::recovery::a_partial_copy_ends_only_its_session", 1),
     "text-in-flight": ("deskpane_gpui", "ui::controller::remote_clipboard_tests::recovery::text_policy::submitted_text_is_refused_after_global_withdrawal", 1),

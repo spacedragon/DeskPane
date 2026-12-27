@@ -795,7 +795,7 @@ impl HostSessionClient {
         self.connect_desktop(record, client_id, client_name, true, true, None);
     }
 
-    pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, explicit: bool, frosted_preview: bool, expected_update_host: Option<String>) {
+    pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, explicit: bool, frosted_preview: bool, expected_update_host: Option<String>) -> u64 {
         self.disconnect();
         let previous = self.wait_for_closing(Some(&record.host_id));
         let connecting = Instant::now();
@@ -1411,6 +1411,7 @@ impl HostSessionClient {
                 Err(reason) => emit(HostClientEvent::Disconnected { session_id, reason }).await,
             }
         });
+        session_id
     }
 
     /// False if it will not leave, because `grant` ended or the queue is full.

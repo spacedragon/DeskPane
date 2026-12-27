@@ -12,6 +12,8 @@ pub(super) struct Remote {
     result: Option<ResultState>,
     deadline: Option<Instant>,
     awaiting_commit: bool,
+    // Expiry stops retries, but an existing dial can still deliver Welcome.
+    pub(super) recovery_session: Option<u64>,
     pending_routes: Option<Box<RouteRefresh>>,
 }
 
@@ -27,21 +29,32 @@ impl Remote {
         self.restarting(id).then(|| self.identity.clone())
     }
 
-    pub(super) fn connected(&mut self, id: &str, identity: &str, version: Option<String>) {
+    pub(super) fn connected(
+        &mut self,
+        session: u64,
+        id: &str,
+        identity: &str,
+        version: Option<String>,
+    ) -> bool {
         // Welcome proves which binary answered, even while the watchdog
         // or the service installer can still restore its predecessor.
         self.expire(Instant::now());
+        if self.recovery_session == Some(session)
+            && matches!(self.result, Some(ResultState::Unverified))
+        {
+            return false;
+        }
         self.pending_routes = None;
         if self.restarting(Some(id)) {
             if identity != self.identity {
                 self.awaiting_commit = false;
-                return;
+                return false;
             }
             if matches!(&self.status, Some(Status::Restarting { version: wanted }) if version.as_ref() == Some(wanted))
             {
                 self.version = version;
                 self.awaiting_commit = true;
-                return;
+                return true;
             }
         }
         let result = match self.status.take() {
@@ -57,6 +70,7 @@ impl Remote {
             result,
             ..Default::default()
         };
+        true
     }
 
     pub(super) fn restarting(&self, id: Option<&str>) -> bool {
@@ -65,6 +79,7 @@ impl Remote {
 
     pub(super) fn disconnected(&mut self) {
         self.awaiting_commit = false;
+        self.recovery_session = None;
         self.pending_routes = None;
         if self.deadline.is_some() && !matches!(self.status, Some(Status::Restarting { .. })) {
             self.status = None;
@@ -252,7 +267,7 @@ mod tests {
 
     fn restarting() -> Remote {
         let mut state = Remote::default();
-        state.connected("iroh:device", "server", Some("1.0.0".into()));
+        state.connected(1, "iroh:device", "server", Some("1.0.0".into()));
         state.deadline = Some(Instant::now() + Duration::from_secs(45));
         state.report(Status::Restarting {
             version: "1.1.0".into(),
@@ -271,7 +286,7 @@ mod tests {
             version: "1.1.0".into(),
         };
         state.report(committed.clone());
-        state.connected("iroh:device", "server", Some("1.1.0".into()));
+        state.connected(1, "iroh:device", "server", Some("1.1.0".into()));
         state.report(Status::Committed {
             version: "wrong".into(),
         });
@@ -281,25 +296,47 @@ mod tests {
         state.report(committed.clone());
         assert_eq!(state.deadline, deadline);
         assert!(state.result.is_none());
-        state.connected("iroh:device", "server", Some("1.1.0".into()));
+        state.connected(1, "iroh:device", "server", Some("1.1.0".into()));
         state.report(committed);
         assert!(matches!(state.result, Some(ResultState::Verified)));
         assert!(!state.restarting(Some("iroh:device")));
         for version in [None, Some("1.0.0")] {
             let mut state = restarting();
-            state.connected("iroh:device", "server", version.map(str::to_string));
+            state.connected(1, "iroh:device", "server", version.map(str::to_string));
             assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
         }
         let mut state = restarting();
-        state.connected("other", "server", Some("1.1.0".into()));
+        state.connected(1, "other", "server", Some("1.1.0".into()));
         assert!(state.result.is_none());
+    }
+
+    #[test]
+    fn late_recovery_welcome_and_commit_leave_the_timeout_intact() {
+        for tick_first in [false, true] {
+            let mut state = restarting();
+            state.recovery_session = Some(17);
+            state.deadline = Some(Instant::now());
+            if tick_first {
+                state.expire(Instant::now());
+            }
+            assert!(!state.connected(17, "iroh:device", "server", Some("1.1.0".into())));
+            state.report(Status::Committed {
+                version: "1.1.0".into(),
+            });
+            assert!(matches!(state.result, Some(ResultState::Unverified)));
+            assert!(!state.awaiting_commit && state.deadline.is_none());
+            assert_eq!(state.identity, "server");
+            assert_eq!(state.version.as_deref(), Some("1.0.0"));
+            assert!(state.connected(18, "iroh:device", "server", Some("1.0.0".into())));
+            assert!(state.result.is_none());
+        }
     }
 
     #[test]
     fn a_different_host_cannot_confirm_or_extend_an_update() {
         let mut state = restarting();
         let deadline = state.deadline;
-        state.connected("iroh:device", "changed", Some("1.1.0".into()));
+        state.connected(1, "iroh:device", "changed", Some("1.1.0".into()));
         state.report(Status::Committed {
             version: "1.1.0".into(),
         });
@@ -310,19 +347,19 @@ mod tests {
         assert_eq!(state.deadline, deadline);
         assert!(state.result.is_none() && !state.awaiting_commit);
         state.disconnected();
-        state.connected("iroh:device", "server", Some("1.0.0".into()));
+        state.connected(1, "iroh:device", "server", Some("1.0.0".into()));
         assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
     }
 
     #[test]
     fn matching_welcome_without_commit_can_still_roll_back_or_time_out() {
         let mut state = restarting();
-        state.connected("iroh:device", "server", Some("1.1.0".into()));
+        state.connected(1, "iroh:device", "server", Some("1.1.0".into()));
         state.disconnected();
-        state.connected("iroh:device", "server", Some("1.0.0".into()));
+        state.connected(1, "iroh:device", "server", Some("1.0.0".into()));
         assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
         let mut state = restarting();
-        state.connected("iroh:device", "server", Some("1.1.0".into()));
+        state.connected(1, "iroh:device", "server", Some("1.1.0".into()));
         state.expire(Instant::now() + Duration::from_secs(151));
         state.report(Status::Committed {
             version: "1.1.0".into(),

@@ -519,7 +519,6 @@ impl SessionLifecycle {
 
     pub(crate) fn reconnect_delay(&self, enabled: bool, restarting: bool) -> Option<u64> {
         if !self.session_open
-            || self.desired_control_state != ControlState::Controlling
             || !matches!(self.host_link, HostLink::Error(_))
             || self.automatic_attempts == Self::REFUSED
         {
@@ -527,9 +526,11 @@ impl SessionLifecycle {
         }
         // During the bounded restart window the old service or application
         // may return only after the replacement exhausts its health deadline.
-        if restarting {
+        // A provisional Host without a display can only be viewed. Keep
+        // verifying the installation without re-enabling input.
+        if restarting && self.desired_control_state != ControlState::Paused {
             Some(4)
-        } else if enabled {
+        } else if enabled && self.desired_control_state == ControlState::Controlling {
             self.retry_delay()
         } else {
             None
@@ -910,6 +911,22 @@ impl VideoSourceRouter {
 #[cfg(test)]
 mod reconnect_tests {
     use super::*;
+
+    #[test]
+    fn update_recovery_can_verify_a_view_only_desktop_without_requesting_control() {
+        let mut session = SessionLifecycle::new();
+        session.enter_desktop(Some("host"));
+        session.on_host_connected("host", TransportKind::Lan);
+        session.desired_control_state = ControlState::ViewOnly;
+        session.on_host_disconnected("rollback".into());
+        assert_eq!(session.reconnect_delay(false, true), Some(4));
+        assert_eq!(session.reconnect_delay(true, false), None);
+        assert_eq!(session.desired_control_state, ControlState::ViewOnly);
+        session.set_control_state(ControlState::Paused, Some("host"));
+        assert_eq!(session.reconnect_delay(true, true), None);
+        session.exit_session("cancelled");
+        assert_eq!(session.reconnect_delay(true, true), None);
+    }
 
     #[test]
     fn an_open_window_stops_redialing_after_a_host_refusal() {

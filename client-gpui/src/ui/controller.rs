@@ -2110,8 +2110,16 @@ impl AppController {
                     self.host_client.disconnect();
                     return;
                 }
-                self.host_update.connected(&host_id, &welcome.host_id, welcome.capabilities.host_update.clone()
-                    .filter(|v| !v.is_empty() && v.len() <= 128));
+                if !self.host_update.connected(session_id, &host_id, &welcome.host_id,
+                    welcome.capabilities.host_update.clone().filter(|v| !v.is_empty() && v.len() <= 128))
+                {
+                    // The recovery deadline elapsed during this handshake.
+                    // Do not adopt its routes, desktop state or control grant.
+                    self.host_client.disconnect();
+                    self.lifecycle.on_host_disconnected(tr::host_update_unverified().into());
+                    self.last_disconnect_at = None;
+                    return;
+                }
                 self.host_routes(routes);
                 adopt_unnamed_host(
                     &self.pairing_store,
@@ -2915,14 +2923,17 @@ impl AppController {
         self.file_clipboard_controller.reset();
         self.sync_clipboard_access();
         self.clipboard_controller.for_host(&record.host_id);
-        self.host_client.connect_desktop(
+        let expected = self.host_update.expected_identity(Some(&record.host_id));
+        let recovering = expected.is_some();
+        let session = self.host_client.connect_desktop(
             record,
             self.store_data.client_id.clone(),
             self.store_data.client_name.clone(),
             explicit,
             self.keeps_last_picture(),
-            self.host_update.expected_identity(self.session_host_id()),
+            expected,
         );
+        self.host_update.recovery_session = recovering.then_some(session);
     }
 
     fn connect_host_by_id(&mut self, host_id: &str) {

@@ -436,12 +436,22 @@ fn check_foreground_bindings() {
 /// controller must keep retrying without changing its saved preference.
 #[test]
 fn host_update_reconnects_and_detects_rollback() {
+    isolate();
+    check_foreground_bindings();
+    exercise_recovery(false);
+}
+
+#[test]
+fn host_update_expiry_discards_late_welcome_routes_and_commit() {
+    isolate();
+    exercise_recovery(true);
+}
+
+fn exercise_recovery(late: bool) {
     use deskpane_host::update::{Outcome, Prepared};
     use deskpane_protocol::HostUpdate;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    isolate();
-    check_foreground_bindings();
     const TARGET: &str = "999.0.0";
     static INSTALLS: AtomicUsize = AtomicUsize::new(0);
     let (dir, host, server, record, transport) = loopback_with_updater(
@@ -466,6 +476,7 @@ fn host_update_reconnects_and_detects_rollback() {
     // replacement its advertised version, retaining real session IDs,
     // authenticated transport, commit notices and disconnect events.
     let (tx, incoming) = async_channel::unbounded();
+    let (hold, held) = async_channel::bounded(1);
     shared_runtime().spawn(async move {
         let mut welcomes = 0;
         while let Ok(mut event) = events.recv().await {
@@ -474,6 +485,13 @@ fn host_update_reconnects_and_detects_rollback() {
                 if welcomes == 2 {
                     assert!(welcome.capabilities.host_update_commit);
                     welcome.capabilities.host_update = Some(TARGET.to_owned());
+                    if late {
+                        hold.try_send(event).unwrap();
+                        break;
+                    }
+                    welcome.displays.clear();
+                    welcome.selected_display = None;
+                    welcome.capabilities.virtual_display = false;
                 }
             }
             if tx.try_send(event).is_err() {
@@ -526,9 +544,40 @@ fn host_update_reconnects_and_detects_rollback() {
     candidate.gamepad_source = None;
     let candidate = Arc::new(candidate);
     let server = rt.block_on(IrohServer::start_with_options(candidate.clone(), port, true)).unwrap().unwrap();
+    if late {
+        s.until("recovery dial before expiry", |_| !held.is_empty());
+        let mut connected = held.try_recv().unwrap();
+        let HostClientEvent::Connected { session_id, routes, .. } = &mut connected else { unreachable!() };
+        let session = *session_id;
+        let alternate = if port == 39450 { 39451 } else { 39450 };
+        *routes = Some(Box::new(crate::transport::RouteRefresh::changed_loopback_route(&pairing, alternate)));
+        s.ctrl.update(s.app, |ctrl, cx| {
+            assert!(ctrl.host_client.is_current_session(session));
+            assert_eq!(ctrl.host_update.recovery_session, Some(session));
+            assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
+            ctrl.host_update.expire(Instant::now() + Duration::from_secs(151));
+            ctrl.handle_host_event(connected, cx);
+            ctrl.handle_host_event(HostClientEvent::HostUpdateStatus(session,
+                deskpane_protocol::HostUpdateStatus::Committed { version: TARGET.into() }), cx);
+            assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_unverified().into()));
+            assert!(!ctrl.is_host_connected_for(id) && !ctrl.host_update.restarting(Some(id)));
+            assert_eq!(ctrl.store_data.hosts[0].address, pairing.address);
+            let disk = ctrl.pairing_store.load();
+            assert_eq!(disk.hosts[0].address, pairing.address);
+            assert_eq!(disk.hosts[0].cert_fingerprint, pairing.cert_fingerprint);
+            assert_eq!(disk.hosts[0].auth_token, pairing.auth_token);
+            assert_eq!(trace.lock().dials.len(), 2);
+            assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
+            ctrl.disconnect_host();
+        });
+        rt.block_on(server.shutdown());
+        return;
+    }
     s.until("provisional Welcome", |ctrl| ctrl.is_host_connected_for(id));
     s.ctrl.read_with(s.app, |ctrl, _| {
         assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
+        assert_eq!(ctrl.desired_control_state(), ControlState::ViewOnly);
+        assert!(!ctrl.desktop_access.available && !ctrl.input_controller.has_control());
         assert_eq!(ctrl.store_data.hosts[0].address, pairing.address);
         assert_eq!(ctrl.host_software(id).0, Some(tr::host_update_version(TARGET)));
         assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_restart(TARGET)));
@@ -601,6 +650,8 @@ fn host_update_reconnects_and_detects_rollback() {
     s.ctrl.update(s.app, |ctrl, _| {
         assert!(!ctrl.auto_reconnect);
         assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_mismatch(TARGET)));
+        assert_eq!(ctrl.desired_control_state(), ControlState::ViewOnly);
+        assert!(!ctrl.input_controller.has_control());
         assert_eq!(trace.lock().dials.len(), 4);
         assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
         ctrl.disconnect_host();
