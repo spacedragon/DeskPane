@@ -2063,6 +2063,7 @@ async fn handle_control_session<S>(
         return;
     }
 
+    let disconnected = disconnect.subscribe();
     // 2. Enforce single active control session for v1.
     {
         let mut active = runtime.active_session_client_id.lock().await;
@@ -2547,6 +2548,8 @@ async fn handle_control_session<S>(
         outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(status)));
     }
     let (reader, mut writer) = tokio::io::split(stream);
+    let partial_command = std::sync::atomic::AtomicBool::new(false);
+    let reader = crate::update::CommandReader(reader, &partial_command);
     let next = deskpane_protocol::framing::read_next(reader);
     tokio::pin!(next);
     let mut display_save = None;
@@ -2832,6 +2835,10 @@ async fn handle_control_session<S>(
         // belong to one switch, control interval and clipboard policy only.
         discard_copies &= !deferred.is_empty();
         let can_replay = toggling.is_none() || discard_copies;
+        // Read the saved pairing before the last stream poll. A pause or EOF
+        // can arrive during that read, even after a matching heartbeat.
+        let confirming = update.confirmed();
+        let still_allowed = confirming && update_allowed(update.controlling);
         tokio::select! {
             ready = async { committed.wait_for(|ready| *ready).await.is_ok() }, if confirm_update => {
                 confirm_update = false;
@@ -2846,19 +2853,26 @@ async fn handle_control_session<S>(
                 use crate::update::Event;
                 let status = match event {
                     Event::Report(status) => MessageBody::HostUpdateStatus(status),
-                    Event::Commit(prepared) => {
-                        if control_rx.is_empty() && update_allowed(update.controlling) {
+                    Event::Commit(handoff) => {
+                        if control_rx.is_empty() && last_activity.elapsed() < runtime.heartbeat_timeout
+                            && update_allowed(update.controlling)
+                        {
                             let restarting = deskpane_protocol::HostUpdateStatus::Restarting {
-                                version: prepared.version.clone(),
+                                version: handoff.prepared.version.clone(),
                             };
-                            let msg = WireMessage::v1(MessageBody::HostUpdateStatus(restarting));
-                            if write_message(&mut writer, &msg).await.is_err() {
+                            // A successful write can coexist with a paused or
+                            // half-closed peer. Require a fresh round trip on
+                            // this stream and process intervening commands.
+                            let ping = update.probe(handoff, runtime.heartbeat_timeout);
+                            let announce = async {
+                                let msg = WireMessage::v1(MessageBody::HostUpdateStatus(restarting));
+                                write_message(&mut writer, &msg).await?;
+                                write_message(&mut writer, &WireMessage::v1(MessageBody::Ping(ping))).await
+                            };
+                            if !matches!(tokio::time::timeout(runtime.heartbeat_timeout, announce).await, Ok(Ok(()))) {
                                 return;
                             }
-                            if control_rx.is_empty() && update_allowed(update.controlling) {
-                                update.commit(prepared);
-                                continue;
-                            }
+                            continue;
                         }
                         denied_update()
                     }
@@ -2882,13 +2896,48 @@ async fn handle_control_session<S>(
             incoming = async {
                 if can_replay {
                     if let Some(msg) = deferred.pop_front() {
-                        return Ok(Some(msg));
+                        return Some(Ok(Some(msg)));
                     }
                 }
-                let (reader, incoming) = (&mut next).await;
+                let (reader, incoming) = if confirming {
+                    // Drain already-readable frames (including EOF) before
+                    // handoff. A cooperative yield is not an empty stream.
+                    tokio::select! {
+                        biased;
+                        frame = tokio::task::unconstrained(&mut next) => frame,
+                        _ = std::future::ready(()) => {
+                            if !partial_command.load(std::sync::atomic::Ordering::Relaxed) {
+                                return None;
+                            }
+                            (&mut next).await
+                        }
+                    }
+                } else {
+                    (&mut next).await
+                };
+                partial_command.store(false, std::sync::atomic::Ordering::Relaxed);
                 next.set(deskpane_protocol::framing::read_next(reader));
-                incoming
+                Some(incoming)
             } => {
+                let Some(incoming) = incoming else {
+                    // No await between the final checks and transferring
+                    // ownership to the already waiting installer.
+                    let mut state = runtime.state.try_lock().ok();
+                    if let Some(handoff) = update.take_confirmed().filter(|_| {
+                        still_allowed && current_control() && control_rx.is_empty()
+                            && state.as_mut().is_some_and(|s| s.control_enabled && paired(s, &hello).is_some())
+                            && !disconnected.has_changed().unwrap_or(true)
+                            && iroh_conn.as_ref().is_none_or(|conn| conn.close_reason().is_none())
+                            && runtime.service_gate.as_ref().is_none_or(|gate| *gate.borrow())
+                            && runtime.panel_closed.as_ref().is_none_or(|closed| !*closed.borrow())
+                            && last_activity.elapsed() < runtime.heartbeat_timeout
+                    }) {
+                        update.commit(handoff);
+                    } else {
+                        outbound.push(WireMessage::v1(denied_update()));
+                    }
+                    continue;
+                };
                 match incoming {
                     Ok(Some(msg)) => {
                         last_activity = Instant::now();
@@ -2937,7 +2986,7 @@ async fn handle_control_session<S>(
                                 let status = update.request(runtime.updater, request, allowed);
                                 outbound.push(WireMessage::v1(MessageBody::HostUpdateStatus(status)));
                             }
-                            MessageBody::Pong(_) => {}
+                            MessageBody::Pong(pong) => update.pong(pong),
                             MessageBody::SelectDisplay(sel) => {
                                 if let Some(found) = displays.iter().find(|d| d.id == sel.display_id) {
                                     selected_display_id = Some(found.id.clone());

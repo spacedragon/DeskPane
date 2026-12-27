@@ -360,7 +360,7 @@ mod tests {
                 .unwrap();
             runtime.block_on(async {
                 let mut visit = crate::update::Visit::default();
-                visit.commit(crate::update::Prepared {
+                let handoff = crate::update::Handoff::reserve(crate::update::Prepared {
                     version: "999.0.0".into(),
                     install: Box::new(move || {
                         let stop = open(SYNCHRONIZE, "stop");
@@ -371,7 +371,10 @@ mod tests {
                         done.send(()).unwrap();
                         Ok(())
                     }),
-                });
+                })
+                .await
+                .unwrap();
+                visit.commit(handoff);
                 assert_eq!(
                     unsafe { WaitForSingleObject(agent_stop.0, 20_000) },
                     WAIT_OBJECT_0

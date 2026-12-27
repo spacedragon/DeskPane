@@ -32,6 +32,21 @@ async fn status(visit: &mut Visit) -> Status {
     .unwrap()
 }
 
+async fn probe(visit: &mut Visit) -> deskpane_protocol::Ping {
+    let message = read_message(&mut visit.stream).await.unwrap().unwrap();
+    let MessageBody::Ping(ping) = message.body else {
+        panic!("expected liveness probe")
+    };
+    ping
+}
+
+fn echo(ping: deskpane_protocol::Ping) -> MessageBody {
+    MessageBody::Pong(Pong {
+        seq: ping.seq,
+        sent_at_ms: ping.sent_at_ms,
+    })
+}
+
 const CHECK: MessageBody = MessageBody::HostUpdate(HostUpdate::Check);
 const INSTALL: MessageBody = MessageBody::HostUpdate(HostUpdate::Install);
 const DENIED: Status = Status::Failed {
@@ -198,6 +213,8 @@ async fn check_and_simulated_rollback_keep_credentials_and_settings() {
             version: "1.2.3-rc.2".into()
         }
     );
+    let ping = probe(&mut visit).await;
+    visit.send(echo(ping)).await;
     assert_eq!(
         status(&mut visit).await,
         Status::Failed {
@@ -281,4 +298,248 @@ async fn disconnect_cancels_the_download() {
     tokio::time::timeout(Duration::from_secs(3), DROPPED.notified())
         .await
         .unwrap();
+}
+
+// Hold the Host inside its Restarting write. The test pipe holds 64 KiB,
+// so even a successful write cannot prove that the peer is still sending.
+#[tokio::test]
+async fn cancellation_during_restart_notice_prevents_handoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    static INSTALLS: AtomicUsize = AtomicUsize::new(0);
+    static DROPPED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    struct Staged;
+    impl Drop for Staged {
+        fn drop(&mut self) {
+            DROPPED.notify_one();
+        }
+    }
+
+    for fault in ["pause", "disconnect", "revoke"] {
+        let mut visit = open(|_, _| {
+            Box::pin(async {
+                let staged = Staged;
+                Ok(Outcome::Ready(Prepared {
+                    version: "2".repeat(96 * 1024),
+                    install: Box::new(move || {
+                        INSTALLS.fetch_add(1, Ordering::SeqCst);
+                        drop(staged);
+                        Ok(())
+                    }),
+                }))
+            })
+        })
+        .await;
+        visit.mode(true).await;
+        visit.control().await;
+        visit.send(INSTALL).await;
+        assert_eq!(status(&mut visit).await, Status::Checking);
+        let len = visit.stream.read_u32().await.unwrap() as usize;
+        assert!(len > 64 * 1024);
+        match fault {
+            "pause" => {
+                visit
+                    .send(MessageBody::Ping(deskpane_protocol::Ping {
+                        seq: 7,
+                        sent_at_ms: 0,
+                    }))
+                    .await;
+                visit.mode(false).await;
+                visit.mode(true).await;
+            }
+            "disconnect" => visit.stream.shutdown().await.unwrap(),
+            _ => visit.runtime.set_control_enabled(false).await.unwrap(),
+        }
+        let mut notice = vec![0; len];
+        visit.stream.read_exact(&mut notice).await.unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<WireMessage>(&notice).unwrap().body,
+            MessageBody::HostUpdateStatus(Status::Restarting { .. })
+        ));
+        tokio::time::timeout(Duration::from_secs(3), DROPPED.notified())
+            .await
+            .unwrap();
+        assert_eq!(INSTALLS.load(Ordering::SeqCst), 0, "{fault}");
+        if fault != "disconnect" {
+            assert_eq!(status(&mut visit).await, DENIED);
+        }
+    }
+}
+
+#[tokio::test]
+async fn queued_cancellation_after_pong_beats_handoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    static INSTALLS: AtomicUsize = AtomicUsize::new(0);
+
+    for fault in ["pause", "fragmented", "eof", "unpair"] {
+        let mut visit = open(|_, _| {
+            Box::pin(async {
+                Ok(Outcome::Ready(Prepared {
+                    version: "2.0.0".into(),
+                    install: Box::new(|| {
+                        INSTALLS.fetch_add(1, Ordering::SeqCst);
+                        Err(Failure::RolledBack)
+                    }),
+                }))
+            })
+        })
+        .await;
+        visit.mode(true).await;
+        visit.send(INSTALL).await;
+        assert_eq!(status(&mut visit).await, Status::Checking);
+        assert!(matches!(
+            status(&mut visit).await,
+            Status::Restarting { .. }
+        ));
+        let ping = probe(&mut visit).await;
+        let mut stale = ping.clone();
+        stale.seq ^= 1;
+        visit.send(echo(stale)).await;
+        assert!(visit.control().await.0);
+        visit.send(INSTALL).await;
+        assert_eq!(
+            status(&mut visit).await,
+            Status::Failed {
+                reason: Failure::Busy
+            }
+        );
+
+        // One write queues both frames on the current-thread runtime.
+        let frame =
+            |body| deskpane_protocol::framing::encode_frame(&WireMessage::v1(body)).unwrap();
+        let mut queued = frame(echo(ping));
+        if matches!(fault, "pause" | "fragmented") {
+            queued.extend(frame(MessageBody::ControlState(ControlState {
+                active: false,
+                reason: "paused".into(),
+                text_control_epoch: None,
+            })));
+        } else if fault == "unpair" {
+            let mut state = visit.runtime.store.load_state().unwrap();
+            state.paired_clients.clear();
+            visit.runtime.store.save_state(&state).unwrap();
+        }
+        if fault == "fragmented" {
+            let last = queued.pop().unwrap();
+            visit.stream.write_all(&queued).await.unwrap();
+            tokio::task::yield_now().await;
+            visit.stream.write_all(&[last]).await.unwrap();
+        } else {
+            visit.stream.write_all(&queued).await.unwrap();
+        }
+        if fault == "eof" {
+            visit.stream.shutdown().await.unwrap();
+            assert!(read_message(&mut visit.stream).await.unwrap().is_none());
+        } else {
+            assert_eq!(status(&mut visit).await, DENIED);
+        }
+        assert_eq!(INSTALLS.load(Ordering::SeqCst), 0, "{fault}");
+    }
+}
+
+#[tokio::test]
+async fn disconnect_after_handoff_keeps_exactly_one_installer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static INSTALLS: AtomicUsize = AtomicUsize::new(0);
+    static STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static FINISHED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static RELEASE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+        std::sync::Mutex::new(None);
+    let (release, wait) = std::sync::mpsc::channel();
+    *RELEASE.lock().unwrap() = Some(wait);
+
+    let mut visit = open(|_, _| {
+        Box::pin(async {
+            Ok(Outcome::Ready(Prepared {
+                version: "2.0.0".into(),
+                install: Box::new(|| {
+                    INSTALLS.fetch_add(1, Ordering::SeqCst);
+                    STARTED.notify_one();
+                    RELEASE
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap();
+                    FINISHED.notify_one();
+                    Ok(())
+                }),
+            }))
+        })
+    })
+    .await;
+    visit.mode(true).await;
+    visit.send(INSTALL).await;
+    assert_eq!(status(&mut visit).await, Status::Checking);
+    assert!(matches!(
+        status(&mut visit).await,
+        Status::Restarting { .. }
+    ));
+    let ping = probe(&mut visit).await;
+    visit.send(echo(ping.clone())).await;
+    tokio::time::timeout(Duration::from_secs(3), STARTED.notified())
+        .await
+        .unwrap();
+    visit.send(echo(ping)).await;
+    visit.send(INSTALL).await;
+    assert_eq!(
+        status(&mut visit).await,
+        Status::Failed {
+            reason: Failure::Busy
+        }
+    );
+    drop(visit.stream);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), FINISHED.notified())
+        .await
+        .unwrap();
+    assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn pause_while_waiting_for_installer_thread_cancels_without_announcing_restart() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STAGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static INSTALLS: AtomicUsize = AtomicUsize::new(0);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut visit = open(|_, _| {
+                Box::pin(async {
+                    STAGED.notify_one();
+                    Ok(Outcome::Ready(Prepared {
+                        version: "2.0.0".into(),
+                        install: Box::new(|| {
+                            INSTALLS.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }),
+                    }))
+                })
+            })
+            .await;
+            visit.mode(true).await;
+            visit.control().await;
+            let (release, wait) = std::sync::mpsc::channel();
+            let busy = tokio::task::spawn_blocking(move || {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap()
+            });
+            visit.send(INSTALL).await;
+            assert_eq!(status(&mut visit).await, Status::Checking);
+            tokio::time::timeout(Duration::from_secs(3), STAGED.notified())
+                .await
+                .unwrap();
+            visit.mode(false).await;
+            assert_eq!(status(&mut visit).await, DENIED);
+            release.send(()).unwrap();
+            busy.await.unwrap();
+            // Wait for the queue behind the reservation.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(INSTALLS.load(Ordering::SeqCst), 0);
+        });
 }
