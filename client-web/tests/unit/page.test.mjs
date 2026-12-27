@@ -49,7 +49,7 @@ test('the page loads nothing from elsewhere', async () => {
 test('a lost session is retried, a refused one is not', () => {
   const lost = { kind: 'client', code: 'connection_lost' };
   const at = (attempt, elapsed = 0) => retryDelay(lost, { attempt, elapsed, resuming: true });
-  assert.deepEqual([1, 2, 3, 4, 5, 9].map((n) => at(n)), [500, 1000, 2000, 4000, 8000, 8000]);
+  assert.deepEqual([1, 2, 3, 4, 5, 9].map((n) => at(n)), [500, 1000, 2000, 3000, 3000, 3000]);
   assert.equal(at(3, GIVE_UP_MS), null);
   assert.equal(retryDelay(lost, { attempt: 1, elapsed: 0, resuming: false }), null);
   for (const error of [{ kind: 'host', code: 'unauthorized' }, { kind: 'client', code: 'key_spent' }]) {

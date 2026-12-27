@@ -20,5 +20,5 @@ export function retryDelay(error, { attempt, elapsed, resuming }) {
   // Usually this browser's own earlier session, which is about to end.
   if (error.kind === 'host' && error.code === 'session_busy') return elapsed < BUSY_MS ? 1000 : null;
   if (!resuming || error.kind !== 'client' || !TRANSIENT.has(error.code) || elapsed >= GIVE_UP_MS) return null;
-  return Math.min(8000, 500 * 2 ** (attempt - 1));
+  return Math.min(3000, 500 * 2 ** (attempt - 1));
 }
