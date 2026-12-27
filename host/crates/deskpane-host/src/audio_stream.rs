@@ -121,6 +121,12 @@ fn pcm_allowed(
     approved.is_some() && monitored == approved && current == approved
 }
 
+/// Whether sound of more than `MAX_QUEUE_MS` is still waiting to be sent.
+fn overdue(queued: usize, packet: usize, frame_ms: u16) -> bool {
+    const MAX_QUEUE_MS: usize = 100;
+    queued * usize::from(frame_ms.max(1)) > MAX_QUEUE_MS * packet
+}
+
 impl ActiveAudioStream {
     /// `approved` is the verified LAN address. It must not be looked up again here,
     /// because the path can change between the check and the start.
@@ -175,6 +181,7 @@ impl ActiveAudioStream {
 
         let sender_task = tokio::spawn(async move {
             let mut frame_seq: u16 = 0;
+            let mut skipped = 0u64;
             let mut stats = DatagramMediaSendStats::default();
             let mut unsupported_logged = false;
             let mut mtu_logged = false;
@@ -225,6 +232,17 @@ impl ActiveAudioStream {
                             frame.payload.len(),
                         );
 
+                        // The send buffer holds seconds of Opus. Whatever waits there
+                        // is heard late, and so is everything behind it.
+                        if overdue(
+                            deskpane_iroh::queued_datagram_bytes(&conn),
+                            deskpane_protocol::MEDIA_HEADER_LEN + frame.payload.len(),
+                            frame_duration_ms,
+                        ) {
+                            skipped += 1;
+                            continue;
+                        }
+
                         match send_media_datagram(&conn, &header, &frame.payload, &mut stats) {
                             Ok(DatagramMediaSendOutcome::Sent) => {
                                 window_packets = window_packets.saturating_add(1);
@@ -251,6 +269,7 @@ impl ActiveAudioStream {
                                         peak_dbfs = format_args!("{peak_dbfs:.1}"),
                                         dropped_mtu = stats.packets_dropped_mtu,
                                         unsupported = stats.packets_unsupported,
+                                        skipped,
                                         "host audio datagram stats"
                                     );
                                     window_start = Instant::now();
@@ -392,6 +411,17 @@ mod tests {
             });
             Ok(Box::new(Ticking))
         }
+    }
+
+    #[test]
+    fn sound_waits_a_tenth_of_a_second_at_most() {
+        // Opus at 128 kbps and PCM, each in packets of 5 ms.
+        for packet in [96, 976] {
+            assert!(!overdue(0, packet, 5));
+            assert!(!overdue(packet * 20, packet, 5));
+            assert!(overdue(packet * 21, packet, 5));
+        }
+        assert!(overdue(96 * 11, 96, 10));
     }
 
     #[test]

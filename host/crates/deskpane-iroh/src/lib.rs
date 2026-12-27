@@ -114,11 +114,18 @@ pub fn video_sender_transport_config() -> QuicTransportConfig {
     transport_config(Some(ack))
 }
 
+const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
+
+/// Bytes of datagrams that still wait here because the path takes no more.
+pub fn queued_datagram_bytes(conn: &Connection) -> usize {
+    DATAGRAM_SEND_BUFFER.saturating_sub(conn.datagram_send_buffer_space())
+}
+
 fn transport_config(ack: Option<iroh::endpoint::AckFrequencyConfig>) -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .ack_frequency_config(ack)
         .datagram_receive_buffer_size(Some(64 * 1024))
-        .datagram_send_buffer_size(64 * 1024)
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER)
         .send_window(4 * 1024 * 1024)
         .build()
 }

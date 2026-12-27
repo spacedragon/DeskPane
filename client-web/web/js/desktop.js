@@ -1,6 +1,7 @@
 // One desktop session: which messages follow from what the Host reports. No DOM
 // here, so tests can drive it with a fake link and a fake clock.
 
+/** The first sound stream. Each further one counts down. */
 const AUDIO_STREAM = 65535;
 
 export class Desktop {
@@ -23,6 +24,7 @@ export class Desktop {
   #visible = true;
   #streaming = null;
   #listening;
+  #audioStream = AUDIO_STREAM + 1;
   #ended = false;
   #error = null;
 
@@ -60,13 +62,14 @@ export class Desktop {
       message: (message) => this.#receive(message),
       video: (frame) => this.#frame(frame),
       gap: (epoch) => this.#streaming && this.#picture.lost(epoch, 'frame_lost'),
-      audio: (seq, data) => this.#sound?.accept(seq, data),
+      // Packets of a stream that was stopped can still be on their way.
+      audio: (stream, seq, data) => stream === this.#audioStream && this.#sound?.accept(seq, data),
       closed: () => this.#end(true),
     });
     this.#timer = setInterval(() => this.tick(), 100);
     this.#announce(false);
     this.#watch();
-    if (this.#listening) this.#listen('start_audio_stream');
+    if (this.#listening) this.#startSound();
   }
 
   #send(type, payload) {
@@ -237,6 +240,7 @@ export class Desktop {
         this.video = payload;
         return this.#on.change();
       case 'audio_stream_status':
+        if (payload.stream_id !== this.#audioStream) return;
         this.audio = payload;
         return this.#on.change();
       case 'control_state':
@@ -283,15 +287,20 @@ export class Desktop {
     if (now - this.#ackedAt >= (pending ? 100 : 400) && (pending || still)) this.#ack();
   }
 
-  #listen(type) {
-    if (this.#sound?.format && this.capabilities.audio_stream) this.#send(type, { stream_id: AUDIO_STREAM });
+  get #audible() {
+    return this.#sound?.format && this.capabilities.audio_stream;
+  }
+
+  #startSound() {
+    if (this.#audible) this.#send('start_audio_stream', { stream_id: --this.#audioStream });
   }
 
   /** The Host captures and sends its sound only while someone wants to hear it. */
   set listening(listening) {
     if (listening === this.#listening) return;
     this.#listening = listening;
-    this.#listen(listening ? 'start_audio_stream' : 'stop_audio_stream');
+    if (listening) this.#startSound();
+    else if (this.#audible) this.#send('stop_audio_stream', { stream_id: this.#audioStream });
   }
 
   /** Whether the Host sends sound: `off` if it does not share any, `failed` or `on`. */

@@ -253,7 +253,7 @@ impl Session {
 
     /// Starts delivery. The callbacks get `message(json)`,
     /// `video(epoch, seq, key, codec, capture_us, bytes)`, `gap(epoch, why)`,
-    /// `audio(seq, bytes)` and once `closed()`.
+    /// `audio(stream, seq, bytes)` and once `closed()`.
     pub fn listen(
         &self,
         message: Function,
@@ -437,7 +437,7 @@ async fn sound(conn: &Connection, audio: &Function) {
     while let Ok(packet) = conn.read_datagram().await {
         let Ok((header, data)) = MediaDatagramHeader::decode_packet(&packet) else { continue };
         if header.kind == MediaKind::OpusAudio && header.valid_audio(data.len()) {
-            let _ = audio.call2(&JsValue::NULL, &header.frame_seq.into(), &Uint8Array::from(data).into());
+            let _ = audio.call3(&JsValue::NULL, &header.stream_id.into(), &header.frame_seq.into(), &Uint8Array::from(data).into());
         }
     }
 }

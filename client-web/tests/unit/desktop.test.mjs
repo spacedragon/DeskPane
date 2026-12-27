@@ -32,6 +32,7 @@ function start(t, { welcome = {}, ...options } = {}) {
   return {
     desktop, input,
     say: (type, payload) => host.message({ type, payload }),
+    audio: (stream, seq) => host.audio(stream, seq, null),
     closed: () => host.closed(),
     pass: (ms) => { clock += ms; desktop.tick(); },
     log: () => sent.splice(0).filter(([type]) => type !== 'ping'),
@@ -194,4 +195,23 @@ test('silence of the Host counts as a lost connection', (t) => {
   assert.equal(s.ended, null);
   s.pass(200);
   assert.ok(s.ended.lost);
+});
+
+test('sound is asked for on demand, and late packets of the stream before are not played', (t) => {
+  const played = [];
+  const sound = { format: {}, accept: (seq) => played.push(seq), reset() {} };
+  const s = start(t, { sound, listening: false });
+  const sounds = () => s.log().filter(([type]) => /audio/.test(type)).map(([type, p]) => [type, p.stream_id]);
+  assert.deepEqual(sounds(), []);
+  s.desktop.listening = true;
+  assert.deepEqual(sounds(), [['start_audio_stream', 65535]]);
+  s.audio(65535, 1);
+  s.desktop.listening = false;
+  s.desktop.listening = true;
+  assert.deepEqual(sounds(), [['stop_audio_stream', 65535], ['start_audio_stream', 65534]]);
+  s.audio(65535, 2);
+  s.say('audio_stream_status', { stream_id: 65535, state: 'error' });
+  s.audio(65534, 1);
+  assert.deepEqual(played, [1, 1]);
+  assert.equal(s.desktop.hostSound, 'on');
 });
