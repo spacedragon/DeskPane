@@ -46,6 +46,7 @@ impl LocalClipboard for Board {
 #[derive(Default)]
 struct Trace {
     dials: Vec<Instant>,
+    first_connection: Option<tokio::sync::oneshot::Sender<deskpane_iroh::Connection>>,
     welcomes: Vec<(bool, Option<u64>)>,
     errors: usize,
     dropped: usize,
@@ -78,6 +79,9 @@ impl HostTransport for Limited {
             check_loopback(target);
             self.1.lock().dials.push(Instant::now());
             let mut c = self.0.connect(target).await?;
+            if let Some(first) = self.1.lock().first_connection.take() {
+                first.send(c.iroh_connection.clone().unwrap()).unwrap();
+            }
             c.stream = Box::new(Stream(c.stream, self.1.clone()));
             Ok(c)
         })
@@ -438,16 +442,29 @@ fn check_foreground_bindings() {
 fn host_update_reconnects_and_detects_rollback() {
     isolate();
     check_foreground_bindings();
-    exercise_recovery(false);
+    exercise_recovery(Recovery::Rollback);
 }
 
 #[test]
 fn host_update_expiry_discards_late_welcome_routes_and_commit() {
     isolate();
-    exercise_recovery(true);
+    exercise_recovery(Recovery::Late);
 }
 
-fn exercise_recovery(late: bool) {
+#[test]
+fn host_update_retries_after_a_delayed_stop() {
+    isolate();
+    exercise_recovery(Recovery::Staging);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Recovery {
+    Rollback,
+    Late,
+    Staging,
+}
+
+fn exercise_recovery(scenario: Recovery) {
     use deskpane_host::update::{Outcome, Prepared};
     use deskpane_protocol::HostUpdate;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -470,29 +487,52 @@ fn exercise_recovery(late: bool) {
         })),
     );
     let trace = Arc::new(Mutex::new(Trace::default()));
+    let (first, connection) = tokio::sync::oneshot::channel();
+    let staging = scenario == Recovery::Staging;
+    if staging {
+        trace.lock().first_connection = Some(first);
+    }
     let (client, events) = HostSessionClient::new(Arc::new(Limited(transport, trace.clone())));
     client.set_local_clipboard(true);
-    // All instances use one test binary. Give only the provisional
-    // replacement its advertised version, retaining real session IDs,
-    // authenticated transport, commit notices and disconnect events.
+    // All instances use one binary. Translate the replacement's version in
+    // Welcome and its real commit notice, leaving the predecessor untouched.
     let (tx, incoming) = async_channel::unbounded();
     let (hold, held) = async_channel::bounded(1);
+    let original = record.clone();
+    let port = server.bound_sockets()[0].port();
+    let alternate = if port == 39450 { 39451 } else { 39450 };
     shared_runtime().spawn(async move {
         let mut welcomes = 0;
+        let replacement = if staging { 3 } else { 2 };
         while let Ok(mut event) = events.recv().await {
-            if let HostClientEvent::Connected { welcome, .. } = &mut event {
+            if let HostClientEvent::Connected { welcome, routes, .. } = &mut event {
                 welcomes += 1;
-                if welcomes == 2 {
+                if staging && welcomes == 2 {
+                    assert!(welcome.capabilities.host_update_commit);
+                    *routes = Some(Box::new(crate::transport::RouteRefresh::changed_loopback_route(&original, alternate)));
+                }
+                if welcomes == replacement {
                     assert!(welcome.capabilities.host_update_commit);
                     welcome.capabilities.host_update = Some(TARGET.to_owned());
-                    if late {
+                    if scenario == Recovery::Late {
                         hold.try_send(event).unwrap();
                         break;
                     }
-                    welcome.displays.clear();
-                    welcome.selected_display = None;
-                    welcome.capabilities.virtual_display = false;
+                    if !staging {
+                        welcome.displays.clear();
+                        welcome.selected_display = None;
+                        welcome.capabilities.virtual_display = false;
+                    }
                 }
+            }
+            if staging && let HostClientEvent::HostUpdateStatus(_, deskpane_protocol::HostUpdateStatus::Committed { version }) = &mut event {
+                if welcomes == 2 {
+                    assert_eq!(version, deskpane_host::VERSION);
+                    hold.try_send(event).unwrap();
+                    continue;
+                }
+                assert_eq!(welcomes, 3);
+                *version = TARGET.into();
             }
             if tx.try_send(event).is_err() {
                 break;
@@ -527,8 +567,23 @@ fn exercise_recovery(late: bool) {
         ctrl.host_update.restarting(Some(id)) && INSTALLS.load(Ordering::SeqCst) == 1
     });
     let pairing = s.ctrl.read_with(s.app, |ctrl, _| ctrl.store_data.hosts[0].clone());
-    let port = server.bound_sockets()[0].port();
     let rt = shared_runtime();
+    if staging {
+        // Lose the link without stopping the outgoing Host or its listener.
+        rt.block_on(connection).unwrap().close(0u32.into(), b"staging");
+        s.until("outgoing Host during staging", |ctrl| ctrl.is_host_connected_for(id) && !held.is_empty());
+        s.ctrl.update(s.app, |ctrl, cx| {
+            ctrl.handle_host_event(held.try_recv().unwrap(), cx);
+            assert_eq!(ctrl.store_data.hosts[0].address, pairing.address);
+            assert_eq!(ctrl.pairing_store.load().hosts[0].address, pairing.address);
+            assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
+            assert_eq!(ctrl.host_software(id).0, Some(tr::host_update_version(deskpane_host::VERSION)));
+            assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_restart(TARGET)));
+            assert_eq!(ctrl.host_software(id).2, None);
+            ctrl.request_host_update(id, HostUpdate::Install, cx);
+            assert_eq!(trace.lock().dials.len(), 2);
+        });
+    }
     rt.block_on(server.shutdown());
     s.until("link lost", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
     s.until("Host retired", |_| host.active_session_client_id.try_lock().is_ok_and(|slot| slot.is_none()));
@@ -536,20 +591,53 @@ fn exercise_recovery(late: bool) {
     let store = HostStore::new(dir.path()).unwrap();
     let state = store.load_state().unwrap();
     let mut candidate = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
-    let (_uncommitted, pending) = tokio::sync::watch::channel(false);
+    let (commit, pending) = tokio::sync::watch::channel(false);
     candidate.update_committed = pending;
     candidate.video_stream_provider = None;
     candidate.audio_stream_provider = None;
     candidate.scene_source = None;
     candidate.gamepad_source = None;
     let candidate = Arc::new(candidate);
-    let server = rt.block_on(IrohServer::start_with_options(candidate.clone(), port, true)).unwrap().unwrap();
-    if late {
+    // The previous QUIC tasks can still be draining after the desktop
+    // slot clears. A fallback port would put this fixture out of reach.
+    let restart = |runtime| {
+        let start = Instant::now();
+        while let Err(err) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
+            assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+            assert!(start.elapsed() < Duration::from_secs(2), "UDP {port} still busy");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let server = rt.block_on(IrohServer::start_with_options(runtime, port, true)).unwrap().unwrap();
+        assert_eq!(server.bound_sockets()[0].port(), port);
+        server
+    };
+    let server = restart(candidate.clone());
+    if staging {
+        s.until("replacement after delayed stop", |ctrl| ctrl.is_host_connected_for(id));
+        s.ctrl.read_with(s.app, |ctrl, _| {
+            assert!(ctrl.host_update.restarting(Some(id)));
+            assert_eq!(ctrl.host_software(id).0, Some(tr::host_update_version(TARGET)));
+        });
+        commit.send_replace(true);
+        s.until("verified replacement", |ctrl| ctrl.host_software(id).1 == Some(tr::updated_to(TARGET)));
+        s.ctrl.update(s.app, |ctrl, _| {
+            assert!(!ctrl.auto_reconnect && !ctrl.host_update.restarting(Some(id)));
+            assert_eq!(trace.lock().dials.len(), 3);
+            assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
+            let saved = ctrl.pairing_store.load();
+            assert_eq!(saved.hosts[0].host_id, pairing.host_id);
+            assert_eq!(saved.hosts[0].cert_fingerprint, pairing.cert_fingerprint);
+            assert_eq!(saved.hosts[0].auth_token, pairing.auth_token);
+            ctrl.disconnect_host();
+        });
+        rt.block_on(server.shutdown());
+        return;
+    }
+    if scenario == Recovery::Late {
         s.until("recovery dial before expiry", |_| !held.is_empty());
         let mut connected = held.try_recv().unwrap();
         let HostClientEvent::Connected { session_id, routes, .. } = &mut connected else { unreachable!() };
         let session = *session_id;
-        let alternate = if port == 39450 { 39451 } else { 39450 };
         *routes = Some(Box::new(crate::transport::RouteRefresh::changed_loopback_route(&pairing, alternate)));
         s.ctrl.update(s.app, |ctrl, cx| {
             assert!(ctrl.host_client.is_current_session(session));
@@ -603,7 +691,7 @@ fn exercise_recovery(late: bool) {
     wrong.scene_source = None;
     wrong.gamepad_source = None;
     let wrong = Arc::new(wrong);
-    let server = rt.block_on(IrohServer::start_with_options(wrong.clone(), port, true)).unwrap().unwrap();
+    let server = restart(wrong.clone());
     s.until("reject the provisional Host ID", |ctrl| {
         matches!(ctrl.host_link(), HostLink::Error(reason) if reason == tr::host_identity_changed())
     });
@@ -644,11 +732,14 @@ fn exercise_recovery(late: bool) {
     restored.audio_stream_provider = None;
     restored.scene_source = None;
     restored.gamepad_source = None;
-    let server = rt.block_on(IrohServer::start_with_options(Arc::new(restored), port, true)).unwrap().unwrap();
-    assert_eq!(server.bound_sockets()[0].port(), port);
+    let server = restart(Arc::new(restored));
     s.until("automatic reconnection", |ctrl| ctrl.is_host_connected_for(id));
     s.ctrl.update(s.app, |ctrl, _| {
         assert!(!ctrl.auto_reconnect);
+        assert!(ctrl.host_update.restarting(Some(id)));
+        assert_eq!(ctrl.host_software(id).2, None);
+        ctrl.host_update.expire(Instant::now() + Duration::from_secs(151));
+        assert!(!ctrl.host_update.restarting(Some(id)));
         assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_mismatch(TARGET)));
         assert_eq!(ctrl.desired_control_state(), ControlState::ViewOnly);
         assert!(!ctrl.input_controller.has_control());

@@ -50,24 +50,16 @@ impl Remote {
                 self.awaiting_commit = false;
                 return false;
             }
-            if matches!(&self.status, Some(Status::Restarting { version: wanted }) if version.as_ref() == Some(wanted))
-            {
-                self.version = version;
-                self.awaiting_commit = true;
-                return true;
-            }
+            // The outgoing Host may still accept a retry while the installer
+            // stages the replacement. Its Welcome is provisional too.
+            self.version = version;
+            self.awaiting_commit = true;
+            return true;
         }
-        let result = match self.status.take() {
-            Some(Status::Restarting { version: wanted }) if self.host == id => {
-                Some(ResultState::Mismatch(wanted))
-            }
-            _ => None,
-        };
         *self = Self {
             host: id.into(),
             identity: identity.into(),
             version,
-            result,
             ..Default::default()
         };
         true
@@ -77,10 +69,14 @@ impl Remote {
         id == Some(&self.host) && matches!(self.status, Some(Status::Restarting { .. }))
     }
 
-    pub(super) fn disconnected(&mut self) {
+    pub(super) fn set_recovery_session(&mut self, session: Option<u64>) {
+        self.recovery_session = session;
         self.awaiting_commit = false;
-        self.recovery_session = None;
         self.pending_routes = None;
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        self.set_recovery_session(None);
         if self.deadline.is_some() && !matches!(self.status, Some(Status::Restarting { .. })) {
             self.status = None;
             self.deadline = None;
@@ -90,11 +86,17 @@ impl Remote {
 
     pub(super) fn expire(&mut self, now: Instant) {
         if self.deadline.is_some_and(|d| now >= d) {
-            self.status = None;
+            self.result = Some(match (self.status.take(), &self.version) {
+                (Some(Status::Restarting { version }), Some(running))
+                    if self.awaiting_commit && running != &version =>
+                {
+                    ResultState::Mismatch(version)
+                }
+                _ => ResultState::Unverified,
+            });
             self.deadline = None;
             self.awaiting_commit = false;
             self.pending_routes = None;
-            self.result = Some(ResultState::Unverified);
         }
     }
 
@@ -105,7 +107,10 @@ impl Remote {
         }
         let seconds = match &status {
             Status::Committed { version } => {
-                if self.awaiting_commit && self.version.as_ref() == Some(version) {
+                if self.awaiting_commit
+                    && self.version.as_ref() == Some(version)
+                    && matches!(&self.status, Some(Status::Restarting { version: wanted }) if wanted == version)
+                {
                     self.awaiting_commit = false;
                     self.status = None;
                     self.deadline = None;
@@ -113,8 +118,12 @@ impl Remote {
                 }
                 return;
             }
-            _ if self.awaiting_commit => return,
-            Status::Current | Status::Available { .. } | Status::Failed { .. } => None,
+            // Only the initiating desktop can still report a handoff
+            // failure. No later progress message may renew this window.
+            Status::Failed { .. } if self.awaiting_commit => return,
+            Status::Failed { .. } => None,
+            _ if matches!(self.status, Some(Status::Restarting { .. })) => return,
+            Status::Current | Status::Available { .. } => None,
             Status::Checking => Some(45),
             Status::Downloading { .. } | Status::Verifying { .. } => Some(920),
             Status::Restarting { .. } => Some(150),
@@ -279,6 +288,62 @@ mod tests {
     }
 
     #[test]
+    fn staging_can_reconnect_to_the_outgoing_host_before_the_actual_stop() {
+        let mut state = restarting();
+        let deadline = state.deadline;
+        assert!(state.connected(2, "iroh:device", "server", Some("1.0.0".into())));
+        state.report(Status::Committed {
+            version: "1.0.0".into(),
+        });
+        assert_eq!(
+            state.deadline, deadline,
+            "outgoing Host consumed the retry window"
+        );
+        assert!(state.result.is_none() && state.restarting(Some("iroh:device")));
+        state.disconnected();
+        assert!(state.restarting(Some("iroh:device")));
+        assert!(state.connected(3, "iroh:device", "server", Some("1.1.0".into())));
+        assert_eq!(state.deadline, deadline);
+        state.report(Status::Committed {
+            version: "1.1.0".into(),
+        });
+        assert!(matches!(state.result, Some(ResultState::Verified)));
+    }
+
+    #[test]
+    fn a_staging_retry_does_not_renew_the_deadline_or_confirm_a_different_welcome() {
+        for connected in [true, false] {
+            let mut state = restarting();
+            let deadline = state.deadline.unwrap();
+            for session in [2, 3] {
+                state.set_recovery_session(Some(session));
+                state.connected(session, "iroh:device", "server", Some("1.0.0".into()));
+                for version in ["1.0.0", "1.1.0"] {
+                    state.report(Status::Committed {
+                        version: version.into(),
+                    });
+                }
+                state.report(Status::Restarting {
+                    version: "1.1.0".into(),
+                });
+                state.report(Status::Checking);
+                assert_eq!(state.deadline, Some(deadline));
+                assert!(state.result.is_none());
+                if session == 2 || !connected {
+                    state.disconnected();
+                }
+            }
+            state.expire(deadline);
+            if connected {
+                assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
+            } else {
+                assert!(matches!(state.result, Some(ResultState::Unverified)));
+            }
+            assert!(!state.restarting(Some("iroh:device")));
+        }
+    }
+
+    #[test]
     fn only_the_expected_host_and_version_confirm_success() {
         let mut state = restarting();
         let deadline = state.deadline;
@@ -300,11 +365,10 @@ mod tests {
         state.report(committed);
         assert!(matches!(state.result, Some(ResultState::Verified)));
         assert!(!state.restarting(Some("iroh:device")));
-        for version in [None, Some("1.0.0")] {
-            let mut state = restarting();
-            state.connected(1, "iroh:device", "server", version.map(str::to_string));
-            assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
-        }
+        let mut unknown = restarting();
+        unknown.connected(1, "iroh:device", "server", None);
+        unknown.expire(unknown.deadline.unwrap());
+        assert!(matches!(unknown.result, Some(ResultState::Unverified)));
         let mut state = restarting();
         state.connected(1, "other", "server", Some("1.1.0".into()));
         assert!(state.result.is_none());
@@ -348,6 +412,8 @@ mod tests {
         assert!(state.result.is_none() && !state.awaiting_commit);
         state.disconnected();
         state.connected(1, "iroh:device", "server", Some("1.0.0".into()));
+        assert!(state.result.is_none());
+        state.expire(state.deadline.unwrap());
         assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
     }
 
@@ -357,6 +423,8 @@ mod tests {
         state.connected(1, "iroh:device", "server", Some("1.1.0".into()));
         state.disconnected();
         state.connected(1, "iroh:device", "server", Some("1.0.0".into()));
+        assert!(state.result.is_none());
+        state.expire(state.deadline.unwrap());
         assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
         let mut state = restarting();
         state.connected(1, "iroh:device", "server", Some("1.1.0".into()));

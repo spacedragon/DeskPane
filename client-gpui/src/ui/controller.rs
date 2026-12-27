@@ -2933,7 +2933,7 @@ impl AppController {
             self.keeps_last_picture(),
             expected,
         );
-        self.host_update.recovery_session = recovering.then_some(session);
+        self.host_update.set_recovery_session(recovering.then_some(session));
     }
 
     fn connect_host_by_id(&mut self, host_id: &str) {
