@@ -1016,11 +1016,11 @@ impl Gate {
     }
 
     fn reference(&self) -> Option<(u16, u64)> {
-        let (seq, ts, at) = self.mark?;
+        let (seq, reference_id, at) = self.mark?;
         (at.elapsed() < Duration::from_secs(2)
             && self.sent.contains(&seq)
             && self.seq.wrapping_sub(seq) < 7)
-            .then_some((seq, ts))
+            .then_some((seq, reference_id))
     }
 
     fn request_repair(&mut self, epoch: Option<u32>, mark: Option<u16>) {
@@ -1042,7 +1042,7 @@ impl Gate {
         let plan = self
             .reference()
             .filter(|(seq, _)| Some(*seq) == mark)
-            .map_or(Recovery::Compact, |(_, ts)| Recovery::Ltr(ts));
+            .map_or(Recovery::Compact, |(_, id)| Recovery::Ltr(id));
         if plan == Recovery::Compact && self.failures > 0 && self.repair.is_none() {
             self.failure();
         } else {
@@ -1697,7 +1697,7 @@ impl VideoSink {
                     g.previous_output = None;
                 } else {
                     g.observe_delta(frame.annex_b.len(), frame.capture_ts_us,
-                        frame.recovery == Recovery::Mark, false);
+                        matches!(frame.recovery, Recovery::Mark(_)), false);
                 }
                 let ltr = matches!(frame.recovery, Recovery::Ltr(_))
                     && g.repair
@@ -1705,8 +1705,8 @@ impl VideoSink {
                 if frame.is_idr {
                     g.mark = None;
                 }
-                if frame.recovery == Recovery::Mark {
-                    g.mark = Some((g.seq, frame.capture_ts_us, Instant::now()));
+                if let Recovery::Mark(reference_id) = frame.recovery {
+                    g.mark = Some((g.seq, reference_id, Instant::now()));
                 }
                 if g.retry_at.is_some()
                     || g.fence
@@ -2152,7 +2152,7 @@ impl ActiveVideoStream {
                 if visibility {
                     header.set_video_epoch(epoch);
                     header.set_ltr(
-                        frame.recovery == Recovery::Mark,
+                        matches!(frame.recovery, Recovery::Mark(_)),
                         matches!(frame.recovery, Recovery::Ltr(_)),
                     );
                 }
@@ -3345,6 +3345,49 @@ mod tests {
         g.arm(Recovery::Compact);
         frame.annex_b.truncate(102500);
         assert!(!g.retry_large_idr(&frame));
+    }
+
+    #[test]
+    fn ltr_feedback_preserves_the_encoder_id_across_capture_time_restoration() {
+        const SLOT: u64 = 50_001;
+        for retired in [false, true] {
+            let ctrl = Arc::new(RecoveryControl::default());
+            let mut g = Gate::new(120);
+            g.recovery = Some(ctrl.clone());
+            g.format = Some(status(0, VideoStreamState::Running, None));
+            g.awaiting_key = false;
+            let epoch = g.epoch;
+            let gate = Arc::new(Mutex::new(g));
+            let (frames, mut rx) = mpsc::channel(2);
+            let (status, _control) = mpsc::unbounded_channel();
+            let sink = VideoSink { frames, status, gate: gate.clone(), token: 1, release: None };
+            let generation = CaptureGeneration::default();
+            let push = |recovery, capture_ts_us, is_idr| {
+                assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+                    recovery, capture_ts_us, is_idr,
+                    codec: deskpane_protocol::VideoCodec::Hevc,
+                    width: 1280, height: 720, annex_b: vec![1],
+                }, generation.clone())));
+            };
+            push(Recovery::Mark(SLOT), 42, false);
+            let mark = rx.try_recv().unwrap();
+            assert_eq!(mark.frame.capture_ts_us, 42);
+            {
+                let mut g = gate.lock().unwrap();
+                g.sent.push_back(mark.seq);
+                g.request_repair(Some(epoch), Some(mark.seq));
+            }
+            let plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
+            assert_eq!(plan, Recovery::Ltr(SLOT));
+            // A slot retired after feedback must yield an independent IDR.
+            push(if retired { Recovery::Compact } else { plan }, 43, retired);
+            let repair = rx.try_recv().unwrap();
+            let g = gate.lock().unwrap();
+            assert_eq!(repair.frame.is_idr, retired);
+            assert_eq!(repair.epoch != epoch, retired);
+            assert_eq!(g.repair.unwrap().plan, repair.frame.recovery);
+            assert_eq!(g.repair.unwrap().seq, Some(repair.seq));
+        }
     }
 
     #[test]

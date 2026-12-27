@@ -343,7 +343,7 @@ impl VideoStreamProvider for Encoder {
                     } else if explicit {
                         Recovery::Compact
                     } else if client_pauses && !is_idr && since_key % 6 == 2 {
-                        Recovery::Mark
+                        Recovery::Mark(start.elapsed().as_micros() as u64)
                     } else {
                         Recovery::Normal
                     },

@@ -126,7 +126,7 @@ impl Budget {
             self.charge_next_key();
             return StreamPipelineEvent::OversizeDelta {
                 bytes, limit, capture_ts_us: frame.capture_ts_us,
-                marked_ltr: frame.recovery == Recovery::Mark,
+                marked_ltr: matches!(frame.recovery, Recovery::Mark(_)),
             };
         }
         // A forced key may bypass admission, but still occupies the link.
@@ -223,7 +223,7 @@ mod tests {
             recovery: if is_idr {
                 Recovery::Compact
             } else {
-                Recovery::Mark
+                Recovery::Mark(17)
             },
             codec: deskpane_protocol::VideoCodec::Hevc,
             is_idr,
@@ -313,7 +313,7 @@ mod tests {
         f.recovery = Recovery::Ltr(1);
         budget.record(t, &f);
         assert!(!budget.blocked(t));
-        f.recovery = Recovery::Mark;
+        f.recovery = Recovery::Mark(77);
         budget.record(t, &f);
         assert!(budget.blocked(t));
     }

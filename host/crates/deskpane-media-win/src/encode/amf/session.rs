@@ -205,7 +205,7 @@ impl AmfEncoder {
                 plan = Recovery::Compact;
             }
         } else if self.ltr && !key && (self.since_mark == 2 || self.since_mark >= 8) {
-            plan = Recovery::Mark;
+            plan = Recovery::Mark(timestamp);
             property = Some(("HevcMarkCurrentWithLTRIndex", 0));
         }
 
@@ -217,7 +217,7 @@ impl AmfEncoder {
                 tracing::warn!(%error, "AMF long-term reference unavailable");
                 self.ltr = false;
                 // A lost picture still needs its repair.
-                key = plan != Recovery::Mark;
+                key = !matches!(plan, Recovery::Mark(_));
                 plan = if key {
                     Recovery::Compact
                 } else {
@@ -225,7 +225,7 @@ impl AmfEncoder {
                 };
             }
         }
-        if plan == Recovery::Mark {
+        if matches!(plan, Recovery::Mark(_)) {
             // The hardware replaces the old reference with this picture.
             self.slot = None;
             self.since_mark = 2;
@@ -238,7 +238,7 @@ impl AmfEncoder {
                 _ => Reference::Previous,
             },
         );
-        if plan == Recovery::Mark {
+        if matches!(plan, Recovery::Mark(_)) {
             self.detector.mark();
         }
         unsafe { self.label(&surface, timestamp, key) }.map_err(EncodeError::Backend)?;
@@ -351,8 +351,8 @@ impl AmfEncoder {
         // Only announce what both the driver and the bitstream confirm.
         let poc = |mark| hevc_ltr::poc(&self.parameter_sets, &annex_b, mark);
         let done = match plan {
-            Recovery::Mark if !is_idr && get("HevcMarkedLTRIndex") == Some(0) => {
-                self.slot = poc(None).map(|poc| (timestamp, poc));
+            Recovery::Mark(id) if !is_idr && get("HevcMarkedLTRIndex") == Some(0) => {
+                self.slot = poc(None).map(|poc| (id, poc));
                 self.slot.is_some()
             }
             Recovery::Ltr(_) if !is_idr && get("HevcReferencedLTRIndexBitfield") == Some(1) => {
@@ -361,7 +361,7 @@ impl AmfEncoder {
             Recovery::Compact => is_idr,
             _ => false,
         };
-        if !done && matches!(plan, Recovery::Mark | Recovery::Ltr(_)) {
+        if !done && matches!(plan, Recovery::Mark(_) | Recovery::Ltr(_)) {
             tracing::debug!(?plan, is_idr, "long-term reference not confirmed");
         }
         Ok(EncodedVideoFrame {

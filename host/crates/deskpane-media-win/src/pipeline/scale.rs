@@ -121,7 +121,7 @@ impl Resolution {
             } else {
                 self.reset_samples();
             }
-        } else if frame.is_idr || !matches!(frame.recovery, Recovery::Normal | Recovery::Mark) {
+        } else if frame.is_idr || !matches!(frame.recovery, Recovery::Normal | Recovery::Mark(_)) {
             self.interrupt();
         } else {
             self.delta(frame.annex_b.len(), fps);
