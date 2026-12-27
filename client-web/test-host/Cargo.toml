@@ -1,0 +1,18 @@
+[package]
+name = "web-test-host"
+description = "A real DeskPane Host session with a simulated desktop, for browser tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+deskpane-host = { path = "../../host/crates/deskpane-host" }
+deskpane-iroh = { path = "../../host/crates/deskpane-iroh" }
+deskpane-media-win = { path = "../../host/crates/deskpane-media-win" }
+deskpane-protocol = { path = "../../host/crates/deskpane-protocol" }
+iroh-relay = { version = "1.7", default-features = false, features = ["server"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

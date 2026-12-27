@@ -1,0 +1,13 @@
+{
+  "name": "DeskPane",
+  "short_name": "DeskPane",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#fafafa",
+  "theme_color": "#fafafa",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" },
+    { "src": "icon.png", "sizes": "1024x1024", "type": "image/png" }
+  ]
+}

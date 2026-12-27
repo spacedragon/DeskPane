@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes THIRD-PARTY-NOTICES.txt for everything the three packages contain.
+"""Writes THIRD-PARTY-NOTICES.txt for everything the packages contain.
 
 Needs cargo-about 0.9.3 in PATH. Run it after changing Cargo.lock, a dependency
 or the Rust version. CI runs it too and fails if the file changes.
@@ -17,11 +17,13 @@ CONFIG = ROOT / 'scripts/notices/about.toml'
 EXTRA = ROOT / 'scripts/notices/extra.txt'
 APP = ('client-gpui/Cargo.toml', 'deskpane-gpui')
 HOST = ('host/crates/deskpane-host/Cargo.toml', 'deskpane-host')
+WEB = ('client-web/wasm/Cargo.toml', 'deskpane-web')
 BUILDS = [
     ('macOS', *APP, 'aarch64-apple-darwin'),
     ('Windows', *APP, 'x86_64-pc-windows-msvc'),
     ('Windows', *HOST, 'x86_64-pc-windows-msvc'),
     ('Linux', *APP, 'x86_64-unknown-linux-gnu'),
+    ('Web', *WEB, 'wasm32-unknown-unknown'),
 ]
 # Parts of the standard library that are separate projects and are linked in.
 STD_PARTS = ['cfg-if', 'gimli', 'hashbrown', 'libc', 'memchr', 'rustc-demangle']
@@ -167,7 +169,7 @@ def generate():
     for text, names in seen.items():
         out.append(f'{RULE}\n' + '\n'.join(names) + f'\n{RULE}\n\n{text}\n')
     out.append(f'{RULE}\nOther components\n{RULE}\n')
-    out.append(f'{RULE}\nRust standard library\nPlatforms: Linux, Windows, macOS\n{RULE}\n')
+    out.append(f'{RULE}\nRust standard library\nPlatforms: Linux, Web, Windows, macOS\n{RULE}\n')
     out += [standard_library(), '', EXTRA.read_text().strip(), '']
     OUTPUT.write_text('\n'.join(out))
     print(f'{OUTPUT.name}: {len(crates)} crates, {OUTPUT.stat().st_size} bytes')

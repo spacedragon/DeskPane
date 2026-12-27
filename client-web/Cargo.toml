@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["wasm", "bindgen", "test-host"]
+default-members = ["wasm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+publish = false
+
+# The page downloads this code, so size counts more than speed. Pictures and
+# sound are decoded by the browser, not here.
+[profile.web]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+# web-bindgen reads the names and removes them.
+strip = "debuginfo"
+panic = "abort"

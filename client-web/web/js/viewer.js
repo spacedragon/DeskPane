@@ -1,0 +1,573 @@
+// The session screen: one Host from Connect to Disconnect.
+import { audioFormat, Sound } from './audio.js';
+import { Desktop } from './desktop.js';
+import { Input, keyName, Wheel } from './input.js';
+import { known, label, t } from './i18n.js';
+import { retryDelay } from './reconnect.js';
+import { Touch } from './touch.js';
+import { Picture, videoCodecs } from './video.js';
+import { View } from './view.js';
+
+const $ = (id) => document.getElementById(id);
+const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
+const TOUCH = matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 1;
+const LIMITS = [null, 20, 8, 3];
+const STRIP = [
+  ['Esc', 'escape'], ['Tab', 'tab'], ['Ctrl', 'control_left', true], ['Alt', 'alt_left', true],
+  ['Shift', 'shift_left', true], ['Win', 'meta_left', true], ['←', 'arrow_left'], ['↑', 'arrow_up'],
+  ['↓', 'arrow_down'], ['→', 'arrow_right'], ['Del', 'delete'], ['Home', 'home'], ['End', 'end'],
+  ['PgUp', 'page_up'], ['PgDn', 'page_down'],
+  ...Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, `f${i + 1}`]),
+];
+
+export class Viewer {
+  #run = null;
+  #desktop = null;
+  #settings;
+  #save;
+  #message;
+  #exit;
+  #toast;
+  #rate = null;
+  #wakeLock = null;
+  #fullscreen = false;
+
+  /** `message(text)` translates what a Host said, `exit(action)` leaves. */
+  constructor({ settings, save, message, exit, toast }) {
+    this.#settings = settings;
+    this.#save = save;
+    this.#message = message;
+    this.#exit = exit;
+    this.#toast = toast;
+    this.canvas = $('picture');
+    this.view = new View($('stage'), this.canvas);
+    this.wheel = new Wheel();
+    this.input = new Input((type, payload) => this.#link?.send(type, payload), { mac: MAC });
+    this.picture = new Picture(this.canvas, {
+      shown: (frame) => this.#shown(frame),
+      needKey: (epoch, reason) => this.#desktop?.needKey(epoch, reason),
+      failed: (codec) => this.#desktop?.decoderFailed(codec),
+    });
+    this.#bindPointer();
+    this.#bindKeyboard();
+    this.#bindControls();
+    this.#bindPage();
+    setInterval(() => this.#measure(), 1000);
+  }
+
+  #link = null;
+
+  async prepare() {
+    const [codecs, format] = await Promise.all([videoCodecs(), audioFormat()]);
+    this.codecs = codecs;
+    this.sound = new Sound(format);
+  }
+
+  get running() {
+    return this.#run !== null;
+  }
+
+  /** Must be called from a click, which also allows sound. */
+  connect(transport, host, { connected }) {
+    this.leave();
+    const run = { transport, host, connected, tries: 0, since: 0, resuming: false, wait: null };
+    this.#run = run;
+    this.canvas.classList.remove('live');
+    this.view.fit();
+    this.input.release('disconnect');
+    this.sound.unlock().catch(() => {});
+    this.sound.muted = this.#settings.muted;
+    $('host-name').textContent = host.name;
+    $('stage').setAttribute('aria-label', host.name);
+    this.#openPanel(false);
+    this.#cover({ title: t('connecting'), text: t('connecting_hint'), busy: true });
+    this.render();
+    this.#attempt(run);
+    this.#stayAwake();
+  }
+
+  async #attempt(run) {
+    clearTimeout(run.wait);
+    const attempt = run.attempt = {};
+    let link;
+    try {
+      link = await run.transport.open(run.host, { sound: this.sound.format !== null });
+    } catch (error) {
+      if (run === this.#run && run.attempt === attempt) this.#failed(run, error);
+      return;
+    }
+    // Someone left while the Host was still answering.
+    if (run !== this.#run || run.attempt !== attempt) return link.close();
+    this.#link = link;
+    const desktop = new Desktop(link, {
+      picture: this.picture,
+      input: this.input,
+      sound: this.sound,
+      codecs: this.codecs,
+      control: this.#settings.control,
+      policy: this.#policy(),
+      on: {
+        change: () => this.render(),
+        ended: ({ error, lost }) => {
+          this.#desktop = this.#link = null;
+          if (lost && run === this.#run) {
+            this.#failed(run, error
+              ? { kind: 'host', code: error.code, message: error.message }
+              : { kind: 'client', code: 'connection_lost' });
+          }
+        },
+      },
+    });
+    this.#desktop = desktop;
+    run.host.name = link.welcome.host_name || run.host.name;
+    $('host-name').textContent = run.host.name;
+    desktop.start({ visible: !document.hidden });
+    run.connected(run.host);
+    this.render();
+    $('stage').focus({ preventScroll: true });
+  }
+
+  #failed(run, error) {
+    const now = performance.now();
+    if (!run.tries++) run.since = now;
+    const delay = retryDelay(error, { attempt: run.tries, elapsed: now - run.since, resuming: run.resuming });
+    this.render();
+    if (delay === null) return this.#stopped(error);
+    this.#cover(run.resuming ? { title: t('reconnecting'), busy: true }
+      : { title: t('connecting'), text: this.explain(error), busy: true });
+    // A hidden page cannot show anything. It continues when it is back.
+    run.wait = setTimeout(() => { if (!document.hidden) this.#attempt(run); }, delay);
+  }
+
+  /** The page or the network is back, so waiting longer makes no sense. */
+  #hurry() {
+    const run = this.#run;
+    if (!run || run.stopped || this.#desktop || !run.tries) return;
+    run.transport.abort();
+    this.#attempt(run);
+  }
+
+  #stopped(error) {
+    const { host } = this.#run;
+    const pairingGone = error.kind === 'host' && error.code === 'unauthorized';
+    this.#run.stopped = true;
+    this.#exitFullscreen();
+    this.#sleep();
+    const actions = [{ text: t('back'), go: () => this.#exit() }];
+    if (pairingGone) actions.push({ text: t('pair_again'), main: true, go: () => this.#exit('forget', host) });
+    else actions.push({ text: t('retry'), main: true, go: () => this.connect(this.#run.transport, host, this.#run) });
+    this.#cover({
+      title: t(this.#run.resuming ? 'session_ended' : 'cannot_connect'), text: this.explain(error), actions,
+    });
+  }
+
+  /** What went wrong, in the user's language. */
+  explain({ kind, code, message }) {
+    if (kind === 'host') {
+      const text = this.#message(message);
+      if (text !== message || !known(`e_${code}`)) return text || code;
+    }
+    return known(`e_${code}`) ? t(`e_${code}`) : t('e_connection_lost');
+  }
+
+  /** Disconnects, or gives up connecting. */
+  leave() {
+    const run = this.#run;
+    if (!run) return;
+    this.#run = null;
+    clearTimeout(run.wait);
+    this.#desktop?.stop();
+    run.transport.abort();
+    this.picture.stop({ clear: true });
+    this.sound.close();
+    this.#typing(false);
+    this.#exitFullscreen();
+    this.#sleep();
+  }
+
+  #policy() {
+    return { game: false, max_mbps: this.#settings.limit ?? null };
+  }
+
+  #shown(frame) {
+    const { width, height } = this.canvas;
+    if (this.laidOut !== `${width}x${height}`) {
+      this.laidOut = `${width}x${height}`;
+      this.view.layout();
+    }
+    this.canvas.classList.add('live');
+    if (this.#run) {
+      this.#run.resuming = true;
+      this.#run.tries = 0;
+    }
+    this.#desktop?.shown(frame);
+  }
+
+  // Screen -------------------------------------------------------------------
+
+  render() {
+    const desktop = this.#desktop;
+    const wanted = desktop?.control ?? this.#settings.control;
+    const paused = desktop && !desktop.hostControl;
+    $('state').textContent = !desktop ? '' : paused ? t('host_paused') : t('connected');
+    const control = $('control');
+    control.setAttribute('aria-pressed', wanted);
+    label(control, t(wanted ? 'control_on' : 'control_off'));
+    control.querySelector('use').setAttribute('href', wanted ? '#i-pointer' : '#i-eye');
+    control.querySelector('span').textContent = t(wanted ? 'control' : 'view_only');
+    const sound = $('sound');
+    const playable = this.sound?.format != null;
+    sound.disabled = !playable;
+    sound.querySelector('use').setAttribute('href', playable && !this.#settings.muted ? '#i-sound' : '#i-muted');
+    label(sound, t(!playable ? 'sound_unsupported' : this.#settings.muted ? 'sound_off' : 'sound_on'));
+    label($('full'), t(this.#fullscreen ? 'exit_fullscreen' : 'fullscreen'));
+    $('full').querySelector('use').setAttribute('href', this.#fullscreen ? '#i-unfull' : '#i-full');
+    $('keyboard').hidden = !TOUCH;
+    $('touch-field').hidden = !TOUCH;
+    $('stage').classList.toggle('controlling', desktop?.controlling ?? false);
+
+    this.#options($('bandwidth'), LIMITS.map((mbps) => [mbps ?? '', mbps ? `${mbps} Mbps` : t('automatic')]), this.#settings.limit ?? '');
+    this.#options($('touch'), [['touchpad', t('touchpad')], ['direct', t('direct')]], this.#settings.direct ? 'direct' : 'touchpad');
+    const displays = desktop?.displays ?? [];
+    $('display-field').hidden = displays.length < 2;
+    this.#options($('display'), displays.map((d, i) => [d.id, `${i + 1}: ${d.width} × ${d.height}`]), desktop?.target?.id);
+    $('panel-help').textContent = t(TOUCH ? 'touch_help' : 'release_help');
+    $('cad').disabled = !desktop?.controlling;
+
+    if (!desktop) return this.#banner(null);
+    const status = desktop.video;
+    const trouble = status && ['unsupported', 'error', 'secure_desktop_protected'].includes(status.state);
+    if (desktop.undecodable) this.#cover({ title: t('e_undecodable') });
+    else if (!desktop.capabilities.video_stream) this.#cover({ title: t('e_no_video') });
+    else if (!desktop.target) this.#cover({ title: t('no_display') });
+    else if (trouble && !desktop.picturing) this.#cover({ title: t('waiting_picture'), text: this.#message(status.reason ?? '') });
+    else if (!desktop.picturing) this.#cover({ title: t('waiting_picture'), busy: true });
+    else this.#cover(null);
+    this.#banner(desktop.picturing && paused && wanted ? t('host_paused') : null);
+  }
+
+  #options(select, options, value) {
+    const wanted = JSON.stringify(options);
+    if (select.dataset.options !== wanted) {
+      select.dataset.options = wanted;
+      select.replaceChildren(...options.map(([id, text]) => new Option(text, id)));
+    }
+    select.value = value ?? '';
+  }
+
+  #banner(text) {
+    $('banner').hidden = !text;
+    if (text) $('banner').textContent = text;
+  }
+
+  #cover(content) {
+    $('cover').hidden = !content;
+    if (!content) return;
+    const { title, text = '', busy = false, actions } = content;
+    if ($('cover-title').textContent !== title) $('cover-title').textContent = title;
+    $('cover-text').textContent = text;
+    $('cover-text').hidden = !text;
+    $('cover-spinner').hidden = !busy;
+    const buttons = actions ?? [{ text: t(this.#desktop ? 'disconnect' : 'cancel'), go: () => this.#exit() }];
+    const names = JSON.stringify(buttons.map((b) => b.text));
+    // Replacing a button while it is being pressed would swallow the click.
+    if ($('cover-actions').dataset.names === names && !actions) return;
+    $('cover-actions').dataset.names = names;
+    $('cover-actions').replaceChildren(...buttons.map(({ text: name, main, go }) => {
+      const button = document.createElement('button');
+      button.textContent = name;
+      if (main) button.className = 'primary';
+      button.onclick = go;
+      return button;
+    }));
+  }
+
+  #measure() {
+    const desktop = this.#desktop;
+    const { frames, bytes, codec } = this.picture.stats;
+    const now = performance.now();
+    const last = this.#rate;
+    this.#rate = { frames, bytes, now };
+    if (!desktop || !last || $('panel').hidden) return;
+    const seconds = (now - last.now) / 1000;
+    const rtt = desktop.rtt;
+    const { width, height } = this.canvas;
+    const rows = [
+      [t('stat_path'), t(desktop.route)],
+      [t('stat_rtt'), rtt == null ? '–' : `${Math.round(rtt)} ms`],
+      [t('stat_video'), desktop.picturing ? `${width} × ${height} ${{ h264: 'H.264', hevc: 'HEVC' }[codec] ?? ''}` : '–'],
+      [t('stat_rate'), `${Math.round((frames - last.frames) / seconds)} fps · ${((bytes - last.bytes) * 8 / seconds / 1e6).toFixed(1)} Mbps`],
+      ...(this.sound.running ? [[t('stat_sound'), `${this.sound.buffered} ms`]] : []),
+    ];
+    $('stats').replaceChildren(...rows.flatMap((row) => row.map((text, i) => {
+      const cell = document.createElement(i ? 'dd' : 'dt');
+      cell.textContent = text;
+      return cell;
+    })));
+  }
+
+  // Pointer ------------------------------------------------------------------
+
+  #bindPointer() {
+    const { input, view } = this;
+    const stage = $('stage');
+    const at = (point) => input.move(point.x, point.y);
+    const touch = new Touch({
+      moveBy: (dx, dy) => at(view.movePointer(dx * 1.4, dy * 1.4)),
+      moveTo: (x, y) => { view.pointer = view.locate(x, y); at(view.pointer); },
+      press: (button) => input.button(button, true),
+      lift: (button) => input.button(button, false),
+      click: (button) => { input.button(button, true); input.button(button, false); this.#lift(); },
+      scroll: (dx, dy) => input.wheel(...this.wheel.add({ deltaX: -dx * 2, deltaY: -dy * 2, deltaMode: 0 })),
+      zoom: (factor, x, y) => view.zoomBy(factor, x, y),
+      pan: (dx, dy) => view.pan(dx, dy),
+    }, { later: (f, ms) => setTimeout(f, ms), cancel: (id) => clearTimeout(id) });
+    this.touch = touch;
+    touch.direct = this.#settings.direct;
+
+    const pointer = (event) => {
+      if (event.pointerType === 'touch') return;
+      const point = view.locate(event.clientX, event.clientY);
+      // A button may be let go anywhere, but is pressed only on the picture.
+      if (event.type === 'pointerdown' && !view.inside(point)) return;
+      at(point);
+      input.buttons(event.type === 'pointermove' && !stage.hasPointerCapture(event.pointerId) ? 0 : event.buttons);
+    };
+    stage.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      if (document.activeElement !== $('typing') || event.pointerType !== 'touch') stage.focus({ preventScroll: true });
+      this.#openPanel(false);
+      this.sound.resume();
+      stage.setPointerCapture(event.pointerId);
+      if (event.pointerType === 'touch') touch.down(event.pointerId, event.clientX, event.clientY, event.timeStamp);
+      else pointer(event);
+    });
+    stage.addEventListener('pointermove', (event) => {
+      if (event.pointerType === 'touch') touch.move(event.pointerId, event.clientX, event.clientY);
+      else pointer(event);
+    });
+    stage.addEventListener('pointerup', (event) => {
+      if (event.pointerType === 'touch') touch.up(event.pointerId, event.timeStamp);
+      else pointer(event);
+    });
+    stage.addEventListener('pointercancel', (event) => {
+      if (event.pointerType === 'touch') touch.reset();
+      else input.buttons(0);
+    });
+    stage.addEventListener('contextmenu', (event) => event.preventDefault());
+    stage.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      input.wheel(...this.wheel.add(event));
+    }, { passive: false });
+    // Safari zooms the page with its own events.
+    for (const type of ['gesturestart', 'gesturechange', 'touchmove']) {
+      $('session').addEventListener(type, (event) => {
+        if (type !== 'touchmove' || stage.contains(event.target)) event.preventDefault();
+      }, { passive: false });
+    }
+  }
+
+  // Keyboard -----------------------------------------------------------------
+
+  #bindKeyboard() {
+    const { input } = this;
+    const stage = $('stage');
+    const typing = $('typing');
+    const press = (event) => {
+      const name = keyName(event);
+      if (!name || event.isComposing) return;
+      if (event.type === 'keydown' && event.target === typing) {
+        // Characters come as text, so that phone keyboards and layouts work.
+        const text = event.key.length === 1 || ['Enter', 'Backspace', 'Unidentified', 'Dead', 'Process'].includes(event.key);
+        if (text && !event.ctrlKey && !event.altKey && !event.metaKey) return;
+      }
+      if (!input.active) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (input.key(name, event.type === 'keydown', event.repeat)) {
+        $('leave').focus();
+        this.#toast(t('keys_released'));
+      }
+      if (event.type === 'keydown') this.#lift(name);
+    };
+    for (const node of [stage, typing]) {
+      node.addEventListener('keydown', press);
+      node.addEventListener('keyup', press);
+      // Whatever is held would stay down on the Host.
+      node.addEventListener('blur', () => { input.release('window_blur'); this.touch.reset(); this.#strip(); });
+    }
+
+    // Always holds one character, so that deleting it can be noticed.
+    const empty = () => { typing.value = '\u200b'; typing.setSelectionRange(1, 1); };
+    const typed = () => {
+      const text = typing.value.replace('\u200b', '');
+      if (!typing.value.includes('\u200b')) input.tap('backspace');
+      if (text && input.type(text)) this.#toast(t('not_typeable'));
+      if (text) this.#lift();
+      empty();
+    };
+    typing.addEventListener('focus', empty);
+    typing.addEventListener('input', (event) => { if (!event.isComposing) typed(); });
+    typing.addEventListener('compositionend', () => setTimeout(typed));
+    typing.addEventListener('blur', () => this.#typing(false));
+    $('keyboard').addEventListener('pointerdown', (event) => event.preventDefault());
+    $('keyboard').addEventListener('click', () => this.#typing($('keys').hidden));
+
+    $('keys').replaceChildren(...STRIP.map(([text, name, sticky]) => {
+      const button = document.createElement('button');
+      button.textContent = text;
+      button.dataset.key = name;
+      if (sticky) button.setAttribute('aria-pressed', 'false');
+      // Keeps the focus, and with it the keyboard on the screen.
+      button.addEventListener('pointerdown', (event) => event.preventDefault());
+      button.addEventListener('click', () => {
+        if (sticky) {
+          input.key(name, !input.held(name));
+          this.#sticky = input.held(name) ? [...this.#sticky, name] : this.#sticky.filter((n) => n !== name);
+          this.#strip();
+        } else {
+          input.tap(name);
+          this.#lift();
+        }
+      });
+      return button;
+    }));
+  }
+
+  /** Modifiers of the key bar that wait for the next key. */
+  #sticky = [];
+
+  /** Lets go of them once that key or click was sent. */
+  #lift(name) {
+    if (!this.#sticky.length || /^(control|alt|shift|meta)_/.test(name ?? '')) return;
+    for (const key of this.#sticky) this.input.key(key, false);
+    this.#sticky = [];
+    this.#strip();
+  }
+
+  #strip() {
+    this.#sticky = this.#sticky.filter((name) => this.input.held(name));
+    for (const button of $('keys').querySelectorAll('[aria-pressed]')) {
+      button.setAttribute('aria-pressed', this.input.held(button.dataset.key));
+    }
+  }
+
+  #typing(open) {
+    $('keys').hidden = !open;
+    $('keyboard').setAttribute('aria-pressed', open);
+    if (open) $('typing').focus({ preventScroll: true });
+    else if (document.activeElement === $('typing')) $('stage').focus({ preventScroll: true });
+  }
+
+  // Controls -----------------------------------------------------------------
+
+  #bindControls() {
+    const settings = this.#settings;
+    const store = (change) => { Object.assign(settings, change); this.#save(); this.render(); };
+    $('leave').onclick = () => this.#exit();
+    $('control').onclick = () => {
+      const control = !(this.#desktop?.control ?? settings.control);
+      if (this.#desktop) this.#desktop.control = control;
+      store({ control });
+    };
+    $('sound').onclick = () => {
+      store({ muted: !settings.muted });
+      this.sound.muted = settings.muted;
+      if (!settings.muted) this.sound.unlock().catch(() => {});
+    };
+    $('full').onclick = () => (this.#fullscreen ? this.#exitFullscreen() : this.#enterFullscreen());
+    $('more').onclick = () => this.#openPanel($('panel').hidden);
+    $('handle').onclick = () => $('session').classList.toggle('folded');
+    $('fit').onclick = () => this.view.fit();
+    $('cad').onclick = () => { this.input.tap('control_left', 'alt_left', 'delete'); this.#openPanel(false); };
+    $('display').onchange = (event) => this.#desktop?.selectDisplay(event.target.value);
+    $('bandwidth').onchange = (event) => {
+      store({ limit: Number(event.target.value) || null });
+      this.#desktop?.setPolicy(this.#policy());
+    };
+    $('touch').onchange = (event) => {
+      store({ direct: event.target.value === 'direct' });
+      this.touch.direct = settings.direct;
+    };
+    $('session').addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !$('panel').hidden) this.#openPanel(false);
+    });
+  }
+
+  #openPanel(open) {
+    $('panel').hidden = !open;
+    $('more').setAttribute('aria-expanded', open);
+    if (open) this.#measure();
+  }
+
+  async #enterFullscreen() {
+    this.#setFullscreen(true);
+    try {
+      // An iPhone has no full screen for pages. Hiding the bar still helps.
+      await document.documentElement.requestFullscreen?.({ navigationUI: 'hide' });
+      if (navigator.keyboard?.lock && document.fullscreenElement) {
+        await navigator.keyboard.lock();
+        this.#toast(t('esc_help'));
+      }
+    } catch { /* The page still fills the window. */ }
+    $('stage').focus({ preventScroll: true });
+  }
+
+  #exitFullscreen() {
+    if (!this.#fullscreen) return;
+    navigator.keyboard?.unlock?.();
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    this.#setFullscreen(false);
+  }
+
+  #setFullscreen(on) {
+    this.#fullscreen = on;
+    $('session').classList.toggle('immersive', on);
+    $('session').classList.toggle('folded', on);
+    $('handle').hidden = !on;
+    this.#openPanel(false);
+    this.render();
+  }
+
+  async #stayAwake() {
+    if (document.hidden || this.#wakeLock) return;
+    this.#wakeLock = await navigator.wakeLock?.request('screen').catch(() => null) ?? null;
+    this.#wakeLock?.addEventListener('release', () => { this.#wakeLock = null; });
+    if (!this.#run || this.#run.stopped) this.#sleep();
+  }
+
+  #sleep() {
+    this.#wakeLock?.release().catch(() => {});
+  }
+
+  // Page ---------------------------------------------------------------------
+
+  #bindPage() {
+    document.addEventListener('visibilitychange', () => {
+      const visible = !document.hidden;
+      if (!visible) { this.touch.reset(); this.#typing(false); }
+      if (this.#desktop) this.#desktop.visible = visible;
+      if (!visible || !this.#run || this.#run.stopped) return;
+      this.#hurry();
+      this.sound.resume();
+      this.#stayAwake();
+    });
+    window.addEventListener('online', () => this.#hurry());
+    window.addEventListener('blur', () => { this.input.release('window_blur'); this.touch.reset(); this.#strip(); });
+    document.addEventListener('fullscreenchange', () => {
+      if (!document.fullscreenElement && this.#fullscreen) this.#exitFullscreen();
+    });
+    // The Host lets go of keys at once if this still gets out.
+    window.addEventListener('pagehide', () => this.#desktop?.stop());
+    // The keyboard of a phone covers the page instead of resizing it.
+    const viewport = window.visualViewport;
+    const resize = () => {
+      if (viewport.scale !== 1) return;
+      $('session').style.setProperty('--height', `${viewport.height}px`);
+      $('session').style.setProperty('--top', `${viewport.offsetTop}px`);
+    };
+    viewport?.addEventListener('resize', resize);
+    viewport?.addEventListener('scroll', resize);
+    if (viewport) resize();
+  }
+}

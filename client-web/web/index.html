@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- scripts/package-web.sh completes the relay list. Everything else stays on this origin. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; manifest-src 'self'; connect-src 'self' RELAYS; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="format-detection" content="telephone=no">
+<meta name="theme-color" content="#fafafa">
+<meta name="apple-mobile-web-app-title" content="DeskPane">
+<title>DeskPane</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="js/main.js"></script>
+</head>
+<body>
+<svg hidden>
+  <symbol id="i-leave" viewBox="0 0 24 24"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M15 8l4 4-4 4M19 12H9"/></symbol>
+  <symbol id="i-pointer" viewBox="0 0 24 24"><path d="M5 4l6.5 16 2.3-6.7L20.5 11z"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 19V5L7.5 9.5zM15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></symbol>
+  <symbol id="i-muted" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 19V5L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><path d="M4 6h16a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 20 18H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 6zM6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8 14.5h8"/></symbol>
+  <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></symbol>
+  <symbol id="i-unfull" viewBox="0 0 24 24"><path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"/></symbol>
+</svg>
+
+<main id="home" hidden>
+  <header class="top">
+    <img src="icon.svg" alt="" width="28" height="28">
+    <h1>DeskPane</h1>
+    <label class="language"><span class="unseen" data-t="language"></span><select id="language"></select></label>
+  </header>
+
+  <section aria-labelledby="hosts-title">
+    <h2 id="hosts-title" data-t="hosts"></h2>
+    <ul id="hosts"></ul>
+    <div id="no-hosts" class="empty" hidden><strong data-t="no_hosts"></strong><p data-t="no_hosts_hint"></p></div>
+  </section>
+
+  <section aria-labelledby="add-title">
+    <h2 id="add-title" data-t="add_host"></h2>
+    <form id="pair" class="card" autocomplete="off" novalidate>
+      <label for="ticket" data-t="pairing_info"></label>
+      <textarea id="ticket" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="ticket-hint pair-status"></textarea>
+      <p id="ticket-hint" class="hint" data-t="pairing_info_hint"></p>
+      <div class="row">
+        <div>
+          <label for="code" data-t="pairing_code"></label>
+          <input id="code" inputmode="numeric" maxlength="6" autocomplete="off" aria-describedby="pair-status">
+        </div>
+        <div>
+          <label for="name" data-t="device_name"></label>
+          <input id="name" maxlength="60" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <p id="pair-status" role="status"></p>
+      <div class="actions">
+        <button id="pair-cancel" type="button" data-t="cancel" hidden></button>
+        <button id="pair-go" class="primary" data-t="pair"></button>
+      </div>
+    </form>
+  </section>
+
+  <section aria-labelledby="browser-title">
+    <h2 id="browser-title" data-t="this_browser"></h2>
+    <div class="card">
+      <label for="device-id" data-t="device_id"></label>
+      <div class="copy"><input id="device-id" readonly spellcheck="false"><button id="copy-id" type="button" data-t="copy"></button></div>
+      <p class="hint" data-t="identity_hint"></p>
+      <p class="hint" id="storage-hint" data-t="storage_hint" hidden></p>
+      <div class="actions"><button id="clear" type="button" class="danger" data-t="clear"></button></div>
+    </div>
+  </section>
+</main>
+
+<main id="session" hidden>
+  <div id="stage" tabindex="0" role="application" aria-label="DeskPane"><canvas id="picture" width="16" height="9"></canvas></div>
+  <textarea id="typing" tabindex="-1" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" data-t-label="keyboard"></textarea>
+
+  <div id="cover" hidden>
+    <div class="spinner" id="cover-spinner"></div>
+    <h2 id="cover-title" role="status"></h2>
+    <p id="cover-text"></p>
+    <div class="actions" id="cover-actions"></div>
+  </div>
+  <p id="banner" role="status" hidden></p>
+  <button id="handle" data-t-label="show_bar" hidden><span></span></button>
+
+  <div id="panel" hidden>
+    <div class="field" id="display-field"><label for="display" data-t="display"></label><select id="display"></select></div>
+    <div class="field"><label for="bandwidth" data-t="bandwidth"></label><select id="bandwidth"></select></div>
+    <div class="field" id="touch-field"><label for="touch" data-t="touch"></label><select id="touch"></select></div>
+    <div class="actions">
+      <button id="fit" type="button" data-t="reset_zoom"></button>
+      <button id="cad" type="button" data-t="send_cad"></button>
+    </div>
+    <h3 data-t="details"></h3>
+    <dl id="stats"></dl>
+    <p class="hint" id="panel-help"></p>
+  </div>
+
+  <div id="keys" role="toolbar" data-t-label="key_bar" hidden></div>
+  <nav id="bar">
+    <button id="leave" data-t-label="disconnect"><svg><use href="#i-leave"/></svg></button>
+    <div id="who"><strong id="host-name"></strong><span id="state"></span></div>
+    <button id="control"><svg><use href="#i-pointer"/></svg><span></span></button>
+    <button id="sound"><svg><use href="#i-sound"/></svg></button>
+    <button id="keyboard" data-t-label="keyboard" aria-pressed="false"><svg><use href="#i-keyboard"/></svg></button>
+    <button id="full"><svg><use href="#i-full"/></svg></button>
+    <button id="more" data-t-label="more" aria-expanded="false" aria-controls="panel"><svg><use href="#i-more"/></svg></button>
+  </nav>
+</main>
+
+<main id="notice" class="notice"><h1 id="notice-title">DeskPane</h1><p id="notice-text" role="status"></p><button id="notice-go" class="primary" hidden></button></main>
+
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <h2 id="confirm-title"></h2>
+  <p id="confirm-text"></p>
+  <code id="confirm-id"></code>
+  <div class="actions"><button id="confirm-no" data-t="cancel"></button><button id="confirm-yes" class="primary danger"></button></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+<noscript>DeskPane needs JavaScript.</noscript>
+</body>
+</html>

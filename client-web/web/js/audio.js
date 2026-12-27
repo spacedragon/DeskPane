@@ -1,0 +1,116 @@
+// Decodes the Host's Opus packets and plays them through a small buffer.
+
+const FORMAT = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 };
+
+/** The usable decoder settings, or null if this browser cannot play the sound. */
+export async function audioFormat() {
+  if (typeof AudioDecoder === 'undefined' || typeof AudioWorkletNode === 'undefined') return null;
+  // Some browsers insist on the header that a file would carry.
+  const header = new Uint8Array(19);
+  header.set([...'OpusHead'].map((c) => c.charCodeAt(0)));
+  header.set([1, 2, 0, 0, 0x80, 0xbb], 8);
+  for (const config of [FORMAT, { ...FORMAT, description: header }]) {
+    try {
+      if ((await AudioDecoder.isConfigSupported(config)).supported) return config;
+    } catch { /* The next form may work. */ }
+  }
+  return null;
+}
+
+export class Sound {
+  #context = null;
+  #node = null;
+  #decoder = null;
+  #last = null;
+  #time = 0;
+  #errors = 0;
+  #muted = false;
+
+  constructor(format) {
+    this.format = format;
+    this.packets = 0;
+    this.buffered = 0;
+  }
+
+  /** Browsers allow sound only after a click, so call this from one. */
+  async unlock() {
+    if (!this.format) return;
+    if (this.#context) return this.resume();
+    // Without this an iPhone stays silent while its mute switch is on.
+    if (navigator.audioSession) navigator.audioSession.type = 'playback';
+    const context = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    this.#context = context;
+    const resumed = this.resume();
+    await context.audioWorklet.addModule(new URL('./playback.js', import.meta.url));
+    if (this.#context !== context) return;
+    const node = new AudioWorkletNode(context, 'playback', { numberOfInputs: 0, outputChannelCount: [2] });
+    node.port.onmessage = ({ data }) => { this.buffered = data; };
+    node.connect(context.destination);
+    this.#node = node;
+    await resumed;
+  }
+
+  async resume() {
+    // Never settles without a click in some browsers, so nothing waits for it.
+    if (this.#context && this.#context.state !== 'running') this.#context.resume().catch(() => {});
+  }
+
+  get running() {
+    return this.#context?.state === 'running';
+  }
+
+  set muted(muted) {
+    this.#muted = muted;
+    this.#node?.port.postMessage(null);
+  }
+
+  accept(seq, data) {
+    if (!this.#node || this.#muted || !this.running) return;
+    const step = this.#last === null ? 1 : (seq - this.#last) & 0xffff;
+    if (step === 0 || step > 0x7fff) return;
+    this.#last = seq;
+    this.#time += step * 5000;
+    this.packets++;
+    if (this.#decoder?.state !== 'configured') {
+      if (this.#errors > 5) return;
+      const decoder = new AudioDecoder({
+        output: (sound) => this.#play(sound),
+        error: () => { this.#errors++; },
+      });
+      decoder.configure(this.format);
+      this.#decoder = decoder;
+    }
+    try {
+      this.#decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: this.#time, data }));
+    } catch {
+      this.#errors++;
+    }
+  }
+
+  #play(sound) {
+    const planes = [0, 1].map((i) => {
+      const plane = new Float32Array(sound.numberOfFrames);
+      sound.copyTo(plane, { planeIndex: Math.min(i, sound.numberOfChannels - 1), format: 'f32-planar' });
+      return plane;
+    });
+    sound.close();
+    this.#node?.port.postMessage(planes, planes.map((plane) => plane.buffer));
+  }
+
+  /** Between two connections. The permission to play stays. */
+  reset() {
+    if (this.#decoder?.state === 'configured') this.#decoder.close();
+    this.#decoder = null;
+    this.#last = null;
+    this.#errors = 0;
+    this.#node?.port.postMessage(null);
+  }
+
+  close() {
+    this.reset();
+    this.#node?.disconnect();
+    this.#node = null;
+    this.#context?.close().catch(() => {});
+    this.#context = null;
+  }
+}

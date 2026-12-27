@@ -1,0 +1,12 @@
+{
+  "name": "deskpane-web-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "unit": "node --test unit/",
+    "browser": "node --test browser/"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}

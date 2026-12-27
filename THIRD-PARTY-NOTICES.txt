@@ -35,9 +35,9 @@ Components
   acto 0.8.2  [Linux, Windows, macOS]  MIT
   addr2line 0.27.1  [Linux, macOS]  MIT
   adler2 2.0.1  [Linux, Windows, macOS]  MIT
-  aead 0.6.1  [Linux, Windows, macOS]  MIT
-  aes 0.9.4  [Linux, Windows, macOS]  MIT
-  aes-gcm 0.11.1  [Linux, Windows, macOS]  MIT
+  aead 0.6.1  [Linux, Web, Windows, macOS]  MIT
+  aes 0.9.4  [Linux, Web, Windows, macOS]  MIT
+  aes-gcm 0.11.1  [Linux, Web, Windows, macOS]  MIT
   ahash 0.8.17  [Linux]  MIT
   aho-corasick 1.1.5  [Linux, Windows, macOS]  MIT
   allocator-api2 0.2.22  [Linux]  MIT
@@ -47,9 +47,9 @@ Components
   anstyle-query 1.1.6  [Linux, Windows, macOS]  MIT
   anstyle-wincon 3.0.12  [Windows]  MIT
   anyhow 1.0.105  [Linux, Windows, macOS]  MIT
-  arc-swap 1.9.5  [Linux, Windows, macOS]  MIT
+  arc-swap 1.9.5  [Linux, Web, Windows, macOS]  MIT
   arrayref 0.3.9  [Linux, Windows, macOS]  BSD-2-Clause
-  arrayvec 0.7.9  [Linux, Windows, macOS]  MIT
+  arrayvec 0.7.9  [Linux, Web, Windows, macOS]  MIT
   as-raw-xcb-connection 1.0.1  [Linux]  MIT
   ash 0.38.0+1.3.281  [Linux]  MIT
   ashpd 0.13.13  [Linux]  MIT
@@ -65,54 +65,58 @@ Components
   async-signal 0.2.15  [Linux, macOS]  MIT
   async-stream 0.3.6  [Linux, Windows, macOS]  MIT
   async-task 4.8.0  [Linux, Windows, macOS]  MIT
-  atomic-waker 1.1.2  [Linux, Windows, macOS]  MIT
+  async_io_stream 0.3.3  [Web]  Unlicense
+  atomic-waker 1.1.2  [Linux, Web, Windows, macOS]  MIT
   atspi 0.29.0  [Linux]  MIT
   atspi-common 0.13.0  [Linux]  MIT
   atspi-proxies 0.13.0  [Linux]  MIT
   backon 1.7.0  [Linux, Windows, macOS]  Apache-2.0
+  backon 1.7.1  [Web]  Apache-2.0
   backtrace 0.3.77  [Linux, Windows, macOS]  MIT
-  base16ct 1.0.0  [Linux, Windows, macOS]  MIT
+  base16ct 1.0.0  [Linux, Web, Windows, macOS]  MIT
   base62 2.2.6  [Linux, Windows, macOS]  MIT
-  base64 0.22.1  [Linux, Windows, macOS]  MIT
-  base64 0.23.1  [Linux, Windows, macOS]  MIT
-  base64ct 1.8.3  [Linux, Windows, macOS]  MIT
+  base64 0.22.1  [Linux, Web, Windows, macOS]  MIT
+  base64 0.23.1  [Linux, Web, Windows, macOS]  MIT
+  base64ct 1.8.3  [Linux, Web, Windows, macOS]  MIT
   bit-set 0.11.1  [Linux]  MIT
   bit-vec 0.10.2  [Linux]  MIT
   bit_field 0.10.4  [Linux, Windows, macOS]  MIT
   bitflags 1.3.2  [Linux, Windows, macOS]  MIT
-  bitflags 2.13.2  [Linux, Windows, macOS]  MIT
+  bitflags 2.13.2  [Linux, Web, Windows, macOS]  MIT
   bitvec 1.1.1  [Linux]  MIT
-  blake3 1.8.9  [Linux, Windows, macOS]  Apache-2.0
+  blake3 1.8.9  [Linux, Web, Windows, macOS]  Apache-2.0
   block-buffer 0.10.4  [Linux, Windows, macOS]  MIT
   block-buffer 0.12.2  [Linux, Windows, macOS]  MIT
+  block-buffer 0.12.3  [Web]  MIT
   block-padding 0.4.2  [Linux]  MIT
   block2 0.6.2  [macOS]  MIT
   blocking 1.7.0  [Linux, Windows, macOS]  MIT
   bstr 1.14.0  [Linux, Windows, macOS]  MIT
   bytemuck 1.25.2  [Linux, Windows, macOS]  MIT
-  byteorder 1.5.1  [Linux, Windows, macOS]  MIT
+  byteorder 1.5.1  [Linux, Web, Windows, macOS]  MIT
   byteorder-lite 0.1.0  [Linux, Windows, macOS]  MIT
-  bytes 1.12.2  [Linux, Windows, macOS]  MIT
+  bytes 1.12.2  [Linux, Web, Windows, macOS]  MIT
   calloop 0.14.5  [Linux]  MIT
   calloop-wayland-source 0.4.2  [Linux]  MIT
   cbc 0.2.1  [Linux]  MIT
-  cfg-if 1.0.5  [Linux, Windows, macOS]  MIT
-  chacha20 0.10.2  [Linux, Windows, macOS]  MIT
+  cfg-if 1.0.5  [Linux, Web, Windows, macOS]  MIT
+  chacha20 0.10.2  [Linux, Web, Windows, macOS]  MIT
   chrono 0.4.46  [Linux, Windows, macOS]  MIT
   cipher 0.5.2  [Linux, Windows, macOS]  MIT
+  cipher 0.5.3  [Web]  MIT
   clap 4.6.10  [Linux, Windows, macOS]  MIT
   clap_builder 4.6.10  [Linux, Windows, macOS]  MIT
   clap_lex 1.1.2  [Linux, Windows, macOS]  MIT
-  cmov 0.5.4  [Linux, Windows, macOS]  MIT
-  cobs 0.3.0  [Linux, Windows, macOS]  MIT
+  cmov 0.5.4  [Linux, Web, Windows, macOS]  MIT
+  cobs 0.3.0  [Linux, Web, Windows, macOS]  MIT
   codespan-reporting 0.13.1  [Linux]  Apache-2.0
   color_quant 1.1.0  [Linux, Windows, macOS]  MIT
   colorchoice 1.0.6  [Linux, Windows, macOS]  MIT
   concurrent-queue 2.5.0  [Linux, Windows, macOS]  MIT
-  const-oid 0.10.3  [Linux, Windows, macOS]  MIT
+  const-oid 0.10.3  [Linux, Web, Windows, macOS]  MIT
   const-random 0.1.20  [Linux]  MIT
-  constant_time_eq 0.6.2  [Linux, Windows, macOS]  Apache-2.0
-  cordyceps 0.3.5  [Linux, Windows, macOS]  MIT
+  constant_time_eq 0.6.2  [Linux, Web, Windows, macOS]  Apache-2.0
+  cordyceps 0.3.5  [Linux, Web, Windows, macOS]  MIT
   core-foundation 0.10.1  [macOS]  MIT
   core-foundation-sys 0.8.7  [macOS]  MIT
   core-graphics 0.24.0  [macOS]  MIT
@@ -121,7 +125,7 @@ Components
   core_detect 1.0.0  [Linux]  MIT
   core_maths 0.1.1  [Linux]  MIT
   cosmic-text 0.19.0  [Linux]  MIT
-  cpubits 0.1.1  [Linux, Windows, macOS]  MIT
+  cpubits 0.1.1  [Linux, Web, Windows, macOS]  MIT
   cpufeatures 0.2.17  [Linux, Windows, macOS]  MIT
   cpufeatures 0.3.2  [Linux, Windows, macOS]  MIT
   crc32fast 1.5.6  [Linux, Windows, macOS]  MIT
@@ -130,20 +134,21 @@ Components
   crossbeam-epoch 0.9.21  [Linux, Windows, macOS]  MIT
   crossbeam-utils 0.8.23  [Linux, Windows, macOS]  MIT
   crypto-common 0.1.7  [Linux, Windows, macOS]  MIT
-  crypto-common 0.2.2  [Linux, Windows, macOS]  MIT
+  crypto-common 0.2.2  [Linux, Web, Windows, macOS]  MIT
   ctor 1.0.14  [macOS]  MIT
-  ctr 0.10.1  [Linux, Windows, macOS]  MIT
-  ctutils 0.4.9  [Linux, Windows, macOS]  MIT
+  ctr 0.10.1  [Linux, Web, Windows, macOS]  MIT
+  ctutils 0.4.9  [Linux, Web, Windows, macOS]  MIT
   curve25519-dalek 5.1.0  [Linux, Windows, macOS]  BSD-3-Clause
-  data-encoding 2.11.1  [Linux, Windows, macOS]  MIT
-  data-encoding-macro 0.1.21  [Linux, Windows, macOS]  MIT
+  curve25519-dalek 5.1.1  [Web]  BSD-3-Clause
+  data-encoding 2.11.1  [Linux, Web, Windows, macOS]  MIT
+  data-encoding-macro 0.1.21  [Linux, Web, Windows, macOS]  MIT
   data-url 0.3.2  [Linux, Windows, macOS]  MIT
-  der 0.8.3  [Linux, Windows, macOS]  MIT
-  deranged 0.5.9  [Linux, Windows, macOS]  MIT
-  derive_more 2.1.1  [Linux, Windows, macOS]  MIT
-  diatomic-waker 0.2.3  [Linux, Windows, macOS]  MIT
+  der 0.8.3  [Linux, Web, Windows, macOS]  MIT
+  deranged 0.5.9  [Linux, Web, Windows, macOS]  MIT
+  derive_more 2.1.1  [Linux, Web, Windows, macOS]  MIT
+  diatomic-waker 0.2.3  [Linux, Web, Windows, macOS]  MIT
   digest 0.10.7  [Linux, Windows, macOS]  MIT
-  digest 0.11.3  [Linux, Windows, macOS]  MIT
+  digest 0.11.3  [Linux, Web, Windows, macOS]  MIT
   dirs 6.0.0  [Linux, macOS]  MIT
   dirs-sys 0.5.0  [Linux, macOS]  MIT
   dispatch2 0.3.1  [macOS]  MIT
@@ -151,14 +156,14 @@ Components
   downcast-rs 1.2.1  [Linux, macOS]  MIT
   dunce 1.0.5  [Windows]  Apache-2.0
   dyn-clone 1.0.20  [Linux, Windows, macOS]  MIT
-  ed25519 3.0.0  [Linux, Windows, macOS]  MIT
-  ed25519-dalek 3.0.0  [Linux, Windows, macOS]  BSD-3-Clause
+  ed25519 3.0.0  [Linux, Web, Windows, macOS]  MIT
+  ed25519-dalek 3.0.0  [Linux, Web, Windows, macOS]  BSD-3-Clause
   either 1.19.0  [Linux, Windows, macOS]  MIT
   encoding_rs 0.8.44  [Linux]  BSD-3-Clause AND MIT
   endi 1.1.1  [Linux]  MIT
   enum-iterator 2.3.0  [Linux, Windows, macOS]  0BSD
   enumflags2 0.7.12  [Linux]  MIT
-  equivalent 1.0.3  [Linux, Windows, macOS]  MIT
+  equivalent 1.0.3  [Linux, Web, Windows, macOS]  MIT
   errno 0.3.15  [Linux, Windows, macOS]  MIT
   etagere 0.2.15  [Linux, Windows, macOS]  MIT
   euclid 0.22.14  [Linux, Windows, macOS]  MIT
@@ -166,18 +171,18 @@ Components
   event-listener 5.4.2  [Linux, Windows, macOS]  MIT
   event-listener-strategy 0.5.4  [Linux, Windows, macOS]  MIT
   exr 1.74.3  [Linux, Windows, macOS]  BSD-3-Clause
-  fastrand 2.5.0  [Linux, Windows, macOS]  MIT
+  fastrand 2.5.0  [Linux, Web, Windows, macOS]  MIT
   fax 0.2.7  [Linux, Windows, macOS]  MIT
   fdeflate 0.3.7  [Linux, Windows, macOS]  MIT
   filedescriptor 0.8.3  [Linux, macOS]  MIT
-  fixedbitset 0.5.9  [Linux, Windows, macOS]  MIT
+  fixedbitset 0.5.9  [Linux, Web, Windows, macOS]  MIT
   flate2 1.1.11  [Linux, Windows, macOS]  MIT
   float-cmp 0.9.0  [Linux, Windows, macOS]  MIT
   float-ord 0.3.2  [Linux, macOS]  MIT
   fluent-uri 0.1.4  [Linux, Windows, macOS]  MIT
   flume 0.12.0  [Linux, Windows, macOS]  MIT
   fnv 1.0.7  [Linux, Windows, macOS]  MIT
-  foldhash 0.2.0  [Linux, Windows, macOS]  Zlib
+  foldhash 0.2.0  [Linux, Web, Windows, macOS]  Zlib
   font-types 0.11.3  [Linux]  MIT
   font-types 0.12.7  [Linux, Windows, macOS]  MIT
   fontconfig-parser 0.5.9  [Linux]  MIT
@@ -185,31 +190,32 @@ Components
   fontdb 0.24.0  [Linux, Windows, macOS]  MIT
   foreign-types 0.5.0  [macOS]  MIT
   foreign-types-shared 0.3.1  [macOS]  MIT
-  form_urlencoded 1.2.3  [Linux, Windows, macOS]  MIT
+  form_urlencoded 1.2.3  [Linux, Web, Windows, macOS]  MIT
   freetype-sys 0.20.1  [Linux]  MIT
   funty 2.0.0  [Linux]  MIT
   futf 0.1.5  [Linux, Windows, macOS]  MIT
-  futures 0.3.34  [Linux, Windows, macOS]  MIT
-  futures-buffered 0.2.14  [Linux, Windows, macOS]  MIT
-  futures-channel 0.3.34  [Linux, Windows, macOS]  MIT
-  futures-core 0.3.34  [Linux, Windows, macOS]  MIT
-  futures-executor 0.3.34  [Linux, Windows, macOS]  MIT
-  futures-io 0.3.34  [Linux, Windows, macOS]  MIT
-  futures-lite 2.7.0  [Linux, Windows, macOS]  MIT
-  futures-sink 0.3.34  [Linux, Windows, macOS]  MIT
-  futures-task 0.3.34  [Linux, Windows, macOS]  MIT
-  futures-util 0.3.34  [Linux, Windows, macOS]  MIT
+  futures 0.3.34  [Linux, Web, Windows, macOS]  MIT
+  futures-buffered 0.2.14  [Linux, Web, Windows, macOS]  MIT
+  futures-channel 0.3.34  [Linux, Web, Windows, macOS]  MIT
+  futures-core 0.3.34  [Linux, Web, Windows, macOS]  MIT
+  futures-executor 0.3.34  [Linux, Web, Windows, macOS]  MIT
+  futures-io 0.3.34  [Linux, Web, Windows, macOS]  MIT
+  futures-lite 2.7.0  [Linux, Web, Windows, macOS]  MIT
+  futures-sink 0.3.34  [Linux, Web, Windows, macOS]  MIT
+  futures-task 0.3.34  [Linux, Web, Windows, macOS]  MIT
+  futures-util 0.3.34  [Linux, Web, Windows, macOS]  MIT
   generic-array 0.14.7  [Linux, Windows, macOS]  MIT
   gethostname 1.1.0  [Linux]  Apache-2.0
-  getrandom 0.2.17  [Linux, Windows, macOS]  MIT
+  getrandom 0.2.17  [Linux, Web, Windows, macOS]  MIT
   getrandom 0.3.4  [Linux, Windows, macOS]  MIT
-  getrandom 0.4.4  [Linux, Windows, macOS]  MIT
-  ghash 0.6.0  [Linux, Windows, macOS]  MIT
+  getrandom 0.4.4  [Linux, Web, Windows, macOS]  MIT
+  ghash 0.6.0  [Linux, Web, Windows, macOS]  MIT
   gif 0.14.2  [Linux, Windows, macOS]  MIT
   gilrs 0.11.2  [Windows, macOS]  MIT
   gilrs-core 0.6.8  [Windows, macOS]  MIT
   gimli 0.34.1  [Linux, macOS]  MIT
   globset 0.4.22  [Linux, Windows, macOS]  MIT
+  gloo-timers 0.4.1  [Web]  MIT
   glow 0.18.0  [Linux]  MIT
   gpu-allocator 0.28.0  [Linux]  MIT
   gpui 0.3.0  [Linux, Windows, macOS]  Apache-2.0
@@ -234,42 +240,43 @@ Components
   half 2.7.1  [Linux, Windows, macOS]  MIT
   harfrust 0.12.0  [Linux, Windows, macOS]  MIT
   harfrust 0.5.2  [Linux]  MIT
-  hash32 0.2.1  [Linux, Windows, macOS]  MIT
+  hash32 0.2.1  [Linux, Web, Windows, macOS]  MIT
   hash32 0.3.1  [Linux, Windows, macOS]  MIT
   hashbrown 0.14.5  [Linux]  MIT
   hashbrown 0.16.1  [Linux, Windows, macOS]  MIT
-  hashbrown 0.17.2  [Linux, Windows, macOS]  MIT
-  heapless 0.7.17  [Linux, Windows, macOS]  MIT
+  hashbrown 0.17.2  [Linux, Web, Windows, macOS]  MIT
+  heapless 0.7.17  [Linux, Web, Windows, macOS]  MIT
   heapless 0.9.4  [Linux, Windows, macOS]  MIT
   hex 0.4.3  [Linux]  MIT
   hickory-proto 0.26.4  [Linux, Windows, macOS]  MIT
   hkdf 0.13.0  [Linux]  MIT
   hmac 0.13.0  [Linux]  MIT
   html5ever 0.27.0  [Linux, Windows, macOS]  MIT
-  http 1.6.0  [Linux, Windows, macOS]  MIT
-  http-body 1.1.0  [Linux, Windows, macOS]  MIT
-  http-body-util 0.1.5  [Linux, Windows, macOS]  MIT
-  httparse 1.10.1  [Linux, Windows, macOS]  MIT
+  http 1.6.0  [Linux, Web, Windows, macOS]  MIT
+  http-body 1.1.0  [Linux, Web, Windows, macOS]  MIT
+  http-body-util 0.1.5  [Linux, Web, Windows, macOS]  MIT
+  httparse 1.10.1  [Linux, Web, Windows, macOS]  MIT
   httpdate 1.0.3  [Linux, Windows, macOS]  MIT
-  hybrid-array 0.4.16  [Linux, Windows, macOS]  MIT
-  hyper 1.13.1  [Linux, Windows, macOS]  MIT
+  httpdate 1.0.4  [Web]  MIT
+  hybrid-array 0.4.16  [Linux, Web, Windows, macOS]  MIT
+  hyper 1.13.1  [Linux, Web, Windows, macOS]  MIT
   hyper-rustls 0.27.10  [Linux, Windows, macOS]  MIT
-  hyper-util 0.1.22  [Linux, Windows, macOS]  MIT
+  hyper-util 0.1.22  [Linux, Web, Windows, macOS]  MIT
   iana-time-zone 0.1.65  [Linux, macOS]  MIT
-  icu_collections 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
-  icu_locale_core 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
+  icu_collections 2.4.0  [Linux, Web, Windows, macOS]  Unicode-3.0
+  icu_locale_core 2.4.0  [Linux, Web, Windows, macOS]  Unicode-3.0
   icu_locale_fallback 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
   icu_locale_fallback_data 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
-  icu_normalizer 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
-  icu_normalizer_data 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
-  icu_properties 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
-  icu_properties_data 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
-  icu_provider 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
+  icu_normalizer 2.4.0  [Linux, Web, Windows, macOS]  Unicode-3.0
+  icu_normalizer_data 2.4.0  [Linux, Web, Windows, macOS]  Unicode-3.0
+  icu_properties 2.4.0  [Linux, Web, Windows, macOS]  Unicode-3.0
+  icu_properties_data 2.4.0  [Linux, Web, Windows, macOS]  Unicode-3.0
+  icu_provider 2.4.0  [Linux, Web, Windows, macOS]  Unicode-3.0
   icu_segmenter 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
   icu_segmenter_data 2.4.0  [Linux, Windows, macOS]  Unicode-3.0
-  identity-hash 0.1.0  [Linux, Windows, macOS]  MIT
-  idna 1.1.0  [Linux, Windows, macOS]  MIT
-  idna_adapter 1.2.2  [Linux, Windows, macOS]  MIT
+  identity-hash 0.1.0  [Linux, Web, Windows, macOS]  MIT
+  idna 1.1.0  [Linux, Web, Windows, macOS]  MIT
+  idna_adapter 1.2.2  [Linux, Web, Windows, macOS]  MIT
   if-addrs 0.15.0  [Linux, Windows, macOS]  MIT
   image 0.25.10  [Linux, Windows, macOS]  MIT
   image-webp 0.2.5  [Linux, Windows, macOS]  MIT
@@ -277,22 +284,22 @@ Components
   indexmap 2.15.0  [Linux, Windows, macOS]  MIT
   inotify 0.11.5  [Linux]  ISC
   inotify-sys 0.1.8  [Linux]  ISC
-  inout 0.2.6  [Linux, Windows, macOS]  MIT
+  inout 0.2.6  [Linux, Web, Windows, macOS]  MIT
   inventory 0.3.25  [Linux, Windows, macOS]  MIT
   ipconfig 0.3.5  [Windows]  MIT
-  ipnet 2.12.3  [Linux, Windows, macOS]  MIT
-  iroh 1.7.0  [Linux, Windows, macOS]  MIT
-  iroh-base 1.7.0  [Linux, Windows, macOS]  MIT
-  iroh-dns 1.7.0  [Linux, Windows, macOS]  MIT
+  ipnet 2.12.3  [Linux, Web, Windows, macOS]  MIT
+  iroh 1.7.0  [Linux, Web, Windows, macOS]  MIT
+  iroh-base 1.7.0  [Linux, Web, Windows, macOS]  MIT
+  iroh-dns 1.7.0  [Linux, Web, Windows, macOS]  MIT
   iroh-mdns-address-lookup 0.6.1  [Linux, Windows, macOS]  MIT
-  iroh-metrics 1.0.3  [Linux, Windows, macOS]  MIT
-  iroh-relay 1.7.0  [Linux, Windows, macOS]  MIT
-  iroh-tickets 1.0.0  [Linux, Windows, macOS]  MIT
+  iroh-metrics 1.0.3  [Linux, Web, Windows, macOS]  MIT
+  iroh-relay 1.7.0  [Linux, Web, Windows, macOS]  MIT
+  iroh-tickets 1.0.0  [Linux, Web, Windows, macOS]  MIT
   is-docker 0.2.0  [Linux]  MIT
   is-wsl 0.4.0  [Linux]  MIT
   is_terminal_polyfill 1.70.2  [Linux, Windows, macOS]  MIT
   itertools 0.14.0  [Linux, Windows, macOS]  MIT
-  itoa 1.0.19  [Linux, Windows, macOS]  MIT
+  itoa 1.0.19  [Linux, Web, Windows, macOS]  MIT
   jiff 0.2.46  [Linux, Windows, macOS]  MIT
   jiff 1.1.1  [Linux, Windows, macOS]  MIT
   jiff-core 0.1.8  [Linux, Windows, macOS]  MIT
@@ -301,22 +308,24 @@ Components
   jiff-tzdb 1.0.0  [Windows]  MIT
   jiff-tzdb-platform 0.1.3  [Windows]  MIT
   jiff-tzdb-platform 1.0.0  [Windows]  MIT
+  js-sys 0.3.108  [Web]  MIT
   khronos-egl 6.0.0  [Linux]  MIT
   kurbo 0.13.1  [Linux, Windows, macOS]  MIT
   lazy_static 1.5.1  [Linux, Windows, macOS]  MIT
   lebe 0.5.3  [Linux, Windows, macOS]  BSD-3-Clause
   libc 0.2.191  [Linux, Windows, macOS]  MIT
+  libc 0.2.192  [Web]  MIT
   libloading 0.8.9  [Linux]  ISC
   libm 0.2.16  [Linux, Windows, macOS]  MIT
   linebender_resource_handle 0.1.1  [Linux]  MIT
   link-section 0.19.4  [macOS]  MIT
   linux-raw-sys 0.12.1  [Linux]  MIT
-  litemap 0.8.3  [Linux, Windows, macOS]  Unicode-3.0
+  litemap 0.8.3  [Linux, Web, Windows, macOS]  Unicode-3.0
   lock_api 0.4.14  [Linux, Windows, macOS]  MIT
-  log 0.4.35  [Linux, Windows, macOS]  MIT
+  log 0.4.35  [Linux, Web, Windows, macOS]  MIT
   lru 0.18.5  [Linux, Windows, macOS]  MIT
-  lru 0.19.2  [Linux, Windows, macOS]  MIT
-  lru-slab 0.1.3  [Linux, Windows, macOS]  MIT
+  lru 0.19.2  [Linux, Web, Windows, macOS]  MIT
+  lru-slab 0.1.3  [Linux, Web, Windows, macOS]  MIT
   lsp-types 0.97.0  [Linux, Windows, macOS]  MIT
   lyon_geom 1.0.20  [Linux, Windows, macOS]  MIT
   lyon_path 1.0.19  [Linux, Windows, macOS]  MIT
@@ -330,7 +339,7 @@ Components
   matchers 0.2.0  [Linux, Windows, macOS]  MIT
   md-5 0.11.0  [Linux]  MIT
   mdns-sd 0.23.0  [Linux, Windows, macOS]  MIT
-  memchr 2.8.4  [Linux, Windows, macOS]  MIT
+  memchr 2.8.4  [Linux, Web, Windows, macOS]  MIT
   memmap2 0.9.12  [Linux, Windows, macOS]  MIT
   miniz_oxide 0.8.9  [Linux, Windows, macOS]  MIT
   miniz_oxide 0.9.1  [Linux, Windows, macOS]  MIT
@@ -340,9 +349,9 @@ Components
   moxcms 0.8.2  [Linux, Windows, macOS]  Apache-2.0
   multiversion 0.8.1  [Linux, Windows]  MIT
   n0-dns-resolver 0.1.2  [Linux, Windows, macOS]  MIT
-  n0-error 1.0.3  [Linux, Windows, macOS]  MIT
-  n0-future 0.3.2  [Linux, Windows, macOS]  MIT
-  n0-watcher 1.0.1  [Linux, Windows, macOS]  MIT
+  n0-error 1.0.3  [Linux, Web, Windows, macOS]  MIT
+  n0-future 0.3.2  [Linux, Web, Windows, macOS]  MIT
+  n0-watcher 1.0.1  [Linux, Web, Windows, macOS]  MIT
   naga 31.0.1  [Linux]  MIT
   naga-types 31.0.1  [Linux]  MIT
   netdev 0.42.0  [Linux, Windows, macOS]  MIT
@@ -354,13 +363,13 @@ Components
   netlink-proto 0.13.0  [Linux]  MIT
   netlink-sys 0.8.8  [Linux]  MIT
   netlink-sys 0.9.0  [Linux]  MIT
-  netwatch 0.20.3  [Linux, Windows, macOS]  MIT
+  netwatch 0.20.3  [Linux, Web, Windows, macOS]  MIT
   new_debug_unreachable 1.0.6  [Linux, Windows, macOS]  MIT
   nix 0.28.0  [Linux, macOS]  MIT
   nix 0.29.0  [Linux]  MIT
-  noq 1.7.0  [Linux, Windows, macOS]  MIT
-  noq-proto 1.7.0  [Linux, Windows, macOS]  MIT
-  noq-udp 1.7.0  [Linux, Windows, macOS]  MIT
+  noq 1.7.0  [Linux, Web, Windows, macOS]  MIT
+  noq-proto 1.7.0  [Linux, Web, Windows, macOS]  MIT
+  noq-udp 1.7.0  [Linux, Web, Windows, macOS]  MIT
   notify 9.0.0  [Linux, Windows, macOS]  CC0-1.0
   notify-rust 4.19.0  [Linux]  MIT
   notify-types 2.3.1  [Linux, Windows, macOS]  MIT
@@ -369,13 +378,13 @@ Components
   num-bigint 0.4.8  [Linux]  MIT
   num-bigint-dig 0.9.1  [Linux]  MIT
   num-complex 0.4.6  [Linux]  MIT
-  num-conv 0.2.2  [Linux, Windows, macOS]  MIT
+  num-conv 0.2.2  [Linux, Web, Windows, macOS]  MIT
   num-integer 0.1.47  [Linux]  MIT
   num-iter 0.1.46  [Linux]  MIT
   num-rational 0.4.2  [Linux]  MIT
   num-traits 0.2.19  [Linux, Windows, macOS]  MIT
   num_cpus 1.17.0  [Linux, Windows, macOS]  MIT
-  num_enum 0.7.6  [Linux, Windows, macOS]  MIT
+  num_enum 0.7.6  [Linux, Web, Windows, macOS]  MIT
   objc-sys 0.3.5  [macOS]  MIT
   objc2 0.5.3  [macOS]  MIT
   objc2 0.6.5  [macOS]  MIT
@@ -400,7 +409,7 @@ Components
   objc2-uniform-type-identifiers 0.3.2  [macOS]  MIT
   objc2-user-notifications 0.3.2  [macOS]  MIT
   object 0.40.0  [Linux, macOS]  MIT
-  once_cell 1.21.4  [Linux, Windows, macOS]  MIT
+  once_cell 1.21.4  [Linux, Web, Windows, macOS]  MIT
   once_cell_polyfill 1.70.2  [Windows]  MIT
   oo7 0.7.3  [Linux]  MIT
   open 5.4.5  [Linux]  MIT
@@ -410,36 +419,37 @@ Components
   option-ext 0.2.0  [Linux, macOS]  MPL-2.0
   ordered-float 5.5.1  [Linux]  MIT
   ordered-stream 0.2.0  [Linux]  MIT
-  papaya 0.2.5  [Linux, Windows, macOS]  MIT
-  parking 2.2.1  [Linux, Windows, macOS]  MIT
+  papaya 0.2.5  [Linux, Web, Windows, macOS]  MIT
+  parking 2.2.1  [Linux, Web, Windows, macOS]  MIT
   parking_lot 0.12.5  [Linux, Windows, macOS]  MIT
   parking_lot_core 0.9.12  [Linux, Windows, macOS]  MIT
   pathfinder_geometry 0.5.1  [Linux, macOS]  MIT
   pathfinder_simd 0.5.7  [Linux, macOS]  MIT
   pbkdf2 0.13.0  [Linux]  MIT
   pem 3.0.6  [Linux, Windows, macOS]  MIT
-  pem-rfc7468 1.0.0  [Linux, Windows, macOS]  MIT
-  percent-encoding 2.3.2  [Linux, Windows, macOS]  MIT
+  pem-rfc7468 1.0.0  [Linux, Web, Windows, macOS]  MIT
+  percent-encoding 2.3.2  [Linux, Web, Windows, macOS]  MIT
+  pharos 0.5.3  [Web]  Unlicense
   phf 0.11.3  [Linux, Windows, macOS]  MIT
   phf 0.13.1  [Linux]  MIT
   phf_shared 0.11.3  [Linux, Windows, macOS]  MIT
   phf_shared 0.13.1  [Linux]  MIT
   pico-args 0.5.0  [Linux, Windows, macOS]  MIT
-  pin-project 1.2.0  [Linux, Windows, macOS]  MIT
-  pin-project-lite 0.2.19  [Linux, Windows, macOS]  MIT
+  pin-project 1.2.0  [Linux, Web, Windows, macOS]  MIT
+  pin-project-lite 0.2.19  [Linux, Web, Windows, macOS]  MIT
   piper 0.2.5  [Linux, Windows, macOS]  MIT
-  pkcs8 0.11.0  [Linux, Windows, macOS]  MIT
+  pkcs8 0.11.0  [Linux, Web, Windows, macOS]  MIT
   plist 1.10.5  [macOS]  MIT
   png 0.18.1  [Linux, Windows, macOS]  MIT
   polling 3.12.0  [Linux, Windows, macOS]  MIT
   pollster 0.4.0  [Linux, Windows, macOS]  MIT
   polycool 0.4.0  [Linux, Windows, macOS]  MIT
-  polyval 0.7.3  [Linux, Windows, macOS]  MIT
-  portable-atomic 1.15.0  [Linux, Windows, macOS]  MIT
+  polyval 0.7.3  [Linux, Web, Windows, macOS]  MIT
+  portable-atomic 1.15.0  [Linux, Web, Windows, macOS]  MIT
   portable-pty 0.9.0  [Linux, macOS]  MIT
-  postcard 1.2.0  [Linux, Windows, macOS]  MIT
-  potential_utf 0.1.6  [Linux, Windows, macOS]  Unicode-3.0
-  powerfmt 0.2.1  [Linux, Windows, macOS]  MIT
+  postcard 1.2.0  [Linux, Web, Windows, macOS]  MIT
+  potential_utf 0.1.6  [Linux, Web, Windows, macOS]  Unicode-3.0
+  powerfmt 0.2.1  [Linux, Web, Windows, macOS]  MIT
   ppv-lite86 0.2.21  [Linux, Windows, macOS]  MIT
   precomputed-hash 0.1.1  [Linux, Windows, macOS]  MIT
   presser 0.3.1  [Linux]  MIT
@@ -451,15 +461,15 @@ Components
   quick-xml 0.42.0  [macOS]  MIT
   quote 1.0.47  [Linux]  MIT
   radium 0.7.0  [Linux]  MIT
-  rand 0.10.5  [Linux, Windows, macOS]  MIT
+  rand 0.10.5  [Linux, Web, Windows, macOS]  MIT
   rand 0.8.8  [Linux, Windows, macOS]  MIT
   rand 0.9.5  [Linux, Windows, macOS]  MIT
   rand_chacha 0.3.1  [Linux, Windows, macOS]  MIT
   rand_chacha 0.9.0  [Linux, Windows, macOS]  MIT
-  rand_core 0.10.1  [Linux, Windows, macOS]  MIT
+  rand_core 0.10.1  [Linux, Web, Windows, macOS]  MIT
   rand_core 0.6.4  [Linux, Windows, macOS]  MIT
   rand_core 0.9.5  [Linux, Windows, macOS]  MIT
-  rand_pcg 0.10.3  [Linux, Windows, macOS]  MIT
+  rand_pcg 0.10.3  [Linux, Web, Windows, macOS]  MIT
   rangemap 1.9.0  [Linux]  MIT
   raw-window-handle 0.6.2  [Linux, Windows, macOS]  MIT
   rayon 1.12.0  [Linux, Windows, macOS]  MIT
@@ -472,10 +482,10 @@ Components
   regex-automata 0.4.19  [Linux, Windows, macOS]  MIT
   regex-syntax 0.8.12  [Linux, Windows, macOS]  MIT
   renderdoc-sys 1.1.0  [Linux]  MIT
-  reqwest 0.13.5  [Linux, Windows, macOS]  MIT
+  reqwest 0.13.5  [Linux, Web, Windows, macOS]  MIT
   resvg 0.49.0  [Linux, Windows, macOS]  MIT
   rgb 0.8.53  [Linux, Windows, macOS]  MIT
-  ring 0.17.14  [Linux, Windows, macOS]  Apache-2.0 AND ISC
+  ring 0.17.14  [Linux, Web, Windows, macOS]  Apache-2.0 AND ISC
   ropey 2.0.0-beta.1  [Linux, Windows, macOS]  MIT
   roxmltree 0.21.3  [Linux, Windows, macOS]  MIT
   rust-embed 8.11.0  [Linux, Windows, macOS]  MIT
@@ -485,15 +495,16 @@ Components
   rustc-demangle 0.1.28  [Linux, Windows, macOS]  MIT
   rustc-hash 1.1.0  [Linux]  MIT
   rustc-hash 2.1.4  [Linux, Windows, macOS]  MIT
+  rustc-hash 2.1.5  [Web]  MIT
   rustix 1.1.6  [Linux, Windows, macOS]  MIT
   rustls 0.23.48  [Windows]  MIT
-  rustls 0.23.49  [Linux, Windows, macOS]  MIT
+  rustls 0.23.49  [Linux, Web, Windows, macOS]  MIT
   rustls-native-certs 0.8.5  [Linux]  MIT
   rustls-pemfile 2.2.0  [Linux, Windows, macOS]  MIT
-  rustls-pki-types 1.16.0  [Linux, Windows, macOS]  MIT
+  rustls-pki-types 1.16.0  [Linux, Web, Windows, macOS]  MIT
   rustls-platform-verifier 0.7.1  [Linux, Windows, macOS]  MIT
-  rustls-webpki 0.103.17  [Linux, Windows, macOS]  ISC
-  ryu 1.0.23  [Linux, Windows, macOS]  Apache-2.0
+  rustls-webpki 0.103.17  [Linux, Web, Windows, macOS]  ISC
+  ryu 1.0.23  [Linux, Web, Windows, macOS]  Apache-2.0
   same-file 1.0.6  [Linux, Windows, macOS]  MIT
   schemars 1.2.3  [Linux, Windows, macOS]  MIT
   scoped-tls 1.0.1  [Linux]  MIT
@@ -501,58 +512,60 @@ Components
   seahash 4.1.0  [Linux, Windows, macOS]  MIT
   security-framework 3.7.0  [macOS]  MIT
   security-framework-sys 2.17.0  [macOS]  MIT
-  seize 0.5.1  [Linux, Windows, macOS]  MIT
+  seize 0.5.1  [Linux, Web, Windows, macOS]  MIT
   self_cell 1.3.0  [Linux]  Apache-2.0
   semver 1.0.28  [Linux, Windows, macOS]  MIT
-  serde 1.0.230  [Linux, Windows, macOS]  MIT
-  serde_bytes 0.11.19  [Linux, Windows, macOS]  MIT
-  serde_core 1.0.230  [Linux, Windows, macOS]  MIT
-  serde_json 1.0.157  [Linux, Windows, macOS]  MIT
+  send_wrapper 0.6.0  [Web]  MIT
+  serde 1.0.230  [Linux, Web, Windows, macOS]  MIT
+  serde_bytes 0.11.19  [Linux, Web, Windows, macOS]  MIT
+  serde_core 1.0.230  [Linux, Web, Windows, macOS]  MIT
+  serde_json 1.0.157  [Linux, Web, Windows, macOS]  MIT
   serde_urlencoded 0.7.1  [Linux, Windows, macOS]  MIT
-  serdect 0.4.3  [Linux, Windows, macOS]  MIT
+  serdect 0.4.3  [Linux, Web, Windows, macOS]  MIT
   serial2 0.2.40  [Linux, macOS]  Apache-2.0
-  sha1_smol 1.0.1  [Linux, Windows, macOS]  BSD-3-Clause
+  sha1_smol 1.0.1  [Linux, Web, Windows, macOS]  BSD-3-Clause
   sha2 0.10.9  [Linux, Windows, macOS]  MIT
-  sha2 0.11.3  [Linux, Windows, macOS]  MIT
+  sha2 0.11.3  [Linux, Web, Windows, macOS]  MIT
   sharded-slab 0.1.7  [Linux, Windows, macOS]  MIT
   shell-words 1.1.1  [Linux, macOS]  MIT
   signal-hook-registry 1.4.9  [Linux, macOS]  MIT
-  signature 3.0.0  [Linux, Windows, macOS]  MIT
+  signature 3.0.0  [Linux, Web, Windows, macOS]  MIT
   simd-adler32 0.3.10  [Linux, Windows, macOS]  MIT
-  simdutf8 0.1.5  [Linux, Windows, macOS]  MIT
+  simdutf8 0.1.5  [Linux, Web, Windows, macOS]  MIT
   similar 2.7.0  [Linux, Windows, macOS]  Apache-2.0
-  simple-dns 0.13.1  [Linux, Windows, macOS]  MIT
+  simple-dns 0.13.1  [Linux, Web, Windows, macOS]  MIT
   simplecss 0.2.2  [Linux, Windows, macOS]  MIT
   siphasher 1.0.5  [Linux, Windows, macOS]  MIT
   skrifa 0.40.0  [Linux]  MIT
   skrifa 0.44.0  [Linux, Windows, macOS]  MIT
-  slab 0.4.12  [Linux, Windows, macOS]  MIT
-  slotmap 1.1.1  [Linux, Windows, macOS]  Zlib
+  slab 0.4.12  [Linux, Web, Windows, macOS]  MIT
+  slotmap 1.1.1  [Linux, Web, Windows, macOS]  Zlib
   smallvec 1.16.6  [Linux, Windows, macOS]  MIT
+  smallvec 1.16.7  [Web]  MIT
   smol 2.0.2  [Linux, Windows, macOS]  MIT
   smol_str 0.1.24  [Linux, Windows, macOS]  MIT
   smol_str 0.3.7  [Linux, Windows, macOS]  MIT
   socket-pktinfo 0.4.3  [Linux, Windows, macOS]  MIT
   socket2 0.6.5  [Windows]  MIT
   socket2 0.6.7  [Linux, Windows, macOS]  MIT
-  spin 0.10.1  [Linux, Windows, macOS]  MIT
+  spin 0.10.1  [Linux, Web, Windows, macOS]  MIT
   spin 0.9.9  [Linux, Windows, macOS]  MIT
   spirv 0.4.0+sdk-1.4.341.0  [Linux]  Apache-2.0
-  spki 0.8.1  [Linux, Windows, macOS]  MIT
-  stable_deref_trait 1.2.1  [Linux, Windows, macOS]  MIT
+  spki 0.8.1  [Linux, Web, Windows, macOS]  MIT
+  stable_deref_trait 1.2.1  [Linux, Web, Windows, macOS]  MIT
   static_assertions 1.1.0  [Linux, Windows]  MIT
   str_indices 0.4.4  [Linux, Windows, macOS]  MIT
   strict-num 0.1.1  [Linux, Windows, macOS]  MIT
   string_cache 0.8.9  [Linux, Windows, macOS]  MIT
   strsim 0.11.1  [Linux, Windows, macOS]  MIT
-  strum 0.28.0  [Linux, Windows, macOS]  MIT
-  subtle 2.6.1  [Linux, Windows, macOS]  BSD-3-Clause
+  strum 0.28.0  [Linux, Web, Windows, macOS]  MIT
+  subtle 2.6.1  [Linux, Web, Windows, macOS]  BSD-3-Clause
   svg_fmt 0.4.5  [Linux, Windows, macOS]  MIT
   svgtypes 0.16.2  [Linux, Windows, macOS]  MIT
   swarm-discovery 0.6.6  [Linux, Windows, macOS]  Apache-2.0
   swash 0.2.10  [Linux]  MIT
   syn 3.0.10  [Linux]  MIT
-  sync_wrapper 1.0.3  [Linux, Windows, macOS]  Apache-2.0
+  sync_wrapper 1.0.3  [Linux, Web, Windows, macOS]  Apache-2.0
   sys-locale 0.3.2  [Linux, Windows, macOS]  MIT
   system-configuration 0.8.0  [macOS]  MIT
   system-configuration-sys 0.6.0  [macOS]  MIT
@@ -563,49 +576,52 @@ Components
   tendril 0.4.3  [Linux, Windows, macOS]  MIT
   thiserror 1.0.69  [Linux, macOS]  MIT
   thiserror 2.0.21  [Linux, Windows, macOS]  MIT
+  thiserror 2.0.24  [Web]  MIT
   thread_local 1.1.10  [Linux, Windows, macOS]  MIT
   tiff 0.11.3  [Linux, Windows, macOS]  MIT
-  time 0.3.55  [Linux, Windows, macOS]  MIT
-  time-core 0.1.9  [Linux, Windows, macOS]  MIT
+  time 0.3.55  [Linux, Web, Windows, macOS]  MIT
+  time-core 0.1.9  [Linux, Web, Windows, macOS]  MIT
   tiny-skia 0.12.0  [Linux, Windows, macOS]  BSD-3-Clause
   tiny-skia-path 0.12.0  [Linux, Windows, macOS]  BSD-3-Clause
-  tinystr 0.8.5  [Linux, Windows, macOS]  Unicode-3.0
-  tinyvec 1.13.3  [Linux, Windows, macOS]  MIT
+  tinystr 0.8.5  [Linux, Web, Windows, macOS]  Unicode-3.0
+  tinyvec 1.13.3  [Linux, Web, Windows, macOS]  MIT
   tokio 1.54.1  [Windows]  MIT
   tokio 1.54.2  [Linux, Windows, macOS]  MIT
-  tokio-rustls 0.26.6  [Linux, Windows, macOS]  MIT
-  tokio-stream 0.1.19  [Linux, Windows, macOS]  MIT
-  tokio-util 0.7.20  [Linux, Windows, macOS]  MIT
-  tokio-websockets 0.13.4  [Linux, Windows, macOS]  MIT
+  tokio 1.55.0  [Web]  MIT
+  tokio-rustls 0.26.6  [Linux, Web, Windows, macOS]  MIT
+  tokio-stream 0.1.19  [Linux, Web, Windows, macOS]  MIT
+  tokio-util 0.7.20  [Linux, Web, Windows, macOS]  MIT
+  tokio-websockets 0.13.4  [Linux, Web, Windows, macOS]  MIT
   tower 0.5.3  [Linux, Windows, macOS]  MIT
   tower-http 0.6.11  [Linux, Windows, macOS]  MIT
   tower-layer 0.3.3  [Linux, Windows, macOS]  MIT
   tower-service 0.3.3  [Linux, Windows, macOS]  MIT
   tracing 0.1.44  [Linux, Windows, macOS]  MIT
+  tracing 0.1.45  [Web]  MIT
   tracing-core 0.1.36  [Windows]  MIT
-  tracing-core 0.1.37  [Linux, Windows, macOS]  MIT
+  tracing-core 0.1.37  [Linux, Web, Windows, macOS]  MIT
   tracing-log 0.2.0  [Linux, Windows, macOS]  MIT
   tracing-subscriber 0.3.23  [Linux, Windows, macOS]  MIT
   triomphe 0.1.17  [Linux, Windows, macOS]  MIT
-  try-lock 0.2.5  [Linux, Windows, macOS]  MIT
+  try-lock 0.2.5  [Linux, Web, Windows, macOS]  MIT
   ttf-parser 0.25.1  [Linux, Windows, macOS]  MIT
-  typenum 1.20.1  [Linux, Windows, macOS]  MIT
+  typenum 1.20.1  [Linux, Web, Windows, macOS]  MIT
   unicode-bidi 0.3.18  [Linux, Windows, macOS]  MIT
   unicode-id 0.3.7  [Linux, Windows, macOS]  MIT
-  unicode-ident 1.0.27  [Linux]  MIT AND Unicode-3.0
+  unicode-ident 1.0.27  [Linux, Web]  MIT AND Unicode-3.0
   unicode-linebreak 0.1.5  [Linux, Windows, macOS]  Apache-2.0
   unicode-script 0.5.9  [Linux, Windows, macOS]  MIT
   unicode-segmentation 1.14.0  [Linux, Windows, macOS]  MIT
   unicode-vo 0.1.0  [Linux, Windows, macOS]  MIT
   unicode-width 0.2.3  [Linux, Windows, macOS]  MIT
-  universal-hash 0.6.1  [Linux, Windows, macOS]  MIT
-  untrusted 0.9.0  [Linux, Windows, macOS]  ISC
-  url 2.5.9  [Linux, Windows, macOS]  MIT
+  universal-hash 0.6.1  [Linux, Web, Windows, macOS]  MIT
+  untrusted 0.9.0  [Linux, Web, Windows, macOS]  ISC
+  url 2.5.9  [Linux, Web, Windows, macOS]  MIT
   usvg 0.49.0  [Linux, Windows, macOS]  MIT
   utf-8 0.7.6  [Linux, Windows, macOS]  MIT
-  utf8_iter 1.1.0  [Linux, Windows, macOS]  MIT
+  utf8_iter 1.1.0  [Linux, Web, Windows, macOS]  MIT
   utf8parse 0.2.2  [Linux, Windows, macOS]  MIT
-  utf_types 1.0.0  [Linux, Windows, macOS]  MIT
+  utf_types 1.0.0  [Linux, Web, Windows, macOS]  MIT
   uuid 1.29.3  [Linux, Windows, macOS]  MIT
   vec_map 0.8.2  [Windows, macOS]  MIT
   vigem-client 0.1.4  [Windows]  MIT
@@ -613,7 +629,11 @@ Components
   vte 0.15.0  [Linux, Windows, macOS]  MIT
   waker-fn 1.2.0  [Linux, Windows, macOS]  MIT
   walkdir 2.5.1  [Linux, Windows, macOS]  MIT
-  want 0.3.2  [Linux, Windows, macOS]  MIT
+  want 0.3.2  [Linux, Web, Windows, macOS]  MIT
+  wasm-bindgen 0.2.131  [Web]  MIT
+  wasm-bindgen-futures 0.4.81  [Web]  MIT
+  wasm-bindgen-shared 0.2.131  [Web]  MIT
+  wasm-streams 0.5.0  [Web]  MIT
   wayland-backend 0.3.17  [Linux]  MIT
   wayland-client 0.31.15  [Linux]  MIT
   wayland-cursor 0.31.14  [Linux]  MIT
@@ -621,8 +641,9 @@ Components
   wayland-protocols-plasma 0.3.12  [Linux]  MIT
   wayland-protocols-wlr 0.3.12  [Linux]  MIT
   wayland-sys 0.31.11  [Linux]  MIT
-  web-time 1.1.0  [Linux, Windows, macOS]  MIT
-  webpki-roots 1.0.12  [Linux, Windows, macOS]  CDLA-Permissive-2.0
+  web-sys 0.3.108  [Web]  MIT
+  web-time 1.1.0  [Linux, Web, Windows, macOS]  MIT
+  webpki-roots 1.0.12  [Linux, Web, Windows, macOS]  CDLA-Permissive-2.0
   weezl 0.1.12  [Linux, Windows, macOS]  MIT
   wgpu 31.0.1  [Linux]  MIT
   wgpu-core 31.0.1  [Linux]  MIT
@@ -661,7 +682,8 @@ Components
   windows_x86_64_msvc 0.52.6  [Windows]  MIT
   winnow 1.0.5  [Linux]  MIT
   wmi 0.18.4  [Windows]  MIT
-  writeable 0.6.4  [Linux, Windows, macOS]  Unicode-3.0
+  writeable 0.6.4  [Linux, Web, Windows, macOS]  Unicode-3.0
+  ws_stream_wasm 0.7.5  [Web]  Unlicense
   wyz 0.5.1  [Linux]  MIT
   x11rb 0.13.2  [Linux]  MIT
   x11rb-protocol 0.13.2  [Linux]  MIT
@@ -674,7 +696,7 @@ Components
   yasna 0.5.2  [Linux, Windows, macOS]  MIT
   yazi 0.2.2  [Linux]  MIT
   yeslogic-fontconfig-sys 6.0.2  [Linux]  MIT
-  yoke 0.8.4  [Linux, Windows, macOS]  Unicode-3.0
+  yoke 0.8.4  [Linux, Web, Windows, macOS]  Unicode-3.0
   zbus 5.19.0  [Linux]  MIT
   zbus 6.6.0  [Linux]  MIT
   zbus-lockstep 0.5.2  [Linux]  MIT
@@ -688,12 +710,12 @@ Components
   zed-xim-parser 0.3.0  [Linux]  MIT
   zeno 0.3.3  [Linux]  MIT
   zerocopy 0.8.66  [Linux, Windows, macOS]  MIT
-  zerofrom 0.1.8  [Linux, Windows, macOS]  Unicode-3.0
-  zeroize 1.9.2  [Linux, Windows, macOS]  MIT
-  zerotrie 0.2.5  [Linux, Windows, macOS]  Unicode-3.0
-  zerovec 0.11.9  [Linux, Windows, macOS]  Unicode-3.0
+  zerofrom 0.1.8  [Linux, Web, Windows, macOS]  Unicode-3.0
+  zeroize 1.9.2  [Linux, Web, Windows, macOS]  MIT
+  zerotrie 0.2.5  [Linux, Web, Windows, macOS]  Unicode-3.0
+  zerovec 0.11.9  [Linux, Web, Windows, macOS]  Unicode-3.0
   zgvariant 2.0.0  [Linux]  MIT
-  zmij 1.0.23  [Linux, Windows, macOS]  MIT
+  zmij 1.0.23  [Linux, Web, Windows, macOS]  MIT
   zocket 0.2.1  [Linux]  MIT
   zruntime 0.2.5  [Linux]  MIT
   zune-core 0.5.4  [Linux, Windows, macOS]  MIT
@@ -736,6 +758,7 @@ Apache-2.0
 
 Used by:
   - backon 1.7.0
+  - backon 1.7.1
 ------------------------------------------------------------------------------
 
 Apache License
@@ -3751,6 +3774,46 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 BSD-3-Clause
 
 Used by:
+  - curve25519-dalek 5.1.1
+------------------------------------------------------------------------------
+
+Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
+Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2022-2026 Tony Arcieri. All rights reserved.
+Copyright (c) 2022-2026 Michael Rosenberg. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+BSD-3-Clause
+
+Used by:
   - ed25519-dalek 3.0.0
 ------------------------------------------------------------------------------
 
@@ -5030,8 +5093,10 @@ Used by:
   - ref-cast 1.0.27
   - rustc-hash 1.1.0
   - rustc-hash 2.1.4
+  - rustc-hash 2.1.5
   - rustix 1.1.6
   - semver 1.0.28
+  - send_wrapper 0.6.0
   - serde 1.0.230
   - serde_bytes 0.11.19
   - serde_core 1.0.230
@@ -5042,9 +5107,11 @@ Used by:
   - syn 3.0.10
   - thiserror 1.0.69
   - thiserror 2.0.21
+  - thiserror 2.0.24
   - unicode-ident 1.0.27
   - utf-8 0.7.6
   - waker-fn 1.2.0
+  - wasm-streams 0.5.0
   - wmi 0.18.4
   - zbus-lockstep 0.5.2
   - zed-font-kit 0.3.0
@@ -5572,11 +5639,16 @@ MIT
 Used by:
   - backtrace 0.3.77
   - cfg-if 1.0.5
+  - js-sys 0.3.108
   - openssl-probe 0.2.2
   - rustc-demangle 0.1.28
   - scoped-tls 1.0.1
   - socket2 0.6.5
   - socket2 0.6.7
+  - wasm-bindgen 0.2.131
+  - wasm-bindgen-futures 0.4.81
+  - wasm-bindgen-shared 0.2.131
+  - web-sys 0.3.108
 ------------------------------------------------------------------------------
 
 Copyright (c) 2014 Alex Crichton
@@ -5935,6 +6007,7 @@ MIT
 
 Used by:
   - block-buffer 0.12.2
+  - block-buffer 0.12.3
   - block-padding 0.4.2
 ------------------------------------------------------------------------------
 
@@ -6137,6 +6210,7 @@ MIT
 
 Used by:
   - cipher 0.5.2
+  - cipher 0.5.3
 ------------------------------------------------------------------------------
 
 Copyright (c) 2016-2025 RustCrypto Developers
@@ -8988,6 +9062,7 @@ MIT
 
 Used by:
   - httpdate 1.0.3
+  - httpdate 1.0.4
 ------------------------------------------------------------------------------
 
 Copyright (c) 2016 Pyfisch
@@ -9459,6 +9534,7 @@ MIT
 
 Used by:
   - libc 0.2.191
+  - libc 0.2.192
 ------------------------------------------------------------------------------
 
 Copyright (c) The Rust Project Developers
@@ -12115,6 +12191,7 @@ MIT
 
 Used by:
   - smallvec 1.16.6
+  - smallvec 1.16.7
 ------------------------------------------------------------------------------
 
 Copyright (c) 2018 The Servo Project Developers
@@ -12651,6 +12728,7 @@ MIT
 Used by:
   - tokio 1.54.1
   - tokio 1.54.2
+  - tokio 1.55.0
   - tokio-stream 0.1.19
   - tokio-util 0.7.20
 ------------------------------------------------------------------------------
@@ -12810,6 +12888,7 @@ MIT
 
 Used by:
   - tracing 0.1.44
+  - tracing 0.1.45
   - tracing-core 0.1.36
   - tracing-core 0.1.37
   - tracing-log 0.2.0
@@ -13904,6 +13983,7 @@ Used by:
   - dispatch2 0.3.1, copyright Mads Marquart, Mary
   - gilrs 0.11.2, copyright Arvamer
   - gilrs-core 0.6.8, copyright Mateusz Sieczko
+  - gloo-timers 0.4.1, copyright Rust and WebAssembly Working Group
   - harfrust 0.5.2, copyright its authors
   - iroh 1.7.0, copyright dignifiedquire, n0 team
   - iroh-base 1.7.0, copyright n0 team
@@ -14498,6 +14578,59 @@ Except as contained in this notice, the name of a copyright holder shall
 not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
+
+------------------------------------------------------------------------------
+Unlicense
+
+Used by:
+  - async_io_stream 0.3.3
+  - ws_stream_wasm 0.7.5
+------------------------------------------------------------------------------
+
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <http://unlicense.org>
+
+------------------------------------------------------------------------------
+Unlicense
+
+Used by:
+  - pharos 0.5.3, copyright Naja Melan
+
+These crates ship no license file of their own. The standard text applies.
+------------------------------------------------------------------------------
+
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or distribute this software, either in source code form or as a compiled binary, for any purpose, commercial or non-commercial, and by any means.
+
+In jurisdictions that recognize copyright laws, the author or authors of this software dedicate any and all copyright interest in the software to the public domain. We make this dedication for the benefit of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of relinquishment in perpetuity of all present and future rights to this software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <http://unlicense.org/>
 
 ------------------------------------------------------------------------------
 Zlib
@@ -16117,7 +16250,7 @@ Other components
 
 ------------------------------------------------------------------------------
 Rust standard library
-Platforms: Linux, Windows, macOS
+Platforms: Linux, Web, Windows, macOS
 ------------------------------------------------------------------------------
 
 Copyright (c) The Rust Project Developers (see https://thanks.rust-lang.org)

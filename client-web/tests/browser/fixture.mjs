@@ -1,0 +1,148 @@
+// Starts the test Host, serves the packaged page and opens a real browser.
+// Everything stays on 127.0.0.1 and in temporary folders.
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import * as playwright from 'playwright';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+export const PAGE = process.env.WEB_PAGE ?? path.join(ROOT, 'dist/DeskPane-Web-Loopback');
+const MEDIA = process.env.WEB_TEST_MEDIA ?? path.join(os.tmpdir(), 'deskpane-web-media');
+const HOST = process.env.WEB_TEST_HOST ?? path.join(ROOT, 'client-web/target/release/web-test-host');
+/** The relay that `scripts/package-web.sh --relay` allowed in the tested page. */
+const PACKAGED = '127.0.0.1:3340';
+
+async function freePort() {
+  const server = net.createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address();
+  server.close();
+  await once(server, 'close');
+  return port;
+}
+
+export async function startHost({ size = '1280x720', codecs = ['h264'] } = {}) {
+  const port = await freePort();
+  const child = spawn(HOST, [MEDIA, size, String(port), ...codecs], {
+    stdio: ['pipe', 'pipe', process.env.WEB_TEST_LOG ? 'inherit' : 'ignore'],
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const next = async () => {
+    const { value, done } = await lines.next();
+    if (done) throw new Error('the test Host ended');
+    return JSON.parse(value);
+  };
+  const { ticket } = await next();
+  let queue = Promise.resolve();
+  /** Sends one command, for example `host('revoke', id)`. */
+  const host = (command, argument = '') => {
+    const reply = queue.then(async () => {
+      child.stdin.write(`${command} ${argument}`.trim() + '\n');
+      return (await next())[command];
+    });
+    queue = reply.catch(() => {});
+    return reply;
+  };
+  return Object.assign(host, {
+    ticket,
+    relay: `127.0.0.1:${port}`,
+    size: size.split('x').map(Number),
+    async stop() {
+      if (child.exitCode !== null) return;
+      const exit = once(child, 'exit');
+      child.stdin.write('quit\n');
+      // It would wait long for a connection that a test has cut.
+      const timer = setTimeout(() => child.kill(), 1000);
+      await exit;
+      clearTimeout(timer);
+    },
+  });
+}
+
+const TYPES = {
+  '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json',
+};
+
+/** Serves the package. Only the port of the relay changes in its policy. */
+export async function serve(relay) {
+  const requests = [];
+  const server = http.createServer(async (request, response) => {
+    requests.push(request.url);
+    const file = path.join(PAGE, path.normalize(new URL(request.url, 'http://x').pathname).replace(/\/$/, '/index.html'));
+    try {
+      let data = await readFile(file);
+      if (file.endsWith('index.html')) data = data.toString().replaceAll(PACKAGED, relay);
+      response.writeHead(200, { 'content-type': TYPES[path.extname(file)] ?? 'text/plain' }).end(data);
+    } catch {
+      response.writeHead(404).end();
+    }
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    url: `http://127.0.0.1:${server.address().port}/`,
+    requests,
+    stop() { server.closeAllConnections(); server.close(); },
+  };
+}
+
+export const BROWSER = process.env.WEB_BROWSER ?? 'chrome';
+
+export async function launch(options = {}) {
+  const chromium = BROWSER === 'chrome' || BROWSER === 'chromium';
+  const args = chromium ? ['--autoplay-policy=user-gesture-required'] : [];
+  // Chromium without the brand has no H.264 decoder of its own on every system.
+  const channel = BROWSER === 'chrome' ? { channel: 'chrome' } : {};
+  return playwright[chromium ? 'chromium' : BROWSER].launch({ args, ...channel, ...options });
+}
+
+/** Records everything a page could leak, to search it later. */
+export function watch(page) {
+  const seen = [];
+  page.on('console', (message) => seen.push(`console ${message.text()}`));
+  page.on('pageerror', (error) => seen.push(`error ${error}`));
+  page.on('request', (request) => seen.push(`request ${request.url()} ${request.postData() ?? ''}`));
+  page.on('framenavigated', (frame) => seen.push(`url ${frame.url()}`));
+  page.on('websocket', (socket) => seen.push(`socket ${socket.url()}`));
+  return seen;
+}
+
+export async function pair(page, host, { code, language = 'en' } = {}) {
+  await page.locator('#home').waitFor();
+  await page.selectOption('#language', language);
+  await page.fill('#ticket', host.ticket);
+  await page.fill('#code', code ?? await host('pair'));
+  await page.click('#pair-go');
+}
+
+export async function connect(page, index = 0) {
+  await page.locator('#hosts .primary').nth(index).click();
+  await page.locator('#picture.live').waitFor();
+}
+
+/** The number in the bar code of the picture on the canvas. */
+export const barcode = (page) => page.evaluate(() => {
+  const canvas = document.getElementById('picture');
+  const context = canvas.getContext('2d');
+  let value = 0;
+  for (let bit = 0; bit < 16; bit++) {
+    if (context.getImageData(bit * 48 + 24, 24, 1, 1).data[1] > 128) value |= 1 << bit;
+  }
+  return value;
+});
+
+export async function until(what, check, limit = 8000) {
+  const end = Date.now() + limit;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
