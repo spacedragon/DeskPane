@@ -610,18 +610,27 @@ impl HostRuntime {
         result
     }
 
+    async fn drain_saves(&self) -> Result<(), String> {
+        let pending = self.unsaved.lock().unwrap().clone();
+        for w in pending {
+            self.persist(w).await?;
+        }
+        let _turn = self.saves.turn.lock().await;
+        self.saves.disk.run(|| ()).await
+    }
+
+    /// For tests that look at the result. A write can take longer than
+    /// `finish_saves` waits. The limit here only ends a deadlock.
+    #[cfg(test)]
+    pub(crate) async fn saves_done(&self) {
+        tokio::time::timeout(Duration::from_secs(60), self.drain_saves()).await
+            .expect("the saves are stuck").expect("a save failed");
+    }
+
     /// Acknowledged changes are already durable. Give outstanding session
     /// requests and any failed withdrawals one bounded chance to finish.
     pub(crate) async fn finish_saves(&self) {
-        let drain = async {
-            let pending = self.unsaved.lock().unwrap().clone();
-            for w in pending {
-                self.persist(w).await?;
-            }
-            let _turn = self.saves.turn.lock().await;
-            self.saves.disk.run(|| ()).await
-        };
-        match tokio::time::timeout(Duration::from_secs(1), drain).await {
+        match tokio::time::timeout(Duration::from_secs(1), self.drain_saves()).await {
             Ok(Ok(())) => (),
             Ok(Err(e)) => tracing::warn!("could not finish saving Host settings: {e}"),
             Err(_) => tracing::warn!("Host settings still pending at shutdown"),
