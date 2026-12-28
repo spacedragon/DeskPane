@@ -2305,6 +2305,9 @@ async fn handle_control_session<S>(
         (providers, runtime.linux_share.clone())
     };
     let (video_provider, audio_provider) = providers;
+    let audio_provider = audio_provider.filter(|_| {
+        runtime.pairing_codes.lock().unwrap().host.guest(crate::short_id::key(&hello.client_id)).is_none_or(|g| g.audio)
+    });
     let desktop = slot_guard.desktop.clone();
     let mut displays = desktop.list_displays().unwrap_or_default();
     let mut selected_display_id =
