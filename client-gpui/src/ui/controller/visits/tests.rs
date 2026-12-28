@@ -1463,7 +1463,8 @@ enum Step {
 
 /// Takes the network away for exactly this time and goes on for a minute after
 /// it. Time passes second by second, and only here. What needs real time, like
-/// a dial, comes to its end within the second in which it is due.
+/// a dial, comes to its end within the second in which it is due. The exact
+/// limits of these two have tests of their own beside the code.
 fn without_network(
     app: &mut App,
     (host, cable): (&Host, &Cable),
@@ -1679,7 +1680,7 @@ fn a_new_relay_serves_files_then_the_question_and_the_takeover() {
     app.act(|ctrl, cx| {
         ctrl.exit_desktop_session("test", cx);
         let known = PairedHostRecord { address: ticket(&old), ..ctrl.store_data.hosts[0].clone() };
-        ctrl.store_data = ctrl.pairing_store.upsert_host(known, &ctrl.store_data).unwrap();
+        ctrl.change_pairings(Change::Pair { record: known, attempt: None, request: 0 });
     });
     crate::transport::client::host_runtime().block_on(host.use_relay(&new));
     drop(old_server);
@@ -1714,7 +1715,7 @@ fn a_new_relay_serves_files_then_the_question_and_the_takeover() {
     };
     let both = HashSet::from([old, new]);
     app.until("the saved relay", |ctrl| {
-        relays(&ctrl.store_data.hosts[0]) == both && relays(&ctrl.pairing_store.load().hosts[0]) == both
+        relays(&ctrl.store_data.hosts[0]) == both && relays(&ctrl.pairings.store().load().hosts[0]) == both
     });
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 
