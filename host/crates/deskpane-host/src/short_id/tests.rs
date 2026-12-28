@@ -19,6 +19,9 @@ impl Fixture {
         Self::with_relay(None).await
     }
     async fn with_relay(relay: Option<deskpane_iroh::RelayUrl>) -> Self {
+        Self::configured(relay, false).await
+    }
+    async fn configured(relay: Option<deskpane_iroh::RelayUrl>, managed: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = HostStore::new(dir.path()).unwrap();
         let mut state = store.load_state().unwrap();
@@ -26,6 +29,14 @@ impl Fixture {
         store.save_state(&state).unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
         let mut runtime = HostRuntime::new(store, state, desktop.clone(), true, None);
+        if managed {
+            runtime.system_service = true;
+            runtime.service_gate = Some(watch::channel(true).0);
+            runtime.service_clipboard = Some(crate::service_clipboard::ServiceClipboard::new(
+                true,
+                || true,
+            ));
+        }
         let picture = Arc::new(Picture::default());
         let audio = Arc::new(AudioProbe::default());
         runtime.audio_stream_provider = Some(audio.clone());
@@ -1300,5 +1311,249 @@ async fn quic_cancelled_takeovers_release_only_after_cleanup() {
             codes.host.closed(now(), old);
             assert!(codes.host.accepts_input(live));
         }
+    }
+}
+
+#[tokio::test]
+async fn managed_guest_blocks_pipe_and_console() {
+    use crate::local::{LocalHost, Request};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    let guest = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let visitor = token(f.exchange(&guest, &code, None, Some(f.pass())).await.1);
+    assert!(panel
+        .apply(Request::Generate {})
+        .await
+        .unwrap()
+        .code
+        .is_some());
+    let (_conn, response) = f.desktop(&guest, &visitor, false, false).await;
+    assert!(matches!(response, MessageBody::Welcome(_)));
+    assert!(panel
+        .apply(Request::CodeStatus {})
+        .await
+        .unwrap()
+        .code
+        .is_none());
+    assert!(panel
+        .apply(Request::Generate {})
+        .await
+        .unwrap()
+        .code
+        .is_none());
+    assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
+    f.rt.end_session(Some(&deskpane_iroh::device_id(guest.id())))
+        .await;
+    assert!(matches!(
+        f.desktop(&guest, &visitor, false, false).await.1,
+        MessageBody::Error(_)
+    ));
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn tls_locate_to_quic_and_outside_budget() {
+    let mut f = Fixture::new().await;
+    let identity = f.rt.store.load_or_generate_tls("localhost").unwrap();
+    let tls = crate::server::start_tls_server("127.0.0.1:0", &identity, f.rt.clone())
+        .await
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(identity.cert_der.into()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(tls.local_addr)
+        .await
+        .unwrap();
+    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    write_json(
+        &mut stream,
+        serde_json::json!({"version":1,"type":"locate","payload":{}}),
+    )
+    .await
+    .unwrap();
+    let n = stream.read_u32().await.unwrap();
+    assert!(n < 1024);
+    let mut data = vec![0; n as usize];
+    stream.read_exact(&mut data).await.unwrap();
+    let answer: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    let loc = &answer["payload"];
+    let port = loc["port"].as_u64().unwrap() as u16;
+    assert_eq!(port, f.rt.codes().endpoint.unwrap().1);
+    f.addr = EndpointAddr::new(loc["key"].as_str().unwrap().parse().unwrap())
+        .with_ip_addr((tls.local_addr.ip(), port).into());
+    let pass = || {
+        Entry::Pass(Bytes(
+            BASE64
+                .decode(loc["pass"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ))
+    };
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let ep = endpoint().await;
+    let _visitor = token(f.exchange(&ep, &code, None, Some(pass())).await.1);
+    let other = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    for entry in [Some(pass()), None] {
+        assert!(matches!(
+            f.exchange(&other, &code, None, entry).await.1,
+            Message::CodeError {
+                reason: Reason::Refused
+            }
+        ));
+    }
+    assert_eq!(f.rt.codes().host.attempts(), Some((0, 0)));
+    for i in 1..=5 {
+        let (conn, _tx, _rx, _proof) = start_exchange(&f, &other, &code).await;
+        conn.close(0u32.into(), b"");
+        assert_eq!(f.rt.codes().host.attempts(), Some((i, i)));
+    }
+    tls.shutdown().await;
+}
+
+#[tokio::test]
+async fn lost_commit_reconciles_exact_record_or_removes_it() {
+    for committed in [false, true] {
+        let f = Fixture::new().await;
+        let device = deskpane_iroh::SecretKey::generate();
+        let id = deskpane_iroh::device_id(device.public());
+        let mut old = None;
+        for round in 0..2 {
+            let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+            let ep = endpoint().await;
+            let (_conn, mut tx, mut rx, verified) = start_exchange(&f, &ep, &code).await;
+            if round == 1 {
+                f.rt.saves
+                    .lose_result
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                if !committed {
+                    f.rt.store.fail_next_write();
+                }
+            }
+            write(
+                &mut tx,
+                verified
+                    .finish("App".into(), Kind::App, Some(&device))
+                    .unwrap(),
+            )
+            .await
+            .ok()
+            .unwrap();
+            let result = read(&mut rx).await.ok().unwrap();
+            if round == 0 {
+                let _token = token(result);
+                old = Some(f.rt.store.read_current().unwrap().paired_clients.remove(0));
+            } else {
+                assert!(matches!(
+                    result,
+                    Message::CodeError {
+                        reason: Reason::Refused
+                    }
+                ));
+            }
+        }
+        timeout(Duration::from_secs(5), async {
+            while f.rt.codes().checking.contains(device.public().as_bytes()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let disk = f.rt.store.read_current().unwrap();
+        let expected = if committed { None } else { old.as_ref() };
+        assert!(disk.paired_clients.first() == expected);
+        assert!(f.rt.state.lock().await.paired_clients.first() == expected);
+        assert_eq!(f.rt.codes().host.is_paired(key(&id)), !committed);
+    }
+}
+
+#[tokio::test]
+async fn browser_scope_and_host_diagnostics() {
+    use deskpane_protocol::SessionRequest;
+    let log = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.try_clone().unwrap())
+        .with_env_filter("deskpane_host=trace,deskpane_code=trace,deskpane_host_core=trace")
+        .finish();
+    let _capture = tracing::subscriber::set_default(subscriber);
+    tracing::info!("diagnostic capture started");
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let pass = f.rt.codes().host.issue_pass(now()).unwrap();
+    let (attempt, result) = f
+        .exchange(&ep, &code, None, Some(Entry::Pass(Bytes(pass))))
+        .await;
+    let token = token(result);
+    let saved = f.rt.store.read_current().unwrap().paired_clients.remove(0);
+    assert!(display_name(&saved).starts_with(&format!("Browser {} · ", &ep.id().to_string()[..8])));
+    assert!(
+        !saved.gamepad_enabled
+            && !saved.clipboard_enabled
+            && !saved.terminal_enabled
+            && !saved.file_transfer_enabled
+    );
+    for session in [
+        SessionRequest::Terminal {
+            cols: 80,
+            rows: 24,
+            resume: None,
+        },
+        SessionRequest::FileTransfer { root_hint: None },
+        SessionRequest::ClipboardImage {
+            update_id: uuid::Uuid::new_v4().to_string(),
+            direction: deskpane_protocol::ClipboardImageDirection::Upload,
+        },
+    ] {
+        let conn = ep
+            .connect(f.addr.clone(), deskpane_iroh::ALPN)
+            .await
+            .unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        write_message(
+            &mut tx,
+            &WireMessage::v1(MessageBody::Hello(Hello {
+                client_id: deskpane_iroh::device_id(ep.id()),
+                client_name: "Browser".into(),
+                auth_token: token.clone(),
+                capabilities: Capabilities::default(),
+                session: Some(session),
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_message(&mut rx).await.unwrap().unwrap().body,
+            MessageBody::Error(_)
+        ));
+    }
+    let mut log = log;
+    std::io::Seek::rewind(&mut log).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut log, &mut text).unwrap();
+    assert!(text.contains("diagnostic capture started"));
+    for secret in [
+        token,
+        BASE64.encode(attempt),
+        BASE64.encode(pass),
+        code.to_string(),
+        code.replace('-', ""),
+        "code_start".into(),
+        "code_reply".into(),
+        "code_finish".into(),
+        "code_result".into(),
+    ] {
+        assert!(!text.contains(&secret));
     }
 }

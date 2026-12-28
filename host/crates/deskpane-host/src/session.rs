@@ -4354,6 +4354,19 @@ async fn approval_must_survive_store_commit_and_credential_handoff() {
     }
 }
 
+#[tokio::test]
+async fn nearby_approval_keeps_unused_short_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    rt.codes().endpoint = Some((deskpane_iroh::SecretKey::generate().public(), 1));
+    let _code = rt.create_code(deskpane_code::Purpose::Temporary, false).await.unwrap();
+    assert!(!rt.code_active());
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    assert!(matches!(read_message(&mut peer).await.unwrap().unwrap().body, MessageBody::PairResponse(r) if r.approved));
+    assert_eq!(rt.codes().host.attempts(), Some((0, 0)));
+}
+
 #[cfg(test)]
 fn pairing_runtime(store: HostStore) -> HostRuntime {
     let state = store.load_state().unwrap();

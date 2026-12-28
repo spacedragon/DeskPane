@@ -16,6 +16,8 @@ mod disk;
 #[derive(Default)]
 pub(crate) struct Saves {
     #[cfg(test)]
+    pub(crate) lose_result: AtomicBool,
+    #[cfg(test)]
     pub(crate) redeemed: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
     // Pass ownership to the disk worker and back. Dropping a waiter must
     // not let more transactions pile up behind a stalled file operation.
@@ -598,6 +600,11 @@ impl HostRuntime {
             };
             (writing, write())
         }).await?;
+        #[cfg(test)]
+        if self.saves.lose_result.swap(false, Ordering::Relaxed) {
+            drop(returned);
+            return Err("injected lost commit result".into());
+        }
         *pending = returned;
         let (turn, lock, latest, saved) = result?;
         if let Err(failure) = saved {

@@ -141,7 +141,8 @@ fn default_command() -> Commands {
 }
 
 fn revoke_id(line: &str) -> Option<String> {
-    let id = line.trim().strip_prefix("revoke")?.trim_start();
+    let line = line.trim();
+    let id = line.strip_prefix("revoke").or_else(|| line.strip_prefix("guest-end"))?.trim_start();
     if id.starts_with('"') {
         // Accept the exact JSON string from "devices", including escaped whitespace.
         serde_json::from_str(id).ok()
@@ -548,7 +549,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             Err(e) => println!("Error: {e}"),
                                         }
                                     }
-                                    "code" if matches!(parts.get(1),Some(&"temporary" | &"long-term")) => {
+                                    "code" if matches!(parts.as_slice(), ["code", "temporary" | "long-term"] | ["code", "temporary", "audio"]) => {
                                         use deskpane_code::Purpose;
                                         let purpose = if parts[1]=="temporary"{Purpose::Temporary}else{Purpose::LongTerm};
                                         match runtime.create_code(purpose,parts.get(2)==Some(&"audio")).await {
@@ -563,7 +564,13 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             Revocation::Pending|Revocation::CheckDisk=>println!("Withdrawal pending. Check devices after the save."),
                                         }
                                     }
-                                    "guest-end" if parts.len()==2 => runtime.end_session(Some(parts[1])).await,
+                                    "guest-end" => {
+                                        if let Some(id) = revoke_id(&line) {
+                                            runtime.end_session(Some(&id)).await;
+                                        } else {
+                                            println!("Use the client_id JSON string from guests.");
+                                        }
+                                    }
                                     "number" => {
                                         let codes = runtime.codes();
                                         println!("{}", codes.number.as_ref().map_or("Number unavailable.", |n| n.digits()));
@@ -582,7 +589,13 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             .await;
                                         if code.is_empty() {
                                             let retry = runtime.codes().retry_seconds();
-                                            if retry > 0 {
+                                            let guest = {
+                                                let codes = runtime.codes();
+                                                codes.legacy_guest || codes.host.guest_open()
+                                            };
+                                            if guest {
+                                                println!("Wait for guest desktop cleanup before creating a pairing code.");
+                                            } else if retry > 0 {
                                                 println!("{}", deskpane_i18n::code_retry(retry));
                                             } else {
                                                 println!("Remote access is off.");
@@ -764,6 +777,8 @@ mod tests {
         assert_eq!(revoke_id("revoke abc def").as_deref(), Some("abc def"));
         for id in ["abc", "abc def", " abc ", "a\nb", "", "\"quoted\""] {
             let line = format!("revoke {}", serde_json::to_string(id).unwrap());
+            assert_eq!(revoke_id(&line).as_deref(), Some(id));
+            let line = format!("guest-end {}", serde_json::to_string(id).unwrap());
             assert_eq!(revoke_id(&line).as_deref(), Some(id));
         }
     }
