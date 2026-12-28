@@ -102,6 +102,8 @@ pub(super) struct Visit {
     busy_since: Option<Moment>,
     opened: bool,
     problem: Option<String>,
+    /// Everything that its end needs has been done.
+    released: bool,
 }
 
 impl Visit {
@@ -171,9 +173,19 @@ pub(super) struct Unfinished {
     /// Counts what was read. An older one can arrive last.
     revision: u64,
     list: Vec<Unconfirmed>,
+    /// Time that has passed for these attempts only.
+    #[cfg(test)]
+    ahead: Duration,
 }
 
 impl Unfinished {
+    fn now(&self) -> SystemTime {
+        let now = SystemTime::now();
+        #[cfg(test)]
+        let now = now + self.ahead;
+        now
+    }
+
     fn drop_attempt(&mut self, attempt: &Attempt) {
         self.memory.retain(|(_, lost)| lost.attempt != *attempt);
         self.over.insert(*attempt);
@@ -201,10 +213,11 @@ impl Unfinished {
     }
 
     fn refresh(&mut self) {
-        self.memory.retain(|(at, _)| at.elapsed().is_ok_and(|age| age < RESULT));
+        let now = self.now();
+        self.memory.retain(|(at, _)| now.duration_since(*at).is_ok_and(|age| age < RESULT));
         let mut all = self.memory.clone();
         let offered =
-            |e: &&Pending| e.alive() && !e.superseded && !self.over.contains(&e.attempt);
+            |e: &&Pending| e.alive(now) && !e.superseded && !self.over.contains(&e.attempt);
         all.extend(self.saved.iter().filter(offered).map(|entry| {
             (UNIX_EPOCH + Duration::from_secs(entry.at_unix), Unconfirmed::from(entry.clone()))
         }));
@@ -255,6 +268,12 @@ impl AppController {
 
     pub(in crate::ui) fn unfinished(&self) -> &[Unconfirmed] {
         &self.unfinished.list
+    }
+
+    /// As if this much time had passed since now.
+    #[cfg(test)]
+    pub(in crate::ui) fn age_unfinished(&mut self, time: Duration) {
+        self.unfinished.ahead = time;
     }
 
     pub(in crate::ui) fn refresh_unfinished(&mut self, cx: &mut Context<Self>) {
@@ -353,7 +372,7 @@ impl AppController {
         {
             self.unfinished.drop_attempt(&attempt);
         }
-        let opening = match result {
+        match result {
             Ok(granted) => self.granted(granted, cx),
             Err(failure) => {
                 if let Failure::Unfinished(lost) = &failure
@@ -364,57 +383,72 @@ impl AppController {
                 }
                 self.pending_pair_target = None;
                 self.code_failure = Some(failure);
-                false
+                self.code_answered(false, cx);
             }
-        };
+        }
+    }
+
+    fn code_answered(&mut self, opening: bool, cx: &mut Context<Self>) {
         self.unfinished.refresh();
         cx.emit(CodeAnswered { opening });
         cx.notify();
     }
 
-    /// True if the desktop opens right away.
-    fn granted(&mut self, granted: Granted, cx: &mut Context<Self>) -> bool {
+    fn granted(&mut self, granted: Granted, cx: &mut Context<Self>) {
         let Granted { attempt, mut record, visit } = granted;
         let request = self.pending_pair_target.take();
         let host_id = record.host_id.clone();
-        let paired = tr::paired_open_desktop(&record.host_name);
-        let mut window = None;
-        let text: String = if let Some(transport) = visit {
+        if let Some(transport) = visit {
             self.add_visit(record, Arc::new(transport));
-            window = self.replace_visits(&host_id, cx);
-            tr::visit_not_saved().into()
-        } else {
-            if request.is_none_or(|request| request.target_for(&host_id).is_none()) {
-                self.pairing_status = Some(Err(tr::pairing_request_stale().into()));
-                self.refresh_unfinished(cx);
-                return false;
-            }
-            let existing = self.store_data.hosts.iter().find(|h| h.host_id == host_id);
-            record.clipboard_enabled = existing.is_none_or(|h| h.clipboard_enabled);
-            record.selected_display_id = existing.and_then(|h| h.selected_display_id.clone());
-            if !self.save_pairing(record, cx) {
-                // The attempt stays on disk and can be repeated.
-                self.refresh_unfinished(cx);
-                return false;
-            }
-            self.long_term_paired(&host_id, Some(attempt), cx);
-            if self.is_session_open() {
-                // Nothing connects while another desktop is open.
-                paired
-            } else {
-                tr::connected_and_saved().into()
-            }
-        };
-        self.push_notice(NoticeLevel::Success, text.clone());
-        if self.is_session_open() {
-            self.pairing_status = Some(Ok(text));
-            return false;
+            let window = self.replace_visits(&host_id, cx);
+            return self.arrive(host_id, tr::visit_not_saved().into(), window, cx);
         }
-        self.select_host(host_id);
-        self.arrival = Some(text);
-        self.session_window = window;
-        self.open_or_focus_session_window(ControlState::Controlling, cx);
-        true
+        if request.is_none_or(|request| request.target_for(&host_id).is_none()) {
+            self.pairing_status = Some(Err(tr::pairing_request_stale().into()));
+            self.refresh_unfinished(cx);
+            return self.code_answered(false, cx);
+        }
+        let existing = self.store_data.hosts.iter().find(|h| h.host_id == host_id);
+        record.clipboard_enabled = existing.is_none_or(|h| h.clipboard_enabled);
+        record.selected_display_id = existing.and_then(|h| h.selected_display_id.clone());
+        let paired = tr::paired_open_desktop(&record.host_name);
+        self.save_pairing(record, cx, move |ctrl, saved, cx| {
+            if saved == Saved::No {
+                // The attempt stays on disk and can be repeated.
+                ctrl.refresh_unfinished(cx);
+                return ctrl.code_answered(false, cx);
+            }
+            ctrl.long_term_paired(&host_id, Some(attempt), cx);
+            if saved == Saved::Unattended {
+                // Too late for a desktop.
+                return ctrl.push_notice(NoticeLevel::Success, paired);
+            }
+            // Nothing connects while another desktop is open.
+            let open = ctrl.is_session_open();
+            let text = if open { paired } else { tr::connected_and_saved().into() };
+            ctrl.arrive(host_id, text, None, cx);
+        });
+    }
+
+    /// The desktop opens right away, unless another one is open.
+    fn arrive(
+        &mut self,
+        host_id: String,
+        text: String,
+        window: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_notice(NoticeLevel::Success, text.clone());
+        let opening = !self.is_session_open();
+        if opening {
+            self.select_host(host_id);
+            self.arrival = Some(text);
+            self.session_window = window;
+            self.open_or_focus_session_window(ControlState::Controlling, cx);
+        } else {
+            self.pairing_status = Some(Ok(text));
+        }
+        self.code_answered(opening, cx);
     }
 
     // MARK: - Visits
@@ -428,6 +462,7 @@ impl AppController {
             busy_since: None,
             opened: false,
             problem: None,
+            released: false,
         });
         self.keep_visit_preferences();
     }
@@ -587,7 +622,7 @@ impl AppController {
         let over: Vec<_> = self
             .visits
             .iter()
-            .filter(|visit| visit.remaining().is_zero())
+            .filter(|visit| !visit.released && visit.remaining().is_zero())
             .map(|visit| visit.record.host_id.clone())
             // The Host may still accept a connection that is being opened. If it
             // has just refused one, the end of that is still to be handled.
@@ -596,6 +631,7 @@ impl AppController {
         for id in over {
             if let Some(visit) = self.visit_mut(&id) {
                 visit.close();
+                visit.released = true;
             }
             // The session window may stay open and show that the visit is over.
             self.host_client.release(&id);

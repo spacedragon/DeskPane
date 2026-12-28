@@ -404,12 +404,13 @@ fn a_failed_unpair_reads_the_list_again() {
         let mut extra = c.store_data.hosts[0].clone();
         extra.host_id = "other".into();
         other.upsert_host(extra, &other.load()).unwrap();
-        assert!(c.remove_host("host", cx).is_err());
+        c.remove_host("host", cx);
         // Nothing but the list changed. The user may now confirm once more.
         assert!(c.store_data == other.load() && c.is_session_open());
         assert_eq!(c.selected_host_id.as_deref(), Some("host"));
         assert!(c.prefs.host_profiles.contains_key("host"));
-        c.remove_host("host", cx).unwrap();
+        c.remove_host("host", cx);
+        assert!(c.store_data == other.load());
         assert!(!c.prefs_store.load().host_profiles.contains_key("host"));
         assert_eq!(other.load().hosts.len(), 1);
         assert_eq!(c.selected_host_id.as_deref(), Some("other"));

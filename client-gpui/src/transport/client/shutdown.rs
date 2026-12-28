@@ -307,7 +307,7 @@ async fn last_window_waits_for_desktop_exit() {
             cx.set_quit_mode(if tray { QuitMode::Explicit } else { QuitMode::LastWindowClosed });
             let flag = deferred.clone();
             crate::ui::controller::AppController::watch_last_window(
-                cx, client.clone(), move || !tray, move |_| flag.set(true),
+                cx, client.clone(), || false, move || !tray, move |_| flag.set(true),
             );
         });
         let peer = if connected { Some(connect(&client, &peers, "last", true).await) } else { None };
