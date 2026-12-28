@@ -941,6 +941,48 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.equal((await host('sessions')).length, 1);
   });
 
+  it('automatically resumes a legacy session while the previous socket is closing', async (t) => {
+    const { page, host } = await setup(t);
+    await page.evaluate(async () => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      window.recovery = [];
+      RelayTransport.prototype.open = async function (options) {
+        if (options.automatic) {
+          try {
+            const next = await open.call(this, options);
+            window.recovery.push('connected');
+            return next;
+          } catch (error) {
+            window.recovery.push(error.code);
+            window.releaseOldSocket();
+            throw error;
+          }
+        }
+        const link = await open.call(this, options);
+        const { close, listen } = link;
+        // Report a local loss first, but keep the old Host slot occupied
+        // until the new Hello receives its first reply.
+        link.listen = (on) => {
+          window.loseSocket = () => on.closed(false);
+          return listen(on);
+        };
+        link.close = () => { window.releaseOldSocket = close; };
+        return link;
+      };
+    });
+    await connect(page, await host('key'));
+    await page.evaluate(() => window.loseSocket());
+    await page.waitForFunction(() => window.recovery.includes('session_busy'));
+    await page.waitForFunction(() => window.recovery.includes('connected')
+      || document.querySelectorAll('#cover-actions button').length > 1);
+    const events = await page.evaluate(() => window.recovery);
+    assert.equal(events[0], 'session_busy');
+    assert.equal(events.at(-1), 'connected');
+    await page.locator('#cover').waitFor({ state: 'hidden' });
+    await moves(page);
+  });
+
   it('a session comes back by itself after the network was gone', async (t) => {
     // Chrome also disturbs the other pages of a browser that has one offline.
     const own = await launch();

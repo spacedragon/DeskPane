@@ -70,14 +70,6 @@ test('a temporary visit survives reload and disconnect, and ends without opening
   }
   assert.ok(!JSON.stringify(visit).includes(code));
   await page.reload();
-  // A browser can tear down the old socket before its close frame is sent.
-  // In that case the automatic Hello must stop at busy until a real click.
-  await page.locator('#picture.live, #return:not([hidden])').first().waitFor();
-  if (await page.locator('#resume').isVisible()) {
-    assert.match(await page.innerText('#reason'), /Another device/);
-    await until('previous connection cleared', async () => !await host('active'), 12_000);
-    await page.click('#resume');
-  }
   await live(page);
   assert.ok((await records(page))[0].id === visit.id);
   await page.click('#leave');
@@ -347,4 +339,54 @@ test('a missed takeover reason is recovered by automatic Hello, never by claimin
   await problem(page, /time has passed/);
   assert.deepEqual(await page.evaluate(() => window.attempts), [false, true]);
   assert.equal((await records(page)).length, 0);
+});
+
+test('a real occupied desktop stops automatic recovery after twelve seconds and waits for a click', async (t) => {
+  const { page, host } = await setup(t, { paired: true });
+  await page.evaluate(async () => {
+    const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+    const { open } = RelayTransport.prototype;
+    const resume = new Promise((go) => { window.resumeNetwork = go; });
+    window.retries = [];
+    RelayTransport.prototype.open = async function (options) {
+      if (window.cutNetwork) {
+        await resume;
+        window.retries.push({ automatic: options.automatic, at: performance.now() });
+      }
+      try {
+        const link = await open.call(this, options);
+        const { listen } = link;
+        link.listen = (on) => {
+          window.cutNetwork = () => on.closed(false);
+          return listen(on);
+        };
+        return link;
+      } catch (error) {
+        if (error.code === 'session_busy') window.firstBusy ??= performance.now();
+        throw error;
+      }
+    };
+  });
+  await enter(page, await host('code'));
+  await live(page);
+  await page.evaluate(() => window.cutNetwork());
+  await until('guest disconnected', async () => !await host('active'));
+  assert.equal(await host('take'), true);
+  await page.evaluate(() => window.resumeNetwork());
+  await page.waitForFunction(() => window.firstBusy);
+  await page.locator('#reason').filter({ hasText: /Another device/ }).waitFor();
+  const { elapsed, attempts } = await page.evaluate(() => ({
+    elapsed: performance.now() - window.firstBusy, attempts: window.retries,
+  }));
+  assert.ok(elapsed >= 12_000);
+  assert.ok(attempts.length > 1 && attempts.length <= 12);
+  assert.ok(attempts.every((attempt) => attempt.automatic));
+  await host('release');
+  await until('paired device disconnected', async () => !await host('active'));
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.reload();
+  await page.locator('#resume').waitFor();
+  assert.ok(!await host('active'));
+  await page.click('#resume');
+  await live(page);
 });

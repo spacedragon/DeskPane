@@ -1,10 +1,10 @@
 // One tab owns each browser identity. Never open its relay endpoint before
 // acquiring the lock, even for a pending retry or an explicit End visit.
-import { GIVE_UP_MS } from './reconnect.js';
+import { GAP_MS } from './reconnect.js';
 
 export const VISITS = 'deskpane.visits.v1';
 const PENDING = 15 * 60_000;
-const GAP = GIVE_UP_MS;
+const GAP = GAP_MS.guest;
 const error = (code) => Object.assign(new Error(code), { code });
 
 async function lock(id) {

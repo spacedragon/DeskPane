@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { all, pick, setLanguage, t } from '../../web/js/i18n.js';
-import { GIVE_UP_MS, retryDelay } from '../../web/js/reconnect.js';
+import { retryDelay } from '../../web/js/reconnect.js';
 import { h264Codec } from '../../web/js/video.js';
 
 const web = new URL('../../web/', import.meta.url);
@@ -48,16 +48,26 @@ test('the page loads nothing from elsewhere', async () => {
 
 test('a lost session is retried, a refused one is not', () => {
   const lost = { kind: 'client', code: 'connection_lost' };
-  const at = (attempt, elapsed = 0) => retryDelay(lost, { attempt, elapsed, resuming: true });
+  const at = (attempt, elapsed = 0, access = 'legacy') => retryDelay(lost, { access, attempt, elapsed, resuming: true });
   assert.deepEqual([1, 2, 3, 4, 5, 9].map((n) => at(n)), [500, 1000, 2000, 3000, 3000, 3000]);
-  assert.equal(at(3, GIVE_UP_MS), null);
+  assert.equal(at(3, 179_000), 1000);
+  assert.equal(at(3, 180_000), null);
+  assert.equal(at(3, 180_000, 'guest'), 2000);
+  assert.equal(at(3, 300_000, 'guest'), null);
   assert.equal(retryDelay(lost, { attempt: 1, elapsed: 0, resuming: false }), null);
   for (const error of [{ kind: 'host', code: 'unauthorized' }, { kind: 'client', code: 'key_spent' }]) {
     assert.equal(retryDelay(error, { attempt: 1, elapsed: 0, resuming: true }), null);
   }
-  const busy = { kind: 'host', code: 'session_busy' };
-  assert.equal(retryDelay(busy, { attempt: 1, elapsed: 0, resuming: false }), null);
-  assert.equal(retryDelay(busy, { attempt: 9, elapsed: 12_000, resuming: true }), null);
+  for (const access of ['legacy', 'guest']) {
+    const busy = { kind: 'host', code: 'session_busy' };
+    const state = { access, attempt: 1, elapsed: 20_000, automatic: true, busyElapsed: 0 };
+    for (const busyElapsed of [0, 1000, 2000, 11_000]) {
+      assert.equal(retryDelay(busy, { ...state, busyElapsed }), 1000);
+    }
+    assert.equal(retryDelay(busy, { ...state, busyElapsed: 12_000 }), null);
+    assert.equal(retryDelay(busy, { ...state, automatic: false }), null);
+    assert.equal(retryDelay({ ...busy, message: 'taken_over' }, state), null);
+  }
 });
 
 test('the decoder is set up for the profile that the Host sends', () => {

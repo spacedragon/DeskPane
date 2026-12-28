@@ -129,19 +129,25 @@ impl Peer {
         }
         self.endpoint = Some(ep);
         tokio::spawn(async move {
-            while let Ok(Some(msg)) = read_message(&mut rx).await {
-                if let MessageBody::Ping(ping) = msg.body {
-                    let pong = WireMessage::v1(MessageBody::Pong(deskpane_protocol::Pong {
-                        seq: ping.seq,
-                        sent_at_ms: ping.sent_at_ms,
+            // Like the app, send heartbeats while holding an idle desktop.
+            // Drain replies without cancelling a partially read frame.
+            let send = async {
+                let mut beat = tokio::time::interval(std::time::Duration::from_secs(1));
+                for seq in 1.. {
+                    beat.tick().await;
+                    let ping = WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+                        seq,
+                        sent_at_ms: super::now_us() / 1000,
                     }));
-                    if deskpane_protocol::write_message(&mut tx, &pong)
-                        .await
-                        .is_err()
-                    {
+                    if deskpane_protocol::write_message(&mut tx, &ping).await.is_err() {
                         break;
                     }
                 }
+            };
+            let receive = async { while let Ok(Some(_)) = read_message(&mut rx).await {} };
+            tokio::select! {
+                _ = send => {}
+                _ = receive => {}
             }
             drop(conn);
         });

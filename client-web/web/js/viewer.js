@@ -3,7 +3,7 @@ import { audioFormat, Sound } from './audio.js';
 import { Desktop } from './desktop.js';
 import { Input, keyName, Wheel } from './input.js';
 import { known, label, t } from './i18n.js';
-import { retryDelay } from './reconnect.js';
+import { BUSY_MS, GAP_MS, retryDelay } from './reconnect.js';
 import { Touch } from './touch.js';
 import { Picture, videoCodecs } from './video.js';
 import { View } from './view.js';
@@ -94,23 +94,30 @@ export class Viewer {
 
   async #attempt(run) {
     clearTimeout(run.wait);
-    const attempt = run.attempt = {};
+    run.wait = null;
+    const now = performance.now();
+    if (run.busy && now - run.busy.since >= BUSY_MS) return this.#stopRetry(run, run.busy.error);
+    if (run.tries && now - run.since >= GAP_MS[run.transport.access]) {
+      return this.#stopRetry(run, { kind: 'client', code: run.transport.access === 'guest' ? 'expired' : 'key_spent' });
+    }
+    const attempt = run.attempt = { automatic: !!run.transport.automatic || run.tries > 0 };
     let link;
     try {
       link = await run.transport.open({ sound: this.sound.format !== null,
-        automatic: !!run.transport.automatic || run.tries > 0 });
+        automatic: attempt.automatic });
     } catch (error) {
       if (run === this.#run && run.attempt === attempt) this.#failed(run, error);
       return;
     }
     // Someone left while the Host was still answering.
-    if (run !== this.#run || run.attempt !== attempt) return link.close({ end: !run.transport.visit && run !== this.#run });
+    if (run !== this.#run || run.attempt !== attempt) return link.close({ end: run.transport.access === 'legacy' && run !== this.#run });
     try {
       run.transport.connected?.();
     } catch (error) {
       link.close();
       return this.#exit(error);
     }
+    run.busy = null;
     this.#link = link;
     const desktop = new Desktop(link, {
       picture: this.picture,
@@ -145,19 +152,31 @@ export class Viewer {
     const now = performance.now();
     if (!run.tries++) run.since = now;
     run.transport.lost?.();
-    const delay = retryDelay(error, { attempt: run.tries, elapsed: now - run.since, resuming: run.resuming || !!run.transport.visit });
+    if (error.code === 'session_busy') run.busy ??= { since: now, error };
+    else run.busy = null;
+    const delay = retryDelay(error, {
+      access: run.transport.access, attempt: run.tries, elapsed: now - run.since,
+      resuming: run.resuming, automatic: run.attempt.automatic, busyElapsed: run.busy && now - run.busy.since,
+    });
     this.render();
-    if (delay === null) return run.transport.visit ? this.#exit(error) : this.#stopped(error);
-    this.#cover(run.resuming ? { title: t('reconnecting'), busy: true }
+    if (delay === null) return this.#stopRetry(run, error);
+    this.#cover(run.resuming || run.busy ? { title: t('reconnecting'), busy: true }
       : { title: t('connecting'), text: this.explain(error), busy: true });
     // A hidden page cannot show anything. It continues when it is back.
-    run.wait = setTimeout(() => { if (!document.hidden) this.#attempt(run); }, delay);
+    run.wait = setTimeout(() => {
+      run.wait = null;
+      if (!document.hidden && run === this.#run) this.#attempt(run);
+    }, delay);
+  }
+
+  #stopRetry(run, error) {
+    return run.transport.access === 'legacy' ? this.#stopped(error) : this.#exit(error);
   }
 
   /** The page or the network is back, so waiting longer makes no sense. */
   #hurry() {
     const run = this.#run;
-    if (!run || run.stopped || this.#desktop || !run.tries) return;
+    if (!run || run.stopped || this.#desktop || !run.tries || (run.busy && run.wait)) return;
     run.transport.abort();
     this.#attempt(run);
   }
@@ -187,7 +206,7 @@ export class Viewer {
   }
 
   /** Ends the session, or gives up connecting. */
-  leave(end = !this.#run?.transport.visit) {
+  leave(end = this.#run?.transport.access === 'legacy') {
     const run = this.#run;
     if (!run) return;
     this.#run = null;

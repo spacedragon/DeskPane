@@ -9,6 +9,7 @@ export const checkKey = (text) => check_key(text);
 
 /** One temporary session. What it was opened with never comes back to the page. */
 export class RelayTransport {
+  access = 'legacy';
   #client;
 
   constructor(key, name) {

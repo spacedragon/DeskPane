@@ -8,7 +8,7 @@ const $ = (id) => document.getElementById(id);
 const directory = new Directory((record) => JSON.parse(directory_route(record)));
 
 class VisitTransport extends RelayTransport {
-  visit = true;
+  access = 'guest';
 
   constructor(client, visits, entry, automatic) {
     super(client);
