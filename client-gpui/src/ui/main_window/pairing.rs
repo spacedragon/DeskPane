@@ -256,6 +256,8 @@ impl MainWindowView {
             set(&number, &digits.grouped());
             set(&code, &secret);
             self.pairing.method = Method::Number;
+            // They name a Host, which need not be that of the earlier attempt.
+            self.pairing.retry = None;
             self.focus_field(Field::Code, window, cx);
         } else if let Some(old) = pasted_pairing(&text).filter(|_| *input == number) {
             set(&code, &old.code);
@@ -295,10 +297,14 @@ impl MainWindowView {
             Method::Number => {
                 let text = self.typed(&form.number, cx);
                 if let Some(info) = pasted_pairing(&text) {
+                    // The code field shows the digits, and they can be edited.
+                    if !old {
+                        return Err(wrong(Field::Code, tr::enter_six_digits()));
+                    }
                     return Ok(Submission::Old {
                         address: info.address,
                         port: info.port,
-                        code: Some(info.code),
+                        code: Some(digits()),
                         pin: Some(info.pin),
                     });
                 }
