@@ -1,9 +1,10 @@
 // One desktop session: which messages follow from what the Host reports. No DOM
 // here, so tests can drive it with a fake link and a fake clock.
 
+import { LanPath } from './rtc.js';
+
 /** The first sound stream. Each further one counts down. */
 const AUDIO_STREAM = 65535;
-import { LanPath } from './rtc.js';
 
 export class Desktop {
   #link;
@@ -90,12 +91,13 @@ export class Desktop {
   #relay(reason) {
     if (!this.#lan || this.#ended) return;
     this.#lan.close();
+    // Clear the local key state without sending a second release over iroh.
+    this.#input.allow(null, 'signal_lost');
     this.#lan = null;
     this.fallback = reason;
     // This ordered iroh barrier tears down the old sender and releases every
     // held input before a new stream can acquire a fresh input epoch.
     this.#send('rtc_stop', { reason });
-    this.#input.allow(null, 'signal_lost');
     this.#ready = false;
     this.#shown = this.#acked = this.#health = null;
     this.#announce(false);
@@ -109,9 +111,9 @@ export class Desktop {
 
   #send(type, payload) {
     if (this.#ended) return;
-    if (this.#lan?.active && (['input_event', 'release_all_input', 'video_presented'].includes(type)
+    if (this.#lan && (['input_event', 'release_all_input', 'video_presented'].includes(type)
         || (type === 'control_state' && payload.active))) {
-      this.#lan.send(type, payload);
+      if (this.#lan.active) this.#lan.send(type, payload);
     } else this.#link.send(type, payload);
   }
 
@@ -280,6 +282,7 @@ export class Desktop {
         return this.#gate();
       case 'video_stream_status':
         if (payload.stream_id !== 0) return;
+        if (this.#lan && ['unsupported', 'error'].includes(payload.state)) return this.#relay('codec');
         // An answer to an earlier request can arrive after a new one.
         if (payload.state === 'stopped' && this.#streaming !== null) return;
         this.video = payload;
@@ -346,6 +349,7 @@ export class Desktop {
   set listening(listening) {
     if (listening === this.#listening) return;
     this.#listening = listening;
+    if (this.#lan && !this.#lan.active) return;
     if (listening) this.#startSound();
     else if (this.#audible) this.#send('stop_audio_stream', { stream_id: this.#audioStream });
   }

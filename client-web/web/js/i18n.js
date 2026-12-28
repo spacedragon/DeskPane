@@ -66,7 +66,7 @@ const TEXT = {
   lan: ['WebRTC · LAN', 'WebRTC · 局域网', 'WebRTC · 區域網路'],
   checking: ['Checking WebRTC', '正在检测直连', '正在偵測直連'],
   stat_drawn: ['Frames shown', '已呈现帧数', '已顯示影格數'],
-  stat_input: ['DataChannel input', '数据通道输入', '資料通道輸入'],
+  stat_input: ['Input queued (DataChannel)', '已入队输入（数据通道）', '已排隊輸入（資料通道）'],
   stat_fallback: ['WebRTC ended', '直连结束', '直連結束'],
   stat_rtt: ['Round trip', '往返延迟', '來回延遲'],
   stat_video: ['Picture', '画面', '畫面'],

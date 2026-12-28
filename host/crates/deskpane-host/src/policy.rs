@@ -592,6 +592,13 @@ impl HostRuntime {
     /// Ends everything that `next` no longer permits. The caller holds the
     /// state lock, so a connection authorized later never sees these commands.
     pub(crate) fn adopt(&self, current: &mut HostState, mut next: HostState) {
+        // If someone pairs an identity during a visit, retire the guest
+        // before any device-scoped settings of the pairing can apply.
+        // A refresh that repeats the exact same credential must keep the
+        // temporary restriction. Only a distinct pairing replaces it.
+        next.temporary.retain(|guest| !next.paired_clients.iter().any(|c|
+            c.client_id == guest.client_id && c.auth_token != guest.auth_token
+        ));
         if current.control_enabled && !next.control_enabled {
             self.pairing_codes.lock().unwrap().active = None;
             self.temporary.lock().unwrap().withdraw();

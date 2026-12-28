@@ -21,6 +21,23 @@ async function setup(t, { host: options, context: contextOptions, from = browser
     if (!lan) window.RTCPeerConnection = undefined;
     else window.RTCPeerConnection = class extends RTCPeerConnection {
       constructor(...args) { super(...args); window.peer = this; }
+      createDataChannel(...args) {
+        const dc = super.createDataChannel(...args);
+        const send = dc.send.bind(dc);
+        window.dc = dc;
+        window.sent = { moves: 0, keys: 0, buttons: 0, max: 0 };
+        dc.send = (text) => {
+          send(text);
+          const counts = window.sent;
+          counts.max = Math.max(counts.max, dc.bufferedAmount);
+          if (text === 'ping') return;
+          const kind = JSON.parse(text).payload.event?.kind;
+          if (kind === 'mouse_move_abs') counts.moves++;
+          if (kind === 'key') counts.keys++;
+          if (kind === 'mouse_button') counts.buttons++;
+        };
+        return dc;
+      }
     };
   }, lan);
   t.after(async () => {
@@ -76,7 +93,9 @@ const cover = (page) => page.locator('#cover').innerText();
 
 // Every test has its own Host, relay and browser profile.
 describe(BROWSER, { concurrency: 4 }, () => {
-  it('WebRTC carries H.264, Opus and input, then releases on fallback', async (t) => {
+  const chrome = { skip: BROWSER !== 'chrome' };
+
+  it('WebRTC carries H.264, Opus and input, then releases on fallback', chrome, async (t) => {
     const { host, page } = await connected(t, { lan: true });
     await page.click('#more');
     const details = () => page.locator('#stats').innerText();
@@ -88,6 +107,37 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await moves(page);
     await page.click('#more');
     await page.locator('#stage').focus();
+    await host('inputs');
+    await page.evaluate(() => {
+      const stage = document.getElementById('stage');
+      const move = (i) => stage.dispatchEvent(new PointerEvent('pointermove', {
+        bubbles: true, pointerType: 'mouse', clientX: 200 + (i % 400), clientY: 300,
+      }));
+      for (let i = 0; i < 5000; i++) move(i);
+      stage.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', key: 'w' }));
+      stage.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW', key: 'w' }));
+    });
+    const inputs = [];
+    await until('press and release after a pointer burst', async () => {
+      inputs.push(...await host('inputs'));
+      return inputs.some((e) => /KeyW, pressed: false/.test(e));
+    });
+    assert.equal(inputs.filter((e) => e.includes('KeyW')).length, 2);
+    assert.match(inputs[0], /MouseMove/);
+    const counts = await page.evaluate(() => window.sent);
+    assert.ok(counts.moves < 10 && counts.moves > 0);
+    assert.equal(counts.keys, 2);
+    assert.ok(counts.max < 16384);
+    await page.mouse.move(330, 300);
+    await page.mouse.down();
+    await page.mouse.move(470, 400, { steps: 10 });
+    await page.mouse.up();
+    await until('release after drag', async () => {
+      inputs.push(...await host('inputs'));
+      return inputs.some((e) => /Left, pressed: false/.test(e));
+    });
+    assert.equal(await page.evaluate(() => window.sent.buttons), 2);
+    assert.match(inputs.join(' '), /Left, pressed: true.*MouseMove.*Left, pressed: false/);
     await holdW(page, host);
     await page.evaluate(() => window.peer.close());
     await until('held key released', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
@@ -97,6 +147,44 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await until('relay', async () => /Encrypted relay/.test(await details()));
     await moves(page);
     assert.equal((await host('sessions')).length, 1);
+  });
+
+  it('revocation closes WebRTC and releases held input', chrome, async (t) => {
+    const { host, page } = await connected(t, { lan: true });
+    assert.equal(await page.evaluate(() => window.dc.readyState), 'open');
+    await holdW(page, host);
+    await host('end');
+    await until('release', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+    await until('closed peer', () => page.evaluate(() => window.peer.connectionState === 'closed'));
+    await until('withdrawn key', async () => (await cover(page)).includes('was used, withdrawn or has expired'));
+    assert.equal((await host('sessions')).length, 0);
+  });
+
+  it('WebRTC cannot sustain a session when only signalling is cut', chrome, async (t) => {
+    const host = await startHost();
+    const line = await slowLine(host.relay, 5);
+    const site = await serve(line.relay);
+    const page = await browser.newPage({ locale: 'en-US' });
+    t.after(async () => {
+      await page.context().close();
+      site.stop();
+      await host.stop();
+    });
+    await page.goto(site.url);
+    await page.evaluate(() => {
+      window.RTCPeerConnection = class extends RTCPeerConnection {
+        constructor(...args) { super(...args); window.peer = this; }
+      };
+    });
+    await acknowledge(page);
+    await connect(page, await host('key', line.port));
+    await until('control', () => page.locator('#stage.controlling').count());
+    assert.equal(await page.evaluate(() => window.peer.connectionState), 'connected');
+    await holdW(page, host);
+    line.stop();
+    await until('release on lost heartbeat', async () =>
+      (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)), 12000);
+    await until('closed peer', () => page.evaluate(() => window.peer.connectionState === 'closed'));
   });
 
   it('one pasted key shows the picture and is kept nowhere', async (t) => {

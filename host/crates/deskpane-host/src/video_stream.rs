@@ -2055,7 +2055,7 @@ impl ActiveVideoStream {
                     g.sent_bytes(Instant::now(), seq, frame.annex_b.len() as u32);
                     g.stats.idrs += u32::from(frame.is_idr);
                     slot.send(crate::webrtc::Sample::Video {
-                        epoch, seq, key: frame.is_idr, data: frame.annex_b,
+                        generation, epoch, seq, key: frame.is_idr, data: frame.annex_b,
                     });
                     continue;
                 }
@@ -2516,6 +2516,9 @@ impl ActiveVideoStream {
 
     pub fn resync(&self, req: &deskpane_protocol::RequestIdr) -> bool {
         let mut g = self.gate.lock().unwrap();
+        if req.reason == "rtc_pli" && req.epoch != Some(g.epoch) {
+            return false;
+        }
         if g.recovery.is_some() {
             if req.epoch == Some(g.epoch) {
                 g.incident(TraceStage::Requested, 0);
@@ -3464,6 +3467,21 @@ mod tests {
             assert_eq!(g.repair.unwrap().plan, repair.frame.recovery);
             assert_eq!(g.repair.unwrap().seq, Some(repair.seq));
         }
+    }
+
+    #[test]
+    fn rtc_pli_repairs_only_the_epoch_that_was_sent() {
+        let mut gate = Gate::new(60);
+        let control = Arc::new(RecoveryControl::default());
+        gate.recovery = Some(control.clone());
+        gate.format = Some(status(0, VideoStreamState::Running, None));
+        let old = crate::webrtc::pli(gate.epoch);
+        gate.invalidate();
+        gate.request_repair(old.epoch, None);
+        assert_eq!(*control.pending.lock().unwrap(), Recovery::Normal);
+        let current = crate::webrtc::pli(gate.epoch);
+        gate.request_repair(current.epoch, None);
+        assert_eq!(*control.pending.lock().unwrap(), Recovery::Compact);
     }
 
     #[test]

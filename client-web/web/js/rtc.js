@@ -13,8 +13,8 @@ export class LanPath {
   #closed = false;
   #pong = 0;
   #firstFrame;
-  #lastTag = 0;
-  #lastFrame = 0;
+  #waitingSince = null;
+  #lastRtp = null;
   #on;
   #picture;
   #sound;
@@ -70,7 +70,7 @@ export class LanPath {
     if (data === 'ready' && !this.active) {
       clearTimeout(this.#timer);
       this.active = true;
-      this.#pong = this.#lastFrame = performance.now();
+      this.#pong = performance.now();
       this.#firstFrame = setTimeout(() => this.#fail('picture'), 5000);
       this.#timer = setInterval(() => this.#tick(), 500);
       this.#tick();
@@ -82,8 +82,10 @@ export class LanPath {
       return;
     }
     const [timestamp, epoch, seq, key] = JSON.parse(data);
-    this.#lastTag = performance.now();
-    this.#tags.set(timestamp, { epoch, seq, key });
+    if (timestamp === this.#lastRtp || this.#tags.has(timestamp)) return;
+    const arrived = performance.now();
+    this.#waitingSince ??= arrived;
+    this.#tags.set(timestamp, { epoch, seq, key, arrived });
     if (this.#tags.size > 180) this.#tags.delete(this.#tags.keys().next().value);
     this.#present();
   }
@@ -97,27 +99,35 @@ export class LanPath {
       video.requestVideoFrameCallback(draw);
       // Do not hold up drawing for a late tag. Only acknowledge the exact
       // timestamp still on the canvas, never an estimate from Host health.
-      this.#picture.drawTrack(video);
+      if (!this.#picture.drawTrack(video)) return;
       this.#drawn = rtpTimestamp;
       this.#present();
     };
     video.requestVideoFrameCallback(draw);
-    video.play().catch(() => this.#fail('picture'));
+    video.play().catch(() => this.#fail('playback'));
   }
 
   #present() {
     const frame = this.#tags.get(this.#drawn);
     if (!frame) return;
-    this.#tags.delete(this.#drawn);
-    this.#lastFrame = performance.now();
+    // Tags arrive in send order on reliable SCTP, including across RTP
+    // wrap. Discard skipped frames, preserving the next pending deadline.
+    for (const ts of this.#tags.keys()) {
+      this.#tags.delete(ts);
+      if (ts === this.#drawn) break;
+    }
+    this.#lastRtp = this.#drawn;
+    this.#waitingSince = this.#tags.values().next().value?.arrived ?? null;
     clearTimeout(this.#firstFrame);
     this.stats.frames++;
-    this.#picture.on.shown(frame);
+    this.#picture.on.shown({ epoch: frame.epoch, seq: frame.seq, key: frame.key });
   }
 
   async #tick() {
     const now = performance.now();
-    if (now - this.#pong > 2200 || this.#lastTag - this.#lastFrame > 3000) return this.#fail('stalled');
+    if (now - this.#pong > 2200) return this.#fail('pong');
+    if (this.stats.frames && this.#waitingSince !== null && now - this.#waitingSince > 3000) return this.#fail('stalled');
+    if (this.#pc.connectionState === 'closed' || this.#dc.readyState !== 'open') return this.#fail('channel');
     if (!this.#write('ping')) return;
     try {
       const reports = await this.#pc.getStats();
@@ -145,7 +155,7 @@ export class LanPath {
       return;
     }
     this.#move();
-    this.#write(text, type === 'input_event' || type === 'release_all_input');
+    this.#write(text, type === 'input_event');
   }
 
   #move() {
@@ -158,6 +168,7 @@ export class LanPath {
   #write(text, input = false) {
     if (this.#closed) return false;
     try {
+      if (this.#dc.readyState !== 'open') throw new Error();
       if (this.#dc.bufferedAmount > 16384) throw new Error();
       this.#dc.send(text);
       if (input) {
@@ -166,7 +177,10 @@ export class LanPath {
       }
       return true;
     } catch {
-      this.#fail('channel');
+      // Do not re-enter the input state machine from send(). Invalidate
+      // the channel now, then clear held input before the next DOM event.
+      this.close();
+      queueMicrotask(() => this.#on.fallback('channel'));
       return false;
     }
   }
@@ -179,7 +193,9 @@ export class LanPath {
   }
 
   close() {
+    if (this.#closed) return;
     this.#closed = true;
+    this.active = false;
     clearTimeout(this.#flush);
     clearTimeout(this.#firstFrame);
     clearInterval(this.#timer);

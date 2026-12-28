@@ -36,19 +36,37 @@ Slide to move the pointer and tap to click. Two fingers scroll, a pinch zooms, a
 - **The Host is verified.** The key contains its public key, and the connection fails if the other side cannot prove that it owns it. The connection is encrypted from the browser to the Host. A relay forwards it without being able to read it.
 - **The browser stores no key.** The page makes up an identity for each session and keeps it and the key in memory only. Neither appears in the address, the log or a request to the web server, and the field is emptied at once. Only settings such as the bandwidth limit stay.
 - Whoever has an unused key can control the computer. Send it only over a way that you trust, and withdraw it if it went astray. Whoever can change the files on the web server could take it as well, so use the page only from an address that you trust.
-- The page can only contact its own origin and the relays that were chosen for the build. A content security policy enforces that.
+- Content security policy limits HTTP and WebSocket requests to the page origin and the configured relays. A WebRTC peer can also send UDP directly to the authenticated Host. Only the encrypted iroh session carries the offer, answer, ICE credentials, Host candidates and DTLS fingerprints.
 
 ## Limits
 
 | | |
 | --- | --- |
-| Path | Always through a relay, never direct, so expect more delay than in the app. The Host chooses the relay. If that is far from both sides, every click takes the long way there and back: with 600 ms the picture follows after about a second. The default relays are shared and can limit the rate. |
+| Path | Signalling and authorization require a relay. On the same private IPv4 subnet the browser also tries WebRTC. If either end lacks support, or UDP is unavailable, the relay carries the desktop. |
 | Keyboard | Physical keys only, in the US arrangement. For Chinese and other input methods, use the one on the Host. Outside full screen the browser keeps shortcuts such as Ctrl+W. In full screen, Chrome and Edge pass them on. |
 | Not included | Clipboard, files, terminal, gamepad, relative mouse movement for games, and virtual displays |
 | Tabs | One at a time. A second tab offers to take over. |
 | Background | A hidden page stops the picture and releases all keys. It continues when it is shown again. |
 | iPhone | Safari has no full screen for pages. The button hides the bar. Add the page to the Home Screen for more room. |
 | Sound | Needs Safari 26, Chrome, Edge or Firefox. Older browsers show the picture without sound. On a slow connection parts of the sound are left out rather than played late. |
+
+## LAN sessions
+
+The Host offers UDP candidates on physical Ethernet and Wi-Fi adapters. It uses [ICE Lite](https://www.rfc-editor.org/rfc/rfc8445.html#section-2.5) and learns the browser endpoint from authenticated inbound checks. This works without resolving [browser mDNS names](https://www.ietf.org/archive/id/draft-ietf-mmusic-mdns-ice-candidates-02.html). There is no public STUN server, TURN or Internet traversal. Windows installation includes a Private-profile UDP rule for the installed Host program. An [explicit block takes precedence](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/rules). Keep local policy intact and use the relay where necessary.
+
+The existing encoders supply H.264 and Opus to native WebRTC tracks. One reliable ordered DataChannel (`deskpane-v1`) carries input, frame tags, presentation feedback and liveness checks. Adjacent absolute pointer moves coalesce for up to 4 ms and flush before other events. Backpressure over 16 KiB triggers fallback. A late tag never delays drawing. Only a tag matching the RTP timestamp still displayed can acknowledge that frame.
+
+- The browser allows 3.5 seconds from starting negotiation to channel readiness (`timeout`), then 5 seconds for the first matched picture (`picture`). Once displaying, it allows 3 seconds for a pending update (`stalled`). An unchanged screen needs no new picture. Missing pongs for over 2.2 seconds also trigger fallback (`pong`).
+- The Host independently abandons an unready peer after 8 seconds and expires it 3 seconds after the last ping. Losing just WebRTC releases held input and starts relay streams in the existing session. Input resumes on a new picture. Events are never replayed.
+- Losing iroh ends the direct peer even if media still flows. The same page may reconnect under the existing temporary session rules after network loss. Explicit withdrawal or ending the visit closes the session and prevents return.
+
+### Checking the selected path
+
+In session details, **WebRTC · LAN** requires a successful selected UDP pair to a Host candidate, received video bytes and an actual matched canvas presentation. Compare the audio and video bytes with `inbound-rtp` in `RTCPeerConnection.getStats()`. The `transport.selectedCandidatePairId` links to the nominated pair. **Input queued** counts only input events accepted by the browser channel. DataChannel totals also include heartbeats and feedback.
+
+At info level, filter Host logs to `deskpane_host::webrtc`. Match the random session ID across progress and closing reports. Each socket has an index, adapter type, inbound STUN Binding request count, on-subnet count and successful UDP reply count. Requests alone do not prove authentication. ICE state and pair selection, channel readiness, media submitted, sampled outgoing RTP payload bytes, received presentations and input counts are separate measures. Pair and byte samples may be absent on very short sessions. Compare `input_received` (parsed events) with `input_applied` (successful desktop input calls). Only collect aggregate fields. Never save raw descriptions, candidate addresses, keys, input or media.
+
+For a relay comparison use the same ZIP in a new Playwright context with `await context.addInitScript(() => { window.RTCPeerConnection = undefined; });` before navigation and a fresh Session Key. Check the relay label, picture, sound and input with the same workload. The automated tests use a simulated desktop and loopback sockets. They cannot establish physical LAN reachability or Windows hardware encoder performance.
 
 ## Build
 
@@ -58,7 +76,7 @@ You need the Rust version in [`client-web/rust-toolchain.toml`](../client-web/ru
 scripts/package-web.sh
 ```
 
-This writes `dist/DeskPane-Web`, a ZIP and its SHA-256. The page may contact only the default relays. If a Host has its own relay in `iroh.json`, name it:
+This writes `dist/DeskPane-Web`, a ZIP and its SHA-256. The build includes the default signalling relays. If a Host has its own relay in `iroh.json`, name it:
 
 ```bash
 scripts/package-web.sh --relay https://relay.example.org
@@ -94,4 +112,4 @@ WEB_BROWSER=webkit npm run browser              # chrome, webkit or firefox
 | `client-web/bindgen` | Generates the JavaScript part of the WebAssembly module, with the version fixed in `Cargo.lock` |
 | `client-web/test-host` | The Host for the browser tests |
 
-`web/js/transport.js` is the only module that knows how bytes reach a Host. A direct WebRTC path can later provide the same small interface. The rest of the page stays as it is.
+`web/js/transport.js` owns the iroh link. `web/js/rtc.js` owns the optional WebRTC peer. `web/js/desktop.js` selects one path per event and manages fallback.

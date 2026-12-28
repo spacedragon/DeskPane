@@ -9,11 +9,11 @@ mod interfaces;
 pub use interfaces::lan_address;
 
 /// Private IPv4 interfaces and masks for host-only WebRTC candidates.
-pub fn rtc_networks() -> Vec<netdev::ipnet::Ipv4Net> {
+pub fn rtc_networks() -> Vec<(netdev::ipnet::Ipv4Net, &'static str)> {
     if loopback_only() {
-        return vec![netdev::ipnet::Ipv4Net::new(std::net::Ipv4Addr::LOCALHOST, 32).unwrap()];
+        return vec![(netdev::ipnet::Ipv4Net::new(std::net::Ipv4Addr::LOCALHOST, 32).unwrap(), "loopback")];
     }
-    interfaces::networks().map(|(net, _)| net).collect()
+    interfaces::physical_networks().map(|(net, _, kind)| (net, kind)).collect()
 }
 mod lan;
 use bytes::{BufMut, BytesMut};

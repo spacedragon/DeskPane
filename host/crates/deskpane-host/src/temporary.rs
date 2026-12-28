@@ -235,6 +235,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_guest_never_shares_an_identity_with_a_pairing() {
+        let host = host();
+        let secret = host.runtime.offer_session().await.unwrap();
+        let hello = host.redeem("iroh:a", &secret).await.unwrap();
+        host.runtime.adopt_for_test(|state| {
+            let mut device = state.temporary[0].clone();
+            device.auth_token = "different".into();
+            device.terminal_enabled = true;
+            device.file_transfer_enabled = true;
+            state.paired_clients.push(device);
+        }).await;
+        let mut state = host.runtime.state.lock().await;
+        assert!(state.temporary.is_empty());
+        assert!(paired(&mut state, &hello).is_none());
+        drop(state);
+        let next = host.runtime.offer_session().await.unwrap();
+        assert_eq!(host.redeem("iroh:a", &next).await.unwrap_err(), INVALID);
+        assert!(host.redeem("iroh:b", &next).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn only_one_of_many_browsers_at_once_gets_in() {
         let host = Arc::new(host());
         let secret = host.runtime.offer_session().await.unwrap();

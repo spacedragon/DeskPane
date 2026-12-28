@@ -1,6 +1,5 @@
-// The only module that knows how bytes reach a Host. `desktop.js` needs an
-// object with `welcome`, `route`, `send`, `listen`, `rtt` and `close`. A direct
-// WebRTC path can provide the same one from the same session key.
+// Authenticated iroh connection for the entire visit. Desktop also uses
+// this connection to signal a LAN peer and to resume media on fallback.
 import init, { check_key, Client, host_message } from './wasm/deskpane_web.js';
 
 export const load = () => init({ module_or_path: new URL('./wasm/deskpane_web_bg.wasm', import.meta.url) });
