@@ -144,6 +144,7 @@ impl Directory {
                 .unwrap_or_default();
             let marker = rt.store.dir().join(DISABLED);
             let mut reenabled = tokio::fs::try_exists(&marker).await.unwrap_or(false);
+            let mut marker_present = reenabled;
             let mut pending = None;
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -160,7 +161,12 @@ impl Directory {
                     result = &mut rx => result.ok(),
                 };
                 let relay = endpoint.addr().relay_urls().next().map(ToString::to_string);
-                let observed = reporter.observe(now(), relay.as_deref(), reenabled);
+                // The isolated test relay speaks HTTP. The directory only
+                // accepts HTTPS records. Keep the actual port and key.
+                #[cfg(test)]
+                let relay = relay.map(|r| r.replacen("http://127.0.0.1:", "https://127.0.0.1:", 1));
+                let observed =
+                    reporter.observe(now(), relay.as_deref(), std::mem::take(&mut reenabled));
                 if observed == Update::ChangeFailed {
                     finish_change(&mut pending, observed);
                     let _ = save(&path, &reporter).await;
@@ -199,9 +205,9 @@ impl Directory {
                 let update = reporter.complete(now(), report, reply);
                 if !save(&path, &reporter).await {
                     tracing::warn!("Could not save directory status");
-                } else if reenabled && accepted {
+                } else if marker_present && accepted {
                     let _ = tokio::fs::remove_file(&marker).await;
-                    reenabled = false;
+                    marker_present = false;
                 }
                 let number = (!reporter.stale()).then(|| reporter.number()).flatten();
                 rt.codes().number = number;

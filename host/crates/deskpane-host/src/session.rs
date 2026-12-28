@@ -1446,12 +1446,19 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
             let transport = iroh_conn.clone();
+            let lost = async {
+                match &transport {
+                    Some(conn) => { conn.closed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             // Drop the whole session future, even during a blocked write. The
             // slot guard releases held input and stops both media streams.
             tokio::select! {
                 biased;
+                _ = lost, if !independent_session => (),
                 _ = stop.changed(), if !independent_session => {
-                    if let Some(c) = transport {
+                    if let Some(c) = &transport {
                         let taken = runtime.codes().host
                             .guest(*c.remote_id().as_bytes()).is_some_and(|g| g.taken_over());
                         if taken { c.close(0u32.into(), b"taken_over"); }
@@ -1657,7 +1664,13 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     let full = runtime.slots_reserved(&current, &client_id);
     let valid = || match &method {
         Pairing::Code(_) => true,
-        Pairing::Nearby(_, check) => runtime.service_gate.as_ref().is_none_or(|g| *g.borrow()) && check(),
+        Pairing::Nearby(_, check) => {
+            let idle = {
+                let codes = runtime.codes();
+                codes.live.is_none() && !codes.legacy_guest && codes.reservation.is_none()
+            };
+            idle && runtime.service_gate.as_ref().is_none_or(|g| *g.borrow()) && check()
+        }
     };
     let retry = || runtime.retry_nearby(&client_id);
     let reason = match &method {

@@ -404,6 +404,9 @@ impl HostStore {
             let (resume, wait) = std::sync::mpsc::channel();
             let _ = started.send(resume);
             let _ = wait.recv_timeout(Duration::from_secs(15));
+            if self.fail_write.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::other("injected flush failure").into());
+            }
         }
         tmp.as_file().sync_all()?;
         // A withdrawal or a cancelled request can arrive during the flush.

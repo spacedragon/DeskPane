@@ -233,35 +233,40 @@ async fn quic_retry_and_takeover() {
 #[tokio::test]
 async fn quic_failed_save_and_pending_revoke() {
     timeout(Duration::from_secs(40), async {
-        let f = Fixture::new().await;
-        let ep = endpoint().await;
-        let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
-        f.rt.store.fail_next_write();
-        let (_, error) = f.exchange(&ep, &code, None, Some(f.pass())).await;
-        assert!(matches!(
-            error,
-            Message::CodeError {
-                reason: Reason::Refused
-            }
-        ));
-        let started = f.rt.store.stall_next_save();
-        let save = f.exchange(&ep, &code, None, Some(f.pass()));
-        let revoke = async {
-            let release = started.await.unwrap();
-            assert_eq!(
-                f.rt.revoke_code().await,
-                deskpane_host_core::Revocation::Pending
-            );
-            release.send(()).unwrap();
-        };
-        let ((_, error), _) = tokio::join!(save, revoke);
-        assert!(matches!(
-            error,
-            Message::CodeError {
-                reason: Reason::Refused
-            }
-        ));
-        assert!(f.rt.store.load_state().unwrap().paired_clients.is_empty());
+        for fail in [false, true] {
+            let f = Fixture::new().await;
+            let ep = endpoint().await;
+            let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+            f.rt.store.fail_next_write();
+            let (_, error) = f.exchange(&ep, &code, None, Some(f.pass())).await;
+            assert!(matches!(
+                error,
+                Message::CodeError {
+                    reason: Reason::Refused
+                }
+            ));
+            let started = f.rt.store.stall_next_save();
+            let save = f.exchange(&ep, &code, None, Some(f.pass()));
+            let revoke = async {
+                let release = started.await.unwrap();
+                assert_eq!(
+                    f.rt.revoke_code().await,
+                    deskpane_host_core::Revocation::Pending
+                );
+                if fail {
+                    f.rt.store.fail_next_write();
+                }
+                release.send(()).unwrap();
+            };
+            let ((_, error), _) = tokio::join!(save, revoke);
+            assert!(matches!(
+                error,
+                Message::CodeError {
+                    reason: Reason::Refused
+                }
+            ));
+            assert!(f.rt.store.load_state().unwrap().paired_clients.is_empty());
+        }
     })
     .await
     .unwrap()
@@ -281,6 +286,9 @@ async fn local_directory_and_number_retry() {
             .parse::<deskpane_iroh::RelayUrl>()
             .unwrap()
     });
+    if let Some(url) = relay.clone() {
+        background_directory(port, url).await;
+    }
     let f = Fixture::with_relay(relay.clone()).await;
     let secret = deskpane_iroh::load_secret(&f.rt.store.dir().join("host_iroh.key")).unwrap();
     let path = f.rt.store.dir().join("snapshot.json");
@@ -435,34 +443,50 @@ async fn quic_two_clients_and_code_replacement() {
 #[tokio::test]
 async fn quic_guest_arrives_during_save() {
     timeout(Duration::from_secs(25), async {
-        let f = Fixture::new().await;
-        let guest = endpoint().await;
-        let device = endpoint().await;
-        let temporary = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
-        let (_, response) = f.exchange(&guest, &temporary, None, Some(f.pass())).await;
-        let visitor = token(response);
-        let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
-        let started = f.rt.store.stall_next_save();
-        let save = f.exchange(&device, &code, None, Some(f.pass()));
-        let arrive = async {
-            let release = started.await.unwrap();
-            let (connection, response) = timeout(
-                Duration::from_secs(5),
-                f.desktop(&guest, &visitor, false, false),
-            )
-            .await
-            .unwrap();
-            assert!(matches!(response, MessageBody::Welcome(_)));
-            assert_eq!(f.rt.pairing_codes.lock().unwrap().host.attempts(), None);
-            release.send(()).unwrap();
-            connection
-        };
-        let ((_, result), _connection) = tokio::join!(save, arrive);
-        let saved = token(result);
-        let reopened = f.rt.store.load_state().unwrap();
-        assert_eq!(reopened.paired_clients.len(), 1);
-        assert!(reopened.paired_clients[0].auth_token == saved);
-        assert!(reopened.temporary.is_empty());
+        for fail in [false, true] {
+            let f = Fixture::new().await;
+            let guest = endpoint().await;
+            let device = endpoint().await;
+            let temporary = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+            let (_, response) = f.exchange(&guest, &temporary, None, Some(f.pass())).await;
+            let visitor = token(response);
+            let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+            let started = f.rt.store.stall_next_save();
+            let save = f.exchange(&device, &code, None, Some(f.pass()));
+            let arrive = async {
+                let release = started.await.unwrap();
+                let (connection, response) = timeout(
+                    Duration::from_secs(5),
+                    f.desktop(&guest, &visitor, false, false),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(response, MessageBody::Welcome(_)));
+                assert_eq!(f.rt.pairing_codes.lock().unwrap().host.attempts(), None);
+                if fail {
+                    f.rt.store.fail_next_write();
+                }
+                release.send(()).unwrap();
+                connection
+            };
+            let ((_, result), _connection) = tokio::join!(save, arrive);
+            if fail {
+                assert!(matches!(
+                    result,
+                    Message::CodeError {
+                        reason: Reason::Refused
+                    }
+                ));
+                assert!(f.rt.codes().host.attempts().is_none());
+                assert!(f.rt.store.read_current().unwrap().paired_clients.is_empty());
+                continue;
+            }
+            let saved = token(result);
+            let reopened = f.rt.store.load_state().unwrap();
+            assert_eq!(reopened.paired_clients.len(), 1);
+            assert!(reopened.paired_clients[0].auth_token == saved);
+            assert!(reopened.temporary.is_empty());
+        }
     })
     .await
     .unwrap()
@@ -1112,4 +1136,169 @@ async fn quic_restart_forgets_visits() {
         f.desktop(&owner, &saved, false, false).await.1,
         MessageBody::Welcome(_)
     ));
+}
+
+// Start disabled, restart against the test service and exercise the actual
+// reporter task, CLI change path and lookup response before connecting.
+async fn background_directory(port: u16, relay: deskpane_iroh::RelayUrl) {
+    assert!(deskpane_iroh::loopback_only());
+    let base = format!("http://127.0.0.1:{port}");
+    let mut f = Fixture::new().await;
+    let marker = f.rt.store.dir().join(crate::directory::DISABLED);
+    assert!(marker.exists());
+    drop(f._server);
+    std::fs::write(
+        f.rt.store.dir().join("iroh.json"),
+        serde_json::json!({
+            "relay_url":relay.to_string(),"directory_url":base
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f._server = IrohServer::start_with_options(f.rt.clone(), 0, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let number = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(n) = f.rt.codes().number {
+                break n;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!marker.exists());
+    let client = crate::directory::client().unwrap();
+    let lookup = format!("{base}/v1/numbers/{}", number.digits());
+    let data = client
+        .get(&lookup)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    let bytes = BASE64.decode(record["record"].as_str().unwrap()).unwrap();
+    let (signed, sig) = bytes.split_at(bytes.len() - 64);
+    assert_eq!(&signed[..23], b"deskpane-directory-v1\x00\x01");
+    let id = EndpointId::from_bytes(signed[23..55].try_into().unwrap()).unwrap();
+    id.verify(
+        signed,
+        &deskpane_iroh::iroh::Signature::from_bytes(sig.try_into().unwrap()),
+    )
+    .unwrap();
+    let url = std::str::from_utf8(&signed[65..])
+        .unwrap()
+        .replacen("https://", "http://", 1);
+    assert_eq!(url, relay.to_string());
+    f.addr = EndpointAddr::new(id).with_relay_url(url.parse().unwrap());
+    let ep = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .relay_mode(RelayMode::custom([relay]))
+        .bind()
+        .await
+        .unwrap();
+    let (attempt, grant) = f
+        .exchange(
+            &ep,
+            &code,
+            None,
+            Some(Entry::Number(number.digits().into())),
+        )
+        .await;
+    let saved = token(grant);
+    assert!(f._server.change_number().await.starts_with("New number "));
+    assert_ne!(f.rt.codes().number, Some(number));
+    assert_eq!(client.get(lookup).send().await.unwrap().status(), 404);
+    assert!(
+        token(
+            f.exchange(&ep, &code, Some((attempt, Purpose::Temporary)), None)
+                .await
+                .1
+        ) == saved
+    );
+}
+
+#[tokio::test]
+async fn quic_cancelled_takeovers_release_only_after_cleanup() {
+    for cause in ["disconnect", "remove", "disable", "expire"] {
+        let f = Fixture::new().await;
+        let guest = endpoint().await;
+        let owner = endpoint().await;
+        let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+        let saved = token(f.exchange(&owner, &code, None, Some(f.pass())).await.1);
+        let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+        let visitor = token(f.exchange(&guest, &code, None, Some(f.pass())).await.1);
+        let (_first, response) = f.desktop(&guest, &visitor, false, false).await;
+        assert!(matches!(response, MessageBody::Welcome(_)));
+        let old = f.rt.codes().live.as_ref().unwrap().0;
+        let (release, wait) = tokio::sync::oneshot::channel();
+        f.rt.codes().cleanup = Some(wait);
+        {
+            let takeover = f.desktop(&owner, &saved, true, false);
+            tokio::pin!(takeover);
+            assert!(timeout(Duration::from_millis(200), &mut takeover)
+                .await
+                .is_err());
+            assert!(f.rt.codes().reservation.is_some());
+            assert!(matches!(
+                f.desktop(&guest, &visitor, false, false).await.1,
+                MessageBody::Error(_)
+            ));
+            assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
+            match cause {
+                "remove" => {
+                    assert!(f
+                        .rt
+                        .revoke_client(&deskpane_iroh::device_id(owner.id()))
+                        .await
+                        .unwrap());
+                }
+                "disable" => f.rt.set_control_enabled(false).await.unwrap(),
+                "expire" => {}
+                _ => owner.close().await,
+            }
+            if cause != "disconnect" {
+                let (_, response) = timeout(Duration::from_secs(6), &mut takeover)
+                    .await
+                    .unwrap();
+                assert!(matches!(response, MessageBody::Error(_)));
+            }
+        }
+        timeout(Duration::from_secs(2), async {
+            while f.rt.codes().reservation.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(f.rt.codes().host.guest_open());
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while f.rt.codes().live.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if cause == "disable" {
+            f.rt.set_control_enabled(true).await.unwrap();
+        }
+        let (_conn, result) = f.desktop(&guest, &visitor, false, false).await;
+        if cause == "disable" {
+            assert!(matches!(result, MessageBody::Error(_)));
+        } else {
+            assert!(matches!(result, MessageBody::Welcome(_)));
+            let mut codes = f.rt.codes();
+            let live = codes.live.as_ref().unwrap().0;
+            codes.host.closed(now(), old);
+            assert!(codes.host.accepts_input(live));
+        }
+    }
 }

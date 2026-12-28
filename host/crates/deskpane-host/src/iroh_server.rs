@@ -240,6 +240,8 @@ impl IrohServer {
                 false
             }
         };
+        #[cfg(test)]
+        let use_relay = use_relay || (deskpane_iroh::loopback_only() && config.directory_url.starts_with("http://127.0.0.1:"));
         let directory = use_relay.then(|| crate::directory::Directory::start(
             runtime.clone(), endpoint.clone(), secret, config.directory_url,
         )).flatten();
