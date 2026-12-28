@@ -22,6 +22,14 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
   });
   const find = (entry) => pairs.confirmed.find((v) => v.id === entry.id);
 
+  function label({ host, name }) {
+    const peers = pairs.confirmed.filter((entry) => entry.name === name);
+    if (peers.length < 2) return name;
+    const prefix = host.slice(0, 4);
+    const matches = peers.map((entry) => entry.host).filter((id) => id.startsWith(prefix)).sort();
+    return name + ' · ' + prefix + (matches.length > 1 ? '-' + (matches.indexOf(host) + 1) : '');
+  }
+
   let menu;
   function dismiss() {
     if (!menu) return;
@@ -45,7 +53,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
     $('hosts').hidden = !entries.length && !notice;
     if (remembered && !find(remembered)) remembered = null;
     $('saved-notice').hidden = !remembered;
-    $('saved-text').textContent = remembered ? t('remembered', { name: remembered.name }) : '';
+    $('saved-text').textContent = remembered ? t('remembered', { name: label(remembered) }) : '';
     $('hosts-title').hidden = !entries.length;
     $('host-status').textContent = notice ? t(known('e_' + notice) ? 'e_' + notice : 'e_connection_lost') : '';
     const labels = JSON.stringify([entries.map(({ id, name }) => [id, name]), t('connect')]);
@@ -55,7 +63,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
       $('host-list').replaceChildren(...entries.map((entry) => {
         const row = document.createElement('div');
         const name = document.createElement('bdi');
-        name.textContent = entry.name;
+        name.textContent = label(entry);
         const connect = document.createElement('button');
         connect.className = 'primary';
         connect.textContent = t('connect');
@@ -68,7 +76,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
         const group = document.createElement('div');
         const button = document.createElement('button');
         button.textContent = '…';
-        button.setAttribute('aria-label', t('host_more', { name: entry.name }));
+        button.setAttribute('aria-label', t('host_more', { name: label(entry) }));
         button.setAttribute('aria-expanded', 'false');
         button.onclick = () => {
           const open = remove.hidden;
@@ -92,7 +100,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
       $('host-question').textContent = t({
         move: 'move_question', unpair: 'unpair_question', take_over: 'take_over_question',
       }[prompt.action], {
-        name: prompt.entry.name, guest: prompt.guest || t('visitor'),
+        name: label(prompt.entry), guest: prompt.guest || t('visitor'),
       });
       $('host-confirm').textContent = t(prompt.action);
     }
@@ -160,7 +168,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
           session.takeOver = false;
           remembered = null;
           if (first || error) {
-            $('remembered-text').textContent = error ? t('e_pair_storage') : t('remembered', { name: entry.name });
+            $('remembered-text').textContent = error ? t('e_pair_storage') : t('remembered', { name: label(entry) });
             $('remembered').hidden = false;
             first = false;
           }

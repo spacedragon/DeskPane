@@ -426,6 +426,11 @@ test('a real occupied desktop stops automatic recovery after twelve seconds and 
     window.retry();
   });
   await page.waitForFunction(() => window.retries.length === 4);
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+  });
+  assert.equal(await page.evaluate(() => window.retries.length), 4);
   await page.evaluate(() => { window.now = window.due; window.deadline(); });
   await page.locator('#reason').filter({ hasText: /Another device/ }).waitFor();
   const { elapsed, attempts } = await page.evaluate(() => ({
@@ -568,6 +573,119 @@ test('a reload that times out waiting for its lock keeps the visit without openi
   await live(page);
 });
 
+test('a saved replacement removes a locked confirmation without using its identity', async (t) => {
+  const { page, host, context, site } = await setup(t);
+  await enter(page, await host('code'));
+  await live(page);
+  const [first] = await records(page);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  const other = await context.newPage();
+  await other.goto(site.url);
+  await home(other);
+  await other.evaluate(async () => {
+    const { held } = await navigator.locks.query();
+    const { name } = held.find((lock) => lock.name.startsWith('deskpane-visit-'));
+    navigator.locks.request(name, () => new Promise(() => {}));
+  });
+  await page.bringToFront();
+  await page.reload();
+  await problem(page, /previous page is still closing/);
+  await page.evaluate(async (key) => {
+    const { Client } = await import(new URL('./wasm/deskpane_web.js', document.querySelector('script[src$="main.js"]').src));
+    Client.prototype.end_visit = () => { window.ended = true; };
+    const save = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key && JSON.parse(value)[0].token) {
+        Storage.prototype.setItem = save;
+        throw Error();
+      }
+      return save.call(this, name, value);
+    };
+  }, storage);
+  const code = await host('code');
+  await enter(page, code);
+  await problem(page, /Allow site storage/);
+  const [pending, retained] = await records(page);
+  assert.ok(pending.pending && retained.id === first.id);
+  await page.click('#recover');
+  await page.fill('#code', code);
+  await page.click('#submit');
+  await live(page);
+  assert.ok(!await page.evaluate(() => window.ended));
+  assert.equal((await records(page)).length, 1);
+  await other.close();
+  await page.reload();
+  await live(page);
+  const entries = await records(page);
+  assert.ok(entries.length === 1 && entries[0].id === pending.id);
+});
+
+for (const retry of [false, true]) {
+  test('a failed visit write at ' + (retry ? 'reconnect' : 'first Welcome') + ' restores the form', async (t) => {
+    const { page, host } = await setup(t);
+    await page.evaluate(async ({ key, retry }) => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      RelayTransport.prototype.open = async function (options) {
+        const link = await open.call(this, options);
+        if (retry === options.automatic) {
+          RelayTransport.prototype.open = open;
+          const save = Storage.prototype.setItem;
+          Storage.prototype.setItem = function (name, value) {
+            if (name === key) { Storage.prototype.setItem = save; throw Error(); }
+            return save.call(this, name, value);
+          };
+        }
+        const { listen } = link;
+        link.listen = (on) => { window.drop = () => on.closed(false); return listen(on); };
+        return link;
+      };
+    }, { key: storage, retry });
+    await enter(page, await host('code'));
+    if (retry) {
+      await live(page);
+      await page.evaluate(() => window.drop());
+    }
+    await problem(page, /Allow site storage/);
+    await until('link closed after write failure', async () => !await host('active'));
+    assert.ok(await page.locator('#submit').isEnabled());
+    await page.click('#resume');
+    await live(page);
+  });
+}
+
+for (const stage of ['lookup', 'exchange']) {
+  test('a new link supersedes a pending ' + stage + ' without losing its form', async (t) => {
+    const { page, host } = await setup(t);
+    await page.evaluate(async (stage) => {
+      const url = (path) => new URL(path, document.querySelector('script[src$="main.js"]').src);
+      const { Directory } = await import(url('./directory.js'));
+      const { Client, short_number } = await import(url('./wasm/deskpane_web.js'));
+      const type = stage === 'lookup' ? Directory : Client;
+      const original = type.prototype[stage];
+      type.prototype[stage] = async function (...args) {
+        const result = await original.apply(this, args);
+        await new Promise((go) => { window.complete = go; });
+        return result;
+      };
+      for (let i = 0; i < 10; i++) {
+        try { window.otherNumber = short_number('48291306' + i); break; } catch {}
+      }
+    }, stage);
+    await enter(page, await host('code'));
+    await page.waitForFunction(() => !!window.complete);
+    await page.evaluate(() => { location.hash = 'id=' + window.otherNumber + '&key=ABCDEF'; });
+    await page.waitForFunction(() => !location.hash && document.getElementById('code').value);
+    await page.evaluate(() => window.complete());
+    await page.waitForFunction(() => !document.getElementById('submit').disabled);
+    assert.ok(await page.evaluate(() => document.getElementById('number').value.replaceAll(' ', '') === window.otherNumber
+      && document.getElementById('code').value.replace('-', '') === 'ABCDEF'));
+    assert.equal((await records(page)).length, stage === 'lookup' ? 0 : 1);
+    assert.ok(!await host('active'));
+  });
+}
+
 test('the verified purpose reaches storage and an asynchronous failure stops the final proof', async (t) => {
   const { page, host } = await setup(t);
   await page.evaluate(async () => {
@@ -614,6 +732,10 @@ test('a hidden tab resumes after skipping a busy retry and gets a new gap after 
     };
     window.welcomes = 0;
     RelayTransport.prototype.open = async function (options) {
+      if (window.skipped) {
+        window.resumes++;
+        if (window.resumes === 1) await new Promise((go) => { window.continueHello = go; });
+      }
       if (window.refuseOnce) {
         window.refuseOnce = false;
         window.hide(true);
@@ -635,8 +757,15 @@ test('a hidden tab resumes after skipping a busy retry and gets a new gap after 
   await page.evaluate(() => { window.refuseOnce = true; window.cut(); });
   await page.waitForFunction(() => window.skipped);
   await until('old connection released', async () => !await host('active'));
-  await page.evaluate(() => window.hide(false));
+  await page.evaluate(() => { window.resumes = 0; window.hide(false); });
+  await page.waitForFunction(() => !!window.continueHello);
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    window.continueHello();
+  });
   await page.waitForFunction(() => window.welcomes === 2);
+  assert.equal(await page.evaluate(() => window.resumes), 1);
   await page.locator('#cover').waitFor({ state: 'hidden' });
 
   // The next successful Hello is in the background and has no first frame.
@@ -835,6 +964,21 @@ for (const fault of ['finish', 'result']) {
       await problem(page, /previous code/);
       assert.deepEqual(await host('fixture'), [0, 0]);
     }
+    if (accepted.length) {
+      await page.evaluate(() => {
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function () {
+          IDBObjectStore.prototype.put = put;
+          throw Error();
+        };
+      });
+      await page.fill('#code', code);
+      await page.click('#submit');
+      await problem(page, /Browser pairing storage/);
+      assert.doesNotMatch(await page.locator('#problem').textContent(), /not used|unused/i);
+      const [retained] = await vault(page);
+      assert.ok(retained.pending && retained.secret === pending.secret && retained.attempt === pending.attempt);
+    }
     await page.fill('#code', code);
     await page.click('#submit');
     if (!accepted.length) {
@@ -993,6 +1137,70 @@ test('paired browser keeps authorization failures and refuses credentials after 
   assert.equal((await savedBrowsers(host)).length, 1);
 });
 
+test('paired browser keeps a pending route refresh across consecutive wake events', async (t) => {
+  const { page, host, lookups } = await setup(t);
+  await pair(page, host);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  const [original] = await vault(page);
+  await page.evaluate(async () => {
+    const url = (name) => new URL(name, document.querySelector('script[src$="main.js"]').src);
+    const { Pairings } = await import(url('./pairings.js'));
+    const { RelayTransport } = await import(url('./transport.js'));
+    const { Directory } = await import(url('./directory.js'));
+    const { Client } = await import(url('./wasm/deskpane_web.js'));
+    const { retryClock } = await import(url('./reconnect.js'));
+    const pairs = new Pairings(() => {});
+    await pairs.restore();
+    const [entry] = pairs.confirmed;
+    await pairs.update(entry, { relay: 'https://127.0.0.1:1/' });
+    // The initial session works. Its saved relay then goes offline.
+    const visit = Client.visit;
+    Client.visit = (host, _, ...rest) => {
+      Client.visit = visit;
+      return visit(host, entry.relay, ...rest);
+    };
+    const lookup = Directory.prototype.lookupHost;
+    Directory.prototype.lookupHost = async function (...args) {
+      const route = await lookup.apply(this, args);
+      await new Promise((go) => { window.finishLookup = go; });
+      return route;
+    };
+    const schedule = retryClock.schedule;
+    window.deadlines = 0;
+    retryClock.schedule = (fn, ms) => {
+      if (ms === 12000) window.deadlines++;
+      return schedule(fn, ms);
+    };
+    window.dials = [];
+    const { open } = RelayTransport.prototype;
+    RelayTransport.prototype.open = async function (options) {
+      window.dials.push([options.automatic, !!options.takeOver]);
+      if (window.dials.length === 2) throw { kind: 'host', code: 'session_busy' };
+      if (window.dials.length === 3) throw { kind: 'client', code: 'host_unreachable' };
+      const link = await open.call(this, options);
+      const { listen } = link;
+      link.listen = (on) => { window.drop = () => on.closed(false); return listen(on); };
+      return link;
+    };
+  });
+  await page.click(savedConnect);
+  await live(page);
+  await page.evaluate(() => window.drop());
+  await page.waitForFunction(() => !!window.finishLookup);
+  await until('old connection released', async () => !await host('active'));
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    window.finishLookup();
+  });
+  await until('refreshed relay saved', async () => (await vault(page))[0].relay === original.relay);
+  await live(page);
+  assert.deepEqual(await page.evaluate(() => window.dials), [[false, false], [true, false], [true, false], [true, false]]);
+  assert.equal(await page.evaluate(() => window.deadlines), 1);
+  assert.equal(lookups.filter(({ path }) => path.startsWith('/v1/keys/')).length, 1);
+});
+
 test('paired browser refreshes a stale relay through the local directory once per five minutes', async (t) => {
   const { page, host, lookups } = await setup(t);
   await pair(page, host);
@@ -1090,9 +1298,31 @@ test('paired browser can use two Hosts in different tabs with separate identitie
   assert.ok(first.host !== latest.host && first.secret !== latest.secret && first.id !== latest.id);
   const other = await context.newPage();
   await other.goto(site.url);
-  await other.locator(savedConnect).nth(1).click();
+  const names = other.locator('#host-list bdi');
+  await names.nth(1).waitFor();
+  const [secondName, firstName] = await names.allTextContents();
+  assert.notEqual(firstName, secondName);
+  assert.ok([firstName, secondName].every((label) => /^Test Host · [0-9a-f]{4}(-[12])?$/.test(label)));
+  const row = (label) => other.locator('#host-list > div').filter({ has: other.getByText(label, { exact: true }) });
+  await row(firstName).locator('.primary').click();
   await live(other);
   assert.ok(await host('active') && await second('active'));
+  await other.click('#leave');
+  await until('first desktop free again', async () => !await host('active'));
+  route(await host('record'));
+  await pair(other, host);
+  await other.click('#leave');
+  await until('reordered hosts', async () => (await names.first().textContent()) === firstName);
+  assert.deepEqual(await names.allTextContents(), [firstName, secondName]);
+  await row(secondName).locator('[aria-expanded]').click();
+  await row(secondName).locator('.unpair').click();
+  assert.ok((await other.locator('#host-question').textContent()).includes(secondName));
+  await other.click('#host-confirm');
+  await hostStatus(other, /and the Host/);
+  assert.deepEqual(await names.allTextContents(), ['Test Host']);
+  assert.ok((await vault(other))[0].host === first.host);
+  assert.equal((await savedBrowsers(second)).length, 0);
+  assert.equal((await savedBrowsers(host)).length, 1);
 });
 
 test('paired browser reports a saved Host even when first access is denied and clears it before notifying', async (t) => {
