@@ -340,7 +340,7 @@ Both checks happen on the client and use one answer of the Host. They do not giv
 
 The Host accepts `device` only for the long-term purpose.
 
-**New attempt or retry.** Every attempt has an identifier, `attempt`: 16 random bytes that the client draws for each newly entered code. The client stores it before KE3, and the Host keeps it with the result. `retry` is a Boolean. With `retry: true`, `attempt` is the identifier of the earlier attempt. So neither side has to guess from the Host, the code or the key which request is meant:
+**New attempt or retry.** Every attempt has an identifier, `attempt`: 16 random bytes that the client draws for each newly entered code. The client stores it before KE3, and the Host keeps it with the result. `retry` is a Boolean. With `retry: true`, `attempt` is the identifier of the earlier attempt. So neither side has to guess from the Host, the code or the key which request is meant. The table describes QUIC, where the key is proven before the first message. Over TLS it is proven only with KE3, so the checks have another order (section 7.3).
 
 | | New attempt, `retry: false` | Retry, `retry: true` |
 | --- | --- | --- |
@@ -353,7 +353,7 @@ The Host accepts `device` only for the long-term purpose.
 | Otherwise | A key that is already a guest or paired, or an `attempt` that is already kept, is refused before KE2 | No such record, another key, a superseded record or 5 used up attempts: `retry_unknown` before KE2. No counter of any code or of any other record changes |
 
 - `attempt` selects the record and is no secret. **It proves nothing by itself.** The key must be the one of this attempt or, for a long-term pairing of the app, the device key that `device` proved in it. A retry with an `entry` is treated like one without. The limits for exchanges at the same time and per minute in section 7.5 apply to retries too.
-- Over TLS (section 7.3) the key is proven only by the `device` signature that comes with KE3. A retry there therefore needs `entry` like a new attempt, and the Host returns nothing before it has checked that the signature belongs to the key in the record.
+- A result can be retried only over the kind of connection that created it, QUIC or TLS, because the saved pairing belongs to that kind. The client stores the kind with the attempt. The Host answers a retry over the other kind with `retry_unknown`, without counting.
 - In a retry the client accepts only the purpose that it stored for the attempt. Any other stops before KE3.
 - `retry_unknown` means that the Host never accepted the earlier attempt or no longer keeps it. The client cleans up as described below and shows the normal form. **It never turns a retry into a new attempt by itself.** The user submits number or address and code again, with a fresh key and under the rules for new attempts. From outside this needs the current number.
 
@@ -370,11 +370,11 @@ The Host accepts `device` only for the long-term purpose.
 | --- | --- | --- |
 | Browser, both | Its own unconfirmed record with `attempt` and the key made for it (section 8.3) | Retry with that `attempt` and key |
 | App, temporary | Key and values in memory | Nothing is left, so no retry. The user needs a new code |
-| App, long-term | The fresh key in memory, and a pending entry on disk: `attempt`, public key, relay or address of the Host, purpose and time. No code, private key or token | Retry with that `attempt` and the device key. The Host accepts the key, because `device` proved it in this attempt. The result completes the entry |
+| App, long-term | The fresh key in memory, and a pending entry on disk: `attempt`, public key, relay or address of the Host, QUIC or TLS, purpose and time. No code, private key or token | Retry with that `attempt` and the device key. The Host accepts the key, because `device` proved it in this attempt. The result completes the entry |
 
 **Never deleted by an attempt:** `client_iroh.key`, which is the identity of the app for all Hosts ([`iroh.rs:144`](../../client-gpui/src/transport/iroh.rs#L144)), saved pairings with this or any other Host, and the records of other attempts. The app writes the pending entry before KE3, does not list it as a paired Host, and drops it after 15 minutes. An older pairing with the same Host stays until the new one is confirmed. If the Host had already replaced its token, that pairing gets `deskpane:invalid_token`, and the user pairs again.
 
-**Counting.** The Host takes an attempt before it answers with KE2, because a guesser learns the result from KE2 and can simply hang up. It gives the attempt back after a valid KE3. A broken network can cost an attempt. A retry takes an attempt of its kept record in the same way and never one of the unused code. Section 7.5 divides the attempts.
+**Counting.** The Host takes an attempt before it answers with KE2, because a guesser learns the result from KE2 and can simply hang up. It gives the attempt back after a valid KE3, over TLS only after the signature is checked as well. A broken network can cost an attempt. A retry takes an attempt of its kept record in the same way and never one of the unused code. Section 7.5 divides the attempts.
 
 **Never logged:** codes, KE messages, tokens and keys. Types that hold them print nothing in `Debug`, as `Secret` does today.
 
@@ -453,7 +453,21 @@ Client                                                          Host
 - `location` contains nothing secret. The LAN announcement already publishes key and port. The Host answers whenever remote access is on, so the answer says nothing about codes.
 - An old Host answers `locate` with "invalid message" ([`session.rs:1343`](../../host/crates/deskpane-host/src/session.rs#L1343)), see section 11.
 
-**If only TCP works.** The client waits 3 seconds for QUIC and then runs the same exchange on the open TLS connection. The context then contains the word `tls`, the SHA-256 of the Host's certificate and the exporter of this TLS connection instead of the QUIC values. rustls offers the exporter **[source]**. TLS 1.3 is required, although the present configuration also allows 1.2. The client proves its key with the `device` signature.
+**If only TCP works.** The client waits 3 seconds for QUIC and then runs the same exchange on the open TLS connection. The context then contains the word `tls`, the SHA-256 of the Host's certificate and the exporter of this TLS connection instead of the QUIC values. rustls offers the exporter **[source]**. TLS 1.3 is required, although the present configuration also allows 1.2. There is no fresh key here: the client proves its saved device key with the `device` signature.
+
+**Order of the checks over TLS.** The messages are the same as over QUIC. TLS does not prove a client key, so **the Host decides nothing about the device before KE3**, neither for a new attempt nor for a retry:
+
+| Step | New attempt | Retry |
+| --- | --- | --- |
+| `code_start` arrives | Checks `entry` and the limits for load. Refuses an `attempt` that is already kept | The same checks of `entry` and load. Then it looks for the kept record **by `attempt` alone**. None, superseded, created over QUIC or without attempts left: `retry_unknown`, nothing is counted |
+| Before KE2 | Takes one attempt of the unused code | Takes one attempt of this record. **It does not wait for a proof of the device** |
+| `code_finish` arrives | Checks KE3. A temporary code ends here with `direct_required` and gives the attempt back. Otherwise it checks the `device` signature over the context of this connection | Checks KE3 and the signature in the same way, then compares the proven key with the device key in the record |
+| All correct | In one step under the state lock: gives the attempt back and claims the code | In one step under the state lock: checks that the record is still valid, gives the attempt back and **only now releases the stored result** |
+| KE3 wrong or never arrives | The attempt stays used | The attempt of the record stays used |
+| Signature missing or wrong, or another device | Refused, the code stays valid, the attempt stays used | `retry_unknown` without token or Host name, the attempt of the record stays used. The record stays valid for the right device |
+
+- The early `retry_unknown` tells a stranger nothing, because `attempt` has 128 random bits and is sent only inside the encrypted connection.
+- A new pairing may come from a device that is already paired. It replaces the old token, as over QUIC.
 
 - **Long-term pairing works** and creates the same TLS pairing as today, now with a verified certificate. The client says what is missing: 「已配对。此网络只允许 TCP 连接，因此没有画面和声音，可使用终端和文件。」 A capture card continues to work.
 - **Temporary use is refused** after the proof with `direct_required`, and the code stays valid: 「此网络只允许 TCP 连接，无法显示画面。请改用短号，或允许 UDP 39450。」 A guest has neither terminal nor files, so nothing useful would be left.
@@ -863,7 +877,7 @@ Each phase is one pull request that can be merged alone. No phase shows a featur
 | 5 | **Browser, temporary.** Link, both fields, `sessionStorage`, tab lock, session keys still accepted. Stops before KE3 for long-term codes | `client-web/`, `package-web.sh`, `docs/web-client.md` | Reload continues the visit, a duplicated tab does not. The link leaves the address before the page's code starts any request, also with an empty cache (section 7.4). A page that only loads uses up nothing. The cases for phase 5 in 12.2 |
 | 6 | **Browser, long-term.** IndexedDB, list, unpairing, access kind instead of `guest`, takeover | `client-web/`, `session.rs`, `policy.rs`, `local/` | WebRTC works for paired browsers. Terminal, files and updates are refused. Removing it on the Host ends the session at once. The cases for phase 6 in 12.2 |
 | 7 | **Host interface.** One code area, purpose, countdown, link, guests, devices, old code, tray, elevation | `local_host.rs`, `local/`, `winsvc/`, catalog, `docs/pairing.md` | All states of 7.6 and 10.2 on Windows, Linux and macOS in three languages. Old trays work with the new service. The cases for phase 7 in 12.2 |
-| 8 | **Only TCP.** The exchange over TLS for long-term pairing | `server.rs`, `session.rs`, `transport/tls.rs`, `deskpane-code` | **New** pairings of two updated sides work with UDP blocked and, as a separate test, with QUIC turned off on the Host. The certificate is saved. Reconnecting an existing pair is tested separately. Temporary codes are refused and stay valid |
+| 8 | **Only TCP.** The exchange over TLS for long-term pairing | `server.rs`, `session.rs`, `transport/tls.rs`, `deskpane-code` | **New** pairings of two updated sides work with UDP blocked and, as a separate test, with QUIC turned off on the Host. The certificate is saved. Reconnecting an existing pair is tested separately. Temporary codes are refused and stay valid. Retries after a restart follow the order in section 7.3 |
 | 9 | **Removal** of the six digits, Tickets in the interface and session keys | As above | No earlier than section 11 says, and after phase 8 |
 
 1 and 2 are independent. 3 needs both, and #80 and #81. 4 and 5 need 3 and can run in parallel. 6 needs 5. 7 needs 4 to 6. 8 needs 4 and can run in parallel with 5 to 7. 9 needs 7 and 8.
@@ -895,9 +909,9 @@ Ways to connect:
 - Attempts over all ways add up: 10 end the code. After 5 from outside, the sixth from outside is refused and the LAN succeeds.
 - Discovery in the LAN without internet and with an **empty** `entry` succeeds with the right code. A wrong code there counts as a LAN attempt.
 - From outside, a **new attempt** with an empty `entry`, an old number and a used or expired `pass` are refused before KE2, and **the number of attempts does not change**. After **Change number**, a client with the old number uses up nothing.
-- **Retry through the relay after Change number**, without `entry` and with an old one, while a new unused code exists: with a kept record, the right old code returns the same token. A wrong code takes one of the 5 attempts of the record, and after the fifth the answer is `retry_unknown`. Without a kept record it is `retry_unknown` before KE2. In all these cases the attempts of the new code, inside and outside, do not change. After `retry_unknown`, a new attempt with the old number is refused and one with the current number succeeds.
-- **The app is restarted between KE3 and `code_result` of a long-term pairing with Host B, while Host A is paired.** Once B had accepted: the retry with the device key returns the token, and the pending entry becomes the pairing. Once B had not: `retry_unknown` deletes only the pending entry. In both cases `client_iroh.key` is unchanged byte for byte, and Host A reconnects without a code. The same if B refuses, if the entry expires, and if B was already paired before.
-- **Two pairings in a row of the same app with the same Host**, then a restart of the app, as two separate cases. In both, no counter of the unused code or of the other record changes, and `client_iroh.key` stays the same:
+- **Retry through the relay after Change number**, without `entry` and with an old one, while a new unused code exists: with a kept record, the right old code returns the same token. A wrong code takes one of the 5 attempts of the record, and after the fifth the answer is `retry_unknown`. Without a kept record it is `retry_unknown` before KE2. In all these cases the attempts of the new code, inside and outside, are the same as immediately before the retry. After `retry_unknown`, a new attempt with the old number is refused and one with the current number succeeds.
+- **The app is restarted between KE3 and `code_result` of a long-term pairing with Host B, while Host A is paired.** Once B had accepted: the retry with the device key returns the token, and the pending entry becomes the pairing. Once B had not: `retry_unknown` deletes only the pending entry, and all counters of B are the same as immediately before the retry. In both cases `client_iroh.key` is unchanged byte for byte, and Host A reconnects without a code. The same if B refuses, if the entry expires, and if B was already paired before.
+- **Two pairings in a row of the same app with the same Host**, then a restart of the app, as two separate cases. In both, `client_iroh.key` stays the same, and the counters of the unused code and of the other record have the same values after the retry as **immediately before the retry**. The values from before the second pairing are not the baseline, because its incomplete exchange may already have used an attempt:
   - *The second `code_finish` never arrives.* The retry of the second gets `retry_unknown` and deletes only its own entry. The pairing from the first attempt still connects. If the first result was lost as well, a retry of the first with its own code returns its token.
   - *The second `code_finish` is accepted and the reply is lost.* The retry of the second returns the second token, and it connects. A retry of the first gets `retry_unknown`. If saving the second failed instead, the first token stays valid.
 - With the outside places full, a LAN client is served at once.
@@ -906,6 +920,11 @@ Ways to connect:
 - A Host returns after 179, 181, 364 and 366 days without a report, with its old number free and taken: number and lookup as in section 3 (phase 1 with a controlled clock, the message in phase 7).
 - Nearby approval succeeds while a code is unused, and the code is still valid afterwards.
 - Only TCP: a new long-term pairing with UDP blocked and another with QUIC turned off, then reconnecting an existing pair in both situations. Port 39450 taken by another program: the reported port is used.
+- **Only TCP, restart of the app during a long-term pairing.** Each case with another paired Host, whose pairing and `client_iroh.key` must stay as they were. Counters are compared with the values immediately before the retry:
+  - *Missing finish:* `code_finish` never arrives. The retry gets `retry_unknown` before KE2, no counter changes, and only the pending entry is deleted. An earlier pairing with this Host still connects.
+  - *Missing reply:* the Host has saved the pairing, but `code_result` is lost. The retry gets KE2 without any proof of the device. The Host sends the stored token only after KE3 and signature are checked, and the pairing then connects over TLS. Afterwards the counter of the record is unchanged. If the client stops after KE2, exactly one attempt of the record is used.
+  - *Wrong device:* right `attempt` and code, but the signature is missing, comes from another device key or is copied from another connection. The answer is `retry_unknown` without token or Host name, one attempt of the record is used, and nothing else changes. The right device can still retry. After the fifth failure the answer comes before KE2.
+- Over TLS, a new attempt with the right code and a wrong signature is refused. The code stays valid and one attempt is used.
 - Opening a temporary link with an empty cache and a delayed `link.js`: until the fragment is removed, only the page and static files of the same origin are requested, and no request contains number, code or referrer. WebAssembly, directory, relay and WebRTC come later. If `link.js` cannot be loaded, the fragment is removed and none of them is requested.
 - Mixed versions as in section 11. A new client never sends a code with a letter to an old or pretended old Host.
 
@@ -942,7 +961,7 @@ A phase is done when its own cases pass. It does not wait for clients that are b
 | 5 | Browser: place of the temporary key, reload and retry of an unconfirmed record in `sessionStorage`, a new code of the same purpose next to it, link with an empty cache, takeover from a guest with WebRTC, no automatic return after it, address and requests |
 | 6 | Browser: place of the long-term key, reload and retry of an unconfirmed record in IndexedDB, a new code with a change of purpose in both directions, takeover by a paired browser, restart of a paired browser |
 | 7 | Interface and tray: every state, no long-term and no old code while a guest has the desktop, message for a changed number |
-| 8 | Only TCP, new pairing and reconnecting |
+| 8 | Only TCP: new pairing, reconnecting, and a restart with a missing finish, a missing reply and a wrong device |
 | First release | All cases together, mixed versions and the real devices |
 
 ## 13. Remaining risks
