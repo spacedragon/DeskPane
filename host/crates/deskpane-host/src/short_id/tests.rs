@@ -2754,14 +2754,25 @@ async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write(
     let ep = endpoint().await;
     let offer = panel.apply(Use::Pair.request(false)).await.unwrap();
     let code = offer.code.unwrap();
-    let generation = offer.access.unwrap().generation;
-    let cancel = || panel.apply(Request::VoidCode { generation });
+    let expected = offer.access.unwrap().offer_id();
+    f.rt.codes().change = crate::local::NumberChange::Changed;
+    let generation = expected.generation;
+    let cancel = || panel.apply(Request::VoidCode { expected });
     let started = f.rt.store.stall_next_save();
     let save = f.exchange(&ep, &code, None, Some(f.pass()));
     let revoke = async {
         let release = started.await.unwrap();
         let pending = cancel().await.unwrap();
-        assert_eq!(pending.access.unwrap().status, OfferStatus::Withdrawing);
+        let receipt = pending.access.unwrap();
+        assert_eq!(receipt.status, OfferStatus::Withdrawing);
+        assert_eq!(receipt.tray_notice().as_deref(), Some(deskpane_i18n::offer_saving()));
+        for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+            let denied = panel.apply(Request::ReplaceCode { purpose, expected, audio: false }).await.unwrap();
+            assert_eq!(denied.generation_error(), Some(deskpane_i18n::offer_pending()));
+            assert_eq!(denied.offer_id(), Some(expected));
+        }
+        let legacy = panel.apply(Request::Generate {}).await.unwrap();
+        assert_eq!(legacy.generation_error(), Some(deskpane_i18n::offer_pending()));
         assert!(pending.code.is_none());
         f.rt.codes().fail_rollback = true;
         release.send(()).unwrap();
@@ -2770,6 +2781,7 @@ async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write(
     assert!(matches!(result, Message::CodeError { .. }));
     let failed = panel.apply(Request::AccessStatus {}).await.unwrap();
     assert_eq!(failed.access.as_ref().unwrap().status, OfferStatus::RemovalFailed);
+    assert_eq!(failed.access.as_ref().unwrap().tray_notice().as_deref(), Some(deskpane_i18n::offer_retry()));
     for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
         assert!(!failed.allows_code(purpose));
         let _ = panel.apply(purpose.request(false)).await;
@@ -2790,16 +2802,17 @@ async fn stale_panel_cannot_invalidate_a_replacement_of_any_purpose() {
     let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
     for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
         let previous = panel.apply(Use::Temporary.request(false)).await.unwrap();
-        let generation = previous.access.unwrap().generation;
+        let expected = previous.offer_id().unwrap();
+        let generation = expected.generation;
         let replacement = panel.apply(purpose.request(false)).await.unwrap().code.unwrap();
-        let current = panel.apply(Request::VoidCode { generation }).await.unwrap();
+        let current = panel.apply(Request::VoidCode { expected }).await.unwrap();
         let access = current.access.unwrap();
         assert_eq!(access.purpose, purpose);
         assert_ne!(access.generation, generation);
         assert_eq!(access.status, OfferStatus::Open);
         let after = panel.apply(Request::PrivateStatus {}).await.unwrap();
         assert!(after.code.as_ref() == Some(&replacement));
-        let void = panel.apply(Request::VoidCode { generation: access.generation }).await.unwrap();
+        let void = panel.apply(Request::VoidCode { expected: access.offer_id() }).await.unwrap();
         assert_eq!(void.access.unwrap().status, OfferStatus::Withdrawn);
     }
 }

@@ -19,6 +19,7 @@ struct Review {
     // None is an elevated request to issue a new code.
     id: Option<String>,
     purpose: Use,
+    expected: Option<OfferId>,
     snapshot: Snapshot,
     admin: bool,
     started: Instant,
@@ -353,6 +354,62 @@ fn button_text(allow: bool) -> &'static str {
     })
 }
 
+const CHECKED: u32 = WM_APP + 30;
+const COPIED: u32 = WM_APP + 31;
+thread_local! {
+    static CHECK: RefCell<TrayPoll<Result<Snapshot>>> = const { RefCell::new(TrayPoll::new()) };
+    static COPYING: Cell<bool> = const { Cell::new(false) };
+    static ATTENTION: Cell<bool> = const { Cell::new(false) };
+}
+
+unsafe fn check(hwnd: HWND) {
+    if COPYING.get() || CHECK.with_borrow(TrayPoll::pending) { return; }
+    let request = CURRENT.with_borrow(|review| {
+        let review = review.as_ref().unwrap();
+        match &review.id {
+            Some(id) if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 =>
+                Request::Review { id: id.clone() },
+            None if review.snapshot.code.is_some() => Request::PrivateStatus {},
+            _ => Request::Status {},
+        }
+    });
+    let target = hwnd as usize;
+    CHECK.with_borrow_mut(|poll| poll.start(move || call(request), move || {
+        PostMessageW(target as HWND, CHECKED, 0, 0);
+    }));
+}
+
+unsafe fn copy_displayed(hwnd: HWND, shown: Snapshot) {
+    if COPYING.get() { return; }
+    let mut link = false;
+    if shown.access.as_ref().is_some_and(AccessPanel::link_available) {
+        let menu = CreatePopupMenu();
+        AppendMenuW(menu, 0, 1, wide(tr::copy_invite()).as_ptr());
+        AppendMenuW(menu, 0, 2, wide(tr::copy_link()).as_ptr());
+        let mut point = zeroed();
+        GetCursorPos(&mut point);
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY,
+            point.x, point.y, 0, hwnd, null());
+        DestroyMenu(menu);
+        if choice == 0 || IsWindow(hwnd) == 0 { return; }
+        link = choice == 2;
+    }
+    COPYING.set(true);
+    CHECK.with_borrow_mut(TrayPoll::invalidate);
+    EnableWindow(GetDlgItem(hwnd, APPROVE as _), 0);
+    let target = hwnd as usize;
+    std::thread::spawn(move || {
+        let status = match call(Request::PrivateStatus {}) {
+            Ok(latest) => match shown.selected_copy(&latest, link, false) {
+                Some(text) => usize::from(copy(target as HWND, text, true).is_err()),
+                None => 2,
+            },
+            Err(_) => 1,
+        };
+        PostMessageW(target as HWND, COPIED, status, 0);
+    });
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => paint(hwnd),
@@ -379,30 +436,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             return 1;
         }
         WM_TIMER => {
-            let id = CURRENT.with_borrow(|v| v.as_ref().unwrap().id.clone());
-            let requested = CURRENT.with_borrow(|v| {
-                v.as_ref()
-                    .unwrap()
-                    .attention
-                    .as_ref()
-                    .is_some_and(|e| WaitForSingleObject(e.0, 0) == WAIT_OBJECT_0)
-            });
-            let displayed = CURRENT.with_borrow(|v| v.as_ref().unwrap().snapshot.code.clone());
-            let request = match &id {
-                Some(id) if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 => {
-                    Request::Review { id: id.clone() }
+            let attention = CURRENT.with_borrow(|v| v.as_ref().unwrap().attention.as_ref()
+                .is_some_and(|e| WaitForSingleObject(e.0, 0) == WAIT_OBJECT_0));
+            if attention { ATTENTION.set(true); }
+            check(hwnd);
+        }
+        COPIED => {
+            COPYING.set(false);
+            if w != 0 { error(if w == 2 { tr::menu_changed() } else { tr::copy_failed() }); }
+            check(hwnd);
+        }
+        CHECKED => {
+            let Some(reply) = CHECK.with_borrow_mut(TrayPoll::take) else { return 0 };
+            let requested = ATTENTION.take();
+            let live = |s: &Snapshot| CURRENT.with_borrow(|v| {
+                let v = v.as_ref().unwrap();
+                match &v.id {
+                    Some(id) => current(s, id),
+                    None => s.enabled && s.code == v.snapshot.code && s.offer_id() == v.snapshot.offer_id(),
                 }
-                None if displayed.is_some() => Request::PrivateStatus {},
-                _ => Request::Status {},
-            };
-            let live = |s: &Snapshot| match &id {
-                Some(id) => current(s, id),
-                None => s.enabled && s.code == displayed,
-            };
-            let reply = match request {
-                Request::PrivateStatus {} => service_panel(request, call),
-                _ => call(request),
-            };
+            });
             match reply {
                 Ok(s) if live(&s) => {
                     let ready = CURRENT.with_borrow_mut(|v| {
@@ -423,6 +476,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         WM_CLOSE | WM_COMMAND => {
+            if COPYING.get() { return 0; }
             let action = w & 0xffff;
             if msg == WM_COMMAND
                 && (w >> 16 != BN_CLICKED as usize
@@ -453,33 +507,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
             let Some(id) = id else {
                 if allow && admin {
-                    let code = CURRENT.with_borrow(|v| v.as_ref().unwrap().snapshot.code.clone());
-                    if let Some(code) = code {
-                        if let Ok(s) = service_panel(Request::PrivateStatus {}, call) {
-                            if s.code.as_ref() == Some(&code) {
-                                let mut link = false;
-                                if s.access.as_ref().is_some_and(|a| a.link_available()) {
-                                    let menu = CreatePopupMenu();
-                                    AppendMenuW(menu, 0, 1, wide(tr::copy_invite()).as_ptr());
-                                    AppendMenuW(menu, 0, 2, wide(tr::copy_link()).as_ptr());
-                                    let mut point = zeroed();
-                                    GetCursorPos(&mut point);
-                                    let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY,
-                                        point.x, point.y, 0, hwnd, null());
-                                    DestroyMenu(menu);
-                                    if choice == 0 { return 0; }
-                                    link = choice == 2;
-                                }
-                                if !s.invitation(link).is_some_and(|text| copy(hwnd, text, true).is_ok()) {
-                                    error(tr::copy_failed());
-                                }
-                                return 0;
-                            }
-                        }
-                        error(tr::copy_failed());
+                    let (shown, purpose, expected) = CURRENT.with_borrow(|v| {
+                        let v = v.as_ref().unwrap();
+                        (v.snapshot.clone(), v.purpose, v.expected)
+                    });
+                    if shown.code.is_some() {
+                        copy_displayed(hwnd, shown);
+                        return 0;
                     } else {
-                        let purpose = CURRENT.with_borrow(|v| v.as_ref().unwrap().purpose);
-                        let s = match call(purpose.request(false)) {
+                        CHECK.with_borrow_mut(TrayPoll::invalidate);
+                        let request = match expected {
+                            Some(expected) => Request::ReplaceCode { purpose, expected, audio: false },
+                            None => purpose.request(false),
+                        };
+                        let s = match call(request) {
                             Ok(s) => s,
                             Err(e) => {
                                 if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -588,15 +629,15 @@ unsafe fn create() -> Result<HWND> {
     Ok(hwnd)
 }
 
-pub(in crate::winsvc) fn show_code(purpose: Use) -> Result<()> {
-    show_review(None, true, purpose)
+pub(in crate::winsvc) fn show_code(purpose: Use, expected: Option<OfferId>) -> Result<()> {
+    show_review(None, true, purpose, expected)
 }
 
 pub(in crate::winsvc) fn show(id: Option<String>, elevated: bool) -> Result<()> {
-    show_review(id, elevated, Use::Legacy)
+    show_review(id, elevated, Use::Legacy, None)
 }
 
-fn show_review(id: Option<String>, elevated: bool, purpose: Use) -> Result<()> {
+fn show_review(id: Option<String>, elevated: bool, purpose: Use, expected: Option<OfferId>) -> Result<()> {
     let snapshot = call(Request::Status {})?;
     if !match &id {
         Some(id) => current(&snapshot, id),
@@ -608,6 +649,7 @@ fn show_review(id: Option<String>, elevated: bool, purpose: Use) -> Result<()> {
         *v = Some(Review {
             id: id.clone(),
             purpose,
+            expected,
             snapshot,
             admin: elevated,
             started: Instant::now(),
@@ -752,6 +794,7 @@ mod tests {
             *v = Some(Review {
                 id: Some("fake".into()),
                 purpose: Use::Legacy,
+                expected: None,
                 snapshot: s,
                 admin: true,
                 started: Instant::now(),

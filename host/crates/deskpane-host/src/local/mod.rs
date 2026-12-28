@@ -5,7 +5,7 @@
 //! either talks to that agent or runs its own unprivileged Host.
 
 mod access;
-pub use access::{AccessPanel, Block, NumberChange, OfferStatus, Reach, Use, Visitor};
+pub use access::{AccessPanel, Block, NumberChange, OfferId, OfferStatus, Reach, Use, Visitor};
 mod foreground;
 mod host;
 #[cfg(windows)]
@@ -223,25 +223,30 @@ pub fn is_pairing_info(text: &str) -> bool {
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Query an earlier service with the same privilege as the original request.
-/// A public panel must never probe the administrator pipe.
-pub fn service_panel<E>(query: Request, mut call: impl FnMut(Request) -> Result<Snapshot, E>) -> Result<Snapshot, E> {
-    let private = matches!(query, Request::PrivateStatus {});
-    call(query).or_else(|_| {
-        if private {
-            if let Ok(snapshot) = call(Request::CodeStatus {}) {
-                return Ok(snapshot);
-            }
-        }
-        call(Request::PanelStatus {})
-    })
+/// A line-terminated panel query opts into the extended reply. Both
+/// generations of the service strictly reject unknown JSON fields. An
+/// older reader accepts the trailing LF as JSON whitespace and answers
+/// with its legacy schema on the same pipe. There is no retry on error.
+#[cfg(any(windows, test))]
+pub(crate) fn wire_request(request: &Request) -> serde_json::Result<Vec<u8>> {
+    let panel = match request {
+        Request::PrivateStatus {} => Request::CodeStatus {},
+        Request::AccessStatus {} => Request::PanelStatus {},
+        _ => return serde_json::to_vec(request),
+    };
+    let mut bytes = serde_json::to_vec(&panel)?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 impl Snapshot {
     #[cfg(any(windows, test))]
     pub(crate) fn generation_error(&self) -> Option<&str> {
+        // A diagnostic about an unrelated desktop cleanup can accompany a
+        // successfully issued temporary code.
+        if self.code.is_some() { return None; }
         let text = self.input_error.as_deref()?;
-        ["deskpane:pair_guest_active", "deskpane:desktop_cleaning", "deskpane:desktop_cleanup_stalled"]
+        ["deskpane:menu_changed", "deskpane:offer_pending", "deskpane:offer_retry", "deskpane:pair_guest_active", "deskpane:desktop_cleaning", "deskpane:desktop_cleanup_stalled"]
             .into_iter()
             .find(|id| text == *id || text == deskpane_i18n::session_diagnostic(id, false)
                 || text == deskpane_i18n::peer_message(id))
@@ -363,7 +368,8 @@ pub enum Request {
     AccessStatus {},
     PrivateStatus {},
     CreateCode { purpose: Use, audio: bool },
-    VoidCode { generation: u64 },
+    ReplaceCode { purpose: Use, audio: bool, expected: OfferId },
+    VoidCode { expected: OfferId },
     ChangeNumber {},
     EndVisit { id: String },
     TrayStatus {},
@@ -424,7 +430,7 @@ impl Request {
             #[cfg(target_os = "linux")]
             Self::OfferSessionWithAudio {} => Channel::Admin,
             // Whatever opens this computer to others.
-            Self::PrivateStatus {} | Self::CreateCode { .. } | Self::ChangeNumber {} | Self::Generate {}
+            Self::PrivateStatus {} | Self::ReplaceCode { .. } | Self::CreateCode { .. } | Self::ChangeNumber {} | Self::Generate {}
             | Self::OfferSession {}
             | Self::CodeStatus {}
             | Self::Approve { .. }
@@ -449,6 +455,11 @@ pub fn authorize(
         return None;
     }
     let req = serde_json::from_slice::<Request>(bytes).ok()?;
+    let req = match req {
+        Request::PanelStatus {} if bytes.ends_with(b"\n") => Request::AccessStatus {},
+        Request::CodeStatus {} if bytes.ends_with(b"\n") => Request::PrivateStatus {},
+        other => other,
+    };
     (req.channel() == pipe && (pipe != Channel::Admin || admin)).then_some(req)
 }
 
@@ -469,7 +480,11 @@ mod tests {
 
     #[test]
     fn service_rejects_every_unprivileged_code_read_and_creation() {
+        let expected = OfferId { purpose: Use::Pair, generation: 1 };
         for request in [Request::PrivateStatus {}, Request::ChangeNumber {},
+            Request::ReplaceCode { purpose: Use::Legacy, expected, audio: false },
+            Request::ReplaceCode { purpose: Use::Temporary, expected, audio: false },
+            Request::ReplaceCode { purpose: Use::Pair, expected, audio: false },
             Request::CreateCode { purpose: Use::Temporary, audio: false },
             Request::CreateCode { purpose: Use::Pair, audio: false },
             Request::CreateCode { purpose: Use::Legacy, audio: false }] {

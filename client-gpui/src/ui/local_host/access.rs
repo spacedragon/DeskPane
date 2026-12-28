@@ -2,6 +2,15 @@
 use super::*;
 use deskpane_host::local::{AccessPanel, Block, OfferStatus, Reach, Visitor};
 
+#[cfg(any(windows, target_os = "linux"))]
+fn tray_seconds(seconds: u64, elapsed: bool) -> u64 {
+    if cfg!(target_os = "linux") && seconds > 60 {
+        if elapsed { seconds / 60 * 60 } else { seconds.div_ceil(60) * 60 }
+    } else {
+        seconds
+    }
+}
+
 fn actions() -> Div {
     div().flex().items_center().flex_wrap().gap(px(8.0))
 }
@@ -13,11 +22,15 @@ impl LocalHostPanel {
         if let Some(s) = &self.status.snapshot
             && let Some(a) = &s.access
         {
+            if matches!(a.status, OfferStatus::Withdrawing | OfferStatus::RemovalFailed) {
+                parts.extend(a.tray_notice());
+                return parts.join(" · ");
+            }
             parts.extend(a.number.clone());
             if !s.enabled { parts.push(tr::control_paused().into()); }
-            if let Some(wait) = s.retry_seconds { parts.push(tr::code_retry(wait)); }
+            if let Some(wait) = s.retry_seconds { parts.push(tr::code_retry(tray_seconds(wait, false))); }
             for visitor in &a.visitors {
-                let seconds = visitor.seconds;
+                let seconds = tray_seconds(visitor.seconds, visitor.connected);
                 let state = if visitor.connected {
                     tr::guest_in_use(format_duration_hms(seconds))
                 } else if seconds > 0 {
@@ -29,26 +42,28 @@ impl LocalHostPanel {
             }
             if s.seconds > 0 {
                 parts.push(a.purpose.title().into());
-                parts.push(tr::expires_in(s.seconds / 60, s.seconds % 60));
+                let seconds = tray_seconds(s.seconds, false);
+                parts.push(tr::expires_in(seconds / 60, seconds % 60));
             }
-            parts.extend(
-                a.blocker()
-                    .map(String::from)
-                    .or_else(|| a.result())
-                    .or_else(|| a.receipt())
-                    .or_else(|| a.availability().map(String::from)),
-            );
+            parts.extend(a.tray_notice());
         }
         parts.join(" · ")
     }
 
-    fn copy_access(&mut self, link: bool, cx: &mut Context<Self>) {
-        let s = self.snapshot();
-        let copied = s
-            .invitation(link)
-            .is_some_and(|text| Self::copy_private(&text).is_ok());
-        self.error = (!copied).then(|| tr::copy_failed().to_owned());
-        cx.notify();
+    fn copy_access(&mut self, expected: OfferId, link: bool, cx: &mut Context<Self>) {
+        let shown = self.snapshot();
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let latest = cx.background_spawn(async move { control.status().snapshot }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.error = match latest.as_ref().filter(|_| shown.offer_id() == Some(expected))
+                    .and_then(|s| shown.selected_copy(s, link, false)) {
+                    Some(text) => Self::copy_private(&text).err().map(|_| tr::copy_failed().to_owned()),
+                    None => Some(tr::menu_changed().to_owned()),
+                };
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn copy_value(&self, id: &'static str, value: &str, cx: &mut Context<Self>) -> Button {
@@ -107,6 +122,7 @@ impl LocalHostPanel {
         let waiting = panel.change.blocked();
         let blocked = panel.blocked.is_some();
         let active = s.seconds > 0;
+        let expected = panel.offer_id();
         let generation = panel.generation;
         let choice = self.offer.purpose;
         let mut view = card(tr::host_code());
@@ -194,20 +210,20 @@ impl LocalHostPanel {
                             } else {
                                 tr::copy_code()
                             };
-                            row.child(self.button("copy-invitation", label, cx, |this, cx| {
-                                this.copy_access(false, cx)
+                            row.child(self.button(SharedString::from(format!("copy-invitation-{generation}")), label, cx, move |this, cx| {
+                                this.copy_access(expected, false, cx)
                             }))
                             .when(panel.link_available(), |row| {
                                 row.child(self.button(
-                                    "copy-link",
+                                    SharedString::from(format!("copy-link-{generation}")),
                                     tr::copy_link(),
                                     cx,
-                                    |this, cx| this.copy_access(true, cx),
+                                    move |this, cx| this.copy_access(expected, true, cx),
                                 ))
                             })
                         })
                         .child(self.button(SharedString::from(format!("void-{generation}")), tr::void_offer(), cx, move |this, cx| {
-                            this.run(Action::Void(generation), cx)
+                            this.run(Action::Void(expected), cx)
                         })),
                 );
         }
@@ -216,7 +232,7 @@ impl LocalHostPanel {
         }
         if panel.status == OfferStatus::RemovalFailed {
             view = view.child(self.button(SharedString::from(format!("retry-{generation}")), tr::retry_offer(), cx, move |this, cx| {
-                this.run(Action::Void(generation), cx)
+                this.run(Action::Void(expected), cx)
             }));
         }
         if let Some(reason) = panel.blocker() {
@@ -296,9 +312,9 @@ impl LocalHostPanel {
         view.child(
             actions()
                 .child(
-                    self.button("create-offer", generate, cx, move |this, cx| {
+                    self.button(SharedString::from(format!("create-offer-{choice:?}-{generation}")), generate, cx, move |this, cx| {
                         let audio = std::mem::take(&mut this.offer.audio);
-                        this.run(Action::Create(choice, audio), cx);
+                        this.run(Action::Create(choice, audio, expected), cx);
                     })
                     .primary()
                     .disabled(
@@ -318,5 +334,19 @@ impl LocalHostPanel {
                     )
                 }),
         )
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::tray_seconds;
+
+    #[test]
+    fn tray_time_changes_only_at_minute_boundaries_until_the_last_minute() {
+        assert_eq!(tray_seconds(119, false), tray_seconds(61, false));
+        assert_eq!(tray_seconds(61, false), 120);
+        assert_eq!(tray_seconds(119, true), 60);
+        assert_eq!(tray_seconds(59, false), 59);
+        assert_eq!(tray_seconds(58, false), 58);
     }
 }

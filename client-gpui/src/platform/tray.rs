@@ -180,18 +180,13 @@ pub fn bind_main_window(
     window
         .observe_window_visibility(move |visibility, window, cx| {
             let (panel, reachable, hidden) = &on_visibility;
-            if visibility.is_visible() {
-                hidden.set(false);
-                panel.update(cx, |p, _| p.tray_only(false));
-            } else {
-                let host = panel.read(cx);
-                if host.incoming() >= Incoming::Viewing
-                    && reachable(host)
-                    && chrome::hide_minimized(window)
-                {
-                    hidden.set(true);
-                }
-            }
+            let visible = visibility.is_visible();
+            let can_hide = !visible && reachable(panel.read(cx));
+            let minimized = panel.update(cx, |p, _| {
+                p.window_visibility(visible, || can_hide && chrome::hide_minimized(window))
+            });
+            if visible { hidden.set(false); }
+            else if minimized && can_hide { hidden.set(true); }
         })
         .detach();
 
@@ -200,7 +195,7 @@ pub fn bind_main_window(
     let main = window.window_handle();
     let mut misses = 0;
     let (check, pending) = (reachable.clone(), hidden.clone());
-    cx.observe(&panel, move |host, cx| {
+    cx.subscribe(&panel, move |host, _: &crate::ui::local_host::TrayCheck, cx| {
         if !pending.get() || check(host.read(cx)) {
             misses = 0;
         } else {

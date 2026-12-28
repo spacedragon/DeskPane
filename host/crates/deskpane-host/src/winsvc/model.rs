@@ -1287,6 +1287,37 @@ impl Retirement {
     }
 }
 
+/// The retirement gate has already stopped new admissions. The save
+/// barrier stays outside this timeout, even when closing a listener hangs.
+pub(crate) async fn close_listeners(retiring: bool, close: impl std::future::Future<Output = ()>) {
+    if retiring {
+        if tokio::time::timeout(std::time::Duration::from_secs(3), close).await.is_err() {
+            tracing::warn!("Listener shutdown timed out during agent retirement");
+        }
+    } else {
+        close.await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_listener_cannot_skip_or_delay_the_withdrawal_barrier() {
+    use tokio::time::{advance, Duration};
+    let (saved, save) = tokio::sync::oneshot::channel();
+    let (waiting, barrier) = tokio::sync::oneshot::channel();
+    let retirement = tokio::spawn(async move {
+        close_listeners(true, std::future::pending()).await;
+        waiting.send(()).unwrap();
+        save.await.unwrap();
+    });
+    tokio::task::yield_now().await;
+    advance(Duration::from_secs(3)).await;
+    barrier.await.unwrap();
+    advance(Duration::from_secs(60)).await;
+    assert!(!retirement.is_finished());
+    saved.send(()).unwrap();
+    retirement.await.unwrap();
+}
+
 /// A capture task may be blocked forever in a driver. The agent owns this
 /// process and has already completed all durable work.
 pub(crate) fn exit_agent(runtime: tokio::runtime::Runtime, success: bool) -> ! {
@@ -1364,6 +1395,8 @@ impl<T: Send + 'static> TrayPoll<T> {
         true
     }
 
+    pub(crate) fn pending(&self) -> bool { self.pending.is_some() }
+
     pub(crate) fn invalidate(&mut self) { self.stale = true; }
 
     pub(crate) fn take(&mut self) -> Option<T> {
@@ -1378,6 +1411,7 @@ fn slow_service_poll_never_overlaps_or_undoes_an_action() {
     let (release, wait) = std::sync::mpsc::channel();
     let (done, finished) = std::sync::mpsc::channel();
     assert!(poll.start(move || wait.recv().unwrap(), move || done.send(()).unwrap()));
+    assert!(poll.pending());
     assert!(!poll.start(|| 2, || {}));
     poll.invalidate();
     release.send(1).unwrap();

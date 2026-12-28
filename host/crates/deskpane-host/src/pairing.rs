@@ -73,6 +73,7 @@ pub(crate) struct PairingCodes {
     pub number: Option<deskpane_code::Number>,
     pub number_stale: bool,
     pub number_fetching: bool,
+    pub waiting_for_relay: bool,
     pub number_failed: bool,
     pub custom_relay: bool,
     pub change: crate::local::NumberChange,

@@ -574,11 +574,11 @@ impl HostRuntime {
         purpose: Purpose,
         audio: bool,
     ) -> Result<Zeroizing<String>, &'static str> {
-        self.create_offer(purpose, audio).await.map_err(deskpane_i18n::peer_message)
+        self.create_offer(purpose, audio, None).await.map_err(deskpane_i18n::peer_message)
     }
 
     pub(crate) async fn create_offer(
-        &self, purpose: Purpose, audio: bool,
+        &self, purpose: Purpose, audio: bool, expected: Option<crate::local::OfferId>,
     ) -> Result<Zeroizing<String>, &'static str> {
         let state = self.state.lock().await;
         if !state.control_enabled || self.service_gate.as_ref().is_some_and(|g| !*g.borrow()) {
@@ -586,13 +586,7 @@ impl HostRuntime {
         }
         let mut codes = self.codes();
         codes.endpoint.ok_or_else(deskpane_i18n::number_local)?;
-        if codes.withdrawing() {
-            return Err(if codes.current == codes.removal_failed {
-                deskpane_i18n::offer_retry()
-            } else {
-                deskpane_i18n::offer_saving()
-            });
-        }
+        codes.check_replacement(expected)?;
         if purpose == Purpose::LongTerm {
             if let Some(reason) = codes.pairing_blocker() {
                 return Err(reason);
@@ -613,12 +607,12 @@ impl HostRuntime {
         self.revoke_offer(None).await
     }
 
-    pub(crate) async fn revoke_offer(&self, expected: Option<u64>) -> deskpane_host_core::Revocation {
+    pub(crate) async fn revoke_offer(&self, expected: Option<crate::local::OfferId>) -> deskpane_host_core::Revocation {
         use deskpane_host_core::Revocation;
         let retry = {
             let codes = self.codes();
             codes.current.filter(|id| codes.removal_failed == Some(*id))
-                .filter(|_| expected.is_none_or(|g| g == codes.offer_generation))
+                .filter(|_| expected.is_none_or(|g| g == codes.offer_id()))
                 .and_then(|id| codes.removing.iter().find(|(code, _)| *code == id))
                 .map(|(_, id)| id.clone())
         };
@@ -635,7 +629,7 @@ impl HostRuntime {
         let result = {
             let mut codes = self.codes();
             // Compare and withdraw under one lock, including legacy windows.
-            if expected.is_some_and(|g| g != codes.offer_generation) {
+            if expected.is_some_and(|g| g != codes.offer_id()) {
                 return Revocation::Done;
             }
             if codes.active.take().is_some() { codes.legacy_status = Some(crate::local::OfferStatus::Withdrawn); }

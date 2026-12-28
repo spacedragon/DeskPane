@@ -59,7 +59,7 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
         assert_eq!(offer.purpose, purpose);
         assert_eq!(offer.status, OfferStatus::Open);
         let action = controls.invalidate();
-        host.request(Request::VoidCode { generation: offer.generation }).unwrap();
+        host.request(Request::VoidCode { expected: offer.offer_id() }).unwrap();
         let closed = snapshot();
         assert_eq!(closed.access.as_ref().unwrap().status, OfferStatus::Withdrawn);
         assert!(controls.observe(action, Some(&closed)));

@@ -153,6 +153,14 @@ impl SharedState {
         }
     }
 
+    fn update(&mut self, next: TrayState) -> bool {
+        let changed = self.tray.look != next.look;
+        if changed { self.icon_pixmap = icon_pixmaps(next.look); }
+        self.revision = self.revision.wrapping_add(1).max(1);
+        self.tray = next;
+        changed
+    }
+
     fn take_activation_token(&mut self) -> Option<String> {
         self.activation_token.take().filter(|t| !t.is_empty())
     }
@@ -890,17 +898,17 @@ async fn run_worker(
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Update(next)) => {
-                    let (revision, status_name) = {
+                    let (revision, status_name, changed) = {
                         let mut guard = shared.lock().unwrap();
-                        guard.icon_pixmap = icon_pixmaps(next.look);
-                        guard.revision = guard.revision.wrapping_add(1).max(1);
-                        guard.tray = next;
-                        (guard.revision, guard.status_name())
+                        let changed = guard.update(next);
+                        (guard.revision, guard.status_name(), changed)
                     };
                     if let Ok(item_ref) = conn.object_server().interface::<_, StatusNotifierItem>(ITEM_PATH).await {
                         let emitter = item_ref.signal_emitter();
-                        let _ = StatusNotifierItem::new_icon(emitter).await;
-                        let _ = StatusNotifierItem::new_status(emitter, status_name).await;
+                        if changed {
+                            let _ = StatusNotifierItem::new_icon(emitter).await;
+                            let _ = StatusNotifierItem::new_status(emitter, status_name).await;
+                        }
                         let _ = StatusNotifierItem::new_tool_tip(emitter).await;
                     }
                     if let Ok(menu_ref) = conn.object_server().interface::<_, DBusMenu>(MENU_PATH).await {
@@ -1079,6 +1087,18 @@ fn in_pointer_shape(x: f32, y: f32, ox: f32, oy: f32, scale: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_countdown_update_preserves_the_icon() {
+        let mut state = SharedState::new("test".into(), TrayState::default());
+        let first = state.icon_pixmap.as_ptr();
+        let mut next = state.tray.clone();
+        next.labels.access = "1:00".to_owned();
+        assert!(!state.update(next.clone()));
+        assert_eq!(state.icon_pixmap.as_ptr(), first);
+        next.look.active = !next.look.active;
+        assert!(state.update(next));
+    }
 
     #[test]
     fn pixmap_encodes_argb32_and_distinguishes_icon_states() {

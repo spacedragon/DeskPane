@@ -167,8 +167,14 @@ pub fn run(id: u32) -> Result<()> {
                     Ok(())
                 },
             };
-            host.stop().await;
-            server.shutdown().await;
+            // Retirement has already closed admission. A listener task may
+            // still be waiting for a blocked capture thread. Only bound the
+            // listener shutdown, never the durable withdrawal barrier.
+            let listeners = async {
+                host.stop().await;
+                server.shutdown().await;
+            };
+            close_listeners(retiring, listeners).await;
             host.wait_until_released().await;
             host.runtime.finish_saves().await;
             if retiring {

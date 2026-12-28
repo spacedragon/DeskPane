@@ -15,7 +15,7 @@ use deskpane_host::display_driver::{Detection, Outcome, PINNED, fetch::Step};
 use parking_lot::Mutex;
 
 mod access;
-use deskpane_host::local::{Use, Device, DisconnectTarget, Request, SharingSetup, Snapshot, SystemSharing};
+use deskpane_host::local::{OfferId, Use, Device, DisconnectTarget, Request, SharingSetup, Snapshot, SystemSharing};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
@@ -42,8 +42,8 @@ const QUIET: bool = cfg!(any(windows, target_os = "linux"));
 #[derive(Clone)]
 enum Action {
     Request(fn(String) -> Request, String),
-    Create(Use, bool),
-    Void(u64),
+    Create(Use, bool, OfferId),
+    Void(OfferId),
     Revoke(String),
     Disconnect(DisconnectTarget),
     Service(ServiceTask),
@@ -74,8 +74,9 @@ impl Action {
     fn run(self, control: &LocalHostControl) -> std::io::Result<()> {
         match self {
             Self::Request(make, id) => control.request(make(id)),
-            Self::Void(generation) => control.request(Request::VoidCode { generation }),
-            Self::Create(purpose, audio) => control.request(purpose.request(audio)),
+            Self::Void(expected) => control.request(Request::VoidCode { expected }),
+            Self::Create(purpose, audio, expected) =>
+                control.request(Request::ReplaceCode { purpose, audio: audio && purpose == Use::Temporary, expected }),
             Self::Revoke(id) => control.revoke(id),
             Self::Disconnect(target) => control.disconnect(target),
             Self::Service(task) => control.service(task),
@@ -123,6 +124,11 @@ pub struct LocalHostPanel {
 }
 
 impl EventEmitter<LocalHostEvent> for LocalHostPanel {}
+
+#[cfg(windows)]
+pub struct TrayCheck;
+#[cfg(windows)]
+impl EventEmitter<TrayCheck> for LocalHostPanel {}
 
 impl LocalHostPanel {
     pub fn new(control: Arc<LocalHostControl>, cx: &mut Context<Self>) -> Self {
@@ -218,7 +224,7 @@ impl LocalHostPanel {
     }
 
     fn apply(&mut self, status: Status, cx: &mut Context<Self>) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let old_tray = self.tray_only.then(|| self.tray());
         // A Host that was stopped on purpose ends its sessions at once.
         // Only a running one can be late with an answer.
@@ -243,7 +249,9 @@ impl LocalHostPanel {
         if status.snapshot.is_some() || !running || self.router.incoming() == Incoming::Idle {
             self.status = status;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(windows)]
+        if self.tray_only { cx.emit(TrayCheck); }
+        #[cfg(any(target_os = "linux", windows))]
         if old_tray.is_some_and(|old| old == self.tray()) { return; }
         cx.notify();
     }
@@ -253,7 +261,21 @@ impl LocalHostPanel {
         self.confirm = None;
     }
 
+    #[cfg(any(windows, test))]
+    pub fn window_visibility(&mut self, visible: bool, hide_minimized: impl FnOnce() -> bool) -> bool {
+        if visible {
+            self.tray_only(false);
+            false
+        } else if self.incoming() >= Incoming::Viewing && hide_minimized() {
+            self.tray_only(true);
+            true
+        } else {
+            self.tray_only
+        }
+    }
+
     pub fn tray_only(&mut self, hidden: bool) {
+        if self.tray_only != hidden { self.offer.invalidate(); }
         self.tray_only = hidden;
         if hidden { self.leave_access(); }
     }
@@ -1721,6 +1743,48 @@ mod tests {
                 .label("Disconnect")
                 .on_click(cx.listener(move |this, _, _, _| this.ended.push(target.clone())))
         }
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn minimizing_to_the_tray_resets_the_next_offer_and_preserves_withdrawal_notices() {
+        use gpui_kit::AppContext as _;
+        use deskpane_host::local::{AccessPanel, NumberChange, OfferStatus, Use};
+        crate::platform::local_host::tests::isolated_test(|| {
+            let mut app = TestAppContext::single();
+            app.update(gpui_kit::init);
+            let panel = app.new(|cx| LocalHostPanel::new(Default::default(), cx));
+            panel.update(&mut app, |panel, cx| {
+                let mut status = panel.status.clone();
+                status.owner = super::HostOwner::Application(true);
+                status.snapshot = Some(super::Snapshot {
+                    enabled: true,
+                    controller: Some("Guest".into()),
+                    access: Some(AccessPanel {
+                        change: NumberChange::Changed,
+                        number: Some("482 913 053".into()),
+                        status: OfferStatus::Withdrawing,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                panel.apply(status, cx);
+                panel.offer.purpose = Use::Pair;
+                panel.offer.audio = true;
+                let previous = panel.offer.revision();
+                assert!(!panel.window_visibility(false, || false));
+                assert_eq!(panel.offer.purpose, Use::Pair);
+                assert!(panel.window_visibility(false, || true));
+                assert!(panel.tray_only && !panel.offer.audio);
+                assert_eq!(panel.offer.purpose, Use::Temporary);
+                assert_ne!(panel.offer.revision(), previous);
+                assert!(panel.tray_access().contains(super::tr::offer_saving()));
+                panel.status.snapshot.as_mut().unwrap().access.as_mut().unwrap().status = OfferStatus::RemovalFailed;
+                assert!(panel.tray_access().contains(super::tr::offer_retry()));
+                assert!(!panel.window_visibility(true, || unreachable!()));
+                assert!(!panel.tray_only);
+            });
+        });
     }
 
     #[test]

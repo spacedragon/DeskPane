@@ -178,16 +178,9 @@ impl LocalHostControl {
             } else {
                 query
             };
-            let reply = if matches!(owner, HostOwner::Service(_)) {
-                deskpane_host::local::service_panel(query, |request| self.direct(owner, request))
-            } else {
-                self.direct(owner, query)
-            };
-            reply.ok().or_else(|| {
-                upgrade
-                    .then(|| self.direct(owner, Request::Status {}).ok())
-                    .flatten()
-            }).map(|mut snapshot| {
+            // A single negotiated query. A failed exchange cannot select
+            // the legacy buttons, even during a service upgrade.
+            self.direct(owner, query).ok().map(|mut snapshot| {
                 // An older service rejects the question.
                 if snapshot.access.is_none() && matches!(owner, HostOwner::Service(_)) && !upgrade {
                     let session = self.direct(owner, Request::SessionStatus {});
@@ -1024,7 +1017,7 @@ pub(crate) mod tests {
 
     // Isolate the whole process, including threads started by the Host. No
     // test in the shared harness may see a changed profile or a mock desktop.
-    fn isolated_test(test: impl FnOnce()) {
+    pub(crate) fn isolated_test(test: impl FnOnce()) {
         const CHILD: &str = "DESKPANE_LOCAL_HOST_TEST";
         let thread = std::thread::current();
         let name = thread.name().unwrap();

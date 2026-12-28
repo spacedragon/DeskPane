@@ -61,6 +61,7 @@ impl From<Update> for NumberChange {
 pub enum Reach {
     #[default]
     NotRequested,
+    WaitingForNetwork,
     Fetching,
     Waiting,
     Ready,
@@ -100,7 +101,46 @@ pub struct AccessPanel {
     pub visitors: Vec<Visitor>,
 }
 
+/// Public identity of an offer, independent of the secret. An empty
+/// panel also has a generation, so concurrent first offers cannot race.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferId {
+    pub purpose: Use,
+    pub generation: u64,
+}
+
+impl AccessPanel {
+    pub fn offer_id(&self) -> OfferId {
+        OfferId { purpose: self.purpose, generation: self.generation }
+    }
+}
+
 impl PairingCodes {
+    pub(crate) fn offer_id(&self) -> OfferId {
+        let purpose = if self.legacy_status.is_some() {
+            Use::Legacy
+        } else if self.current.is_some() && self.long_term {
+            Use::Pair
+        } else {
+            Use::Temporary
+        };
+        OfferId { purpose, generation: self.offer_generation }
+    }
+
+    pub(crate) fn check_replacement(&self, expected: Option<OfferId>) -> Result<(), &'static str> {
+        if expected.is_some_and(|id| id != self.offer_id()) {
+            return Err("deskpane:menu_changed");
+        }
+        if self.withdrawing() {
+            return Err(if self.current == self.removal_failed {
+                "deskpane:offer_retry"
+            } else {
+                "deskpane:offer_pending"
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn number_change(&self) -> NumberChange {
         match (self.change, self.change_at) {
             (NumberChange::Limited(seconds) | NumberChange::Daily(seconds), Some(at)) => {
@@ -152,7 +192,9 @@ impl AccessPanel {
             } else if offline {
                 Reach::Offline
             } else if codes.number.is_none() {
-                if codes.number_fetching || codes.created {
+                if codes.waiting_for_relay && codes.created {
+                    Reach::WaitingForNetwork
+                } else if codes.number_fetching || codes.created {
                     Reach::Fetching
                 } else if codes.number_failed {
                     Reach::Waiting
@@ -278,10 +320,33 @@ impl Snapshot {
     /// Pin the choice from the open menu, including which service schema
     /// supplied it. A failed refresh must never reinterpret that choice.
     pub fn selected_code(&self, purpose: Use, latest: &Self) -> Option<super::Request> {
-        let generation = |s: &Self| s.access.as_ref().map(|a| a.generation);
-        (generation(self) == generation(latest)
-            && self.allows_code(purpose) && latest.allows_code(purpose))
-            .then(|| purpose.request(false))
+        if self.offer_id() != latest.offer_id()
+            || !self.allows_code(purpose) || !latest.allows_code(purpose) {
+            return None;
+        }
+        Some(match self.offer_id() {
+            Some(expected) => super::Request::ReplaceCode { purpose, audio: false, expected },
+            None => super::Request::Generate {},
+        })
+    }
+
+    pub fn offer_id(&self) -> Option<OfferId> {
+        self.access.as_ref().map(AccessPanel::offer_id)
+    }
+
+    pub fn selected_copy(&self, latest: &Self, link: bool, raw: bool) -> Option<String> {
+        if self.offer_id() != latest.offer_id() || self.code != latest.code || latest.seconds == 0 {
+            return None;
+        }
+        if raw { latest.code.clone() } else { latest.invitation(link) }
+    }
+
+    pub fn selected_void(&self, latest: &Self) -> Option<super::Request> {
+        if self.offer_id() != latest.offer_id() { return None; }
+        Some(match self.offer_id() {
+            Some(expected) => super::Request::VoidCode { expected },
+            None => super::Request::CancelCode {},
+        })
     }
 
     pub fn display_code(&self) -> Option<String> {
@@ -349,6 +414,7 @@ impl Use {
 impl AccessPanel {
     pub fn availability(&self) -> Option<&'static str> {
         Some(match self.reach {
+            Reach::WaitingForNetwork => tr::number_network(),
             Reach::NotRequested => tr::number_idle(),
             Reach::Fetching => tr::number_fetching(),
             Reach::Ready | Reach::Stale if self.custom_relay => tr::custom_relay_hint(),
@@ -359,6 +425,24 @@ impl AccessPanel {
             Reach::LocalOnly => tr::number_local(),
             Reach::Ready => return None,
         })
+    }
+
+    pub fn tray_notice(&self) -> Option<String> {
+        if matches!(self.status, OfferStatus::Withdrawing | OfferStatus::RemovalFailed) {
+            return self.receipt();
+        }
+        self.blocker().map(String::from)
+            .or_else(|| {
+                #[cfg(target_os = "linux")]
+                match self.change {
+                    NumberChange::Limited(s) if s > 60 => return Some(tr::number_limited(s.div_ceil(60) * 60)),
+                    NumberChange::Daily(s) if s > 60 => return Some(tr::number_daily(s.div_ceil(60) * 60)),
+                    _ => (),
+                }
+                self.result()
+            })
+            .or_else(|| self.receipt())
+            .or_else(|| self.availability().map(String::from))
     }
 
     pub fn result(&self) -> Option<String> {
@@ -446,6 +530,13 @@ mod tests {
         let (mut panel, secret, seconds) = read(&mut codes, false, false);
         assert!(secret.is_none() && seconds > 0);
         assert_eq!(panel.reach, Reach::NotRequested);
+        codes.created = true;
+        codes.waiting_for_relay = true;
+        let waiting = read(&mut codes, false, false).0;
+        assert_eq!(waiting.reach, Reach::WaitingForNetwork);
+        assert_eq!(waiting.availability(), Some(tr::number_network()));
+        codes.created = false;
+        codes.waiting_for_relay = false;
         codes.number_fetching = true;
         assert_eq!(read(&mut codes, false, false).0.reach, Reach::Fetching);
         codes.number_fetching = false;

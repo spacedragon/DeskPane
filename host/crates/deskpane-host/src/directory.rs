@@ -130,9 +130,14 @@ async fn send_after_save(
     send.await.unwrap_or(Reply::Unavailable(0))
 }
 
+// A creation on LAN stays pending until the first connected report.
+fn take_creation(codes: &mut crate::pairing::PairingCodes, connected: bool) -> bool {
+    codes.waiting_for_relay = !connected;
+    connected && std::mem::take(&mut codes.created)
+}
+
 // An ordinary renewal can assign a different number after a long absence.
-// No interactive receiver exists in that case. Publish the same notice as
-// for a completed local request, alongside the confirmed number.
+// Publish the same notice as for a completed local request.
 fn publish_number(codes: &mut crate::pairing::PairingCodes, reporter: &Reporter, update: &Update) {
     codes.number = reporter.usable_number();
     codes.number_stale = reporter.stale();
@@ -270,7 +275,7 @@ impl Directory {
                     publish_number(&mut codes, &reporter, &Update::None);
                     (
                         codes.host.attempts().is_some(),
-                        std::mem::take(&mut codes.created),
+                        take_creation(&mut codes, relay.is_some()),
                     )
                 };
                 let time = now();
@@ -329,6 +334,20 @@ mod tests {
             unix_ms: ms,
         }
     }
+    #[test]
+    fn creating_on_lan_preserves_the_first_report_until_the_relay_connects() {
+        let mut codes = crate::pairing::PairingCodes::default();
+        codes.created = true;
+        let key = SecretKey::generate();
+        let mut reporter = Reporter::default();
+        assert!(!take_creation(&mut codes, false));
+        assert!(codes.created && codes.waiting_for_relay);
+        reporter.observe(t(1000), Some(RELAY), false);
+        let created = take_creation(&mut codes, true);
+        assert!(reporter.poll(t(1000), &key, false, created).is_some());
+        assert!(!take_creation(&mut codes, true));
+    }
+
     #[test]
     fn snapshot_scope_uses_normalized_request_url_and_endpoint() {
         let id = SecretKey::generate().public();

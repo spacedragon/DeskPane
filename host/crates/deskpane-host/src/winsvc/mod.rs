@@ -141,6 +141,9 @@ fn run(role: &Role) -> Result<()> {
             let id = uuid::Uuid::parse_str(id).map_err(|_| denied())?;
             ui::review::show(Some(id.to_string()), true)
         }
+        Role::ReplaceCode(purpose, expected) if admin() && !is_system()? && installed_program()? => {
+            ui::review::show_code(*purpose, Some(*expected))
+        }
         Role::Generate | Role::TemporaryCode | Role::PairCode
             if admin() && !is_system()? && installed_program()? => {
             let purpose = match role {
@@ -148,7 +151,7 @@ fn run(role: &Role) -> Result<()> {
                 Role::PairCode => Use::Pair,
                 _ => Use::Legacy,
             };
-            ui::review::show_code(purpose)
+            ui::review::show_code(purpose, None)
         }
         Role::ChangeNumber if admin() && !is_system()? && installed_program()? => {
             if confirm(tr::number_effect()) { call(Request::ChangeNumber {})?; }

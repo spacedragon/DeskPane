@@ -258,9 +258,13 @@ impl LocalHost {
             rt.terminals.close_all();
             rt.end_session(None).await;
         }
-        let access = matches!(req, Request::AccessStatus {} | Request::PrivateStatus {}
+        let expected = match req {
+            Request::ReplaceCode { expected, .. } => Some(expected),
+            _ => None,
+        };
+        let access = matches!(req, Request::ReplaceCode { .. } | Request::AccessStatus {} | Request::PrivateStatus {}
             | Request::CreateCode { .. } | Request::VoidCode { .. } | Request::ChangeNumber {} | Request::EndVisit { .. });
-        let private = !pipe || matches!(req, Request::PrivateStatus {} | Request::CreateCode { .. });
+        let private = !pipe || matches!(req, Request::PrivateStatus {} | Request::ReplaceCode { .. } | Request::CreateCode { .. });
         let mut pending = self.pending.lock().await;
         expire(&mut pending, Instant::now());
         #[cfg(target_os = "linux")]
@@ -320,7 +324,7 @@ impl LocalHost {
                 drop(request);
             }
             Request::AccessStatus {} | Request::PrivateStatus {} => (),
-            Request::CreateCode { purpose, audio } if *gate.borrow() && purpose != Use::Legacy => {
+            Request::ReplaceCode { purpose, audio, .. } | Request::CreateCode { purpose, audio } if *gate.borrow() && purpose != Use::Legacy => {
                 if audio && (pipe || !cfg!(target_os = "linux") || purpose != Use::Temporary) {
                     return Err(denied());
                 }
@@ -328,14 +332,14 @@ impl LocalHost {
                     Use::Pair => deskpane_code::Purpose::LongTerm,
                     _ => deskpane_code::Purpose::Temporary,
                 };
-                if let Err(reason) = rt.create_offer(purpose, audio).await {
+                if let Err(reason) = rt.create_offer(purpose, audio, expected).await {
                     if !pipe || !reason.starts_with("deskpane:") {
                         return Err(io::Error::other(deskpane_i18n::peer_message(reason)));
                     }
                     generation_error = Some(reason);
                 }
             }
-            Request::VoidCode { generation } => { rt.revoke_offer(Some(generation)).await; }
+            Request::VoidCode { expected } => { rt.revoke_offer(Some(expected)).await; }
             Request::EndVisit { ref id } if valid_device_id(id) => rt.end_session(Some(id)).await,
             Request::ChangeNumber {} if *gate.borrow() => {
                 let directory = self.live_quic().and_then(IrohServer::directory).ok_or_else(denied)?;
@@ -353,24 +357,25 @@ impl LocalHost {
                     codes.change = result.into();
                 });
             }
-            Request::Generate {} if *gate.borrow() => {
-                if !rt
-                    .start_pairing_window(None, crate::pairing::CODE_TTL)
-                    .await
-                    .is_empty()
-                {
+            Request::Generate {} | Request::ReplaceCode { purpose: Use::Legacy, audio: false, .. }
+                if *gate.borrow() => {
+                let state = rt.state.lock().await;
+                if !state.control_enabled { return Err(denied()); }
+                let mut codes = rt.codes();
+                if let Err(reason) = codes.check_replacement(expected) {
+                    generation_error = Some(reason);
+                } else if codes.open(None, crate::pairing::CODE_TTL).is_some() {
                     clear(&mut pending, Decision::Cancelled);
                 } else {
-                    let codes = rt.codes();
                     generation_error = codes.pairing_blocker();
-                    if let Some(reason) = generation_error.filter(|_| !pipe) {
-                        return Err(io::Error::other(deskpane_i18n::peer_message(reason)));
-                    }
+                }
+                if let Some(reason) = generation_error.filter(|_| !pipe) {
+                    return Err(io::Error::other(deskpane_i18n::peer_message(reason)));
                 }
             }
             Request::CancelCode {} => {
                 let mut codes = rt.codes();
-                if codes.active.take().is_some() { codes.legacy_status = Some(OfferStatus::Withdrawn); }
+                if codes.legacy_status.is_some() && codes.active.take().is_some() { codes.legacy_status = Some(OfferStatus::Withdrawn); }
             }
             Request::OfferSession {} if *gate.borrow() => {
                 let unreachable = || io::Error::other(deskpane_i18n::session_needs_relay());
@@ -472,10 +477,12 @@ impl LocalHost {
             .active
             .as_ref()
             .filter(|w| (panel || show_code) && w.remaining_secs() > 0);
-        let (access, code, seconds) = match details {
+        let (access, mut code, seconds) = match details {
             Some((access, text, seconds)) => (Some(access), text, seconds),
             None => (None, win.filter(|_| show_code).map(|w| w.code.clone()), win.map_or(0, |w| w.remaining_secs())),
         };
+        // A rejected replacement must never return the other window's code.
+        if generation_error.is_some() { code = None; }
         let diagnostics = access.is_some();
         Ok(Snapshot {
             access,
@@ -666,10 +673,7 @@ mod tests {
             deskpane_iroh::SecretKey::generate().public(), &["127.0.0.1:32123".parse().unwrap()]);
         let shown = host.apply(Request::PrivateStatus {}).await.unwrap();
         let legacy = host.apply(Request::CodeStatus {}).await.unwrap();
-        let fallback = service_panel(Request::PrivateStatus {}, |request| match request {
-            Request::CodeStatus {} => Ok(legacy.clone()),
-            _ => Err(io::ErrorKind::TimedOut),
-        }).unwrap();
+        let fallback = legacy;
         assert!(shown.selected_code(Use::Temporary, &fallback).is_none());
         assert!(fallback.selected_code(Use::Legacy, &shown).is_none());
         assert!(host.runtime.codes().active.is_none());
@@ -682,25 +686,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_delayed_approval_cannot_copy_cancel_or_replace_a_different_offer() {
+        use crate::role::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        host.runtime.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
+            deskpane_iroh::SecretKey::generate().public(), &["127.0.0.1:32123".parse().unwrap()]);
+        let empty = host.apply(Request::PrivateStatus {}).await.unwrap();
+        let first = host.apply(empty.selected_code(Use::Temporary, &empty).unwrap()).await.unwrap();
+        let cancel = first.selected_void(&first).unwrap();
+        let second = host.apply(first.selected_code(Use::Pair, &first).unwrap()).await.unwrap();
+        assert!(first.selected_copy(&second, false, true).is_none());
+        assert!(first.selected_copy(&second, false, false).is_none());
+        assert!(first.selected_copy(&second, true, false).is_none());
+        assert!(first.selected_void(&second).is_none());
+        host.apply(cancel).await.unwrap();
+        host.apply(Request::CancelCode {}).await.unwrap();
+        for original in [&empty, &first] {
+            for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+                let request = original.selected_code(purpose, original).unwrap();
+                let Request::ReplaceCode { expected, .. } = request else { panic!() };
+                let argument = Role::ReplaceCode(purpose, expected).argument();
+                let Role::ReplaceCode(purpose, expected) = Role::parse(Some(&argument)) else { panic!() };
+                let denied = host.apply(Request::ReplaceCode { purpose, expected, audio: false }).await.unwrap();
+                assert_eq!(denied.generation_error(), Some(deskpane_i18n::menu_changed()));
+                assert!(denied.code.is_none());
+                assert_eq!(denied.offer_id(), second.offer_id());
+            }
+        }
+        let latest = host.apply(Request::PrivateStatus {}).await.unwrap();
+        assert!(second.selected_copy(&latest, false, true).is_some());
+        let legacy = host.apply(latest.selected_code(Use::Legacy, &latest).unwrap()).await.unwrap();
+        assert!(legacy.code.is_some());
+        host.apply(Request::CancelCode {}).await.unwrap();
+        assert!(host.apply(Request::PrivateStatus {}).await.unwrap().code.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_warning_does_not_hide_a_successfully_created_temporary_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        host.runtime.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
+            deskpane_iroh::SecretKey::generate().public(), &["127.0.0.1:32123".parse().unwrap()]);
+        let menu = host.apply(Request::PrivateStatus {}).await.unwrap();
+        host.runtime.codes().cleanup_started = Some(Instant::now() - Duration::from_secs(16));
+        let issued = host.apply(menu.selected_code(Use::Temporary, &menu).unwrap()).await.unwrap();
+        assert!(issued.code.is_some() && issued.input_error.is_some());
+        assert!(issued.generation_error().is_none());
+        let current = host.apply(Request::PrivateStatus {}).await.unwrap();
+        assert!(issued.selected_copy(&current, false, true).is_some());
+    }
+
+    #[tokio::test]
     async fn older_service_returns_legacy_digits_only_to_the_private_panel() {
         let dir = tempfile::tempdir().unwrap();
         let host = managed(dir.path());
         let issued = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
         let public = host.apply(Request::PanelStatus {}).await.unwrap();
         let private = host.apply(Request::CodeStatus {}).await.unwrap();
-        let old = |request| match request {
-            Request::PanelStatus {} => Ok(public.clone()),
-            Request::CodeStatus {} => Ok(private.clone()),
-            _ => Err(()),
-        };
-        let admin = service_panel(Request::PrivateStatus {}, old).unwrap();
+        let old = |request| serde_json::from_slice::<Request>(&wire_request(&request).unwrap()).unwrap();
+        let admin = host.apply(old(Request::PrivateStatus {})).await.unwrap();
+        assert!(admin.code == private.code && admin.access.is_none());
         assert!(admin.code.as_ref() == Some(&issued));
         assert!(admin.invitation(false).is_some_and(|text| text.lines().next() == Some(issued.as_str())));
         assert!(admin.invitation(true).is_none());
-        let user = service_panel(Request::AccessStatus {}, |request| {
-            assert_ne!(request.channel(), Channel::Admin);
-            old(request)
-        }).unwrap();
+        let public_request = old(Request::AccessStatus {});
+        assert_ne!(public_request.channel(), Channel::Admin);
+        let user = host.apply(public_request).await.unwrap();
+        assert!(user.code == public.code && user.access.is_none());
+        for query in [Request::PrivateStatus {}, Request::AccessStatus {}] {
+            let wire = wire_request(&query).unwrap();
+            let request = authorize(&wire, query.channel(), Some(1), 1, true).unwrap();
+            assert_eq!(query, request);
+            let panel = host.apply(request).await.unwrap();
+            assert!(panel.access.is_some());
+            assert_eq!(panel.code.is_some(), query.channel() == Channel::Admin);
+        }
+        let private = wire_request(&Request::PrivateStatus {}).unwrap();
+        assert!(authorize(&private, Channel::Admin, Some(1), 1, false).is_none());
+        assert!(authorize(&private, Channel::Status, Some(1), 1, true).is_none());
         assert!(user.code.is_none());
         assert!(user.invitation(false).is_none());
     }
@@ -741,8 +805,8 @@ mod tests {
         let pair = create(Use::Pair).await.unwrap();
         assert!(pair.invitation(true).is_none());
         assert!(host.apply(Request::CodeStatus {}).await.unwrap().code.is_none());
-        let generation = pair.access.unwrap().generation;
-        host.apply(Request::VoidCode { generation }).await.unwrap();
+        let expected = pair.offer_id().unwrap();
+        host.apply(Request::VoidCode { expected }).await.unwrap();
         let status = host.apply(Request::PrivateStatus {}).await.unwrap();
         assert!(status.code.is_none());
         assert_eq!(status.access.unwrap().status, OfferStatus::Withdrawn);

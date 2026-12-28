@@ -4767,3 +4767,18 @@ message!(next_audio,
     "Sound changes apply only to the next code.",
     "声音设置只对下一个码生效。",
     "聲音設定只對下一個碼生效。");
+
+message!(offer_pending,
+    "A code is being invalidated. Try again after it has been saved.",
+    "正在作废码，请等保存完成后再试。",
+    "正在作廢碼，請等儲存完成後再試。");
+
+message!(tray_exit_pending,
+    "The Host has not confirmed the operation. Quit anyway? The change might not take effect.",
+    "主机尚未确认操作。仍要退出吗？更改可能不会生效。",
+    "主機尚未確認操作。仍要結束嗎？變更可能不會生效。");
+
+message!(number_network,
+    "Waiting for the network. The short number will appear automatically once connected.",
+    "正在等待网络。连接后会自动取得短号。",
+    "正在等待網路。連線後會自動取得短號。");

@@ -315,7 +315,7 @@ pub(crate) async fn call_async(request: Request, expected_server: Option<u32>) -
                 return Err(denied());
             }
         }
-        let bytes = serde_json::to_vec(&request)?;
+        let bytes = wire_request(&request)?;
         if bytes.len() > MAX_REQUEST {
             return Err(denied());
         }
@@ -329,7 +329,7 @@ pub(crate) async fn call_async(request: Request, expected_server: Option<u32>) -
         pipe.read_exact(&mut bytes).await?;
         let _ = pipe.write_u8(1).await;
         let reply: Snapshot = serde_json::from_slice(&bytes)?;
-        if matches!(request, Request::Generate {} | Request::CreateCode { .. }) {
+        if matches!(request, Request::Generate {} | Request::ReplaceCode { .. } | Request::CreateCode { .. }) {
             if let Some(reason) = reply.generation_error() {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, reason.to_owned()));
             }
@@ -361,6 +361,7 @@ pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
         "--start" | "--stop" | "--uninstall" | "--resume" | "--review-code" | "--review-visit" | "--review-pair" | "--change-number" | "--session-key" => {
             installed()?
         },
+        _ if matches!(crate::role::Role::parse(Some(role)), crate::role::Role::ReplaceCode(..)) => installed()?,
         _ if role
             .strip_prefix("--review=")
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id)) =>
@@ -416,7 +417,15 @@ pub fn elevate_status(parent: HWND, role: &str, installer: &Path) -> Result<u32>
 /// Asks the user, through UAC, to run one service role, see `elevation`.
 /// Waits for it to finish, so never call this on a UI thread.
 pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
-    let generate = matches!(role, "--review-code" | "--review-visit" | "--review-pair");
+    let guarded = crate::role::Role::parse(Some(role));
+    if let crate::role::Role::ReplaceCode(purpose, expected) = guarded {
+        // The menu has already negotiated support. Check the actual
+        // offer under the creation lock, including after an elevation.
+        if unsafe { administrator_member(null_mut()) } {
+            return call(Request::ReplaceCode { purpose, expected, audio: false }).map(drop);
+        }
+    }
+    let generate = matches!(guarded, crate::role::Role::ReplaceCode(..)) || matches!(role, "--review-code" | "--review-visit" | "--review-pair");
     if matches!(role, "--review-visit" | "--review-pair" | "--change-number") {
         // Do not launch an unknown role on an earlier installation.
         call(Request::AccessStatus {})?;
@@ -432,7 +441,9 @@ pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
     if role == "--review-code" {
         // An older installed program could mistake a new role for an app launch.
         // Require support before elevating. Never retry Generate as Operator.
-        call(Request::PanelStatus {})?;
+        if call(Request::AccessStatus {})?.access.is_some() {
+            return Err(io::Error::other(deskpane_i18n::menu_changed()));
+        }
         if unsafe { administrator_member(null_mut()) } {
             return call(Request::Generate {}).map(drop);
         }

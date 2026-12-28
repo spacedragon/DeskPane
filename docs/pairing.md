@@ -14,7 +14,7 @@ Open **Remote access** on the Host. Give the other person the short number and a
 
 Select **Create code**. A new code invalidates the previous unused code, including one issued for another purpose. A new-format code lasts up to ten minutes. Check the countdown, the purpose and the name shown after use. Select **Invalidate** to stop an unwanted attempt. If pairing is being saved, wait for confirmation. If removal fails, check free disk space and select **Retry removal** before restarting. A guest connecting also cancels an unused long-term code.
 
-The app can use the code on the same network while the number service is unavailable or the relay is off. If a saved number may be out of date, its link might also fail. On a new installation, create a code to request a number. While a code is active the Host retries failed requests. A custom relay requires the app for short numbers and codes. The public web link is unavailable. If the computer is offline, reconnect both devices to the same network first.
+The app can use the code on the same network while the number service is unavailable or the relay is off. If a saved number may be out of date, its link might also fail. On a new installation, create a code to request a number. If you generate a code before the relay connects, the Host waits for the network and requests the number automatically. While a code is active the Host retries failed requests. A custom relay requires the app for short numbers and codes. The public web link is unavailable. If the computer is offline, reconnect both devices to the same network first.
 
 **Change number** asks for confirmation. The old number stops working immediately on success. Share the new number or link. Existing pairings keep working. If the change is limited, wait for the displayed interval. If the result is uncertain, check the number before asking for another change.
 
@@ -41,6 +41,10 @@ Nearby pairing requires a private IPv4 address on the same Ethernet or Wi-Fi net
 Each device checks the selected connection against its local interface, direct route and resolved neighbor. The Host checks the same path again when saving and issuing the credential. These checks cover only the path visible to the local operating system. They cannot detect every transparent forwarder. If a direct path cannot be verified, use a short number and a code.
 
 With the Windows system service, an administrator authorizes **creating** a code or **approving** a nearby request. After Windows elevation, review the warning in the installed program. A full administrator token, including when UAC is disabled, can create the code directly. Pairing gives access across users, including the lock screen and administrator windows where system policy allows.
+
+The app checks the purpose and identity of the code again after approval. If a different code appeared while a menu or prompt was open, reopen it and try again. Wait for the Host to confirm invalidation before quitting. If a save fails, check disk space and retry. A slow or disconnected service does not enable older controls.
+
+An older Windows service can still issue and invalidate six-digit codes. With two older interfaces open, either can invalidate the other’s newly generated six-digit code. Generate another one if this happens. On a current service, an invalidate request from an older interface only affects six-digit codes.
 
 Closing the administrator window leaves the code valid. The ordinary panel shows the time remaining and lets you **Invalidate** without revealing it. The service can store 32 devices. At the limit, a correct code prompts you to unpair one on the Host. Retry with the same code before it expires. Wrong guesses still count. A manual TLS connection needs a free slot even when re-pairing. A verified iroh peer can replace its own credential.
 

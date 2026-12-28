@@ -17,7 +17,36 @@ const TRAY: u32 = WM_APP + 7;
 const DONE: u32 = WM_APP + 8;
 const POLLED: u32 = WM_APP + 9;
 const ACTION_DONE: u32 = WM_APP + 10;
-const EXIT_READY: u32 = WM_APP + 11;
+type Operation = Box<dyn FnOnce() -> Result<()> + Send>;
+#[derive(Default)]
+struct Operations {
+    queue: std::collections::VecDeque<(usize, Operation)>,
+    running: Option<usize>,
+    closing: Option<std::time::Instant>,
+}
+
+impl Operations {
+    fn submit(&mut self, id: usize, action: Operation) -> bool {
+        if self.closing.is_some() || self.running == Some(id)
+            || self.queue.iter().any(|(pending, _)| *pending == id) {
+            return false;
+        }
+        self.queue.push_back((id, action));
+        true
+    }
+
+    fn overdue(&mut self, now: std::time::Instant) -> bool {
+        if self.closing.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(5)) {
+            self.closing = None;
+            return true;
+        }
+        false
+    }
+
+    fn busy(&self) -> bool {
+        self.running.is_some() || !self.queue.is_empty() || self.closing.is_some()
+    }
+}
 type PanelReply = (Result<Option<bool>>, Option<Snapshot>);
 // 1 and 2 are reserved for IDOK / IDCANCEL by IsDialogMessageW.
 const GENERATE: usize = 13;
@@ -60,6 +89,7 @@ struct View {
     dpi: i32,
 }
 thread_local! {
+    static OPERATIONS: RefCell<Operations> = RefCell::new(Operations::default());
     static POLL: RefCell<TrayPoll<PanelReply>> = const { RefCell::new(TrayPoll::new()) };
     static OFFER: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
     static VIEW:RefCell<View>=RefCell::new(View::default());
@@ -234,19 +264,26 @@ unsafe fn layout(hwnd: HWND, v: &View) {
     InvalidateRect(hwnd, null(), 0);
 }
 
+fn panel_reply(status: Result<Option<bool>>, query: impl FnOnce() -> Result<Snapshot>) -> PanelReply {
+    let snapshot = if matches!(status, Ok(Some(true))) { query().ok() } else { None };
+    (status, snapshot)
+}
+
 unsafe fn refresh(hwnd: HWND) {
+    if OPERATIONS.with_borrow(Operations::busy) {
+        pump(hwnd);
+        return;
+    }
     let target = hwnd as usize;
-    POLL.with_borrow_mut(|poll| poll.start(|| {
-        let status = service_running();
-        let snapshot = matches!(status, Ok(Some(true)))
-            .then(|| service_panel(panel_request(), call).ok()).flatten();
-        (status, snapshot)
-    }, move || { PostMessageW(target as HWND, POLLED, 0, 0); }));
+    POLL.with_borrow_mut(|poll| poll.start(
+        || panel_reply(service_running(), || call(panel_request())),
+        move || { PostMessageW(target as HWND, POLLED, 0, 0); },
+    ));
 }
 
 unsafe fn apply_poll(hwnd: HWND, (status, snapshot): PanelReply) {
     let old = view();
-    if old.installed_ui && matches!(status, Ok(None)) && !old.busy {
+    if old.installed_ui && matches!(status, Ok(None)) && !old.busy && !OPERATIONS.with_borrow(Operations::busy) {
         DestroyWindow(hwnd);
         return;
     }
@@ -372,7 +409,7 @@ unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
         n if (FIRST_GUEST..FIRST_GUEST + 8).contains(&n) => {
             if let Some(guest) = original.snapshot.as_ref().and_then(|s| s.access.as_ref())
                 .and_then(|a| a.visitors.get(n - FIRST_GUEST)) {
-                send_action(hwnd, Request::EndVisit { id: guest.id.clone() });
+                send_action(hwnd, n, Request::EndVisit { id: guest.id.clone() });
             }
         }
         DISCONNECT_DESKTOP | DISCONNECT_ALL => {
@@ -382,7 +419,7 @@ unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
                 error(&e.to_string());
             }
         }
-        GENERATE | LEGACY | PAIR | CANCEL_CODE => {
+        GENERATE | LEGACY | PAIR | CANCEL_CODE | COPY | COPY_CODE | LINK => {
             if let Err(e) = offer_action(hwnd, choice, original.snapshot.as_ref()) {
                 error(&e.to_string());
             }
@@ -409,24 +446,63 @@ fn disconnect(hwnd: HWND, id: usize, offered: Option<DisconnectTarget>) -> Resul
     Ok(())
 }
 
-fn background(hwnd: HWND, action: impl FnOnce() -> Result<()> + Send + 'static) {
-    POLL.with_borrow_mut(TrayPoll::invalidate);
-    let target = hwnd as usize;
-    std::thread::spawn(move || {
-        let failed = action().is_err();
-        unsafe { PostMessageW(target as HWND, ACTION_DONE, failed as usize, 0); }
-    });
+fn background(hwnd: HWND, id: usize, action: impl FnOnce() -> Result<()> + Send + 'static) {
+    if OPERATIONS.with_borrow_mut(|ops| ops.submit(id, Box::new(action))) {
+        POLL.with_borrow_mut(TrayPoll::invalidate);
+        pump(hwnd);
+    }
 }
 
-fn send_action(hwnd: HWND, request: Request) {
-    background(hwnd, move || call(request).map(drop));
+// Poll and action reads share one slot. A nested menu or confirmation
+// loop may dispatch more clicks before the current worker completes.
+fn pump(hwnd: HWND) {
+    if POLL.with_borrow(TrayPoll::pending) { return; }
+    let work = OPERATIONS.with_borrow_mut(|ops| {
+        if ops.running.is_some() { return None; }
+        let (id, action) = if let Some(job) = ops.queue.pop_front() {
+            job
+        } else if ops.closing.is_some() && !view().busy {
+            let close: Operation = Box::new(|| {
+                if service_running()? == Some(true) { disconnect_on_exit(call)?; }
+                Ok(())
+            });
+            (EXIT, close)
+        } else {
+            return None;
+        };
+        ops.running = Some(id);
+        Some(action)
+    });
+    if let Some(action) = work {
+        let target = hwnd as usize;
+        std::thread::spawn(move || {
+            let status = match action() {
+                Ok(()) => 0,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => 2,
+                Err(_) => 1,
+            };
+            unsafe { PostMessageW(target as HWND, ACTION_DONE, status, 0); }
+        });
+    }
+}
+
+fn disconnect_on_exit(mut send: impl FnMut(Request) -> Result<Snapshot>) -> Result<()> {
+    let s = send(Request::TrayStatus {})?;
+    if s.controller.is_some() || s.terminals != 0 || s.file_transfers != 0 {
+        send(Request::Disconnect {})?;
+    }
+    Ok(())
+}
+
+fn send_action(hwnd: HWND, id: usize, request: Request) {
+    background(hwnd, id, move || call(request).map(drop));
 }
 
 fn dispatch_disconnect(hwnd: HWND, target: DisconnectTarget) -> Result<()> {
     if target.request(view().snapshot.as_ref()).is_none() {
         return Ok(());
     }
-    background(hwnd, move || {
+    background(hwnd, DISCONNECT_DESKTOP, move || {
         let latest = call(Request::TrayStatus {})?;
         if let Some(request) = target.request(Some(&latest)) { call(request)?; }
         Ok(())
@@ -457,7 +533,6 @@ unsafe fn menu(hwnd: HWND) {
             let flags = |purpose| if s.allows_code(purpose) { 0 } else { MF_GRAYED };
             item(PAIR, tr::use_pair(), flags(Use::Pair));
             item(LEGACY, tr::make_digits(), flags(Use::Legacy));
-            if let Some(wait) = s.retry_seconds { item(0, &tr::code_retry(wait), MF_GRAYED); }
         }
         for (index, guest) in a.visitors.iter().enumerate() {
             let seconds = guest.seconds;
@@ -476,6 +551,9 @@ unsafe fn menu(hwnd: HWND) {
             &tr::network_summary(format_iroh_summary(iroh)),
             MF_GRAYED,
         );
+    }
+    if let Some(wait) = v.snapshot.as_ref().and_then(|s| s.retry_seconds) {
+        item(0, &tr::code_retry(wait), MF_GRAYED);
     }
     item(0, "", MF_SEPARATOR);
     if v.installed_ui && v.snapshot.as_ref().is_some_and(|s| s.pending.is_some()) {
@@ -563,13 +641,20 @@ unsafe fn offer_action(hwnd: HWND, id: usize, original: Option<&Snapshot>) -> Re
     let changed = || io::Error::other(tr::menu_changed());
     let shown = original.ok_or_else(changed)?;
     let latest = view().snapshot.ok_or_else(changed)?;
+    if shown.offer_id() != latest.offer_id() { return Err(changed()); }
     if id == CANCEL_CODE {
-        let request = match (&shown.access, &latest.access) {
-            (Some(a), Some(b)) if a.generation == b.generation => Request::VoidCode { generation: a.generation },
-            (None, None) => Request::CancelCode {},
-            _ => return Err(changed()),
-        };
-        send_action(hwnd, request);
+        send_action(hwnd, id, shown.selected_void(&latest).ok_or_else(changed)?);
+        return Ok(());
+    }
+    if matches!(id, COPY | COPY_CODE | LINK) {
+        let shown = shown.clone();
+        let target = hwnd as usize;
+        background(hwnd, COPY, move || {
+            let fresh = call(panel_request())?;
+            let text = shown.selected_copy(&fresh, id == LINK, id == COPY_CODE)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+            copy(target as HWND, text, true)
+        });
         return Ok(());
     }
     let purpose = match id {
@@ -579,12 +664,19 @@ unsafe fn offer_action(hwnd: HWND, id: usize, original: Option<&Snapshot>) -> Re
         _ => return Err(changed()),
     };
     let role = match shown.selected_code(purpose, &latest).ok_or_else(changed)? {
-        Request::CreateCode { purpose: Use::Temporary, .. } => "--review-visit",
-        Request::CreateCode { purpose: Use::Pair, .. } => "--review-pair",
-        Request::Generate {} => "--review-code",
+        Request::ReplaceCode { purpose, expected, .. } => Role::ReplaceCode(purpose, expected),
+        Request::Generate {} => Role::Generate,
         _ => return Err(changed()),
     };
-    start_role(hwnd, role)
+    start_role(hwnd, &role.argument())
+}
+
+fn request_exit(hwnd: HWND, ask: impl FnOnce() -> bool) {
+    if OPERATIONS.with_borrow(|ops| ops.closing.is_none()) && ask() {
+        OPERATIONS.with_borrow_mut(|ops| ops.closing = Some(std::time::Instant::now()));
+        POLL.with_borrow_mut(TrayPoll::invalidate);
+        pump(hwnd);
+    }
 }
 
 unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
@@ -599,22 +691,10 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         EXIT => {
-            if confirm(
-                tr::quit_tray_warning(),
-            ) {
-                if s.controller.is_some() || s.terminals != 0 {
-                    let target = hwnd as usize;
-                    std::thread::spawn(move || {
-                        let failed = call(Request::Disconnect {}).is_err();
-                        PostMessageW(target as HWND, EXIT_READY, failed as usize, 0);
-                    });
-                    return Ok(());
-                }
-                DestroyWindow(hwnd);
-            }
+            request_exit(hwnd, || confirm(tr::quit_tray_warning()));
             return Ok(());
         }
-        GENERATE | LEGACY | PAIR | CANCEL_CODE => {
+        GENERATE | LEGACY | PAIR | CANCEL_CODE | COPY | COPY_CODE | LINK => {
             let shown = OFFER.take();
             return offer_action(hwnd, id, shown.as_ref().or(v.snapshot.as_ref()));
         }
@@ -628,22 +708,11 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(hwnd, id, clicked_target(id)),
-        COPY_CODE => {
-            return copy(hwnd, s.code.ok_or_else(denied)?, true)
-                .map_err(|_| io::Error::other(tr::copy_failed()));
-        }
-        COPY | LINK if s.access.is_some() => {
-            return copy(hwnd, s.invitation(id == LINK).ok_or_else(denied)?, true)
-                .map_err(|_| io::Error::other(tr::copy_failed()));
-        }
-        COPY => {
-            return s.copy_pairing_info(|text| copy(hwnd, text, true)).map_err(io::Error::other);
-        }
         ADDRESS => return copy(hwnd, s.addresses.lan.ok_or_else(denied)?, false),
         TICKET => return copy(hwnd, s.addresses.ticket.ok_or_else(denied)?, false),
         TOGGLE if s.enabled => {
             if confirm(tr::pause_warning()) {
-                send_action(hwnd, Request::Pause {});
+                send_action(hwnd, id, Request::Pause {});
             }
             return Ok(());
         }
@@ -660,7 +729,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             "--uninstall"
         }
         DENY => {
-            send_action(hwnd, Request::Deny { id: s.pending.ok_or_else(denied)?.0 });
+            send_action(hwnd, id, Request::Deny { id: s.pending.ok_or_else(denied)?.0 });
             return Ok(());
         }
         APPROVE => {
@@ -675,7 +744,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
 }
 
 unsafe fn start_role(hwnd: HWND, role: &str) -> Result<()> {
-    if !view().busy {
+    if !view().busy && OPERATIONS.with_borrow(|ops| ops.closing.is_none()) {
         VIEW.with_borrow_mut(|v| v.busy = true);
         let target = hwnd as usize;
         let role = role.to_owned();
@@ -1037,7 +1106,7 @@ unsafe fn create_buttons(hwnd: HWND, module: HINSTANCE) -> Result<()> {
         if b.is_null() {
             return Err(io::Error::last_os_error());
         }
-        if matches!(id, DISCONNECT_DESKTOP | GENERATE | CANCEL_CODE) {
+        if matches!(id, DISCONNECT_DESKTOP | GENERATE | CANCEL_CODE | COPY) {
             let original = GetWindowLongPtrW(b, GWLP_WNDPROC);
             BUTTON.set(std::mem::transmute::<isize, WNDPROC>(original));
             SetWindowLongPtrW(b, GWLP_WNDPROC, disconnect_button as *const () as isize);
@@ -1091,17 +1160,30 @@ unsafe fn resize(hwnd: HWND, dpi: u32) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER => refresh(hwnd),
+        WM_TIMER => {
+            let overdue = OPERATIONS.with_borrow_mut(|ops| ops.overdue(std::time::Instant::now()));
+            if overdue && confirm(tr::tray_exit_pending()) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            refresh(hwnd);
+        }
         POLLED => match POLL.with_borrow_mut(TrayPoll::take) {
             Some(reply) => apply_poll(hwnd, reply),
             None => refresh(hwnd),
         },
-        EXIT_READY => {
-            if w == 0 { DestroyWindow(hwnd); } else { error(tr::query_failed()); }
-        }
         ACTION_DONE => {
-            POLL.with_borrow_mut(TrayPoll::invalidate);
-            if w != 0 { error(tr::query_failed()); }
+            let exit = OPERATIONS.with_borrow_mut(|ops| {
+                let exit = ops.running.take() == Some(EXIT) && ops.closing.is_some();
+                if w != 0 { ops.closing = None; }
+                exit
+            });
+            if w != 0 {
+                error(if w == 2 { tr::menu_changed() } else { tr::query_failed() });
+            } else if exit {
+                DestroyWindow(hwnd);
+                return 0;
+            }
             refresh(hwnd);
         }
         WM_PAINT => paint(hwnd),
@@ -1122,9 +1204,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             if let Err(e) = result {
                 error(&e.to_string());
             }
-            if IsWindow(hwnd) != 0 {
-                refresh(hwnd);
-            }
+            // The operation's completion triggers the next read. A
+            // duplicate click must not enqueue an extra status query.
         }
         DONE => {
             POLL.with_borrow_mut(TrayPoll::invalidate);
@@ -1268,6 +1349,78 @@ pub fn run(show: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::local::DesktopVisit;
+
+    #[test]
+    fn an_open_menu_cannot_target_a_replacement_or_a_missing_service_reply() {
+        let mut shown = visit("one");
+        shown.access = Some(AccessPanel { generation: 1, ..Default::default() });
+        let mut latest = shown.clone();
+        latest.access = Some(AccessPanel { generation: 2, purpose: Use::Pair, ..Default::default() });
+        for snapshot in [Some(latest), None] {
+            VIEW.with_borrow_mut(|view| view.snapshot = snapshot);
+            for id in [COPY, COPY_CODE, LINK, CANCEL_CODE, GENERATE, PAIR, LEGACY] {
+                let err = unsafe { offer_action(null_mut(), id, Some(&shown)) }.unwrap_err();
+                assert_eq!(err.to_string(), tr::menu_changed());
+                // The panel button path also keeps the snapshot at press time.
+                OFFER.set(Some(shown.clone()));
+                let err = unsafe { command(null_mut(), id) }.unwrap_err();
+                assert_eq!(err.to_string(), tr::menu_changed());
+            }
+        }
+        assert!(!OPERATIONS.with_borrow(Operations::busy));
+        assert!(!view().busy);
+    }
+
+    #[test]
+    fn an_unanswered_panel_query_never_enables_legacy_commands() {
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::BrokenPipe, io::ErrorKind::WouldBlock] {
+            let (_, snapshot) = panel_reply(Ok(Some(true)), || Err(kind.into()));
+            VIEW.with_borrow_mut(|view| view.snapshot = snapshot);
+            let current = view();
+            for (id, _, _, enabled) in current.buttons() {
+                if matches!(id, GENERATE | CANCEL_CODE | COPY) {
+                    assert!(!enabled);
+                    assert!(unsafe { offer_action(null_mut(), id, current.snapshot.as_ref()) }.is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exit_waits_for_clicks_behind_a_slow_poll_and_rechecks_after_confirmation() {
+        let (release, delay) = std::sync::mpsc::channel();
+        let (done, completed) = std::sync::mpsc::channel();
+        let shown = visit("one");
+        VIEW.with_borrow_mut(|view| view.snapshot = Some(shown.clone()));
+        POLL.with_borrow_mut(|poll| poll.start(move || {
+            delay.recv().unwrap();
+            (Ok(Some(true)), Some(visit("one")))
+        }, move || done.send(()).unwrap()));
+        for _ in 0..2 {
+            unsafe { offer_action(null_mut(), CANCEL_CODE, Some(&shown)).unwrap(); }
+            dispatch_disconnect(null_mut(), shown.disconnect_target().unwrap()).unwrap();
+        }
+        request_exit(null_mut(), || true);
+        request_exit(null_mut(), || panic!("duplicate prompt"));
+        // The poll still owns the pipe slot. Inspect and discard these
+        // commands before releasing it so this test cannot call a service.
+        let mut ops = OPERATIONS.take();
+        assert!(ops.running.is_none());
+        assert_eq!(ops.queue.iter().map(|r| r.0).collect::<Vec<_>>(), [CANCEL_CODE, DISCONNECT_DESKTOP]);
+        let at = ops.closing.unwrap();
+        assert!(!ops.overdue(at + Duration::from_secs(4)));
+        assert!(ops.overdue(at + Duration::from_secs(5)));
+        release.send(()).unwrap();
+        completed.recv().unwrap();
+        assert!(POLL.with_borrow_mut(TrayPoll::take).is_none());
+
+        let mut requests = Vec::new();
+        disconnect_on_exit(|request| {
+            requests.push(request);
+            Ok(visit("joined during confirmation"))
+        }).unwrap();
+        assert_eq!(requests, [Request::TrayStatus {}, Request::Disconnect {}]);
+    }
 
     #[test]
     fn invalidating_a_hidden_code_is_distinct_from_disconnect_and_copy() {
