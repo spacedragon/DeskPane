@@ -143,6 +143,24 @@ impl Desk {
             .unwrap()
             .body
     }
+    /// Asks for a pairing in the old way, with a valid code.
+    async fn six_digits(&self, name: &str) -> MessageBody {
+        let code = self.rt.start_pairing_window(None, crate::pairing::CODE_TTL).await;
+        let mut stream = self.plain().await;
+        let request = WireMessage::v1(MessageBody::PairRequest(deskpane_protocol::PairRequest {
+            client_id: name.into(),
+            client_name: "App".into(),
+            pairing_code: code,
+        }));
+        deskpane_protocol::write_message(&mut stream, &request)
+            .await
+            .unwrap();
+        deskpane_protocol::read_message(&mut stream)
+            .await
+            .unwrap()
+            .unwrap()
+            .body
+    }
     #[allow(deprecated)]
     async fn plain(&self) -> ClientStream<TcpStream> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -594,9 +612,19 @@ async fn a_lost_save_is_settled_without_quic() {
             }
             assert_eq!(desk.saved(), if committed { vec![] } else { old });
             assert_eq!(desk.rt.codes().host.is_paired(place), !committed);
-            while !desk.rt.codes().saving.is_empty() {
+            // The same device again, right after a pairing that was saved.
+            desk.pair(&device).await;
+            let code = desk.code(Purpose::LongTerm).await;
+            let started = desk.start(&code).await;
+            desk.rt
+                .saves
+                .lose_result
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(started.finish(&device).await, Err(Reason::Refused));
+            while desk.rt.codes().checking.contains(&place) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            assert!(desk.saved().is_empty() && !desk.rt.codes().host.is_paired(place));
         })
         .await
     }
@@ -643,6 +671,190 @@ async fn closing_the_service_ends_a_waiting_connection() {
         let mut wire = desk.wire().await;
         desk.rt.service_gate.as_ref().unwrap().send_replace(false);
         assert!(read(&mut wire.stream).await.is_err());
+    })
+    .await
+}
+
+/// At the limit a known device may replace its own pairing, because it proves
+/// its key. A new one finds no room, also under the name of a known one.
+#[tokio::test]
+async fn a_full_host_lets_a_paired_device_pair_again() {
+    within(async {
+        let desk = Desk::with_gate(true).await;
+        let device = SecretKey::generate();
+        let (_, _, earlier) = desk.pair(&device).await;
+        let known = desk.saved().remove(0);
+        desk.rt
+            .change_state(None, move |state| {
+                for n in 1..crate::local::MAX_DEVICES {
+                    state.paired_clients.push(crate::config::PairedClient {
+                        client_id: format!("old-{n}"),
+                        ..known.clone()
+                    });
+                }
+                Some(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(desk.saved().len(), crate::local::MAX_DEVICES);
+
+        let code = desk.code(Purpose::LongTerm).await;
+        let stranger = SecretKey::generate();
+        let refused = desk.start(&code).await.finish(&stranger).await;
+        assert_eq!(refused, Err(Reason::Busy));
+        // The code is still valid.
+        let token = desk.start(&code).await.finish(&device).await.unwrap();
+        assert_ne!(token, earlier);
+        let saved = desk.saved();
+        assert_eq!(saved.len(), crate::local::MAX_DEVICES);
+        let own: Vec<_> = saved.iter().filter(|c| c.client_id == id(&device)).collect();
+        assert!(own.len() == 1 && own[0].auth_token == token);
+        assert!(!saved.iter().any(|c| c.client_id == id(&stranger)));
+        assert!(matches!(
+            desk.hello(&id(&device), &token).await,
+            MessageBody::Welcome(_)
+        ));
+        assert!(matches!(
+            desk.hello(&id(&device), &earlier).await,
+            MessageBody::Error(_)
+        ));
+
+        // Names alone prove nothing, whether they are free or not.
+        for name in ["old-1", "new"] {
+            let answer = desk.six_digits(name).await;
+            let MessageBody::PairResponse(answer) = answer else {
+                panic!("{answer:?}")
+            };
+            assert_eq!(answer.reason.as_deref(), Some("pairing_device_limit"));
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn six_digits_never_pair_under_the_name_of_a_proven_device() {
+    within(async {
+        let desk = Desk::new().await;
+        let device = SecretKey::generate();
+        let (_, _, token) = desk.pair(&device).await;
+        let before = desk.saved();
+        for name in [id(&device), id(&SecretKey::generate()), "tls:anything".into()] {
+            let answer = desk.six_digits(&name).await;
+            assert!(matches!(answer, MessageBody::Error(_)), "{answer:?}");
+            assert_eq!(desk.saved(), before);
+        }
+        assert!(matches!(
+            desk.hello(&id(&device), &token).await,
+            MessageBody::Welcome(_)
+        ));
+        let answer = desk.six_digits("OLD-CLIENT").await;
+        assert!(matches!(answer, MessageBody::PairResponse(a) if a.approved));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn devices_with_the_same_name_can_be_told_apart() {
+    within(async {
+        let desk = Desk::new().await;
+        let devices = [SecretKey::generate(), SecretKey::generate()];
+        for device in &devices {
+            desk.pair(device).await;
+        }
+        let saved = desk.saved();
+        for (client, device) in saved.iter().zip(&devices) {
+            let key = &device.public().to_string()[..8];
+            assert_eq!(client.client_name, "App");
+            assert_eq!(crate::short_id::display_name(client), format!("App {key} · App"));
+        }
+    })
+    .await
+}
+
+/// Taking the pairing away also takes back its result.
+#[tokio::test]
+async fn a_retry_after_a_revocation_gets_nothing() {
+    within(async {
+        let desk = Desk::new().await;
+        let device = SecretKey::generate();
+        let (code, attempt, token) = desk.pair(&device).await;
+        let again = desk.retry(&code, attempt).await.unwrap();
+        assert_eq!(again.finish(&device).await, Ok(token.clone()));
+        // This one has already proven the code when the owner decides.
+        let late = desk.retry(&code, attempt).await.unwrap();
+        desk.rt.revoke_client(&id(&device)).await.unwrap();
+        assert_eq!(late.finish(&device).await, Err(Reason::RetryUnknown));
+        assert_eq!(
+            desk.retry(&code, attempt).await.err(),
+            Some(Reason::RetryUnknown)
+        );
+        assert!(desk.saved().is_empty());
+        assert!(matches!(
+            desk.hello(&id(&device), &token).await,
+            MessageBody::Error(_)
+        ));
+    })
+    .await
+}
+
+/// Changing the kind of connection buys no more guesses.
+#[tokio::test]
+async fn wrong_codes_over_tls_and_quic_count_together() {
+    use deskpane_iroh::{iroh::endpoint::presets, Endpoint, EndpointAddr, RelayMode};
+    within(async {
+        let desk = Desk::new().await;
+        let server =
+            crate::iroh_server::IrohServer::start_with_options(desk.rt.clone(), 0, true)
+                .await
+                .unwrap()
+                .unwrap();
+        let code = desk.code(Purpose::LongTerm).await;
+        let wrong = if code == "AAA-AAA" { "AAA-AAB" } else { "AAA-AAA" };
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        // Whether the Host proves that it knows this code.
+        let guess = async |quic: bool, code: &str| {
+            let mut wire = desk.wire().await;
+            let (entry, code) = (Some(wire.pass()), Code::parse(code).unwrap());
+            if !quic {
+                let (client, first) = Client::start(wire.binding(), code, entry).unwrap();
+                wire.send(first).await;
+                return client.check(wire.receive().await).is_ok();
+            }
+            let key = wire.location["key"].as_str().unwrap().parse().unwrap();
+            let port = wire.location["port"].as_u64().unwrap() as u16;
+            let addr = EndpointAddr::new(key).with_ip_addr(([127, 0, 0, 1], port).into());
+            let conn = endpoint.connect(addr, crate::short_id::ALPN).await.unwrap();
+            let mut exporter = Bytes([0; 32]);
+            conn.export_keying_material(&mut exporter.0, EXPORTER_LABEL, b"")
+                .unwrap();
+            let binding = Connection::new(conn.remote_id(), endpoint.id(), exporter);
+            let (client, first) = Client::start(binding, code, entry).unwrap();
+            let (mut send, mut receive) = conn.open_bi().await.unwrap();
+            write(&mut send, first).await.unwrap();
+            client.check(read(&mut receive).await.unwrap()).is_ok()
+        };
+        for n in 1..=5 {
+            assert!(!guess(n % 2 == 0, wrong).await);
+            assert_eq!(desk.used(), Some((n, n)));
+        }
+        // The Host does not say that the guesses are used up. From now on the
+        // right code is wrong too.
+        for quic in [false, true] {
+            assert!(!guess(quic, &code).await);
+        }
+        let next = desk.code(Purpose::LongTerm).await;
+        for quic in [false, true] {
+            assert!(guess(quic, &next).await);
+        }
+        assert!(desk.saved().is_empty());
+        server.shutdown().await;
     })
     .await
 }

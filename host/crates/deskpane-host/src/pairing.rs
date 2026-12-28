@@ -52,9 +52,10 @@ pub(crate) struct PairingCodes {
     pub locates: std::collections::HashMap<std::net::IpAddr, VecDeque<Instant>>,
     pub endpoint: Option<CodeEndpoint>,
     pub before_save: std::collections::HashMap<[u8; 32], crate::config::PairedClient>,
-    /// The client IDs of pairings being saved. A key alone does not tell
-    /// which kind of connection it belongs to.
-    pub saving: std::collections::HashMap<[u8; 32], String>,
+    /// The client ID behind the key of every device that has paired over TLS
+    /// since the start. That key is only a hash. A check of the disk needs the
+    /// ID, however many pairings of the device have been saved meanwhile.
+    pub tls_ids: std::collections::HashMap<[u8; 32], String>,
     pub writer_epoch: u64,
     pub writing: Option<[u8; 32]>,
     #[cfg(test)]

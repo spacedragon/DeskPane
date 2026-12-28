@@ -457,11 +457,13 @@ pub struct Admission {
     pub kind: Kind,
     pub name: String,
 }
+/// What every such name begins with. Nobody else may use one.
+pub const TLS_PREFIX: &str = "tls:";
 /// The name of a device that proved its key in an exchange over TLS. It is
 /// apart from the name that the same key has over QUIC, because later TLS
 /// connections prove only the token.
 pub fn tls_device_id(device: &EndpointId) -> String {
-    format!("tls:{device}")
+    format!("{TLS_PREFIX}{device}")
 }
 
 impl Admission {

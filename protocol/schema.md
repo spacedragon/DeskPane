@@ -386,14 +386,17 @@ wrong, expired, revoked or missing.
 | `busy` | The Host works on too many exchanges. Try again later | The Host has no room for another device or guest. For a `retry`, the result is not available yet |
 | `code_used` | Not sent | Another client, or an earlier attempt of this one, has used the code |
 | `retry_unknown` | The attempt to repeat is unknown | The result is no longer current. Over TLS also: the finish does not prove the device of the original pairing |
-| `direct_required` | Not sent | Only over TLS: a temporary code needs a picture and therefore QUIC. The code stays valid |
+| `direct_required` | Not sent | Only over TLS: a temporary code needs a picture and therefore QUIC. The code stays valid. If this answer is missing, the client does not say so |
 
 A `location` without `key` means that the Host has no QUIC listener. The
-client then uses the exchange over TLS at once. If the Host answers `locate`
-but not the reported UDP port within 3 seconds, the client uses it too, on the
-connection that is still open. A Host that closes this connection without an
-answer does not know the exchange over TLS. The client then says that the Host
-has no listener, or names the port, because it cannot know the reason.
+client then uses the exchange over TLS at once. It also uses it, on the
+connection that is still open, if it cannot open a UDP socket, or if it has no
+QUIC connection to the reported port within 3 seconds. That time includes
+listing its own networks and opening the socket. Once the client has sent
+`code_start` over QUIC, or the Host has refused, it does not change over. A Host
+that closes this connection without an answer does not know the exchange over
+TLS. The client then says that the Host has no listener, or names the port,
+because it cannot know the reason.
 A `location` without `pass` means that the Host has no free pass. Outside the
 LAN the client then stops before it connects and tries again later.
 
@@ -522,4 +525,7 @@ digits of the device key. Later TLS connections send this ID in Hello with the
 token, and pin the certificate. The ID is apart from the one that the same key
 has over QUIC. The client saves the certificate only after KE2 has proven it,
 and names the Host by it, never by the `host_id` that it is told. Pairings made
-with six digits keep the client ID of the installation.
+with six digits keep the client ID of the installation. A `pair_request` may not
+use an ID that starts with `tls:`, because six digits prove no device. A Host
+that is full lets a device replace its own pairing only if an exchange, or
+QUIC, has proven the key behind its ID.

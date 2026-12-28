@@ -27,10 +27,13 @@ pub fn key(id: &str) -> Key {
         .unwrap_or_else(|| Sha256::digest(id.as_bytes()).into())
 }
 
+/// A device that has proven its key can call itself like any other. A part of
+/// the key tells them apart.
 pub fn display_name(c: &PairedClient) -> String {
-    let Some(id) = c
-        .client_id
+    let id = &c.client_id;
+    let Some(id) = id
         .strip_prefix(PREFIX)
+        .or_else(|| id.strip_prefix(deskpane_code::TLS_PREFIX))
         .and_then(|id| id.parse::<EndpointId>().ok())
     else {
         return c.client_name.clone();
@@ -251,7 +254,9 @@ async fn settle(
                 name,
             } => {
                 let id = id.clone().ok_or(Reason::Refused)?;
-                rt.codes().saving.insert(device, id.clone());
+                if id.starts_with(deskpane_code::TLS_PREFIX) {
+                    rt.codes().tls_ids.insert(device, id.clone());
+                }
                 let token = Token(Zeroizing::new(rand::random()));
                 let client = client(id.clone(), name, &token, kind);
                 let grant = rt.saves.register(
@@ -271,12 +276,6 @@ async fn settle(
                         codes.before_save.remove(&device);
                         let _ = codes.host.saved(now(), guard, None);
                     }
-                    // A check that starts here still needs the ID.
-                    let mut codes = host.codes();
-                    if !codes.checking.contains(&device) {
-                        codes.saving.remove(&device);
-                    }
-                    drop(codes);
                     matches!(result, Ok(crate::policy::PairOutcome::Saved))
                 })
                 .await
@@ -600,7 +599,7 @@ impl HostRuntime {
 }
 
 /// What tests of the client have to see and to hold up in a real Host.
-#[doc(hidden)]
+#[cfg(feature = "test-support")]
 impl HostRuntime {
     pub fn code_attempts(&self) -> Option<(u8, u8)> {
         self.codes().host.attempts()
@@ -730,15 +729,14 @@ async fn maintain_while(rt: Arc<HostRuntime>, active: fn(&PairingCodes) -> bool)
         for check in checks {
             let runtime = rt.clone();
             tokio::spawn(async move {
-                let known = runtime.codes().saving.get(&check.key).cloned();
+                let tls = runtime.codes().tls_ids.get(&check.key).cloned();
                 let quic = || Some(deskpane_iroh::device_id(EndpointId::from_bytes(&check.key).ok()?));
-                let Some(id) = known.or_else(quic) else {
+                let Some(id) = tls.or_else(quic) else {
                     return;
                 };
                 while runtime.reconcile(&check, &id).await.is_err() {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
-                runtime.codes().saving.remove(&check.key);
             });
         }
     }
