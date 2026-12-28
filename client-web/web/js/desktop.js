@@ -75,11 +75,12 @@ export class Desktop {
     if (visible && this.hostControl && this.target && this.capabilities.webrtc_lan && this.codecs.includes('h264')
         && globalThis.RTCPeerConnection && globalThis.HTMLVideoElement?.prototype.requestVideoFrameCallback) {
       this.#lan = new LanPath(this.#picture, this.#sound, {
+        candidate: (candidate) => this.#send('rtc_candidate', { candidate }),
         offer: (sdp) => this.#send('rtc_offer', { sdp }),
         ready: () => this.#startMedia(),
         fallback: (reason) => this.#relay(reason),
       });
-      this.#lan.start(!!this.#audible);
+      this.#lan.start(!!this.#audible, this.capabilities.webrtc_ice === true);
     } else this.#startMedia();
   }
 
@@ -276,6 +277,8 @@ export class Desktop {
   #receive({ type, payload }) {
     this.#heard = this.#now();
     switch (type) {
+      case 'rtc_candidate':
+        return this.#lan?.candidate(payload.candidate);
       case 'rtc_answer':
         return this.#lan?.answer(payload.sdp);
       case 'rtc_stop':
@@ -372,7 +375,7 @@ export class Desktop {
   get route() {
     const stats = this.lanStats;
     if (!stats) return this.#link.route;
-    return stats.pair && stats.frames && stats.video ? 'lan' : 'checking';
+    return stats.pair && stats.frames && stats.video ? stats.route : 'checking';
   }
 
   get lanStats() {

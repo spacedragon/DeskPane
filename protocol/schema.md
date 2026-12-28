@@ -21,6 +21,14 @@
   - `DEFAULT_HEARTBEAT_TIMEOUT_MS = 6_000`
   - `MAX_OUTBOUND_QUEUE_LEN = 256` (priority order: Control/Session > Input > Clipboard; mouse moves coalesce when queued)
 
+## Temporary browser WebRTC
+
+A temporary browser may request `webrtc_lan: true` and `webrtc_ice: true` in Hello. The Host negotiates these only for an authenticated temporary desktop with control, video and the independent stream path. Absence of `webrtc_lan` retains relay media. Absence of `webrtc_ice` with LAN enabled retains the private IPv4 ICE Lite exchange. A full ICE Welcome returns `webrtc_ice: true` or, in loopback isolation, `false` to suppress public discovery.
+
+One candidate-free `rtc_offer` and one `rtc_answer` carry SDP (up to 32 KiB each) including credentials and DTLS fingerprints. Full ICE permits `rtc_candidate` in either direction on this same authenticated stream. Its `candidate` field is one SDP candidate line without the `a=` prefix (up to 512 bytes). Peers use BUNDLE, UDP and RTP component 1. The Host processes at most eight signalled candidates per peer, restricted to numeric public host or server-reflexive addresses and ports 1024–65535. Loopback isolation accepts only IPv4 localhost. No peer-supplied name is resolved. The ordered `deskpane-v1` DataChannel cannot signal candidates, renew authorization or start streams.
+
+`rtc_stop` ends this media path and releases input before relay recovery. The iroh connection owns the peer lifetime, including after path selection. See [browser path verification](../docs/web-client.md#checking-the-selected-path).
+
 ## Envelope
 
 ```json

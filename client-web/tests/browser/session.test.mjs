@@ -104,6 +104,99 @@ const cover = (page) => page.locator('#cover').innerText();
 describe(BROWSER, { concurrency: 4 }, () => {
   const chrome = { skip: BROWSER !== 'chrome' };
 
+  it('full ICE opens both UDP mappings before either side can receive checks', chrome, async (t) => {
+    const { host, page, seen } = await setup(t, { lan: true });
+    assert.equal(await page.evaluate(() => !!window.peer), false);
+    // Two independent loopback mappings. Drop unsolicited traffic until
+    // BOTH peers have sent a Binding request to the other side's mapping.
+    const lan = createSocket('udp4');
+    let opened = 0, privateChecks = 0, privateFirst = false;
+    await new Promise((ready) => lan.bind(0, '127.0.0.1', ready));
+    t.after(() => lan.close());
+    lan.on('message', (bytes) => {
+      if (bytes.length >= 20 && bytes.readUInt16BE() === 1 && bytes.readUInt32BE(4) === 0x2112a442) {
+        if (!privateChecks) privateFirst = opened === 0;
+        privateChecks++;
+      }
+    });
+    const sockets = [createSocket('udp4'), createSocket('udp4')];
+    const ports = [];
+    for (const [i, s] of sockets.entries()) {
+      await new Promise((ready) => s.bind(0, '127.0.0.1', ready));
+      t.after(() => s.close());
+      s.on('message', (bytes, from) => {
+        if (!ports[i] && bytes.length >= 20 && bytes.readUInt16BE() === 1 && bytes.readUInt32BE(4) === 0x2112a442) {
+          ports[i] = from.port;
+          opened++;
+        }
+        if (opened === 2 && from.port === ports[i]) sockets[1 - i].send(bytes, ports[1 - i], '127.0.0.1');
+      });
+    }
+    await page.evaluate(async ([client, server, privatePort]) => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      const candidate = (port) => `candidate:1 1 udp 1686052607 203.0.113.10 ${port} typ srflx raddr 0.0.0.0 rport 0`;
+      const loopback = (s) => s.replace('203.0.113.10', '127.0.0.1');
+      // Replace the mapping service and the public addresses only. Never
+      // contact an external service from the isolated browser or test Host.
+      window.RTCPeerConnection = class extends RTCPeerConnection {
+        constructor(options) {
+          super({ ...options, iceServers: [] });
+          window.discovery = options.iceServers[0]?.urls === 'stun:stun.cloudflare.com:3478';
+        }
+        async setRemoteDescription(answer) {
+          await super.setRemoteDescription(answer);
+          window.applied = performance.now();
+          this.onicecandidate({ candidate: { candidate: candidate(client) } });
+        }
+        addIceCandidate(init) {
+          window.incomingAt = performance.now() - window.applied;
+          return super.addIceCandidate({ ...init, candidate: loopback(init.candidate) });
+        }
+      };
+      RelayTransport.prototype.open = async function (...args) {
+        const link = await open.apply(this, args);
+        if (link.welcome.capabilities.webrtc_ice !== false) throw new Error('expected isolated full ICE');
+        link.welcome.capabilities.webrtc_ice = true;
+        const { send, listen } = link;
+        link.send = (type, body) => {
+          if (type === 'rtc_candidate') {
+            if (body.candidate !== candidate(client)) return;
+            window.outgoingAt = performance.now() - window.applied;
+            return send(type, { candidate: loopback(body.candidate) });
+          }
+          return send(type, body);
+        };
+        link.listen = (on) => listen({
+          ...on,
+          message(msg) {
+            if (msg.type === 'rtc_answer') {
+              // Keep an actual private candidate with a silent destination.
+              msg.payload.sdp = msg.payload.sdp.replace(/^(a=candidate:.* 127\.0\.0\.1 )\d+ /gm, (_, prefix) => `${prefix}${privatePort} `);
+              on.message(msg);
+              on.message({ type: 'rtc_candidate', payload: { candidate: candidate(server) } });
+            } else on.message(msg);
+          },
+        });
+        return link;
+      };
+    }, [...sockets, lan].map((s) => s.address().port));
+    const key = await host('key');
+    await connect(page, key);
+    assert.equal(opened, 2, JSON.stringify({ host: !!ports[0], browser: !!ports[1] }));
+    assert.ok(privateFirst && privateChecks > 0);
+    const grace = await page.evaluate(() => [window.outgoingAt, window.incomingAt]);
+    t.diagnostic(JSON.stringify({ privateChecks, grace }));
+    assert.ok(grace.every((ms) => ms >= 245 && ms < 2000));
+    assert.ok(await page.evaluate(() => window.discovery && window.dc.readyState === 'open'));
+    await until('control on direct media', () => page.locator('#stage.controlling').count());
+    await holdW(page, host);
+    await page.keyboard.up('KeyW');
+    await until('key release', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+    assert.ok(!seen.some((s) => s.includes(key) || /candidate:|203\.0\.113\.10|a=ice-|a=fingerprint:|rtc_offer|rtc_answer/.test(s)));
+    assert.ok(!seen.some((s) => s.startsWith('request ') && !/^request http:\/\/127\.0\.0\.1:\d+\/[^?# ]* $/.test(s)));
+  });
+
   it('WebRTC carries H.264, Opus and input, then releases on fallback', chrome, async (t) => {
     const { host, page } = await connected(t, { lan: true });
     await page.click('#more');
@@ -209,7 +302,12 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.equal((await host('sessions')).length, 1);
   });
 
-  it('silent ICE after slow authentication still brings up the relay desktop', chrome, async (t) => {
+  for (const discovery of [false, true]) {
+    it(`silent ICE after slow authentication still brings up the relay desktop (${discovery ? 'full' : 'local'})`,
+      chrome, (t) => silent(t, discovery));
+  }
+
+  async function silent(t, discovery) {
     const host = await startHost();
     const line = await slowLine(host.relay, 300);
     const site = await serve(line.relay);
@@ -231,7 +329,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await new Promise((ready) => sink.bind(0, '127.0.0.1', ready));
     await page.goto(site.url);
     await acknowledge(page);
-    await page.evaluate(async (port) => {
+    await page.evaluate(async ({ port, discovery }) => {
       const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
       const data = window.progress = { offers: 0, answers: 0, stops: 0, frames: 0, packets: 0, connected: false };
       const { open } = RelayTransport.prototype;
@@ -240,6 +338,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
       RelayTransport.prototype.open = async function (...args) {
         const link = await open.apply(this, args);
         data.auth = now();
+        link.welcome.capabilities.webrtc_ice = discovery;
         const { send, listen } = link;
         link.send = (type, payload) => {
           if (type === 'rtc_offer') { data.offers++; data.offer = now(); }
@@ -254,6 +353,13 @@ describe(BROWSER, { concurrency: 4 }, () => {
         });
         return link;
       };
+      // Keep production discovery timing and block external DNS/UDP.
+      window.RTCPeerConnection = class extends RTCPeerConnection {
+        constructor(options) {
+          super({ ...options, iceServers: [] });
+          data.discovery = options.iceServers[0]?.urls === 'stun:stun.cloudflare.com:3478';
+        }
+      };
       const { setRemoteDescription } = RTCPeerConnection.prototype;
       RTCPeerConnection.prototype.setRemoteDescription = async function (description) {
         this.oniceconnectionstatechange = () => {
@@ -263,7 +369,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
         await setRemoteDescription.call(this, { type: description.type, sdp });
         data.answers++; data.answer = now();
       };
-    }, sink.address().port);
+    }, { port: sink.address().port, discovery });
     const progress = () => page.evaluate(() => window.progress);
     await enter(page, await host('key', line.port));
     try {
@@ -281,14 +387,16 @@ describe(BROWSER, { concurrency: 4 }, () => {
       assert.equal(p.answers, 1);
       assert.equal(p.stops, 1);
       assert.ok(p.timeout && !p.connected && checks > 0);
-      assert.ok(p.auth >= 3000 && p.stop - p.auth >= 3450);
+      assert.equal(p.discovery, discovery);
+      const deadline = discovery ? 5500 : 3500;
+      assert.ok(p.auth >= 3000 && p.stop - p.auth >= deadline - 50 && p.stop - p.offer < deadline + 1500);
       assert.ok(p.first > p.stop && p.frames > 1);
       assert.equal(p.closed, undefined);
       assert.equal((await host('sessions')).length, 1);
     } finally {
       t.diagnostic(JSON.stringify({ checks, ...await progress() }));
     }
-  });
+  }
 
   it('WebRTC cannot sustain a session when only signalling is cut', chrome, async (t) => {
     const host = await startHost();

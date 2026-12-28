@@ -61,6 +61,7 @@ impl MessagePriority {
             | MessageBody::SetVideoPolicy(_)
             | MessageBody::StopStream(_)
             | MessageBody::RequestIdr(_)
+            | MessageBody::RtcCandidate { .. }
             | MessageBody::RtcOffer { .. }
             | MessageBody::RtcAnswer { .. }
             | MessageBody::RtcStop { .. }

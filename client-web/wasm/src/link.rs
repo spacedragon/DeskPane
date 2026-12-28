@@ -211,6 +211,7 @@ fn capabilities(sound: bool) -> Capabilities {
         clipboard_text: false,
         video_stream: true,
         webrtc_lan: true,
+        webrtc_ice: Some(true),
         audio_stream: sound,
         video_visibility: true,
         desktop_input: true,

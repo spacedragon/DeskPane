@@ -1,5 +1,5 @@
 // Authenticated iroh connection for the entire visit. Desktop also uses
-// this connection to signal a LAN peer and to resume media on fallback.
+// this connection to signal a WebRTC peer and to resume media on fallback.
 import init, { check_key, Client, host_message } from './wasm/deskpane_web.js';
 
 export const load = () => init({ module_or_path: new URL('./wasm/deskpane_web_bg.wasm', import.meta.url) });

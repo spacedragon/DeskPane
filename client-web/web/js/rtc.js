@@ -1,7 +1,56 @@
-// The authenticated session carries both descriptions, including ICE credentials
-// and DTLS fingerprints. Only the Host offers candidates (ICE Lite). No trickle,
-// discovery service, public STUN or TURN servers.
+// Only the authenticated desktop session carries SDP and trickled candidates.
+// Legacy Hosts remain passive. Full ICE adds public UDP, never a TURN relay.
+function scope(address = '') {
+  if (/^[\da-f:]+$/i.test(address) && address.includes(':')) {
+    if (/^f[cd]/i.test(address)) return 'overlay';
+    return /^[23][\da-f]{3}:/i.test(address) ? 'public6' : 'unknown';
+  }
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(address)) return 'unknown';
+  const [a, b] = address.split('.').map(Number);
+  if (a === 100 && b >= 64 && b < 128) return 'overlay';
+  if (a === 10 || a === 127 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168)) return 'lan';
+  return !a || a >= 224 || (a === 169 && b === 254) ? 'unknown' : 'public4';
+}
+
+export function selectedPath(reports) {
+  const video = [...reports.values()].find((r) => r.type === 'inbound-rtp' && r.kind === 'video');
+  const transport = reports.get(video?.transportId);
+  const pair = reports.get(transport?.selectedCandidatePairId);
+  const remote = reports.get(pair?.remoteCandidateId);
+  const local = reports.get(pair?.localCandidateId);
+  if (!video?.bytesReceived || pair?.state !== 'succeeded' || pair.nominated === false
+      || remote?.protocol !== 'udp' || local?.protocol !== 'udp'
+      || ![remote, local].every((c) => ['host', 'srflx', 'prflx'].includes(c.candidateType))) {
+    return { route: 'checking', pair: null, rtt: null };
+  }
+  let route = scope(remote.address);
+  if ([remote, local].some((c) => c.networkType === 'vpn' || scope(c.address) === 'overlay')) route = 'overlay';
+  if (route === 'lan' && remote.candidateType !== 'host') route = 'unknown';
+  return {
+    route,
+    pair: `${local.candidateType}/${remote.candidateType} UDP`,
+    rtt: pair.currentRoundTripTime == null ? null : pair.currentRoundTripTime * 1000,
+  };
+}
+
+function publicCandidate(line) {
+  const [, component, protocol, , address, port, typ, kind] = line.split(/\s+/);
+  return component === '1' && protocol?.toLowerCase() === 'udp' && typ === 'typ'
+    && ['host', 'srflx'].includes(kind) && Number(port) >= 1024 && scope(address).startsWith('public');
+}
+
+const LOCAL_DEADLINE = 3500;
+const INTERNET_DEADLINE = 5500;
+const LAN_GRACE = 250;
+const PUBLIC_CHECK_WINDOW = 3000;
+const MAX_INTERNET_DEADLINE = 7500;
+
 export class LanPath {
+  #internet = false;
+  #local = new Set();
+  #remote = new Set();
+  #grace;
+  #trickle = false;
   #pc;
   #dc;
   #video;
@@ -10,6 +59,9 @@ export class LanPath {
   #pending = null;
   #flush = null;
   #timer;
+  #started = 0;
+  #deadline = 0;
+  #answered = false;
   #closed = false;
   #pong = 0;
   #firstFrame;
@@ -27,10 +79,22 @@ export class LanPath {
     this.#sound = sound;
   }
 
-  async start(audio) {
-    this.#timer = setTimeout(() => this.#fail('timeout'), 3500);
+  async start(audio, internet = false) {
+    this.#internet = internet;
+    this.#started = performance.now();
+    const budget = internet ? INTERNET_DEADLINE : LOCAL_DEADLINE;
+    this.#deadline = this.#started + budget;
+    this.#timer = setTimeout(() => this.#fail('timeout'), budget);
     try {
-      const pc = this.#pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
+      const iceServers = internet ? [{ urls: 'stun:stun.cloudflare.com:3478' }] : [];
+      const pc = this.#pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
+      if (internet) pc.onicecandidate = ({ candidate }) => {
+        const line = candidate?.candidate;
+        if (!line || this.#closed || this.active || this.#local.size >= 8 || this.#local.has(line)
+            || line.length > 512 || !publicCandidate(line)) return;
+        this.#local.add(line);
+        if (this.#trickle) this.#on.candidate(line);
+      };
       pc.onconnectionstatechange = () => {
         if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) this.#fail('connection');
       };
@@ -57,9 +121,67 @@ export class LanPath {
     }
   }
 
+  candidate(line) {
+    if (!this.#internet || this.#closed || this.active || this.#remote.size >= 8 || this.#remote.has(line)
+        || line.length > 512 || !publicCandidate(line)) return;
+    this.#remote.add(line);
+    if (this.#trickle) this.#add(line);
+  }
+
+  #add(candidate) {
+    // One unsupported candidate must not end checks on the other interfaces.
+    this.#pc.addIceCandidate({ candidate, sdpMLineIndex: 0 }).catch(() => {});
+  }
+
+  #expired() {
+    return !this.active && performance.now() >= this.#deadline;
+  }
+
+  #ensureWindow(minRemaining) {
+    if (!this.#internet || this.#closed || this.active) return;
+    const now = performance.now();
+    if (now >= this.#deadline) return;
+    const target = Math.min(this.#started + MAX_INTERNET_DEADLINE, now + minRemaining);
+    if (target <= this.#deadline) return;
+    this.#deadline = target;
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => this.#fail('timeout'), Math.max(0, target - now));
+  }
+
   async answer(sdp) {
+    if (this.#closed || this.#answered || !this.#pc) return;
+    if (this.#expired()) return this.#fail('timeout');
+    this.#answered = true;
+    if (this.#internet) {
+      // Reserve the bounded public checking window before awaiting SDP apply
+      // so a slow setRemoteDescription cannot trip the initial 5500ms timer.
+      this.#ensureWindow(LAN_GRACE + PUBLIC_CHECK_WINDOW);
+    }
     try {
+      // Start with private Host addresses. Defer public host and reflexive
+      // addresses in both directions until the LAN has had a head start.
+      if (this.#internet) sdp = sdp.replace(/^a=(candidate:[^\r\n]+)\r?\n/gm, (row, line) => {
+        if (!publicCandidate(line)) return row;
+        this.candidate(line);
+        return '';
+      });
       await this.#pc.setRemoteDescription({ type: 'answer', sdp });
+      if (this.#closed || this.active) return;
+      if (this.#expired()) return this.#fail('timeout');
+      if (this.#internet && !this.#trickle) {
+        // Slow signalling must not starve public ICE checks after the answer
+        // arrives, while keeping total negotiation bounded on silence.
+        this.#ensureWindow(LAN_GRACE + PUBLIC_CHECK_WINDOW);
+        clearTimeout(this.#grace);
+        this.#grace = setTimeout(() => {
+          if (this.#closed || this.active) return;
+          if (this.#expired()) return this.#fail('timeout');
+          this.#ensureWindow(PUBLIC_CHECK_WINDOW);
+          this.#trickle = true;
+          for (const line of this.#local) this.#on.candidate(line);
+          for (const line of this.#remote) this.#add(line);
+        }, LAN_GRACE);
+      }
     } catch {
       this.#fail('answer');
     }
@@ -68,6 +190,7 @@ export class LanPath {
   #message(data) {
     if (this.#closed) return;
     if (data === 'ready' && !this.active) {
+      if (this.#expired()) return this.#fail('timeout');
       clearTimeout(this.#timer);
       this.active = true;
       this.#pong = performance.now();
@@ -134,13 +257,9 @@ export class LanPath {
     try {
       const reports = await this.#pc.getStats();
       if (this.#closed) return;
+      Object.assign(this.stats, selectedPath(reports));
       for (const report of reports.values()) {
-        if (report.type === 'transport') {
-          const pair = reports.get(report.selectedCandidatePairId);
-          const remote = reports.get(pair?.remoteCandidateId);
-          this.stats.pair = pair?.state === 'succeeded' && remote?.candidateType === 'host' && remote.protocol === 'udp';
-          this.stats.rtt = pair?.currentRoundTripTime == null ? null : pair.currentRoundTripTime * 1000;
-        } else if (report.type === 'inbound-rtp' && ['audio', 'video'].includes(report.kind)) {
+        if (report.type === 'inbound-rtp' && ['audio', 'video'].includes(report.kind)) {
           this.stats[report.kind] = report.bytesReceived;
         }
       }
@@ -197,6 +316,9 @@ export class LanPath {
   close() {
     if (this.#closed) return;
     this.#closed = true;
+    clearTimeout(this.#grace);
+    this.#local.clear();
+    this.#remote.clear();
     this.active = false;
     clearTimeout(this.#flush);
     clearTimeout(this.#firstFrame);
