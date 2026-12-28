@@ -455,12 +455,19 @@ impl MainWindowView {
                     .bg(rgb(tokens::WARNING_BG))
                     .text_color(rgb(tokens::WARNING_FG))
                     .text_size(px(12.))
-                    .child(format!("{} · {key}", tr::last_connection_unfinished()))
+                    // Long texts wrap, so the button stays inside.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(format!("{} · {key}", tr::last_connection_unfinished())),
+                    )
                     .child(
                         Button::new(("retry-pairing", index))
                             .label(tr::retry_last_connection())
                             .outline()
                             .xsmall()
+                            .flex_none()
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.retry_pairing(lost.clone(), window, cx);
