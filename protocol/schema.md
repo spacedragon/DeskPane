@@ -355,7 +355,9 @@ escapes. Sizes below are decoded bytes. Text is nonblank, measured in UTF-8 byte
 through U+202E and U+2066 through U+2069). Allow U+200C and U+200D in names
 for script shaping and joined emoji. Before sending `name` or `host_name`,
 remove forbidden characters and truncate at a UTF-8 character boundary
-within 128 bytes. Use `DeskPane` if the result is blank. Receivers reject
+within 128 bytes. Each name must contain a Unicode letter, number, punctuation
+character or symbol other than a default-ignorable code point or the blank
+Braille pattern U+2800. Use `DeskPane` if no such character remains. Receivers reject
 invalid text. Omit absent optional fields.
 
 | Member | Fields |

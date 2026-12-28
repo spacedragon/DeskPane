@@ -56,13 +56,30 @@ struct Saved {
     number: Option<String>,
     relay: String,
     due: u64,
-    recover: bool,
+    // Persist only whether a recovery PUT is needed. A monotonic deadline
+    // belongs to this process and never gates an ordinary PUT.
+    #[serde(with = "recovery")]
+    recover: Option<std::ops::Range<u64>>,
     day: u64,
     moves: u8,
     changes: u8,
     last_move: Option<u64>,
     #[serde(default)]
     put_after: u64,
+}
+mod recovery {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(
+        due: &Option<std::ops::Range<u64>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(due.is_some())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<std::ops::Range<u64>>, D::Error> {
+        Ok(bool::deserialize(d)?.then_some(0..0))
+    }
 }
 /// A single HTTP attempt. Disable transparent retries, especially for change.
 pub struct Report {
@@ -120,7 +137,7 @@ impl Reporter {
         self.relay
             .as_ref()
             .is_none_or(|(r, _)| *r != self.saved.relay)
-            || self.saved.recover
+            || self.saved.recover.is_some()
     }
     /// Connected home relay. None pauses all reports. Set reenabled only
     /// on an explicit switch from disabled to enabled, never on startup.
@@ -131,10 +148,7 @@ impl Reporter {
             self.blocked = false;
         }
         self.force |= reenabled && self.number().is_some();
-        if relay.is_none() && self.change && self.flight.is_none() {
-            self.force = false;
-            self.change = false;
-            self.saved.recover = false;
+        if relay.is_none() && std::mem::take(&mut self.change) {
             return Update::ChangeFailed;
         }
         Update::None
@@ -165,7 +179,7 @@ impl Reporter {
             || self.relay.is_none()
             || self.flight.is_some()
             || self.change
-            || self.saved.recover
+            || self.saved.recover.is_some()
             || self.saved.changes >= 3
             || self.blocked
         {
@@ -185,13 +199,12 @@ impl Reporter {
     ) -> Option<Report> {
         self.roll_day(now);
         // A lost completion is ambiguous. Recover a change only by PUT.
-        if self
+        if let Some(f) = self
             .flight
             .as_ref()
-            .is_some_and(|f| now.mono_ms.saturating_sub(f.started) >= MINUTE)
+            .filter(|f| now.mono_ms.saturating_sub(f.started) >= MINUTE)
         {
-            self.flight = None;
-            self.unavailable(now, 0);
+            self.finish(now, f.id, Reply::Unavailable(0));
         }
         if self.flight.is_some() || self.blocked || self.waiting(now) {
             return None;
@@ -206,7 +219,13 @@ impl Reporter {
             && (now.unix_ms >= self.saved.due
                 || self.saved.due.saturating_sub(now.unix_ms) > 8 * DAY);
         let moved = known && relay != &self.saved.relay;
-        let urgent = self.change || self.saved.recover || self.force;
+        let change = std::mem::take(&mut self.change);
+        let recovery_due = self
+            .saved
+            .recover
+            .as_ref()
+            .is_some_and(|wait| now.mono_ms >= wait.end);
+        let urgent = change || recovery_due || self.force;
         if !urgent && known && !due {
             if !moved
                 || self.saved.moves >= 24
@@ -224,33 +243,41 @@ impl Reporter {
             t.saturating_add(now.mono_ms.saturating_sub(base))
         });
         let mut bytes = b"deskpane-directory-v1\0".to_vec();
-        bytes.push(if self.change { 2 } else { 1 });
+        bytes.push(if change { 2 } else { 1 });
         bytes.extend(key.public().as_bytes());
         bytes.extend(time.to_be_bytes());
         bytes.extend((relay.len() as u16).to_be_bytes());
         bytes.extend(relay.as_bytes());
         bytes.extend(key.sign(&bytes).to_bytes());
         let mut body = serde_json::json!({"record":URL_SAFE_NO_PAD.encode(bytes)});
-        if self.change {
-            self.saved.recover = true;
-        } else if let Some(n) = self.number() {
-            body["number"] = Value::from(n.digits());
+        if change {
+            self.saved.recover = Some(0..0);
+        } else {
+            // Only a recovery PUT inherits the edge delay. An ordinary PUT
+            // can recover the number earlier using its own retry schedule.
+            if recovery_due && !self.force && !due && !moved && self.backoff == 0 {
+                if let Some(wait) = &self.saved.recover {
+                    self.backoff = (wait.end - wait.start).min(10 * MINUTE);
+                }
+            }
+            self.force = false;
+            if let Some(n) = self.number() {
+                body["number"] = Value::from(n.digits());
+            }
         }
         self.serial += 1;
         self.flight = Some(Flight {
             relay: relay.clone(),
-            change: self.change,
+            change,
             id: self.serial,
             started: now.mono_ms,
         });
-        self.force = false;
         Some(Report {
             body: serde_json::to_vec(&body).unwrap(),
             id: self.serial,
         })
     }
     fn unavailable(&mut self, now: Time, delay: u64) {
-        self.change = false;
         let wait = if self.backoff == 0 {
             if delay == 0 {
                 10_000
@@ -263,6 +290,30 @@ impl Reporter {
         self.backoff = wait.min(10 * MINUTE);
         self.next = now.mono_ms.saturating_add(wait);
     }
+    // A click is consumed at dispatch. No reply can create another click.
+    fn finish_change(&mut self, now: Time, reply: Reply) -> Update {
+        self.saved.recover = None;
+        match reply {
+            Reply::Accepted(n) if Some(n) != self.number() => {
+                self.saved.changes = self.saved.changes.saturating_add(1);
+                self.saved.number = Some(n.digits().to_owned());
+                Update::Changed(n)
+            }
+            Reply::Limited(delay) => Update::ChangeLimited {
+                retry_ms: if delay == 0 { MINUTE } else { delay },
+            },
+            Reply::Clock(t) | Reply::Conflict(t) => {
+                self.suggestion = Some((t, now.mono_ms.saturating_add(1000)));
+                Update::ChangeFailed
+            }
+            Reply::Unavailable(delay) => {
+                let wait = if delay == 0 { 10_000 } else { delay };
+                self.saved.recover = Some(now.mono_ms..now.mono_ms.saturating_add(wait));
+                Update::None
+            }
+            Reply::BadRequest | Reply::Accepted(_) => Update::ChangeFailed,
+        }
+    }
     pub fn complete(&mut self, now: Time, report: Report, reply: Reply) -> Update {
         self.finish(now, report.id, reply)
     }
@@ -271,29 +322,29 @@ impl Reporter {
             return Update::None;
         };
         self.roll_day(now);
+        if change {
+            return self.finish_change(now, reply);
+        }
         self.next = now.mono_ms;
         match reply {
             Reply::Accepted(n) => {
                 let changed = self.number().is_some_and(|old| old != n);
-                let changing = change || self.saved.recover;
+                let changing = self.saved.recover.is_some();
                 if changing && changed {
                     self.saved.changes = self.saved.changes.saturating_add(1);
                 }
-                if !change && self.saved.number.is_some() && self.saved.relay != relay {
+                if self.saved.number.is_some() && self.saved.relay != relay {
                     self.saved.moves = self.saved.moves.saturating_add(1);
                     self.saved.last_move = Some(now.unix_ms);
                 }
-                if !change {
-                    self.saved.put_after = 0;
-                }
+                self.saved.put_after = 0;
                 self.corrected = false;
                 self.saved.number = Some(n.digits().to_owned());
                 self.saved.relay = relay;
                 self.saved.due = now
                     .unix_ms
                     .saturating_add(7 * DAY + rand::thread_rng().gen_range(0..DAY));
-                self.saved.recover = false;
-                self.change = false;
+                self.saved.recover = None;
                 self.backoff = 0;
                 return if changed {
                     Update::Changed(n)
@@ -307,10 +358,6 @@ impl Reporter {
                 self.suggestion = Some((t, now.mono_ms.saturating_add(1000)));
                 if self.corrected {
                     self.unavailable(now, 0);
-                    if change {
-                        self.saved.recover = false;
-                        return Update::ChangeFailed;
-                    }
                 } else {
                     self.next = self.next.saturating_add(1000);
                     self.corrected = true;
@@ -320,19 +367,12 @@ impl Reporter {
             }
             Reply::BadRequest => {
                 self.blocked = true;
-                if change || self.saved.recover {
-                    self.saved.recover = false;
-                    self.change = false;
+                if self.saved.recover.take().is_some() {
                     return Update::ChangeFailed;
                 }
             }
             Reply::Limited(delay) => {
                 let wait = if delay == 0 { MINUTE } else { delay };
-                if change {
-                    self.saved.recover = false;
-                    self.change = false;
-                    return Update::ChangeLimited { retry_ms: wait };
-                }
                 self.saved.put_after = now.unix_ms.saturating_add(wait);
                 self.next = now.mono_ms.saturating_add(wait);
                 self.force = true;
@@ -493,8 +533,9 @@ mod tests {
         let mut r = ready();
         assert!(r.change(t(0)));
         assert!(r.poll(t(0), &key(), false, false).is_some());
-        r.respond(t(0), Reply::Clock(4000));
+        assert_eq!(r.respond(t(0), Reply::Clock(4000)), Update::ChangeFailed);
         assert!(r.poll(t(999), &key(), true, true).is_none());
+        assert!(r.change(t(1000)));
         assert_eq!(
             signed_at(r.poll(t(1000), &key(), false, false).unwrap()),
             4000
@@ -735,11 +776,6 @@ mod tests {
             assert!(r.change(t(0)));
             r.poll(t(0), &key(), false, false).unwrap();
             let update = match reply {
-                Reply::Clock(_) => {
-                    r.respond(t(0), Reply::Conflict(1000));
-                    r.poll(t(1000), &key(), false, false).unwrap();
-                    r.respond(t(1000), reply)
-                }
                 Reply::Unavailable(_) => {
                     r.respond(t(0), reply);
                     r.poll(t(10000), &key(), false, false).unwrap();
@@ -764,5 +800,122 @@ mod tests {
                 assert_eq!(bytes(r.poll(t(now), &key(), false, false).unwrap())[22], 1);
             }
         }
+    }
+
+    #[test]
+    fn offline_change_rejection_never_rotates_after_reconnect() {
+        for reply in [Reply::Clock(5000), Reply::Conflict(5000)] {
+            let mut r = ready();
+            assert!(r.change(t(0)));
+            assert_eq!(bytes(r.poll(t(0), &key(), false, false).unwrap())[22], 2);
+            r.observe(t(1), None, false);
+            assert_eq!(r.respond(t(2), reply), Update::ChangeFailed);
+            r.observe(t(DAY), Some(RELAY), false);
+            assert!(r.poll(t(DAY), &key(), false, false).is_none());
+            assert!(r.change(t(DAY)));
+            let data = bytes(r.poll(t(DAY), &key(), false, false).unwrap());
+            assert_eq!(data[22], 2);
+            assert_eq!(
+                u64::from_be_bytes(data[55..63].try_into().unwrap()),
+                5000 + DAY - 1002
+            );
+        }
+    }
+    #[test]
+    fn change_cannot_consume_pending_put() {
+        for reply in [
+            Reply::Limited(DAY),
+            Reply::BadRequest,
+            Reply::Clock(3000),
+            Reply::Conflict(3000),
+            Reply::Accepted(other()),
+            Reply::Unavailable(15000),
+        ] {
+            let mut r = ready();
+            r.observe(t(0), Some(RELAY), true);
+            r.poll(t(0), &key(), false, false).unwrap();
+            r.respond(t(0), Reply::Limited(MINUTE));
+            assert!(r.change(t(MINUTE)));
+            assert_eq!(
+                bytes(r.poll(t(MINUTE), &key(), false, false).unwrap())[22],
+                2
+            );
+            let before = (r.force, r.next, r.backoff, r.saved.put_after, r.saved.due);
+            r.respond(t(MINUTE), reply);
+            assert_eq!(
+                (r.force, r.next, r.backoff, r.saved.put_after, r.saved.due),
+                before
+            );
+            assert_eq!(
+                bytes(r.poll(t(MINUTE), &key(), false, false).unwrap())[22],
+                1
+            );
+        }
+    }
+    #[test]
+    fn randomized_clicks_are_single_use_and_puts_survive() {
+        use rand::{rngs::StdRng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(90);
+        let key = key();
+        for _ in 0..64 {
+            let mut r = ready();
+            r.observe(t(0), Some(RELAY), true);
+            r.poll(t(0), &key, false, false).unwrap();
+            r.respond(t(0), Reply::Limited(1000));
+            let mut clicked = false;
+            let mut put = false;
+            for step in 1..=20 {
+                let now = t(step * 1000);
+                match rng.gen_range(0..6) {
+                    0 => {
+                        r.observe(now, None, false);
+                        clicked = false;
+                    }
+                    1 => {
+                        r.observe(now, Some(RELAY), false);
+                    }
+                    2 | 3 if r.change(now) => clicked = true,
+                    _ => {}
+                }
+                if rng.gen_bool(0.5) {
+                    continue;
+                }
+                if let Some(report) = r.poll(now, &key, false, false) {
+                    let op = bytes(report)[22];
+                    if op == 1 {
+                        put = true;
+                        break;
+                    }
+                    assert_eq!(op, 2);
+                    assert!(std::mem::take(&mut clicked));
+                    let reply = match rng.gen_range(0..6) {
+                        0 => Reply::Limited(DAY),
+                        1 => Reply::BadRequest,
+                        2 => Reply::Clock(10000),
+                        3 => Reply::Conflict(10000),
+                        4 => Reply::Unavailable(0),
+                        _ => Reply::Accepted(other()),
+                    };
+                    r.respond(now, reply);
+                }
+            }
+            if !put {
+                r.observe(t(DAY), None, false);
+                r.observe(t(DAY), Some(RELAY), false);
+                assert_eq!(bytes(r.poll(t(DAY), &key, false, false).unwrap())[22], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn disconnected_ambiguous_change_recovers_by_put() {
+        let mut r = ready();
+        assert!(r.change(t(0)));
+        r.poll(t(0), &key(), false, false).unwrap();
+        r.observe(t(1), None, false);
+        assert_eq!(r.respond(t(2), Reply::Unavailable(0)), Update::None);
+        assert!(r.poll(t(DAY), &key(), false, false).is_none());
+        r.observe(t(DAY), Some(RELAY), false);
+        assert_eq!(bytes(r.poll(t(DAY), &key(), false, false).unwrap())[22], 1);
     }
 }
