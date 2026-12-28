@@ -131,8 +131,13 @@ impl AppController {
             }
             return;
         }
-        // Its tabs would reconnect with the token this one replaces.
-        close_host_windows(&host_id, [&mut self.terminal_windows], cx);
+        // They would reconnect with the token this one replaces.
+        close_host_windows(
+            &host_id,
+            [&mut self.terminal_windows, &mut self.file_transfer_windows],
+            cx,
+        );
+        self.file_transfer_views.remove(&host_id);
         // Later the user may be busy with another device.
         if wanted || self.selected_host_id.is_none() {
             self.select_host(host_id.clone());

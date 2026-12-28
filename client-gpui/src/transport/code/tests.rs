@@ -251,6 +251,8 @@ enum Reply {
     RefuseEarly(Reason),
     Refuse(Reason),
     Silence,
+    /// Closes as soon as it has the first message.
+    Hangup,
 }
 
 impl Peer {
@@ -278,6 +280,9 @@ impl Peer {
                         connection.closed().await;
                         return;
                     }
+                    if let Reply::Hangup = &*reply {
+                        return connection.close(0u32.into(), b"");
+                    }
                     let asked = Asked::parse(bound, start).unwrap();
                     let code = Code::parse(code).unwrap();
                     let Ok((proof, answer)) = asked.answer(Some((&code, purpose))) else { return };
@@ -292,7 +297,7 @@ impl Peer {
                             token: deskpane_protocol::code::Token("token".into()),
                         },
                         Reply::Refuse(reason) => Message::CodeError { reason: *reason },
-                        Reply::RefuseEarly(_) => unreachable!(),
+                        Reply::RefuseEarly(_) | Reply::Hangup => unreachable!(),
                         Reply::Silence => {
                             connection.close(0u32.into(), b"");
                             return;
@@ -596,7 +601,9 @@ async fn a_silent_udp_port_is_named_and_not_explained() {
     let answer = format!(r#"{{"version":1,"type":"location","payload":{{"key":"{key}","port":{udp}}}}}"#);
     let (port, _task) = location("127.0.0.1", answer).await;
     let way = Way::Address { host: "127.0.0.1".into(), port };
-    let result = App::new().enter(way, "K7Q2MX").await;
+    let mut app = App::new();
+    app.codes.direct = Duration::from_secs(1);
+    let result = app.enter(way, "K7Q2MX").await;
     assert!(matches!(result, Err(Failure::UdpSilent(port)) if port == udp), "{result:?}");
 }
 

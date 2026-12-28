@@ -1,6 +1,6 @@
 //! The exchange over TLS, on networks without UDP and with Hosts without QUIC.
 use super::*;
-use crate::transport::DeskPaneTransport;
+use crate::transport::{DeskPaneTransport, iroh::Bind};
 use deskpane_host::config::TlsIdentity;
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
@@ -99,9 +99,117 @@ async fn a_network_without_udp_still_allows_a_long_term_pairing() {
     let (host, mut app) = (Host::start("Office").await, App::new());
     let (_socket, port) = silent().await;
     app.codes.silent_udp = Some(port);
+    app.codes.direct = Duration::from_millis(300);
     let record = pairs_and_connects(&host, &mut app).await;
     // The same network again, now with a saved pairing.
     connects(&host, &app, &record).await;
+}
+
+/// The connection over TCP is already there. It must not matter why there is
+/// none over UDP.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_that_gets_no_udp_socket_pairs_over_tcp() {
+    let host = Host::start("Office").await;
+    for bind in [Bind::Fails, Bind::Takes(Duration::from_secs(3600))] {
+        let mut app = App::new();
+        app.codes.bind = bind;
+        if let Bind::Takes(_) = bind {
+            app.codes.direct = Duration::from_millis(300);
+        }
+        let code = host.code(Purpose::LongTerm).await;
+        let granted = app.enter(host.way(), &code).await.unwrap();
+        assert!(granted.record.host_id.starts_with("tls:"), "{bind:?}");
+        connects(&host, &app, &granted.record).await;
+    }
+    // Every other way has only UDP, and says what is wrong.
+    let mut app = App::new();
+    app.codes.bind = Bind::Fails;
+    let nearby = Way::Nearby(host.behind(host.quic()));
+    let result = app.enter(nearby, "K7Q-2MX").await;
+    assert!(matches!(&result, Err(Failure::Other(text)) if text == tr::network_error()), "{result:?}");
+}
+
+/// The three seconds are for everything before the first message.
+#[tokio::test(start_paused = true)]
+async fn binding_and_dialing_share_three_seconds() {
+    let (_socket, port) = silent().await;
+    let way = Way::Address { host: "127.0.0.1".into(), port };
+    for bind in [Bind::Works, Bind::Takes(Duration::from_secs(2)), Bind::Takes(Duration::MAX)] {
+        let mut app = App::new();
+        (app.codes.bind, app.codes.direct) = (bind, DIRECT);
+        let addr = EndpointAddr::new(SecretKey::generate().public())
+            .with_ip_addr(([127, 0, 0, 1], port).into());
+        let start = tokio::time::Instant::now();
+        let result = app.codes.open(&way, Found { addr, entry: None, udp: Some(port) }).await;
+        assert!(matches!(result, Err(Failure::UdpSilent(silent)) if silent == port), "{bind:?}");
+        let took = start.elapsed();
+        assert!((3000..3050).contains(&took.as_millis()), "{bind:?}: {took:?}");
+    }
+}
+
+/// Once the Host has answered over QUIC, the other connection stays unused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exchange_that_has_begun_never_moves_to_tcp() {
+    for (alpn, reply, expected) in [
+        (ALPN, Reply::RefuseEarly(Reason::Refused), "NotAdmitted"),
+        (ALPN, Reply::RefuseEarly(Reason::Busy), "Busy"),
+        (ALPN, Reply::Hangup, "NoAnswer"),
+        (ALPN, Reply::Refuse(Reason::CodeUsed), "CodeUsed"),
+        (&b"deskpane/other"[..], Reply::Accept, "OldHost"),
+    ] {
+        let peer = Peer::start(alpn, None, "K7Q-2MX", Purpose::LongTerm, reply).await;
+        let quic = Some((peer.endpoint.id(), peer.endpoint.bound_sockets()[0].port()));
+        let (used, mut uses) = mpsc::unbounded_channel();
+        let (way, ..) = false_host(quic, move |mut client| {
+            let used = used.clone();
+            async move {
+                if read(&mut client).await.is_some() {
+                    used.send(()).unwrap();
+                }
+            }
+        })
+        .await;
+        let failure = App::new().enter(way, "K7Q-2MX").await.unwrap_err();
+        assert_eq!(format!("{failure:?}"), expected);
+        assert!(uses.try_recv().is_err(), "{expected}: sent over TCP too");
+    }
+}
+
+/// The code is right, but there would be no picture. Only the Host knows
+/// whether the code can be used again.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_refusal_promises_that_the_code_stays_valid() {
+    for (answer, expected) in [
+        (Some(Reason::DirectRequired), "DirectRequired"),
+        (Some(Reason::CodeUsed), "CodeUsed"),
+        (Some(Reason::Busy), "DirectUnclear"),
+        (None, "DirectUnclear"),
+    ] {
+        let certificate = Arc::new(std::sync::OnceLock::<String>::new());
+        let own = certificate.clone();
+        let (way, identity, _task) = impostor(move |mut client| {
+            let own = own.clone();
+            async move {
+                let own = own.get().unwrap();
+                let own = std::array::from_fn(|i| u8::from_str_radix(&own[2 * i..2 * i + 2], 16).unwrap());
+                let tls = client.get_ref().1;
+                let exporter = tls.export_keying_material([0; 32], EXPORTER_LABEL, Some(b""));
+                let bound = Bound::tls(own, Bytes(exporter.unwrap()));
+                let asked = Asked::parse(bound, read(&mut client).await.unwrap()).unwrap();
+                let code = Code::parse("K7Q-2MX").unwrap();
+                let (_, reply) = asked.answer(Some((&code, Purpose::Temporary))).unwrap();
+                write(&mut client, &reply).await.unwrap();
+                assert!(matches!(read(&mut client).await, Some(Message::CodeFinish { .. })));
+                if let Some(reason) = answer {
+                    write(&mut client, &Message::CodeError { reason }).await.unwrap();
+                }
+            }
+        })
+        .await;
+        certificate.set(identity.fingerprint_sha256).unwrap();
+        let failure = App::new().enter(way, "K7Q-2MX").await.unwrap_err();
+        assert_eq!(format!("{failure:?}"), expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -128,6 +236,7 @@ async fn a_temporary_code_over_tls_stays_valid_for_another_network() {
     let code = host.code(Purpose::Temporary).await;
     let (_socket, port) = silent().await;
     app.codes.silent_udp = Some(port);
+    app.codes.direct = Duration::from_millis(300);
     for _ in 0..2 {
         let refused = app.enter(host.way(), &code).await;
         assert!(matches!(refused, Err(Failure::DirectRequired)), "{refused:?}");
@@ -136,7 +245,7 @@ async fn a_temporary_code_over_tls_stays_valid_for_another_network() {
     assert_eq!(app.files(), Vec::<String>::new());
     assert!(host.paired().await.is_empty());
 
-    app.codes.silent_udp = None;
+    app.restart(None);
     let granted = app.enter(host.way(), &code).await.unwrap();
     let desk = Desk::new(granted.visit.unwrap());
     let seen = desk.open(&granted.record, Opening::default()).await;
@@ -270,6 +379,18 @@ where
     F: Fn(TlsStream<TcpStream>) -> Work + Send + 'static,
     Work: Future<Output = ()> + Send + 'static,
 {
+    false_host(None, serve).await
+}
+
+/// The same, but it names this key and port.
+async fn false_host<F, Work>(
+    quic: Option<(EndpointId, u16)>,
+    serve: F,
+) -> (Way, TlsIdentity, JoinHandle<()>)
+where
+    F: Fn(TlsStream<TcpStream>) -> Work + Send + 'static,
+    Work: Future<Output = ()> + Send + 'static,
+{
     let dir = tempfile::tempdir().unwrap();
     let identity = HostStore::new(dir.path()).unwrap().load_or_generate_tls("False").unwrap();
     let acceptor = deskpane_host::server::build_tls_acceptor(&identity).unwrap();
@@ -281,7 +402,11 @@ where
             let Ok(length) = stream.read_u32().await else { continue };
             stream.read_exact(&mut vec![0; length as usize]).await.unwrap();
             let pass = serde_json::to_string(&Bytes([5; 32])).unwrap();
-            let answer = format!(r#"{{"version":1,"type":"location","payload":{{"pass":{pass}}}}}"#);
+            let quic = quic
+                .map(|(key, port)| format!(r#""key":"{key}","port":{port},"#))
+                .unwrap_or_default();
+            let answer =
+                format!(r#"{{"version":1,"type":"location","payload":{{{quic}"pass":{pass}}}}}"#);
             stream.write_u32(answer.len() as u32).await.unwrap();
             stream.write_all(answer.as_bytes()).await.unwrap();
             stream.flush().await.unwrap();

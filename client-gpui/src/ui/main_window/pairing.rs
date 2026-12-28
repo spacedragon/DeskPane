@@ -89,6 +89,7 @@ fn explain(failure: &Failure, method: Option<Method>, unfinished: bool) -> Probl
         Failure::UdpSilent(port) => return (Field::Address, tr::udp_silent(port)),
         Failure::NoEndpoint => (Field::Address, tr::host_without_endpoint()),
         Failure::DirectRequired => (Field::Code, tr::visit_needs_udp()),
+        Failure::DirectUnclear => (Field::Code, tr::visit_needs_udp_unclear()),
         // Nobody has looked at the code yet.
         Failure::NotAdmitted => match method {
             Some(Method::Nearby) => (Field::General, tr::not_admitted_nearby()),

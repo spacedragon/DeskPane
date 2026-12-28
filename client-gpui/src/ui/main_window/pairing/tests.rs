@@ -508,6 +508,7 @@ fn every_failure_is_shown_next_to_its_field() {
         (Failure::AddressUnreachable, Address, tr::address_silent()),
         (Failure::NoEndpoint, Address, tr::host_without_endpoint()),
         (Failure::DirectRequired, Code, tr::visit_needs_udp()),
+        (Failure::DirectUnclear, Code, tr::visit_needs_udp_unclear()),
         (Failure::WrongCode, Code, tr::code_wrong()),
         (Failure::WrongRetryCode, Code, tr::retry_code_wrong()),
         (Failure::CodeUsed, Code, tr::code_used()),

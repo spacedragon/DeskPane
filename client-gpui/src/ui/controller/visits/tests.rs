@@ -1269,8 +1269,20 @@ fn a_pairing_over_tls_opens_no_empty_desktop_and_replaces_its_own_record() {
     app.act(|ctrl, _| {
         // Paired in the old way, with the certificate that is proven now.
         ctrl.save_pairing(place("office", "ab"), None);
+        ctrl.save_pairing(place("other", "ef"), None);
         ctrl.pairings.set_clipboard("office", false);
     });
+    app.until("the old pairings", |ctrl| ctrl.store_data.hosts.len() == 2);
+    app.act(|ctrl, cx| {
+        ctrl.open_file_transfer_window(Some("office".into()), cx);
+        ctrl.open_file_transfer_window(Some("other".into()), cx);
+    });
+    let open = |ctrl: &AppController| {
+        let mut open: Vec<_> = ctrl.file_transfer_windows.keys().cloned().collect();
+        open.sort();
+        open
+    };
+    app.act(move |ctrl, _| assert_eq!(open(ctrl), ["office", "other"]));
     for (host_id, certificate) in [("tls:ab", "ab"), ("tls:cd", "cd")] {
         app.act(|ctrl, cx| answer(ctrl, cx, host_id, certificate));
         app.until("the pairing", |ctrl| !ctrl.pairing_in_progress);
@@ -1287,8 +1299,43 @@ fn a_pairing_over_tls_opens_no_empty_desktop_and_replaces_its_own_record() {
             .iter()
             .map(|h| (h.host_id.as_str(), h.auth_token.as_str(), h.clipboard_enabled))
             .collect();
-        assert_eq!(hosts, [("office", "new", false), ("tls:cd", "new", true)]);
+        let other = ("other", "old", true);
+        assert_eq!(hosts, [("office", "new", false), other, ("tls:cd", "new", true)]);
         assert_eq!(ctrl.selected_host_id.as_deref(), Some("tls:cd"));
+        // It would go on with the old token.
+        assert_eq!(open(ctrl), ["other"]);
+        assert!(!ctrl.file_transfer_views.contains_key("office"));
+        ctrl.notices.clear();
+    });
+
+    // The user has left the dialog before this one is saved.
+    app.act(|ctrl, cx| {
+        answer(ctrl, cx, "tls:cd", "cd");
+        ctrl.leave_dialog();
+    });
+    app.until("the pairing", |ctrl| ctrl.pairings.is_saved() && !ctrl.notices.is_empty());
+    app.act(|ctrl, _| {
+        let texts: Vec<_> = ctrl.notices.iter().map(|notice| notice.message.as_str()).collect();
+        assert_eq!(texts, [tr::paired_without_picture()]);
+        assert!(ctrl.pairing_status.is_none() && !ctrl.is_session_open());
+    });
+
+    // Its page leads to the terminal and files, unless a capture card is there.
+    app.act(|ctrl, _| {
+        let devices = |external| {
+            let id = if external { "card" } else { "camera" };
+            vec![VideoDeviceInfo { id: id.into(), is_external: external, ..Default::default() }]
+        };
+        for (devices, bare) in [(vec![], true), (devices(false), true), (devices(true), false)] {
+            ctrl.video_devices = devices;
+            ctrl.reconcile_standby_preview_for_selected_host();
+            assert_eq!(ctrl.has_no_picture(), bare);
+        }
+        let chosen = VideoSourcePreference::LocalDevice { device_id: "unplugged".into() };
+        ctrl.edit_profile(Surface::Settings, |profile| profile.source = chosen);
+        ctrl.video_devices.clear();
+        ctrl.reconcile_standby_preview_for_selected_host();
+        assert!(!ctrl.has_no_picture() && ctrl.missing_source(Surface::Settings).is_some());
     });
 }
 

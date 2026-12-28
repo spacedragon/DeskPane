@@ -29,9 +29,12 @@ const ALPN: &[u8] = b"deskpane/code/1";
 const NO_APPLICATION_PROTOCOL: u8 = 120;
 const EXCHANGE: Duration = Duration::from_secs(30);
 const DIAL: Duration = Duration::from_secs(12);
-/// A network that lets only TCP through never answers over UDP. Many tests at
-/// once can keep a Host on the same computer busy for longer.
-const DIAL_ADDRESS: Duration = Duration::from_secs(if cfg!(test) { 15 } else { 3 });
+/// A network that lets only TCP through never answers over UDP. After this
+/// time an address is asked over TLS instead. It includes everything that this
+/// computer does before: listing its networks, opening sockets and dialing.
+const DIRECT: Duration = Duration::from_secs(3);
+/// How long to wait for the Host's refusal of a visit without a picture.
+const REFUSAL: Duration = Duration::from_secs(5);
 /// Waits before repeating an attempt whose result was lost.
 const REPEAT: [u64; 5] = [1, 2, 3, 5, 8];
 
@@ -105,7 +108,10 @@ pub enum Failure {
     /// The Host answers over TCP and says that it has no endpoint for codes.
     NoEndpoint,
     /// The code is right, but a visitor needs a picture, and only TCP works.
+    /// The Host has refused, so the code can still be used.
     DirectRequired,
+    /// The same, but the Host did not say what became of the code.
+    DirectUnclear,
     /// The Host refused before it looked at the code.
     NotAdmitted,
     /// Only the check of the Host's proof can tell.
@@ -139,6 +145,7 @@ impl std::fmt::Debug for Failure {
             Self::UdpSilent(_) => "UdpSilent",
             Self::NoEndpoint => "NoEndpoint",
             Self::DirectRequired => "DirectRequired",
+            Self::DirectUnclear => "DirectUnclear",
             Self::NotAdmitted => "NotAdmitted",
             Self::WrongCode => "WrongCode",
             Self::WrongRetryCode => "WrongRetryCode",
@@ -183,6 +190,12 @@ pub struct Codes {
     /// A port that swallows everything, as a network without UDP does.
     #[cfg(test)]
     pub silent_udp: Option<u16>,
+    /// Instead of `DIRECT`. Many tests at once can keep a Host on the same
+    /// computer busy for longer.
+    #[cfg(test)]
+    pub direct: Duration,
+    #[cfg(test)]
+    pub(super) bind: super::iroh::Bind,
 }
 
 /// Why an exchange ended without a result.
@@ -198,9 +211,20 @@ enum Stop {
 struct Found {
     addr: EndpointAddr,
     entry: Option<Entry>,
-    wait: Duration,
     /// The port that a manual address reported.
     udp: Option<u16>,
+}
+
+/// A connection over QUIC on which nothing about the code was sent yet.
+struct Direct {
+    key: SecretKey,
+    visit: IrohTransport,
+    endpoint: Arc<SharedEndpoint>,
+    connection: Connection,
+    stream: BoxedHostStream,
+    bound: Bound,
+    place: Place,
+    entry: Option<Entry>,
 }
 
 /// The TLS connection to an address that the user entered. It stays open while
@@ -243,6 +267,10 @@ impl Codes {
             cut: None,
             #[cfg(test)]
             silent_udp: None,
+            #[cfg(test)]
+            direct: Duration::from_secs(15),
+            #[cfg(test)]
+            bind: Default::default(),
         }
     }
 
@@ -260,7 +288,8 @@ impl Codes {
     async fn start(&self, way: Way, code: &str, name: &str) -> Result<Granted, Failure> {
         let Way::Address { host, port } = &way else {
             let found = self.find(&way).await?;
-            return self.over_quic(&way, found, code, name).await;
+            let direct = self.open(&way, found).await?;
+            return self.over_quic(&way, direct, code, name).await;
         };
         let mut located = locate(host, *port, None).await?;
         let Some((addr, udp)) = located.quic.take() else {
@@ -274,36 +303,89 @@ impl Codes {
             None => (addr, udp),
         };
         let entry = located.pass().map(Entry::Pass);
-        #[cfg(not(test))]
-        let wait = DIAL_ADDRESS;
-        #[cfg(test)]
-        let wait = self.silent_udp.map_or(DIAL_ADDRESS, |_| Duration::from_millis(300));
-        let found = Found { addr, entry, wait, udp: Some(udp) };
-        match self.over_quic(&way, found, code, name).await {
+        match self.open(&way, Found { addr, entry, udp: Some(udp) }).await {
+            Ok(direct) => self.over_quic(&way, direct, code, name).await,
+            // The Host has refused.
+            Err(failure @ (Failure::OldHost | Failure::Busy)) => Err(failure),
             // Nothing has used the pass yet.
-            Err(silent @ Failure::UdpSilent(_)) => {
-                self.over_tls(located, silent, code, name).await
-            }
-            result => result,
+            Err(failure) => self.over_tls(located, failure, code, name).await,
         }
+    }
+
+    /// Everything up to the first message of an exchange over QUIC.
+    async fn open(&self, way: &Way, found: Found) -> Result<Direct, Failure> {
+        let udp = found.udp;
+        let work = self.connect(way, found);
+        let result = match udp {
+            None => work.await,
+            Some(_) => {
+                #[cfg(not(test))]
+                let wait = DIRECT;
+                #[cfg(test)]
+                let wait = self.direct;
+                tokio::time::timeout(wait, work).await.unwrap_or(Err(Failure::NoAnswer))
+            }
+        };
+        let (direct, lan) = result.map_err(|failure| match (failure, udp) {
+            (Failure::NoAnswer, Some(port)) => Failure::UdpSilent(port),
+            (failure, _) => failure,
+        })?;
+        // The Host admits an exchange without number or pass only on a path
+        // that both sides know to be local. It would call the code wrong.
+        if lan
+            && !deskpane_iroh::loopback_only()
+            && deskpane_iroh::approval::wait_lan(&direct.connection).await.is_err()
+            && direct.entry.is_none()
+        {
+            return Err(match way {
+                Way::Address { .. } => Failure::Busy,
+                _ => Failure::Other(tr::lan_direct_unverifiable().into()),
+            });
+        }
+        Ok(direct)
+    }
+
+    /// The flag tells whether the endpoint is limited to the LAN.
+    async fn connect(&self, way: &Way, found: Found) -> Result<(Direct, bool), Failure> {
+        let Found { mut addr, entry, .. } = found;
+        let key = SecretKey::generate();
+        let visit = IrohTransport::visit(key.clone());
+        #[cfg(test)]
+        let visit = visit.binding(self.bind);
+        let (endpoint, lan) = reach(way, &visit, &mut addr).await?;
+        // A Host without a free pass is busy. From here it would refuse.
+        if matches!(way, Way::Address { .. }) && !lan && entry.is_none() {
+            return Err(Failure::Busy);
+        }
+        let place = Place::Quic(format!("{PREFIX}{}", EndpointTicket::new(addr.clone())));
+        let connection = dial(&endpoint.0, addr, DIAL).await.inspect_err(|failure| {
+            if matches!((way, failure), (Way::Number(_), Failure::NoAnswer)) {
+                self.directory.forget_number();
+            }
+        })?;
+        let (stream, bound) =
+            quic_stream(&connection, key.public()).await.ok_or(Failure::NoAnswer)?;
+        Ok((Direct { key, visit, endpoint, connection, stream, bound, place, entry }, lan))
     }
 
     async fn over_quic(
         &self,
         way: &Way,
-        mut found: Found,
+        direct: Direct,
         code: &str,
         name: &str,
     ) -> Result<Granted, Failure> {
-        let key = SecretKey::generate();
-        let visit = IrohTransport::visit(key.clone());
-        let (endpoint, lan) = reach(way, &visit, &mut found.addr).await?;
-        // A Host without a free pass is busy. From here it would refuse.
-        if matches!(way, Way::Address { .. }) && !lan && found.entry.is_none() {
-            return Err(Failure::Busy);
+        let Direct { key, visit, endpoint, connection, stream, bound, place, entry } = direct;
+        let line = Line { stream, bound, tls: false, place: &place, code, name };
+        let mut proven = None;
+        let result = self.exchange(line, Start { entry, retry: None }, &mut proven).await;
+        connection.close(0u32.into(), b"done");
+        // The number may belong to another Host by now.
+        if matches!((way, &result), (Way::Number(_), Err(Stop::Early(Failure::NotAdmitted)))) {
+            self.directory.forget_number();
         }
-        let result = self.offer(way, found, &endpoint, lan, key, code, name).await;
-        let (lost, message) = result?;
+        let (lost, message) =
+            self.settle(result, proven, place, Some(key), Some(&endpoint), code, name).await?;
         let visit = (lost.purpose == Purpose::Temporary).then(|| visit.keeping(endpoint));
         self.granted(&lost, message, visit).await
     }
@@ -335,54 +417,6 @@ impl Codes {
                 self.granted(&lost, message, None).await
             }
         }
-    }
-
-    async fn offer(
-        &self,
-        way: &Way,
-        found: Found,
-        endpoint: &Arc<SharedEndpoint>,
-        lan: bool,
-        key: SecretKey,
-        code: &str,
-        name: &str,
-    ) -> Result<(Unconfirmed, Message), Failure> {
-        let Found { addr, entry, wait, udp } = found;
-        let place = Place::Quic(format!("{PREFIX}{}", EndpointTicket::new(addr.clone())));
-        let connection = match dial(&endpoint.0, addr.clone(), wait).await {
-            Err(failure) => {
-                if let (Failure::NoAnswer, Some(port)) = (&failure, udp) {
-                    return Err(Failure::UdpSilent(port));
-                }
-                if matches!((way, &failure), (Way::Number(_), Failure::NoAnswer)) {
-                    self.directory.forget_number();
-                }
-                return Err(failure);
-            }
-            Ok(connection) => connection,
-        };
-        // The Host admits an exchange without number or pass only on a path
-        // that both sides know to be local. It would call the code wrong.
-        if lan
-            && !deskpane_iroh::loopback_only()
-            && deskpane_iroh::approval::wait_lan(&connection).await.is_err()
-            && entry.is_none()
-        {
-            return Err(match way {
-                Way::Address { .. } => Failure::Busy,
-                _ => Failure::Other(tr::lan_direct_unverifiable().into()),
-            });
-        }
-        let line = quic_line(&connection, key.public(), &place, code, name).await;
-        let line = line.ok_or(Failure::NoAnswer)?;
-        let mut proven = None;
-        let result = self.exchange(line, Start { entry, retry: None }, &mut proven).await;
-        connection.close(0u32.into(), b"done");
-        // The number may belong to another Host by now.
-        if matches!((way, &result), (Way::Number(_), Err(Stop::Early(Failure::NotAdmitted)))) {
-            self.directory.forget_number();
-        }
-        self.settle(result, proven, place, Some(key), Some(endpoint), code, name).await
     }
 
     /// The end of a new attempt. After a lost answer the app can ask again,
@@ -461,8 +495,9 @@ impl Codes {
                 let endpoint = endpoint.ok_or(Failure::NoAnswer)?;
                 let connection = dial(&endpoint.0, addr, DIAL).await?;
                 let me = endpoint.0.id();
-                let line = quic_line(&connection, me, &lost.place, code, name).await;
-                let line = line.ok_or(Failure::NoAnswer)?;
+                let (stream, bound) =
+                    quic_stream(&connection, me).await.ok_or(Failure::NoAnswer)?;
+                let line = Line { stream, bound, tls: false, place: &lost.place, code, name };
                 let result = self.exchange(line, Start { entry: None, retry }, &mut None).await;
                 connection.close(0u32.into(), b"done");
                 result
@@ -566,13 +601,20 @@ impl Codes {
         let (attempt, purpose) = (verified.attempt(), verified.purpose());
         if tls && purpose == Purpose::Temporary {
             // The Host can only refuse this. It hears that the code was right,
-            // so that the attempt does not count.
-            if let Ok(finish) = verified.finish(name.to_owned(), Kind::App, None)
-                && write(&mut stream, &finish).await.is_some()
-            {
-                read(&mut stream).await;
-            }
-            return Err(early(Failure::DirectRequired));
+            // so that the attempt does not count. Without its answer nobody
+            // knows whether it heard that.
+            let finish = verified.finish(name.to_owned(), Kind::App, None).ok();
+            let refusal = tokio::time::timeout(REFUSAL, async {
+                write(&mut stream, &finish?).await?;
+                read(&mut stream).await
+            });
+            return Err(early(match refusal.await {
+                Ok(Some(Message::CodeError { reason: Reason::DirectRequired })) => {
+                    Failure::DirectRequired
+                }
+                Ok(Some(Message::CodeError { reason: Reason::CodeUsed })) => Failure::CodeUsed,
+                _ => Failure::DirectUnclear,
+            }));
         }
         let mut device = None;
         if purpose == Purpose::LongTerm && (tls || !retry) {
@@ -623,7 +665,6 @@ impl Codes {
                 Lookup::Found(addr) => Ok(Found {
                     addr,
                     entry: Some(Entry::Number(number.digits().into())),
-                    wait: DIAL,
                     udp: None,
                 }),
                 Lookup::NotFound => Err(Failure::NumberUnknown),
@@ -633,7 +674,7 @@ impl Codes {
                 let ticket = address.strip_prefix(PREFIX).unwrap_or(address);
                 let mut addr = parse_ticket(ticket).map_err(|_| Failure::NoAnswer)?;
                 addr.addrs.retain(|a| a.is_ip());
-                Ok(Found { addr, entry: None, wait: DIAL, udp: None })
+                Ok(Found { addr, entry: None, udp: None })
             }
             Way::Address { .. } => unreachable!("an address is asked over TLS first"),
         }
@@ -707,19 +748,13 @@ fn quic_addr(place: &Place) -> Option<EndpointAddr> {
     parse_ticket(address.strip_prefix(PREFIX)?).ok()
 }
 
-async fn quic_line<'a>(
-    connection: &Connection,
-    me: EndpointId,
-    place: &'a Place,
-    code: &'a str,
-    name: &'a str,
-) -> Option<Line<'a>> {
+/// Opens the stream for an exchange. The Host sees nothing of it yet.
+async fn quic_stream(connection: &Connection, me: EndpointId) -> Option<(BoxedHostStream, Bound)> {
     let mut exporter = Bytes([0; 32]);
     connection.export_keying_material(&mut exporter.0, EXPORTER_LABEL, b"").ok()?;
     let bound = Bound::new(connection.remote_id(), me, exporter);
     let (send, recv) = tokio::time::timeout(EXCHANGE, connection.open_bi()).await.ok()?.ok()?;
-    let stream = Box::new(tokio::io::join(recv, send));
-    Some(Line { stream, bound, tls: false, place, code, name })
+    Some((Box::new(tokio::io::join(recv, send)), bound))
 }
 
 impl Located {
