@@ -328,6 +328,8 @@ export class Viewer {
       [t('stat_video'), desktop.picturing ? `${width} × ${height} ${{ h264: 'H.264', hevc: 'HEVC' }[codec] ?? ''}` : '–'],
       [t('stat_rate'), `${Math.round((frames - last.frames) / seconds)} fps · ${(Math.max(0, bytes - last.bytes) * 8 / seconds / 1e6).toFixed(1)} Mbps`],
       ...(lan ? [
+        [t('stat_signal'), 'iroh · ' + t('relay')],
+        ['ICE', lan.pair || '–'],
         [t('stat_drawn'), String(lan.frames)],
         ['RTP H.264', `${lan.video} B`],
         ['RTP Opus', `${lan.audio} B`],

@@ -104,6 +104,82 @@ const cover = (page) => page.locator('#cover').innerText();
 describe(BROWSER, { concurrency: 4 }, () => {
   const chrome = { skip: BROWSER !== 'chrome' };
 
+  it('full ICE opens both UDP mappings before either side can receive checks', chrome, async (t) => {
+    const { host, page, seen } = await setup(t, { lan: true });
+    assert.equal(await page.evaluate(() => !!window.peer), false);
+    // Two independent loopback mappings. Drop unsolicited traffic until
+    // BOTH peers have sent a Binding request to the other side's mapping.
+    const sockets = [createSocket('udp4'), createSocket('udp4')];
+    const ports = [];
+    let opened = 0;
+    for (const [i, s] of sockets.entries()) {
+      await new Promise((ready) => s.bind(0, '127.0.0.1', ready));
+      t.after(() => s.close());
+      s.on('message', (bytes, from) => {
+        if (!ports[i] && bytes.length >= 20 && bytes.readUInt16BE() === 1 && bytes.readUInt32BE(4) === 0x2112a442) {
+          ports[i] = from.port;
+          opened++;
+        }
+        if (opened === 2 && from.port === ports[i]) sockets[1 - i].send(bytes, ports[1 - i], '127.0.0.1');
+      });
+    }
+    await page.evaluate(async ([client, server]) => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      const candidate = (port) => `candidate:1 1 udp 1686052607 203.0.113.10 ${port} typ srflx raddr 0.0.0.0 rport 0`;
+      const loopback = (s) => s.replace('203.0.113.10', '127.0.0.1');
+      // Replace the mapping service and the public addresses only. Never
+      // contact an external service from the isolated browser or test Host.
+      window.RTCPeerConnection = class extends RTCPeerConnection {
+        constructor(options) {
+          super({ ...options, iceServers: [] });
+          window.discovery = options.iceServers[0]?.urls === 'stun:stun.cloudflare.com:3478';
+        }
+        async setRemoteDescription(answer) {
+          await super.setRemoteDescription(answer);
+          this.onicecandidate({ candidate: { candidate: candidate(client) } });
+        }
+        addIceCandidate(init) {
+          return super.addIceCandidate({ ...init, candidate: loopback(init.candidate) });
+        }
+      };
+      RelayTransport.prototype.open = async function (...args) {
+        const link = await open.apply(this, args);
+        if (link.welcome.capabilities.webrtc_ice !== false) throw new Error('expected isolated full ICE');
+        link.welcome.capabilities.webrtc_ice = true;
+        const { send, listen } = link;
+        link.send = (type, body) => {
+          if (type === 'rtc_candidate') {
+            if (body.candidate !== candidate(client)) return;
+            return send(type, { candidate: loopback(body.candidate) });
+          }
+          return send(type, body);
+        };
+        link.listen = (on) => listen({
+          ...on,
+          message(msg) {
+            if (msg.type === 'rtc_answer') {
+              msg.payload.sdp = msg.payload.sdp.replace(/^a=candidate:[^\r\n]+\r?\n/gm, '');
+              on.message(msg);
+              on.message({ type: 'rtc_candidate', payload: { candidate: candidate(server) } });
+            } else on.message(msg);
+          },
+        });
+        return link;
+      };
+    }, sockets.map((s) => s.address().port));
+    const key = await host('key');
+    await connect(page, key);
+    assert.equal(opened, 2, JSON.stringify({host: !!ports[0], browser: !!ports[1]}));
+    assert.ok(await page.evaluate(() => window.discovery && window.dc.readyState === 'open'));
+    await until('control on direct media', () => page.locator('#stage.controlling').count());
+    await holdW(page, host);
+    await page.keyboard.up('KeyW');
+    await until('key release', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+    assert.ok(!seen.some((s) => s.includes(key) || /candidate:|203\.0\.113\.10|a=ice-|a=fingerprint:|rtc_offer|rtc_answer/.test(s)));
+    assert.ok(!seen.some((s) => s.startsWith('request ') && !/^request http:\/\/127\.0\.0\.1:\d+\/[^?# ]* $/.test(s)));
+  });
+
   it('WebRTC carries H.264, Opus and input, then releases on fallback', chrome, async (t) => {
     const { host, page } = await connected(t, { lan: true });
     await page.click('#more');

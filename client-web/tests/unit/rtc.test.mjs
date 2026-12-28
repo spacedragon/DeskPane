@@ -1,6 +1,37 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { LanPath } from '../../web/js/rtc.js';
+import { LanPath, selectedPath } from '../../web/js/rtc.js';
+
+test('only the selected inbound video transport classifies a direct path', () => {
+  const video = { type: 'inbound-rtp', kind: 'video', transportId: 't', bytesReceived: 1 };
+  const pair = { state: 'succeeded', nominated: true, localCandidateId: 'l', remoteCandidateId: 'r', currentRoundTripTime: 0.007 };
+  const local = { protocol: 'udp', candidateType: 'prflx', address: 'opaque.local' };
+  const remote = { protocol: 'udp', candidateType: 'host', address: '192.168.0.2' };
+  const reports = new Map([['v', video], ['t', { selectedCandidatePairId: 'p' }], ['p', pair], ['l', local], ['r', remote]]);
+  assert.deepEqual(selectedPath(reports), { route: 'lan', pair: 'prflx/host UDP', rtt: 7 });
+  remote.address = '2606:4700:4700::1111';
+  assert.equal(selectedPath(reports).route, 'public6');
+  remote.address = '8.8.8.8';
+  remote.candidateType = 'srflx';
+  assert.equal(selectedPath(reports).route, 'public4');
+  local.networkType = 'vpn';
+  assert.equal(selectedPath(reports).route, 'overlay');
+  local.networkType = undefined;
+  remote.address = '100.64.1.1';
+  assert.equal(selectedPath(reports).route, 'overlay');
+  remote.address = undefined;
+  assert.equal(selectedPath(reports).route, 'unknown');
+  remote.candidateType = 'relay';
+  assert.equal(selectedPath(reports).route, 'checking');
+  remote.candidateType = 'host';
+  pair.nominated = false;
+  assert.equal(selectedPath(reports).route, 'checking');
+  pair.nominated = true;
+  video.bytesReceived = 0;
+  assert.equal(selectedPath(reports).route, 'checking');
+  reports.delete('v');
+  assert.equal(selectedPath(reports).route, 'checking');
+});
 
 // Drive the same event handlers that Chrome calls, but put a watchdog tick
 // exactly between a tag arriving and the video element showing the frame.

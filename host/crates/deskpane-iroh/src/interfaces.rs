@@ -74,6 +74,27 @@ pub(crate) fn physical_networks() -> impl Iterator<Item = (Ipv4Net, u32, &'stati
         })
 }
 
+pub(crate) fn rtc_networks(full: bool) -> Vec<(netdev::ipnet::IpNet, &'static str)> {
+    let mut nets = Vec::new();
+    for i in netdev::get_interfaces().into_iter().filter(physical) {
+        let kind = if matches!(i.if_type, InterfaceType::Wireless80211) { "wifi" } else { "ethernet" };
+        for net in i.ipv4 {
+            if net.addr().is_private() || (full && !net.addr().is_link_local() && !net.addr().is_loopback()) {
+                nets.push((netdev::ipnet::IpNet::V4(net), kind));
+            }
+        }
+        if full {
+            for net in i.ipv6 {
+                if net.addr().octets()[0] >> 5 == 1 {
+                    nets.push((netdev::ipnet::IpNet::V6(net), kind));
+                }
+            }
+        }
+    }
+    nets.sort_by_key(|(net, _)| !matches!(net.addr(), IpAddr::V4(ip) if ip.is_private()));
+    nets
+}
+
 fn choose(listen: SocketAddr, addresses: impl Iterator<Item = (u8, IpAddr)>) -> Option<SocketAddr> {
     if !listen.ip().is_unspecified() {
         return crate::lan::usable(listen.ip()).then_some(listen);

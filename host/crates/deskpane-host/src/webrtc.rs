@@ -1,5 +1,6 @@
 //! One optional media path owned by one authenticated temporary desktop.
-//! No standalone listener, signalling service, saved credentials or STUN servers.
+//! No standalone listener, signalling service, saved credentials or TURN.
+mod ice;
 mod stats;
 use stats::Stats;
 use std::sync::atomic::Ordering::Relaxed;
@@ -22,6 +23,7 @@ use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
 use tracing::instrument::WithSubscriber;
 
 pub(crate) enum Sample {
+    Candidate(String),
     Video {
         generation: Option<deskpane_media_win::pipeline::CaptureGeneration>,
         epoch: u32,
@@ -44,10 +46,18 @@ pub(crate) struct Peer {
     pub media: Sink,
     incoming: mpsc::Receiver<WireMessage>,
     deferred: Option<WireMessage>,
+    candidates: usize,
     task: JoinHandle<Option<()>>,
 }
 
 impl Peer {
+    pub fn candidate(&mut self, line: String) {
+        if self.candidates < 8 {
+            self.candidates += 1;
+            let _ = self.media.try_send(Sample::Candidate(line));
+        }
+    }
+
     pub async fn guard_write<T>(&self, write: impl std::future::Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
@@ -120,6 +130,7 @@ pub(crate) async fn accept(
     session: &str,
     runtime: &crate::session::HostRuntime,
     connection: deskpane_iroh::Connection,
+    full: bool,
 ) -> Option<(Peer, String)> {
     // Keep third-party diagnostics (including descriptions and ICE addresses)
     // out of the application's logs, even at trace level.
@@ -131,7 +142,7 @@ pub(crate) async fn accept(
             _ = revoked_by_host(changes, &id) => (),
         }
     };
-    negotiate(sdp, session, revoked)
+    negotiate(sdp, session, revoked, full)
         .with_subscriber(tracing::Dispatch::none())
         .await
 }
@@ -155,16 +166,16 @@ async fn negotiate(
     sdp: &str,
     session: &str,
     revoked: impl std::future::Future<Output = ()> + Send + 'static,
+    full: bool,
 ) -> Option<(Peer, String)> {
-    // ICE Lite is entirely passive. Learn the remote address only from
-    // authenticated checks arriving on an eligible local socket.
-    if sdp.lines().any(|l| l.starts_with("a=candidate:")) {
+    // All remote candidates must pass the bounded trickle filter.
+    if sdp.contains("a=candidate:") {
         return None;
     }
     let offer = SdpOffer::from_sdp_string(sdp).ok()?;
     let mut rtc = Rtc::builder()
         .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
-        .set_ice_lite(true)
+        .set_ice_lite(!full)
         .set_stats_interval(Some(Duration::from_secs(1)))
         .clear_codecs()
         .enable_h264(true)
@@ -175,7 +186,10 @@ async fn negotiate(
     let (packets, rx) = mpsc::channel(128);
     let mut readers = tokio::task::JoinSet::new();
     let mut counters = Vec::new();
-    for (net, kind) in deskpane_iroh::rtc_networks().into_iter().take(8) {
+    for (net, kind) in deskpane_iroh::rtc_networks(full).into_iter().take(8) {
+        if net.addr().is_ipv6() && !ice::public(net.addr()) {
+            continue;
+        }
         let Ok(socket) = UdpSocket::bind((net.addr(), 0)).await else {
             continue;
         };
@@ -194,17 +208,17 @@ async fn negotiate(
         let tx = packets.clone();
         readers.spawn(async move {
             let mut buf = [0; 2048];
-            while let Ok((len, SocketAddr::V4(from))) = socket.recv_from(&mut buf).await {
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
                 if stats::binding(&buf[..len], [0, 1]) {
                     counter.checks.fetch_add(1, Relaxed);
-                    if net.contains(from.ip()) {
+                    if net.contains(&from.ip()) {
                         counter.on_link.fetch_add(1, Relaxed);
                     }
                 }
-                if net.contains(from.ip())
-                    && (from.ip().is_private() || from.ip().is_loopback())
+                let lan = net.contains(&from.ip()) && matches!(from.ip(), std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback());
+                if (lan || (full && !local.ip().is_loopback() && ice::public(from.ip())))
                     && tx
-                        .send((local, SocketAddr::V4(from), buf[..len].to_vec()))
+                        .send((local, from, buf[..len].to_vec()))
                         .await
                         .is_err()
                 {
@@ -216,7 +230,10 @@ async fn negotiate(
     if sockets.is_empty() {
         return None;
     }
-    let answer = rtc.sdp_api().accept_offer(offer).ok()?.to_sdp_string();
+    let mut answer = rtc.sdp_api().accept_offer(offer).ok()?.to_sdp_string();
+    if full {
+        answer = answer.replace("a=end-of-candidates\r\n", "");
+    }
     let (media, samples) = mpsc::channel(24);
     let (commands, incoming) = mpsc::channel(128);
     let stats = Arc::new(Stats::new(session, counters));
@@ -233,7 +250,7 @@ async fn negotiate(
                     progress.counts.lock().unwrap().ended = Some("authority_closed");
                     None
                 },
-                outcome = pump(rtc, sockets, rx, samples, commands, &progress) => outcome,
+                outcome = pump(rtc, sockets, rx, samples, commands, &progress, full) => outcome,
             }
         }
         .with_subscriber(tracing::Dispatch::none()),
@@ -246,6 +263,7 @@ async fn negotiate(
             media,
             incoming,
             deferred: None,
+            candidates: 0,
             task,
         },
         answer,
@@ -293,7 +311,16 @@ async fn pump(
     mut media: mpsc::Receiver<Sample>,
     commands: mpsc::Sender<WireMessage>,
     stats: &Stats,
+    full: bool,
 ) -> Option<()> {
+    let isolated = deskpane_iroh::loopback_only();
+    let mut resolving = full && !isolated && sockets.iter().any(|(a, _)| a.is_ipv4());
+    let service = ice::server();
+    tokio::pin!(service);
+    let mut probes = Vec::new();
+    let mut attempts = 0;
+    let mut retry = tokio::time::Instant::now();
+    let mut mappings = Vec::new();
     let start = Instant::now();
     let mut deadline = start + Duration::from_secs(8);
     let mut channel = None;
@@ -307,11 +334,22 @@ async fn pump(
                 Output::Timeout(when) => break when,
                 Output::Transmit(t) => {
                     let i = sockets.iter().position(|(addr, _)| *addr == t.source)?;
-                    sockets[i]
+                    let check = stats::binding(&t.contents, [0, 1]);
+                    if sockets[i]
                         .1
                         .send_to(&t.contents, t.destination)
                         .await
-                        .ok()?;
+                        .is_err()
+                    {
+                        // One unreachable ICE destination must not kill another path.
+                        if check || stats::binding(&t.contents, [1, 1]) {
+                            continue;
+                        }
+                        return None;
+                    }
+                    if check {
+                        stats.sockets[i].outbound.fetch_add(1, Relaxed);
+                    }
                     if stats::binding(&t.contents, [1, 1]) {
                         stats.sockets[i].responses.fetch_add(1, Relaxed);
                     }
@@ -324,7 +362,22 @@ async fn pump(
                         let mut counts = stats.counts.lock().unwrap();
                         counts.rtp_bytes = peer.bytes_tx;
                         counts.selected = peer.selected_candidate_pair.and_then(|p| {
-                            sockets.iter().position(|(addr, _)| *addr == p.local.addr)
+                            counts.family = if p.remote.addr.is_ipv6() {
+                                "IPv6"
+                            } else {
+                                "IPv4"
+                            };
+                            counts.remote_public = ice::public(p.remote.addr.ip());
+                            counts.rtt_ms = p.current_round_trip_time.map(|d| d.as_millis() as u64);
+                            counts.replies = p.responses_received;
+                            sockets
+                                .iter()
+                                .position(|(addr, _)| *addr == p.local.addr)
+                                .or_else(|| {
+                                    mappings
+                                        .iter()
+                                        .find_map(|(a, i)| (*a == p.local.addr).then_some(*i))
+                                })
                         });
                     }
                     Event::MediaAdded(m) => match m.kind {
@@ -383,13 +436,55 @@ async fn pump(
             _ = tokio::time::sleep_until(next.min(deadline).into()) => {
                 rtc.handle_input(Input::Timeout(Instant::now())).ok()?;
             }
+            server = &mut service, if resolving && channel.is_none() => {
+                resolving = false;
+                if let Some(server) = server {
+                    for (i, (addr, _)) in sockets.iter().enumerate() {
+                        if addr.is_ipv4() { probes.push((i, ice::Probe::new(server))); }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(retry), if !probes.is_empty() && attempts < 3 && channel.is_none() => {
+                for (i, probe) in &probes {
+                    probe.send(&sockets[*i].1, stats, *i).await;
+                }
+                retry = tokio::time::Instant::now() + Duration::from_millis(500 << attempts);
+                attempts += 1;
+            }
             packet = packets.recv() => {
                 let (destination, source, bytes) = packet?;
+                if channel.is_none() && stats::binding(&bytes, [1, 1]) {
+                    if let Some((i, probe)) = probes.iter_mut().find(|(i, _)| sockets[*i].0 == destination) {
+                        if let Some(addr) = probe.mapped(source, &bytes) {
+                            stats.sockets[*i].mapped.fetch_add(1, Relaxed);
+                            if let Ok(c) = Candidate::server_reflexive(addr, destination, "udp") {
+                                if let Some(c) = rtc.add_local_candidate(c) {
+                                    mappings.push((addr, *i));
+                                    let candidate = c.to_sdp_string();
+                                    commands.try_send(WireMessage::v1(MessageBody::RtcCandidate { candidate })).ok()?;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let Ok(contents) = bytes.as_slice().try_into() else { continue };
                 let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination, contents });
                 if rtc.accepts(&input) { rtc.handle_input(input).ok()?; }
             }
-            sample = media.recv(), if channel.is_some() => match sample? {
+            sample = media.recv() => match sample? {
+                Sample::Candidate(line) => {
+                    if full && channel.is_none() {
+                        if let Some(candidate) = ice::remote(&line, isolated) {
+                            rtc.add_remote_candidate(candidate);
+                            // Before the first inbound datagram the ICE agent has
+                            // no clock. Start checks even behind two closed NATs.
+                            rtc.handle_input(Input::Timeout(Instant::now())).ok()?;
+                            stats.counts.lock().unwrap().remote_candidates += 1;
+                        }
+                    }
+                }
+                _ if channel.is_none() => continue,
                 Sample::Audio { samples, data } => {
                     let w = rtc.writer(audio?)?;
                     let pt = w.payload_params().find(|p| p.spec().codec == Codec::Opus)?.pt();
@@ -444,6 +539,7 @@ mod tests {
             media,
             incoming,
             deferred: None,
+            candidates: 0,
             withdrawn,
             stats: Arc::new(Stats::new("test", vec![])),
             reason: "test",
@@ -486,6 +582,7 @@ mod tests {
             media,
             incoming,
             deferred: None,
+            candidates: 0,
             task: tokio::spawn(std::future::pending()),
         });
         let (notices, mut rx) = tokio::sync::broadcast::channel(4);
@@ -549,6 +646,7 @@ mod tests {
             media,
             incoming,
             deferred: None,
+            candidates: 0,
             task,
         });
         assert!(matches!(

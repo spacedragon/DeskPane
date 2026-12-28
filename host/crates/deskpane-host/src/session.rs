@@ -2398,8 +2398,10 @@ async fn handle_control_session<S>(
     let mut committed = runtime.update_committed.clone();
     let webrtc_lan = guest && hello.capabilities.webrtc_lan && independent && host_control_enabled
         && hello.capabilities.video_stream && hello.capabilities.control_state;
+    let full_ice = webrtc_lan && hello.capabilities.webrtc_ice == Some(true);
     let negotiated_caps = Capabilities {
         webrtc_lan,
+        webrtc_ice: full_ice.then(|| !deskpane_iroh::loopback_only()),
         host_update: updates.then(|| crate::VERSION.to_owned()),
         host_update_commit: confirm_update,
         gamepad: slot_guard.gamepad.is_some(),
@@ -3052,7 +3054,7 @@ async fn handle_control_session<S>(
                                 offered = true;
                                 let Some(conn) = iroh_conn.as_ref() else { continue };
                                 let answer = match crate::webrtc::accept(
-                                    &sdp, &hello.client_id, &session_id, &runtime, conn.clone(),
+                                    &sdp, &hello.client_id, &session_id, &runtime, conn.clone(), full_ice,
                                 ).await {
                                     Some((peer, sdp)) => {
                                         rtc = Some(peer);
@@ -3064,6 +3066,15 @@ async fn handle_control_session<S>(
                                     },
                                 };
                                 outbound.push(WireMessage::v1(answer));
+                            }
+                            // Only the peer's local gatherer can originate this message.
+                            // The SCTP command allow-list excludes signalling.
+                            MessageBody::RtcCandidate { candidate } if full_ice && direct => {
+                                outbound.push(WireMessage::v1(MessageBody::RtcCandidate { candidate }));
+                            }
+                            MessageBody::RtcCandidate { candidate } if full_ice && !direct
+                                && host_control_enabled && current_control() => {
+                                if let Some(peer) = &mut rtc { peer.candidate(candidate); }
                             }
                             MessageBody::RtcStop { reason } if rtc.is_some() => {
                                 if let Some(mut peer) = rtc.take() { peer.stopped(&reason); }

@@ -8,12 +8,12 @@ use deskpane_protocol::messages::{TraceStage, VideoTrace};
 mod interfaces;
 pub use interfaces::lan_address;
 
-/// Private IPv4 interfaces and masks for host-only WebRTC candidates.
-pub fn rtc_networks() -> Vec<(netdev::ipnet::Ipv4Net, &'static str)> {
+/// Private IPv4 for legacy peers. Full ICE may also use physical uplinks.
+pub fn rtc_networks(full: bool) -> Vec<(netdev::ipnet::IpNet, &'static str)> {
     if loopback_only() {
-        return vec![(netdev::ipnet::Ipv4Net::new(std::net::Ipv4Addr::LOCALHOST, 32).unwrap(), "loopback")];
+        return vec![(netdev::ipnet::Ipv4Net::new(std::net::Ipv4Addr::LOCALHOST, 32).unwrap().into(), "loopback")];
     }
-    interfaces::physical_networks().map(|(net, _, kind)| (net, kind)).collect()
+    interfaces::rtc_networks(full)
 }
 mod lan;
 use bytes::{BufMut, BytesMut};

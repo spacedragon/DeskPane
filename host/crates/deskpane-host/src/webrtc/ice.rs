@@ -1,0 +1,239 @@
+//! Full ICE adds a public IPv4 mapping on the *same* media socket. Discovery
+//! never blocks the LAN answer. ICE credentials and DTLS stay with str0m.
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::atomic::Ordering::Relaxed,
+    time::Duration,
+};
+use str0m::Candidate;
+use tokio::{net::UdpSocket, time::timeout};
+
+use super::stats::Stats;
+
+pub(super) fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !matches!(
+            ip.octets(),
+            [0 | 10 | 127 | 224.., ..]
+                | [100, 64..=127, ..]
+                | [169, 254, ..]
+                | [172, 16..=31, ..]
+                | [192, 0, 0 | 2, _]
+                | [192, 88, 99, _]
+                | [192, 168, ..]
+                | [198, 18 | 19, ..]
+                | [198, 51, 100, _]
+                | [203, 0, 113, _]
+        ),
+        IpAddr::V6(ip) => {
+            // Native global unicast only. Exclude special-use, documentation,
+            // Teredo and 6to4 prefixes even when attached to a physical NIC.
+            let [a, b, ..] = ip.segments();
+            (0x2000..0x4000).contains(&a)
+                && !matches!(
+                    (a, b),
+                    (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
+                )
+        }
+    }
+}
+
+// Never resolve a client-provided hostname or dial private targets from
+// signalling. LAN peers are learned from credential-checked inbound packets.
+pub(super) fn remote(line: &str, isolated: bool) -> Option<Candidate> {
+    let fields: Vec<_> = line.split_ascii_whitespace().take(8).collect();
+    let [foundation, "1", proto, priority, address, port, "typ", "host" | "srflx"] =
+        fields.as_slice()
+    else {
+        return None;
+    };
+    let id = foundation.strip_prefix("candidate:")?;
+    if id.is_empty()
+        || id.len() > 32
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'))
+        || !proto.eq_ignore_ascii_case("udp")
+        || priority.parse::<i32>().ok()? <= 0
+        || port.parse::<u16>().ok()? < 1024
+    {
+        return None;
+    }
+    let ip: IpAddr = address.parse().ok()?;
+    let allowed = if isolated {
+        ip == Ipv4Addr::LOCALHOST
+    } else {
+        public(ip)
+    };
+    if !allowed {
+        return None;
+    }
+    let c = Candidate::from_sdp_string(&fields.join(" ")).ok()?;
+    (c.addr().ip() == ip && c.addr().port() >= 1024).then_some(c)
+}
+
+pub(super) async fn server() -> Option<SocketAddr> {
+    // Give authenticated on-link checks a head start. The caller cancels
+    // this future on LAN success or session shutdown.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    timeout(
+        Duration::from_secs(2),
+        tokio::net::lookup_host(("stun.cloudflare.com", 3478)),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .find(|s| s.is_ipv4() && public(s.ip()))
+}
+
+const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+
+pub(super) struct Probe {
+    server: SocketAddr,
+    request: [u8; 20],
+    done: bool,
+}
+
+impl Probe {
+    pub fn new(server: SocketAddr) -> Self {
+        let mut request = [0; 20];
+        request[1] = 1;
+        request[4..8].copy_from_slice(&COOKIE);
+        request[8..].copy_from_slice(&rand::random::<[u8; 12]>());
+        Self {
+            server,
+            request,
+            done: false,
+        }
+    }
+
+    pub async fn send(&self, socket: &UdpSocket, stats: &Stats, index: usize) {
+        if !self.done && socket.send_to(&self.request, self.server).await.is_ok() {
+            stats.sockets[index].probes.fetch_add(1, Relaxed);
+        }
+    }
+
+    // RFC 8489 Binding success with XOR-MAPPED-ADDRESS, exact transaction
+    // and endpoint. A mapping is only a hint, never proof of peer identity.
+    pub fn mapped(&mut self, from: SocketAddr, bytes: &[u8]) -> Option<SocketAddr> {
+        if self.done
+            || from != self.server
+            || bytes.len() < 20
+            || bytes[..2] != [1, 1]
+            || bytes[4..20] != self.request[4..]
+            || usize::from(u16::from_be_bytes([bytes[2], bytes[3]])) != bytes.len() - 20
+        {
+            return None;
+        }
+        let mut attrs = &bytes[20..];
+        let mut mapped = None;
+        while !attrs.is_empty() {
+            let header = attrs.get(..4)?;
+            let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+            let value = attrs.get(4..4 + len)?;
+            if header[..2] == [0, 0x20] {
+                if len != 8 || value[..2] != [0, 1] || mapped.is_some() {
+                    return None;
+                }
+                let port = u16::from_be_bytes([value[2], value[3]]) ^ 0x2112;
+                let ip = Ipv4Addr::from(
+                    u32::from_be_bytes(value[4..].try_into().ok()?) ^ u32::from_be_bytes(COOKIE),
+                );
+                if port < 1024 || !public(ip.into()) {
+                    return None;
+                }
+                mapped = Some(SocketAddr::new(ip.into(), port));
+            }
+            attrs = attrs.get(4 + len.next_multiple_of(4)..)?;
+        }
+        self.done = mapped.is_some();
+        mapped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_public_udp_only_and_no_loopback_escape() {
+        let candidate = |ip: &str, isolated| {
+            remote(
+                &format!(
+                    "candidate:123 1 udp 1686052607 {ip} 45001 typ srflx raddr 0.0.0.0 rport 0"
+                ),
+                isolated,
+            )
+        };
+        for ip in [
+            "127.0.0.1",
+            "192.168.1.2",
+            "10.0.0.1",
+            "172.31.3.4",
+            "169.254.169.254",
+            "100.90.1.2",
+            "224.0.0.1",
+            "255.255.255.255",
+            "name.local",
+            "::1",
+            "::ffff:10.0.0.1",
+            "fc00::1",
+            "fe80::1",
+            "2001:db8::1",
+            "2002:abcd::1",
+        ] {
+            assert!(candidate(ip, false).is_none());
+        }
+        assert!(candidate("127.0.0.1", true).is_some());
+        for ip in ["8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(candidate(ip, false).is_some());
+            assert!(candidate(ip, true).is_none());
+        }
+        for (protocol, port, kind) in [
+            ("tcp", 4000, "host"),
+            ("udp", 53, "host"),
+            ("udp", 4000, "relay"),
+        ] {
+            assert!(remote(
+                &format!("candidate:1 1 {protocol} 1 8.8.8.8 {port} typ {kind}"),
+                false
+            )
+            .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_uses_media_socket_and_accepts_one_matching_ipv4_mapping() {
+        let fake = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = fake.local_addr().unwrap();
+        let mut probe = Probe::new(server);
+        let stats = Stats::new("test", vec![Default::default()]);
+        probe.send(&media, &stats, 0).await;
+        let mut buf = [0; 512];
+        let (n, source) = fake.recv_from(&mut buf).await.unwrap();
+        assert_eq!(source, media.local_addr().unwrap());
+        assert_eq!(n, 20);
+        assert_eq!(&buf[..8], &[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
+        let mut reply = buf[..n].to_vec();
+        reply[0] = 1;
+        reply[3] = 20;
+        reply.extend_from_slice(&[0x80, 0x22, 0, 1, 0, 0, 0, 0, 0, 0x20, 0, 8, 0, 1]);
+        reply.extend_from_slice(&(34567u16 ^ 0x2112).to_be_bytes());
+        reply.extend_from_slice(&(0x08080808u32 ^ u32::from_be_bytes(COOKIE)).to_be_bytes());
+        fake.send_to(&reply, source).await.unwrap();
+        let (n, from) = media.recv_from(&mut buf).await.unwrap();
+        assert_eq!(probe.mapped(source, &buf[..n]), None);
+        for len in 0..n {
+            assert!(probe.mapped(from, &buf[..len]).is_none());
+        }
+        buf[8] ^= 1;
+        assert!(probe.mapped(from, &buf[..n]).is_none());
+        buf[8] ^= 1;
+        assert_eq!(
+            probe.mapped(from, &buf[..n]),
+            Some("8.8.8.8:34567".parse().unwrap())
+        );
+        assert!(probe.mapped(from, &buf[..n]).is_none());
+    }
+}

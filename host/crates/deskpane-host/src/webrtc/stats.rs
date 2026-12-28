@@ -9,6 +9,9 @@ use std::{
 #[derive(Default)]
 pub(super) struct Socket {
     pub kind: &'static str,
+    pub probes: AtomicU64,
+    pub mapped: AtomicU64,
+    pub outbound: AtomicU64,
     pub checks: AtomicU64,
     pub on_link: AtomicU64,
     pub responses: AtomicU64,
@@ -23,6 +26,11 @@ pub(super) fn binding(bytes: &[u8], kind: [u8; 2]) -> bool {
 #[derive(Default)]
 pub(super) struct Counts {
     pub ice: Option<str0m::IceConnectionState>,
+    pub family: &'static str,
+    pub remote_public: bool,
+    pub rtt_ms: Option<u64>,
+    pub remote_candidates: u64,
+    pub replies: u64,
     pub selected: Option<usize>,
     pub ready_ms: Option<u64>,
     pub rtp_bytes: u64,
@@ -67,21 +75,16 @@ impl Stats {
         let c = self.counts.lock().unwrap();
         let session = self.session.as_str();
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
-        // No remote candidates are signalled, so a nominated remote is
-        // necessarily peer-reflexive. Its address never enters the report.
-        let pair = if c.selected.is_some() {
-            "host/prflx UDP"
-        } else {
-            "none"
-        };
         tracing::info!(target: "deskpane_host::webrtc", session, elapsed_ms, reason=c.ended.unwrap_or(reason),
-            ice=?c.ice, pair, socket=?c.selected, ready_ms=?c.ready_ms, rtp_bytes=c.rtp_bytes,
+            ice=?c.ice, family=c.family, remote_public=c.remote_public, rtt_ms=?c.rtt_ms,
+            remote_candidates=c.remote_candidates, selected_replies=c.replies, socket=?c.selected, ready_ms=?c.ready_ms, rtp_bytes=c.rtp_bytes,
             h264_frames=c.video, opus_packets=c.audio, dc_messages=c.dc_messages, dc_bytes=c.dc_bytes,
             input_received=c.input_received, input_applied=c.input_applied, presentation_reports=c.presentation_reports,
             "WebRTC session");
         for (index, socket) in self.sockets.iter().enumerate() {
             tracing::info!(target: "deskpane_host::webrtc", session, socket=index, interface=socket.kind,
-                checks=socket.checks.load(Relaxed), same_subnet=socket.on_link.load(Relaxed),
+                stun_probes=socket.probes.load(Relaxed), stun_mapped=socket.mapped.load(Relaxed),
+                outbound_checks=socket.outbound.load(Relaxed), checks=socket.checks.load(Relaxed), same_subnet=socket.on_link.load(Relaxed),
                 replies=socket.responses.load(Relaxed), "WebRTC ICE");
         }
     }

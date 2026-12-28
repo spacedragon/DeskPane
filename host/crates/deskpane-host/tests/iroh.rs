@@ -305,7 +305,7 @@ async fn a_session_key_opens_the_desktop_for_one_identity_until_it_leaves() {
     };
     // A page that lost its connection comes back, one that left does not.
     assert!(matches!(timeout(Duration::from_secs(12), visit(0)).await.unwrap(),
-        MessageBody::Welcome(w) if !w.capabilities.webrtc_lan && !w.capabilities.clipboard_text));
+        MessageBody::Welcome(w) if !w.capabilities.webrtc_lan && w.capabilities.webrtc_ice.is_none() && !w.capabilities.clipboard_text));
     assert!(matches!(timeout(Duration::from_secs(12), visit(END_CODE)).await.unwrap(), MessageBody::Welcome(_)));
     timeout(Duration::from_secs(5), async {
         while !runtime.state.lock().await.temporary.is_empty() {
@@ -358,6 +358,7 @@ async fn invalid_codes_and_unauthenticated_messages_never_grant_access() {
         .is_empty());
     for body in [
         MessageBody::RtcOffer { sdp: "not negotiated".into() },
+        MessageBody::RtcCandidate { candidate: "not negotiated".into() },
         MessageBody::ClipboardUpdate(ClipboardUpdate {
             update_id: "unpaired".into(),
             source_device_id: device_id(mac.id()),

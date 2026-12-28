@@ -49,6 +49,10 @@ impl WireMessage {
         }
 
         match &self.body {
+            MessageBody::RtcCandidate { candidate }
+                if candidate.is_empty() || candidate.len() > 512 || candidate.contains(['\r', '\n']) => {
+                    return Err("invalid RTC candidate".into());
+                }
             MessageBody::RtcOffer { sdp } | MessageBody::RtcAnswer { sdp }
                 if sdp.is_empty() || sdp.len() > 32 * 1024 => {
                     return Err("invalid RTC description size".into());
@@ -161,6 +165,7 @@ pub enum MessageBody {
     /// Only inside the authenticated desktop stream, after webrtc_lan negotiation.
     RtcOffer { sdp: String },
     RtcAnswer { sdp: String },
+    RtcCandidate { candidate: String },
     RtcStop { reason: String },
     VideoTrace(Vec<VideoTrace>),
     PcmAvailable(bool),
@@ -313,6 +318,9 @@ pub struct Capabilities {
     pub video_stream: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub webrtc_lan: bool,
+    /// Negotiated full ICE. Absent for legacy peers, false for isolated loopback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webrtc_ice: Option<bool>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub audio_stream: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -395,6 +403,7 @@ impl Default for Capabilities {
             text_control_epoch: None,
             video_stream: false,
             webrtc_lan: false,
+            webrtc_ice: None,
             audio_stream: false,
             pcm_s16le: false,
             host_scene: false,
