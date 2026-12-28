@@ -88,15 +88,42 @@ export class Viewer {
     this.#openPanel(false);
     this.#cover({ title: t('connecting'), text: t('connecting_hint'), busy: true });
     this.render();
+    if (transport.busySince != null) {
+      this.#startBusy(run, { kind: 'host', code: 'session_busy' }, transport.busySince);
+    }
     this.#attempt(run);
     this.#stayAwake();
+  }
+
+  // A reload carries only the wall time. Within a page either clock can
+  // end the window, even when the other pauses during sleep.
+  #startBusy(run, error, wall) {
+    const now = Date.now();
+    wall ??= now;
+    const age = now - wall;
+    const since = retryClock.now() - age;
+    const timer = retryClock.schedule(() => {
+      if (run !== this.#run || run.busy?.timer !== timer) return;
+      run.attempt = null;
+      run.transport.abort();
+      this.#stopRetry(run, error);
+    }, Math.max(0, BUSY_MS - age));
+    run.busy = { since, wall, error, timer };
+  }
+
+  #busyElapsed(run) {
+    if (!run.busy) return 0;
+    const age = Date.now() - run.busy.wall;
+    return age < 0 ? BUSY_MS : Math.max(age, retryClock.now() - run.busy.since);
   }
 
   async #attempt(run) {
     retryClock.cancel(run.wait);
     run.wait = null;
     const now = retryClock.now();
-    if (run.busy && now - run.busy.since >= BUSY_MS) return this.#stopRetry(run, run.busy.error);
+    if (this.#busyElapsed(run) >= BUSY_MS) return this.#stopRetry(run, run.busy.error);
+    run.deferred = document.hidden;
+    if (run.deferred) return;
     // VisitTransport checks the tab's own deadline, including after a reload.
     if (run.transport.access === 'legacy' && run.tries && now - run.since >= GAP_MS.legacy) {
       return this.#stopRetry(run, { kind: 'client', code: 'key_spent' });
@@ -113,7 +140,7 @@ export class Viewer {
     // Someone left while the Host was still answering.
     if (run !== this.#run || run.attempt !== attempt) return link.close({ end: run.transport.access === 'legacy' && run !== this.#run });
     // A delayed timer cannot extend consent when the page wakes up.
-    if (run.busy && retryClock.now() - run.busy.since >= BUSY_MS) {
+    if (this.#busyElapsed(run) >= BUSY_MS) {
       link.close();
       return this.#stopRetry(run, run.busy.error);
     }
@@ -161,23 +188,16 @@ export class Viewer {
   #failed(run, error) {
     const now = retryClock.now();
     if (!run.tries++) run.since = now;
-    if (run.busy && now - run.busy.since >= BUSY_MS && error.message !== 'taken_over') {
+    if (this.#busyElapsed(run) >= BUSY_MS && error.message !== 'taken_over') {
       return this.#stopRetry(run, run.busy.error);
     }
-    run.transport.lost?.();
-    if (error.code === 'session_busy' && !run.busy) {
-      // Bound the whole busy period, including a stalled follow-up Hello.
-      const timer = retryClock.schedule(() => {
-        if (run !== this.#run) return;
-        run.attempt = null;
-        run.transport.abort();
-        this.#stopRetry(run, error);
-      }, BUSY_MS);
-      run.busy = { since: now, error, timer };
+    if (error.code === 'session_busy' && error.message !== 'taken_over' && run.attempt.automatic && !run.busy) {
+      this.#startBusy(run, error);
     }
+    run.transport.lost?.(run.busy?.wall);
     const delay = retryDelay(error, {
       access: run.transport.access, attempt: run.tries, elapsed: now - run.since,
-      resuming: run.resuming, automatic: run.attempt.automatic, busyElapsed: run.busy && now - run.busy.since,
+      resuming: run.resuming, automatic: run.attempt.automatic, busyElapsed: this.#busyElapsed(run),
     });
     this.render();
     if (delay === null) return this.#stopRetry(run, error);
@@ -200,7 +220,8 @@ export class Viewer {
   /** The page or the network is back, so waiting longer makes no sense. */
   #hurry() {
     const run = this.#run;
-    if (document.hidden || !run || run.stopped || this.#desktop || !run.tries) return;
+    if (document.hidden || !run || run.stopped || this.#desktop) return;
+    if (!run.tries && !run.deferred && this.#busyElapsed(run) < BUSY_MS) return;
     run.transport.abort();
     this.#attempt(run);
   }
