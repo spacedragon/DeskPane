@@ -150,7 +150,7 @@ A code only decides **who** gets in. Its purpose decides **what** the Host grant
 - **The change to CLAIMING happens under the state lock of the Host**, like today's redemption, for all ways to connect. If two clients submit the right code together, one wins, even if one uses the LAN and the other the internet. The other waits for the outcome and gets `code_used`: 「此码已被使用」. If saving failed and the code was not voided meanwhile, it is active again and the other client may take it. If it was voided, the other client gets the general answer.
 - **`code_used` goes only to a client that proved the code.** Everyone else gets one answer for wrong, expired, revoked and missing codes, so a stranger cannot learn whether a code exists. This precise answer is available until the Host creates the next code or the 10 minutes end. After that, the old code is a wrong code for everybody except the client that used it: it gets the general answer and counts as an attempt on the new code.
 - **A full device list does not use up the code**, as today ([`pairing.rs:62`](../../host/crates/deskpane-host/src/pairing.rs#L62)). Neither does a client that cannot use the purpose (section 7.3). The client learns the reason after the proof.
-- **Lost confirmation.** If the client that used the code runs the exchange again, the Host repeats the same result with the same token. It recognizes the client by its proven key and uses the kept record, even if there is a newer code by then. For a pairing this lasts until the 10 minutes end, but at least 5 minutes after success. For a guest it lasts as long as the guest may reconnect. The client must therefore keep its key before it sends the final proof. If the Host restarts at exactly this moment, a new code is needed.
+- **Lost confirmation.** If the client that used the code explicitly retries with the same key and code (`retry`, section 6.2), the Host repeats the same result with the same token. It uses only the kept record of that key, even if there is a newer code by then. For a pairing this lasts until the 10 minutes end, but at least 5 minutes after success. For a guest it lasts as long as the guest may reconnect. The client must therefore keep its key before it sends the final proof. If the Host restarts at exactly this moment, a new code is needed.
 - A pairing whose confirmation never arrives appears in the device list of the Host and can be removed there.
 
 ### 4.3 A guest and the 5 minutes
@@ -193,7 +193,7 @@ Measures without a limit: the Host shows every guest with its name, state, durat
 
 - **The Host reads the purpose only from its own record.** No message of the client contains a purpose, so there is nothing to forge. The temporary branch leads to a function that cannot save a device.
 - A client that treats a temporary result as a pairing gains nothing. Its key is on no saved list, and its token ends with the guest.
-- A guest's key cannot pair, and a paired key cannot become a guest. #80 already contains both checks.
+- A guest's key cannot pair, and a paired key cannot become a guest. #80 already contains both checks. A retry can only repeat the earlier result, so it cannot change the purpose either (section 6.2).
 - Guests are stored in a field that is never saved ([`config.rs:67`](../../host/crates/deskpane-host/src/config.rs#L67)).
 - Pairing after a visit needs a new code with the long-term purpose and a new key.
 - Guests have no terminal, files, clipboard, gamepad, virtual display or Host updates.
@@ -305,7 +305,7 @@ Client                                                          Host
   │ knows the public key: from the number, discovery or the address (section 7)
   │ picks a fresh key for this attempt                            │
   │══ QUIC to that public key, both keys proven ═════════════════►│
-  │── code_start { version, entry, KE1 } ────────────────────────►│ takes one attempt,
+  │── code_start { version, entry, retry?, KE1 } ────────────────►│ takes one attempt,
   │                                                               │ uses the one record or a dummy
   │◄───────────────────────────────── code_reply { KE2 } ─────────│
   │ checks KE2: Host proven, purpose known                        │
@@ -329,7 +329,7 @@ Both sides put the following into the OPAQUE context as fields with a length in 
 
 Both checks happen on the client and use one answer of the Host. They do not give anybody a second guess. A client that does not support the purpose stops before KE3. That costs one attempt, but the code stays valid.
 
-**Which key.** The client cannot know the purpose when it connects, so every attempt with a new code uses a fresh key. The exception is a browser that still has an unconfirmed key for this Host (section 8.3).
+**Which key.** The client cannot know the purpose when it connects, so **every newly entered code uses a fresh key**, even if the client still has an unconfirmed key for this Host. Only a retry uses an earlier key again.
 
 | Client, purpose | After KE2 |
 | --- | --- |
@@ -338,7 +338,20 @@ Both checks happen on the client and use one answer of the Host. They do not giv
 | App, temporary | The fresh key stays in memory only |
 | App, long-term | The app has one saved device key, `client_iroh.key`, for all Hosts. `device` in `code_finish` contains this public key and its signature over the context. The Host saves the pairing for that key. The fresh key is dropped after success |
 
-The Host accepts `device` only for the long-term purpose. For a retry it recognizes the fresh key, and for an app also the device key.
+The Host accepts `device` only for the long-term purpose.
+
+**New attempt or retry.** The optional field `retry` in `code_start` contains the public key of the earlier attempt. It makes the difference explicit, so neither side has to guess from the Host or from the code:
+
+| | New attempt, without `retry` | Retry |
+| --- | --- | --- |
+| Client key | Always fresh | The key of the earlier attempt. After a restart of the app, its device key |
+| The Host checks against | The one unused code, or the used one for `code_used` | **Only the kept record of that key**, never another code. If it is still being saved, the Host waits for the outcome |
+| Result | A new guest or a new pairing | The same result with the same token. Nothing new is created and no purpose changes |
+| Otherwise | A key that is already a guest or paired is refused before KE2 | No kept record: `retry_unknown` before KE2, without counting |
+
+- Over QUIC, `retry` must be the proven key of the connection. It then needs no `entry`, because the Host already knows this key. Over TLS (section 7.3) the `device` signature proves it before the Host returns anything. Until then such a retry takes one attempt of the kept code and gets it back after a valid KE3.
+- In a retry the client accepts only the purpose that it stored with the key. Any other stops before KE3.
+- `retry_unknown` means that the Host never accepted the earlier attempt or no longer keeps it. The client deletes that key. It may then start a new attempt with the code just entered, **with a fresh key**.
 
 **Counting.** The Host takes an attempt before it answers with KE2, because a guesser learns the result from KE2 and can simply hang up. It gives the attempt back after a valid KE3. A broken network can cost an attempt. A key that is already admitted is not counted. Section 7.5 divides the attempts.
 
@@ -496,7 +509,7 @@ Today the page promises to store nothing, and a browser test checks it (`session
 
 **The device key cannot be a non-exportable WebCrypto key.** iroh 1.7 holds the raw Ed25519 key in `SecretKey` and signs in a synchronous rustls call (`iroh/src/tls/resolver.rs`), while WebCrypto only signs asynchronously and does not give the key out **[source]**. The proposal is:
 
-- IndexedDB holds one record per Host: public key, relay, Host name, token and the device key. Host name and token are missing until the pairing is confirmed (section 8.3). The record is encrypted with a non-exportable AES-GCM key that is stored in the same database.
+- IndexedDB holds one confirmed record per Host: public key, relay, Host name, token and the device key. Host name and token are missing until the pairing is confirmed (section 8.3). The record is encrypted with a non-exportable AES-GCM key that is stored in the same database.
 - This keeps the raw key out of simple dumps. **It does not protect against a script of the same origin or against someone with access to the browser profile.** The document for users must say so.
 - Each Host gets its own key, so Hosts cannot recognize the same browser, and two tabs can use two Hosts.
 - Possible later: a second, non-exportable signing key that the Host checks at every connection. A stolen record would then be useless elsewhere. This needs a protocol extension and is not planned for the first version.
@@ -513,12 +526,16 @@ A paired browser gets the desktop only: no terminal, files, clipboard, gamepad o
 
 ### 8.3 Unconfirmed records
 
-For both purposes the page writes the record after KE2 and before KE3. At this point it has neither a token nor a Host name, because both arrive only with `code_result`. The record is marked as unconfirmed, and **the name is absent, not guessed**: a name from elsewhere would not be verified.
+For both purposes the page writes the record after KE2 and before KE3. At this point it has neither a token nor a Host name, because both arrive only with `code_result`. The record is marked as unconfirmed, contains the purpose, and **the name is absent, not guessed**: a name from elsewhere would not be verified.
 
 - `code_result` adds token and Host name and removes the mark in one write.
 - An unconfirmed record is not listed as a paired Host, and the page never connects with it by itself.
-- **After a reload** the page shows the normal form with 「上次连接未完成，请再次输入短号和码」. The code is not stored, so the user enters it again. If the number leads to the public key of the record, the page uses the stored key instead of a fresh one. If the Host had already accepted the client, it repeats the result (section 4.2). Otherwise this is a normal attempt.
-- The record is deleted after 15 minutes or when the Host refuses the client after KE3. A lost connection does not delete it.
+- Every attempt has its own record. An unconfirmed one stands next to earlier records of the same Host and replaces them only when it is confirmed. A failed attempt therefore damages neither a working pairing nor an earlier attempt that can still be retried.
+- **After a reload** the page shows the normal form and above it 「上次连接未完成」 with two choices:
+  - **重试上次连接** asks for the code of that connection, because the page does not store codes. It sends `retry` with the stored key to the stored public key and relay. If the code is wrong, the page says 「请输入上次使用的码，或用新码重新连接」 and keeps the record.
+  - **The normal form** always starts a new attempt with a fresh key, also for the same Host. It never reads the unconfirmed record. If the answer is `code_used`, the page points to **重试上次连接**.
+- While the page is open and still has the code in memory, it may retry by itself after a lost connection, also only with `retry`.
+- The record is deleted after 15 minutes, on `retry_unknown`, when the Host refuses the client after KE3, or when another attempt for the same Host is confirmed. A lost connection does not delete it. If it outlives a temporary visit, it is useless: the Host has forgotten the guest and answers `retry_unknown`.
 
 ## 9. Directory
 
@@ -858,10 +875,12 @@ With a controlled clock, unless noted.
 Codes and purposes:
 
 - Two clients with the right code at the same moment, repeated, also one over QUIC in the LAN and one through the relay: exactly one succeeds, the other gets `code_used`.
-- The answer to `code_finish` is dropped: the same key gets the same token, before and after a newer code is created. Another key with the used code gets `code_used` before that, and afterwards the general answer for wrong codes.
+- The answer to `code_finish` is dropped: a retry with the same key and code gets the same token, before and after a newer code is created. Another key with the used code gets `code_used` before that, and afterwards the general answer for wrong codes.
 - For a temporary code, a client that claims the long-term purpose, sends `device`, changes KE2 or repeats messages from another exchange never appears in the saved list. A changed purpose in the context makes the check of KE2 fail.
 - The key is in its final place before KE3 leaves the client, for all four rows in 6.2. The app writes nothing to disk for a temporary code.
-- Reload after KE3 and before `code_result`, for `sessionStorage` and IndexedDB, with a client that never knew a Host name: the record is read without error, has no name and no token, is not listed and does not connect by itself. Entering the code again gives the same token if the Host had accepted, and then the record has the verified name.
+- Reload after KE3 and before `code_result`, for `sessionStorage` and IndexedDB, with a client that never knew a Host name: the record is read without error, has no name and no token, is not listed and does not connect by itself. **重试上次连接** with the same code keeps the key and gives the same token if the Host had accepted, and then the record has the verified name. If the Host had not accepted, the answer is `retry_unknown` and the next attempt has a fresh key.
+- **A new code while a record is unconfirmed**, for the same Host, once from temporary to long-term and once from long-term to temporary, with the first attempt accepted and not accepted by the Host: the new attempt has a fresh key and no `retry`, and gets only the purpose of the new code. The old key never appears in the new role on either side. The same with two codes of the same purpose.
+- A retry with the new code instead of the old one fails and does not use up the new code. A changed client that sends `retry` with a foreign key, or starts a new attempt with the key of a guest or a paired device, is refused.
 - Answers for "no code", "wrong code" and both purposes are equal in form and length.
 - A new code of either purpose voids the unused one and leaves clients connected.
 - Saving fails: the code works again. Hanging up after KE2 counts.
@@ -911,10 +930,10 @@ A phase is done when its own cases pass. It does not wait for clients that are b
 | --- | --- |
 | 1 | Expiry and return of numbers |
 | 2 | Generated codes, equal answers, changed purpose and messages from another exchange, on the level of the library |
-| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `code_used`, all state changes including failed saves, a guest connecting and the user revoking during a save with both outcomes, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, restart of the Host, logs and state files |
+| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `retry` and a new code after an unconfirmed attempt, `code_used`, all state changes including failed saves, a guest connecting and the user revoking during a save with both outcomes, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, restart of the Host, logs and state files |
 | 4 | App: place of the key for both purposes, false Host in the LAN, old Hosts, a click for takeover, short loss of network, terminal and file transfer during a takeover, restart of a paired app, nothing left of a temporary visit |
-| 5 | Browser: place of the temporary key, reload of an unconfirmed record in `sessionStorage`, link with an empty cache, takeover from a guest with WebRTC, no automatic return after it, address and requests |
-| 6 | Browser: place of the long-term key, reload of an unconfirmed record in IndexedDB, takeover by a paired browser, restart of a paired browser |
+| 5 | Browser: place of the temporary key, reload and retry of an unconfirmed record in `sessionStorage`, a new code of the same purpose next to it, link with an empty cache, takeover from a guest with WebRTC, no automatic return after it, address and requests |
+| 6 | Browser: place of the long-term key, reload and retry of an unconfirmed record in IndexedDB, a new code with a change of purpose in both directions, takeover by a paired browser, restart of a paired browser |
 | 7 | Interface and tray: every state, no long-term and no old code while a guest has the desktop, message for a changed number |
 | 8 | Only TCP, new pairing and reconnecting |
 | First release | All cases together, mixed versions and the real devices |
