@@ -8,6 +8,7 @@ mod images;
 #[cfg(test)]
 mod paste_tests;
 mod preview;
+pub(in crate::ui) mod visits;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "controller/tests/remote_clipboard_tests.rs"]
 mod remote_clipboard_tests;
@@ -56,7 +57,8 @@ use crate::model::store::{
     PairingStore, SessionHistoryEntry, SessionHistoryStore,
 };
 use crate::transport::{
-    HostClientEvent, HostSessionClient, ImageProblem, PairOutcome, client::TextStop,
+    HostClientEvent, HostSessionClient, ImageProblem, PairOutcome,
+    client::{Opening, TextStop},
 };
 use clipboard_access::{Access, AccessState, GuardedClipboard, TextEvents};
 use images::{Sent, SessionImages};
@@ -193,7 +195,7 @@ pub struct AppController {
     pub bridge: Arc<NativeBridge>,
     pub shared_video: Arc<SharedBridgeState>,
     pub host_client: Arc<HostSessionClient>,
-    pub pairing_store: PairingStore,
+    pub pairing_store: Arc<PairingStore>,
     pub history_store: SessionHistoryStore,
     pub prefs_store: ClientPrefsStore,
     pub(super) main_notice: Option<&'static str>,
@@ -317,14 +319,31 @@ pub struct AppController {
     // Pairing state
     pub pairing_in_progress: bool,
     pub pairing_status: Option<Result<String, String>>,
-    pair_generation: u64,
+    pub(super) pair_generation: u64,
     pending_pair_target: Option<PendingPair>,
+    codes: crate::transport::code::Codes,
+    /// Why the last exchange with a code failed.
+    pub(super) code_failure: Option<crate::transport::code::Failure>,
+    retried: Option<deskpane_code::Attempt>,
+    unfinished: visits::Unfinished,
+
+    // Temporary visits, and who else has the desktop
+    visits: Vec<visits::Visit>,
+    guest: Option<visits::Guest>,
+    /// Only set while the click on "Take over" is handled.
+    take_over: bool,
+    /// The present connection came from that click.
+    took_over: bool,
+    refusal: Option<visits::Refused>,
+    /// Shown in the session window as soon as the desktop is there.
+    arrival: Option<String>,
 
     // Notifications log
     pub notices: Vec<AppNotice>,
 
     // Reconnect timer tracking
     last_disconnect_at: Option<Instant>,
+    retry_clock: visits::RetryClock,
     manual_disconnect: bool,
 
     // Last applied native states to avoid redundant FFI calls
@@ -338,6 +357,9 @@ pub struct AppController {
     /// The Host of this session takes a gamepad from this device.
     pub(super) host_gamepad: bool,
     _tick_task: Task<()>,
+    _route_task: Task<()>,
+    /// New routes are saved one after the other, not on this thread.
+    route_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -524,9 +546,18 @@ impl AppController {
     ) -> Self {
         let (bridge, shared_video, frame_wakeup_rx, bridge_event_rx) = NativeBridge::new();
         let bridge = Arc::new(bridge);
-        let pairing_store = PairingStore::open_default();
+        let pairing_store = Arc::new(PairingStore::open_default());
         let key = pairing_store.path().with_file_name("client_iroh.key");
-        let transport = crate::transport::DeskPaneTransport(crate::transport::IrohTransport::new(key));
+        let directory = Arc::new(crate::transport::directory::Directory::open_default());
+        let learned = directory.learned();
+        let device = crate::transport::IrohTransport::new(key).with_directory(directory.clone());
+        let pending = pairing_store.path().with_file_name("client_pending.json");
+        let codes = crate::transport::code::Codes::new(
+            device.clone(),
+            directory,
+            Arc::new(crate::model::pending::PendingStore::new(pending)),
+        );
+        let transport = crate::transport::DeskPaneTransport(device);
         let (host_client, host_event_rx) = HostSessionClient::new(Arc::new(transport));
         host_client.set_media_bridge(bridge.clone());
         host_client.set_local_clipboard(NativeBridge::clipboard_supported());
@@ -569,6 +600,8 @@ impl AppController {
         let bridge_task = Self::spawn_bridge_events(bridge_event_rx, cx);
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
+        let route_turn = Arc::default();
+        let route_task = Self::spawn_learned_routes(learned, Arc::clone(&route_turn), cx);
 
         let mut controller = Self {
             bridge,
@@ -677,8 +710,19 @@ impl AppController {
             pairing_status: None,
             pair_generation: 0,
             pending_pair_target: None,
+            codes,
+            code_failure: None,
+            retried: None,
+            unfinished: Default::default(),
+            visits: Vec::new(),
+            guest: None,
+            take_over: false,
+            took_over: false,
+            refusal: None,
+            arrival: None,
             notices: Vec::new(),
             last_disconnect_at: None,
+            retry_clock: Default::default(),
             manual_disconnect: false,
             last_cursor_hidden: false,
             last_key_capture: (false, true),
@@ -688,6 +732,8 @@ impl AppController {
             gamepad_task: None,
             host_gamepad: false,
             _tick_task: tick_task,
+            _route_task: route_task,
+            route_turn,
         };
         controller.reconcile_standby_preview_for_selected_host();
         controller
@@ -796,6 +842,7 @@ impl AppController {
                     .update(cx, |ctrl, cx| {
                         let shown = ctrl.presented_frames;
                         ctrl.on_periodic_tick(ticks);
+                        ctrl.expire_unfinished(cx);
                         let pruned = ctrl.prune_preview(cx);
                         if ticks.is_multiple_of(50) {
                             ctrl.picture_cleanup.retry();
@@ -841,6 +888,10 @@ impl AppController {
         self.preview.clear();
         self.picture_cleanup.retry();
         self.record_active_session_history();
+        // The key ends with the app, so nobody could return.
+        if self.session_host_id().is_some_and(crate::model::store::is_visit) {
+            self.host_client.end_visit_on_disconnect();
+        }
         self.finish_desktop_session("app_quit");
         self.session_window = None;
         self.session_started_at = None;
@@ -865,8 +916,7 @@ impl AppController {
     }
 
     pub fn selected_host(&self) -> Option<&PairedHostRecord> {
-        let id = self.selected_host_id.as_deref()?;
-        self.store_data.hosts.iter().find(|h| h.host_id == id)
+        self.host(self.selected_host_id.as_deref()?)
     }
 
     pub fn active_video_device_id(&self) -> Option<&str> {
@@ -1036,6 +1086,7 @@ impl AppController {
             Ok(false) => return Ok(()),
             Ok(true) => {
                 self.prefs.initialize_profiles(&self.store_data.hosts, (&self.audio_snapshot).into());
+                self.keep_visit_preferences();
                 if self.prefs_store.take_recovery_notice() {
                     self.show_main_notice(tr::preferences_recovered());
                 } else if self.main_notice == Some(tr::preferences_save_failed()) {
@@ -1430,8 +1481,7 @@ impl AppController {
     // Browsing a second device (e.g. to open its terminal) does not retarget
     // the session window or its live display / clipboard controls.
     pub(super) fn session_host(&self) -> Option<&PairedHostRecord> {
-        let id = self.session_host_id()?;
-        self.store_data.hosts.iter().find(|h| h.host_id == id)
+        self.host(self.session_host_id()?)
     }
 
     pub(super) fn displays_for(&self, host: &PairedHostRecord) -> &[DisplayInfo] {
@@ -1906,11 +1956,13 @@ impl AppController {
         }
 
         // 4. Only retry link failures, with a bounded delay between attempts.
+        self.expire_visits();
+        self.end_overdue_wait();
         self.host_update.expire(Instant::now());
         let restarting = self.host_update.restarting(self.session_host_id());
         if !self.manual_disconnect
             && let Some(seconds) = self.lifecycle.reconnect_delay(self.auto_reconnect, restarting)
-            && self.last_disconnect_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(seconds))
+            && self.last_disconnect_at.is_some_and(|t| self.retry_clock.since(t) >= Duration::from_secs(seconds))
         {
             self.last_disconnect_at = None;
             self.retry_desktop(false);
@@ -2085,14 +2137,20 @@ impl AppController {
 
     // MARK: - Host Event Handling
 
-    fn handle_host_event(&mut self, ev: HostClientEvent, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn handle_host_event(&mut self, ev: HostClientEvent, cx: &mut Context<Self>) {
+        // After a sleep an answer can come before the next tick.
+        self.end_overdue_wait();
         match ev {
             HostClientEvent::Connecting {
                 host_id,
                 address,
                 port: _,
             } => {
-                if self.session_host_id() != Some(&host_id) || !self.lifecycle.on_host_connecting(&host_id) {
+                // This dial may have been stopped before its event arrived.
+                if !self.host_link().is_connecting()
+                    || self.session_host_id() != Some(&host_id)
+                    || !self.lifecycle.on_host_connecting(&host_id)
+                {
                     return;
                 }
                 self.push_notice(NoticeLevel::Info, tr::connecting_to_host(&address));
@@ -2101,7 +2159,7 @@ impl AppController {
                 session_id,
                 host_id,
                 transport,
-                welcome,
+                mut welcome,
                 routes,
             } => {
                 if !self.host_client.is_current_session(session_id) { return; }
@@ -2120,7 +2178,7 @@ impl AppController {
                     self.last_disconnect_at = None;
                     return;
                 }
-                self.host_routes(routes);
+                self.host_routes(routes, cx);
                 adopt_unnamed_host(
                     &self.pairing_store,
                     &mut self.store_data,
@@ -2131,6 +2189,15 @@ impl AppController {
                     tracing::warn!(?err, "the clipboard preference is still not saved");
                 }
                 self.last_connect_error = None;
+                self.visit_connected(&host_id);
+                if crate::model::store::is_visit(&host_id) {
+                    // A visitor only sees and controls the desktop.
+                    let caps = &mut welcome.capabilities;
+                    caps.clipboard_text = false;
+                    caps.gamepad = false;
+                    caps.virtual_display = false;
+                    caps.host_update = None;
+                }
                 self.desktop_access = DesktopAccess::negotiated(&welcome.capabilities, !welcome.displays.is_empty());
                 if !self.desktop_access.input {
                     self.lifecycle.desired_control_state = ControlState::ViewOnly;
@@ -2177,10 +2244,7 @@ impl AppController {
                 }
 
                 let saved_display_id = self
-                    .store_data
-                    .hosts
-                    .iter()
-                    .find(|h| h.host_id == host_id)
+                    .host(&host_id)
                     .and_then(|h| h.selected_display_id.clone());
                 let welcome_sel_id = welcome.selected_display.as_ref().map(|d| d.id.as_str());
                 let (effective_disp, send_disp) = resolve_display_selection_on_connect(
@@ -2197,10 +2261,7 @@ impl AppController {
                 }
 
                 let saved_clip = self
-                    .store_data
-                    .hosts
-                    .iter()
-                    .find(|h| h.host_id == host_id)
+                    .host(&host_id)
                     .map(|h| h.clipboard_enabled)
                     .unwrap_or(welcome.clipboard_enabled);
 
@@ -2256,11 +2317,11 @@ impl AppController {
                     self.session_started_at = Some(Instant::now());
                 }
                 self.session_toast = None;
+                if let Some(text) = self.arrival.take() {
+                    self.push_session_toast(NoticeLevel::Success, text);
+                }
                 let path_label = self
-                    .store_data
-                    .hosts
-                    .iter()
-                    .find(|h| h.host_id == host_id)
+                    .host(&host_id)
                     .map(|h| h.connection_path_label())
                     .unwrap_or_else(|| transport.label());
                 self.push_notice(
@@ -2327,7 +2388,7 @@ impl AppController {
             }
             HostClientEvent::HostUpdateStatus(session, status) => {
                 if self.host_client.is_current_session(session) {
-                    self.report_host_update(status);
+                    self.report_host_update(status, cx);
                 }
             }
             HostClientEvent::VirtualDisplayStatus(status) => {
@@ -2685,6 +2746,7 @@ impl AppController {
             }
             // This session has been left or replaced since.
             HostClientEvent::HostError { session_id, .. }
+            | HostClientEvent::Refused { session_id, .. }
             | HostClientEvent::Disconnected { session_id, .. }
                 if !self.host_client.is_current_session(session_id) => {}
             // If fatal, `Disconnected` is next and offers the retry. Until
@@ -2695,7 +2757,10 @@ impl AppController {
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
             }
-            HostClientEvent::Disconnected { reason, .. } => {
+            HostClientEvent::Refused { session_id, why } => self.refused(session_id, why),
+            HostClientEvent::CodeFinished(id, result, saved) => self.code_finished(id, result, saved, cx),
+            HostClientEvent::Disconnected { mut reason, .. } => {
+                let explain = self.explain_end(&mut reason);
                 self.host_update.disconnected();
                 self.preview.clear();
                 self.app_scene = None;
@@ -2704,7 +2769,7 @@ impl AppController {
                 self.pending_follow_virtual_id = None;
                 self.vd_auto_apply_done = false;
                 self.record_active_session_history();
-                self.last_disconnect_at = Some(Instant::now());
+                self.last_disconnect_at = Some(self.retry_clock.now());
                 let is_manual = self.manual_disconnect;
                 self.host_supports_video_stream = false;
                 self.host_supports_audio_stream = false;
@@ -2749,7 +2814,7 @@ impl AppController {
                     return;
                 }
 
-                if self.lifecycle.on_host_disconnected(reason.clone()) {
+                if self.lifecycle.on_host_disconnected(reason.clone()) && explain {
                     let failed_host_id = self
                         .lifecycle
                         .active_host_id
@@ -2757,18 +2822,23 @@ impl AppController {
                         .or_else(|| self.media_host_id.clone());
                     let host_name = failed_host_id
                         .as_deref()
-                        .and_then(|id| self.store_data.hosts.iter().find(|h| h.host_id == id))
-                        .map(|h| h.host_name.as_str())
-                        .unwrap_or("Host");
+                        .and_then(|id| self.host(id))
+                        .map_or_else(|| "Host".to_owned(), |h| h.host_name.clone());
                     if let Some(hid) = failed_host_id {
                         self.last_connect_error = Some((hid, reason.clone()));
                     }
-                    let toast_msg = tr::connect_failed_to(host_name, &reason);
+                    let toast_msg = tr::connect_failed_to(&host_name, &reason);
                     self.push_notice(NoticeLevel::Warning, toast_msg.clone());
                     self.push_session_toast(NoticeLevel::Error, toast_msg);
                 }
                 if self.awaiting_desktop {
+                    // The main window asks about the visitor instead.
+                    let guest = self.guest.take();
                     self.exit_desktop_session("desktop_connect_failed", cx);
+                    self.guest = guest;
+                    if !explain {
+                        self.last_connect_error = None;
+                    }
                     return;
                 }
                 self.sync_native_control_hooks();
@@ -2819,7 +2889,7 @@ impl AppController {
                     tr::approval_timeout()
                 }
                 Some("pairing_approval_unavailable") => {
-                    tr::approval_unavailable()
+                    tr::approval_unsupported()
                 }
                 Some("pairing_cancelled") => tr::request_cancelled(),
                 Some("pairing_busy") => tr::pairing_busy(),
@@ -2858,6 +2928,15 @@ impl AppController {
             selected_display_id: existing.and_then(|h| h.selected_display_id.clone()),
         };
 
+        if self.save_pairing(record.clone(), cx) {
+            self.long_term_paired(&record.host_id, None, cx);
+            self.pairing_status = Some(Ok(tr::paired_open_desktop(&record.host_name)));
+            self.push_notice(NoticeLevel::Success, tr::paired_new_device(&record.host_name));
+        }
+    }
+
+    /// `pairing_status` tells why it failed.
+    fn save_pairing(&mut self, record: PairedHostRecord, cx: &mut Context<Self>) -> bool {
         match self.pairing_store.upsert_host(record.clone(), &self.store_data) {
             Ok(updated) => {
                 self.store_data = updated;
@@ -2870,15 +2949,12 @@ impl AppController {
                 self.select_host(record.host_id.clone());
                 self.last_connect_error = None;
                 let _ = self.lifecycle.on_host_paired(&record.host_id);
-                self.pairing_status = Some(Ok(tr::paired_open_desktop(&record.host_name)));
-                self.push_notice(
-                    NoticeLevel::Success,
-                    tr::paired_new_device(&record.host_name),
-                );
+                true
             }
             Err(e) => {
                 self.reload_pairings();
                 self.pairing_status = Some(Err(tr::pairing_store_failed(&e)));
+                false
             }
         }
     }
@@ -2900,9 +2976,13 @@ impl AppController {
 
     pub fn select_host(&mut self, host_id: String) {
         if self.selected_host_id.as_ref() == Some(&host_id)
-            || !self.store_data.hosts.iter().any(|host| host.host_id == host_id)
+            || self.host(&host_id).is_none()
         {
             return;
+        }
+        if !self.is_session_open() {
+            // The main window asked about the Host that it showed before.
+            self.guest = None;
         }
         self.selected_host_id = Some(host_id);
         self.sync_selected_host_standby_prefs();
@@ -2910,10 +2990,20 @@ impl AppController {
     }
 
     fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
+        self.guest = None;
+        self.refusal = None;
+        self.took_over = std::mem::take(&mut self.take_over);
+        let Ok(transport) = self.own_transport(&record.host_id) else {
+            self.lifecycle.host_link = HostLink::Error(tr::visit_time_over().into());
+            return;
+        };
         self.gamepad_task = None;
         self.host_gamepad = false;
         self.manual_disconnect = false;
         self.lifecycle.begin_dial(explicit);
+        if explicit {
+            self.forget_wait(&record.host_id);
+        }
         self.session_toast = None;
         self.last_connect_error = None;
         self.lifecycle.active_host_id = Some(record.host_id.clone());
@@ -2929,9 +3019,13 @@ impl AppController {
             record,
             self.store_data.client_id.clone(),
             self.store_data.client_name.clone(),
-            explicit,
-            self.keeps_last_picture(),
-            expected,
+            Opening {
+                explicit,
+                frosted_preview: self.keeps_last_picture(),
+                expected_update_host: expected,
+                take_over: self.took_over,
+                transport,
+            },
         );
         self.host_update.set_recovery_session(recovering.then_some(session));
     }
@@ -2941,13 +3035,7 @@ impl AppController {
     }
 
     fn connect_desktop_by_id(&mut self, host_id: &str, explicit: bool) {
-        if let Some(host) = self
-            .store_data
-            .hosts
-            .iter()
-            .find(|h| h.host_id == host_id)
-            .cloned()
-        {
+        if let Some(host) = self.host(host_id).cloned() {
             self.connect_host_record(host, explicit);
         }
     }
@@ -2979,6 +3067,7 @@ impl AppController {
     }
 
     pub fn disconnect_host(&mut self) {
+        self.visit_left();
         self.host_update = Default::default();
         self.manual_disconnect = true;
         self.stop_network_video_stream("disconnect");
@@ -2995,6 +3084,9 @@ impl AppController {
     }
 
     fn finish_desktop_session(&mut self, reason: &'static str) -> Option<SessionCommand> {
+        self.visit_left();
+        self.guest = None;
+        self.arrival = None;
         self.host_update = Default::default();
         self.manual_disconnect = true;
         let layout = self.virtual_display_layout();
@@ -3130,6 +3222,7 @@ impl AppController {
         self.pair_generation = self.pair_generation.wrapping_add(1);
         self.pairing_in_progress = false;
         self.pending_pair_target = None;
+        self.code_failure = None;
     }
 
     pub fn open_terminal_window(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
@@ -3210,6 +3303,7 @@ impl AppController {
         self.pair_generation = self.pair_generation.wrapping_add(1);
         self.pairing_in_progress = true;
         self.pairing_status = None;
+        self.code_failure = None;
         self.pending_pair_target = Some(PendingPair::new(address.clone(), port));
         self.host_client.pair(
             address,
@@ -3225,7 +3319,7 @@ impl AppController {
     /// The Host cannot confirm which folder or window lies under the pointer, so files
     /// dropped on the remote desktop wait in the transfer window for a chosen folder.
     pub fn drop_files_on_desktop(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
-        let Some(id) = self.session_host().map(|h| h.host_id.clone()) else {
+        let Some(id) = self.paired_session_host().map(|h| h.host_id.clone()) else {
             self.push_session_toast(NoticeLevel::Warning, tr::ft_drop_no_host());
             cx.notify();
             return;
@@ -3339,7 +3433,7 @@ impl AppController {
         let Some(fetch) = fetch else {
             return;
         };
-        let Some(host) = self.session_host().cloned() else {
+        let Some(host) = self.paired_session_host().cloned() else {
             return;
         };
         let client_id = self.store_data.client_id.clone();
@@ -3445,7 +3539,7 @@ impl AppController {
             self.push_session_toast(NoticeLevel::Warning, tr::ft_clipboard_ended().to_string());
             return;
         };
-        let Some(host) = self.session_host().cloned() else {
+        let Some(host) = self.paired_session_host().cloned() else {
             return;
         };
         let client_id = self.store_data.client_id.clone();
@@ -4050,7 +4144,7 @@ impl AppController {
     }
 
     pub fn select_remote_display(&mut self, host_id: &str, display_id: String) {
-        let Some(host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
+        let Some(host) = self.host(host_id).cloned() else {
             return;
         };
         if !self.displays_for(&host).iter().any(|d| d.id == display_id) {
@@ -4067,6 +4161,9 @@ impl AppController {
                     self.host_supports_audio_stream && !self.video_router.network_audio_active;
                 self.start_active_network_video_stream(start_audio);
             }
+        }
+        if self.set_visit_display(host_id, &display_id) {
+            return;
         }
         match self.pairing_store.set_display(&host, &display_id) {
             Ok(updated) => {

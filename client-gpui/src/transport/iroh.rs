@@ -1,37 +1,145 @@
 use deskpane_i18n as tr;
 use std::{
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
 
 use deskpane_iroh::{
-    ALPN, ALPN_V2, Connection, Endpoint, PREFIX, RelayMode, device_id, iroh::endpoint::presets,
-    load_secret, mdns, media_transport_config, parse_ticket,
+    ALPN, ALPN_V2, Connection, Endpoint, EndpointAddr, PREFIX, RelayMode, RelayUrl, SecretKey,
+    device_id, iroh::endpoint::{Builder, presets}, load_secret, mdns, media_transport_config, parse_ticket,
 };
 
 use super::{
     BoxFuture, ConnectedTransport, HostTransport, TlsTcpTransport, TransportError, TransportTarget,
+    directory::Directory,
 };
 use crate::model::state::TransportKind;
 
 /// Every session gets its own QUIC connection, but connections that are open at
 /// the same time share one endpoint. Two endpoints using the same key would
 /// compete for this device's single slot on a relay and cut each other off.
+#[derive(Clone)]
 pub struct IrohTransport {
-    key_path: PathBuf,
-    shared: tokio::sync::Mutex<Vec<(Vec<String>, Weak<SharedEndpoint>)>>,
+    key: Key,
+    shared: Arc<tokio::sync::Mutex<Vec<(Vec<String>, Weak<SharedEndpoint>)>>>,
+    directory: Option<Arc<Directory>>,
+    /// The endpoint of a visit stays open between its connections, so the Host
+    /// is still reachable at once where the code was exchanged.
+    kept: Option<Arc<SharedEndpoint>>,
+    #[cfg(test)]
+    v6: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone)]
+enum Key {
+    /// The identity of this device for every Host it is paired with.
+    Device(PathBuf),
+    /// The key of one temporary visit. It is never written anywhere.
+    Visit(SecretKey),
+}
+
+/// Why a dial failed. Only silence can mean that a saved route is out of date.
+enum DialError {
+    Silent,
+    Other(String),
+}
+
+impl From<String> for DialError {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
+impl From<&str> for DialError {
+    fn from(reason: &str) -> Self {
+        Self::Other(reason.into())
+    }
 }
 
 impl IrohTransport {
     pub fn new(key_path: PathBuf) -> Self {
+        Self::with_key(Key::Device(key_path))
+    }
+
+    pub fn visit(key: SecretKey) -> Self {
+        Self::with_key(Key::Visit(key))
+    }
+
+    fn with_key(key: Key) -> Self {
         Self {
-            key_path,
+            key,
             shared: Default::default(),
+            directory: None,
+            kept: None,
+            #[cfg(test)]
+            v6: Default::default(),
         }
     }
 
-    async fn dial(&self, target: &TransportTarget) -> Result<ConnectedTransport, String> {
+    /// From now on this device and its clones have only an IPv6 loopback
+    /// address. A test Host has only an IPv4 one, so every path between them
+    /// leads through the test.
+    #[cfg(test)]
+    pub(crate) fn only_v6(mut self) -> Self {
+        self.kept = None;
+        self.shared.blocking_lock().clear();
+        self.v6.store(true, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    pub(super) fn keeping(mut self, endpoint: Arc<SharedEndpoint>) -> Self {
+        self.kept = Some(endpoint);
+        self
+    }
+
+    /// Asks `directory` for the relay of a paired Host that does not answer.
+    pub fn with_directory(mut self, directory: Arc<Directory>) -> Self {
+        self.directory = Some(directory);
+        self
+    }
+
+    /// First use can block in key protection and `sync_all`. Keep the shared
+    /// network workers available for cancellation and existing sessions.
+    pub(super) async fn secret(&self) -> Result<SecretKey, String> {
+        match &self.key {
+            Key::Visit(key) => Ok(key.clone()),
+            Key::Device(path) => {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || load_secret(&path))
+                    .await
+                    .map_err(|_| tr::network_error())?
+                    .map_err(|e| tr::local_key_read_failed(&e))
+            }
+        }
+    }
+
+    /// The endpoint for these relays, shared with every open connection.
+    pub(super) async fn endpoint(&self, addr: &EndpointAddr) -> Result<Arc<SharedEndpoint>, String> {
+        if let Some(kept) = &self.kept {
+            return Ok(kept.clone());
+        }
+        let relays: Vec<String> = addr.relay_urls().map(ToString::to_string).collect();
+        let mut shared = self.shared.lock().await;
+        shared.retain(|(_, endpoint)| endpoint.strong_count() != 0);
+        if let Some(endpoint) = shared
+            .iter()
+            .find(|(key, _)| *key == relays)
+            .and_then(|(_, endpoint)| endpoint.upgrade())
+        {
+            return Ok(endpoint);
+        }
+        let mode = if relays.is_empty() {
+            RelayMode::Disabled
+        } else {
+            RelayMode::custom(addr.relay_urls().cloned())
+        };
+        let endpoint = Arc::new(SharedEndpoint(self.bind(mode, None).await?));
+        shared.push((relays, Arc::downgrade(&endpoint)));
+        Ok(endpoint)
+    }
+
+    async fn dial(&self, target: &TransportTarget, relay: Option<RelayUrl>) -> Result<ConnectedTransport, DialError> {
         let mut addr = parse_ticket(
             target
                 .address
@@ -45,6 +153,7 @@ impl IrohTransport {
             std::net::SocketAddr::V6(v)
         ) if v.ip().is_unicast_link_local() && v.scope_id() == 0)
         });
+        addr.addrs.extend(relay.clone().map(deskpane_iroh::iroh::TransportAddr::Relay));
         let host_id = addr.id;
         if target.lan_approval && target.expected_fingerprint.is_none() {
             return Err(tr::reselect_discovered().into());
@@ -55,29 +164,10 @@ impl IrohTransport {
             return Err(tr::host_device_identity_changed().into());
         }
         // LAN tickets contain only IP routes. Don't wait for WAN connectivity.
-        let relays: Vec<String> = addr.relay_urls().map(ToString::to_string).collect();
         let endpoint = if target.lan_approval {
             Arc::new(SharedEndpoint(self.bind(RelayMode::Disabled, Some(&mut addr)).await?))
         } else {
-            let mut shared = self.shared.lock().await;
-            shared.retain(|(_, endpoint)| endpoint.strong_count() != 0);
-            let current = shared
-                .iter()
-                .find(|(key, _)| *key == relays)
-                .and_then(|(_, endpoint)| endpoint.upgrade());
-            match current {
-                Some(endpoint) => endpoint,
-                None => {
-                    let mode = if relays.is_empty() {
-                        RelayMode::Disabled
-                    } else {
-                        RelayMode::custom(addr.relay_urls().cloned())
-                    };
-                    let endpoint = Arc::new(SharedEndpoint(self.bind(mode, None).await?));
-                    shared.push((relays, Arc::downgrade(&endpoint)));
-                    endpoint
-                }
-            }
+            self.endpoint(&addr).await?
         };
         // Prefer ALPN v2 (control + media Uni-Streams), falling back transparently to v1 hosts.
         let conn = if target.lan_approval {
@@ -102,15 +192,19 @@ impl IrohTransport {
                     .0
                     .connect(addr, ALPN)
                     .await
-                    .map_err(|_| tr::network_error())?,
+                    .map_err(|_| DialError::Silent)?,
             }
         };
         let guard = EndpointGuard {
             endpoint,
             connection: conn.clone(),
+            ending: Default::default(),
         };
         if conn.remote_id() != host_id {
             return Err(tr::host_identity_unverified().into());
+        }
+        if let (Some(directory), Some(relay)) = (&self.directory, relay) {
+            confirm(directory.clone(), conn.clone(), relay);
         }
         let (send, recv) = conn.open_bi().await.map_err(|_| tr::network_error())?;
         let priority = target
@@ -136,25 +230,39 @@ impl IrohTransport {
         self.bind(RelayMode::Disabled, None).await.unwrap()
     }
 
-    async fn bind(
+    pub(super) async fn bind(
         &self,
         mode: RelayMode,
         lan: Option<&mut deskpane_iroh::EndpointAddr>,
     ) -> Result<Endpoint, String> {
-        // First use can block in key protection and sync_all. Keep the shared
-        // network workers available for cancellation and existing sessions.
-        let path = self.key_path.clone();
-        let secret = tokio::task::spawn_blocking(move || load_secret(&path))
-            .await
-            .map_err(|_| tr::network_error())?
-            .map_err(|e| tr::local_key_read_failed(&e))?;
+        self.try_bind(mode, lan).await?.ok_or_else(|| tr::lan_only().into())
+    }
+
+    /// With `lan`, the endpoint has only IPv4 sockets in the networks of these
+    /// routes, and the other routes are removed. `None` if no route is local.
+    pub(super) async fn try_bind(
+        &self,
+        mode: RelayMode,
+        lan: Option<&mut deskpane_iroh::EndpointAddr>,
+    ) -> Result<Option<Endpoint>, String> {
+        let secret = self.secret().await?;
         let builder = Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())
             .secret_key(secret);
         let builder = deskpane_iroh::confine(builder, mode, 0).map_err(|_| tr::network_error())?;
         let discover = lan.is_none();
         let builder = match lan {
-            Some(addr) => deskpane_iroh::approval::bind_lan(builder, addr).ok_or(tr::lan_only())?,
+            Some(addr) => {
+                let mut routes = addr.clone();
+                let bound = tokio::task::spawn_blocking(move || {
+                    bind_lan(builder, &mut routes).map(|builder| (builder, routes))
+                });
+                let Some((builder, routes)) = bound.await.map_err(|_| tr::network_error())? else {
+                    return Ok(None);
+                };
+                *addr = routes;
+                builder
+            }
             None => builder,
         };
         #[cfg(test)]
@@ -165,9 +273,19 @@ impl IrohTransport {
             ),
             None => (builder, discover),
         };
-        let endpoint = builder
-            .bind()
+        #[cfg(test)]
+        let builder = if self.v6.load(std::sync::atomic::Ordering::SeqCst) {
+            let ip = std::net::Ipv6Addr::LOCALHOST;
+            builder.clear_ip_transports().bind_addr((ip, 0)).unwrap()
+        } else {
+            builder
+        };
+        // Reading the network interfaces blocks for more than a second on some
+        // Windows computers. Other sessions need the network workers meanwhile.
+        let runtime = tokio::runtime::Handle::current();
+        let endpoint = tokio::task::spawn_blocking(move || runtime.block_on(builder.bind()))
             .await
+            .map_err(|_| tr::network_error())?
             .map_err(|_| tr::network_error())?;
         #[cfg(test)]
         if let Some(ip) = test_address() {
@@ -184,8 +302,42 @@ impl IrohTransport {
                 .map_err(|_| tr::network_error())?
                 .add(service);
         }
-        Ok(endpoint)
+        Ok(Some(endpoint))
     }
+}
+
+/// The Host may answer over another route first. Its relay counts only once
+/// this connection, which the Host's key protects, runs over it as well.
+fn confirm(directory: Arc<Directory>, connection: Connection, relay: RelayUrl) {
+    use deskpane_iroh::iroh::{TransportAddr, endpoint::Path};
+    let id = connection.remote_id();
+    if directory.route(id).as_ref() == Some(&relay) {
+        return;
+    }
+    let over = |path: &Path<'_>, relay: &RelayUrl| {
+        matches!(path.remote_addr(), TransportAddr::Relay(url) if url == relay)
+    };
+    if connection.paths().iter().any(|path| over(&path, &relay)) {
+        return directory.answered(id, relay);
+    }
+    tokio::spawn(async move {
+        // Ends with the connection.
+        if connection.paths_stream().wait_any(|path| over(path, &relay)).await.is_some() {
+            directory.answered(id, relay);
+        }
+    });
+}
+
+fn bind_lan(builder: Builder, addr: &mut EndpointAddr) -> Option<Builder> {
+    // Tests have only this computer, and `confine` bound its IPv4 address.
+    #[cfg(test)]
+    if deskpane_iroh::loopback_only() {
+        addr.addrs.retain(|a| {
+            matches!(a, deskpane_iroh::iroh::TransportAddr::Ip(ip) if ip.is_ipv4() && ip.ip().is_loopback())
+        });
+        return (!addr.addrs.is_empty()).then_some(builder);
+    }
+    deskpane_iroh::approval::bind_lan(builder, addr)
 }
 
 /// The only address that a test with another computer uses, without relays or
@@ -230,13 +382,39 @@ impl HostTransport for IrohTransport {
     ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
         Box::pin(async move {
             let wait = target.connect_timeout.max(Duration::from_secs(12));
-            tokio::time::timeout(wait, self.dial(target))
-                .await
-                .map_err(|_| TransportError::Timeout {
-                    endpoint: tr::remote_host().into(),
-                    timeout_secs: wait.as_secs(),
-                })?
-                .map_err(TransportError::Iroh)
+            let dial = async |relay| {
+                tokio::time::timeout(wait, self.dial(target, relay))
+                    .await
+                    .map_err(|_| (true, TransportError::Timeout {
+                        endpoint: tr::remote_host().into(),
+                        timeout_secs: wait.as_secs(),
+                    }))?
+                    .map_err(|e| match e {
+                        DialError::Silent => (true, TransportError::Iroh(tr::network_error().into())),
+                        DialError::Other(reason) => (false, TransportError::Iroh(reason)),
+                    })
+            };
+            // The Host may have moved to another relay since it was saved. The
+            // first connection that found it there tells all later ones.
+            let known = target.address.strip_prefix(PREFIX).and_then(|t| parse_ticket(t).ok());
+            let known = known.as_ref();
+            let is_new = |relay: &RelayUrl| known.is_some_and(|k| k.relay_urls().all(|url| url != relay));
+            let directory = self.directory.as_ref();
+            let route = known.and_then(|k| directory?.route(k.id)).filter(is_new);
+            let error = match dial(route.clone()).await {
+                Ok(connected) => return Ok(connected),
+                Err((true, error)) if target.wanted => error,
+                Err((_, error)) => return Err(error),
+            };
+            let (Some(directory), Some(known)) = (directory, known) else {
+                return Err(error);
+            };
+            match directory.paired(known.id).await {
+                Some(relay) if is_new(&relay) && route.as_ref() != Some(&relay) => {
+                    dial(Some(relay)).await.map_err(|(_, error)| error)
+                }
+                _ => Err(error),
+            }
         })
     }
 }
@@ -264,24 +442,31 @@ impl HostTransport for DeskPaneTransport {
 pub struct EndpointGuard {
     endpoint: Arc<SharedEndpoint>,
     connection: Connection,
+    /// Set when the user gives up a visit, not only its connection.
+    pub(super) ending: Arc<AtomicBool>,
 }
 
 impl Drop for EndpointGuard {
     fn drop(&mut self) {
-        self.connection.close(0u32.into(), b"session ended");
+        let code = if self.ending.load(Ordering::SeqCst) {
+            deskpane_protocol::session_key::END_CODE
+        } else {
+            0
+        };
+        self.connection.close(code.into(), b"session ended");
     }
 }
 
 /// Let QUIC deliver the connection close before releasing the UDP sockets.
 /// Otherwise the Host can keep the session busy until its heartbeat expires.
-struct SharedEndpoint(Endpoint);
+pub(super) struct SharedEndpoint(pub(super) Endpoint);
 
 impl Drop for SharedEndpoint {
     fn drop(&mut self) {
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let endpoint = self.0.clone();
-            runtime.spawn(async move { endpoint.close().await });
-        }
+        let runtime = tokio::runtime::Handle::try_current()
+            .unwrap_or_else(|_| super::client::shared_runtime().handle().clone());
+        let endpoint = self.0.clone();
+        runtime.spawn(async move { endpoint.close().await });
     }
 }
 

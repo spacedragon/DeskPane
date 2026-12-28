@@ -475,6 +475,7 @@ impl Attempt {
             Some(self.record.cert_fingerprint.clone()),
         );
         target.stream_priority = Some(deskpane_iroh::FILE_STREAM_PRIORITY);
+        target.wanted = true;
 
         let connected = match self.transport.connect(&target).await {
             Ok(c) => c,

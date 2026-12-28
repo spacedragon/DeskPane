@@ -452,6 +452,27 @@ jobs:
           --skip transport::media::resume::missing_delta_expires_even_with_a_buffered_suffix
           ${{ matrix.skip }}
 
+      - name: Set up Node.js for the local directory
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      # Cargo reads the build settings of the client only in its own folder.
+      - name: Client with an isolated directory
+        if: runner.os == 'Linux'
+        working-directory: client-gpui
+        env:
+          DESKPANE_LOOPBACK_ONLY: "1"
+          DESKPANE_PROFILE_DIR: ${{ runner.temp }}/deskpane-profile
+        run: |
+          set -euo pipefail
+          npm ci --prefix ../deploy/directory --ignore-scripts
+          tests=$(cargo test --locked --lib --no-run --message-format=json |
+            jq -r 'select(.reason=="compiler-artifact" and .profile.test and .executable!=null) | .executable')
+          test -x "$tests"
+          node ../deploy/directory/tests/client-loopback.mjs "$tests"
+
       # Moves the real pointer from Finder to the transfer window. The runner's
       # desktop is disposable. Never set this variable on a computer in use.
       - name: Drag a file from Finder

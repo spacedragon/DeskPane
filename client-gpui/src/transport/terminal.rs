@@ -285,11 +285,12 @@ impl Attempt {
     }
 
     async fn dial(&self) -> Result<ConnectedTransport, Failure> {
-        let target = TransportTarget::new(
+        let mut target = TransportTarget::new(
             self.record.address.clone(),
             self.record.port,
             Some(self.record.cert_fingerprint.clone()),
         );
+        target.wanted = true;
         let connected = self
             .transport
             .connect(&target)

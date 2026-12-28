@@ -178,32 +178,96 @@ fn explain(reason: Failure) -> &'static str {
     }
 }
 
+/// Writes new routes of a pairing without holding up the window. Only one of
+/// these runs at a time.
+async fn save_routes(
+    this: &gpui_kit::WeakEntity<AppController>,
+    host_id: &str,
+    find: impl Fn(&PairedHostRecord) -> Option<RouteRefresh>,
+    cx: &mut gpui_kit::AsyncApp,
+) {
+    // Another DeskPane may be writing the file at this moment.
+    for _ in 0..5 {
+        let work = this.update(cx, |ctrl, _| {
+            let host = ctrl.store_data.hosts.iter().find(|host| host.host_id == host_id)?;
+            Some((ctrl.pairing_store.clone(), find(host)?, host.clone()))
+        });
+        let Ok(Some((store, routes, before))) = work else { return };
+        let mut saved = before.clone();
+        let (result, saved) = cx
+            .background_spawn(async move { (routes.apply(&store, &mut saved), saved) })
+            .await;
+        // The user may have paired or removed the Host in the meantime.
+        let unchanged = this.update(cx, |ctrl, _| {
+            let same = |host: &&mut PairedHostRecord| {
+                host.host_id == before.host_id
+                    && host.cert_fingerprint == before.cert_fingerprint
+                    && host.auth_token == before.auth_token
+                    && host.address == before.address
+            };
+            let host = ctrl.store_data.hosts.iter_mut().find(same);
+            let unchanged = host.is_some();
+            if let (Some(host), Ok(true)) = (host, &result) {
+                host.address = saved.address;
+            }
+            unchanged
+        });
+        match (result, unchanged) {
+            (_, Err(_)) | (Ok(true), _) | (Ok(false), Ok(true)) => return,
+            (Ok(false), Ok(false)) => {}
+            (Err(err), _) => {
+                tracing::warn!(kind = ?err.kind(), "Could not save new routes of a Host");
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
 impl AppController {
     // A provisional ticket may supersede the only saved route back to the
     // previous program. Publish it only after this session confirms commit.
-    pub(super) fn host_routes(&mut self, routes: Option<Box<RouteRefresh>>) {
+    pub(super) fn host_routes(
+        &mut self,
+        routes: Option<Box<RouteRefresh>>,
+        cx: &mut Context<Self>,
+    ) {
         let update = &mut self.host_update;
         if update.awaiting_commit {
             update.pending_routes = routes;
             return;
         }
-        if let Some(routes) = routes
-            && let Some(host) = self
-                .store_data
-                .hosts
-                .iter_mut()
-                .find(|h| h.host_id == update.host)
-            && routes.apply(&self.pairing_store, host).is_err()
-        {
-            tracing::warn!("Could not persist updated Host routes");
-        }
+        let Some(routes) = routes.filter(|routes| routes.host_id() == update.host) else { return };
+        let turn = self.route_turn.clone();
+        cx.spawn(async move |this, cx| {
+            let _turn = turn.lock().await;
+            let id = routes.host_id().to_owned();
+            save_routes(&this, &id, |_| Some((*routes).clone()), cx).await;
+        })
+        .detach();
     }
 
-    pub(super) fn report_host_update(&mut self, status: Status) {
+    /// A desktop, terminal or file transfer has reached a Host over a relay
+    /// that its pairing did not contain.
+    pub(super) fn spawn_learned_routes(
+        learned: async_channel::Receiver<(deskpane_iroh::EndpointId, deskpane_iroh::RelayUrl)>,
+        turn: Arc<tokio::sync::Mutex<()>>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Ok((id, relay)) = learned.recv().await {
+                let _turn = turn.lock().await;
+                let id = deskpane_iroh::device_id(id);
+                let route = |host: &PairedHostRecord| RouteRefresh::over_relay(host, relay.clone());
+                save_routes(&this, &id, route, cx).await;
+            }
+        })
+    }
+
+    pub(super) fn report_host_update(&mut self, status: Status, cx: &mut Context<Self>) {
         self.host_update.report(status);
         if matches!(self.host_update.result, Some(ResultState::Verified)) {
             let routes = self.host_update.pending_routes.take();
-            self.host_routes(routes);
+            self.host_routes(routes, cx);
         }
     }
 

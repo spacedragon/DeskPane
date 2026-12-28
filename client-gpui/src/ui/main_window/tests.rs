@@ -49,7 +49,7 @@ struct ActionProbe(Vec<DeviceAction>);
 
 impl Render for ActionProbe {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        device_actions(window, cx, |probe, action, _| probe.0.push(action))
+        device_actions(window, cx, |probe, action, _, _| probe.0.push(action))
     }
 }
 

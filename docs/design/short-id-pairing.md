@@ -235,11 +235,12 @@ This is a barrier against a careless moment, not against a guest who controls th
 | Paired device, opened by the user | Gets it | "In use by a guest" with **接管** | "In use", as today |
 | Paired device, automatic reconnect | Gets it | The same message. **It never takes over by itself** | "In use", retried as today |
 | Guest, opened or **重新连接** clicked | Gets it with normal control | "In use" | "In use", no way to take over |
-| Guest, automatic reconnect | Gets it, unless it was taken over | "In use" | "In use" |
+| Guest, automatic reconnect | Gets it, unless it was taken over | "In use", tried again every second for up to 12 seconds | The same |
 
 - Terminals, file transfers and other sessions without a desktop do not take the place and are not touched by a takeover.
 - The desktop is free as soon as the Host has noticed that a connection ended **and the cleanup of that session is done**. Until then it counts as in use for everybody, also if the Host ended the guest by force. There is no further grace period, as in [ADR 0001](../adr/0001-concurrent-host-sessions.md). The view-only part of that ADR is still not implemented, and this design does not change it.
 - "In use" never extends the 5 minutes of a guest.
+- **A guest can be blocked by its own last connection.** After a lost or changed network the Host notices only after up to 6 seconds that the old connection is gone. So an automatic reconnect of a guest that finds the desktop in use tries again every second, always with `automatic`. After 12 seconds it stops and leaves the rest of the 5 minutes to **重新连接**. After a click it does not repeat, and `taken_over` stops it at once.
 
 ### 5.3 Takeover
 
@@ -370,6 +371,7 @@ The Host accepts `device` only for the long-term purpose.
 - **The second `code_finish` never arrived.** A retry of the second gets `retry_unknown`, although the Host still keeps the first result. The client deletes only the second pending entry. The first pairing keeps working, and if its own result was lost too, it can still be retried with its own `attempt` and code.
 - Any other new pairing of the same device, for example by approval, and removing the device also end its kept records.
 - After a restart the app offers the newest pending entry of a Host first, and an earlier one only when the newer one is gone.
+- **Once a newer long-term pairing with the Host is saved, no earlier long-term entry of that Host is offered any more.** Its token could only be an older one. The success does not delete the entry. It ends by itself after 15 minutes.
 
 **What an attempt owns.** Cleaning up after `retry_unknown`, a refusal or the end of the 15 minutes deletes only this:
 
@@ -572,12 +574,13 @@ For both purposes the page writes the record after KE2 and before KE3. At this p
 
 - `code_result` adds token and Host name and removes the mark in one write.
 - An unconfirmed record is not listed as a paired Host, and the page never connects with it by itself.
-- Every attempt has its own record. An unconfirmed one stands next to earlier records of the same Host and replaces them only when it is confirmed. A failed attempt therefore damages neither a working pairing nor an earlier attempt that can still be retried.
+- Every attempt has its own record. An unconfirmed one stands next to earlier records of the same Host. When it is confirmed, it replaces the confirmed record of the same purpose, but it never deletes the unconfirmed record of another attempt (section 6.2). A failed attempt therefore damages neither a working pairing nor an earlier attempt that can still be retried.
 - **After a reload** the page shows the normal form and above it 「上次连接未完成」 with two choices:
   - **重试上次连接** asks for the code of that connection, because the page does not store codes. It sends `retry: true` with the stored `attempt` and key to the stored public key and relay. If the code is wrong, the page says 「请输入上次使用的码，或用新码重新连接」 and keeps the record. On `retry_unknown` it says 「上次连接已无法恢复，请重新输入短号和码」.
   - **The normal form** always starts a new attempt with a fresh key, also for the same Host. It never reads the unconfirmed record. If the answer is `code_used`, the page points to **重试上次连接**.
 - While the page is open and still has the code in memory, it may retry by itself after a lost connection, also only with `retry: true` and the same `attempt`.
-- Only the record of this attempt is deleted: after 15 minutes, on `retry_unknown`, when the Host refuses the client after KE3, or when another attempt for the same Host is confirmed. A lost connection does not delete it. If it outlives a temporary visit, it is useless: the Host has forgotten the guest and answers `retry_unknown`.
+- Only the record of this attempt is deleted: after 15 minutes, on `retry_unknown`, or when the Host refuses the client after KE3. A lost connection does not delete it. If it outlives a temporary visit, it is useless: the Host has forgotten the guest and answers `retry_unknown`.
+- **The success of another attempt deletes no record.** Once a newer long-term pairing with the same Host is confirmed, the page no longer offers earlier unconfirmed long-term records of that Host. They end by themselves after 15 minutes. Temporary and long-term records do not affect each other.
 
 ## 9. Directory
 
