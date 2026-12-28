@@ -963,6 +963,7 @@ enum Ending {
     Takeover,
     Eof,
     WriteFailure,
+    Heartbeat,
     Queued,
 }
 
@@ -1055,10 +1056,15 @@ async fn input_takeover(direct: bool, ending: Ending) {
             h.video_epoch().unwrap(),
         )
     };
-    let (checked, result) = tokio::sync::oneshot::channel();
+    let (checked, mut result) = tokio::sync::oneshot::channel();
+    let delayed = ending == Ending::Heartbeat;
+    let (wake, delay) = std::sync::mpsc::channel();
     let rt = f.rt.clone();
     *f.desktop.on_key.lock().unwrap() = Some(Box::new(move || {
         let _ = checked.send(rt.pairing_codes.try_lock().is_ok());
+        if delayed {
+            tokio::task::block_in_place(|| delay.recv_timeout(Duration::from_secs(15)).unwrap());
+        }
     }));
     let key = |seq| {
         let mut e = InputEventMessage::display(
@@ -1085,10 +1091,16 @@ async fn input_takeover(direct: bool, ending: Ending) {
                 .unwrap();
         }
     }
-    while f.desktop.recorded_inputs().is_empty() {
+    if delayed {
+        assert!((&mut result).await.unwrap());
+    }
+    while !delayed && f.desktop.recorded_inputs().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    if matches!(ending, Ending::Eof | Ending::WriteFailure) {
+    if matches!(
+        ending,
+        Ending::Eof | Ending::WriteFailure | Ending::Heartbeat
+    ) {
         let (entered, blocked) = tokio::sync::oneshot::channel();
         let (resume, pause) = std::sync::mpsc::channel();
         let stall = Box::new(move || {
@@ -1100,6 +1112,12 @@ async fn input_takeover(direct: bool, ending: Ending) {
         if ending == Ending::Eof {
             *f.picture.1.lock().unwrap() = Some(stall);
             tx.finish().unwrap();
+        } else if delayed {
+            // Hold the session in key injection until the next tick has to
+            // handle both the video lease and heartbeat expiring together.
+            *f.desktop.on_key.lock().unwrap() = Some(stall);
+            tokio::time::sleep(f.rt.heartbeat_timeout + Duration::from_millis(250)).await;
+            wake.send(()).unwrap();
         } else {
             *f.desktop.on_key.lock().unwrap() = Some(stall);
             // Keep the connection and request stream alive. Only the
@@ -1237,6 +1255,16 @@ async fn input_takeover(direct: bool, ending: Ending) {
             RecordedInput::Key { pressed: false, .. }
         ]
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_tick_starts_cleanup_before_key_release() {
+    timeout(
+        Duration::from_secs(40),
+        input_takeover(false, Ending::Heartbeat),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
