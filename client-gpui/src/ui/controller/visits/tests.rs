@@ -49,7 +49,7 @@ impl App {
 
     fn restart(&mut self) {
         self.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
-        shared_runtime().block_on(self.act(|ctrl, _| ctrl.shutdown()));
+        shared_runtime().block_on(self.act(|ctrl, _| ctrl.finish()));
         self.ctrl = start(&mut self.app, self.profile.path());
     }
 
@@ -169,7 +169,7 @@ fn a_visit_opens_the_desktop_returns_within_five_minutes_and_leaves_nothing() {
     });
     app.connected();
     app.act(|ctrl, _| {
-        assert!(ctrl.store_data.hosts.is_empty() && ctrl.pairing_store.load().hosts.is_empty());
+        assert!(ctrl.store_data.hosts.is_empty() && ctrl.pairings.store().load().hosts.is_empty());
         // Only the desktop.
         assert!(ctrl.paired_session_host().is_none() && !ctrl.host_gamepad);
         assert!(!ctrl.desktop_access.clipboard && !ctrl.host_virtual_display);
@@ -333,7 +333,7 @@ fn a_long_term_code_saves_the_host_and_a_restarted_app_needs_no_code() {
     app.act(|ctrl, _| {
         assert_eq!(ctrl.pairing_status, Some(Ok(tr::paired_open_desktop("Office"))));
         assert_eq!(ctrl.session_host().unwrap().host_name, "Other");
-        assert_eq!(ctrl.pairing_store.load().hosts.len(), 2);
+        assert_eq!(ctrl.pairings.store().load().hosts.len(), 2);
         assert!(ctrl.codes.pending.list().is_empty() && ctrl.unfinished().is_empty());
     });
 
@@ -568,8 +568,9 @@ fn a_relay_that_any_connection_found_is_saved() {
         deskpane_iroh::parse_ticket(ticket).unwrap().relay_urls().cloned().collect::<Vec<_>>()
     };
     let relay: deskpane_iroh::RelayUrl = "https://relay.example.org".parse().unwrap();
+    app.until("the pairing on the disk", |ctrl| ctrl.pairings.is_saved());
     // Another program holds the file at first.
-    let path = app.act(|ctrl, _| ctrl.pairing_store.path().to_owned());
+    let path = app.act(|ctrl, _| ctrl.pairings.store().path().to_owned());
     let other = crate::model::store::PairingStore::new(path);
     let held = other.lock().unwrap();
     app.act(|ctrl, _| {
@@ -580,17 +581,16 @@ fn a_relay_that_any_connection_found_is_saved() {
     app.app.run_until_parked();
     drop(held);
     app.until("the saved relay", |ctrl| {
-        let saved = ctrl.pairing_store.load().hosts;
+        let saved = ctrl.pairings.store().load().hosts;
         relays(ctrl, &saved[0]) == [relay.clone()]
             && relays(ctrl, &ctrl.store_data.hosts[0]) == [relay.clone()]
     });
 }
 
-/// A paired app whose disk is slow, and new routes that are being saved.
+/// A paired app that is saving new routes on a slow disk.
 struct SlowDisk {
     host: Host,
     app: App,
-    disk: Arc<tokio::sync::Semaphore>,
     /// The program that writes holds the lock of the file too.
     held: Option<crate::model::store::PairingLock>,
     store: crate::model::store::PairingStore,
@@ -601,26 +601,28 @@ impl SlowDisk {
         let (host, mut app) = (host("Office"), App::new());
         app.enter(host.way(), &code(&host, Purpose::LongTerm));
         app.connected();
-        let disk = Arc::new(tokio::sync::Semaphore::new(0));
+        app.until("the first pairing on the disk", |ctrl| ctrl.pairings.is_saved());
         let path = app.act(|ctrl, cx| {
             ctrl.exit_desktop_session("test", cx);
-            ctrl.pairing_writes.slow = Some(disk.clone());
+            ctrl.pairings.disk.hold();
             let id = ctrl.store_data.hosts[0].cert_fingerprint.parse().unwrap();
             ctrl.codes.directory.answered(id, "https://relay.example.org".parse().unwrap());
-            ctrl.pairing_store.path().to_owned()
+            ctrl.pairings.store().path().to_owned()
         });
-        app.until("the write of the relay", |ctrl| ctrl.pairing_writes.running);
+        app.until("the write of the relay", |ctrl| !ctrl.pairings.is_saved());
         let store = crate::model::store::PairingStore::new(path);
         let held = Some(store.lock().unwrap());
-        Self { host, app, disk, held, store }
+        Self { host, app, held, store }
     }
 
-    /// Lets the disk finish this many writes.
-    fn finish(&mut self, writes: usize) {
+    /// The disk works again.
+    fn finish(&mut self) {
         self.held = None;
-        self.disk.add_permits(writes);
+        self.app.act(|ctrl, _| ctrl.pairings.disk.release());
+        self.app.until("the disk", |ctrl| ctrl.pairings.is_saved());
+        // The window hears of it right after that.
         self.app.app.run_until_parked();
-        assert_eq!(self.disk.available_permits(), 0);
+        self.app.act(|ctrl, _| assert!(ctrl.store_data == ctrl.pairings.store().load()));
     }
 
     /// The answer of the Host has arrived, but the pairing is not saved.
@@ -628,14 +630,10 @@ impl SlowDisk {
         let (way, code) = (host.way(), Zeroizing::new(code(host, Purpose::LongTerm)));
         let before = self.app.act(|ctrl, _| {
             ctrl.connect_with_code(Plan::New(way), code);
-            ctrl.pairing_writes.waiting.len()
+            ctrl.pairings.newest()
         });
-        self.app.until("the answer", |ctrl| ctrl.pairing_writes.waiting.len() > before);
+        self.app.until("the answer", |ctrl| ctrl.pairings.newest() != before);
         self.app.act(|ctrl, _| assert!(ctrl.pairing_in_progress && !ctrl.is_session_open()));
-    }
-
-    fn is_empty(&mut self) -> bool {
-        self.app.act(|ctrl, _| !ctrl.pairing_writes.running && ctrl.pairing_writes.waiting.is_empty())
     }
 
     fn removal(&mut self) -> Arc<parking_lot::Mutex<Vec<bool>>> {
@@ -646,65 +644,99 @@ impl SlowDisk {
         });
         removed
     }
+
+    /// The app ends as soon as it may, and starts again.
+    fn restart(&mut self) {
+        let end = self.app.act(|ctrl, _| ctrl.finish());
+        self.held = None;
+        self.app.act(|ctrl, _| ctrl.pairings.disk.release());
+        // Nothing runs in the window from here on.
+        shared_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), end).await.unwrap();
+        });
+        self.app.ctrl = start(&mut self.app.app, self.app.profile.path());
+        self.app.app.run_until_parked();
+    }
 }
 
 #[test]
-fn changes_during_a_slow_write_follow_in_their_order() {
+fn changes_during_a_slow_write_are_saved_together() {
     let mut test = SlowDisk::new();
     let office = test.app.act(|ctrl, _| ctrl.store_data.hosts[0].clone());
     let id = office.host_id.clone();
     let clipboard = |ctrl: &AppController| ctrl.store_data.hosts[0].clipboard_enabled;
     test.app.act(|ctrl, _| {
-        ctrl.set_clipboard_sync(&id, true);
-        ctrl.set_clipboard_sync(&id, false);
-        assert!(!clipboard(ctrl), "off counts at once");
+        for on in [false, true, false] {
+            ctrl.set_clipboard_sync(&id, on);
+            assert_eq!(clipboard(ctrl), on, "a click counts at once");
+        }
+        assert!(!ctrl.clipboard_off_unsaved(&id), "nothing has failed");
     });
     let other = host("Studio");
     test.code_accepted(&other);
     assert!(test.store.load().hosts == [office.clone()], "nothing is saved yet");
-
-    // The routes, and then the earlier of the two clicks.
-    test.finish(1);
-    let saved = &test.store.load().hosts[0];
-    assert!(saved.address != office.address && saved.clipboard_enabled);
-    test.finish(1);
-    test.app.act(|ctrl, _| assert!(!clipboard(ctrl), "an earlier click counts again"));
-    test.finish(1);
-    assert!(!test.store.load().hosts[0].clipboard_enabled);
-    assert_eq!(test.store.load().hosts.len(), 1);
-    test.app.act(|ctrl, _| assert!(ctrl.pairing_in_progress));
-    test.finish(1);
-    assert!(test.is_empty());
-    // The connection may find another route.
-    test.app.act(|ctrl, _| ctrl.pairing_writes.slow = None);
+    test.app.act(|ctrl, _| assert_eq!(ctrl.store_data.hosts.len(), 1, "shown too early"));
+    test.finish();
     test.app.connected();
+    test.app.until("the disk", |ctrl| ctrl.pairings.is_saved());
     let saved = test.store.load();
     let names: Vec<_> = saved.hosts.iter().map(|host| host.host_name.as_str()).collect();
     assert_eq!(names, ["Office", "Studio"]);
     assert!(saved.hosts[0].address != office.address && !saved.hosts[0].clipboard_enabled);
     test.app.act(|ctrl, _| {
-        assert!(ctrl.store_data == saved && ctrl.unfinished().is_empty());
-        assert!(!ctrl.pairing_in_progress && ctrl.is_host_connected_for(&saved.hosts[1].host_id));
+        assert!(ctrl.unfinished().is_empty() && !ctrl.pairing_in_progress);
+        assert!(ctrl.is_host_connected_for(&saved.hosts[1].host_id));
     });
 }
 
 #[test]
-fn a_pairing_that_waits_for_the_disk_opens_nothing_after_the_window_is_hidden() {
+fn a_late_pairing_opens_nothing_and_leaves_the_users_choice_alone() {
+    for hidden in [true, false] {
+        let mut test = SlowDisk::new();
+        let other = host("Studio");
+        test.code_accepted(&other);
+        let office = test.app.act(|ctrl, cx| {
+            if hidden { ctrl.main_window_hidden(cx) } else { ctrl.cancel_pairing() }
+            let office = ctrl.store_data.hosts[0].host_id.clone();
+            ctrl.select_host(office.clone());
+            ctrl.last_connect_error = Some((office.clone(), "no answer".into()));
+            office
+        });
+        test.finish();
+        assert_eq!(test.store.load().hosts.len(), 2);
+        test.app.act(|ctrl, _| {
+            assert!(!ctrl.is_session_open() && !ctrl.pairing_in_progress);
+            assert!(ctrl.pairing_status.is_none() && ctrl.unfinished().is_empty());
+            assert_eq!(ctrl.selected_host_id.as_ref(), Some(&office));
+            assert!(ctrl.last_connect_error.is_some());
+        });
+    }
+}
+
+#[test]
+fn a_new_pairing_keeps_what_was_chosen_while_the_disk_was_slow() {
     let mut test = SlowDisk::new();
-    let other = host("Studio");
-    test.code_accepted(&other);
-    test.app.act(|ctrl, cx| ctrl.main_window_hidden(cx));
-    test.finish(2);
-    assert!(test.is_empty());
-    assert_eq!(test.store.load().hosts.len(), 2);
-    test.app.act(|ctrl, _| {
-        assert!(!ctrl.is_session_open() && !ctrl.pairing_in_progress);
-        assert!(ctrl.pairing_status.is_none() && ctrl.unfinished().is_empty());
+    let office = test.app.act(|ctrl, _| {
+        let office = ctrl.store_data.hosts[0].clone();
+        assert!(office.clipboard_enabled);
+        ctrl.set_clipboard_sync(&office.host_id, false);
+        ctrl.pairings.set_display(&office.host_id, "second".into());
+        office
     });
+    let host = std::mem::replace(&mut test.host, host("Studio"));
+    test.code_accepted(&host);
+    // A choice after that means the same device too.
+    test.app.act(|ctrl, _| ctrl.pairings.set_display(&office.host_id, "third".into()));
+    test.finish();
+    let saved = test.store.load().hosts;
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].auth_token != office.auth_token, "not paired again");
+    assert!(!saved[0].clipboard_enabled);
+    assert_eq!(saved[0].selected_display_id.as_deref(), Some("third"));
 }
 
 #[test]
-fn an_unpair_that_waits_for_the_disk_spares_a_newer_pairing() {
+fn an_unpair_during_a_slow_write_spares_a_newer_pairing() {
     for again in [false, true] {
         let mut test = SlowDisk::new();
         let removed = test.removal();
@@ -717,31 +749,102 @@ fn an_unpair_that_waits_for_the_disk_spares_a_newer_pairing() {
         // The user still sees the old pairing.
         test.app.act(|ctrl, cx| ctrl.remove_host(&old.host_id, cx));
         assert!(removed.lock().is_empty());
-        test.finish(if again { 3 } else { 2 });
-        assert!(test.is_empty());
+        test.finish();
         assert_eq!(*removed.lock(), [!again]);
         let left = test.store.load().hosts;
         assert_eq!(left.len(), usize::from(again));
         assert!(left.iter().all(|host| host.auth_token != old.auth_token));
-        test.app.act(|ctrl, _| assert!(ctrl.store_data.hosts == left));
     }
 }
 
 #[test]
-fn quitting_saves_what_waits_for_the_disk() {
+fn a_pairing_that_was_saved_at_the_end_is_not_unfinished_after_a_restart() {
     let mut test = SlowDisk::new();
-    let id = test.app.act(|ctrl, _| ctrl.store_data.hosts[0].host_id.clone());
-    let end = test.app.act(|ctrl, cx| {
+    let other = host("Studio");
+    test.code_accepted(&other);
+    test.app.act(|ctrl, _| {
+        assert_eq!(ctrl.codes.pending.list().len(), 1);
+        assert!(!ctrl.everything_is_saved()(), "the app would end too early");
+    });
+    test.restart();
+    test.app.act(|ctrl, cx| {
+        assert_eq!(ctrl.store_data.hosts.len(), 2);
+        ctrl.refresh_unfinished(cx);
+    });
+    test.app.act(|ctrl, _| {
+        assert!(ctrl.unfinished().is_empty() && ctrl.codes.pending.list().is_empty());
+        assert!(ctrl.everything_is_saved()());
+    });
+}
+
+#[test]
+fn a_device_that_was_removed_at_the_end_comes_back_without_its_old_settings() {
+    let mut test = SlowDisk::new();
+    let id = test.app.act(|ctrl, cx| {
+        let id = ctrl.store_data.hosts[0].host_id.clone();
+        ctrl.prefs.host_profiles.get_mut(&id).unwrap().auto_reconnect = true;
+        ctrl.save_preferences();
         ctrl.set_clipboard_sync(&id, false);
         ctrl.remove_host(&id, cx);
-        assert!(ctrl.is_writing_pairings()(), "the app would end before it is saved");
-        ctrl.shutdown()
+        id
     });
-    assert_eq!(test.store.load().hosts.len(), 1);
-    test.finish(1);
-    shared_runtime().block_on(end);
-    assert!(test.store.load().hosts.is_empty());
-    test.app.act(|ctrl, _| assert!(!ctrl.is_writing_pairings()()));
+    test.restart();
+    test.app.act(|ctrl, _| {
+        assert!(ctrl.store_data.hosts.is_empty());
+        assert!(!ctrl.prefs.host_profiles.contains_key(&id));
+    });
+    let host = std::mem::replace(&mut test.host, host("Studio"));
+    test.app.enter(host.way(), &code(&host, Purpose::LongTerm));
+    test.app.connected();
+    test.app.act(|ctrl, _| {
+        assert!(ctrl.store_data.hosts[0].clipboard_enabled && ctrl.store_data.hosts[0].host_id == id);
+        assert!(!ctrl.prefs.host_profiles[&id].auto_reconnect);
+    });
+}
+
+#[test]
+fn the_user_decides_how_long_the_app_waits_for_the_disk() {
+    use crate::ui::quit_window::Answer;
+    for saved in [true, false] {
+        let mut test = SlowDisk::new();
+        let (answers, answered) = async_channel::unbounded();
+        let quit = test.app.act(|ctrl, cx| {
+            let id = ctrl.store_data.hosts[0].host_id.clone();
+            ctrl.set_clipboard_sync(&id, false);
+            let (pairings, end) = (ctrl.pairings.clone(), ctrl.pairings.finish());
+            let answers = (answers.clone(), answered);
+            cx.spawn(async move |_, cx| {
+                super::super::pairings::saved_or_given_up(pairings, end, answers, cx).await
+            })
+        });
+        let windows = |test: &mut SlowDisk| test.app.app.update(|cx| cx.windows().len());
+        let before = windows(&mut test);
+        let pass = |test: &mut SlowDisk, seconds| {
+            test.app.app.executor().advance_clock(Duration::from_secs(seconds));
+            test.app.app.run_until_parked();
+            assert!(!quit.is_ready());
+            windows(test) - before
+        };
+        assert_eq!(pass(&mut test, 2), 0, "a short wait needs no question");
+        assert_eq!(pass(&mut test, 2), 1);
+        // Waiting much longer than any limit loses nothing.
+        assert_eq!(pass(&mut test, 60), 1, "asked twice at a time");
+        answers.try_send(Answer::Wait).unwrap();
+        assert_eq!(pass(&mut test, 1), 0);
+        assert_eq!(pass(&mut test, 30), 1, "never asked again");
+        assert!(test.store.load().hosts[0].clipboard_enabled);
+        if saved {
+            test.held = None;
+            test.app.act(|ctrl, _| ctrl.pairings.disk.release());
+            test.app.until("the end", |_| quit.is_ready());
+            assert!(!test.store.load().hosts[0].clipboard_enabled);
+        } else {
+            answers.try_send(Answer::Quit).unwrap();
+            test.app.app.run_until_parked();
+        }
+        assert_eq!(shared_runtime().block_on(quit), saved);
+        test.app.act(|ctrl, _| ctrl.pairings.disk.release());
+    }
 }
 
 #[test]
@@ -755,9 +858,11 @@ fn a_newer_pairing_hides_only_earlier_long_term_attempts() {
     });
     app.until("the earlier attempt", |ctrl| ctrl.unfinished().len() == 1);
     app.enter(host.way(), &code(&host, Purpose::LongTerm));
-    // At once, before the disk follows.
-    app.act(|ctrl, _| assert!(ctrl.unfinished().is_empty()));
-    app.until("the disk", |ctrl| ctrl.codes.pending.list().iter().all(|entry| entry.superseded));
+    // The disk was first, so a restart would not offer it either.
+    app.act(|ctrl, _| {
+        assert!(ctrl.unfinished().is_empty());
+        assert!(ctrl.codes.pending.list().iter().all(|entry| entry.superseded));
+    });
     // It ends by itself, and a later one is offered again.
     app.act(|ctrl, cx| {
         assert_eq!(ctrl.codes.pending.list().len(), 1);
@@ -1090,21 +1195,22 @@ fn a_repeated_pairing_that_cannot_be_saved_stays_unfinished() {
         let granted = Granted { attempt: entry.attempt, record: paired.clone(), visit: None };
         ctrl.code_finished(ctrl.pair_generation, Ok(granted), None, cx);
     };
-    let path = app.act(|ctrl, _| ctrl.pairing_store.path().to_owned());
+    let path = app.act(|ctrl, _| ctrl.pairings.store().path().to_owned());
     let other = crate::model::store::PairingStore::new(path);
     let full = other.lock().unwrap();
     app.act(answer);
+    app.until("the failure", |ctrl| !ctrl.pairing_in_progress);
     app.act(|ctrl, _| {
         assert!(matches!(ctrl.pairing_status, Some(Err(_))) && ctrl.store_data.hosts.is_empty());
         assert_eq!(ctrl.unfinished().len(), 1);
     });
     drop(full);
     app.act(answer);
+    app.until("the pairing", |ctrl| !ctrl.pairing_in_progress);
     app.act(|ctrl, _| {
-        assert!(ctrl.unfinished().is_empty());
+        assert!(ctrl.unfinished().is_empty() && ctrl.codes.pending.list().is_empty());
         assert_eq!(ctrl.store_data.hosts.len(), 1);
     });
-    app.until("the disk", |ctrl| ctrl.codes.pending.list().is_empty());
 }
 
 #[test]

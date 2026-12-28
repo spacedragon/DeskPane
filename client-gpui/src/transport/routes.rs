@@ -1,12 +1,11 @@
 //! Only a connection that the pinned key protects may teach us new persistent
 //! routes: after a Welcome, or for a relay as soon as the Host answers over it.
-use std::{
-    fs,
-    io::{self, Write},
-    net::SocketAddr,
-};
+use std::{io, net::SocketAddr};
 
-use crate::model::store::{PairedHostRecord, PairingStore};
+use crate::model::{
+    pairings::Change,
+    store::{PairedHostRecord, PairingStore},
+};
 use deskpane_iroh::{
     Connection, EndpointAddr, EndpointTicket, PREFIX, RelayUrl, device_id,
     iroh::TransportAddr,
@@ -138,40 +137,19 @@ impl RouteRefresh {
         Some(format!("{PREFIX}{ticket}"))
     }
 
-    /// Apply only to the same pairing that initiated the dial. Preserve unknown Swift fields,
-    /// changes to display/clipboard preferences, and file permissions.
-    pub fn apply(&self, store: &PairingStore, current: &mut PairedHostRecord) -> io::Result<bool> {
-        let matches = |h: &PairedHostRecord| {
-            h.host_id == self.original.host_id
-                && h.cert_fingerprint == self.original.cert_fingerprint
-                && h.auth_token == self.original.auth_token
-        };
-        if !matches(current) {
-            return Ok(false);
-        }
-        let _lock = store.lock()?;
-        let path = store.path();
-        let meta = path.symlink_metadata()?;
-        if !meta.is_file() {
-            return Ok(false);
-        }
-        let bytes = fs::read(path)?;
-        let mut json: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let Some(hosts) = json["hosts"].as_array_mut() else {
-            return Ok(false);
-        };
-        let mut matching = hosts.iter_mut().filter(|h| h["hostId"] == current.host_id);
-        let Some(host) = matching.next() else {
-            return Ok(false);
-        };
-        if matching.next().is_some() {
-            return Ok(false);
-        }
-        let mut saved: PairedHostRecord = serde_json::from_value(host.clone())?;
-        saved.cert_fingerprint =
-            crate::model::store::normalize_fingerprint(&saved.cert_fingerprint);
-        if !matches(&saved) || saved.address != current.address {
-            return Ok(false);
+    /// Changes one entry of the pairing file, and tells whether it had
+    /// anything to add. Only the pairing that initiated the dial takes them.
+    /// Fields that other clients wrote stay.
+    pub(crate) fn merge_into(
+        &self,
+        saved: &PairedHostRecord,
+        host: &mut serde_json::Value,
+    ) -> io::Result<bool> {
+        if saved.host_id != self.original.host_id
+            || saved.cert_fingerprint != self.original.cert_fingerprint
+            || saved.auth_token != self.original.auth_token
+        {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "The pairing was replaced"));
         }
         let recent: Vec<RelayUrl> = host[RECENT]
             .as_array()
@@ -187,23 +165,28 @@ impl RouteRefresh {
         if address.is_none() && (relays.len() < 2 || relays == recent) {
             return Ok(false);
         }
-        let address = address.unwrap_or(saved.address);
-        host["address"] = address.clone().into();
+        if let Some(address) = address {
+            host["address"] = address.into();
+        }
         // The order matters only between several.
         if relays.len() > 1 {
             host[RECENT] = relays.iter().map(RelayUrl::to_string).collect::<Vec<_>>().into();
         }
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
-        tmp.write_all(&serde_json::to_vec_pretty(&json)?)?;
-        tmp.as_file().set_permissions(meta.permissions())?;
-        tmp.as_file().sync_all()?;
-        if fs::read(path)? != bytes {
-            return Ok(false);
-        }
-        tmp.persist(path).map_err(|e| e.error)?;
-        current.address = address;
         Ok(true)
+    }
+
+    /// Saves the routes at once and updates `current`.
+    pub fn apply(&self, store: &PairingStore, current: &mut PairedHostRecord) -> io::Result<bool> {
+        let mut saved = store.save(None, &[Change::Routes(Box::new(self.clone()))])?;
+        let changed = match saved.results.remove(0) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            result => result?,
+        };
+        let host = saved.data.hosts.into_iter().find(|host| host.host_id == current.host_id);
+        if changed && let Some(host) = host {
+            current.address = host.address;
+        }
+        Ok(changed)
     }
 }
 
@@ -211,6 +194,7 @@ impl RouteRefresh {
 mod tests {
     use super::*;
     use deskpane_iroh::SecretKey;
+    use std::fs;
 
     #[test]
     fn authenticated_refresh_preserves_fallback_and_rejects_stale_pairing() {
