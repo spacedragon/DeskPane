@@ -77,14 +77,18 @@ const attempt = (page, host, action, options) => undisturbed({
 
 /** Ends with W down on the Host. */
 async function holdW(page, host) {
-  const log = await attempt(page, host, async (seen) => {
+  let log = await attempt(page, host, async () => {
     await page.keyboard.up('KeyW');
     await page.keyboard.down('KeyW');
-    // A relay pong can overtake a press on the independent SCTP stream.
-    if (await page.evaluate(() => window.dc?.readyState === 'open')) {
-      await until('the Host receives the press', async () => (await seen()).includes('KeyW, pressed: true'));
-    }
   });
+  // A relay pong can overtake a press on the independent SCTP stream.
+  // Poll only the Host log. Never send another press while awaiting delivery.
+  if (!log.includes('KeyW, pressed: true')) {
+    await until('the Host receives the press', async () => {
+      log += (await host('inputs')).join('\n');
+      return log.includes('KeyW, pressed: true');
+    });
+  }
   assert.ok(down(log, 'KeyW'), log);
 }
 
@@ -292,6 +296,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const site = await serve(line.relay);
     const page = await browser.newPage({ locale: 'en-US' });
     t.after(async () => {
+      line.stop();
       await page.context().close();
       site.stop();
       await host.stop();
@@ -301,12 +306,30 @@ describe(BROWSER, { concurrency: 4 }, () => {
       window.RTCPeerConnection = class extends RTCPeerConnection {
         constructor(...args) { super(...args); window.peer = this; }
       };
+      // Hold the press past the relay pong and the first Host log read.
+      // The signalling cut must wait for its actual arrival, without retrying it.
+      const { send } = RTCDataChannel.prototype;
+      window.presses = 0;
+      RTCDataChannel.prototype.send = function (text) {
+        const event = text !== 'ping' && JSON.parse(text).payload.event;
+        if (event?.kind !== 'key' || !event.pressed) return send.call(this, text);
+        window.presses++;
+        window.deliver = () => {
+          delete window.deliver;
+          send.call(this, text);
+        };
+      };
     });
     await acknowledge(page);
     await connect(page, await host('key', line.port));
     await until('control', () => page.locator('#stage.controlling').count());
     assert.equal(await page.evaluate(() => window.peer.connectionState), 'connected');
-    await holdW(page, host);
+    await holdW(page, async (command) => {
+      const lines = await host(command);
+      await page.evaluate(() => window.deliver?.());
+      return lines;
+    });
+    assert.equal(await page.evaluate(() => window.presses), 1);
     line.stop();
     await until('release on lost heartbeat', async () =>
       (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)), 12000);
