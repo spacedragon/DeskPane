@@ -27,9 +27,10 @@ async function freePort() {
   return port;
 }
 
-export async function startHost({ size = '1280x720', codecs = ['h264'] } = {}) {
+export async function startHost({ size = '1280x720', codecs = ['h264'], paired = false } = {}) {
   const port = await freePort();
   const child = spawn(HOST, [MEDIA, size, String(port), ...codecs], {
+    env: paired ? { ...process.env, WEB_TEST_PEER: '1' } : process.env,
     stdio: ['pipe', 'pipe', process.env.WEB_TEST_LOG ? 'inherit' : 'ignore'],
   });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -89,12 +90,13 @@ const TYPES = {
 };
 
 /** Serves the package. Only the port of the relay changes in its policy. */
-export async function serve(relay) {
+export async function serve(relay, lookup) {
   const requests = [];
   /** Ends of addresses to refuse once each. */
   const refuse = [];
   const server = http.createServer(async (request, response) => {
     requests.push(request.url);
+    if (lookup && request.url.startsWith('/v1/numbers/')) return lookup(request, response);
     const refused = refuse.findIndex((end) => request.url.endsWith(end));
     if (refused >= 0) {
       refuse.splice(refused, 1);
@@ -103,7 +105,8 @@ export async function serve(relay) {
     const file = path.join(PAGE, path.normalize(new URL(request.url, 'http://x').pathname).replace(/\/$/, '/index.html'));
     try {
       let data = await readFile(file);
-      if (file.endsWith('index.html')) data = data.toString().replaceAll(PACKAGED, relay);
+      if (file.endsWith('index.html')) data = data.toString().replaceAll(PACKAGED, relay)
+        .replaceAll('https://id.deskpane.app', `http://127.0.0.1:${server.address().port}`);
       response.writeHead(200, { 'content-type': TYPES[path.extname(file)] ?? 'text/plain' }).end(data);
     } catch {
       response.writeHead(404).end();

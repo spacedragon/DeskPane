@@ -92,9 +92,15 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     conn: &deskpane_iroh::Connection,
 ) {
     let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        #[cfg(feature = "browser-tests")]
+        let drop_result = rt.clone();
         let result = exchange(s, rt, conn)
             .await
             .unwrap_or_else(|reason| Message::CodeError { reason });
+        #[cfg(feature = "browser-tests")]
+        if drop_result.drop_browser_frame("result") {
+            return;
+        }
         let _ = write(s, result).await;
     })
     .await;
@@ -162,7 +168,12 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             .map_err(|_| Reason::Refused)?
     };
     write(s, reply).await?;
-    let admission = proof.verify(read(s).await?).ok();
+    let finish = read(s).await?;
+    #[cfg(feature = "browser-tests")]
+    if rt.drop_browser_frame("finish") {
+        return Err(Reason::Refused);
+    }
+    let admission = proof.verify(finish).ok();
     let kind = admission.as_ref().map(|a| a.kind);
     let identity = admission.as_ref().map_or(peer, |a| a.identity);
     let mut outcome = None;
@@ -508,6 +519,28 @@ pub async fn acquire(
 }
 
 impl HostRuntime {
+    #[cfg(feature = "browser-tests")]
+    pub fn browser_fixture(&self, number: deskpane_code::Number, drop: Option<&'static str>) -> Option<(u8, u8)> {
+        assert!(deskpane_iroh::loopback_only());
+        let mut codes = self.codes();
+        codes.number = Some(number);
+        if drop.is_some() {
+            codes.drop_exchange = drop;
+        }
+        codes.host.attempts()
+    }
+
+    #[cfg(feature = "browser-tests")]
+    fn drop_browser_frame(&self, frame: &str) -> bool {
+        let mut codes = self.codes();
+        if codes.drop_exchange == Some(frame) {
+            codes.drop_exchange = if frame == "finish" { Some("result") } else { None };
+            true
+        } else {
+            false
+        }
+    }
+
     pub async fn create_code(&self, purpose: Purpose, audio: bool) -> Option<Zeroizing<String>> {
         self.try_create_code(purpose, audio).await.ok()
     }

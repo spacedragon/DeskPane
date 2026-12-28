@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-deskpane-host = { path = "../../host/crates/deskpane-host" }
+deskpane-host = { path = "../../host/crates/deskpane-host", features = ["browser-tests"] }
+deskpane-code = { path = "../../host/crates/deskpane-code" }
+deskpane-host-core = { path = "../../host/crates/deskpane-host-core" }
 deskpane-iroh = { path = "../../host/crates/deskpane-iroh" }
 deskpane-media-win = { path = "../../host/crates/deskpane-media-win" }
 deskpane-protocol = { path = "../../host/crates/deskpane-protocol" }

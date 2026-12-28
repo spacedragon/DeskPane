@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import { launch, serve, startHost, until, watch } from './fixture.mjs';
+
+const browser = await launch();
+after(() => browser.close());
+const number = '482913053';
+const storage = 'deskpane.visits.v1';
+const records = (page) => page.evaluate((key) => JSON.parse(sessionStorage.getItem(key) ?? '[]'), storage);
+const live = (page) => page.locator('#picture.live').waitFor();
+const home = (page) => page.locator('#home').waitFor();
+const problem = (page, text) => page.locator('#problem').filter({ hasText: text }).waitFor();
+
+async function setup(t, { paired = false, start = true } = {}) {
+  const host = await startHost({ paired });
+  await host('fixture');
+  const record = await host('record');
+  const lookups = [];
+  const site = await serve(host.relay, (req, res) => {
+    lookups.push({ path: req.url, referrer: req.headers.referer });
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(record));
+  });
+  const context = await browser.newContext({ locale: 'en-US' });
+  t.after(async () => {
+    await context.close();
+    site.stop();
+    await host.stop();
+  });
+  // The signed directory protocol requires HTTPS. Substitute only the
+  // loopback relay's socket transport after the signature has been checked.
+  await context.addInitScript((relay) => {
+    const local = (url) => String(url).replace('wss://' + relay, 'ws://' + relay)
+      .replace('https://' + relay, 'http://' + relay);
+    window.WebSocket = class extends WebSocket {
+      constructor(url, ...args) { super(local(url), ...args); }
+    };
+    const fetch = window.fetch;
+    window.fetch = (url, options) => fetch(url instanceof Request ? new Request(local(url.url), url) : local(url), options);
+  }, host.relay);
+  const page = await context.newPage();
+  page.setDefaultTimeout(18_000);
+  const seen = watch(page);
+  if (start) {
+    await page.goto(site.url);
+    await home(page);
+  }
+  return { page, context, host, site, seen, lookups };
+}
+
+async function enter(page, code, id = number) {
+  await page.fill('#number', id);
+  await page.fill('#code', code.toLowerCase());
+  await page.click('#submit');
+}
+
+test('a temporary visit survives reload and disconnect, and ends without opening a desktop', async (t) => {
+  const { page, host, lookups, seen } = await setup(t);
+  const code = await host('code');
+  await enter(page, code, '482 913-053');
+  await live(page);
+  const [visit] = await records(page);
+  assert.ok(visit.token && visit.secret && visit.name === 'Test Host' && !visit.pending);
+  assert.deepEqual(lookups, [{ path: '/v1/numbers/' + number, referrer: undefined }]);
+  const stored = await page.evaluate(async () => {
+    if ((await indexedDB.databases?.() ?? []).length) throw Error('unexpected database');
+    return JSON.stringify(localStorage) + document.cookie + document.documentElement.outerHTML;
+  });
+  for (const value of [visit.token, visit.secret, code, code.toLowerCase()]) {
+    assert.ok(![...seen, stored, await host('saved')].some((line) => line.includes(value)));
+  }
+  assert.ok(!JSON.stringify(visit).includes(code));
+  await page.reload();
+  await live(page);
+  assert.ok((await records(page))[0].id === visit.id);
+  await page.click('#leave');
+  await page.locator('#resume').waitFor();
+  await until('free desktop', async () => !await host('active'));
+  await page.click('#resume');
+  await live(page);
+  await page.click('#leave');
+  await page.click('#end');
+  await page.locator('#return').waitFor({ state: 'hidden' });
+  await until('Host forgot guest', async () => !(await host('sessions')).length);
+  assert.equal((await records(page)).length, 0);
+  assert.equal(lookups.length, 1);
+});
+
+test('a copied tab discards its credentials without touching the live relay', async (t) => {
+  const { host, page, seen } = await setup(t);
+  await enter(page, await host('code'));
+  await live(page);
+  const sockets = () => seen.filter((event) => event.startsWith('socket ')).length;
+  const before = sockets();
+  const popup = page.waitForEvent('popup');
+  await page.evaluate(() => { window.open(location.href); });
+  const copy = await popup;
+  await problem(copy, /another tab/);
+  assert.equal((await records(copy)).length, 0);
+  assert.equal(sockets(), before);
+  assert.ok(await host('active'));
+  await copy.close();
+  await live(page);
+});
+
+for (const fault of ['finish', 'result']) {
+  test('retry after a lost ' + fault + ' uses only its stored attempt', async (t) => {
+    const { page, host, lookups } = await setup(t);
+    const code = await host('code');
+    await host('fixture', fault);
+    await enter(page, code);
+    await page.locator('#recover').waitFor();
+    const [pending] = await records(page);
+    assert.ok(pending.pending && pending.secret && pending.attempt && !('token' in pending) && !('name' in pending));
+    assert.ok(!JSON.stringify(pending).includes(code));
+    assert.equal((await host('sessions')).length, fault === 'result' ? 1 : 0);
+    await page.reload();
+    await page.locator('#recover').waitFor();
+    assert.ok(!(await host('active')));
+    assert.equal(await page.inputValue('#code'), '');
+    const next = await host('code');
+    await page.click('#recover');
+    if (fault === 'result') {
+      await page.fill('#code', next);
+      await page.click('#submit');
+      await problem(page, /previous code/);
+      assert.ok((await records(page))[0].id === pending.id);
+      assert.deepEqual(await host('fixture'), [0, 0]);
+    }
+    await page.fill('#code', code);
+    await page.click('#submit');
+    if (fault === 'result') {
+      await live(page);
+      const [confirmed] = await records(page);
+      assert.ok(confirmed.token && confirmed.name === 'Test Host' && !confirmed.pending);
+      assert.ok(confirmed.attempt === pending.attempt && confirmed.secret === pending.secret);
+      assert.equal((await host('sessions')).length, 1);
+    } else {
+      await problem(page, /cannot be recovered/);
+      assert.equal((await records(page)).length, 0);
+      assert.equal(lookups.length, 1);
+      await enter(page, next);
+      await live(page);
+      const [fresh] = await records(page);
+      assert.ok(fresh.id !== pending.id && fresh.attempt !== pending.attempt);
+    }
+  });
+
+  test('fresh temporary code beside an unconfirmed ' + fault + ' uses a new identity', async (t) => {
+    const { page, host } = await setup(t);
+    await host('fixture', fault);
+    await enter(page, await host('code'));
+    await page.locator('#recover').waitFor();
+    const [pending] = await records(page);
+    const next = await host('code');
+    await page.evaluate((key) => {
+      const save = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (name, value) {
+        if (name === key && JSON.parse(value).length === 2) window.both = JSON.parse(value).every((v) => v.pending);
+        return save.call(this, name, value);
+      };
+    }, storage);
+    await enter(page, next);
+    await live(page);
+    const entries = await records(page);
+    assert.ok(await page.evaluate(() => window.both));
+    assert.equal(entries.length, 1);
+    assert.ok(entries[0].secret !== pending.secret && entries[0].attempt !== pending.attempt);
+    assert.equal((await host('sessions')).length, fault === 'result' ? 2 : 1);
+  });
+}
+
+test('check digits, refusal before proof, wrong code, unsupported pairing and storage failure', async (t) => {
+  const { page, host, lookups } = await setup(t);
+  const code = await host('code', 'long');
+  await enter(page, code, '482913057');
+  await problem(page, /nine digits/);
+  assert.equal(lookups.length, 0);
+  await enter(page, code, '100000006');
+  await problem(page, /current short number/);
+  await enter(page, code, '100000006');
+  await problem(page, /current short number/);
+  assert.equal(lookups.length, 2);
+  assert.deepEqual(await host('fixture'), [0, 0]);
+  await enter(page, code === 'ABC-123' ? 'CDE123' : 'ABC123');
+  await problem(page, /incorrect/);
+  await enter(page, code);
+  await problem(page, /Browser pairing/);
+  assert.equal(lookups.length, 3);
+  assert.deepEqual(await host('fixture'), [2, 2]);
+  assert.equal((await records(page)).length, 0);
+  assert.equal(JSON.parse(await host('saved')).paired_clients.length, 0);
+  const temp = await host('code');
+  await page.evaluate(() => { Storage.prototype.setItem = () => { throw Error(); }; });
+  await enter(page, temp);
+  await problem(page, /Allow site storage/);
+  assert.deepEqual(await host('fixture'), [1, 1]);
+  assert.equal((await host('sessions')).length, 0);
+});
+
+test('a paired app takes over an active direct desktop and the guest waits for a click', async (t) => {
+  const { page, host } = await setup(t, { paired: true });
+  await enter(page, await host('code'));
+  await live(page);
+  await page.click('#more');
+  await page.locator('#stats').filter({ hasText: /WebRTC · LAN/ }).waitFor();
+  await page.click('#more');
+  await page.locator('#stage.controlling').waitFor();
+  await page.focus('#stage');
+  await page.keyboard.down('KeyW');
+  await until('held key', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
+  assert.equal(await host('take'), true);
+  await page.locator('#reason').filter({ hasText: /took over/ }).waitFor();
+  await until('release on takeover', async () => (await host('inputs')).join().includes('KeyW, pressed: false'));
+  await page.keyboard.up('KeyW');
+  const [visit] = await records(page);
+  await page.reload();
+  await page.locator('#resume').waitFor();
+  await page.click('#resume');
+  await page.locator('#reason').filter({ hasText: /Another device/ }).waitFor();
+  assert.equal((await records(page))[0].until, visit.until);
+  await host('release');
+  await until('paired app left', async () => !await host('active'));
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.click('#resume');
+  await live(page);
+  await page.locator('#stage.controlling').waitFor();
+  assert.equal((await records(page))[0].until, null);
+  await page.click('#more');
+  await page.click('#end-live');
+  await until('visitor ended', async () => !(await host('sessions')).length);
+});
+
+for (const missing of [false, true]) {
+  test('empty cache with ' + (missing ? 'missing' : 'delayed') + ' link script', async (t) => {
+    const { host, site, page, lookups } = await setup(t, { start: false });
+    const code = await host('code');
+    const fragment = '#id=' + number + '&key=' + code.replace('-', '');
+    const requests = [];
+    page.on('request', (req) => requests.push(req));
+    await page.addInitScript(() => {
+      window.early = [];
+      const fetch = window.fetch;
+      window.fetch = (...args) => {
+        if (location.hash) window.early.push('fetch');
+        return fetch(...args);
+      };
+      for (const key of ['WebSocket', 'RTCPeerConnection']) {
+        window[key] = class extends window[key] {
+          constructor(...args) {
+            if (location.hash) window.early.push(key);
+            super(...args);
+          }
+        };
+      }
+    });
+    const held = Promise.withResolvers();
+    await page.route('**/js/link.js', (route) => held.resolve(route));
+    const loaded = page.goto(site.url + fragment);
+    const route = await held.promise;
+    assert.ok(requests.every((req) => req.url().startsWith(site.url) && !req.url().includes('.wasm')));
+    if (missing) await route.abort();
+    else await route.continue();
+    await loaded;
+    assert.ok(page.url() === site.url);
+    if (missing) {
+      await page.locator('#notice-text').filter({ hasText: /Open the link again/ }).waitFor();
+      assert.ok(requests.every((request) => !request.url().endsWith('.wasm')));
+    } else {
+      await home(page);
+      assert.ok(await page.inputValue('#code') === code);
+      assert.equal(await page.inputValue('#number'), '482 913 053');
+      await page.evaluate(() => { location.hash = 'id=invalid&key=invalid'; });
+      await problem(page, /invalid/);
+      assert.ok(page.url() === site.url && !await page.inputValue('#code'));
+      await page.evaluate((fragment) => { location.hash = fragment; }, fragment);
+      await page.waitForFunction(() => !location.hash && !!document.getElementById('code').value);
+    }
+    assert.deepEqual(await page.evaluate(() => window.early), []);
+    assert.equal(lookups.length, 0);
+    assert.deepEqual(await host('fixture'), [0, 0]);
+    assert.ok(requests.every((req) => req.url().startsWith(site.url) && !req.headers().referer
+      && !req.url().includes(number) && !req.url().includes(code.replace('-', ''))));
+    if (!missing) {
+      await page.click('#submit');
+      await live(page);
+    }
+  });
+}
+
+test('a missed takeover reason is recovered by automatic Hello, never by claiming the desktop', async (t) => {
+  const { page, host } = await setup(t, { paired: true });
+  await page.evaluate(async () => {
+    const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+    const { open } = RelayTransport.prototype;
+    window.attempts = [];
+    RelayTransport.prototype.open = async function (options) {
+      window.attempts.push(options.automatic);
+      const link = await open.call(this, options);
+      const { listen } = link;
+      link.listen = (on) => listen({ ...on, closed: () => on.closed(false) });
+      return link;
+    };
+  });
+  await enter(page, await host('code'));
+  await live(page);
+  assert.equal(await host('take'), true);
+  await page.locator('#reason').filter({ hasText: /took over|Another device/ }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.attempts), [false, true]);
+  const [entry] = await records(page);
+  await host('release');
+  await until('app release', async () => !await host('active'));
+  await page.clock.setFixedTime(new Date(entry.until + 1000));
+  await problem(page, /time has passed/);
+  assert.deepEqual(await page.evaluate(() => window.attempts), [false, true]);
+  assert.equal((await records(page)).length, 0);
+});

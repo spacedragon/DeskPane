@@ -22,6 +22,8 @@ pub const CODE_TTL: Duration = Duration::from_secs(300);
 #[derive(Default)]
 pub(crate) struct PairingCodes {
     pub host: deskpane_host_core::Host,
+    #[cfg(feature = "browser-tests")]
+    pub drop_exchange: Option<&'static str>,
     pub checks: Vec<deskpane_host_core::DiskCheck>,
     pub checking: std::collections::HashSet<[u8; 32]>,
     pub locates: std::collections::HashMap<std::net::IpAddr, VecDeque<Instant>>,
