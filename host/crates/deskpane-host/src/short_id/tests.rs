@@ -373,7 +373,8 @@ async fn local_directory_and_number_retry() {
         let update = reporter.complete(now(), report, reply);
         assert!(crate::directory::save(&path, &reporter).await);
         let number = reporter.number().unwrap();
-        f.rt.pairing_codes.lock().unwrap().number = Some(number);
+        f.rt.codes().number = (!reporter.stale()).then_some(number);
+        assert_eq!(f.rt.codes().number.is_none(), turn == 4);
         match turn {
             0 => {
                 first = Some(number);
@@ -1275,6 +1276,40 @@ async fn background_directory(port: u16, relay: deskpane_iroh::RelayUrl) {
                 .1
         ) == saved
     );
+
+    // Restart with the same saved mapping. The local Worker holds its clock
+    // fixed, so the immediate PUT on re-enable gets a one-minute limit.
+    let path = f.rt.store.dir().join(format!("directory-{id}.json"));
+    let confirmed = std::fs::read(&path).unwrap();
+    drop(f._server);
+    f._server = IrohServer::start_with_options(f.rt.clone(), 0, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(marker.exists());
+    assert!(f.rt.codes().number.is_none());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(std::fs::read(&path).unwrap(), confirmed);
+    drop(f._server);
+    f._server = IrohServer::start_with_options(f.rt.clone(), 0, false)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let state: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if state["put_after"].as_u64().unwrap() > 0 {
+                assert_eq!(state["confirmed"], false);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(marker.exists());
+    assert!(f.rt.codes().number.is_none());
 }
 
 #[tokio::test]
