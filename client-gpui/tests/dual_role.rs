@@ -116,7 +116,8 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
         remote.call(r).unwrap();
     });
     let outgoing_name = until("outgoing session", || remote_status().controller);
-    assert_eq!(outgoing_name, remote_status().devices[0].name);
+    assert_eq!(outgoing_name, "me");
+    assert_eq!(remote_status().devices[0].name, "App · me");
 
     // 4. A visitor watches first and is announced only on taking control.
     let visitor = visit(&runtime, dir.path(), "visitor", snapshot, |r| {
