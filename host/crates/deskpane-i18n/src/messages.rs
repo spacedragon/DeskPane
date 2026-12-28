@@ -2092,6 +2092,14 @@ message!(udp_silent(port: Display),
     "The Host answers at this address, but not on UDP port {port}. The network or a firewall may block it. Allow UDP {port}, or use the short number",
     "此地址的主机有响应，但 UDP 端口 {port} 没有响应，可能被网络或防火墙阻止。请允许 UDP {port}，或改用短号",
     "此位址的主機有回應，但 UDP 連接埠 {port} 沒有回應，可能被網路或防火牆阻擋。請允許 UDP {port}，或改用短號");
+message!(visit_needs_udp,
+    "The code is right, but only TCP gets through on this network, so there would be no picture. The code is still valid: use it on another network, or use a long-term code here",
+    "码正确，但此网络只允许 TCP 连接，无法显示画面。这个码仍然有效：请改用别的网络，或在此使用长期配对的码",
+    "碼正確，但此網路只允許 TCP 連線，無法顯示畫面。這個碼仍然有效：請改用其他網路，或在此使用長期配對的碼");
+message!(paired_without_picture,
+    "Paired. This network allows only TCP, so there is no picture or sound. You can use the terminal and files",
+    "已配对。此网络只允许 TCP 连接，因此没有画面和声音，可使用终端和文件。",
+    "已配對。此網路只允許 TCP 連線，因此沒有畫面和聲音，可使用終端機和檔案。");
 message!(host_without_endpoint,
     "The Host cannot accept codes at the moment. Restart DeskPane there, then try again",
     "主机目前无法接受码。请在主机上重新启动 DeskPane 后重试",

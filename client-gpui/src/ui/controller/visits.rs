@@ -17,7 +17,7 @@ use crate::{
         client::Refusal,
         code::{Failure, Granted, Plan, Request, Unconfirmed},
     },
-    model::pending::{Pending, PendingStore, supersede},
+    model::pending::{Pending, PendingStore, Place, supersede},
 };
 
 /// How long the Host lets a visitor return.
@@ -193,7 +193,7 @@ impl Unfinished {
     }
 
     /// Hides what is over at once. The disk follows.
-    fn paired(&mut self, host: deskpane_iroh::EndpointId, attempt: Option<&Attempt>) {
+    fn paired(&mut self, host: &str, attempt: Option<&Attempt>) {
         supersede(&mut self.saved, host, attempt);
         self.over.extend(attempt);
         self.over.extend(self.saved.iter().filter(|e| e.superseded).map(|e| e.attempt));
@@ -213,7 +213,7 @@ impl Unfinished {
         self.list = all
             .into_iter()
             .map(|(_, lost)| lost)
-            .filter(|lost| lost.host().is_some_and(|host| hosts.insert(host)))
+            .filter(|lost| lost.place.identity().is_some_and(|host| hosts.insert(host)))
             .collect();
     }
 
@@ -312,16 +312,15 @@ impl AppController {
     /// A long-term pairing is saved. Earlier attempts at this Host are over.
     pub(super) fn long_term_paired(
         &mut self,
-        host_id: &str,
+        record: &PairedHostRecord,
         attempt: Option<Attempt>,
         cx: &mut Context<Self>,
     ) {
-        let key = host_id.strip_prefix(deskpane_iroh::PREFIX).and_then(|key| key.parse().ok());
-        let Some(key) = key else { return };
-        self.unfinished.paired(key, attempt.as_ref());
+        let host = Place::of(record);
+        self.unfinished.paired(&host, attempt.as_ref());
         self.update_pending(
             move |store| {
-                if let Err(err) = store.paired(key, attempt.as_ref()) {
+                if let Err(err) = store.paired(&host, attempt.as_ref()) {
                     tracing::warn!(kind = ?err.kind(), "could not finish a pairing attempt");
                 }
             },
@@ -376,6 +375,16 @@ impl AppController {
     fn granted(&mut self, granted: Granted, cx: &mut Context<Self>) -> bool {
         let Granted { attempt, mut record, visit } = granted;
         let request = self.pending_pair_target.take();
+        let over_tls = record.client_id.is_some();
+        if over_tls {
+            // An earlier pairing with the Host that has just proven this
+            // certificate is replaced, whatever ID it was saved under.
+            let place = Place::of(&record);
+            let earlier = self.store_data.hosts.iter().find(|h| Place::of(h) == place);
+            if let Some(earlier) = earlier {
+                record.host_id = earlier.host_id.clone();
+            }
+        }
         let host_id = record.host_id.clone();
         let paired = tr::paired_open_desktop(&record.host_name);
         let mut window = None;
@@ -392,13 +401,15 @@ impl AppController {
             let existing = self.store_data.hosts.iter().find(|h| h.host_id == host_id);
             record.clipboard_enabled = existing.is_none_or(|h| h.clipboard_enabled);
             record.selected_display_id = existing.and_then(|h| h.selected_display_id.clone());
-            if !self.save_pairing(record, cx) {
+            if !self.save_pairing(record.clone(), cx) {
                 // The attempt stays on disk and can be repeated.
                 self.refresh_unfinished(cx);
                 return false;
             }
-            self.long_term_paired(&host_id, Some(attempt), cx);
-            if self.is_session_open() {
+            self.long_term_paired(&record, Some(attempt), cx);
+            if over_tls {
+                tr::paired_without_picture().into()
+            } else if self.is_session_open() {
                 // Nothing connects while another desktop is open.
                 paired
             } else {
@@ -406,7 +417,8 @@ impl AppController {
             }
         };
         self.push_notice(NoticeLevel::Success, text.clone());
-        if self.is_session_open() {
+        if self.is_session_open() || over_tls {
+            // There is no picture to open, or another desktop is open.
             self.pairing_status = Some(Ok(text));
             return false;
         }

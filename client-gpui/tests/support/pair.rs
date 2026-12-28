@@ -60,6 +60,7 @@ pub fn pair(
         auth_token: outcome.auth_token.unwrap(),
         clipboard_enabled: false,
         selected_display_id: None,
+        client_id: None,
     };
     (record, transport)
 }

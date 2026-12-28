@@ -58,6 +58,7 @@ impl Link {
             auth_token: pairing.auth_token.unwrap(),
             clipboard_enabled: true,
             selected_display_id: None,
+            client_id: None,
         };
         (host, record, transport)
     }

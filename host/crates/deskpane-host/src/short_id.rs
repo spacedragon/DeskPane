@@ -599,6 +599,22 @@ impl HostRuntime {
     }
 }
 
+/// What tests of the client have to see and to hold up in a real Host.
+#[doc(hidden)]
+impl HostRuntime {
+    pub fn code_attempts(&self) -> Option<(u8, u8)> {
+        self.codes().host.attempts()
+    }
+    /// Nothing is saved until this is dropped.
+    pub fn hold_disk(&self) -> std::sync::mpsc::Sender<()> {
+        let (hold, held) = std::sync::mpsc::channel();
+        let _ = self.saves.disk.submit(move || {
+            let _ = held.recv();
+        });
+        hold
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn sleep_ms() -> u64 {
     fn ms(clock: libc::clockid_t) -> u64 {

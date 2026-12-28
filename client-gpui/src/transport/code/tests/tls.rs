@@ -1,0 +1,375 @@
+//! The exchange over TLS, on networks without UDP and with Hosts without QUIC.
+use super::*;
+use crate::transport::DeskPaneTransport;
+use deskpane_host::config::TlsIdentity;
+use tokio::{
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::mpsc,
+    task::JoinHandle,
+};
+use tokio_rustls::server::TlsStream;
+
+type Paired = Vec<(String, String)>;
+
+/// A bound port where nobody ever answers.
+async fn silent() -> (UdpSocket, u16) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
+}
+
+impl App {
+    fn desk(&self) -> Desk {
+        Desk::new(DeskPaneTransport(self.codes.device.clone()))
+    }
+
+    fn tls_id(&self) -> String {
+        let key = load_secret(&self.dir.path().join("client_iroh.key")).unwrap();
+        deskpane_code::tls_device_id(&key.public())
+    }
+
+    /// Enters the code and loses the app before the Host has saved.
+    async fn enter_and_quit(&mut self, host: &Host, code: &str) -> std::sync::mpsc::Sender<()> {
+        let hold = host.rt.hold_disk();
+        let (codes, way, code) = (self.codes.clone(), host.way(), code.to_owned());
+        let task = tokio::spawn(async move {
+            let (code, name) = (Zeroizing::new(code), "Client".into());
+            codes.run(Request { plan: Plan::New(way), code, name }).await
+        });
+        timeout(Duration::from_secs(20), async {
+            while self.codes.pending.list().is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+            // The Host gives the attempt back as soon as it believes the finish.
+            while host.rt.code_attempts() != Some((0, 0)) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the Host began to save");
+        task.abort();
+        self.restart(None);
+        hold
+    }
+}
+
+/// Pairs over TLS and connects again, also after a restart of the app.
+async fn pairs_and_connects(host: &Host, app: &mut App) -> PairedHostRecord {
+    let code = host.code(Purpose::LongTerm).await;
+    let Granted { attempt, record, visit } = app.enter(host.way(), &code).await.unwrap();
+    assert!(visit.is_none());
+    let (Way::Address { host: address, port }, certificate) = (host.way(), &record.cert_fingerprint)
+    else {
+        panic!()
+    };
+    assert_eq!((&record.address, record.port), (&address, port));
+    assert_eq!(record.host_id, format!("tls:{certificate}"));
+    assert_eq!(*certificate, host.certificate());
+    assert_eq!(record.client_id, Some(app.tls_id()));
+    assert_eq!(host.paired().await, [(app.tls_id(), record.auth_token.clone())]);
+    // Only saving the pairing completes the attempt.
+    let [entry] = &app.codes.pending.list()[..] else { panic!() };
+    assert!(entry.attempt == attempt && matches!(entry.place, Place::Tls { .. }));
+    app.codes.pending.remove(&attempt).unwrap();
+
+    let text = serde_json::to_string(&record).unwrap();
+    let saved: PairedHostRecord = serde_json::from_str(&text).unwrap();
+    app.restart(None);
+    connects(host, app, &saved).await;
+    saved
+}
+
+async fn connects(host: &Host, app: &App, record: &PairedHostRecord) {
+    let desk = app.desk();
+    let seen = desk.open(record, Opening::default()).await;
+    assert_eq!(seen, Seen::Connected("Office".into()));
+    desk.client.disconnect();
+    host.free().await;
+}
+
+impl Host {
+    fn certificate(&self) -> String {
+        let store = HostStore::new(self._dir.path()).unwrap();
+        store.load_or_generate_tls("Office").unwrap().fingerprint_sha256
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_without_udp_still_allows_a_long_term_pairing() {
+    let (host, mut app) = (Host::start("Office").await, App::new());
+    let (_socket, port) = silent().await;
+    app.codes.silent_udp = Some(port);
+    let record = pairs_and_connects(&host, &mut app).await;
+    // The same network again, now with a saved pairing.
+    connects(&host, &app, &record).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_without_quic_can_be_paired() {
+    let (host, mut app) = (Host::without_quic("Office").await, App::new());
+    pairs_and_connects(&host, &mut app).await;
+}
+
+/// The pairing stays with TLS, whatever happens to QUIC later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_over_tls_connects_with_and_without_quic() {
+    let (mut host, mut app) = (Host::without_quic("Office").await, App::new());
+    let record = pairs_and_connects(&host, &mut app).await;
+    let quic = IrohServer::start_with_options(host.rt.clone(), 0, true).await;
+    host.quic = Some(quic.unwrap().unwrap());
+    connects(&host, &app, &record).await;
+    host.quic.take().unwrap().shutdown().await;
+    connects(&host, &app, &record).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporary_code_over_tls_stays_valid_for_another_network() {
+    let (host, mut app) = (Host::start("Office").await, App::new());
+    let code = host.code(Purpose::Temporary).await;
+    let (_socket, port) = silent().await;
+    app.codes.silent_udp = Some(port);
+    for _ in 0..2 {
+        let refused = app.enter(host.way(), &code).await;
+        assert!(matches!(refused, Err(Failure::DirectRequired)), "{refused:?}");
+    }
+    assert_eq!(host.rt.code_attempts(), Some((0, 0)));
+    assert_eq!(app.files(), Vec::<String>::new());
+    assert!(host.paired().await.is_empty());
+
+    app.codes.silent_udp = None;
+    let granted = app.enter(host.way(), &code).await.unwrap();
+    let desk = Desk::new(granted.visit.unwrap());
+    let seen = desk.open(&granted.record, Opening::default()).await;
+    assert_eq!(seen, Seen::Connected("Office".into()));
+}
+
+/// Another Host with its own pairing, and what must not change.
+struct Bystander {
+    host: Host,
+    record: PairedHostRecord,
+    key: Vec<u8>,
+    paired: Paired,
+}
+
+impl Bystander {
+    async fn pair(app: &App) -> Self {
+        let host = Host::start("Office").await;
+        let granted = app.enter(host.way(), &host.code(Purpose::LongTerm).await).await.unwrap();
+        app.codes.pending.remove(&granted.attempt).unwrap();
+        let paired = host.paired().await;
+        Self { host, record: granted.record, key: app.key(), paired }
+    }
+
+    async fn check(&self, app: &App) {
+        assert_eq!(app.key(), self.key);
+        assert_eq!(self.host.paired().await, self.paired);
+        connects(&self.host, app, &self.record).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_that_never_arrived_ends_only_its_own_attempt() {
+    let (host, mut app) = (Host::without_quic("Office").await, App::new());
+    let other = Bystander::pair(&app).await;
+    let code = host.code(Purpose::LongTerm).await;
+    app.restart(Some(Cut::BeforeFinish));
+    assert!(matches!(app.enter(host.way(), &code).await, Err(Failure::Unfinished(_))));
+    app.restart(None);
+    let [entry] = &app.codes.pending.list()[..] else { panic!() };
+    let retried = app.retry(entry.clone(), &code).await;
+    assert!(matches!(retried, Err(Failure::RetryUnknown)), "{retried:?}");
+    assert!(app.codes.pending.list().is_empty() && host.paired().await.is_empty());
+    assert_eq!(host.rt.code_attempts(), Some((1, 1)));
+    other.check(&app).await;
+    // The user enters the code again.
+    app.enter(host.way(), &code).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_fetches_a_lost_result_over_tls() {
+    let (host, mut app) = (Host::without_quic("Office").await, App::new());
+    let other = Bystander::pair(&app).await;
+    let code = host.code(Purpose::LongTerm).await;
+    app.restart(Some(Cut::BeforeResult));
+    assert!(matches!(app.enter(host.way(), &code).await, Err(Failure::Unfinished(_))));
+    let paired = host.paired().await;
+    // Another code is in use by now. None of its attempts may be taken.
+    let unused = host.code(Purpose::LongTerm).await;
+    app.restart(None);
+    let [entry] = &app.codes.pending.list()[..] else { panic!() };
+    let wrong = app.retry(entry.clone(), &unused).await;
+    assert!(matches!(wrong, Err(Failure::WrongRetryCode)), "{wrong:?}");
+    assert_eq!(app.codes.pending.list(), [entry.clone()]);
+    let granted = app.retry(entry.clone(), &code).await.unwrap();
+    assert_eq!([(app.tls_id(), granted.record.auth_token.clone())], paired[..]);
+    assert_eq!(host.paired().await, paired);
+    assert_eq!(host.rt.code_attempts(), Some((0, 0)));
+    connects(&host, &app, &granted.record).await;
+    other.check(&app).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_app_fetches_a_lost_result_over_tls_by_itself() {
+    let (host, mut app) = (Host::without_quic("Office").await, App::new());
+    let code = host.code(Purpose::LongTerm).await;
+    app.restart(Some(Cut::LostResult));
+    let granted = app.enter(host.way(), &code).await.unwrap();
+    assert_eq!(host.paired().await, [(app.tls_id(), granted.record.auth_token)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_device_cannot_fetch_the_result() {
+    let (host, mut app, thief) = (Host::without_quic("Office").await, App::new(), App::new());
+    let code = host.code(Purpose::LongTerm).await;
+    app.restart(Some(Cut::BeforeResult));
+    assert!(app.enter(host.way(), &code).await.is_err());
+    app.restart(None);
+    let [entry] = &app.codes.pending.list()[..] else { panic!() };
+    let stolen = thief.retry(entry.clone(), &code).await;
+    assert!(matches!(stolen, Err(Failure::RetryUnknown)), "{stolen:?}");
+    let granted = app.retry(entry.clone(), &code).await.unwrap();
+    assert_eq!(host.paired().await, [(app.tls_id(), granted.record.auth_token)]);
+}
+
+/// 127.0.0.1 is not the LAN for a Host, so every attempt needs a new pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_while_the_host_saves_resumes_the_same_attempt() {
+    let (host, mut app) = (Host::without_quic("Office").await, App::new());
+    let other = Bystander::pair(&app).await;
+    let code = host.code(Purpose::LongTerm).await;
+    let hold = app.enter_and_quit(&host, &code).await;
+    assert!(host.paired().await.is_empty());
+    // Someone has already used up an attempt of the next code.
+    let next = host.code(Purpose::LongTerm).await;
+    assert!(matches!(App::new().enter(host.way(), "AAA-AAA").await, Err(Failure::WrongCode)));
+    let before = Some((1, 1));
+    assert_eq!(host.rt.code_attempts(), before);
+    let [entry] = &app.codes.pending.list()[..] else { panic!() };
+    let release = async {
+        sleep(Duration::from_millis(400)).await;
+        assert!(host.paired().await.is_empty());
+        drop(hold);
+    };
+    let (granted, ()) = tokio::join!(app.retry(entry.clone(), &code), release);
+    let granted = granted.unwrap();
+    assert_eq!(granted.attempt, entry.attempt);
+    assert_eq!(host.paired().await, [(app.tls_id(), granted.record.auth_token.clone())]);
+    assert_eq!(host.rt.code_attempts(), before);
+    connects(&host, &app, &granted.record).await;
+    other.check(&app).await;
+    App::new().enter(host.way(), &next).await.unwrap();
+}
+
+/// A server with its own certificate that answers `locate` without a key.
+async fn impostor<F, Work>(serve: F) -> (Way, TlsIdentity, JoinHandle<()>)
+where
+    F: Fn(TlsStream<TcpStream>) -> Work + Send + 'static,
+    Work: Future<Output = ()> + Send + 'static,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let identity = HostStore::new(dir.path()).unwrap().load_or_generate_tls("False").unwrap();
+    let acceptor = deskpane_host::server::build_tls_acceptor(&identity).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = socket.accept().await {
+            let Ok(mut stream) = acceptor.accept(tcp).await else { continue };
+            let Ok(length) = stream.read_u32().await else { continue };
+            stream.read_exact(&mut vec![0; length as usize]).await.unwrap();
+            let pass = serde_json::to_string(&Bytes([5; 32])).unwrap();
+            let answer = format!(r#"{{"version":1,"type":"location","payload":{{"pass":{pass}}}}}"#);
+            stream.write_u32(answer.len() as u32).await.unwrap();
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::spawn(serve(stream));
+        }
+    });
+    (Way::Address { host: "127.0.0.1".into(), port }, identity, task)
+}
+
+/// It passes everything on to the real Host, whose certificate it lacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_false_host_with_its_own_certificate_gets_no_finish() {
+    let (host, app) = (Host::without_quic("Office").await, App::new());
+    let code = host.code(Purpose::LongTerm).await;
+    let real = host.tls.local_addr;
+    let (seen, mut frames) = mpsc::unbounded_channel();
+    let (way, identity, task) = impostor(move |mut client| {
+        let seen = seen.clone();
+        async move {
+            let located = locate(&real.ip().to_string(), real.port(), None).await.unwrap();
+            let mut host = located.stream;
+            while let Some(message) = read(&mut client).await {
+                let first = matches!(message, Message::CodeStart { .. });
+                seen.send(first).unwrap();
+                // The false Host may use the pass that it got itself.
+                let message = match message {
+                    Message::CodeStart { version, attempt, retry, ke1, .. } => {
+                        let entry = located.pass.as_ref().map(|p| Entry::Pass(Bytes(p.0)));
+                        Message::CodeStart { version, entry, attempt, retry, ke1 }
+                    }
+                    other => other,
+                };
+                write(&mut host, &message).await.unwrap();
+                let Some(reply) = read(&mut host).await else { return };
+                assert!(matches!(reply, Message::CodeReply { .. }));
+                write(&mut client, &reply).await.unwrap();
+            }
+        }
+    })
+    .await;
+    assert_ne!(identity.fingerprint_sha256, host.certificate());
+    let result = app.enter(way, &code).await;
+    assert!(matches!(result, Err(Failure::WrongCode)), "{result:?}");
+    task.abort();
+    assert_eq!(frames.recv().await, Some(true));
+    sleep(Duration::from_millis(200)).await;
+    assert!(frames.try_recv().is_err(), "nothing followed the first message");
+    assert_eq!(app.files(), Vec::<String>::new());
+    assert!(host.paired().await.is_empty());
+    assert_eq!(host.rt.code_attempts(), Some((1, 1)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_before_the_proof_never_calls_the_code_wrong() {
+    let app = App::new();
+    for reason in [Reason::Refused, Reason::Busy, Reason::DirectRequired] {
+        let (way, ..) = impostor(move |mut client| async move {
+            read(&mut client).await.unwrap();
+            write(&mut client, &Message::CodeError { reason }).await.unwrap();
+        })
+        .await;
+        let result = app.enter(way, "K7Q-2MX").await;
+        match reason {
+            Reason::Busy => assert!(matches!(result, Err(Failure::Busy)), "{result:?}"),
+            _ => assert!(matches!(result, Err(Failure::NotAdmitted)), "{result:?}"),
+        }
+    }
+    // An older Host answers the question and closes.
+    let (way, ..) = impostor(|_| async {}).await;
+    let result = app.enter(way, "K7Q-2MX").await;
+    assert!(matches!(result, Err(Failure::NoEndpoint)), "{result:?}");
+    assert_eq!(app.files(), Vec::<String>::new());
+}
+
+/// Somebody else has the address when the app asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_is_asked_only_from_the_same_certificate() {
+    let (host, mut app) = (Host::without_quic("Office").await, App::new());
+    let code = host.code(Purpose::LongTerm).await;
+    app.restart(Some(Cut::BeforeResult));
+    assert!(app.enter(host.way(), &code).await.is_err());
+    app.restart(None);
+    let [entry] = &app.codes.pending.list()[..] else { panic!() };
+    let (way, ..) = impostor(|_| async { panic!("the client went on") }).await;
+    let (Way::Address { host: address, port }, Place::Tls { certificate, .. }) =
+        (way, entry.place.clone())
+    else {
+        panic!()
+    };
+    let moved = Pending { place: Place::Tls { host: address, port, certificate }, ..entry.clone() };
+    let result = app.retry(moved, &code).await;
+    assert!(matches!(&result, Err(Failure::Other(text)) if text == tr::host_identity_changed()), "{result:?}");
+    assert_eq!(app.codes.pending.list(), [entry.clone()]);
+    app.retry(entry.clone(), &code).await.unwrap();
+}

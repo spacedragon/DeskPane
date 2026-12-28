@@ -2926,10 +2926,11 @@ impl AppController {
             auth_token: token,
             clipboard_enabled: existing.is_none_or(|h| h.clipboard_enabled),
             selected_display_id: existing.and_then(|h| h.selected_display_id.clone()),
+            client_id: None,
         };
 
         if self.save_pairing(record.clone(), cx) {
-            self.long_term_paired(&record.host_id, None, cx);
+            self.long_term_paired(&record, None, cx);
             self.pairing_status = Some(Ok(tr::paired_open_desktop(&record.host_name)));
             self.push_notice(NoticeLevel::Success, tr::paired_new_device(&record.host_name));
         }
@@ -4930,6 +4931,7 @@ mod tests {
             cert_fingerprint: "aa".repeat(32),
             auth_token: "tok".into(),
             selected_display_id: None,
+            client_id: None,
             clipboard_enabled: false,
         };
         data = store.upsert_host(make("h1", deskpane_host::config::UNNAMED), &data).unwrap();

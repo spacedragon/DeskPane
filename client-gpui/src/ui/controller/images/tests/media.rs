@@ -181,7 +181,7 @@ fn controlled_in(run: impl FnOnce(&mut AppController, &mut Wire, &mut gpui_kit::
         c.store_data = c.pairing_store.upsert_host(PairedHostRecord {
             host_id: "host".into(), host_name: "host".into(), address: "memory".into(), port: 1,
             cert_fingerprint: "test".into(), auth_token: "token".into(),
-            clipboard_enabled: true, selected_display_id: None,
+            clipboard_enabled: true, selected_display_id: None, client_id: None,
         }, &empty).unwrap();
         c.prefs.initialize_profiles(&c.store_data.hosts, Default::default());
         c.host_client = Arc::new(client);

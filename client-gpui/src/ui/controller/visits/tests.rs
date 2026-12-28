@@ -610,7 +610,7 @@ fn a_relay_that_any_connection_found_is_saved() {
 fn a_newer_pairing_hides_only_earlier_long_term_attempts() {
     let (host, mut app) = (host("Office"), App::new());
     let (_, record) = visitor(&host);
-    let lost = |attempt| Pending::new([attempt; 16], record.address.clone());
+    let lost = |attempt| Pending::new([attempt; 16], Place::Quic(record.address.clone()));
     app.act(|ctrl, cx| {
         ctrl.codes.pending.add(lost(1)).unwrap();
         ctrl.refresh_unfinished(cx);
@@ -635,7 +635,7 @@ fn what_was_read_before_a_pairing_brings_no_attempt_back() {
     let addr = |key| deskpane_iroh::EndpointAddr::new(key).with_ip_addr("192.0.2.20:39450".parse().unwrap());
     let host = deskpane_iroh::SecretKey::generate().public();
     let address = format!("{}{}", deskpane_iroh::PREFIX, deskpane_iroh::EndpointTicket::new(addr(host)));
-    let lost = |attempt| Pending::new([attempt; 16], address.clone());
+    let lost = |attempt| Pending::new([attempt; 16], Place::Quic(address.clone()));
     let offered = |list: &Unfinished| list.list.iter().map(|lost| lost.attempt[0]).collect::<Vec<_>>();
     let mut list = Unfinished::default();
     let first = list.next_revision();
@@ -647,7 +647,7 @@ fn what_was_read_before_a_pairing_brings_no_attempt_back() {
     let early = list.next_revision();
     let answer = list.next_revision();
     list.read(answer, vec![lost(2), lost(1)]);
-    list.paired(host, Some(&[2; 16]));
+    list.paired(&host.to_string(), Some(&[2; 16]));
     assert!(offered(&list).is_empty());
     let cleanup = list.next_revision();
     list.read(early, vec![lost(1)]);
@@ -665,7 +665,7 @@ fn what_was_read_before_a_pairing_brings_no_attempt_back() {
     let next = list.next_revision();
     list.read(next, vec![lost(5), lost(4)]);
     list.drop_attempt(&[4; 16]);
-    list.paired(host, Some(&[4; 16]));
+    list.paired(&host.to_string(), Some(&[4; 16]));
     assert_eq!(offered(&list), [5]);
 }
 
@@ -931,11 +931,11 @@ fn a_visit_that_the_host_forgot_is_released_while_its_window_stays_open() {
 fn a_repeated_pairing_that_cannot_be_saved_stays_unfinished() {
     let (host, mut app) = (host("Office"), App::new());
     let (_, record) = visitor(&host);
-    let entry = Pending::new([1; 16], record.address.clone());
-    let key = entry.host().unwrap();
+    let entry = Pending::new([1; 16], Place::Quic(record.address.clone()));
+    let key = entry.place.identity().unwrap();
     let paired = PairedHostRecord {
-        host_id: deskpane_iroh::device_id(key),
-        cert_fingerprint: key.to_string(),
+        host_id: format!("{}{key}", deskpane_iroh::PREFIX),
+        cert_fingerprint: key,
         ..record
     };
     app.act(|ctrl, cx| {
@@ -967,6 +967,50 @@ fn a_repeated_pairing_that_cannot_be_saved_stays_unfinished() {
         assert_eq!(ctrl.store_data.hosts.len(), 1);
     });
     app.until("the disk", |ctrl| ctrl.codes.pending.list().is_empty());
+}
+
+#[test]
+fn a_pairing_over_tls_opens_no_empty_desktop_and_replaces_its_own_record() {
+    let mut app = App::new();
+    let place = |host_id: &str, certificate: &str| PairedHostRecord {
+        host_id: host_id.into(),
+        host_name: "Office".into(),
+        address: "127.0.0.1".into(),
+        port: 9,
+        cert_fingerprint: certificate.repeat(32),
+        auth_token: "old".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+    };
+    let answer = |ctrl: &mut AppController, cx: &mut Context<_>, host_id: &str, certificate: &str| {
+        ctrl.pair_generation += 1;
+        ctrl.pairing_in_progress = true;
+        ctrl.pending_pair_target = Some(PendingPair::new(String::new(), 0));
+        let record = PairedHostRecord {
+            auth_token: "new".into(),
+            client_id: Some("tls:device".into()),
+            ..place(host_id, certificate)
+        };
+        let granted = Granted { attempt: [1; 16], record, visit: None };
+        ctrl.code_finished(ctrl.pair_generation, Ok(granted), None, cx);
+        assert!(matches!(&ctrl.pairing_status, Some(Ok(text)) if text == tr::paired_without_picture()));
+        assert!(!ctrl.is_session_open());
+    };
+    app.act(|ctrl, cx| {
+        // Paired in the old way, with the certificate that is proven now.
+        assert!(ctrl.save_pairing(place("office", "ab"), cx));
+        answer(ctrl, cx, "tls:ab", "ab");
+        answer(ctrl, cx, "tls:cd", "cd");
+        let hosts: Vec<_> = ctrl
+            .store_data
+            .hosts
+            .iter()
+            .map(|h| (h.host_id.as_str(), h.auth_token.as_str(), h.clipboard_enabled))
+            .collect();
+        assert_eq!(hosts, [("office", "new", false), ("tls:cd", "new", true)]);
+        assert_eq!(ctrl.selected_host_id.as_deref(), Some("tls:cd"));
+    });
 }
 
 #[test]

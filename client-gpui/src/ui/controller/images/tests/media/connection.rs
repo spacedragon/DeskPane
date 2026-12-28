@@ -138,7 +138,7 @@ fn offline(run: impl FnOnce(&mut AppController, &mut Cx<AppController>, &Net)) {
             hosts: vec![PairedHostRecord {
                 host_id: "host".into(), host_name: "host".into(), address: "memory".into(), port: 1,
                 cert_fingerprint: "test".into(), auth_token: "token".into(),
-                clipboard_enabled: true, selected_display_id: None,
+                clipboard_enabled: true, selected_display_id: None, client_id: None,
             }],
         }).unwrap()).unwrap();
         c.store_data = c.pairing_store.load();
@@ -427,7 +427,7 @@ fn a_save_settles_only_the_closes_that_it_wrote() {
     let host = |id: &str, clipboard_enabled| PairedHostRecord {
         host_id: id.into(), host_name: id.into(), address: "memory".into(), port: 1,
         cert_fingerprint: "abcd".into(), auth_token: "token".into(),
-        clipboard_enabled, selected_display_id: None,
+        clipboard_enabled, selected_display_id: None, client_id: None,
     };
     let write = |hosts: Vec<_>| {
         let data = ClientStoreData { client_id: "client".into(), client_name: "client".into(), hosts };

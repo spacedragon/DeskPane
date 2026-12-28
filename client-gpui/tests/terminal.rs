@@ -98,6 +98,7 @@ impl Fixture {
             auth_token: format!("{client}-token"),
             clipboard_enabled: false,
             selected_display_id: None,
+            client_id: None,
         }
     }
 

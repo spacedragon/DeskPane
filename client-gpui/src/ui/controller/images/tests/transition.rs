@@ -69,7 +69,7 @@ impl Visit {
         client.connect(PairedHostRecord {
             host_id: "host".into(), host_name: "host".into(), address: "joined".into(), port: 1,
             cert_fingerprint: "test".into(), auth_token: "token".into(),
-            clipboard_enabled: true, selected_display_id: None,
+            clipboard_enabled: true, selected_display_id: None, client_id: None,
         }, "client".into(), "client".into());
         let (mut to_host, server) = tokio::io::duplex(64 * 1024);
         let (to_client, session, epoch) = wait(async {

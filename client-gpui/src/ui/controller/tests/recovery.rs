@@ -363,6 +363,7 @@ fn loopback_with_updater(
         auth_token: "fixture".into(),
         clipboard_enabled: true,
         selected_display_id: None,
+        client_id: None,
     };
 
     (dir, host, server, record, IrohTransport::new(key))

@@ -56,6 +56,7 @@ async fn rejection(reply: Option<ErrorMessage>) -> (Option<ErrorCode>, String, b
             auth_token: "test".into(),
             clipboard_enabled: false,
             selected_display_id: None,
+            client_id: None,
         },
         "test".into(),
         "Test".into(),
