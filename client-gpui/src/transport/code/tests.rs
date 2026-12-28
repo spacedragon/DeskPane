@@ -549,7 +549,9 @@ async fn a_number_leads_through_the_directory_and_its_relay() {
     let mut app = App::new();
     app.codes.directory = Arc::new(Directory::new(&base));
     let number = Number::parse("482 913-053").unwrap();
-    // A wrong code does not ask the directory again, see `forget_number`.
+    // A wrong code does not ask the directory again.
+    let wrong = app.enter(Way::Number(number), "K7Q2MY").await;
+    assert!(matches!(wrong, Err(Failure::WrongCode)), "{wrong:?}");
     let granted = app.enter(Way::Number(number), "k7q 2mx").await.unwrap();
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     assert_eq!(granted.record.cert_fingerprint, host.endpoint.id().to_string());

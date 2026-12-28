@@ -146,6 +146,23 @@ enum CodeCommand {
     Cancel,
 }
 
+pub(crate) async fn next_command<R: tokio::io::AsyncBufRead + Unpin>(
+    lines: &mut tokio::io::Lines<R>,
+    open: bool,
+    pending: &mut Option<crate::directory::ChangeReply>,
+) -> std::io::Result<Option<String>> {
+    loop {
+        tokio::select! {
+            answer = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
+                *pending = None;
+                println!("{answer}");
+            }
+            line = lines.next_line(), if open => return line,
+            else => return std::future::pending().await,
+        }
+    }
+}
+
 fn code_command(parts: &[&str]) -> Option<CodeCommand> {
     use deskpane_code::Purpose;
     match parts {
@@ -523,6 +540,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
 
             let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
             let mut stdin_open = true;
+            let mut change_reply = None;
             #[cfg(unix)]
             let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let shutdown = async {
@@ -547,7 +565,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                             eprintln!("{}", deskpane_i18n::paired_with(name));
                         }
                     }
-                    line_res = stdin_lines.next_line(), if stdin_open => {
+                    line_res = next_command(&mut stdin_lines, stdin_open, &mut change_reply) => {
                         match line_res {
                             Ok(Some(line)) => {
                                 let parts: Vec<&str> = line.split_whitespace().collect();
@@ -595,8 +613,10 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         if stale && number.is_some() { println!("The number may be temporarily unreachable."); }
                                     }
                                     "change-number" => {
-                                        if let Some(server) = &iroh {
-                                            println!("{}", server.change_number().await);
+                                        if change_reply.is_some() {
+                                            println!("A number change is already pending.");
+                                        } else if let Some(server) = &iroh {
+                                            change_reply = Some(server.change_number());
                                         } else { println!("Directory unavailable."); }
                                     }
                                     "ticket" => {
