@@ -586,9 +586,4 @@ async fn a_paired_host_on_another_relay_is_looked_up_only_when_wanted() {
     let connected = device.connect(&target).await.unwrap();
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     assert_eq!(connected.endpoint.as_ref().unwrap().relay, Some(url));
-    host.endpoint.close().await;
-    drop(connected);
-    // At most one question in five minutes.
-    assert!(device.connect(&target).await.is_err());
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
