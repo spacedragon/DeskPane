@@ -182,6 +182,7 @@ pub fn session_diagnostic(id: &str, supports_ids: bool) -> &str {
 impl Language {
     fn peer_message(self, message: &str) -> &str {
         match message {
+            "deskpane:desktop_cleaning" => self.desktop_cleaning(),
             "deskpane:pair_guest_active" => self.pair_guest_active(),
             "deskpane:desktop_cleanup_stalled" => self.desktop_cleanup_stalled(),
             "deskpane:sharing_required" => self.sharing_required(),

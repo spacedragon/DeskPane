@@ -628,7 +628,7 @@ async fn resume_stops_input_and_expires_disconnected_visits() {
     c.stop(Some(old));
     assert!(!c.host.accepts_input(old));
     assert!(c.host.guest(*ep.id().as_bytes()).is_none());
-    assert!(c.host.guest_open());
+    assert!(c.host.cleaning());
 }
 
 async fn start_exchange(
@@ -1764,7 +1764,7 @@ async fn quic_cancelled_takeovers_release_only_after_cleanup() {
         })
         .await
         .unwrap();
-        assert!(f.rt.codes().host.guest_open());
+        assert!(f.rt.codes().host.cleaning());
         release.send(()).unwrap();
         timeout(Duration::from_secs(2), async {
             while f.rt.codes().live.is_some() {
@@ -2155,7 +2155,7 @@ async fn review_pause_allows_paired_viewers() {
 }
 
 #[tokio::test]
-async fn review_wait_for_neighbor_before_charging() {
+async fn non_lan_discovery_returns_without_charging() {
     let f = Fixture::new().await;
     let ep = endpoint().await;
     let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
@@ -2166,7 +2166,7 @@ async fn review_wait_for_neighbor_before_charging() {
         .unwrap();
     assert!(matches!(result, Message::CodeError { .. }));
     assert_eq!(before, f.rt.codes().host.attempts());
-    assert!(start.elapsed() >= Duration::from_secs(4));
+    assert!(start.elapsed() < Duration::from_secs(4));
 }
 
 #[tokio::test]

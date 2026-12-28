@@ -56,6 +56,18 @@ pub(crate) struct PairingCodes {
 }
 
 impl PairingCodes {
+    pub fn pairing_blocker(&self) -> Option<&'static str> {
+        if self.restart_required() {
+            Some("deskpane:desktop_cleanup_stalled")
+        } else if self.cleanup_started.is_some() || self.host.cleaning() {
+            Some("deskpane:desktop_cleaning")
+        } else if self.legacy_guest || self.host.guest_open() {
+            Some("deskpane:pair_guest_active")
+        } else {
+            None
+        }
+    }
+
     pub fn restart_required(&self) -> bool {
         self.cleanup_started.is_some_and(|at| at.elapsed() >= Duration::from_secs(15))
     }
@@ -74,7 +86,7 @@ impl PairingCodes {
     }
 
     pub fn open(&mut self, code: Option<String>, ttl: Duration) -> Option<String> {
-        if self.legacy_guest || self.host.guest_open() {
+        if self.pairing_blocker().is_some() {
             return None;
         }
         self.prune_failures(Instant::now());

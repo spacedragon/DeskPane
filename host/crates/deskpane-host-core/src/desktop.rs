@@ -50,10 +50,10 @@ impl Host {
         self.guests.get(&key)
     }
     pub fn guest_open(&self) -> bool {
-        matches!(
-            self.desktop,
-            Desktop::Live { guest: true, .. } | Desktop::Cleaning { .. }
-        )
+        matches!(self.desktop, Desktop::Live { guest: true, .. })
+    }
+    pub fn cleaning(&self) -> bool {
+        matches!(self.desktop, Desktop::Cleaning { .. })
     }
     /// Check under the host lock before beginning an external write.
     /// Serialize approvals and saves through the same writer.
