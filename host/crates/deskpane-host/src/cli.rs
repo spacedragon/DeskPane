@@ -140,6 +140,23 @@ fn default_command() -> Commands {
     Cli::parse_from(["deskpane-host", "serve"]).command.unwrap()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CodeCommand {
+    Create(deskpane_code::Purpose, bool),
+    Cancel,
+}
+
+fn code_command(parts: &[&str]) -> Option<CodeCommand> {
+    use deskpane_code::Purpose;
+    match parts {
+        ["code"] | ["code", "temporary"] => Some(CodeCommand::Create(Purpose::Temporary, false)),
+        ["code", "temporary", "audio"] => Some(CodeCommand::Create(Purpose::Temporary, true)),
+        ["code", "--long-term" | "long-term"] => Some(CodeCommand::Create(Purpose::LongTerm, false)),
+        ["code-cancel" | "code-revoke"] => Some(CodeCommand::Cancel),
+        _ => None,
+    }
+}
+
 pub(crate) fn revoke_id(line: &str) -> Option<String> {
     let line = line.trim();
     let id = line.strip_prefix("revoke").or_else(|| line.strip_prefix("guest-end"))?.trim_start();
@@ -501,7 +518,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                 if on_demand {
                     println!("Desktop on demand: stop-share | forget-share");
                 }
-                println!("Commands: status | ticket | pair | code temporary [audio] | code long-term | code-revoke | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                println!("Commands: status | ticket | pair | code [--long-term] | code temporary audio | code-cancel | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
             }
 
             let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
@@ -537,6 +554,19 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                 if parts.is_empty() {
                                     continue;
                                 }
+                                if let Some(command) = code_command(&parts) {
+                                    match command {
+                                        CodeCommand::Create(purpose, audio) => match runtime.create_code(purpose, audio).await {
+                                            Some(code) => println!("Code {} (10 minutes)", code.as_str()),
+                                            None => println!("Cannot create that code now."),
+                                        },
+                                        CodeCommand::Cancel => match runtime.revoke_code().await {
+                                            deskpane_host_core::Revocation::Done => println!("Code revoked. Use revoke to remove an already paired device."),
+                                            _ => println!("Withdrawal pending. Check devices after the save."),
+                                        },
+                                    }
+                                    continue;
+                                }
                                 match parts[0] {
                                     "quit" | "exit" => break,
                                     "status" => {
@@ -549,21 +579,6 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             Err(e) => println!("Error: {e}"),
                                         }
                                     }
-                                    "code" if matches!(parts.as_slice(), ["code", "temporary" | "long-term"] | ["code", "temporary", "audio"]) => {
-                                        use deskpane_code::Purpose;
-                                        let purpose = if parts[1]=="temporary"{Purpose::Temporary}else{Purpose::LongTerm};
-                                        match runtime.create_code(purpose,parts.get(2)==Some(&"audio")).await {
-                                            Some(code) => println!("Code {} (10 minutes)",code.as_str()),
-                                            None => println!("Cannot create that code now."),
-                                        }
-                                    }
-                                    "code-revoke" => {
-                                        use deskpane_host_core::Revocation;
-                                        match runtime.revoke_code().await {
-                                            Revocation::Done=>println!("Code revoked. Use revoke to remove an already paired device."),
-                                            Revocation::Pending|Revocation::CheckDisk=>println!("Withdrawal pending. Check devices after the save."),
-                                        }
-                                    }
                                     "guest-end" => {
                                         if let Some(id) = revoke_id(&line) {
                                             runtime.end_session(Some(&id)).await;
@@ -572,8 +587,12 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         }
                                     }
                                     "number" => {
-                                        let number = runtime.codes().number;
+                                        let (number, stale) = {
+                                            let codes = runtime.codes();
+                                            (codes.number, codes.number_stale)
+                                        };
                                         println!("{}", number.as_ref().map_or("Number unavailable.", |n| n.digits()));
+                                        if stale && number.is_some() { println!("The number may be temporarily unreachable."); }
                                     }
                                     "change-number" => {
                                         if let Some(server) = &iroh {
@@ -688,7 +707,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         println!("{}", retired_grant(access, parts[2]).unwrap_or_else(|e| format!("Error: {e}")));
                                     }
                                     _ => {
-                                        println!("Unknown command. Use: status | ticket | pair | code temporary [audio] | code long-term | code-revoke | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                                        println!("Unknown command. Use: status | ticket | pair | code [--long-term] | code temporary audio | code-cancel | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
                                     }
                                 }
                             }
@@ -750,6 +769,18 @@ pub fn run_linux_host_if_requested() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn documented_stdin_code_commands_and_aliases() {
+        use deskpane_code::Purpose::*;
+        use CodeCommand::*;
+        let mut input = BufReader::new(&b"code\ncode --long-term\ncode-cancel\ncode temporary audio\ncode long-term\ncode-revoke\ncode wrong\n"[..]).lines();
+        for expected in [Some(Create(Temporary, false)), Some(Create(LongTerm, false)), Some(Cancel),
+            Some(Create(Temporary, true)), Some(Create(LongTerm, false)), Some(Cancel), None] {
+            let line = input.next_line().await.unwrap().unwrap();
+            assert_eq!(code_command(&line.split_whitespace().collect::<Vec<_>>()), expected);
+        }
+    }
 
     #[test]
     fn pairing_requires_an_explicit_action_even_without_a_subcommand() {

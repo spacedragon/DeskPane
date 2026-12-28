@@ -41,6 +41,7 @@ pub(crate) struct PairingCodes {
     )>,
     pub guests: std::collections::HashSet<[u8; 32]>,
     pub number: Option<deskpane_code::Number>,
+    pub number_stale: bool,
     pub created: bool,
     pub legacy_guest: bool,
     pub cleanup_started: Option<Instant>,
