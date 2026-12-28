@@ -95,7 +95,8 @@ export class Visits {
   get confirmed() { return this.available[0]; }
   get automatic() {
     const entry = this.#entries[0];
-    return entry && !entry.pending && !entry.reason && this.#locks.has(entry.id) ? entry : null;
+    if (!entry || entry.pending || !this.#locks.has(entry.id)) return null;
+    return !entry.reason || (entry.reason === 'busy' && Number.isFinite(entry.busySince)) ? entry : null;
   }
 
   expired(entry) {
@@ -119,9 +120,9 @@ export class Visits {
     this.#save(entries, { cleanup: changes.until != null });
   }
 
-  disconnected(entry, reason) {
-    if (entry.until != null && entry.reason === reason) return;
-    this.update(entry, { until: entry.until ?? Date.now() + GAP, reason });
+  disconnected(entry, reason, busySince = null) {
+    if (entry.until != null && entry.reason === reason && entry.busySince === busySince) return;
+    this.update(entry, { until: entry.until ?? Date.now() + GAP, reason, busySince });
   }
 
   async admit(route, number, code, previous) {
