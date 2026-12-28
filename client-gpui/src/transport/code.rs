@@ -100,13 +100,24 @@ pub enum Failure {
     DirectoryUnavailable,
     NoAnswer,
     AddressUnreachable,
-    /// The Host offers nothing over UDP, or the network does not let it through.
-    OnlyTcp,
+    /// The Host answers over TCP, but not on this UDP port. The reason may be
+    /// the network, a firewall or the Host.
+    UdpSilent(u16),
+    /// The Host answers over TCP and says that it has no endpoint for codes.
+    NoEndpoint,
+    /// The Host refused before it looked at the code.
+    NotAdmitted,
+    /// Only the check of the Host's proof can tell.
     WrongCode,
     /// The code does not belong to the attempt that was repeated.
     WrongRetryCode,
     CodeUsed,
+    /// The Host works on too many exchanges. The code was not looked at.
     Busy,
+    /// The code is right, but the Host has no room for another device or guest.
+    Full,
+    /// The code is right, but the Host did not complete the pairing.
+    NotCompleted,
     RetryUnknown,
     /// The Host does not know this exchange.
     OldHost,
@@ -124,11 +135,15 @@ impl std::fmt::Debug for Failure {
             Self::DirectoryUnavailable => "DirectoryUnavailable",
             Self::NoAnswer => "NoAnswer",
             Self::AddressUnreachable => "AddressUnreachable",
-            Self::OnlyTcp => "OnlyTcp",
+            Self::UdpSilent(_) => "UdpSilent",
+            Self::NoEndpoint => "NoEndpoint",
+            Self::NotAdmitted => "NotAdmitted",
             Self::WrongCode => "WrongCode",
             Self::WrongRetryCode => "WrongRetryCode",
             Self::CodeUsed => "CodeUsed",
             Self::Busy => "Busy",
+            Self::Full => "Full",
+            Self::NotCompleted => "NotCompleted",
             Self::RetryUnknown => "RetryUnknown",
             Self::OldHost => "OldHost",
             Self::OldCode => "OldCode",
@@ -179,6 +194,8 @@ struct Found {
     addr: EndpointAddr,
     entry: Option<Entry>,
     wait: Duration,
+    /// The port that a manual address reported.
+    udp: Option<u16>,
 }
 
 /// One connection for one exchange.
@@ -216,6 +233,10 @@ impl Codes {
         let key = SecretKey::generate();
         let visit = IrohTransport::visit(key.clone());
         let (endpoint, lan) = reach(&way, &visit, &mut found.addr).await?;
+        // A Host without a free pass is busy. From here it would refuse.
+        if matches!(way, Way::Address { .. }) && !lan && found.entry.is_none() {
+            return Err(Failure::Busy);
+        }
         let result = self.offer(&way, found, &endpoint, lan, key, code, name).await;
         let (attempt, address, purpose, message) = result?;
         let visit = (purpose == Purpose::Temporary).then(|| visit.keeping(endpoint));
@@ -232,13 +253,13 @@ impl Codes {
         code: &str,
         name: &str,
     ) -> Result<(Attempt, String, Purpose, Message), Failure> {
-        let Found { addr, entry, wait } = found;
+        let Found { addr, entry, wait, udp } = found;
         let address = format!("{PREFIX}{}", EndpointTicket::new(addr.clone()));
         let connection = match dial(&endpoint.0, addr.clone(), wait).await {
-            Err(Failure::NoAnswer) if matches!(way, Way::Address { .. }) => {
-                return Err(Failure::OnlyTcp);
-            }
             Err(failure) => {
+                if let (Failure::NoAnswer, Some(port)) = (&failure, udp) {
+                    return Err(Failure::UdpSilent(port));
+                }
                 if matches!((way, &failure), (Way::Number(_), Failure::NoAnswer)) {
                     self.directory.forget_number();
                 }
@@ -253,7 +274,10 @@ impl Codes {
             && deskpane_iroh::approval::wait_lan(&connection).await.is_err()
             && entry.is_none()
         {
-            return Err(Failure::Other(tr::lan_direct_unverifiable().into()));
+            return Err(match way {
+                Way::Address { .. } => Failure::Busy,
+                _ => Failure::Other(tr::lan_direct_unverifiable().into()),
+            });
         }
         let line = Line { connection: &connection, me: key.public(), code, name };
         let mut proven = None;
@@ -265,9 +289,15 @@ impl Codes {
         };
         match result {
             Ok(message) => return Ok((attempt, address, purpose, message)),
-            Err(Stop::Early(failure)) => return Err(failure),
+            Err(Stop::Early(failure)) => {
+                // The number may belong to another Host by now.
+                if matches!((way, &failure), (Way::Number(_), Failure::NotAdmitted)) {
+                    self.directory.forget_number();
+                }
+                return Err(failure);
+            }
             Err(Stop::Refused(failure)) => {
-                self.forget(&attempt);
+                self.forget(&attempt).await;
                 return Err(failure);
             }
             Err(Stop::Lost) => {}
@@ -323,18 +353,22 @@ impl Codes {
             .exchange(&line, Err((lost.purpose, lost.attempt)), &lost.address, &mut None)
             .await;
         connection.close(0u32.into(), b"done");
-        result.map_err(|stop| match stop {
-            Stop::Early(failure) => failure,
-            Stop::Refused(failure) => {
-                self.forget(&lost.attempt);
-                failure
+        match result {
+            Ok(message) => Ok(message),
+            Err(Stop::Early(failure)) => Err(failure),
+            Err(Stop::Refused(failure)) => {
+                self.forget(&lost.attempt).await;
+                Err(failure)
             }
-            Stop::Lost => Failure::Unfinished(Box::new(lost.clone())),
-        })
+            Err(Stop::Lost) => Err(Failure::Unfinished(Box::new(lost.clone()))),
+        }
     }
 
-    fn forget(&self, attempt: &Attempt) {
-        if let Err(err) = self.pending.remove(attempt) {
+    async fn forget(&self, attempt: &Attempt) {
+        let (store, attempt) = (self.pending.clone(), *attempt);
+        // Network workers must not wait for the disk.
+        let removed = tokio::task::spawn_blocking(move || store.remove(&attempt)).await;
+        if let Ok(Err(err)) = removed {
             tracing::warn!(kind = ?err.kind(), "could not delete a pairing attempt");
         }
     }
@@ -389,7 +423,9 @@ impl Codes {
         if let Message::CodeError { reason } = reply {
             return Err(match reason {
                 Reason::RetryUnknown if retry => Stop::Refused(Failure::RetryUnknown),
-                reason => early(refusal(reason)),
+                Reason::Busy => early(Failure::Busy),
+                // The Host has not looked at the code yet.
+                _ => early(Failure::NotAdmitted),
             });
         }
         let verified = client.check(reply).map_err(|_| early(Failure::WrongCode))?;
@@ -425,7 +461,12 @@ impl Codes {
             Message::CodeResult { .. } => Ok(result),
             // Busy answers a retry before its result is known to be gone.
             Message::CodeError { reason: Reason::Busy } if retry => Err(early(Failure::Busy)),
-            Message::CodeError { reason } => Err(Stop::Refused(refusal(reason))),
+            Message::CodeError { reason } => Err(Stop::Refused(match reason {
+                Reason::Refused => Failure::NotCompleted,
+                Reason::Busy => Failure::Full,
+                Reason::CodeUsed => Failure::CodeUsed,
+                Reason::RetryUnknown => Failure::RetryUnknown,
+            })),
             _ => Err(Stop::Lost),
         }
     }
@@ -437,6 +478,7 @@ impl Codes {
                     addr,
                     entry: Some(Entry::Number(number.digits().into())),
                     wait: DIAL,
+                    udp: None,
                 }),
                 Lookup::NotFound => Err(Failure::NumberUnknown),
                 Lookup::Limited(_) | Lookup::Unavailable => Err(Failure::DirectoryUnavailable),
@@ -445,7 +487,7 @@ impl Codes {
                 let ticket = address.strip_prefix(PREFIX).unwrap_or(address);
                 let mut addr = parse_ticket(ticket).map_err(|_| Failure::NoAnswer)?;
                 addr.addrs.retain(|a| a.is_ip());
-                Ok(Found { addr, entry: None, wait: DIAL })
+                Ok(Found { addr, entry: None, wait: DIAL, udp: None })
             }
             Way::Address { host, port } => locate(host, *port).await,
         }
@@ -472,15 +514,6 @@ async fn reach(
         // An address in a VPN, for example. The Host gave a pass for it.
     }
     Ok((visit.endpoint(addr).await.map_err(Failure::Other)?, false))
-}
-
-fn refusal(reason: Reason) -> Failure {
-    match reason {
-        Reason::Refused => Failure::WrongCode,
-        Reason::Busy => Failure::Busy,
-        Reason::CodeUsed => Failure::CodeUsed,
-        Reason::RetryUnknown => Failure::RetryUnknown,
-    }
 }
 
 fn granted(attempt: Attempt, address: String, result: Message, visit: Option<IrohTransport>) -> Granted {
@@ -567,7 +600,7 @@ async fn locate(host: &str, port: u16) -> Result<Found, Failure> {
     }
     let location = &answer["payload"];
     let Some(key) = location["key"].as_str() else {
-        return Err(Failure::OnlyTcp);
+        return Err(Failure::NoEndpoint);
     };
     let key: EndpointId = key.parse().map_err(|_| Failure::NoAnswer)?;
     let reported = location["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(port);
@@ -577,7 +610,7 @@ async fn locate(host: &str, port: u16) -> Result<Found, Failure> {
     if port != reported {
         addr = addr.with_ip_addr(SocketAddr::new(ip, port));
     }
-    Ok(Found { addr, entry: pass.map(Entry::Pass), wait: DIAL_ADDRESS })
+    Ok(Found { addr, entry: pass.map(Entry::Pass), wait: DIAL_ADDRESS, udp: Some(reported) })
 }
 
 async fn write(stream: &mut SendStream, message: &Message) -> Option<()> {

@@ -227,6 +227,9 @@ pub enum Refusal {
     TakenOver,
     /// The Host no longer knows this visit.
     VisitOver,
+    /// The Host does not share its desktop with this visit, for example because
+    /// sharing is not set up there. The visit itself goes on. The text says why.
+    NotShared(String),
 }
 
 /// How to open a desktop, apart from who connects to whom.
@@ -791,6 +794,16 @@ impl Drop for RevokeOnDrop {
 }
 
 const TAKEN_OVER: &str = "taken_over";
+/// The only answer that ends a visit. A Host without this visit sends it.
+const UNKNOWN_CLIENT: &str = "deskpane:invalid_token";
+
+/// Whether the Host gave the desktop to a paired device. It can do that at any
+/// time, also before its Welcome.
+fn was_taken_over(connection: Option<&deskpane_iroh::Connection>) -> bool {
+    use deskpane_iroh::iroh::endpoint::ConnectionError::ApplicationClosed;
+    matches!(connection.and_then(|c| c.close_reason()),
+        Some(ApplicationClosed(close)) if close.reason == TAKEN_OVER.as_bytes())
+}
 
 /// The shared messages do not know these optional fields yet. See "One-time
 /// code exchange" in `protocol/schema.md`.
@@ -995,10 +1008,8 @@ impl HostSessionClient {
                 .await;
                 return;
             }
-            let mut relay = None;
             if let Some(guard) = &mut connected.endpoint {
                 guard.ending = ending.clone();
-                relay = guard.relay.clone();
             }
             let iroh_conn = connected.iroh_connection.clone();
             let (mut reader, mut writer) = tokio::io::split(connected.stream);
@@ -1053,6 +1064,9 @@ impl HostSessionClient {
                 res = write_hello(&mut writer, &hello, explicit, take_over) => res,
             };
             if let Err(e) = write_res {
+                if was_taken_over(iroh_conn.as_ref()) {
+                    emit(HostClientEvent::Refused { session_id, why: Refusal::TakenOver }).await;
+                }
                 emit(HostClientEvent::Disconnected {
                     session_id,
                     reason: tr::hello_send_failed(&e),
@@ -1076,7 +1090,9 @@ impl HostSessionClient {
                             (SessionBusy, Some(name)) => Some(Refusal::Guest(name)),
                             (SessionBusy, None) if err.message == TAKEN_OVER => Some(Refusal::TakenOver),
                             (SessionBusy, None) => Some(Refusal::InUse),
-                            (Unauthorized, _) if crate::model::store::is_visit(&record.host_id) => Some(Refusal::VisitOver),
+                            (Unauthorized, _) if !crate::model::store::is_visit(&record.host_id) => None,
+                            (Unauthorized, _) if err.message == UNKNOWN_CLIENT => Some(Refusal::VisitOver),
+                            (Unauthorized, _) => Some(Refusal::NotShared(message.clone())),
                             _ => None,
                         };
                         emit(match why {
@@ -1100,28 +1116,16 @@ impl HostSessionClient {
                         return;
                     }
                 },
-                Ok(Ok(None)) => {
-                    emit(HostClientEvent::Disconnected {
-                        session_id,
-                        reason: tr::host_closed_handshake().to_string(),
-                    })
-                    .await;
-                    return;
-                }
-                Ok(Err(e)) => {
-                    emit(HostClientEvent::Disconnected {
-                        session_id,
-                        reason: tr::handshake_read_failed(&e),
-                    })
-                    .await;
-                    return;
-                }
-                Err(_) => {
-                    emit(HostClientEvent::Disconnected {
-                        session_id,
-                        reason: tr::welcome_timeout().to_string(),
-                    })
-                    .await;
+                ended => {
+                    if was_taken_over(iroh_conn.as_ref()) {
+                        emit(HostClientEvent::Refused { session_id, why: Refusal::TakenOver }).await;
+                    }
+                    let reason = match ended {
+                        Ok(Err(e)) => tr::handshake_read_failed(&e),
+                        Err(_) => tr::welcome_timeout().to_string(),
+                        _ => tr::host_closed_handshake().to_string(),
+                    };
+                    emit(HostClientEvent::Disconnected { session_id, reason }).await;
                     return;
                 }
             };
@@ -1152,7 +1156,7 @@ impl HostSessionClient {
                 Duration::from_millis(welcome.heartbeat_timeout_ms.max(2000) as u64);
 
             let routes = iroh_conn.as_ref().and_then(|conn| {
-                super::RouteRefresh::after_welcome(&record, conn, welcome.route_ticket.as_deref(), relay)
+                super::RouteRefresh::after_welcome(&record, conn, welcome.route_ticket.as_deref())
             });
             let file_state = welcome.capabilities.file_clipboard_state
                 && welcome.capabilities.file_clipboard
@@ -1531,10 +1535,7 @@ impl HostSessionClient {
                 }
                 Ok(None) => {}
                 Err(reason) => {
-                    if let Some(deskpane_iroh::iroh::endpoint::ConnectionError::ApplicationClosed(close)) =
-                        connected.iroh_connection.as_ref().and_then(|c| c.close_reason())
-                        && close.reason == TAKEN_OVER.as_bytes()
-                    {
+                    if was_taken_over(connected.iroh_connection.as_ref()) {
                         emit(HostClientEvent::Refused { session_id, why: Refusal::TakenOver }).await;
                     }
                     emit(HostClientEvent::Disconnected { session_id, reason }).await;
@@ -1833,6 +1834,15 @@ impl HostSessionClient {
     /// explicit exit) before closing the session.
     pub fn disconnect_after_sending(&self, msg: WireMessage) {
         self.shutdown(Some(msg));
+    }
+
+    /// Lets go of the last session with this Host. Until then it keeps the
+    /// record and the endpoint, also after the connection has ended.
+    pub fn release(&self, host_id: &str) {
+        let is_last = |handle: &ActiveSessionHandle| handle.dial.record.host_id == host_id;
+        if self.active.lock().as_ref().is_some_and(is_last) {
+            self.shutdown(None);
+        }
     }
 
     /// The next disconnect of this session also gives up the right to return.
