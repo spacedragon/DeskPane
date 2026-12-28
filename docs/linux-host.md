@@ -77,7 +77,7 @@ Enter the code on the test client to complete pairing. For everyday use, type `p
 ./target/debug/deskpane-host --state-dir "$STATE" devices
 ```
 
-The output of `devices` contains device tokens. Keep it secret and never paste it into logs or tickets. If the Host is running in the foreground, separate subcommands do not tell it to reload its state. Enter the commands directly in its console instead:
+The `devices` command omits tokens. Keep device names and identifiers out of public logs. If the Host is running in the foreground, separate subcommands do not tell it to reload its state. Enter the commands directly in its console instead:
 
 ```text
 devices
@@ -124,7 +124,7 @@ python3 -I scripts/start-deck-host.py --list
 python3 -I scripts/start-deck-host.py --host ./deskpane-host --share-with "$PAIRED_IROH_ID"
 ```
 
-The [launcher](../scripts/start-deck-host.py) works on Steam Deck and other KDE Wayland desktops. `--list` only prints IDs and names of paired devices. Do not use the output of the ordinary `devices` command as a log, because it contains pairing credentials. By default the launcher passes `--no-relay`, so relays are not used whatever `iroh.json` in the state directory says. Add `--allow-relay` when a relay is needed. TLS only listens on loopback by default, which `--listen` can change. The launcher does not pair, does not grant terminal permission and does not change the network configuration. The equivalent direct command is:
+The [launcher](../scripts/start-deck-host.py) works on Steam Deck and other KDE Wayland desktops. `--list` only prints IDs and names of paired devices. By default the launcher passes `--no-relay`, so relays are not used whatever `iroh.json` in the state directory says. Add `--allow-relay` when a relay is needed. TLS only listens on loopback by default, which `--listen` can change. The launcher does not pair, does not grant terminal permission and does not change the network configuration. The equivalent direct command is:
 
 ```bash
 deskpane-host serve --listen 127.0.0.1:39450 --share-with "$PAIRED_IROH_ID" --on-demand --no-relay

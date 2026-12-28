@@ -602,7 +602,8 @@ What matters for the rest of this design:
 
 - The record is signed with the device key, and its prefix cannot be confused with what TLS 1.3 signs, which starts with 64 spaces. The Worker checks the signature before it calls the object.
 - The number is not part of the record and of no error. Otherwise a lookup by key would reveal it, and someone who knew the old number would learn the new one (section 7.1). For the same reason a Host sends its saved number next to the record.
-- `clock` and `conflict` both contain a suggested `time`. The Host waits one second and signs once more with it, so a wrong clock on the Host does no harm. If the answer to **Change number** is lost, it sends a put, not another change.
+- `clock` and `conflict` both contain a suggested `time`. For an ordinary put, the Host waits one second and signs once more with the suggested time.
+- **Change number sends at most one change per click.** The Host never automatically signs and resends a change. On rejection, including `clock` or `conflict`, the Host reports the failure and asks the user to click again after any required wait. If the answer is lost, the Host recovers the current number with a put.
 - **Clients check the signature too.** For a paired Host this proves that the relay came from that Host. For a number it proves only that the record belongs to some key. The code proves the right one.
 - For each key the object stores the record, the signed time against replays, its own time of the last report (`reported_ms`), which decides about expiry, and the changes with their day (`change_day`). The table `removed` keeps signed time and changes of removed keys for a while, so an old record cannot bring a removed Host back.
 
