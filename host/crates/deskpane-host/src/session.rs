@@ -2991,6 +2991,7 @@ async fn handle_control_session<S>(
                 {
                     continue;
                 }
+                slot_guard.begin_cleanup();
                 tracing::info!("session write failed: {e}");
                 slot_guard.release_input();
                 return;

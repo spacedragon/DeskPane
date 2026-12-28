@@ -962,6 +962,7 @@ impl DataChannel {
 enum Ending {
     Takeover,
     Eof,
+    WriteFailure,
     Queued,
 }
 
@@ -1054,51 +1055,6 @@ async fn input_takeover(direct: bool, ending: Ending) {
             h.video_epoch().unwrap(),
         )
     };
-    if ending == Ending::Eof {
-        let (entered, blocked) = tokio::sync::oneshot::channel();
-        let (resume, pause) = std::sync::mpsc::channel();
-        *f.picture.1.lock().unwrap() = Some(Box::new(move || {
-            let _ = entered.send(());
-            tokio::task::block_in_place(|| {
-                let _ = pause.recv_timeout(Duration::from_secs(25));
-            });
-        }));
-        tx.finish().unwrap();
-        blocked.await.unwrap();
-        let started =
-            f.rt.codes()
-                .host
-                .guest(*guest.id().as_bytes())
-                .unwrap()
-                .disconnected_since();
-        assert!(
-            started.is_some(),
-            "reconnect deadline must start before producer shutdown"
-        );
-        tokio::time::sleep(Duration::from_secs(16)).await;
-        assert!(f.rt.status().await.desktop_restart_required);
-        assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
-        resume.send(()).unwrap();
-        while f.rt.active_session_client_id.lock().await.is_some() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!f.rt.status().await.desktop_restart_required);
-        assert_eq!(
-            f.rt.codes()
-                .host
-                .guest(*guest.id().as_bytes())
-                .unwrap()
-                .disconnected_since()
-                .unwrap()
-                .mono_ms,
-            started.unwrap().mono_ms
-        );
-        assert!(matches!(
-            f.desktop(&owner, &saved, false, false).await.1,
-            MessageBody::Welcome(_)
-        ));
-        return;
-    }
     let (checked, result) = tokio::sync::oneshot::channel();
     let rt = f.rt.clone();
     *f.desktop.on_key.lock().unwrap() = Some(Box::new(move || {
@@ -1131,6 +1087,74 @@ async fn input_takeover(direct: bool, ending: Ending) {
     }
     while f.desktop.recorded_inputs().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if matches!(ending, Ending::Eof | Ending::WriteFailure) {
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let (resume, pause) = std::sync::mpsc::channel();
+        let stall = Box::new(move || {
+            let _ = entered.send(());
+            tokio::task::block_in_place(|| {
+                let _ = pause.recv_timeout(Duration::from_secs(25));
+            });
+        });
+        if ending == Ending::Eof {
+            *f.picture.1.lock().unwrap() = Some(stall);
+            tx.finish().unwrap();
+        } else {
+            *f.desktop.on_key.lock().unwrap() = Some(stall);
+            // Keep the connection and request stream alive. Only the
+            // response stream fails while the host still holds KeyA.
+            rx.stop(0u32.into()).unwrap();
+            write_message(
+                &mut tx,
+                &WireMessage::v1(MessageBody::StopStream(deskpane_protocol::StopStream {
+                    stream_id: 1,
+                })),
+            )
+            .await
+            .unwrap();
+        }
+        blocked.await.unwrap();
+        let started =
+            f.rt.codes()
+                .host
+                .guest(*guest.id().as_bytes())
+                .unwrap()
+                .disconnected_since();
+        assert!(
+            started.is_some(),
+            "reconnect deadline must start before blocking cleanup"
+        );
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert!(f.rt.status().await.desktop_restart_required);
+        assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
+        resume.send(()).unwrap();
+        while f.rt.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!f.rt.status().await.desktop_restart_required);
+        assert_eq!(
+            f.rt.codes()
+                .host
+                .guest(*guest.id().as_bytes())
+                .unwrap()
+                .disconnected_since()
+                .unwrap()
+                .mono_ms,
+            started.unwrap().mono_ms
+        );
+        assert!(matches!(
+            f.desktop(&owner, &saved, false, false).await.1,
+            MessageBody::Welcome(_)
+        ));
+        assert!(matches!(
+            f.desktop.recorded_inputs()[..],
+            [
+                RecordedInput::Key { pressed: true, .. },
+                RecordedInput::Key { pressed: false, .. }
+            ]
+        ));
+        return;
     }
     if ending == Ending::Queued {
         // The guest policy lock is already held here. Advance core ownership
@@ -1180,8 +1204,14 @@ async fn input_takeover(direct: bool, ending: Ending) {
         )
         .await
         .unwrap();
+        loop {
+            if matches!(read_message(&mut rx).await.unwrap().unwrap().body,
+                MessageBody::VideoStreamStatus(status) if status.stream_id == 1 && status.state == deskpane_protocol::VideoStreamState::Stopped
+            ) {
+                break;
+            }
+        }
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(f.rt.codes().tracked, 1 + usize::from(direct));
     let unlocked = result.await.unwrap();
     let takeover = f.desktop(&owner, &saved, true, false);
@@ -1207,6 +1237,16 @@ async fn input_takeover(direct: bool, ending: Ending) {
             RecordedInput::Key { pressed: false, .. }
         ]
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_failure_starts_cleanup_before_key_release() {
+    timeout(
+        Duration::from_secs(35),
+        input_takeover(false, Ending::WriteFailure),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
