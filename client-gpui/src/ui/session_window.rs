@@ -2380,8 +2380,10 @@ impl Render for SessionWindowView {
         let panel = ctrl.session_panel();
         // The card says why there is no connection, and has its own button.
         let toast = ctrl.session_toast.clone().filter(|_| panel.is_none());
-        let host_connecting = ctrl.host_link().is_connecting();
-        let host_disconnected_error = matches!(ctrl.host_link(), HostLink::Error(_));
+        // A pause of a second between two dials is not shown.
+        let waits = ctrl.visit_waits();
+        let host_connecting = ctrl.host_link().is_connecting() || waits;
+        let host_disconnected_error = matches!(ctrl.host_link(), HostLink::Error(_)) && !waits;
         let host_name = ctrl
             .session_host()
             .map(|h| h.host_name.clone())

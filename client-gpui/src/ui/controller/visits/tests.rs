@@ -122,6 +122,13 @@ impl App {
         });
     }
 
+    /// Lets this time pass for automatic reconnects, and for nothing else.
+    fn pass(&mut self, time: Duration) {
+        self.act(|ctrl, _| ctrl.advance_retry(time));
+        self.app.executor().advance_clock(Duration::from_secs(1));
+        self.app.run_until_parked();
+    }
+
     fn panel(&mut self) -> Panel {
         self.act(|ctrl, _| ctrl.session_panel()).expect("a panel")
     }
@@ -635,6 +642,65 @@ fn what_was_read_before_a_pairing_brings_no_attempt_back() {
     list.drop_attempt(&[4; 16]);
     list.paired(host, Some(&[4; 16]));
     assert_eq!(offered(&list), [5]);
+}
+
+#[test]
+fn a_returning_visitor_stops_after_12_seconds_behind_another_device() {
+    let (host, mut app) = (host("Office"), App::new());
+    let rt = shared_runtime();
+    let (paired, owner, _files) = rt.block_on(async {
+        let code = host.code(Purpose::LongTerm).await;
+        crate::transport::code::tests::pair(host.way(), &code).await
+    });
+    app.enter(host.way(), &code(&host, Purpose::Temporary));
+    app.connected();
+    // The visitor loses its connection, and the owner is faster.
+    app.act(|ctrl, _| {
+        ctrl.advance_retry(Duration::ZERO);
+        ctrl.disconnect_host();
+        ctrl.manual_disconnect = false;
+    });
+    rt.block_on(host.free());
+    let opened = rt.block_on(owner.open(&paired, Opening::default()));
+    assert_eq!(opened, Seen::Connected("Office".into()));
+    let refused = |app: &mut App| {
+        app.until("an answer", |ctrl| {
+            matches!(ctrl.host_link(), HostLink::Error(_))
+                && ctrl.last_disconnect_at == Some(ctrl.retry_clock.now())
+        });
+    };
+    app.act(|ctrl, _| ctrl.retry_desktop(false));
+    refused(&mut app);
+    for second in 1..=12 {
+        app.act(|ctrl, _| {
+            assert!(ctrl.visit_waits() && ctrl.session_panel().is_none(), "{second}");
+            assert!(ctrl.session_toast.is_none());
+        });
+        app.pass(Duration::from_millis(900));
+        app.act(|ctrl, _| assert!(ctrl.visit_waits(), "too early: {second}"));
+        app.pass(Duration::from_millis(100));
+        refused(&mut app);
+    }
+    let in_use = tr::desktop_in_use_time("4:");
+    let in_use = in_use.split("4:").next().unwrap();
+    let stopped = |ctrl: &AppController| {
+        assert!(!ctrl.visit_waits() && matches!(ctrl.host_link(), HostLink::Error(_)));
+        assert!(ctrl.lifecycle.reconnect_delay(true, false).is_none());
+        let panel = ctrl.session_panel().unwrap();
+        assert!(text(&panel).starts_with(in_use), "{panel:?}");
+    };
+    app.act(|ctrl, _| stopped(ctrl));
+
+    // It does not return by itself when the other device leaves.
+    owner.client.disconnect();
+    rt.block_on(host.free());
+    for _ in 0..60 {
+        app.pass(Duration::from_secs(5));
+        app.act(|ctrl, _| stopped(ctrl));
+    }
+    assert!(rt.block_on(async { host.rt.active_session_client_id.lock().await.is_none() }));
+    app.act(|ctrl, _| ctrl.retry_host_connection());
+    app.connected();
 }
 
 #[test]

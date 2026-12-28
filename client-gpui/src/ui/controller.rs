@@ -343,6 +343,7 @@ pub struct AppController {
 
     // Reconnect timer tracking
     last_disconnect_at: Option<Instant>,
+    retry_clock: visits::RetryClock,
     manual_disconnect: bool,
 
     // Last applied native states to avoid redundant FFI calls
@@ -718,6 +719,7 @@ impl AppController {
             arrival: None,
             notices: Vec::new(),
             last_disconnect_at: None,
+            retry_clock: Default::default(),
             manual_disconnect: false,
             last_cursor_hidden: false,
             last_key_capture: (false, true),
@@ -1954,7 +1956,7 @@ impl AppController {
         let restarting = self.host_update.restarting(self.session_host_id());
         if !self.manual_disconnect
             && let Some(seconds) = self.lifecycle.reconnect_delay(self.auto_reconnect, restarting)
-            && self.last_disconnect_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(seconds))
+            && self.last_disconnect_at.is_some_and(|t| self.retry_clock.since(t) >= Duration::from_secs(seconds))
         {
             self.last_disconnect_at = None;
             self.retry_desktop(false);
@@ -2755,7 +2757,7 @@ impl AppController {
                 self.pending_follow_virtual_id = None;
                 self.vd_auto_apply_done = false;
                 self.record_active_session_history();
-                self.last_disconnect_at = Some(Instant::now());
+                self.last_disconnect_at = Some(self.retry_clock.now());
                 let is_manual = self.manual_disconnect;
                 self.host_supports_video_stream = false;
                 self.host_supports_audio_stream = false;
@@ -2987,6 +2989,9 @@ impl AppController {
         self.host_gamepad = false;
         self.manual_disconnect = false;
         self.lifecycle.begin_dial(explicit);
+        if explicit {
+            self.forget_wait(&record.host_id);
+        }
         self.session_toast = None;
         self.last_connect_error = None;
         self.lifecycle.active_host_id = Some(record.host_id.clone());

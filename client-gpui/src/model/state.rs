@@ -290,6 +290,8 @@ pub struct SessionLifecycle {
     pub active_host_id: Option<String>,
     pub desired_control_state: ControlState,
     pub(crate) automatic_attempts: usize,
+    /// The Host may not know yet that the last connection is gone.
+    pub(crate) wait_for_host: bool,
 }
 
 impl Default for SessionLifecycle {
@@ -306,6 +308,7 @@ impl SessionLifecycle {
             active_host_id: None,
             desired_control_state: ControlState::ViewOnly,
             automatic_attempts: 0,
+            wait_for_host: false,
         }
     }
 
@@ -497,6 +500,7 @@ impl SessionLifecycle {
     const REFUSED: usize = usize::MAX;
 
     pub(crate) fn begin_dial(&mut self, explicit: bool) {
+        self.wait_for_host = false;
         self.automatic_attempts = if explicit { 0 } else { self.automatic_attempts.saturating_add(1) };
     }
 
@@ -505,7 +509,17 @@ impl SessionLifecycle {
         self.automatic_attempts == 0
     }
 
+    /// The next automatic dial comes after a second. Later ones start again
+    /// with the first of the usual delays.
+    pub(crate) fn wait_for_host(&mut self) {
+        self.wait_for_host = true;
+        self.automatic_attempts = 0;
+    }
+
     pub(crate) fn retry_delay(&self) -> Option<u64> {
+        if self.wait_for_host {
+            return Some(1);
+        }
         Self::RETRY_SECONDS.get(self.automatic_attempts).copied()
     }
 
