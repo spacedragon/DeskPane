@@ -77,9 +77,13 @@ const attempt = (page, host, action, options) => undisturbed({
 
 /** Ends with W down on the Host. */
 async function holdW(page, host) {
-  const log = await attempt(page, host, async () => {
+  const log = await attempt(page, host, async (seen) => {
     await page.keyboard.up('KeyW');
     await page.keyboard.down('KeyW');
+    // A relay pong can overtake a press on the independent SCTP stream.
+    if (await page.evaluate(() => window.dc?.readyState === 'open')) {
+      await until('the Host receives the press', async () => (await seen()).includes('KeyW, pressed: true'));
+    }
   });
   assert.ok(down(log, 'KeyW'), log);
 }

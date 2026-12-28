@@ -173,9 +173,9 @@ export async function until(what, check, limit = 8000) {
 }
 
 /**
- * Lets a test wait until the Host has handled everything that the page sent so
- * far. Messages keep their order, and the Host answers a ping only after the
- * input before it. Call this before the page connects.
+ * Wait for preceding messages on the relay stream only. A DataChannel has
+ * independent ordering, so check its inputs at the Host separately.
+ * Call this before the page connects.
  */
 export const acknowledge = (page) => page.evaluate(async () => {
   const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
