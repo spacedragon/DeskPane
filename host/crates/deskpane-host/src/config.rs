@@ -20,6 +20,8 @@ pub enum ConfigError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedClient {
+    #[serde(default)]
+    pub kind: deskpane_protocol::code::Kind,
     pub client_id: String,
     pub client_name: String,
     pub auth_token: String,
@@ -91,11 +93,20 @@ impl HostState {
     /// main switch stays as the user left it, and each client keeps its own
     /// choice about the clipboard.
     fn trust_pairings(&mut self) {
+        for client in &mut self.paired_clients {
+            if client.kind == deskpane_protocol::code::Kind::Browser {
+                client.clipboard_enabled = false;
+                client.terminal_enabled = false;
+                client.file_transfer_enabled = false;
+                client.gamepad_enabled = false;
+            }
+        }
         if std::mem::replace(&mut self.pairing_is_trust, true) {
             return;
         }
         self.clipboard_blocked = false;
         for client in &mut self.paired_clients {
+            if client.kind == deskpane_protocol::code::Kind::Browser { continue; }
             client.terminal_enabled = true;
             client.file_transfer_enabled = true;
             client.gamepad_enabled = true;

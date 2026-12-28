@@ -1,0 +1,593 @@
+//! The QUIC code stream has its own small frame limit and no control messages.
+use crate::{
+    config::{now_unix_secs, PairedClient},
+    directory::now,
+    pairing::PairingCodes,
+    policy::{Credential, Withdrawal},
+    session::HostRuntime,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64, Engine};
+use deskpane_code::{Connection, Purpose, Request};
+use deskpane_host_core::{Error, Id, Key, Outcome, Start, Token};
+use deskpane_iroh::{EndpointId, PREFIX};
+use deskpane_protocol::code::{Bytes, Kind, Message, Reason, MAX_PAYLOAD};
+use std::{sync::Arc, time::Duration};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
+
+pub const ALPN: &[u8] = b"deskpane/code/1";
+
+pub fn key(id: &str) -> Key {
+    use sha2::{Digest, Sha256};
+    id.strip_prefix(PREFIX)
+        .and_then(|s| s.parse::<EndpointId>().ok())
+        .map(|k| *k.as_bytes())
+        .unwrap_or_else(|| Sha256::digest(id.as_bytes()).into())
+}
+
+impl PairingCodes {
+    pub fn stop(&self, id: Option<Id>) {
+        if let Some((_, stop, _)) = self.live.as_ref().filter(|(live, ..)| Some(*live) == id) {
+            stop.send_replace(());
+        }
+    }
+    pub fn change(&mut self, key: Key, paired: bool) -> bool {
+        match self.host.pairing_changed(key, paired) {
+            Ok(id) => {
+                self.stop(id);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+async fn read(stream: &mut (impl AsyncRead + Unpin)) -> Result<Message, Reason> {
+    let n = stream.read_u32().await.map_err(|_| Reason::Refused)? as usize;
+    if !(1..=MAX_PAYLOAD).contains(&n) {
+        return Err(Reason::Refused);
+    }
+    let mut buf = Zeroizing::new(vec![0; 4 + n]);
+    buf[..4].copy_from_slice(&(n as u32).to_be_bytes());
+    stream
+        .read_exact(&mut buf[4..])
+        .await
+        .map_err(|_| Reason::Refused)?;
+    Message::decode(&buf).map_err(|_| Reason::Refused)
+}
+async fn write(stream: &mut (impl AsyncWrite + Unpin), msg: Message) -> Result<(), Reason> {
+    let bytes = msg.frame().map_err(|_| Reason::Refused)?;
+    stream.write_all(&bytes).await.map_err(|_| Reason::Refused)
+}
+fn reason(e: Error) -> Reason {
+    match e {
+        Error::Used => Reason::CodeUsed,
+        Error::RetryUnknown => Reason::RetryUnknown,
+        Error::Busy | Error::Full => Reason::Busy,
+        _ => Reason::Refused,
+    }
+}
+pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    rt: Arc<HostRuntime>,
+    conn: &deskpane_iroh::Connection,
+) {
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        let result = exchange(s, rt, conn)
+            .await
+            .unwrap_or_else(|reason| Message::CodeError { reason });
+        let _ = write(s, result).await;
+    })
+    .await;
+}
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    rt: Arc<HostRuntime>,
+    conn: &deskpane_iroh::Connection,
+) -> Result<Message, Reason> {
+    let host = rt
+        .pairing_codes
+        .lock()
+        .unwrap()
+        .endpoint
+        .ok_or(Reason::Refused)?
+        .0;
+    let peer = conn.remote_id();
+    let mut exporter = Bytes([0; 32]);
+    conn.export_keying_material(&mut exporter.0, deskpane_code::EXPORTER_LABEL, b"")
+        .map_err(|_| Reason::Refused)?;
+    let request = Request::parse(Connection::new(host, peer, exporter), read(s).await?)
+        .map_err(|_| Reason::Refused)?;
+    let x = loop {
+        let outside = deskpane_iroh::approval::verified(conn).is_none_or(|a| !a.is_ipv4());
+        let start = Start::from_request(&request, outside).map_err(reason)?;
+        let result = {
+            let mut codes = rt.pairing_codes.lock().unwrap();
+            let number = codes.number;
+            codes.host.begin(now(), start, number)
+        };
+        match result {
+            Err(Error::WaitForSave) => tokio::time::sleep(Duration::from_millis(25)).await,
+            other => break other.map_err(reason)?,
+        }
+    };
+    let (proof, reply) = if request.retry_key().is_some() {
+        request.answer_retry(x.retry_credential())?
+    } else {
+        request
+            .answer(x.credential())
+            .map_err(|_| Reason::Refused)?
+    };
+    write(s, reply).await?;
+    let admission = proof.verify(read(s).await?).ok();
+    let mut outcome = None;
+    let mut first = Some((x, admission));
+    loop {
+        let next = {
+            let mut state = rt.state.lock().await;
+            let room = !rt.slots_reserved(&state, "");
+            let mut codes = rt.pairing_codes.lock().unwrap();
+            if !state.control_enabled
+                || codes.writing == Some(*peer.as_bytes())
+                || state.temporary.iter().any(|c| {
+                    key(&c.client_id) == *peer.as_bytes() && !codes.guests.contains(peer.as_bytes())
+                })
+            {
+                return Err(Reason::Refused);
+            }
+            let next = match outcome.take() {
+                Some(v) => codes.host.admit(now(), v, room),
+                None => {
+                    let (x, a) = first.take().unwrap();
+                    codes.host.finish(now(), x, a, room)
+                }
+            }
+            .map_err(reason)?;
+            if let Outcome::Granted {
+                purpose: Purpose::Temporary,
+                token,
+            } = &next
+            {
+                let guest = codes.host.guest(*peer.as_bytes()).ok_or(Reason::Refused)?;
+                let id = deskpane_iroh::device_id(peer);
+                if !state.temporary.iter().any(|c| c.client_id == id) {
+                    state
+                        .temporary
+                        .push(client(id, guest.name.clone(), token, Kind::Browser));
+                }
+                codes.guests.insert(*peer.as_bytes());
+            }
+            next
+        };
+        let token = match next {
+            Outcome::Wait(v) => {
+                outcome = Some(v);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+            Outcome::Granted { token, .. } => token,
+            Outcome::Save {
+                guard,
+                kind,
+                device,
+                name,
+            } => {
+                let id = deskpane_iroh::device_id(
+                    EndpointId::from_bytes(&device).map_err(|_| Reason::Refused)?,
+                );
+                let token = Token(Zeroizing::new(rand::random()));
+                let client = client(id.clone(), name, &token, kind);
+                let grant = rt.saves.register(
+                    Withdrawal::Pairing(Credential {
+                        client_id: id,
+                        auth_token: client.auth_token.clone(),
+                    }),
+                    None,
+                );
+                let host = rt.clone();
+                let saved = token.clone();
+                tokio::spawn(async move {
+                    let mut pending = Some((guard, saved));
+                    let result = host.pair_inner(client, None, grant, &mut pending).await;
+                    if let Some((guard, _)) = pending {
+                        let _ = host
+                            .pairing_codes
+                            .lock()
+                            .unwrap()
+                            .host
+                            .saved(now(), guard, None);
+                    }
+                    matches!(result, Ok(crate::policy::PairOutcome::Saved))
+                })
+                .await
+                .ok()
+                .filter(|ok| *ok)
+                .ok_or(Reason::Refused)?;
+                token
+            }
+            Outcome::Withdraw { .. } => return Err(Reason::Refused),
+        };
+        let state = rt.state.lock().await;
+        return Ok(Message::CodeResult {
+            host_id: state.host_id.clone(),
+            host_name: deskpane_protocol::code::clean_name(&state.host_name),
+            token: deskpane_protocol::code::Token(BASE64.encode(&*token.0)),
+        });
+    }
+}
+fn client(client_id: String, client_name: String, token: &Token, kind: Kind) -> PairedClient {
+    let app = kind == Kind::App;
+    PairedClient {
+        kind,
+        client_id,
+        client_name,
+        auth_token: BASE64.encode(&*token.0),
+        clipboard_enabled: false,
+        gamepad_enabled: app,
+        terminal_enabled: app,
+        file_transfer_enabled: app,
+        gamepad_revision: 0,
+        paired_at_unix: now_unix_secs(),
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Intent {
+    automatic: bool,
+    take_over: bool,
+    pub capabilities: Features,
+}
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Features {
+    pub guest_takeover: bool,
+}
+
+pub async fn write_json(
+    s: &mut (impl AsyncWrite + Unpin),
+    value: serde_json::Value,
+) -> std::io::Result<()> {
+    let data = serde_json::to_vec(&value)?;
+    s.write_u32(data.len() as u32).await?;
+    s.write_all(&data).await
+}
+
+// Keep optional Hello extensions local to the host until the clients adopt them.
+pub async fn initial<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    rt: &HostRuntime,
+    ip: Option<std::net::IpAddr>,
+) -> Result<Option<(deskpane_protocol::WireMessage, Intent)>, deskpane_protocol::FrameError> {
+    use deskpane_protocol::{FrameError, MAX_FRAME_BYTES};
+    use serde_json::json;
+    let n = match s.read_u32().await {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        r => r? as usize,
+    };
+    if n == 0 {
+        return Err(FrameError::EmptyFrame);
+    }
+    if n > MAX_FRAME_BYTES {
+        return Err(FrameError::PayloadTooLarge {
+            size: n,
+            max: MAX_FRAME_BYTES,
+        });
+    }
+    let mut data = Zeroizing::new(vec![0; n]);
+    s.read_exact(&mut data).await?;
+    let raw: serde_json::Value = serde_json::from_slice(&data)?;
+    if let Some(ip) =
+        ip.filter(|_| raw["version"] == 1 && raw["type"] == "locate" && raw["payload"] == json!({}))
+    {
+        let location = {
+            let state = rt.state.lock().await;
+            if !state.control_enabled {
+                return Ok(None);
+            }
+            let mut codes = rt.pairing_codes.lock().unwrap();
+            let at = std::time::Instant::now();
+            codes.locates.retain(|_, times| {
+                times.retain(|t| at.duration_since(*t) < Duration::from_secs(60));
+                !times.is_empty()
+            });
+            if codes.locates.len() >= 1024 && !codes.locates.contains_key(&ip) {
+                return Ok(None);
+            }
+            let times = codes.locates.entry(ip).or_default();
+            if times.len() >= 20 {
+                return Ok(None);
+            }
+            times.push_back(at);
+            let mut loc = json!({});
+            if let Some((id, port)) = codes.endpoint {
+                loc = json!({"key":id.to_string(),"port":port});
+                if let Ok(pass) = codes.host.issue_pass(now()) {
+                    loc["pass"] = json!(Bytes(pass))
+                }
+            }
+            loc
+        };
+        write_json(s, json!({"version":1,"type":"location","payload":location})).await?;
+        return Ok(None);
+    }
+    let msg: deskpane_protocol::WireMessage = serde_json::from_slice(&data)?;
+    msg.validate().map_err(FrameError::Validation)?;
+    let intent = if raw["type"] == "hello" {
+        serde_json::from_value(raw["payload"].clone())?
+    } else {
+        Intent::default()
+    };
+    Ok(Some((msg, intent)))
+}
+
+use deskpane_host_core::Open;
+use deskpane_protocol::Hello;
+use tokio::sync::watch;
+
+struct Reservation<'a>(&'a HostRuntime, Option<Id>);
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.1 {
+            let mut codes = self.0.pairing_codes.lock().unwrap();
+            codes.host.closed(now(), id);
+            if codes.reservation == Some(id) {
+                codes.reservation = None
+            }
+        }
+    }
+}
+
+pub enum Refusal {
+    Busy,
+    Guest(String),
+    Taken,
+    Denied,
+}
+pub async fn acquire(
+    rt: &HostRuntime,
+    hello: &Hello,
+    intent: &Intent,
+    stop: watch::Sender<()>,
+    s: &mut (impl AsyncRead + Unpin),
+) -> Result<Option<Id>, Refusal> {
+    let k = key(&hello.client_id);
+    let mut waiting = Reservation(rt, None);
+    loop {
+        {
+            let mut active = rt.active_session_client_id.lock().await;
+            let mut state = rt.state.lock().await;
+            if crate::session::paired(&mut state, hello).is_none() {
+                return Err(Refusal::Denied);
+            }
+            let temporary = state
+                .temporary
+                .iter()
+                .any(|c| c.client_id == hello.client_id);
+            let mut codes = rt.pairing_codes.lock().unwrap();
+            let visitor = codes.guests.contains(&k);
+            if temporary && !visitor {
+                // Legacy session keys use their own reconnect policy.
+                if active.is_some() || codes.host.guest_open() || codes.reservation.is_some() {
+                    return Err(Refusal::Busy);
+                }
+                *active = Some(hello.client_id.clone());
+                return Ok(None);
+            }
+            if !state.control_enabled {
+                return Err(Refusal::Denied);
+            }
+            if active.is_some() && codes.live.is_none() {
+                return Err(Refusal::Busy);
+            }
+            let action = if let Some(id) = waiting.1 {
+                if codes.host.accepts_input(id) {
+                    Some(Open::Live(id))
+                } else if codes.host.reservation_live(now(), id) {
+                    None
+                } else {
+                    return Err(Refusal::Busy);
+                }
+            } else if visitor {
+                let token: Key = BASE64
+                    .decode(&hello.auth_token)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or(Refusal::Denied)?;
+                Some(codes.host.open_guest(now(), k, &token, intent.automatic))
+            } else {
+                Some(codes.host.open_paired(
+                    now(),
+                    k,
+                    intent.automatic,
+                    intent.capabilities.guest_takeover && intent.take_over,
+                ))
+            };
+            match action {
+                Some(Open::Live(id)) => {
+                    waiting.1 = None;
+                    codes.reservation = None;
+                    if visitor {
+                        codes.active = None
+                    }
+                    *active = Some(hello.client_id.clone());
+                    codes.live = Some((id, stop, hello.client_id.clone()));
+                    return Ok(Some(id));
+                }
+                Some(Open::StopGuest { old, reservation }) => {
+                    waiting.1 = Some(reservation);
+                    codes.reservation = Some(reservation);
+                    codes.stop(Some(old));
+                }
+                Some(Open::GuestBusy) if intent.capabilities.guest_takeover => {
+                    let who = codes
+                        .live
+                        .as_ref()
+                        .and_then(|(_, _, client)| codes.host.guest(key(client)))
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default();
+                    return Err(Refusal::Guest(who));
+                }
+                Some(Open::TakenOver) => return Err(Refusal::Taken),
+                Some(Open::Denied) => return Err(Refusal::Denied),
+                Some(_) => return Err(Refusal::Busy),
+                None => {}
+            }
+        }
+        tokio::select! {
+            _=s.read_u8()=>return Err(Refusal::Denied),
+            _=tokio::time::sleep(Duration::from_millis(10))=>{}
+        }
+    }
+}
+
+impl HostRuntime {
+    pub async fn create_code(&self, purpose: Purpose, audio: bool) -> Option<Zeroizing<String>> {
+        let state = self.state.lock().await;
+        if !state.control_enabled || self.service_gate.as_ref().is_some_and(|g| !*g.borrow()) {
+            return None;
+        }
+        let mut codes = self.pairing_codes.lock().unwrap();
+        codes.endpoint?;
+        let (id, code) = codes.host.create(now(), purpose, audio).ok()?;
+        let display = code.grouped();
+        codes.active = None;
+        codes.current = Some(id);
+        codes.created = true;
+        Some(display)
+    }
+    pub async fn revoke_code(&self) -> deskpane_host_core::Revocation {
+        let mut state = self.state.lock().await;
+        let mut next = state.clone();
+        let result = {
+            let mut codes = self.pairing_codes.lock().unwrap();
+            codes.active = None;
+            let Some(id) = codes.current else {
+                return deskpane_host_core::Revocation::Done;
+            };
+            let (status, stop) = codes.host.revoke(id);
+            codes.stop(stop);
+            next.temporary.retain(|c| {
+                !codes.guests.contains(&key(&c.client_id))
+                    || codes.host.guest(key(&c.client_id)).is_some()
+            });
+            status
+        };
+        self.adopt(&mut state, next);
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sleep_ms() -> u64 {
+    fn ms(clock: libc::clockid_t) -> u64 {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // Both clocks are monotonic. Only BOOTTIME includes suspend.
+        unsafe { libc::clock_gettime(clock, &mut t) };
+        t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
+    }
+    ms(libc::CLOCK_BOOTTIME).saturating_sub(ms(libc::CLOCK_MONOTONIC))
+}
+#[cfg(windows)]
+fn sleep_ms() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+        fn QueryUnbiasedInterruptTime(time: *mut u64) -> i32;
+    }
+    let mut active = 0;
+    unsafe {
+        if QueryUnbiasedInterruptTime(&mut active) == 0 {
+            return 0;
+        }
+        GetTickCount64().saturating_sub(active / 10000)
+    }
+}
+#[cfg(target_os = "macos")]
+fn sleep_ms() -> u64 {
+    extern "C" {
+        fn mach_continuous_time() -> u64;
+        fn mach_absolute_time() -> u64;
+        fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+    }
+    let mut info = [0, 1];
+    unsafe {
+        mach_timebase_info(&mut info);
+        mach_continuous_time()
+            .saturating_sub(mach_absolute_time())
+            .saturating_mul(info[0] as u64)
+            / info[1] as u64
+            / 1_000_000
+    }
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn sleep_ms() -> u64 {
+    0
+}
+
+pub async fn maintain(rt: Arc<HostRuntime>) {
+    let mut last = now();
+    let mut slept = sleep_ms();
+    let mut cleanup = None;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut state = rt.state.lock().await;
+        let mut next = state.clone();
+        let mut checks = vec![];
+        {
+            let mut codes = rt.pairing_codes.lock().unwrap();
+            let current = sleep_ms();
+            let time = now();
+            if current.saturating_sub(slept) > 100 {
+                let stop = codes.host.resumed(last, time);
+                codes.stop(stop);
+            }
+            last = time;
+            slept = current;
+            codes.host.tick(time);
+            while let Some(check) = codes.host.take_disk_check() {
+                codes.stop(check.stop);
+                if let Ok(id) = EndpointId::from_bytes(&check.key) {
+                    checks.push(deskpane_iroh::device_id(id));
+                }
+            }
+            next.temporary.retain(|c| {
+                !codes.guests.contains(&key(&c.client_id))
+                    || codes.host.guest(key(&c.client_id)).is_some()
+            });
+            if codes
+                .live
+                .as_ref()
+                .is_some_and(|(id, ..)| !codes.host.accepts_input(*id))
+            {
+                if time
+                    .mono_ms
+                    .saturating_sub(*cleanup.get_or_insert(time.mono_ms))
+                    > 15000
+                {
+                    tracing::warn!(
+                        "Desktop cleanup is stalled. Restart the host if it does not finish."
+                    );
+                    cleanup = Some(time.mono_ms);
+                }
+            } else {
+                cleanup = None
+            }
+        }
+        if state.temporary.len() != next.temporary.len() {
+            rt.adopt(&mut state, next)
+        }
+        drop(state);
+        for id in checks {
+            let runtime = rt.clone();
+            tokio::spawn(async move {
+                while runtime.revoke_client(&id).await.is_err() {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+        }
+    }
+}

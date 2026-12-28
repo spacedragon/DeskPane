@@ -125,6 +125,7 @@ fn fixture(id: &str) -> (tempfile::TempDir, HostRuntime) {
     let store = HostStore::new(dir.path()).unwrap();
     let mut state = store.load_state().unwrap();
     state.paired_clients.push(PairedClient {
+        kind: Default::default(),
         client_id: id.into(),
         client_name: "fixture".into(),
         paired_at_unix: 1,
@@ -1244,6 +1245,7 @@ async fn system_sharing_turns() {
     let ids: Vec<String> = clients.iter().map(|c| device_id(c.id())).collect();
     let (_dir, mut rt) = fixture(&ids[0]);
     rt.state.get_mut().paired_clients.push(PairedClient {
+        kind: Default::default(),
         client_id: ids[1].clone(),
         client_name: "second".into(),
         paired_at_unix: 2,
@@ -1362,6 +1364,7 @@ async fn isolated_kde_consent() {
     if first {
         let (_dir, mut rt) = fixture(id1);
         rt.state.get_mut().paired_clients.push(PairedClient {
+            kind: Default::default(),
             client_id: id2.into(),
             client_name: "second".into(),
             paired_at_unix: 2,

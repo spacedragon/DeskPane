@@ -22,6 +22,12 @@ pub const CODE_TTL: Duration = Duration::from_secs(300);
 #[derive(Default)]
 pub(crate) struct PairingCodes {
     pub host: deskpane_host_core::Host,
+    pub locates: std::collections::HashMap<std::net::IpAddr, VecDeque<Instant>>,
+    pub endpoint: Option<(deskpane_iroh::EndpointId, u16)>,
+    pub writing: Option<[u8;32]>,
+    pub reservation: Option<deskpane_host_core::Id>,
+    pub live: Option<(deskpane_host_core::Id, tokio::sync::watch::Sender<()>, String)>,
+    pub guests: std::collections::HashSet<[u8;32]>,
     pub number: Option<deskpane_code::Number>,
     pub created: bool,
     pub current: Option<deskpane_host_core::Id>,

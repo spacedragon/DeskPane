@@ -497,7 +497,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                 if on_demand {
                     println!("Desktop on demand: stop-share | forget-share");
                 }
-                println!("Commands: status | ticket | pair | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                println!("Commands: status | ticket | pair | code temporary [audio] | code long-term | code-revoke | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
             }
 
             let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
@@ -545,6 +545,22 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             Err(e) => println!("Error: {e}"),
                                         }
                                     }
+                                    "code" if matches!(parts.get(1),Some(&"temporary" | &"long-term")) => {
+                                        use deskpane_code::Purpose;
+                                        let purpose = if parts[1]=="temporary"{Purpose::Temporary}else{Purpose::LongTerm};
+                                        match runtime.create_code(purpose,parts.get(2)==Some(&"audio")).await {
+                                            Some(code) => println!("Code {} (10 minutes)",code.as_str()),
+                                            None => println!("Cannot create that code now."),
+                                        }
+                                    }
+                                    "code-revoke" => {
+                                        use deskpane_host_core::Revocation;
+                                        match runtime.revoke_code().await {
+                                            Revocation::Done=>println!("Code revoked."),
+                                            Revocation::Pending|Revocation::CheckDisk=>println!("Withdrawal pending. Check devices after the save."),
+                                        }
+                                    }
+                                    "guest-end" if parts.len()==2 => runtime.end_session(Some(parts[1])).await,
                                     "number" => {
                                         let codes = runtime.pairing_codes.lock().unwrap();
                                         println!("{}", codes.number.as_ref().map_or("Number unavailable.", |n| n.digits()));
@@ -628,9 +644,13 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             Err(e) => println!("Failed to save control policy: {e}"),
                                         }
                                     }
-                                    "devices" => {
+                                    "devices" | "guests" => {
                                         let st = runtime.state.lock().await;
-                                        println!("{}", serde_json::to_string_pretty(&st.paired_clients)?);
+                                        let list = if parts[0]=="devices" {&st.paired_clients} else {&st.temporary};
+                                        let public: Vec<_> = list.iter().map(|c|serde_json::json!({
+                                            "client_id":c.client_id,"client_name":c.client_name,"kind":c.kind
+                                        })).collect();
+                                        println!("{}", serde_json::to_string_pretty(&public)?);
                                     }
                                     "revoke" if parts.len() >= 2 => {
                                         let Some(id) = revoke_id(&line) else {
@@ -652,7 +672,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         println!("{}", retired_grant(access, parts[2]).unwrap_or_else(|e| format!("Error: {e}")));
                                     }
                                     _ => {
-                                        println!("Unknown command. Use: status | ticket | pair | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                                        println!("Unknown command. Use: status | ticket | pair | code temporary [audio] | code long-term | code-revoke | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
                                     }
                                 }
                             }

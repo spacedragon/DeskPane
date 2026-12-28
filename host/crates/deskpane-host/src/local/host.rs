@@ -917,6 +917,7 @@ mod tests {
         state.control_enabled = false;
         state.paired_clients = vec![
             crate::config::PairedClient {
+                kind: Default::default(),
                 client_id: "mac-a".into(),
                 client_name: "Mac A".into(),
                 auth_token: "tok-a".into(),
@@ -928,6 +929,7 @@ mod tests {
                 paired_at_unix: 1,
             },
             crate::config::PairedClient {
+                kind: Default::default(),
                 client_id: "mac-b".into(),
                 client_name: "Mac B".into(),
                 auth_token: "tok-b".into(),
@@ -964,6 +966,7 @@ mod tests {
         state.paired_clients = std::iter::once(legacy.to_owned())
             .chain((1..=33).map(|n| format!("client-{n}")))
             .map(|client_id| crate::config::PairedClient {
+                kind: Default::default(),
                 client_id,
                 client_name: "Visitor".into(),
                 auth_token: "token".into(),

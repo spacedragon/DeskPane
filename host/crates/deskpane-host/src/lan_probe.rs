@@ -88,6 +88,7 @@ async fn sender(conn: Connection) {
         ..Default::default()
     };
     state.paired_clients.push(PairedClient {
+        kind: Default::default(),
         client_id: device_id(conn.remote_id()),
         client_name: "test".into(),
         auth_token: "synthetic".into(),

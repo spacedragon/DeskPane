@@ -31,6 +31,7 @@ async fn session_on(
     relay.requested(true);
     let mut state = HostState::default();
     state.paired_clients.push(PairedClient {
+        kind: Default::default(),
         client_id: "peer".into(), client_name: "peer".into(), auth_token: "token".into(),
         clipboard_enabled: true, gamepad_enabled: false, gamepad_revision: 0,
         terminal_enabled: false, file_transfer_enabled: false, paired_at_unix: 1,

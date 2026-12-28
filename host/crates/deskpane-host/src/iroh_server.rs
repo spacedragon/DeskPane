@@ -93,6 +93,7 @@ async fn bind_endpoint(
     approvals: bool,
 ) -> std::io::Result<Endpoint> {
     let mut alpns = vec![ALPN_V2.to_vec(), ALPN.to_vec()];
+    alpns.push(crate::short_id::ALPN.to_vec());
     if approvals {
         alpns.push(deskpane_iroh::approval::ALPN.to_vec());
     }
@@ -136,6 +137,8 @@ pub struct IrohServer {
     mdns: bool,
     _publisher: Option<deskpane_iroh::LanPublisher>,
     listener: tokio::task::JoinHandle<()>,
+    maintenance: tokio::task::JoinHandle<()>,
+    runtime: Arc<HostRuntime>,
     directory: Option<crate::directory::Directory>,
     configured_port: Option<u16>,
 }
@@ -210,6 +213,7 @@ impl IrohServer {
             Err(err) => return Err(err.to_string()),
         };
         let bound_sockets = endpoint.bound_sockets();
+        runtime.pairing_codes.lock().unwrap().endpoint = bound_sockets.iter().find(|a| a.is_ipv4()).or(bound_sockets.first()).map(|a| (endpoint.id(), a.port()));
         tracing::info!(
             requested_port = target_port,
             ?bound_sockets,
@@ -235,6 +239,8 @@ impl IrohServer {
         let directory = use_relay.then(|| crate::directory::Directory::start(
             runtime.clone(), endpoint.clone(), secret, config.directory_url,
         )).flatten();
+        let owner = runtime.clone();
+        let maintenance = tokio::spawn(crate::short_id::maintain(runtime.clone()));
         let acceptor = endpoint.clone();
         let listener = tokio::spawn(async move {
             while let Some(incoming) = acceptor.accept().await {
@@ -274,6 +280,8 @@ impl IrohServer {
             mdns: advertising || publisher.is_some(),
             _publisher: publisher,
             listener,
+            maintenance,
+            runtime: owner,
             directory,
             configured_port: config.bind_port,
         })
@@ -334,6 +342,8 @@ impl IrohServer {
 impl Drop for IrohServer {
     fn drop(&mut self) {
         self.listener.abort();
+        self.maintenance.abort();
+        self.runtime.pairing_codes.lock().unwrap().endpoint = None;
     }
 }
 
