@@ -238,6 +238,33 @@ async fn closing_the_peer_before_commit_preserves_the_pairing() {
 }
 
 #[tokio::test]
+async fn disconnect_after_commit_restores_the_previous_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = managed(dir.path());
+    let rt = &host.runtime;
+    let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+    assert!(submit(&host, "visitor", &code).await);
+    let before = rt.store.read_state().unwrap().paired_clients;
+    let (mut client, server) = pairing_stream(&host).await;
+    let (tx, committed) = tokio::sync::oneshot::channel();
+    *rt.saves.committed.lock().unwrap() = Some(tx);
+    let pair = crate::session::handle_peer(server, rt.clone(), None, None);
+    tokio::pin!(pair);
+    let resume = tokio::select! {
+        _ = &mut pair => panic!("ended before commit"),
+        resume = committed => resume.unwrap(),
+    };
+    assert!(rt.store.read_state().unwrap().paired_clients != before);
+    host.apply(Request::Disconnect {}).await.unwrap();
+    resume.send(()).unwrap();
+    pair.await;
+    assert!(deskpane_protocol::read_message(&mut client).await.unwrap().is_none());
+    rt.drain_saves().await.unwrap();
+    assert_eq!(rt.store.read_state().unwrap().paired_clients, before);
+    assert_eq!(rt.state.lock().await.paired_clients, before);
+}
+
+#[tokio::test]
 async fn a_committed_pairing_is_published_if_the_request_ends() {
     let dir = tempfile::tempdir().unwrap();
     let host = managed(dir.path());

@@ -230,6 +230,30 @@ fn void_during_save() {
         }
     }
 }
+/// The earlier pairing stays as it was, with its retry.
+#[test]
+fn void_during_save_keeps_an_earlier_pairing() {
+    for access_off in [false, true] {
+        let mut h = Host::default();
+        let first = pair(&mut h, 1, 0);
+        let _token = grant(h.saved(t(0), first, Some(Token::default())));
+        let again = pair(&mut h, 2, 0);
+        if access_off {
+            h.set_access(false);
+            h.set_access(true);
+        } else {
+            h.revoke(h.current.as_ref().unwrap().record.id);
+        }
+        assert!(matches!(
+            h.saved(t(0), again, Some(Token::default())),
+            Ok(Outcome::Withdraw { stop: None, .. })
+        ));
+        assert!(h.is_paired([9; 32]));
+        let x = h.begin(t(0), retry(1, 9), None).unwrap();
+        let _token = grant(h.resolve(t(0), x, proof(9), true));
+        assert!(h.begin(t(0), retry(2, 9), None).is_err());
+    }
+}
 #[test]
 fn retry_binds_both_keys_and_attempt_until_superseded() {
     let mut h = Host::default();

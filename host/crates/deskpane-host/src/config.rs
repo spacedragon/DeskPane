@@ -177,6 +177,10 @@ impl std::ops::Deref for FileLock {
     }
 }
 
+/// Only for the state file, see `remove_leftovers`.
+const TEMP_PREFIX: &str = ".host_state.";
+const TEMP_SUFFIX: &str = ".tmp";
+
 /// A flushed state that nobody can see yet. Dropping it leaves the saved state
 /// as it was. The lock comes last, so that it also covers removing the file.
 pub(crate) struct Staged<T> {
@@ -311,12 +315,31 @@ impl HostStore {
     /// Creates the state on first use.
     pub fn load_state(&self) -> Result<HostState, ConfigError> {
         let _lock = self.lock_state()?;
+        self.remove_leftovers();
         if let Some(state) = self.read_optional()? {
             return Ok(state);
         }
         let state = HostState::default();
         self.write_state(&state)?;
         Ok(state)
+    }
+
+    /// A process killed while saving leaves its temporary file. The caller holds
+    /// the state lock, so nobody is writing one now. Other components and earlier
+    /// versions use other names, and theirs are left alone.
+    fn remove_leftovers(&self) {
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let ours = name.to_str()
+                .and_then(|n| n.strip_prefix(TEMP_PREFIX)?.strip_suffix(TEMP_SUFFIX))
+                .is_some_and(|n| n.len() == 6 && n.bytes().all(|b| b.is_ascii_alphanumeric()));
+            // Does not follow links.
+            if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+                if let Err(e) = fs::remove_file(entry.path()) {
+                    tracing::warn!("cannot remove an unfinished save: {e}");
+                }
+            }
+        }
     }
 
     /// Save an explicit off choice even if the listener has not started yet.
@@ -429,7 +452,9 @@ impl HostStore {
             return Err(std::io::Error::other("injected state write failure").into());
         }
         let json = serde_json::to_string_pretty(state)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(TEMP_PREFIX).suffix(TEMP_SUFFIX).rand_bytes(6)
+            .tempfile_in(&self.dir)?;
         std::io::Write::write_all(&mut tmp, json.as_bytes())?;
         #[cfg(test)]
         let stall = self.stall.lock().unwrap().take();
@@ -550,6 +575,30 @@ mod tests {
         drop(lock);
         assert!(FileLock::try_new(open()).is_ok());
     }
+    #[test]
+    fn starting_removes_only_its_own_unfinished_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let state = store.load_state().unwrap();
+        // What a process killed during a save leaves.
+        let (_, left) = store.flush(&state).unwrap().keep().unwrap();
+        assert!(left.exists());
+        let others = [
+            ".tmpAbC123", ".host_state.tmp", ".host_state.abc.tmp", ".host_state.a-c123.tmp",
+            "x.host_state.AbC123.tmp", ".host_state.AbC123.tmp.bak", "host_state.json.tmp",
+        ];
+        for name in others {
+            fs::write(dir.path().join(name), "someone else's").unwrap();
+        }
+        let folder = dir.path().join(".host_state.folder.tmp");
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(store.load_state().unwrap().host_id, state.host_id);
+        assert!(!left.exists() && folder.is_dir());
+        for name in others {
+            assert!(dir.path().join(name).exists(), "{name}");
+        }
+    }
+
     /// As 0.2.3 read and wrote it.
     #[derive(Serialize, Deserialize)]
     struct EarlierState {

@@ -413,9 +413,7 @@ pub async fn acquire(
                 .iter()
                 .any(|c| c.client_id == hello.client_id);
             let mut codes = rt.codes();
-            if codes.checking.contains(&k)
-                || codes.removing.iter().any(|(_, id)| id == &hello.client_id)
-            {
+            if codes.checking.contains(&k) {
                 return Err(Refusal::Denied);
             }
             let visitor = codes.guests.contains(&k);

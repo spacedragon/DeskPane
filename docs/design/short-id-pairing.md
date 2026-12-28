@@ -366,7 +366,7 @@ The Host accepts `device` only for the long-term purpose.
 
 **Two attempts with the same device key.** The app uses one device key for all its pairings, so a second pairing with the same Host has the same key as the first. Only `attempt` tells them apart:
 
-- **The Host accepted the second one.** Its token replaces the first. In the same locked step the kept record of the first becomes superseded, and a retry of the first gets `retry_unknown`. It never returns a token that is no longer valid. If saving the second fails, the first and its record stay as they were.
+- **The Host accepted the second one.** Its token replaces the first. In the same locked step the kept record of the first becomes superseded, and a retry of the first gets `retry_unknown`. It never returns a token that is no longer valid. If saving the second fails, the first and its record stay as they were. The same applies if the second is stopped before the Host accepted it, even when it is already in the state file: the Host puts the first back, unless the device was removed or paired again in the meantime.
 - **The second `code_finish` never arrived.** A retry of the second gets `retry_unknown`, although the Host still keeps the first result. The client deletes only the second pending entry. The first pairing keeps working, and if its own result was lost too, it can still be retried with its own `attempt` and code.
 - Any other new pairing of the same device, for example by approval, and removing the device also end its kept records.
 - After a restart the app offers the newest pending entry of a Host first, and an earlier one only when the newer one is gone.

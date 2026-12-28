@@ -18,12 +18,40 @@ pub(crate) struct Saves {
     #[cfg(test)]
     pub(crate) lose_result: AtomicBool,
     #[cfg(test)]
-    pub(crate) redeemed: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
+    pub(crate) redeemed: Checkpoint,
+    /// After the rename of a pairing by code, before it is accepted.
+    #[cfg(test)]
+    pub(crate) committed: Checkpoint,
     // Pass ownership to the disk worker and back. Dropping a waiter must
     // not let more transactions pile up behind a stalled file operation.
     turn: Arc<tokio::sync::Mutex<()>>,
     grants: std::sync::Mutex<Vec<Weak<Grant>>>,
+    /// What to put back when the removal of a refused pairing is saved.
+    replaced: std::sync::Mutex<Vec<Replaced>>,
     pub(crate) disk: disk::Disk,
+}
+
+/// The state file can still name `by` after it was refused. Until that is
+/// undone, this is the only copy of the pairing it replaced.
+struct Replaced {
+    by: Credential,
+    /// Only the entries of this device.
+    old: HostState,
+}
+
+#[cfg(test)]
+pub(crate) type Checkpoint =
+    std::sync::Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>;
+
+/// Waits here if a test asked for it.
+#[cfg(test)]
+pub(crate) async fn pause_at(checkpoint: &Checkpoint) {
+    let reached = checkpoint.lock().unwrap().take();
+    if let Some(reached) = reached {
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        reached.send(resume).unwrap();
+        wait.await.unwrap();
+    }
 }
 
 pub(crate) type RouteCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -34,7 +62,6 @@ pub(crate) struct Nearby {
 }
 
 pub(crate) struct Handoff {
-    pub latest: HostState,
     /// Nothing is on disk before the session commits this. Dropped before
     /// `receipt`, because a rollback needs the lock in it.
     pub staged: Staged<()>,
@@ -80,6 +107,30 @@ impl Saves {
     pub(crate) fn send_if_valid<T>(&self, grant: &Grant, send: impl FnOnce() -> T) -> Option<T> {
         let _grants = self.grants.lock().unwrap();
         (!grant.revoked()).then(send)
+    }
+
+    /// Whether this credential belongs to a pairing that is being saved. Its
+    /// device can be back before the pairing is published.
+    pub(crate) fn pairing(&self, client_id: &str, auth_token: &str) -> bool {
+        self.grants.lock().unwrap().iter().filter_map(Weak::upgrade).any(|g| {
+            matches!(&g.permission, Withdrawal::Pairing(c) if !g.revoked() && c.client_id == client_id
+                && crate::pairing::constant_time_eq(c.auth_token.as_bytes(), auth_token.as_bytes()))
+        })
+    }
+
+    /// Like `Withdrawal::apply`. Taking back a refused pairing also restores
+    /// the one it replaced, but never over a newer one: that is not `by`.
+    fn take_back(&self, withdrawal: &Withdrawal, state: &mut HostState) -> bool {
+        let changed = withdrawal.apply(state);
+        if let Some(old) = self.replaced_by(withdrawal).filter(|_| changed) {
+            old.restore(state);
+        }
+        changed
+    }
+
+    fn replaced_by(&self, withdrawal: &Withdrawal) -> Option<HostState> {
+        let Withdrawal::Pairing(by) = withdrawal else { return None };
+        self.replaced.lock().unwrap().iter().find(|r| r.by == *by).map(|r| r.old.clone())
     }
 
     pub(crate) fn invalidate(&self, withdrawal: &Withdrawal) {
@@ -162,6 +213,22 @@ impl Credential {
 }
 
 impl HostState {
+    /// The saved pairing of one device with all its settings.
+    fn only(&self, id: &str) -> Self {
+        let mut state = self.clone();
+        state.paired_clients.retain(|c| c.client_id == id);
+        #[cfg(target_os = "linux")]
+        state.device_clipboard_revisions.retain(|k, _| k == id);
+        state
+    }
+
+    /// Puts back what `only` returned.
+    fn restore(self, state: &mut Self) {
+        state.paired_clients.extend(self.paired_clients);
+        #[cfg(target_os = "linux")]
+        state.device_clipboard_revisions.extend(self.device_clipboard_revisions);
+    }
+
     pub(crate) fn device_clipboard_revision(&self, _id: &str) -> u64 {
         #[cfg(target_os = "linux")]
         return self
@@ -288,7 +355,7 @@ impl HostRuntime {
         self.publish_locked(&mut current, latest, completed);
     }
 
-    pub(crate) fn publish_locked(
+    fn publish_locked(
         &self,
         current: &mut HostState,
         mut latest: HostState,
@@ -302,7 +369,7 @@ impl HostRuntime {
                 pending.retain(|w| !Arc::ptr_eq(w, done));
             }
             for withdrawal in pending.iter() {
-                withdrawal.apply(&mut latest);
+                self.saves.take_back(withdrawal, &mut latest);
             }
         }
         self.adopt(current, latest);
@@ -343,6 +410,10 @@ impl HostRuntime {
                 self.codes().change(crate::short_id::key(&c.client_id), false);
             }
         }
+        // A replaced pairing must not come back with what is withdrawn now.
+        for r in self.saves.replaced.lock().unwrap().iter_mut() {
+            withdrawal.apply(&mut r.old);
+        }
         let withdrawal = Arc::new(withdrawal);
         {
             let mut pending = self.unsaved.lock().unwrap();
@@ -351,6 +422,38 @@ impl HostRuntime {
         }
         self.adopt(current, next);
         withdrawal
+    }
+
+    /// Takes back a pairing that may already be on disk. `old` is what it
+    /// replaced there. The rollback is saved by `persist`, like any withdrawal.
+    fn refuse(&self, current: &mut HostState, candidate: &Credential, old: Option<HostState>) -> Arc<Withdrawal> {
+        if let Some(mut old) = old {
+            // The user can have removed or restricted the device meanwhile.
+            for withdrawal in self.unsaved.lock().unwrap().iter() {
+                withdrawal.apply(&mut old);
+            }
+            self.saves.replaced.lock().unwrap().push(Replaced { by: candidate.clone(), old });
+        }
+        self.withdraw(current, Withdrawal::Pairing(candidate.clone()))
+    }
+
+    /// The consent belongs to a credential that is gone. Its scope no longer
+    /// matches, so a leftover is unusable and removed at the next start.
+    #[cfg(target_os = "linux")]
+    async fn forget_replaced_consent(
+        &self,
+        id: String,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+        pairing_lock: Option<crate::config::FileLock>,
+    ) {
+        let store = self.store.clone();
+        let result = self.saves.disk.run(move || {
+            let _held = (turn, pairing_lock);
+            store.forget_consent(&id)
+        }).await;
+        if let Err(e) = result.and_then(|r| r) {
+            tracing::warn!("outdated portal consent could not be removed: {e}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -381,6 +484,8 @@ impl HostRuntime {
         };
         let store = self.store.clone();
         let save = withdrawal.clone();
+        // What is withdrawn from here on waits for its own turn.
+        let old = self.saves.replaced_by(&withdrawal);
         #[cfg(target_os = "linux")]
         let locked = self.on_demand.is_some() || self.pairing_lock.is_some();
         let (_turn, latest) = self.saves.disk.run(move || {
@@ -390,7 +495,7 @@ impl HostRuntime {
                 Withdrawal::Pairing(_) if _held.is_none() => store.lock_pairings(locked)?,
                 _ => None,
             };
-            let (latest, _) = store.update_state(|st| save.apply(st).then_some(()))
+            let (latest, _) = store.update_state(|st| save.apply(st).then(|| old.map(|old| old.restore(st))))
                 .map_err(|e| e.to_string())?;
             #[cfg(target_os = "linux")]
             if let Withdrawal::Pairing(c) = &*save {
@@ -402,6 +507,7 @@ impl HostRuntime {
         }).await??;
         self.publish(latest, Some(&withdrawal)).await;
         if let Withdrawal::Pairing(c) = withdrawal.as_ref() {
+            self.saves.replaced.lock().unwrap().retain(|r| r.by != *c);
             self.codes().removing.retain(|(_, id)| id != &c.client_id);
         }
         Ok(())
@@ -506,8 +612,9 @@ impl HostRuntime {
     }
 
     /// Saves a new pairing. One that replaces a saved credential needs the same
-    /// lock as a revocation and removes the old portal consent first. If either
-    /// fails, the old pairing stays as it was and pairing can be repeated.
+    /// lock as a revocation, and removes the old portal consent once it is
+    /// accepted. Until then the old pairing stays valid on this Host, and it is
+    /// put back on disk if the new one is refused after the save.
     /// Nearby only adds new devices and needs the lock even for a first save.
     pub(crate) async fn pair(
         self: &Arc<Self>,
@@ -564,6 +671,7 @@ impl HostRuntime {
                 #[cfg(target_os = "linux")]
                 let lock = if route.is_some() { Ok(host.lock_pairings()?) } else { host.lock_pairings() };
                 let changed = std::cell::Cell::new(false);
+                let mut replaced = None;
                 let id = client.client_id.clone();
                 // A device whose revocation is not saved yet is no longer paired.
                 let revoked = host.unsaved_revocations(&id);
@@ -577,18 +685,19 @@ impl HostRuntime {
                     if !crate::local::valid_device_id(&id) || host.device_limit_reached(latest, &id) {
                         return None;
                     }
-                    if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
-                        if route.is_some() && !revoked.iter().any(|w| **w == old) {
-                            return None;
-                        }
+                    if Credential::of(latest, &id).is_some() {
                         #[cfg(target_os = "linux")]
-                        if let Err(e) = lock
-                            .as_ref()
-                            .map_or_else(|refused| Err(refused.clone()), |_| host.store.forget_consent(&id))
-                        {
-                            let _ = failure.set(e);
+                        if let Err(e) = &lock {
+                            let _ = failure.set(e.clone());
                             return None;
                         }
+                        for withdrawal in &revoked {
+                            host.saves.take_back(withdrawal, latest);
+                        }
+                        if route.is_some() && Credential::of(latest, &id).is_some() {
+                            return None;
+                        }
+                        replaced = Some(latest.only(&id));
                     }
                     if guarded {
                         let mut codes = host.codes();
@@ -627,7 +736,7 @@ impl HostRuntime {
                     }
                     staged => staged.map(Some).ok_or(failure),
                 };
-                Ok::<_, String>((turn, lock, latest, staged))
+                Ok::<_, String>((turn, lock, latest, staged, replaced))
             };
             (writing, write())
         }).await?;
@@ -637,7 +746,7 @@ impl HostRuntime {
             return Err("injected lost commit result".into());
         }
         *pending = returned;
-        let (turn, lock, latest, staged) = result?;
+        let (turn, lock, latest, staged, replaced) = result?;
         let staged = match staged {
             Ok(staged) => staged,
             Err(failure) => {
@@ -645,6 +754,14 @@ impl HostRuntime {
                 return Ok(failure);
             }
         };
+        #[cfg(test)]
+        pause_at(&self.saves.committed).await;
+        #[cfg(target_os = "linux")]
+        let outdated = replaced.is_some();
+        // Every way to stop this pairing takes the state lock. Decide and
+        // publish under it, so that a pairing by code is either accepted for
+        // good or leaves the one it replaced.
+        let mut current = self.state.lock().await;
         let accepted = {
             use deskpane_host_core::Outcome;
             let mut codes = self.codes();
@@ -663,44 +780,44 @@ impl HostRuntime {
                     _ => false,
                 }
             } else {
-                codes.change(key, true)
+                // The session checks a nearby one again before its last step.
+                // A requester that only left does not undo a committed code.
+                (nearby.is_some() || current.control_enabled && !generation.revoked())
+                    && codes.change(key, true)
             }
         };
         if !accepted {
             drop(staged);
-            let withdrawal = {
-                let mut state = self.state.lock().await;
-                self.withdraw(&mut state, generation.permission.clone())
-            };
+            let withdrawal = self.refuse(&mut current, candidate, replaced);
+            drop(current);
             self.persist_in_turn(withdrawal, turn, lock).await?;
             return Ok(PairOutcome::Failed);
         }
         if let (Some(lan), Some(staged)) = (nearby, staged) {
+            drop(current);
             // The session borrows the stream. Its cancellation drops the
             // receipt, leaving this task responsible for durable rollback.
             let (receipt, delivered) = tokio::sync::oneshot::channel();
-            let _ = lan.ready.send(Handoff { latest, staged, receipt });
+            let _ = lan.ready.send(Handoff { staged, receipt });
             let outcome = delivered.await.unwrap_or(PairOutcome::Undelivered);
+            current = self.state.lock().await;
             if !matches!(outcome, PairOutcome::Saved) {
-                let withdrawal = {
-                    let mut state = self.state.lock().await;
-                    self.withdraw(&mut state, generation.permission.clone())
-                };
+                let withdrawal = self.refuse(&mut current, candidate, replaced);
+                drop(current);
                 if let Err(e) = self.persist_in_turn(withdrawal, turn, lock).await {
                     tracing::error!("failed to persist pairing rollback: {e}");
                 }
                 self.retry_nearby(&candidate.client_id);
+                return Ok(outcome);
             }
-            return Ok(outcome);
         }
-        self.publish(latest, None).await;
-        let current = self.state.lock().await;
-        Ok(if generation.valid() && current.control_enabled
-            && current.paired_clients.iter().any(|c| candidate.matches(c)) {
-            PairOutcome::Saved
-        } else {
-            PairOutcome::Failed
-        })
+        self.publish_locked(&mut current, latest, None);
+        drop(current);
+        #[cfg(target_os = "linux")]
+        if outdated {
+            self.forget_replaced_consent(candidate.client_id.clone(), turn, lock).await;
+        }
+        Ok(PairOutcome::Saved)
     }
 
     pub(crate) async fn synchronize(&self) -> Result<(), String> {
@@ -783,7 +900,9 @@ impl HostRuntime {
         {
             use crate::short_id::key;
             let mut codes = self.codes();
-            next.paired_clients.retain(|c| !codes.checking.contains(&key(&c.client_id)) && !codes.removing.iter().any(|(_,id)|id==&c.client_id));
+            // `removing` hides nobody: a refused pairing is in no published
+            // state, and the one it replaced stays valid.
+            next.paired_clients.retain(|c| !codes.checking.contains(&key(&c.client_id)));
             if current.control_enabled != next.control_enabled {
                 let stop = if self.service_gate.is_none() && !next.control_enabled {
                     codes.host.pause_input()

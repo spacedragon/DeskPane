@@ -672,7 +672,13 @@ impl Host {
             return Err(Error::Refused);
         };
         let key = p.claim.device;
-        let stop = self.pairing_changed(key, !p.withdrawn)?;
+        // Pairing again was stopped. The device keeps its earlier one, with the
+        // desktop and the answer kept for a retry.
+        let stop = if p.withdrawn && self.paired.contains(&key) {
+            None
+        } else {
+            self.pairing_changed(key, !p.withdrawn)?
+        };
         if p.withdrawn {
             return Ok(Outcome::Withdraw { key, stop });
         }

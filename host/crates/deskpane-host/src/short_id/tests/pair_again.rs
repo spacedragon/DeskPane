@@ -1,0 +1,320 @@
+//! A device pairs again, and the new pairing is stopped after its rename but
+//! before it is accepted. The earlier pairing must survive that.
+use super::*;
+use crate::config::{HostState, PairedClient};
+use tokio::sync::oneshot;
+
+/// Holds the connection open until the answer is there.
+struct Reply(
+    Endpoint,
+    deskpane_iroh::Connection,
+    deskpane_iroh::SendStream,
+    deskpane_iroh::RecvStream,
+);
+
+impl Reply {
+    async fn get(mut self) -> Message {
+        read(&mut self.3).await.ok().unwrap()
+    }
+}
+
+/// Enters a new code for this device and leaves the answer to the caller.
+async fn enter(f: &Fixture, device: &deskpane_iroh::SecretKey) -> Reply {
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let ep = endpoint().await;
+    let (conn, mut tx, rx, verified) = start_exchange(f, &ep, &code).await;
+    let finish = verified
+        .finish("App".into(), Kind::App, Some(device))
+        .unwrap();
+    write(&mut tx, finish).await.ok().unwrap();
+    Reply(ep, conn, tx, rx)
+}
+
+fn disk(f: &Fixture) -> Vec<PairedClient> {
+    f.rt.store.read_current().unwrap().paired_clients
+}
+
+async fn listed(f: &Fixture) -> Vec<PairedClient> {
+    f.rt.state.lock().await.paired_clients.clone()
+}
+
+/// Whether the device gets in with this token.
+async fn admitted(f: &Fixture, device: &deskpane_iroh::SecretKey, token: &str) -> bool {
+    let ep = Endpoint::builder(presets::Minimal)
+        .secret_key(device.clone())
+        .clear_ip_transports()
+        .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    matches!(
+        f.desktop(&ep, token, true, false).await.1,
+        MessageBody::Welcome(_)
+    )
+}
+
+/// The next Host, which knows only what is on disk.
+async fn restart(mut f: Fixture) -> Fixture {
+    let store = f.rt.store.clone();
+    let state = store.load_state().unwrap();
+    drop(f._server);
+    f.rt = Arc::new(HostRuntime::new(
+        store,
+        state,
+        f.desktop.clone(),
+        true,
+        None,
+    ));
+    f._server = IrohServer::start_with_options(f.rt.clone(), 0, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let (id, port) =
+        f.rt.codes()
+            .endpoint
+            .and_then(|ep| ep.location(std::net::Ipv4Addr::LOCALHOST.into()))
+            .unwrap();
+    f.addr = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], port).into());
+    f
+}
+
+/// One pairing with settings of its own, and a second one that is on disk but
+/// not accepted yet. It goes on when `resume` is used.
+struct Again {
+    f: Fixture,
+    device: deskpane_iroh::SecretKey,
+    id: String,
+    old: PairedClient,
+    new: PairedClient,
+    resume: oneshot::Sender<()>,
+}
+
+async fn again() -> (Again, Reply) {
+    let f = Fixture::new().await;
+    let device = deskpane_iroh::SecretKey::generate();
+    let id = deskpane_iroh::device_id(device.public());
+    token(enter(&f, &device).await.get().await);
+    assert!(f.rt.set_file_transfer_enabled(&id, false).await.unwrap());
+    let old = disk(&f).remove(0);
+    assert!(old.terminal_enabled && !old.file_transfer_enabled);
+    let (tx, committed) = oneshot::channel();
+    *f.rt.saves.committed.lock().unwrap() = Some(tx);
+    let reply = enter(&f, &device).await;
+    let resume = committed.await.unwrap();
+    let new = disk(&f).remove(0);
+    assert!(new.auth_token != old.auth_token);
+    // Not listed before it is accepted.
+    assert!(listed(&f).await == [old.clone()]);
+    (
+        Again {
+            f,
+            device,
+            id,
+            old,
+            new,
+            resume,
+        },
+        reply,
+    )
+}
+
+fn refused(reply: Message) -> bool {
+    matches!(
+        reply,
+        Message::CodeError {
+            reason: Reason::Refused
+        }
+    )
+}
+
+#[tokio::test]
+async fn stopping_a_code_after_the_save_brings_the_earlier_pairing_back() {
+    for access_off in [false, true] {
+        for rollback_fails in [false, true] {
+            let (
+                Again {
+                    f,
+                    device,
+                    id,
+                    old,
+                    new,
+                    resume,
+                },
+                reply,
+            ) = again().await;
+            #[cfg(target_os = "linux")]
+            let consent = {
+                let name = crate::config::sha256_hex(id.as_bytes());
+                let path = f._dir.path().join("portal").join(name);
+                std::fs::write(&path, "consent").unwrap();
+                path
+            };
+            let off = access_off.then(|| {
+                let rt = f.rt.clone();
+                tokio::spawn(async move { rt.set_control_enabled(false).await })
+            });
+            if access_off {
+                timeout(Duration::from_secs(30), async {
+                    while f.rt.state.lock().await.control_enabled {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                assert_eq!(
+                    f.rt.revoke_code().await,
+                    deskpane_host_core::Revocation::Pending
+                );
+            }
+            if rollback_fails {
+                f.rt.store.fail_next_write();
+            }
+            resume.send(()).unwrap();
+            assert!(refused(reply.get().await));
+            if let Some(off) = off {
+                off.await.unwrap().unwrap();
+            }
+            f.rt.saves_idle().await;
+            if rollback_fails {
+                // Reading the refused pairing from disk must not hide the other.
+                assert!(disk(&f) == [new.clone()]);
+                f.rt.refresh_state().await.unwrap();
+                assert!(listed(&f).await == [old.clone()]);
+                f.rt.synchronize().await.unwrap();
+            }
+            assert!(f.rt.unsaved.lock().unwrap().is_empty());
+            assert!(disk(&f) == [old.clone()] && listed(&f).await == [old.clone()]);
+            assert!(f.rt.codes().host.is_paired(key(&id)));
+            assert_eq!(
+                f.rt.revoke_code().await,
+                deskpane_host_core::Revocation::Done
+            );
+            #[cfg(target_os = "linux")]
+            assert!(
+                consent.exists(),
+                "the earlier pairing still needs its consent"
+            );
+            if access_off {
+                f.rt.set_control_enabled(true).await.unwrap();
+            }
+            assert!(admitted(&f, &device, &old.auth_token).await);
+            let f = restart(f).await;
+            assert!(!admitted(&f, &device, &new.auth_token).await);
+            assert!(admitted(&f, &device, &old.auth_token).await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn removing_the_device_meanwhile_leaves_neither_pairing() {
+    for after_a_failed_rollback in [false, true] {
+        let (
+            Again {
+                f,
+                device,
+                id,
+                old,
+                new,
+                resume,
+            },
+            reply,
+        ) = again().await;
+        let remove = {
+            let (rt, id) = (f.rt.clone(), id.clone());
+            async move { rt.revoke_client(&id).await }
+        };
+        if after_a_failed_rollback {
+            f.rt.revoke_code().await;
+            f.rt.store.fail_next_write();
+            resume.send(()).unwrap();
+            assert!(refused(reply.get().await));
+            f.rt.saves_idle().await;
+            assert!(disk(&f) == [new.clone()]);
+            assert!(remove.await.unwrap());
+        } else {
+            let remove = tokio::spawn(remove);
+            timeout(Duration::from_secs(30), async {
+                while !listed(&f).await.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            resume.send(()).unwrap();
+            assert!(refused(reply.get().await));
+            assert!(remove.await.unwrap().unwrap());
+        }
+        assert!(f.rt.unsaved.lock().unwrap().is_empty());
+        assert!(disk(&f).is_empty() && listed(&f).await.is_empty());
+        assert!(!f.rt.codes().host.is_paired(key(&id)));
+        let f = restart(f).await;
+        assert!(!admitted(&f, &device, &old.auth_token).await);
+        assert!(!admitted(&f, &device, &new.auth_token).await);
+    }
+}
+
+#[tokio::test]
+async fn an_earlier_pairing_does_not_replace_a_newer_one() {
+    let (
+        Again {
+            f,
+            device,
+            old,
+            new,
+            resume,
+            ..
+        },
+        reply,
+    ) = again().await;
+    // Another process, which has the state file to itself at this point.
+    let other = HostStore::new(f._dir.path()).unwrap();
+    let mut state: HostState = other.load_state().unwrap();
+    let newest = PairedClient {
+        auth_token: "newest".into(),
+        ..new.clone()
+    };
+    state.paired_clients = vec![newest.clone()];
+    other.save_state(&state).unwrap();
+    f.rt.revoke_code().await;
+    resume.send(()).unwrap();
+    assert!(refused(reply.get().await));
+    f.rt.saves_idle().await;
+    assert!(disk(&f) == [newest.clone()] && listed(&f).await == [newest.clone()]);
+    let f = restart(f).await;
+    assert!(!admitted(&f, &device, &old.auth_token).await);
+    assert!(!admitted(&f, &device, &new.auth_token).await);
+    assert!(admitted(&f, &device, &newest.auth_token).await);
+}
+
+#[tokio::test]
+async fn an_earlier_pairing_returns_without_what_was_withdrawn_meanwhile() {
+    let (
+        Again {
+            f, id, old, resume, ..
+        },
+        reply,
+    ) = again().await;
+    let withdraw = {
+        let (rt, id) = (f.rt.clone(), id.clone());
+        tokio::spawn(async move { rt.set_terminal_enabled(&id, false).await })
+    };
+    timeout(Duration::from_secs(30), async {
+        while listed(&f).await[0].terminal_enabled {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    f.rt.revoke_code().await;
+    resume.send(()).unwrap();
+    assert!(refused(reply.get().await));
+    assert!(withdraw.await.unwrap().unwrap());
+    let expected = PairedClient {
+        terminal_enabled: false,
+        ..old
+    };
+    assert!(disk(&f) == [expected.clone()] && listed(&f).await == [expected]);
+}

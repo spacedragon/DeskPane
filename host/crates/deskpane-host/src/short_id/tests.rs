@@ -5,6 +5,8 @@ use deskpane_iroh::{iroh::endpoint::presets, Endpoint, EndpointAddr, RelayMode};
 use deskpane_protocol::{code::Entry, Capabilities, MessageBody, WireMessage};
 use tokio::time::timeout;
 
+mod pair_again;
+
 struct Fixture {
     desktop: Arc<MockDesktopBackend>,
     audio: Arc<AudioProbe>,
@@ -691,8 +693,8 @@ async fn start_exchange(
     text: &str,
 ) -> (
     deskpane_iroh::Connection,
-    impl AsyncWrite + Unpin,
-    impl AsyncRead + Unpin,
+    deskpane_iroh::SendStream,
+    deskpane_iroh::RecvStream,
     deskpane_code::Verified,
 ) {
     let conn = ep.connect(f.addr.clone(), ALPN).await.unwrap();

@@ -1647,6 +1647,18 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     complete_pairing(stream, rt, id, name, Pairing::Nearby(decision.reason(), Arc::new(valid))).await
 }
 
+/// Renames within the current step of this task. A slow disk then holds up only
+/// this task: `block_in_place` hands the other work of the thread to another one.
+/// It needs the multi-threaded runtime that every Host has, unlike most tests.
+fn commit_here(staged: crate::config::Staged<()>) -> Result<(), crate::config::ConfigError> {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
+        tokio::task::block_in_place(|| staged.commit())
+    } else {
+        staged.commit()
+    }
+}
+
 async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     runtime: &Arc<HostRuntime>,
@@ -1712,14 +1724,7 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     }), Some(Arc::downgrade(&request)));
     drop(current);
     #[cfg(test)]
-    {
-        let checkpoint = runtime.saves.redeemed.lock().unwrap().take();
-        if let Some(redeemed) = checkpoint {
-            let (resume, wait) = tokio::sync::oneshot::channel();
-            redeemed.send(resume).unwrap();
-            wait.await.unwrap();
-        }
-    }
+    crate::policy::pause_at(&runtime.saves.redeemed).await;
     let client = PairedClient {
         kind: Default::default(),
         client_id: client_id.clone(),
@@ -1759,16 +1764,14 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             }
             return;
         }
-        Some((Handoff { latest, staged, receipt }, mut current)) = async {
+        Some((Handoff { staged, receipt }, current)) = async {
             let offer = handoff.await.ok()?;
             Some((offer, runtime.state.lock().await))
         } => {
-            // Publish before the handoff so a reconnect sees the grant.
-            // Never hold the state lock across a disk or network wait.
+            // Never hold the state lock across a disk or network wait. The
+            // device is only listed once this is decided. Should it be back
+            // before that, `saves.pairing` makes it wait.
             let open = !generation.revoked() && current.control_enabled && valid();
-            if open {
-                runtime.publish_locked(&mut current, latest, None);
-            }
             drop(current);
             // From here to the receipt nothing may await. Otherwise a request
             // cancelled in between leaves a saved pairing that nobody received,
@@ -1777,7 +1780,7 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             let outcome = if !open {
                 drop(staged);
                 PairOutcome::RouteChanged
-            } else if let Err(e) = staged.commit() {
+            } else if let Err(e) = commit_here(staged) {
                 tracing::error!("failed to save paired client: {e}");
                 PairOutcome::Failed
             } else if !valid() {
@@ -2026,13 +2029,14 @@ async fn handle_control_session<S>(
     let verified = {
         // A guest is never on disk. A pending device write must not
         // postpone a guest reconnect until that write completes.
-        // Only a credential already authenticated in memory may queue a
-        // disk refresh. External additions arrive via the policy watcher.
+        // Only a credential known in memory, paired or about to be, may queue
+        // a disk refresh. External additions arrive via the policy watcher.
         let mut st = runtime.state.lock().await;
         let matches = |c: &crate::config::PairedClient| c.client_id == hello.client_id
             && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes());
         let visitor = st.temporary.iter().any(matches);
-        let refreshed = if !visitor && st.paired_clients.iter().any(matches) {
+        let refreshed = if !visitor && (st.paired_clients.iter().any(matches)
+            || runtime.saves.pairing(&hello.client_id, &hello.auth_token)) {
             drop(st);
             let result = runtime.refresh_state().await;
             st = runtime.state.lock().await;
@@ -4382,6 +4386,10 @@ async fn approval_must_survive_store_commit_and_credential_handoff() {
                 let locked = matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
                 assert_eq!(locked, pause < 5);
                 assert_eq!(runtime.store.read_state().unwrap().paired_clients.len(), usize::from(pause == 5));
+                // Nobody sees a device that can still be refused.
+                if pause == 5 {
+                    assert!(runtime.state.try_lock().unwrap().paired_clients.is_empty());
+                }
                 return false;
             }
             true
@@ -4703,6 +4711,59 @@ async fn a_received_token_survives_a_crash_of_the_host() {
         assert_eq!(state.paired_clients.len(), 1);
         assert_eq!(Some(&state.paired_clients[0].auth_token), response.auth_token.as_ref());
     }
+}
+
+/// Every real Host has this runtime, where the rename takes another path.
+#[tokio::test(flavor = "multi_thread")]
+async fn nearby_pairing_works_on_a_multi_threaded_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    let runtime = rt.clone();
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        complete_pairing(&mut out, &runtime, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    }).await.unwrap();
+    let msg = read_message(&mut peer).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    let state = rt.state.lock().await;
+    assert!(response.approved && response.auth_token.as_ref() == Some(&state.paired_clients[0].auth_token));
+    assert_eq!(rt.store.read_state().unwrap().paired_clients, state.paired_clients);
+}
+
+#[tokio::test]
+async fn a_device_back_before_its_pairing_is_listed_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    let code = rt.start_pairing_window(None, Duration::from_secs(60)).await;
+    let (mut out, _peer) = tokio::io::duplex(4096);
+    let stall = rt.store.stall_next_save();
+    let pair = complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Code(code));
+    tokio::pin!(pair);
+    let resume = tokio::select! {
+        _ = &mut pair => panic!("ended before commit"),
+        resume = stall => resume.unwrap(),
+    };
+    let token = rt.pending_pairings().remove(0).auth_token;
+    let (mut client, server) = tokio::io::duplex(65536);
+    let session = tokio::spawn(handle_connection(server, rt.clone()));
+    write_message(&mut client, &WireMessage::v1(MessageBody::Hello(deskpane_protocol::Hello {
+        client_id: "peer".into(),
+        client_name: "Peer".into(),
+        auth_token: token,
+        capabilities: Capabilities::default(),
+        session: None,
+    }))).await.unwrap();
+    let reply = read_message(&mut client);
+    tokio::pin!(reply);
+    // Let the session check the token while the pairing cannot be saved.
+    tokio::select! {
+        reply = &mut reply => panic!("answered before the save: {reply:?}"),
+        () = tokio::time::sleep(Duration::from_millis(200)) => (),
+    }
+    drop(resume);
+    let ((), reply) = tokio::join!(pair, reply);
+    assert!(matches!(reply.unwrap().unwrap().body, MessageBody::Welcome(_)));
+    session.abort();
 }
 
 #[tokio::test]
