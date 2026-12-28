@@ -156,7 +156,7 @@ impl AppController {
         self.unfinished.refresh(self.codes.pending.list());
     }
 
-    pub(super) fn code_finished(
+    pub(in crate::ui) fn code_finished(
         &mut self,
         generation: u64,
         result: Result<Granted, Failure>,

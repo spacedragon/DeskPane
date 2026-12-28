@@ -150,10 +150,7 @@ impl MainWindowView {
         self.popover = OpenPopover::None;
         self.pairing.open = true;
         self.pairing.nearby = None;
-        self.controller.update(cx, |ctrl, _| {
-            ctrl.pairing_status = None;
-            ctrl.refresh_unfinished();
-        });
+        self.controller.update(cx, |ctrl, _| ctrl.refresh_unfinished());
         self.pairing_method(Method::Nearby, window, cx);
     }
 
@@ -173,7 +170,6 @@ impl MainWindowView {
         self.pairing.method = method;
         self.pairing.retry = None;
         self.forget_problem(cx);
-        self.controller.update(cx, |ctrl, _| ctrl.pairing_status = None);
         let first = match method {
             Method::Nearby => Field::Code,
             Method::Number => Field::Number,
@@ -183,9 +179,13 @@ impl MainWindowView {
         cx.notify();
     }
 
+    /// The last result does not belong to what the form shows from now on.
     fn forget_problem(&mut self, cx: &mut Context<Self>) {
         self.pairing.problem = None;
-        self.controller.update(cx, |ctrl, _| ctrl.code_failure = None);
+        self.controller.update(cx, |ctrl, _| {
+            ctrl.code_failure = None;
+            ctrl.pairing_status = None;
+        });
     }
 
     fn focus_field(&self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
@@ -203,8 +203,8 @@ impl MainWindowView {
     }
 
     fn form_text(&self, cx: &App) -> Zeroizing<String> {
-        let Pairing { number, address, port, code, .. } = &self.pairing;
-        let values = [number, address, port, code].map(|input| input.read(cx).value());
+        let Pairing { number, address, port, code, fingerprint, .. } = &self.pairing;
+        let values = [number, address, port, code, fingerprint].map(|input| input.read(cx).value());
         Zeroizing::new(values.join("\n"))
     }
 
@@ -423,13 +423,15 @@ impl MainWindowView {
         }
     }
 
-    fn pairing_field(&self, label: &'static str, input: &Entity<InputState>) -> Div {
+    /// Locked during a request, so that its answer belongs to what is shown.
+    fn pairing_field(&self, label: &'static str, input: &Entity<InputState>, cx: &App) -> Div {
+        let busy = self.controller.read(cx).pairing_in_progress;
         div()
             .flex()
             .flex_col()
             .gap(px(4.))
             .child(hint(label))
-            .child(Input::new(input).small())
+            .child(Input::new(input).small().disabled(busy))
     }
 
     fn render_unfinished(&self, busy: bool, cx: &Context<Self>) -> Vec<Div> {
@@ -646,7 +648,7 @@ impl MainWindowView {
             })
             .when(method == Some(Method::Number), |form| {
                 form.child(
-                    self.pairing_field(tr::short_number(), &self.pairing.number)
+                    self.pairing_field(tr::short_number(), &self.pairing.number, cx)
                         .children(under(Field::Number)),
                 )
             })
@@ -661,21 +663,24 @@ impl MainWindowView {
                                 .flex()
                                 .gap(px(10.))
                                 .child(
-                                    self.pairing_field(tr::address(), &self.pairing.address).flex_1(),
+                                    self.pairing_field(tr::address(), &self.pairing.address, cx)
+                                        .flex_1(),
                                 )
-                                .child(self.pairing_field(tr::port(), &self.pairing.port).w(px(96.))),
+                                .child(
+                                    self.pairing_field(tr::port(), &self.pairing.port, cx).w(px(96.)),
+                                ),
                         )
                         .children(under(Field::Address)),
                 )
             })
             .child(
-                self.pairing_field(tr::one_code(), &form.code)
+                self.pairing_field(tr::one_code(), &form.code, cx)
                     .children(under(Field::Code))
                     .when(retry.is_none(), |field| field.child(hint(tr::code_from_host()))),
             )
             .when(old, |form| {
                 form.child(
-                    self.pairing_field(tr::optional_fingerprint(), &self.pairing.fingerprint),
+                    self.pairing_field(tr::optional_fingerprint(), &self.pairing.fingerprint, cx),
                 )
             })
             .children(problem.map(|(_, text)| alert(text)))
