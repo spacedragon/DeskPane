@@ -1,5 +1,5 @@
 //! Remote updates belong to the authenticated desktop, never to the sidebar.
-use super::*;
+use super::{*, pairing_writes::write_waiting};
 use crate::transport::RouteRefresh;
 use deskpane_protocol::{HostUpdate, HostUpdateStatus as Status, UpdateFailure as Failure};
 
@@ -189,14 +189,14 @@ async fn save_routes(
     // Another DeskPane may be writing the file at this moment.
     for _ in 0..5 {
         let work = this.update(cx, |ctrl, _| {
-            let host = ctrl.store_data.hosts.iter().find(|host| host.host_id == host_id)?;
-            Some((ctrl.pairing_store.clone(), find(host)?, host.clone()))
+            let host = ctrl.store_data.hosts.iter().find(|host| host.host_id == host_id)?.clone();
+            let routes = find(&host)?;
+            Some((ctrl.begin_write()?, ctrl.pairing_store.clone(), routes, host))
         });
-        let Ok(Some((store, routes, before))) = work else { return };
+        let Ok(Some((write, store, routes, before))) = work else { return };
         let mut saved = before.clone();
-        let (result, saved) = cx
-            .background_spawn(async move { (routes.apply(&store, &mut saved), saved) })
-            .await;
+        let work = write.run(move || (routes.apply(&store, &mut saved), saved));
+        let (result, saved) = cx.background_spawn(work).await;
         // The user may have paired or removed the Host in the meantime.
         let unchanged = this.update(cx, |ctrl, _| {
             let same = |host: &&mut PairedHostRecord| {
@@ -212,6 +212,7 @@ async fn save_routes(
             }
             unchanged
         });
+        write_waiting(this, cx).await;
         match (result, unchanged) {
             (_, Err(_)) | (Ok(true), _) | (Ok(false), Ok(true)) => return,
             (Ok(false), Ok(false)) => {}

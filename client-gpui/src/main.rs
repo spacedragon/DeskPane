@@ -352,7 +352,8 @@ fn main() {
                 #[cfg(windows)]
                 let quit_on_close = || true;
                 AppController::watch_last_window(
-                    cx, controller.read(cx).host_client.clone(), quit_on_close, quit.clone(),
+                    cx, controller.read(cx).host_client.clone(),
+                    controller.read(cx).is_writing_pairings(), quit_on_close, quit.clone(),
                 );
             }
             cx.on_action(move |_: &QuitApp, cx| quit(cx));

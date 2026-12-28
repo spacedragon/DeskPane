@@ -7,6 +7,7 @@ mod clipboard_access;
 mod images;
 #[cfg(test)]
 mod paste_tests;
+mod pairing_writes;
 mod preview;
 pub(in crate::ui) mod visits;
 #[cfg(all(test, target_os = "macos"))]
@@ -146,6 +147,22 @@ impl PendingPair {
         (!self.removed.contains(host_id)).then_some((self.address, self.port))
     }
 }
+
+/// What became of a new pairing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Saved {
+    Yes,
+    /// The user has left the dialog in the meantime.
+    Unattended,
+    No,
+}
+
+/// The app has tried to remove a pairing.
+pub struct Unpaired {
+    pub host_id: String,
+    pub saved: bool,
+}
+impl EventEmitter<Unpaired> for AppController {}
 
 // Selection can change independently of an open desktop.
 #[derive(Debug, PartialEq, Eq)]
@@ -360,6 +377,7 @@ pub struct AppController {
     _route_task: Task<()>,
     /// New routes are saved one after the other, not on this thread.
     route_turn: Arc<tokio::sync::Mutex<()>>,
+    pairing_writes: pairing_writes::PairingWrites,
 }
 
 #[derive(Default)]
@@ -734,6 +752,7 @@ impl AppController {
             _tick_task: tick_task,
             _route_task: route_task,
             route_turn,
+            pairing_writes: Default::default(),
         };
         controller.reconcile_standby_preview_for_selected_host();
         controller
@@ -861,13 +880,16 @@ impl AppController {
     }
 
     /// GPUI notifies observers after removing the window, just before
-    /// checking whether to quit. Take over only while a desktop is draining.
+    /// checking whether to quit. Take over only while a desktop is draining
+    /// or a pairing is being saved.
     pub fn watch_last_window(
-        cx: &App, client: Arc<HostSessionClient>,
+        cx: &App, client: Arc<HostSessionClient>, writing: impl Fn() -> bool + 'static,
         quit_on_close: impl Fn() -> bool + 'static, quit: impl Fn(&mut App) + Clone + 'static,
     ) {
         cx.on_window_closed(move |cx, _| {
-            if cx.windows().is_empty() && quit_on_close() && client.has_pending_shutdown() {
+            if cx.windows().is_empty() && quit_on_close()
+                && (client.has_pending_shutdown() || writing())
+            {
                 cx.set_quit_mode(QuitMode::Explicit);
                 cx.defer(quit.clone());
             }
@@ -898,7 +920,11 @@ impl AppController {
         self.bridge.set_cursor_hidden(false);
         self.bridge.set_key_capture(false, false);
         self.bridge.stop_video();
-        self.host_client.wait_for_shutdown()
+        let (saved, closed) = (self.finish_writes(), self.host_client.wait_for_shutdown());
+        async move {
+            closed.await;
+            saved.await;
+        }
     }
 
     // MARK: - Queries
@@ -2179,15 +2205,22 @@ impl AppController {
                     return;
                 }
                 self.host_routes(routes, cx);
-                adopt_unnamed_host(
-                    &self.pairing_store,
-                    &mut self.store_data,
-                    &host_id,
-                    &welcome.host_name,
+                let (id, name) = (host_id.clone(), welcome.host_name.clone());
+                self.edit_preference(
+                    move |store, shown| {
+                        let mut data = shown.clone();
+                        adopt_unnamed_host(store, &mut data, &id, &name);
+                        if let Err(err) = store.retry_unsaved_off() {
+                            tracing::warn!(?err, "the clipboard preference is still not saved");
+                        }
+                        Ok(data)
+                    },
+                    |ctrl, named| {
+                        if let Ok(named) = named {
+                            ctrl.store_data = named;
+                        }
+                    },
                 );
-                if let Err(err) = self.pairing_store.retry_unsaved_off() {
-                    tracing::warn!(?err, "the clipboard preference is still not saved");
-                }
                 self.last_connect_error = None;
                 self.visit_connected(&host_id);
                 if crate::model::store::is_visit(&host_id) {
@@ -2928,16 +2961,61 @@ impl AppController {
             selected_display_id: existing.and_then(|h| h.selected_display_id.clone()),
         };
 
-        if self.save_pairing(record.clone(), cx) {
-            self.long_term_paired(&record.host_id, None, cx);
-            self.pairing_status = Some(Ok(tr::paired_open_desktop(&record.host_name)));
-            self.push_notice(NoticeLevel::Success, tr::paired_new_device(&record.host_name));
-        }
+        self.save_pairing(record.clone(), cx, move |ctrl, saved, cx| {
+            if saved == Saved::No {
+                return;
+            }
+            ctrl.long_term_paired(&record.host_id, None, cx);
+            if saved == Saved::Yes {
+                ctrl.pairing_status = Some(Ok(tr::paired_open_desktop(&record.host_name)));
+            }
+            ctrl.push_notice(NoticeLevel::Success, tr::paired_new_device(&record.host_name));
+        });
     }
 
-    /// `pairing_status` tells why it failed.
-    fn save_pairing(&mut self, record: PairedHostRecord, cx: &mut Context<Self>) -> bool {
-        match self.pairing_store.upsert_host(record.clone(), &self.store_data) {
+    /// The pairing is in progress until it is saved, which may have to wait
+    /// for another write. `pairing_status` tells why it failed.
+    fn save_pairing(
+        &mut self,
+        record: PairedHostRecord,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Saved, &mut Context<Self>) + 'static,
+    ) {
+        let generation = self.pair_generation;
+        self.pairing_in_progress = true;
+        let new = record.clone();
+        self.edit_pairings(
+            move |store, shown| store.upsert_host(new, shown),
+            move |ctrl, result, cx| {
+                let wanted = generation == ctrl.pair_generation;
+                if wanted {
+                    ctrl.pairing_in_progress = false;
+                }
+                let saved = match (ctrl.pairing_saved(&record, result, cx), wanted) {
+                    (Ok(()), true) => Saved::Yes,
+                    (Ok(()), false) => Saved::Unattended,
+                    (Err(problem), true) => {
+                        ctrl.pairing_status = Some(Err(problem));
+                        Saved::No
+                    }
+                    (Err(problem), false) => {
+                        ctrl.push_notice(NoticeLevel::Error, problem);
+                        Saved::No
+                    }
+                };
+                done(ctrl, saved, cx);
+            },
+            cx,
+        );
+    }
+
+    fn pairing_saved(
+        &mut self,
+        record: &PairedHostRecord,
+        result: std::io::Result<ClientStoreData>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        match result {
             Ok(updated) => {
                 self.store_data = updated;
                 // Its tabs would reconnect with the token this one replaces.
@@ -2949,12 +3027,11 @@ impl AppController {
                 self.select_host(record.host_id.clone());
                 self.last_connect_error = None;
                 let _ = self.lifecycle.on_host_paired(&record.host_id);
-                true
+                Ok(())
             }
             Err(e) => {
                 self.reload_pairings();
-                self.pairing_status = Some(Err(tr::pairing_store_failed(&e)));
-                false
+                Err(tr::pairing_store_failed(&e))
             }
         }
     }
@@ -3631,15 +3708,44 @@ impl AppController {
         }
     }
 
-    pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) -> std::io::Result<()> {
-        // Commit first. A failed write must leave even a live session untouched.
-        let updated = self
-            .pairing_store
-            .remove_host(host_id, &self.store_data)
-            .inspect_err(|_| self.reload_pairings())?;
+    /// `Unpaired` tells whether it was saved, which may have to wait for
+    /// another write.
+    pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        let host = self.store_data.hosts.iter().find(|host| host.host_id == host_id).cloned();
+        let host_id = host_id.to_owned();
+        let Some(host) = host else {
+            return cx.emit(Unpaired { host_id, saved: false });
+        };
+        // A pairing that was asked for before this must not bring it back.
         if let Some(request) = &mut self.pending_pair_target {
-            request.removed.insert(host_id.to_owned());
+            request.removed.insert(host_id.clone());
         }
+        self.edit_pairings(
+            move |store, shown| store.remove_pairing(&host, shown),
+            move |ctrl, result, cx| {
+                // A failed write must leave even a live session untouched.
+                let saved = match result {
+                    Ok(updated) => {
+                        ctrl.host_removed(&host_id, updated, cx);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "failed to remove a pairing");
+                        if let Some(request) = &mut ctrl.pending_pair_target {
+                            request.removed.remove(&host_id);
+                        }
+                        ctrl.reload_pairings();
+                        false
+                    }
+                };
+                cx.emit(Unpaired { host_id, saved });
+                cx.notify();
+            },
+            cx,
+        );
+    }
+
+    fn host_removed(&mut self, host_id: &str, updated: ClientStoreData, cx: &mut Context<Self>) {
         let selected = self.selected_host_id.as_deref() == Some(host_id);
         if selected {
             self.selected_host_id = updated.hosts.first().map(|h| h.host_id.clone());
@@ -3677,8 +3783,6 @@ impl AppController {
         self.prefs.forget_host(host_id);
         self.save_preferences();
         self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
-        cx.notify();
-        Ok(())
     }
 
     pub fn audio_quality(&self) -> NetworkAudioQuality {
@@ -4165,13 +4269,16 @@ impl AppController {
         if self.set_visit_display(host_id, &display_id) {
             return;
         }
-        match self.pairing_store.set_display(&host, &display_id) {
-            Ok(updated) => {
-                self.adopt_pairings(updated);
-                self.sync_selected_host_standby_prefs();
-            }
-            Err(err) => tracing::warn!(?err, "failed to save the selected display"),
-        }
+        self.edit_preference(
+            move |store, _| store.set_display(&host, &display_id),
+            |ctrl, result| match result {
+                Ok(updated) => {
+                    ctrl.adopt_pairings(updated);
+                    ctrl.sync_selected_host_standby_prefs();
+                }
+                Err(err) => tracing::warn!(?err, "failed to save the selected display"),
+            },
+        );
     }
 
     /// Off here, though the file may still say on.
@@ -4213,7 +4320,20 @@ impl AppController {
                 ClipboardSyncState::Off
             };
         }
-        match self.pairing_store.set_clipboard(&host, enabled) {
+        let id = host_id.to_owned();
+        self.edit_clipboard(host, enabled, move |ctrl, result| {
+            ctrl.clipboard_saved(&id, enabled, result);
+        });
+        self.sync_selected_host_standby_prefs();
+    }
+
+    fn clipboard_saved(
+        &mut self,
+        host_id: &str,
+        enabled: bool,
+        result: std::io::Result<ClientStoreData>,
+    ) {
+        match result {
             Ok(updated) => self.adopt_pairings(updated),
             Err(err) => {
                 tracing::warn!(?err, "failed to save the clipboard preference");
