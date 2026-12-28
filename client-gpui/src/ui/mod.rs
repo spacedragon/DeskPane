@@ -11,6 +11,7 @@ pub mod terminal;
 pub mod theme;
 mod stream;
 mod preferences;
+mod quit_window;
 mod visit_card;
 pub mod updates;
 

@@ -17,7 +17,7 @@ use crate::{
         client::Refusal,
         code::{Failure, Granted, Plan, Request, Unconfirmed},
     },
-    model::pending::{Pending, PendingStore, supersede},
+    model::pending::{Pending, supersede},
 };
 
 /// How long the Host lets a visitor return.
@@ -276,8 +276,19 @@ impl AppController {
         self.unfinished.ahead = time;
     }
 
+    /// Reads the file without holding up the window.
     pub(in crate::ui) fn refresh_unfinished(&mut self, cx: &mut Context<Self>) {
-        self.update_pending(|_| {}, cx);
+        let store = self.codes.pending.clone();
+        let revision = self.unfinished.next_revision();
+        let read = cx.background_spawn(async move { store.list() });
+        cx.spawn(async move |this, cx| {
+            let saved = read.await;
+            let _ = this.update(cx, |ctrl, cx| {
+                ctrl.unfinished.read(revision, saved);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Nobody can repeat an attempt after the Host has dropped its result.
@@ -306,46 +317,18 @@ impl AppController {
         }
     }
 
-    /// Reads the file, and changes it first, without holding up the window.
-    fn update_pending(
-        &mut self,
-        change: impl FnOnce(&PendingStore) + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        let store = self.codes.pending.clone();
-        let revision = self.unfinished.next_revision();
-        let read = cx.background_spawn(async move {
-            change(&store);
-            store.list()
-        });
-        cx.spawn(async move |this, cx| {
-            let saved = read.await;
-            let _ = this.update(cx, |ctrl, cx| {
-                ctrl.unfinished.read(revision, saved);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// A long-term pairing is saved. Earlier attempts at this Host are over.
+    /// A long-term pairing is saved. Earlier attempts at this Host are over,
+    /// on the disk too by now.
     pub(super) fn long_term_paired(
         &mut self,
         host_id: &str,
-        attempt: Option<Attempt>,
+        attempt: Option<&Attempt>,
         cx: &mut Context<Self>,
     ) {
         let key = host_id.strip_prefix(deskpane_iroh::PREFIX).and_then(|key| key.parse().ok());
         let Some(key) = key else { return };
-        self.unfinished.paired(key, attempt.as_ref());
-        self.update_pending(
-            move |store| {
-                if let Err(err) = store.paired(key, attempt.as_ref()) {
-                    tracing::warn!(kind = ?err.kind(), "could not finish a pairing attempt");
-                }
-            },
-            cx,
-        );
+        self.unfinished.paired(key, attempt);
+        self.refresh_unfinished(cx);
     }
 
     pub(in crate::ui) fn code_finished(
@@ -388,14 +371,14 @@ impl AppController {
         }
     }
 
-    fn code_answered(&mut self, opening: bool, cx: &mut Context<Self>) {
+    pub(super) fn code_answered(&mut self, opening: bool, cx: &mut Context<Self>) {
         self.unfinished.refresh();
         cx.emit(CodeAnswered { opening });
         cx.notify();
     }
 
     fn granted(&mut self, granted: Granted, cx: &mut Context<Self>) {
-        let Granted { attempt, mut record, visit } = granted;
+        let Granted { attempt, record, visit } = granted;
         let request = self.pending_pair_target.take();
         let host_id = record.host_id.clone();
         if let Some(transport) = visit {
@@ -408,30 +391,11 @@ impl AppController {
             self.refresh_unfinished(cx);
             return self.code_answered(false, cx);
         }
-        let existing = self.store_data.hosts.iter().find(|h| h.host_id == host_id);
-        record.clipboard_enabled = existing.is_none_or(|h| h.clipboard_enabled);
-        record.selected_display_id = existing.and_then(|h| h.selected_display_id.clone());
-        let paired = tr::paired_open_desktop(&record.host_name);
-        self.save_pairing(record, cx, move |ctrl, saved, cx| {
-            if saved == Saved::No {
-                // The attempt stays on disk and can be repeated.
-                ctrl.refresh_unfinished(cx);
-                return ctrl.code_answered(false, cx);
-            }
-            ctrl.long_term_paired(&host_id, Some(attempt), cx);
-            if saved == Saved::Unattended {
-                // Too late for a desktop.
-                return ctrl.push_notice(NoticeLevel::Success, paired);
-            }
-            // Nothing connects while another desktop is open.
-            let open = ctrl.is_session_open();
-            let text = if open { paired } else { tr::connected_and_saved().into() };
-            ctrl.arrive(host_id, text, None, cx);
-        });
+        self.save_pairing(record, Some(attempt));
     }
 
     /// The desktop opens right away, unless another one is open.
-    fn arrive(
+    pub(super) fn arrive(
         &mut self,
         host_id: String,
         text: String,

@@ -1,6 +1,7 @@
 use deskpane_i18n as tr;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::pairings::Change;
 use crate::model::state::{TransportKind, VideoSourcePreference};
 use crate::sync::SyncModePolicy;
 
@@ -38,6 +40,13 @@ pub struct PairedHostRecord {
 }
 
 impl PairedHostRecord {
+    /// One entry of the list in the file.
+    pub(super) fn read(value: &serde_json::Value) -> std::io::Result<Self> {
+        let mut host = Self::deserialize(value)?;
+        host.cert_fingerprint = normalize_fingerprint(&host.cert_fingerprint);
+        Ok(host)
+    }
+
     pub fn route_label(&self) -> String {
         if let Some(ticket) = self.address.strip_prefix(deskpane_iroh::PREFIX) {
             let short_id: String = self.cert_fingerprint.chars().take(12).collect();
@@ -110,14 +119,14 @@ impl Default for ClientStoreData {
 
 /// The same Host with the same authorization. Pairing again replaces it.
 #[derive(Clone, PartialEq, Eq)]
-struct Grant {
+pub struct Grant {
     host_id: String,
     fingerprint: String,
     token: String,
 }
 
 impl Grant {
-    fn of(host: &PairedHostRecord) -> Self {
+    pub(super) fn of(host: &PairedHostRecord) -> Self {
         Self {
             host_id: host.host_id.clone(),
             fingerprint: normalize_fingerprint(&host.cert_fingerprint),
@@ -130,10 +139,16 @@ pub struct PairingStore {
     file_path: PathBuf,
     /// Devices whose clipboard was turned off while saving failed. The file
     /// still says on until some later save, so no reload may believe it.
-    /// Only the pairing that the user saw is changed in the file.
-    unsaved_off: Mutex<HashMap<String, Grant>>,
+    /// Only a pairing that the user saw is changed in the file.
+    unsaved_off: Mutex<HashMap<String, Vec<Grant>>>,
     #[cfg(test)]
     before_replace: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// What a write has done. A result tells whether a change made a difference.
+pub(crate) struct Saved {
+    pub(crate) data: ClientStoreData,
+    pub(crate) results: Vec<std::io::Result<bool>>,
 }
 
 // Never unlink this sidecar. Replacing the JSON changes its inode and would
@@ -190,9 +205,7 @@ impl PairingStore {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(self.file_path.with_added_extension("lock"))?;
-        // These mutations run on the UI thread. Report contention instead of
-        // freezing the app if another writer stalls. The app itself never
-        // begins a second write before the first one has ended.
+        // Report contention, as another writer may stall for good.
         file.try_lock()?;
         Ok(PairingLock(file))
     }
@@ -206,7 +219,7 @@ impl PairingStore {
         Ok(data)
     }
 
-    fn keep_off(&self, data: &mut ClientStoreData) {
+    pub(super) fn keep_off(&self, data: &mut ClientStoreData) {
         let unsaved_off = self.unsaved_off.lock();
         for host in &mut data.hosts {
             host.clipboard_enabled &= !unsaved_off.contains_key(&host.host_id);
@@ -259,32 +272,10 @@ impl PairingStore {
 
     pub fn upsert_host(
         &self,
-        mut record: PairedHostRecord,
+        record: PairedHostRecord,
         current: &ClientStoreData,
     ) -> std::io::Result<ClientStoreData> {
-        if is_visit(&record.host_id) {
-            return Err(std::io::Error::other("a visit is never saved"));
-        }
-        record.cert_fingerprint = normalize_fingerprint(&record.cert_fingerprint);
-        let replacement = serde_json::to_value(&record)?;
-        self.edit_hosts(Some(current), Some(&record.host_id), |hosts, saved| {
-            if let Some(index) = position(saved, &record.host_id)? {
-                hosts[index] = replacement;
-            } else {
-                hosts.push(replacement);
-            }
-            Ok(())
-        })
-    }
-
-    /// Removes the pairing that the user saw, not one that replaced it.
-    pub fn remove_pairing(
-        &self,
-        host: &PairedHostRecord,
-        current: &ClientStoreData,
-    ) -> std::io::Result<ClientStoreData> {
-        same_pairing(&current.hosts, host)?;
-        self.remove_host(&host.host_id, current)
+        self.save_one(Some(current), Change::Pair { record, attempt: None, request: 0 })
     }
 
     pub fn remove_host(
@@ -292,56 +283,50 @@ impl PairingStore {
         host_id: &str,
         current: &ClientStoreData,
     ) -> std::io::Result<ClientStoreData> {
-        self.edit_hosts(Some(current), Some(host_id), |hosts, saved| {
-            hosts.remove(position(saved, host_id)?.ok_or_else(missing_pairing)?);
-            Ok(())
-        })
+        let host = current.hosts.iter().find(|host| host.host_id == host_id);
+        let host = host.ok_or(std::io::ErrorKind::NotFound)?.clone();
+        self.save_one(Some(current), Change::Unpair(host))
     }
 
-    pub fn rename_host(
+    #[cfg(test)]
+    pub(crate) fn rename_host(
         &self,
         host_id: &str,
-        new_name: &str,
+        name: &str,
         current: &ClientStoreData,
     ) -> std::io::Result<ClientStoreData> {
-        self.edit_hosts(Some(current), None, |hosts, saved| {
-            let index = position(saved, host_id)?.ok_or_else(missing_pairing)?;
-            hosts[index]["hostName"] = new_name.trim().into();
-            Ok(())
-        })
+        let host = current.hosts.iter().find(|host| host.host_id == host_id);
+        let host = host.ok_or(std::io::ErrorKind::NotFound)?.clone();
+        self.save_one(Some(current), Change::Name { host, name: name.into() })
     }
 
+    #[cfg(test)]
     pub(crate) fn set_display(
         &self,
         host: &PairedHostRecord,
         display_id: &str,
     ) -> std::io::Result<ClientStoreData> {
-        self.edit_hosts(None, None, |hosts, saved| {
-            hosts[same_pairing(saved, host)?]["selectedDisplayId"] = display_id.into();
-            Ok(())
-        })
+        let (host_id, grants) = (host.host_id.clone(), vec![Grant::of(host)]);
+        self.save_one(None, Change::Display { host_id, grants, display_id: display_id.into() })
     }
 
-    /// Turning it off counts until the app quits, even if this fails.
+    #[cfg(test)]
     pub(crate) fn set_clipboard(
         &self,
         host: &PairedHostRecord,
         enabled: bool,
     ) -> std::io::Result<ClientStoreData> {
-        let result = self.edit_hosts(None, Some(&host.host_id), |hosts, saved| {
-            hosts[same_pairing(saved, host)?]["clipboardEnabled"] = enabled.into();
-            Ok(())
-        });
-        if result.is_err() && !enabled {
-            self.unsaved_off.lock().insert(host.host_id.clone(), Grant::of(host));
-        }
-        result
+        let (host_id, grants) = (host.host_id.clone(), vec![Grant::of(host)]);
+        self.save_one(None, Change::Clipboard { host_id, grants, enabled })
     }
 
-    /// Off counts from now on, though `set_clipboard` follows later.
-    pub(crate) fn hold_clipboard_off(&self, host: &PairedHostRecord, shown: &mut ClientStoreData) {
-        self.unsaved_off.lock().insert(host.host_id.clone(), Grant::of(host));
-        self.keep_off(shown);
+    fn save_one(
+        &self,
+        shown: Option<&ClientStoreData>,
+        change: Change,
+    ) -> std::io::Result<ClientStoreData> {
+        let Saved { data, mut results } = self.save(shown, &[change])?;
+        results.remove(0).map(|_| data)
     }
 
     /// Whether the file may still say on for a device that was turned off.
@@ -349,35 +334,60 @@ impl PairingStore {
         self.unsaved_off.lock().contains_key(host_id)
     }
 
-    /// Tries again to save what `set_clipboard` could not.
-    pub(crate) fn retry_unsaved_off(&self) -> std::io::Result<()> {
-        if !self.unsaved_off.lock().is_empty() {
-            self.edit_hosts(None, None, |_, _| Ok(()))?;
-        }
-        Ok(())
+    pub(super) fn has_any_unsaved_off(&self) -> bool {
+        !self.unsaved_off.lock().is_empty()
     }
 
-    /// `current` rejects a list that changed since the user saw it. Without
-    /// it, `edit` has to check the pairing that it changes. `decided` is the
-    /// device whose clipboard switch this edit settles.
-    fn edit_hosts(
+    /// Applies the changes to what the file says now, in one write. `shown` is
+    /// the list that the user saw. An error means that nothing was written.
+    ///
+    /// Turning a clipboard off counts until the app quits, even if this fails.
+    pub(crate) fn save(
         &self,
-        current: Option<&ClientStoreData>,
-        decided: Option<&str>,
-        edit: impl FnOnce(&mut Vec<serde_json::Value>, &[PairedHostRecord]) -> std::io::Result<()>,
-    ) -> std::io::Result<ClientStoreData> {
+        shown: Option<&ClientStoreData>,
+        changes: &[Change],
+    ) -> std::io::Result<Saved> {
+        let mut written = self.write(shown, changes);
+        let mut unsaved_off = self.unsaved_off.lock();
+        if let Ok((_, made_up)) = &written {
+            unsaved_off.retain(|id, _| !made_up.contains(id));
+        }
+        for (index, change) in changes.iter().enumerate() {
+            let done = written.as_ref().is_ok_and(|(saved, _)| saved.results[index].is_ok());
+            if done && let Some(id) = change.decides() {
+                unsaved_off.remove(id);
+            } else if let Change::Clipboard { host_id, grants, enabled: false } = change {
+                unsaved_off.insert(host_id.clone(), grants.clone());
+            }
+        }
+        drop(unsaved_off);
+        if let Ok((saved, _)) = &mut written {
+            self.keep_off(&mut saved.data);
+        }
+        written.map(|(saved, _)| saved)
+    }
+
+    /// Also returns the devices whose clipboard this turned off afterwards.
+    fn write(
+        &self,
+        shown: Option<&ClientStoreData>,
+        changes: &[Change],
+    ) -> std::io::Result<(Saved, Vec<String>)> {
         let _lock = self.lock()?;
         if !self.file_path.symlink_metadata()?.is_file() {
             return Err(std::io::Error::other("Expected a pairing file"));
         }
         let bytes = fs::read(&self.file_path)?;
         let saved = self.parse(&bytes)?;
-        if current.is_some_and(|current| !same_list(current, &saved)) {
-            return Err(std::io::Error::other("Saved pairings changed"));
-        }
+        let listed = shown.is_none_or(|shown| {
+            let mut shown = shown.clone();
+            self.keep_off(&mut shown);
+            same_list(&shown, &saved)
+        });
 
         // Keep unknown fields written by other clients on the remaining devices.
-        let mut json: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let original: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let mut json = original.clone();
         if json.get("hosts").is_none() {
             json["hosts"] = serde_json::Value::Array(Vec::new());
         }
@@ -385,47 +395,27 @@ impl PairingStore {
             .as_array_mut()
             .ok_or_else(|| std::io::Error::other("Invalid host list"))?;
         // Every save also makes up for the closes that could not be saved.
-        let written: Vec<String> = {
+        let made_up: Vec<String> = {
             let unsaved_off = self.unsaved_off.lock();
-            let same = |host: &&PairedHostRecord| unsaved_off.get(&host.host_id) == Some(&Grant::of(host));
+            let same = |host: &&PairedHostRecord| {
+                unsaved_off.get(&host.host_id).is_some_and(|grants| grants.contains(&Grant::of(host)))
+            };
             for (value, _) in hosts.iter_mut().zip(&saved.hosts).filter(|(_, host)| same(host)) {
                 value["clipboardEnabled"] = false.into();
             }
             saved.hosts.iter().filter(same).map(|host| host.host_id.clone()).collect()
         };
-        edit(hosts, &saved.hosts)?;
+        let results = changes.iter().map(|change| change.apply(hosts, listed)).collect();
         let next = serde_json::to_vec_pretty(&json)?;
         let mut data: ClientStoreData = serde_json::from_slice(&next)?;
         for host in &mut data.hosts {
             host.cert_fingerprint = normalize_fingerprint(&host.cert_fingerprint);
         }
-        self.write_json(&next, Some(&bytes))?;
-        self.unsaved_off
-            .lock()
-            .retain(|id, _| decided != Some(id.as_str()) && !written.contains(id));
-        self.keep_off(&mut data);
-        Ok(data)
+        if json != original {
+            self.write_json(&next, Some(&bytes))?;
+        }
+        Ok((Saved { data, results }, made_up))
     }
-}
-
-fn position(hosts: &[PairedHostRecord], host_id: &str) -> std::io::Result<Option<usize>> {
-    let mut matches = hosts.iter().enumerate().filter(|(_, h)| h.host_id == host_id);
-    let index = matches.next().map(|(index, _)| index);
-    if matches.next().is_some() {
-        return Err(std::io::Error::other("Ambiguous pairing ID"));
-    }
-    Ok(index)
-}
-
-/// A late change must neither create a pairing nor touch a replacement.
-fn same_pairing(saved: &[PairedHostRecord], host: &PairedHostRecord) -> std::io::Result<usize> {
-    position(saved, &host.host_id)?
-        .filter(|&index| Grant::of(&saved[index]) == Grant::of(host))
-        .ok_or_else(missing_pairing)
-}
-
-fn missing_pairing() -> std::io::Error {
-    std::io::Error::other("Pairing no longer present")
 }
 
 #[cfg(test)]
@@ -628,10 +618,11 @@ fn an_unsaved_close_reaches_only_the_same_pairing_later() {
     let on = |data: ClientStoreData| -> Vec<_> { data.hosts.iter().map(|h| h.clipboard_enabled).collect() };
     let (store, other) = (PairingStore::new(path.clone()), PairingStore::new(path.clone()));
     let first = store.load().hosts[0].clone();
+    let retry = |store: &PairingStore| store.save(None, &[]);
     let refuse = || {
         let busy = other.lock().unwrap();
         assert!(store.set_clipboard(&first, false).is_err());
-        assert!(store.retry_unsaved_off().is_err());
+        assert!(retry(&store).is_err());
         drop(busy);
         assert!(store.has_unsaved_off("a"));
         assert!(!store.reload().unwrap().hosts[0].clipboard_enabled);
@@ -641,7 +632,7 @@ fn an_unsaved_close_reaches_only_the_same_pairing_later() {
     // Another client changes the list. Trying again keeps all of that.
     refuse();
     other.rename_host("b", "Renamed", &other.load()).unwrap();
-    store.retry_unsaved_off().unwrap();
+    retry(&store).unwrap();
     assert!(!store.has_unsaved_off("a"));
     let mut expected = file.clone();
     expected["hosts"][0]["clipboardEnabled"] = false.into();
@@ -657,7 +648,7 @@ fn an_unsaved_close_reaches_only_the_same_pairing_later() {
     replacement.clipboard_enabled = true;
     other.upsert_host(replacement.clone(), &other.load()).unwrap();
     let replaced = saved();
-    store.retry_unsaved_off().unwrap();
+    retry(&store).unwrap();
     assert!(store.set_clipboard(&first, false).is_err());
     assert!(store.set_clipboard(&first, true).is_err());
     assert_eq!(saved(), replaced);
@@ -670,7 +661,7 @@ fn an_unsaved_close_reaches_only_the_same_pairing_later() {
     assert!(store.set_clipboard(&replacement, false).is_err());
     drop(busy);
     other.remove_host("a", &current).unwrap();
-    store.retry_unsaved_off().unwrap();
+    retry(&store).unwrap();
     assert!(store.set_clipboard(&replacement, false).is_err());
     assert_eq!(store.load().hosts, current.hosts[1..]);
 }
@@ -1512,13 +1503,21 @@ impl ClientPrefsData {
 
 pub struct ClientPrefsStore {
     file_path: PathBuf,
-    read_failed: std::cell::Cell<bool>,
-    recovered: std::cell::Cell<bool>,
+    read_failed: AtomicBool,
+    recovered: AtomicBool,
+    /// Devices that `forget` has removed from the file. The preferences in
+    /// memory may still have them, and must not bring them back.
+    gone: Mutex<HashSet<String>>,
 }
 
 impl ClientPrefsStore {
     pub fn new(file_path: PathBuf) -> Self {
-        Self { file_path, read_failed: false.into(), recovered: false.into() }
+        Self {
+            file_path,
+            read_failed: false.into(),
+            recovered: false.into(),
+            gone: Mutex::default(),
+        }
     }
 
     pub fn default_path() -> PathBuf {
@@ -1558,7 +1557,7 @@ impl ClientPrefsStore {
                 tracing::warn!(%error, "backed up corrupt client preferences");
                 let defaults = ClientPrefsData::default();
                 self.write(&defaults)?;
-                self.recovered.set(true);
+                self.recovered.store(true, SeqCst);
                 defaults
             }
         };
@@ -1568,7 +1567,7 @@ impl ClientPrefsStore {
 
     pub fn load(&self) -> ClientPrefsData {
         let result = self.read_or_recover();
-        self.read_failed.set(result.is_err());
+        self.read_failed.store(result.is_err(), SeqCst);
         result.unwrap_or_else(|error| {
             tracing::warn!(%error, "will retry reading client preferences before editing");
             ClientPrefsData::default()
@@ -1576,17 +1575,17 @@ impl ClientPrefsStore {
     }
 
     pub fn take_recovery_notice(&self) -> bool {
-        self.recovered.replace(false)
+        self.recovered.swap(false, SeqCst)
     }
 
     /// Retry before applying the edit, so unrelated fields come from the real
     /// file, never from the temporary defaults shown while it was unavailable.
     pub fn retry_read(&self, prefs: &mut ClientPrefsData) -> std::io::Result<bool> {
-        if !self.read_failed.get() {
+        if !self.read_failed.load(SeqCst) {
             return Ok(false);
         }
         *prefs = self.read_or_recover()?;
-        self.read_failed.set(false);
+        self.read_failed.store(false, SeqCst);
         Ok(true)
     }
 
@@ -1609,20 +1608,42 @@ impl ClientPrefsStore {
     }
 
     pub fn save(&self, data: &ClientPrefsData) -> std::io::Result<()> {
-        if self.read_failed.get() {
+        if self.read_failed.load(SeqCst) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
                 "refusing to overwrite unreadable client preferences"));
         }
         self.write(data)
     }
 
+    /// Removes the preferences of a device that was unpaired from the file. It
+    /// stays removed until `forgotten` tells that memory has followed.
+    pub(super) fn forget(&self, host_id: &str) -> std::io::Result<()> {
+        let mut gone = self.gone.lock();
+        gone.insert(host_id.to_owned());
+        let bytes = match fs::read(&self.file_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            read => read?,
+        };
+        self.replace(&serde_json::from_slice(&bytes)?, &gone)
+    }
+
+    pub fn forgotten(&self, host_id: &str) {
+        self.gone.lock().remove(host_id);
+    }
+
     fn write(&self, data: &ClientPrefsData) -> std::io::Result<()> {
+        self.replace(data, &self.gone.lock())
+    }
+
+    /// Two writers must not undo what the other one did, so `gone` is locked.
+    fn replace(&self, data: &ClientPrefsData, gone: &HashSet<String>) -> std::io::Result<()> {
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut kept = std::borrow::Cow::Borrowed(data);
-        let visits: Vec<_> = data.hosts_with_choices().filter(|id| is_visit(id)).cloned().collect();
-        for id in &visits {
+        let left_out = |id: &&String| is_visit(id) || gone.contains(*id);
+        let left_out: Vec<_> = data.hosts_with_choices().filter(left_out).cloned().collect();
+        for id in &left_out {
             kept.to_mut().forget_host(id);
         }
         let json = serde_json::to_string_pretty(&*kept)

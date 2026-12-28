@@ -136,7 +136,8 @@ fn agree(c: &AppController, w: &Wire, on: bool) {
     let ours = |hosts: &[PairedHostRecord]| hosts.iter().find(|h| h.host_id == "host").unwrap().clipboard_enabled;
     assert_eq!(c.clipboard_state.is_on(), on, "shown");
     assert_eq!(ours(&c.store_data.hosts), on, "in memory");
-    assert_eq!(ours(&c.pairing_store.load().hosts), on, "saved");
+    c.pairings.wait_idle();
+    assert_eq!(ours(&c.pairings.store().load().hosts), on, "saved");
     assert_eq!(c.clipboard_controller.enabled, on, "used by a paste");
     assert_eq!(c.access.lease.permitted(), on, "shared");
     assert_eq!(saved(w), on, "on the Host");
@@ -213,7 +214,8 @@ fn turning_sync_off_always_counts() {
             let filler = fill(c, count);
             c.set_clipboard_sync("host", false);
             assert!(!old.is_live() && !c.access.lease.permitted());
-            assert!(!c.clipboard_state.is_on() && !c.pairing_store.load().hosts[0].clipboard_enabled);
+            c.pairings.wait_idle();
+            assert!(!c.clipboard_state.is_on() && !c.pairings.store().load().hosts[0].clipboard_enabled);
             w.local.copy(Some("private"), None);
             c.on_periodic_tick(1);
             let sent = c.host_client.memory_sent();

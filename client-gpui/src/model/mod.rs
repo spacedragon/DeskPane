@@ -6,6 +6,7 @@ pub mod display_driver;
 pub mod file_clipboard;
 pub mod frame_rate;
 pub mod input;
+pub mod pairings;
 pub mod paste;
 pub(crate) mod last_picture;
 pub mod link;
