@@ -88,6 +88,7 @@ struct Fixture {
 
 fn device(client_id: &str, terminal_enabled: bool) -> PairedClient {
     PairedClient {
+        kind: Default::default(),
         client_id: client_id.into(),
         client_name: client_id.into(),
         auth_token: format!("{client_id}-token"),

@@ -199,6 +199,7 @@ async fn stale_ticket_recovers_through_discovery_and_refreshes_after_authenticat
     let key = path.join("client.key");
     let mut state = store.load_state().unwrap();
     state.paired_clients.push(PairedClient {
+        kind: Default::default(),
         client_id: device_id(deskpane_iroh::load_secret(&key).unwrap().public()),
         client_name: "Test".into(),
         auth_token: "fixture".into(),

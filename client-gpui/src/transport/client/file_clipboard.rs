@@ -89,6 +89,7 @@ async fn exercise(managed: bool) {
     let store = HostStore::new(root.path()).unwrap();
     let mut state = store.load_state().unwrap();
     state.paired_clients.push(PairedClient {
+        kind: Default::default(),
         client_id: "fixture".into(),
         client_name: "fixture".into(),
         auth_token: "test".into(),

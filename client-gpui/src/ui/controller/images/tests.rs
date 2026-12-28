@@ -251,6 +251,7 @@ impl Host {
         let store = HostStore::new(dir.path()).unwrap();
         let mut state = store.load_state().unwrap();
         state.paired_clients.push(PairedClient {
+            kind: Default::default(),
             client_id: "client".into(),
             client_name: "client".into(),
             auth_token: "token".into(),

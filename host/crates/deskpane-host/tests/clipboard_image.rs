@@ -38,6 +38,7 @@ fn fixture(relay: bool) -> Fixture {
     let mut state = store.load_state().unwrap();
     state.paired_clients = ["mac", "other"]
         .map(|id| PairedClient {
+            kind: Default::default(),
             client_id: id.into(),
             client_name: id.into(),
             auth_token: format!("{id}-token"),

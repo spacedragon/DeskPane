@@ -9,6 +9,8 @@ default-run = "deskpane-host"
 deskpane-code = { path = "../deskpane-code" }
 deskpane-host-core = { path = "../deskpane-host-core" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+zeroize = "1"
+base64 = "0.22"
 deskpane-i18n = { path = "../deskpane-i18n" }
 tempfile = "3"
 deskpane-iroh = { path = "../deskpane-iroh" }

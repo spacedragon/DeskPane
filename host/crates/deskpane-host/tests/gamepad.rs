@@ -200,6 +200,7 @@ impl Visit {
             let mut state = store.load_state().unwrap();
             state.control_enabled = true;
             state.paired_clients.push(PairedClient {
+                kind: Default::default(),
                 client_id: client.clone(),
                 client_name: "Player".into(),
                 auth_token: "token".into(),

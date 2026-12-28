@@ -180,6 +180,7 @@ pub fn run() {
     let mut state = store.load_state().unwrap();
     let identity = store.load_or_generate_tls("Host").unwrap();
     state.paired_clients = vec![PairedClient {
+        kind: Default::default(),
         client_id: "mac".into(),
         client_name: "mac".into(),
         auth_token: "token".into(),

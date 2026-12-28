@@ -114,6 +114,7 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
     let store = HostStore::new(tmp.path()).unwrap();
     let mut state = store.load_state().unwrap();
     state.paired_clients.push(PairedClient {
+        kind: Default::default(),
         client_id: "test".into(),
         client_name: "VM".into(),
         auth_token: "token".into(),
@@ -546,6 +547,7 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
     let mut state = store.load_state().unwrap();
     for id in ["a", "b"] {
         state.paired_clients.push(PairedClient {
+            kind: Default::default(),
             client_id: id.into(),
             client_name: id.into(),
             auth_token: format!("{id}-token"),
@@ -744,6 +746,7 @@ mod processes {
         state.paired_clients = devices
             .iter()
             .map(|id| PairedClient {
+                kind: Default::default(),
                 client_id: (*id).into(),
                 client_name: "test".into(),
                 auth_token: format!("{id}-token"),

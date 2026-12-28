@@ -902,6 +902,7 @@ dependencies = [
 name = "deskpane-host"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "deskpane-code",
  "deskpane-host-core",
@@ -937,6 +938,7 @@ dependencies = [
  "windows 0.58.0",
  "windows-sys 0.59.0",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]

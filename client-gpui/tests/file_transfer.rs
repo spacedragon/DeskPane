@@ -34,6 +34,7 @@ impl LoopbackHost {
 
         state.paired_clients = [("mac", true), ("denied", false)]
             .map(|(id, file_transfer_enabled)| PairedClient {
+                kind: Default::default(),
                 client_id: id.into(),
                 client_name: id.into(),
                 auth_token: format!("{id}-token"),
