@@ -105,11 +105,18 @@ function render() {
 const applyLanguage = () => setLanguage(settings.language || pick(navigator.languages ?? [navigator.language]));
 
 async function start() {
+  const failed = !window.takeDeskPaneLink || location.hash;
+  if (failed) {
+    const clear = () => history.replaceState(null, '', location.pathname);
+    window.addEventListener('hashchange', clear);
+    clear();
+  }
   restore();
   applyLanguage();
   $('language').append(new Option('', ''), ...Object.entries(LANGUAGES).map(([tag, name]) => new Option(name, tag)));
   $('language').value = settings.language;
   render();
+  if (failed) return notice(t('e_link_load'));
   notice(t('loading'));
   if (!window.isSecureContext) return notice(t('e_insecure'));
   if (typeof WebAssembly === 'undefined' || typeof VideoDecoder === 'undefined') return notice(t('e_unsupported'));

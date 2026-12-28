@@ -7,6 +7,7 @@ const TEXT = {
   language: ['Language', '语言', '語言'],
   follow_system: ['Follow system', '跟随系统', '跟隨系統'],
   loading: ['Starting…', '正在启动…', '正在啟動…'],
+  e_link_load: ['The page could not start safely. Open the link again.', '页面无法安全启动，请重新打开网址。', '頁面無法安全啟動，請重新開啟網址。'],
   cancel: ['Cancel', '取消', '取消'],
   retry: ['Try again', '重试', '重試'],
 

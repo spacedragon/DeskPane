@@ -80,7 +80,7 @@ assets = f'assets-{digest.hexdigest()[:12]}'
 page = (web / 'index.html').read_text()
 assert page.count('RELAYS') == 1
 page = page.replace('RELAYS', sources)
-for name in ('icon.svg', 'icon.png', 'app.css', 'js/main.js'):
+for name in ('icon.svg', 'icon.png', 'app.css', 'js/link.js', 'js/main.js'):
     assert f'"{name}"' in page, name
     page = page.replace(f'"{name}"', f'"{assets}/{name}"')
 (out / 'index.html').write_text(page)
