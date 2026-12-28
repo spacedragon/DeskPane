@@ -309,13 +309,15 @@ jobs:
       - name: Package
         run: |
           scripts/package-web.sh
-          scripts/package-web.sh --name DeskPane-Web-Loopback --relay http://127.0.0.1:3340
+          scripts/package-web.sh --name DeskPane-Web-Loopback --relay http://127.0.0.1:3340 --directory http://127.0.0.1:3341
+          test "$(grep -c 'http://127.0.0.1:3341' dist/DeskPane-Web-Loopback/index.html)" = 2
+          if grep -q 'id.deskpane.app' dist/DeskPane-Web-Loopback/index.html; then exit 1; fi
 
       - name: Compare packaged module sizes when the browser module changes
         if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
+          # Use the checked-out merge commit's first parent, even if the base has advanced.
+          BASE=$(git rev-parse HEAD^1)
           if git diff --quiet "$BASE" HEAD -- client-web/wasm; then exit 0; fi
           base="$RUNNER_TEMP/base"
           mkdir -p "$base"

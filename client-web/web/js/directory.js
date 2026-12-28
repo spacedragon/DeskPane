@@ -2,6 +2,28 @@
 // cookies or a second request to a redirect target.
 const failure = (code) => Object.assign(new Error(code), { code });
 
+const MAX_BYTES = 4096;
+const MAX_WAIT = 3600;
+
+// Count the decoded bytes even if the server omits Content-Length or
+// reports the compressed size. Stop reading at the first excessive chunk.
+async function readBody(response) {
+  const reader = response.body.getReader();
+  const data = new Uint8Array(MAX_BYTES);
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (length + value.length > MAX_BYTES) {
+      reader.cancel().catch(() => {});
+      throw failure('unavailable');
+    }
+    data.set(value, length);
+    length += value.length;
+  }
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, length)));
+}
+
 export class Directory {
   #cache;
   #delay = 15;
@@ -18,8 +40,8 @@ export class Directory {
 
   async lookup(number) {
     if (this.#cache?.number === number) return this.#cache.route;
-    if (this.#blocked?.until > Date.now()) throw failure(this.#blocked.code);
     if (!navigator.onLine) throw failure('network_unavailable');
+    if (this.#blocked?.until > Date.now()) throw failure(this.#blocked.code);
     const base = document.querySelector('meta[name="directory"]').content;
     let response, body, wait;
     try {
@@ -29,7 +51,7 @@ export class Directory {
       });
       const header = response.headers.get('Retry-After');
       if (/^\d+$/.test(header)) wait = Number(header);
-      body = await response.json();
+      body = await readBody(response);
       if (response.status === 200 && typeof body?.record === 'string' && !('error' in body)) {
         const route = this.#verify(body.record);
         this.#cache = { number, route };
@@ -47,8 +69,8 @@ export class Directory {
     }
     const limited = response?.status === 429 && body?.error === 'limited';
     const code = limited ? 'limited' : 'unavailable';
-    this.#blocked = { code, until: Date.now() + (wait ?? this.#delay) * 1000 };
-    this.#delay = limited ? 15 : Math.min(86_400, this.#delay * 2);
+    this.#blocked = { code, until: Date.now() + Math.min(MAX_WAIT, wait ?? this.#delay) * 1000 };
+    this.#delay = limited || !response ? 15 : Math.min(MAX_WAIT, this.#delay * 2);
     throw failure(code);
   }
 }

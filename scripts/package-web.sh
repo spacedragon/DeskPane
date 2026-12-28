@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the static browser client and its ZIP in dist/.
 #
-#   scripts/package-web.sh [--name NAME] [--relay URL]...
+#   scripts/package-web.sh [--name NAME] [--directory URL] [--relay URL]...
 #
 # --relay names the relays the page may contact, for Hosts with a relay of their
 # own. Without it only the default relays are allowed.
@@ -9,14 +9,31 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 name=DeskPane-Web
+directory=https://id.deskpane.app
 relays=()
 while [ $# -gt 0 ]; do
   case $1 in
     --name) name=$2; shift 2 ;;
     --relay) relays+=("$2"); shift 2 ;;
+    --directory) directory=$2; shift 2 ;;
     *) sed -n '2,7p' "$0" >&2; exit 2 ;;
   esac
 done
+
+# Only one directory origin can enter the page and its connection policy.
+python3 - "$directory" <<'PY'
+import re, sys, urllib.parse
+origin = sys.argv[1]
+try:
+    if not re.fullmatch(r'(https://[A-Za-z0-9.-]+|http://(localhost|127[.]0[.]0[.]1))(:[0-9]{1,5})?/?', origin):
+        raise ValueError()
+    url = urllib.parse.urlsplit(origin)
+    if url.port == 0 or not all(url.hostname.split('.')):
+        raise ValueError()
+except ValueError:
+    sys.exit('Expected one HTTPS directory origin or a local test server.')
+PY
+directory=${directory%/}
 
 sources='https://*.relay.n0.iroh.link wss://*.relay.n0.iroh.link'
 if [ ${#relays[@]} -gt 0 ]; then
@@ -65,7 +82,7 @@ cp client-web/web/{README.txt,serve.py,test-pattern.html,test-pattern.js} "$out/
 cp LICENSE THIRD-PARTY-NOTICES.txt "$out/"
 [ ! -f NOTICE ] || cp NOTICE "$out/"
 
-python3 - "$out" "$sources" client-web/web <<'PY'
+python3 - "$out" "$sources" client-web/web "$directory" <<'PY'
 import hashlib, pathlib, sys, zipfile
 out, sources, web = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
 files = lambda root: sorted(p for p in root.rglob('*') if p.is_file())
@@ -78,6 +95,8 @@ assets = f'assets-{digest.hexdigest()[:12]}'
 (out / 'assets').rename(out / assets)
 
 page = (web / 'index.html').read_text()
+assert page.count('https://id.deskpane.app') == 2
+page = page.replace('https://id.deskpane.app', sys.argv[4])
 assert page.count('RELAYS') == 1
 page = page.replace('RELAYS', sources)
 for name in ('icon.svg', 'icon.png', 'app.css', 'js/link.js', 'js/main.js'):
