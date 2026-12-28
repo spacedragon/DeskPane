@@ -1,0 +1,16 @@
+{
+  "name": "deskpane-directory",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test 'tests/*.test.mjs'",
+    "measure": "node scripts/measure.mjs",
+    "vectors": "node scripts/vectors.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.2.3",
+    "cf": "1.4.0",
+    "miniflare": "5.20261217.1",
+    "vite": "8.4.6"
+  }
+}

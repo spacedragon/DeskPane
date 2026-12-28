@@ -1,0 +1,171 @@
+{
+  "description": "Records and numbers of the DeskPane directory, see protocol/directory.md. The secret keys are the published test keys of RFC 8032.",
+  "keys": [
+    {
+      "secret": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "public": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    },
+    {
+      "secret": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+      "public": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    }
+  ],
+  "records": [
+    {
+      "name": "put",
+      "operation": 1,
+      "time_ms": 1800000000000,
+      "relay": "https://relay.example.org/",
+      "message": "6465736b70616e652d6469726563746f72792d76310001d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a000001a3185c5000001a68747470733a2f2f72656c61792e6578616d706c652e6f72672f",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL0eMcUQW7M0Xk_ntVs_H3JUy-R-ImDCOuND4ge-cq0XQYTVLbpm1wbENeDmzr9WD5jPDkl8lCBJPkt_C9E_gkA4"
+    },
+    {
+      "name": "put_later",
+      "operation": 1,
+      "time_ms": 1800000060000,
+      "relay": "https://relay.example.org/",
+      "message": "6465736b70616e652d6469726563746f72792d76310001d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a000001a3185d3a60001a68747470733a2f2f72656c61792e6578616d706c652e6f72672f",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXTpgABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL_0aW6l0vc61Q0iv0meW-C42cXA1u9houWstnH3c61LW7JM7csbBbUrWGWKg-b5SD6k1eLKF1fXXC5jm3wJVxQQ"
+    },
+    {
+      "name": "put_relay_with_trailing_dot_and_port",
+      "operation": 1,
+      "time_ms": 1800000000000,
+      "relay": "https://relay.example.org.:8443/",
+      "message": "6465736b70616e652d6469726563746f72792d76310001d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a000001a3185c5000002068747470733a2f2f72656c61792e6578616d706c652e6f72672e3a383434332f",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAACBodHRwczovL3JlbGF5LmV4YW1wbGUub3JnLjo4NDQzLwh_jtsLkAYHrAGlOQvWnN4t4PdqoisvjRDH0ZzHWP8Te0PxqFphZ5SVduHEf4nbUbYr_8LDp9khpxbGqALO7gY"
+    },
+    {
+      "name": "put_longest_relay",
+      "operation": 1,
+      "time_ms": 1800000000000,
+      "relay": "https://relay.example.org/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "message": "6465736b70616e652d6469726563746f72792d76310001d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a000001a3185c500000ff68747470733a2f2f72656c61792e6578616d706c652e6f72672f61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAAP9odHRwczovL3JlbGF5LmV4YW1wbGUub3JnL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWETlqbtBusSGkO3ONSBioLyncuLftfwfLq4he_sbwFU2bHyzvUj_8eDaOucZVytY7WPLWoInav31dN2vVhLZP8D"
+    },
+    {
+      "name": "change_number",
+      "operation": 2,
+      "time_ms": 1800000120000,
+      "relay": "https://relay.example.org/",
+      "message": "6465736b70616e652d6469726563746f72792d76310002d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a000001a3185e24c0001a68747470733a2f2f72656c61792e6578616d706c652e6f72672f",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAALXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXiTAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL1989k3Yi_wI0F_yDoLSKz-SCmA6IhJgxiUX4FbINpDQrXdAculT1Ssx_x5gBxZAEv1Ssu7HSpTJS951D0DUHAo"
+    },
+    {
+      "name": "remove",
+      "operation": 3,
+      "time_ms": 1800000180000,
+      "relay": "",
+      "message": "6465736b70616e652d6469726563746f72792d76310003d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a000001a3185f0f200000",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAPXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXw8gAABnJamcfhYi8ZoWdCx6ZgqZdOyrZ0xobVvygZThGPSH7EgVTeNQXC-19kEBji1rYkr-je2gcEZgmYKfWSbTldkB"
+    }
+  ],
+  "invalid_records": [
+    {
+      "name": "signature_changed",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL0eMcUQW7M0Xk_ntVs_H3JUy-R-ImDCOuND4ge-cq0XQYTVLbpm1wbENeDmzr9WD5jPDkl8lCBJPkt_C9E_gkA8"
+    },
+    {
+      "name": "relay_changed_after_signing",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JmL0eMcUQW7M0Xk_ntVs_H3JUy-R-ImDCOuND4ge-cq0XQYTVLbpm1wbENeDmzr9WD5jPDkl8lCBJPkt_C9E_gkA4"
+    },
+    {
+      "name": "time_changed_after_signing",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFEAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL0eMcUQW7M0Xk_ntVs_H3JUy-R-ImDCOuND4ge-cq0XQYTVLbpm1wbENeDmzr9WD5jPDkl8lCBJPkt_C9E_gkA4"
+    },
+    {
+      "name": "signed_by_another_key",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL9DIOZCH5bVO0CI63jR3Q6KWd4LnWLNgHeQjgWEr30NTNyyB5JkFH-XuVx3s3FZ-gRmEinGegdi7gSxu9uUijws"
+    },
+    {
+      "name": "other_prefix",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYyAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL4OutzHJMOkcxQxPtRtYrvtdeB89sVQxLUhNBav1_84AqwrDrarZS_IoieQ5fdDqbVfRiNGJ9y-ck54k_WCCOQI"
+    },
+    {
+      "name": "unknown_operation",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAATXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL-1fvaRtYIaOBruL-I7-vOuZK6PUdALHUzEZhn6MRWS592V6YMCJvtW-njASQ-lbwZK2TYcUkeANRjOzSYux-Qk"
+    },
+    {
+      "name": "put_without_relay",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAAAA8RmUf2kOjoRElj_rIiFksHL5s99vOQWyekhikTOCW8QPmXGt8RcsabzQUkexi4sZRRgXs_yFSmuh3SbvINk8A"
+    },
+    {
+      "name": "remove_with_relay",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAPXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL6AO3qZj9OkQFPt3VTHcWtLBvMV8e_9qkXTgh3l4K9GrIEdA2m5HILt-2QxnqkdcU63Yp3GbYnI6kBYk7Hi50Ao"
+    },
+    {
+      "name": "relay_too_long",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAAQBodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh4oZv_oZKiX83zFAcI-uRtIJeLG6h7S0b-I_be2dSL-SbkNGgJ8tQbZAkc_5srr9FVjCLTTnHXztGpr4PpqX0Cg"
+    },
+    {
+      "name": "relay_length_wrong",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABlodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL5UZoznKHl7EjoKKPhK0u5_CWZTiWZqZlAaaFTYmVmYatBkHWEsMkPGd2oHiMUAuM6DRYAMvUb7G5hrWqH9nDAk"
+    },
+    {
+      "name": "relay_not_utf8",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3L_L00OAb0UINo-J6Y6ys41toXRCIbChJKpVUc0T2kNddpZOhm_aC-xYAMfX_Hr_emPgNchmI4AYPqxivgU_e-TZgI"
+    },
+    {
+      "name": "relay_http",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABlodHRwOi8vcmVsYXkuZXhhbXBsZS5vcmcvMy_YM6f2Al06H2PKb06xU_eozhgmpo8iTciZVSqChC3NqcwgYVB-XYTRxTuIpAc-SLgpskBt78zTrb2qxHn9CA"
+    },
+    {
+      "name": "byte_after_signature",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL0eMcUQW7M0Xk_ntVs_H3JUy-R-ImDCOuND4ge-cq0XQYTVLbpm1wbENeDmzr9WD5jPDkl8lCBJPkt_C9E_gkA4A"
+    },
+    {
+      "name": "cut_off",
+      "record": "ZGVza3BhbmUtZGlyZWN0b3J5LXYxAAHXWpgBgrEKt9VL_tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAaMYXFAAABpodHRwczovL3JlbGF5LmV4YW1wbGUub3JnL0eMcUQW7M0Xk_ntVs_H3JUy-R-ImDCOuND4ge-cq0XQYTVLbpm1wbENeDmzr9WD5jPDkl8lCBJPkt_C9E_gkA"
+    }
+  ],
+  "relays": {
+    "valid": [
+      "https://relay.example.org/",
+      "https://relay.example.org./",
+      "https://relay.example.org:8443/path",
+      "https://relay.example.org/@path",
+      "https://192.0.2.1/",
+      "https://[2001:db8::1]/",
+      "https://xn--bcher-kva.example/"
+    ],
+    "invalid": [
+      "",
+      "relay.example.org",
+      "http://relay.example.org/",
+      "wss://relay.example.org/",
+      "https://relay.example.org",
+      "https://RELAY.example.org/",
+      "https://relay.example.org:443/",
+      "https://user@relay.example.org/",
+      "https://@relay.example.org/",
+      "https://user:secret@relay.example.org/",
+      "https://relay.example.org/?a=b",
+      "https://relay.example.org/?",
+      "https://relay.example.org/#a",
+      "https://relay.example.org/#",
+      " https://relay.example.org/",
+      "https://relay.example.org/\n",
+      "https://relay.example.org\\",
+      "https://bücher.example/"
+    ]
+  },
+  "numbers": {
+    "valid": [
+      "100000006",
+      "100000011",
+      "223456781",
+      "482913053",
+      "999999999"
+    ],
+    "invalid": [
+      "",
+      "482913057",
+      "428913053",
+      "082913053",
+      "48291305",
+      "4829130530",
+      "482 913 053",
+      "４８２９１３０５３"
+    ]
+  }
+}

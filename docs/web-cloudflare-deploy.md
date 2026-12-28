@@ -40,7 +40,7 @@ Configuration lives in [`deploy/cloudflare/cloudflare.config.ts`](../deploy/clou
 [`.github/workflows/deploy-web.yml`](../.github/workflows/deploy-web.yml) runs with minimal permissions (`permissions: {}` at workflow scope, `contents: read` on jobs) and never uses `pull_request_target`:
 
 1. **Pull requests** touching web client, shared protocol/i18n crates, brand assets, or deployment files run the `build-and-verify` job only: Rust clippy, Rust tests, JS unit tests, production packaging, Chrome browser tests, deployment script self-tests, staging validation, and `npx cf workers versions create ../../dist/deskpane-web-site --dry-run`. Pull requests never receive deployment credentials.
-2. **Pushes to `main`** (including future merges such as WebRTC updates) run `build-and-verify` on that exact commit SHA first. Only after `build-and-verify` succeeds (`needs: [build-and-verify]`) does the `deploy` job run inside the `deskpane-web-production` GitHub Environment (restricted to `main`), uploading the exact artifact built by `build-and-verify` (`cf workers versions create`), shifting 100% traffic to it (`cf workers deployments create`) without touching zone/domain bindings, and verifying the live site with `scripts/verify-web-deploy.sh --expected-version`.
+2. **Pushes to `main`** (including future merges such as WebRTC updates) run `build-and-verify` on that exact commit SHA first. Only after `build-and-verify` succeeds (`needs: [build-and-verify]`) does the `deploy` job run inside the `deskpane-web-production` GitHub Environment (restricted to `main`), uploading the exact artifact built by `build-and-verify` (`cf workers versions create`), shifting 100% traffic to it (`cf workers deployments create`) without touching zone/domain bindings, archiving the `(version_id, commit_sha, SHA256SUMS)` rollback record (`deskpane-web-release-<sha>`, 90-day retention), and verifying the live site with `scripts/verify-web-deploy.sh --expected-version ... --wait-seconds 60`.
    - Note on workflow boundaries: `deploy-web.yml` is independent of `.github/workflows/ci.yml`. Before deploying a commit on `main`, `deploy-web.yml` guarantees that the browser client's own Rust, JS unit, packaging, Playwright Chrome, staging, and dry-run checks passed for that exact `github.sha`, while desktop/Host jobs in `ci.yml` run separately and do not block or trigger `deploy-web.yml`.
 3. **Manual runs** (`workflow_dispatch`) can trigger a dry run on any branch (in a separate `dry-run` concurrency group so it can never replace a queued `main` production deployment) or a production deploy from `main`.
 
@@ -95,10 +95,15 @@ Cloudflare keeps previous Worker versions, so rollback does not require rebuildi
    ```
 
 2. Obtain the independent `(version_id, SHA256SUMS)` rollback baseline for the target release (never verify a rollback against the live site's own `/SHA256SUMS`, and never pass the raw offline ZIP's `SHA256SUMS` which includes excluded files such as `serve.py`):
-   - **For releases deployed by `.github/workflows/deploy-web.yml`**: download the archived `deskpane-web-release-<COMMIT_SHA>` artifact from that commit's `Deploy Browser Client` workflow run (`SHA256SUMS`, `version_id.txt`, and `commit_sha.txt`, retained 90 days).
-   - **For the initial pre-CI baseline (`19daba9`, deployed before this workflow existed)**:
-     - Worker version ID: `d8b9d8bc-5a01-412e-8c12-5f48b68f2c78`
-     - Committed independent baseline manifest (public SHA-256 digests only, no secrets or account IDs): [`deploy/cloudflare/initial-baseline-19daba9.SHA256SUMS`](../deploy/cloudflare/initial-baseline-19daba9.SHA256SUMS)
+   - **For releases deployed by `.github/workflows/deploy-web.yml`**: download the archived `deskpane-web-release-<COMMIT_SHA>` artifact from that commit's `Deploy Browser Client` workflow run (`SHA256SUMS`, `version_id.txt`, `commit_sha.txt`, and `run_url.txt`, archived immediately after promotion and retained 90 days; note that archiving does not mark verification passed — `Verify live deployment` still fails the job on any mismatch).
+   - **Retained committed release baselines** (public SHA-256 digests only, no secrets or account IDs):
+     - **Initial pre-CI baseline (`19daba9`)**:
+       - Worker version ID: `d8b9d8bc-5a01-412e-8c12-5f48b68f2c78`
+       - Manifest: [`deploy/cloudflare/initial-baseline-19daba9.SHA256SUMS`](../deploy/cloudflare/initial-baseline-19daba9.SHA256SUMS)
+     - **First automated `main` release (`0f0ae9b126405218e6fcc8954181326381f5fcfb`)**:
+       - Worker version ID: `526cc717-429d-4500-95c5-4e7020c8828a`
+       - Source run: <https://github.com/spacedragon/DeskPane/actions/runs/52243499404> (preserved from `deskpane-web-site` artifact because post-deploy verification failed on a 2.8s edge propagation race before the archive step ran)
+       - Manifest: [`deploy/cloudflare/release-baseline-0f0ae9b.SHA256SUMS`](../deploy/cloudflare/release-baseline-0f0ae9b.SHA256SUMS)
    - **Why retained manifests are required for instant version rollback**: `deskpane_web.wasm` compiles C objects from `ring` with the host `clang`/`llvm` toolchain, so rebuilding an older commit on a different OS, compiler version, or build path can produce different `.wasm` bytes and a different `assets-<hash>` directory name than an already-uploaded Worker version. To verify an instant traffic switch to an existing `<PREVIOUS_VERSION_ID>`, always use the retained manifest captured when that version was uploaded.
 
 3. Shift 100% of traffic back to that target version immediately:
