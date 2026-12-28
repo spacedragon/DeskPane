@@ -67,6 +67,7 @@ while [ $# -gt 0 ]; do
 done
 
 python3 - "$base_url" "$expected_sums" "$expected_version" "$worker_name" "$cf_dir" "$wait_seconds" "$retry_interval" "$cf_timeout" "$ca_bundle" <<'PY'
+import contextlib
 import hashlib
 import http.client
 import json
@@ -195,6 +196,37 @@ def check_unversioned_cache(hdrs: dict, label: str):
         fail(f"Unexpected Cache-Control for unversioned resource {label}: {cc!r}")
 
 
+def _arm_watchdog():
+    if deadline is None or not (hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")):
+        return
+    rem = remaining_budget()
+    if rem is None:
+        return
+    if rem <= 0:
+        raise DeadlineExceeded(f"total wait budget ({wait_seconds:g}s) expired")
+    signal.setitimer(signal.ITIMER_REAL, rem)
+
+
+def _disarm_watchdog():
+    if deadline is not None and hasattr(signal, "setitimer"):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+@contextlib.contextmanager
+def suspend_watchdog():
+    """Disarm SIGALRM around subprocess creation, wait, and teardown without
+    extending the fixed monotonic deadline."""
+    _disarm_watchdog()
+    try:
+        yield
+    finally:
+        # Only re-arm if still within budget; callers check deadline explicitly.
+        if deadline is not None and hasattr(signal, "setitimer"):
+            rem = remaining_budget()
+            if rem is not None and rem > 0:
+                signal.setitimer(signal.ITIMER_REAL, rem)
+
+
 def terminate_process_group(proc: subprocess.Popen):
     """Terminate and reap the isolated process group launched for cf checks."""
     pgid = proc.pid
@@ -206,19 +238,18 @@ def terminate_process_group(proc: subprocess.Popen):
         try:
             proc.wait(timeout=0.3)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                pass
-    # Ensure no child spawned by the launcher outlived it in the isolated group.
+            pass
+    # Unconditionally SIGKILL the isolated process group so TERM-resistant
+    # launchers and any background children cannot outlive this check.
     try:
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
     for stream in (proc.stdout, proc.stderr):
         if stream is not None:
             try:
@@ -230,35 +261,36 @@ def terminate_process_group(proc: subprocess.Popen):
 def check_expected_version():
     if not expected_version:
         return
-    timeout = require_budget("cf workers deployments list", cf_timeout)
     env = dict(os.environ, CF_SEND_TELEMETRY="false", NO_COLOR="1")
-    proc = subprocess.Popen(
-        ["npx", "cf", "workers", "deployments", "list", "--worker", worker_name],
-        cwd=str(cf_dir),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        terminate_process_group(proc)
-        if deadline is not None:
-            raise DeadlineExceeded(
-                f"cf workers deployments list exceeded remaining wait budget ({wait_seconds:g}s)"
-            ) from exc
-        fail(f"cf workers deployments list timed out after {cf_timeout:g}s")
-    except BaseException:
-        terminate_process_group(proc)
-        raise
-    else:
-        # Clean up any stray background child left in the isolated group.
+    with suspend_watchdog():
+        timeout = require_budget("cf workers deployments list", cf_timeout)
+        proc = subprocess.Popen(
+            ["npx", "cf", "workers", "deployments", "list", "--worker", worker_name],
+            cwd=str(cf_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            terminate_process_group(proc)
+            if deadline is not None and (remaining_budget() or 0.0) <= 0:
+                raise DeadlineExceeded(
+                    f"cf workers deployments list exceeded total wait budget ({wait_seconds:g}s)"
+                ) from exc
+            if deadline is not None:
+                raise VerifyError(
+                    f"cf workers deployments list timed out after {timeout:g}s"
+                ) from exc
+            fail(f"cf workers deployments list timed out after {cf_timeout:g}s")
+        except BaseException:
+            terminate_process_group(proc)
+            raise
+        else:
+            terminate_process_group(proc)
     assert_within_deadline("cf workers deployments list")
     if proc.returncode != 0:
         fail(f"cf workers deployments list failed (exit {proc.returncode}): {stderr.strip()}")
@@ -275,14 +307,14 @@ def check_expected_version():
         fail(f"Active deployment versions mismatch: expected 100% on {expected_version}, got {versions!r}")
 
 
-# Outer real-time watchdog so slow DNS/connect/stream operations cannot exceed
-# wait_seconds even if a single socket read blocks.
+# Outer real-time watchdog for HTTP / sleep work (suspended around subprocess
+# creation and teardown so SIGALRM never interrupts process-group cleanup).
 old_alarm_handler = None
 if deadline is not None and hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"):
     def _on_alarm(signum, frame):
         raise DeadlineExceeded(f"total wait budget ({wait_seconds:g}s) expired")
     old_alarm_handler = signal.signal(signal.SIGALRM, _on_alarm)
-    signal.setitimer(signal.ITIMER_REAL, wait_seconds)
+    _arm_watchdog()
 
 try:
     # Parse independent expected SHA256SUMS manifest as the sole source of truth.

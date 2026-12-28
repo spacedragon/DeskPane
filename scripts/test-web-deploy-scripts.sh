@@ -908,6 +908,124 @@ print(json.dumps({{"deployments": [{{"versions": [{{"version_id": "11111111-1111
                 raise SystemExit(f"FAIL [pg-post-recheck] overran total budget: {elapsed:.2f}s")
             assert_child_terminated("pg-post-recheck")
 
+            # 11d (r5071456035): Overlapping timeouts — command timeout fires FIRST
+            # (--cf-timeout 0.65) and total budget (--wait-seconds 0.8) expires RIGHT
+            # INSIDE the 300ms SIGTERM grace wait while BOTH launcher and child
+            # ignore SIGTERM. Watchdog must NOT interrupt SIGKILL + reap.
+            overlap_bin = tmp / "overlap-bin"
+            overlap_bin.mkdir()
+            overlap_lpid = tmp / "overlap_lpid.txt"
+            overlap_cpid = tmp / "overlap_cpid.txt"
+            overlap_ticks = tmp / "overlap_ticks.txt"
+            overlap_npx = overlap_bin / "npx"
+            overlap_npx.write_text(
+                f"""#!/bin/sh
+trap '' TERM
+echo $$ > "{overlap_lpid}"
+{sys.executable} -c "
+import os, pathlib, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path({str(overlap_cpid)!r}).write_text(str(os.getpid()))
+ticks = pathlib.Path({str(overlap_ticks)!r})
+for i in range(200):
+    with ticks.open('a') as f: f.write(f'{{i}}\\n'); f.flush()
+    time.sleep(0.05)
+" &
+wait
+""",
+                encoding="utf-8",
+            )
+            overlap_npx.chmod(0o755)
+            overlap_env = dict(os.environ, PATH=f"{overlap_bin}:{os.environ['PATH']}")
+
+            def assert_pids_dead(pids, ticks_path, label):
+                for name, pid_path in pids:
+                    if pid_path.exists():
+                        pid = int(pid_path.read_text().strip())
+                        try:
+                            os.kill(pid, 0)
+                            try:
+                                os.kill(pid, 9)
+                            except ProcessLookupError:
+                                pass
+                            raise SystemExit(f"FAIL [{label}] {name} pid {pid} survived timeout")
+                        except ProcessLookupError:
+                            pass
+                before = ticks_path.read_text() if ticks_path.exists() else ""
+                time.sleep(0.2)
+                after = ticks_path.read_text() if ticks_path.exists() else ""
+                if before != after:
+                    raise SystemExit(f"FAIL [{label}] child heartbeat continued after exit ({len(before.splitlines())} -> {len(after.splitlines())})")
+                print(f"[ok] {label}: launcher & TERM-ignoring child dead, zero post-exit heartbeats")
+
+            assert_fail(
+                run(
+                    [
+                        "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                        "--expected-version", "11111111-1111-4111-8111-111111111111",
+                        "--wait-seconds", "0.8", "--retry-interval", "0.5", "--cf-timeout", "0.65",
+                        "--ca-bundle", str(cert_pem),
+                    ],
+                    env=overlap_env,
+                ),
+                "wait budget",
+                "overlapping cf-timeout + total deadline cleans up TERM-ignoring launcher & child",
+            )
+            if not overlap_lpid.exists() or not overlap_cpid.exists():
+                raise SystemExit("FAIL [pg-overlap] mock launcher/child did not start before command timeout")
+            assert_pids_dead([("launcher", overlap_lpid), ("child", overlap_cpid)], overlap_ticks, "pg-overlap")
+
+            # 11e (r5071456035): Startup boundary — tiny remaining budget right as
+            # post-pass cf process starts must never leak the spawned process group
+            # or allow a late success.
+            overlap_lpid.unlink(missing_ok=True)
+            overlap_cpid.unlink(missing_ok=True)
+            overlap_ticks.unlink(missing_ok=True)
+            boundary_bin = tmp / "boundary-bin"
+            boundary_bin.mkdir()
+            boundary_call = tmp / "boundary_call.txt"
+            boundary_npx = boundary_bin / "npx"
+            boundary_npx.write_text(
+                f"""#!/bin/sh
+trap '' TERM
+if [ ! -f "{boundary_call}" ]; then
+  echo 1 > "{boundary_call}"
+  printf '{{"deployments":[{{"versions":[{{"version_id":"11111111-1111-4111-8111-111111111111","percentage":100}}]}}]}}\\n'
+  exit 0
+fi
+echo $$ > "{overlap_lpid}"
+{sys.executable} -c "
+import os, pathlib, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path({str(overlap_cpid)!r}).write_text(str(os.getpid()))
+ticks = pathlib.Path({str(overlap_ticks)!r})
+for i in range(100):
+    with ticks.open('a') as f: f.write(f'{{i}}\\n'); f.flush()
+    time.sleep(0.05)
+" &
+wait
+""",
+                encoding="utf-8",
+            )
+            boundary_npx.chmod(0o755)
+            boundary_env = dict(os.environ, PATH=f"{boundary_bin}:{os.environ['PATH']}")
+            state["root_delay"] = 0.35
+            assert_fail(
+                run(
+                    [
+                        "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                        "--expected-version", "11111111-1111-4111-8111-111111111111",
+                        "--wait-seconds", "0.45", "--retry-interval", "0.2", "--cf-timeout", "30",
+                        "--ca-bundle", str(cert_pem),
+                    ],
+                    env=boundary_env,
+                ),
+                "wait budget",
+                "startup-boundary timeout during post-pass cf spawn leaks no processes",
+            )
+            state["root_delay"] = 0.0
+            assert_pids_dead([("launcher", overlap_lpid), ("child", overlap_cpid)], overlap_ticks, "pg-startup-boundary")
+
             if sibling.poll() is not None:
                 raise SystemExit("FAIL [pg-isolation] unrelated sibling process was affected by cleanup")
             print(f"[ok] process-group isolation verified: unrelated sibling pid {sibling.pid} unaffected")
