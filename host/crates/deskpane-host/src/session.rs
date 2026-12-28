@@ -4383,7 +4383,10 @@ async fn approval_must_survive_store_commit_and_credential_handoff() {
 async fn nearby_approval_keeps_unused_short_code() {
     let dir = tempfile::tempdir().unwrap();
     let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
-    rt.codes().endpoint = Some((deskpane_iroh::SecretKey::generate().public(), 1));
+    rt.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
+        deskpane_iroh::SecretKey::generate().public(),
+        &[(std::net::Ipv4Addr::LOCALHOST, 1).into()],
+    );
     let _code = rt.create_code(deskpane_code::Purpose::Temporary, false).await.unwrap();
     assert!(!rt.code_active());
     let (mut out, mut peer) = tokio::io::duplex(4096);
