@@ -2375,7 +2375,9 @@ impl Render for SessionWindowView {
         let show_release_hint = ctrl.release_hint_visible();
         let scale_mode = ctrl.scale_mode;
         let brightness = ctrl.brightness;
-        let toast = ctrl.session_toast.clone();
+        let panel = ctrl.session_panel();
+        // The card says why there is no connection, and has its own button.
+        let toast = ctrl.session_toast.clone().filter(|_| panel.is_none());
         let host_connecting = ctrl.host_link().is_connecting();
         let host_disconnected_error = matches!(ctrl.host_link(), HostLink::Error(_));
         let host_name = ctrl
@@ -2383,7 +2385,6 @@ impl Render for SessionWindowView {
             .map(|h| h.host_name.clone())
             .unwrap_or_else(|| "Host".to_string());
         let connecting = (host_connecting && toast.is_none()).then(|| tr::connecting_name(&host_name));
-        let panel = ctrl.session_panel();
         let drop_hint = if ctrl.paired_session_host().is_some() {
             tr::ft_drop_hint(&host_name)
         } else {
