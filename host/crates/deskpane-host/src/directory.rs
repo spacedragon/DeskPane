@@ -73,10 +73,7 @@ pub(crate) async fn save(path: &Path, reporter: &Reporter) -> bool {
 
 pub(crate) const DISABLED: &str = "directory-relay-disabled";
 
-fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update, correcting: bool) {
-    if correcting && update == Update::None {
-        return;
-    }
+fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update) {
     let Some(tx) = pending.take() else { return };
     let message = match update {
         Update::ChangeLimited { retry_ms } => format!(
@@ -151,7 +148,7 @@ impl Directory {
                 let relay = endpoint.addr().relay_urls().next().map(ToString::to_string);
                 let observed = reporter.observe(now(), relay.as_deref(), reenabled);
                 if observed == Update::ChangeFailed {
-                    finish_change(&mut pending, observed, false);
+                    finish_change(&mut pending, observed);
                     let _ = save(&path, &reporter).await;
                 }
                 let (active, created) = {
@@ -184,7 +181,6 @@ impl Directory {
                 } else {
                     Reply::Unavailable(0)
                 };
-                let correcting = matches!(reply, Reply::Clock(_) | Reply::Conflict(_));
                 let accepted = matches!(reply, Reply::Accepted(_));
                 let update = reporter.complete(now(), report, reply);
                 if !save(&path, &reporter).await {
@@ -195,7 +191,7 @@ impl Directory {
                 }
                 let number = (!reporter.stale()).then(|| reporter.number()).flatten();
                 rt.pairing_codes.lock().unwrap().number = number;
-                finish_change(&mut pending, update, correcting);
+                finish_change(&mut pending, update);
             }
         });
         Some(Self {
@@ -260,15 +256,15 @@ mod tests {
         assert!(r.poll(t(120_000), &key, true, true).is_some());
     }
     #[test]
-    fn correction_delivers_one_final_answer() {
-        for (first, last, expected) in [
+    fn one_click_gets_one_answer_even_on_clock_or_conflict() {
+        for (reply, expected) in [
+            (Reply::Clock(100), "Number unchanged."),
+            (Reply::Conflict(100), "Number unchanged."),
             (
-                Reply::Clock(100),
                 Reply::Limited(120_000),
                 "Change limited. Retry in 120 seconds.",
             ),
             (
-                Reply::Conflict(100),
                 Reply::Accepted(Number::canonical("100000006").unwrap()),
                 "New number 100000006",
             ),
@@ -278,16 +274,11 @@ mod tests {
             let (tx, mut rx) = oneshot::channel();
             let mut pending = Some(tx);
             assert!(r.change(t(1)));
-            let a = r.poll(t(1), &key, false, false).unwrap();
-            finish_change(&mut pending, r.complete(t(1), a, first), true);
-            assert!(matches!(
-                rx.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ));
-            let b = r.poll(t(1001), &key, false, false).unwrap();
-            finish_change(&mut pending, r.complete(t(1001), b, last), false);
+            let report = r.poll(t(1), &key, false, false).unwrap();
+            finish_change(&mut pending, r.complete(t(1), report, reply));
             assert_eq!(rx.try_recv().unwrap(), expected);
             assert!(pending.is_none());
+            assert!(r.poll(t(1001), &key, false, false).is_none());
         }
     }
     #[test]
