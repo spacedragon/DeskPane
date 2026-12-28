@@ -99,6 +99,40 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     })
     .await;
 }
+
+async fn begin_exchange(
+    rt: &HostRuntime,
+    request: &Request,
+    waiters: &tokio::sync::Semaphore,
+    verified: impl Fn() -> bool,
+    wait_lan: impl std::future::Future<Output = Result<std::net::SocketAddr, &'static str>>,
+) -> Result<deskpane_host_core::Exchange, Reason> {
+    // Only unresolved discovery requests need a slot. No attempt is
+    // charged while waiting or when the queue is full.
+    if request.entry().is_none() && request.retry_key().is_none() && !verified() {
+        let _permit = waiters.try_acquire().map_err(|_| Reason::Busy)?;
+        wait_lan.await.map_err(|_| Reason::Refused)?;
+    }
+    loop {
+        // The selected path can change during either wait.
+        let outside = !verified();
+        let start = Start::from_request(request, outside).map_err(reason)?;
+        let result = {
+            let mut codes = rt.codes();
+            let number = codes.number;
+            if codes.host.waiting_for_save(&start) {
+                Err(Error::WaitForSave)
+            } else {
+                codes.host.begin(now(), start, number)
+            }
+        };
+        match result {
+            Err(Error::WaitForSave) => tokio::time::sleep(Duration::from_millis(25)).await,
+            other => return other.map_err(reason),
+        }
+    }
+}
+
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     rt: Arc<HostRuntime>,
@@ -111,34 +145,15 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|_| Reason::Refused)?;
     let request = Request::parse(Connection::new(host, peer, exporter), read(s).await?)
         .map_err(|_| Reason::Refused)?;
-    // Only discovery needs an unresolved route to become a LAN route.
-    // No attempt is charged while waiting. Recheck the selected path below.
-    if request.entry().is_none() && request.retry_key().is_none() {
-        // Bound discovery work before admission without consuming attempts
-        // or competing with nearby approval for a slot.
-        static WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-        let _permit = WAITERS.try_acquire().map_err(|_| Reason::Refused)?;
-        deskpane_iroh::approval::wait_lan(conn)
-            .await
-            .map_err(|_| Reason::Refused)?;
-    }
-    let x = loop {
-        let outside = deskpane_iroh::approval::verified(conn).is_none_or(|a| !a.is_ipv4());
-        let start = Start::from_request(&request, outside).map_err(reason)?;
-        let result = {
-            let mut codes = rt.codes();
-            let number = codes.number;
-            if codes.host.waiting_for_save(&start) {
-                Err(Error::WaitForSave)
-            } else {
-                codes.host.begin(now(), start, number)
-            }
-        };
-        match result {
-            Err(Error::WaitForSave) => tokio::time::sleep(Duration::from_millis(25)).await,
-            other => break other.map_err(reason)?,
-        }
-    };
+    static WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let x = begin_exchange(
+        &rt,
+        &request,
+        &WAITERS,
+        || deskpane_iroh::approval::verified(conn).is_some_and(|a| a.is_ipv4()),
+        deskpane_iroh::approval::wait_lan(conn),
+    )
+    .await?;
     let (proof, reply) = if request.retry_key().is_some() {
         request.answer_retry(x.retry_credential())?
     } else {
