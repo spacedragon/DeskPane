@@ -223,7 +223,8 @@ jobs:
           echo "version_id=${version_id}" >> "$GITHUB_OUTPUT"
 
       - name: Prepare independent rollback record
-        if: ${{ steps.cf_deploy.outputs.version_id != '' }}
+        id: prepare_rollback
+        if: ${{ steps.cf_deploy.outcome == 'success' && steps.cf_deploy.outputs.version_id != '' }}
         run: |
           mkdir -p dist/rollback-record
           cp dist/deskpane-web-site/SHA256SUMS dist/rollback-record/SHA256SUMS
@@ -232,7 +233,8 @@ jobs:
           printf '%s\n' "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > dist/rollback-record/run_url.txt
 
       - name: Archive independent rollback record
-        if: ${{ steps.cf_deploy.outputs.version_id != '' }}
+        id: archive_rollback
+        if: ${{ steps.cf_deploy.outcome == 'success' && steps.cf_deploy.outputs.version_id != '' && steps.prepare_rollback.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deskpane-web-release-${{ github.sha }}
@@ -242,6 +244,7 @@ jobs:
           retention-days: 90
 
       - name: Verify live deployment
+        if: ${{ !cancelled() && steps.cf_deploy.outcome == 'success' && steps.cf_deploy.outputs.version_id != '' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

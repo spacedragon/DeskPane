@@ -67,6 +67,7 @@ import http.client
 import json
 import os
 import pathlib
+import signal
 import ssl
 import subprocess
 import sys
@@ -110,7 +111,48 @@ no_redirect_opener = urllib.request.build_opener(
 )
 
 
+class VerifyError(Exception):
+    pass
+
+
+class DeadlineExceeded(Exception):
+    pass
+
+
+def fail(msg: str):
+    raise VerifyError(msg)
+
+
+# When --wait-seconds > 0, enforce a single monotonic total deadline across the
+# entire verification run (control-plane checks, every HTTP request, retries,
+# and final completion). When --wait-seconds == 0, run a single pass with no
+# artificial total-budget cutoff.
+deadline = (time.monotonic() + wait_seconds) if wait_seconds > 0 else None
+
+
+def remaining_budget():
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+def require_budget(stage: str, default_timeout: float) -> float:
+    rem = remaining_budget()
+    if rem is None:
+        return default_timeout
+    if rem <= 0:
+        raise DeadlineExceeded(f"total wait budget ({wait_seconds:g}s) expired before {stage}")
+    return min(default_timeout, rem)
+
+
+def assert_within_deadline(stage: str):
+    rem = remaining_budget()
+    if rem is not None and rem <= 0:
+        raise DeadlineExceeded(f"total wait budget ({wait_seconds:g}s) expired during {stage}")
+
+
 def fetch(url: str):
+    timeout = require_budget(f"GET {url}", 20.0)
     req = urllib.request.Request(
         url,
         headers={
@@ -119,18 +161,14 @@ def fetch(url: str):
         },
     )
     try:
-        with no_redirect_opener.open(req, timeout=20) as resp:
-            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        with no_redirect_opener.open(req, timeout=timeout) as resp:
+            body = resp.read()
+            assert_within_deadline(f"GET {url}")
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, body
     except urllib.error.HTTPError as err:
-        return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
-
-
-class VerifyError(Exception):
-    pass
-
-
-def fail(msg: str):
-    raise VerifyError(msg)
+        body = err.read()
+        assert_within_deadline(f"GET {url}")
+        return err.code, {k.lower(): v for k, v in err.headers.items()}, body
 
 
 def check_security_headers(hdrs: dict, label: str):
@@ -151,33 +189,49 @@ def check_unversioned_cache(hdrs: dict, label: str):
         fail(f"Unexpected Cache-Control for unversioned resource {label}: {cc!r}")
 
 
-# 0. Optionally verify active Cloudflare deployment version ID (100% traffic).
-try:
-    if expected_version:
-        env = dict(os.environ, CF_SEND_TELEMETRY="false", NO_COLOR="1")
+def check_expected_version():
+    if not expected_version:
+        return
+    timeout = require_budget("cf workers deployments list", 30.0)
+    env = dict(os.environ, CF_SEND_TELEMETRY="false", NO_COLOR="1")
+    try:
         proc = subprocess.run(
             ["npx", "cf", "workers", "deployments", "list", "--worker", worker_name],
             cwd=str(cf_dir),
             env=env,
             capture_output=True,
             text=True,
+            timeout=timeout,
             check=False,
         )
-        if proc.returncode != 0:
-            fail(f"cf workers deployments list failed (exit {proc.returncode}): {proc.stderr.strip()}")
-        try:
-            data = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
-            fail(f"Could not parse cf workers deployments list JSON: {exc}")
-        deployments = data.get("deployments") if isinstance(data, dict) else None
-        if not deployments:
-            fail(f"No deployments returned for worker {worker_name}")
-        active = deployments[0]
-        versions = active.get("versions") or []
-        if len(versions) != 1 or versions[0].get("version_id") != expected_version or versions[0].get("percentage") != 100:
-            fail(f"Active deployment versions mismatch: expected 100% on {expected_version}, got {versions!r}")
-        print(f"[ok] Active Cloudflare deployment routes 100% to expected version {expected_version}")
+    except subprocess.TimeoutExpired as exc:
+        raise DeadlineExceeded(f"cf workers deployments list exceeded remaining wait budget ({wait_seconds:g}s)") from exc
+    assert_within_deadline("cf workers deployments list")
+    if proc.returncode != 0:
+        fail(f"cf workers deployments list failed (exit {proc.returncode}): {proc.stderr.strip()}")
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        fail(f"Could not parse cf workers deployments list JSON: {exc}")
+    deployments = data.get("deployments") if isinstance(data, dict) else None
+    if not deployments:
+        fail(f"No deployments returned for worker {worker_name}")
+    active = deployments[0]
+    versions = active.get("versions") or []
+    if len(versions) != 1 or versions[0].get("version_id") != expected_version or versions[0].get("percentage") != 100:
+        fail(f"Active deployment versions mismatch: expected 100% on {expected_version}, got {versions!r}")
 
+
+# Outer real-time watchdog so slow DNS/connect/stream operations cannot exceed
+# wait_seconds even if a single socket read blocks.
+old_alarm_handler = None
+if deadline is not None and hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"):
+    def _on_alarm(signum, frame):
+        raise DeadlineExceeded(f"total wait budget ({wait_seconds:g}s) expired")
+    old_alarm_handler = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, wait_seconds)
+
+try:
     # Parse independent expected SHA256SUMS manifest as the sole source of truth.
     expected_bytes = expected_sums_path.read_bytes()
     entries = []
@@ -196,146 +250,173 @@ try:
     expected_map = {rel: digest for digest, rel in entries}
     if "index.html" not in expected_map:
         fail(f"Expected SHA256SUMS missing index.html entry: {expected_sums_path}")
+
+    # 0. Control-plane check fails fast on version/traffic mismatch.
+    if expected_version:
+        check_expected_version()
+        print(f"[ok] Active Cloudflare deployment routes 100% to expected version {expected_version}")
+
+    def verify_edge_once():
+        assert_within_deadline("start of edge pass")
+        logs = []
+        # 1. Verify HTTP -> HTTPS redirect on the root domain (standard port 443 only).
+        if parsed.port is None:
+            conn_timeout = require_budget(f"HEAD http://{host}/", 15.0)
+            conn = http.client.HTTPConnection(host, 80, timeout=conn_timeout)
+            try:
+                conn.request("HEAD", "/", headers={"Host": host, "User-Agent": "DeskPane-Deploy-Verify/1.0"})
+                resp = conn.getresponse()
+                loc = resp.getheader("Location") or ""
+                assert_within_deadline(f"HEAD http://{host}/")
+                if resp.status not in (301, 302, 307, 308) or not loc.startswith(f"https://{host}"):
+                    fail(f"Expected HTTP->HTTPS redirect for http://{host}/, got status={resp.status} location={loc!r}")
+                logs.append(f"[ok] HTTP -> HTTPS redirect: {resp.status} -> {loc}")
+            finally:
+                conn.close()
+
+        # 2. Verify root page (/) HTTPS response, headers, cache policy, and EXACT bytes.
+        status_root, headers_root, root_body = fetch(f"{base_url}/")
+        if status_root != 200:
+            fail(f"GET {base_url}/ returned HTTP {status_root}")
+
+        ct = headers_root.get("content-type", "")
+        if "text/html" not in ct.lower():
+            fail(f"Unexpected Content-Type for /: {ct!r}")
+
+        check_unversioned_cache(headers_root, "/")
+        check_security_headers(headers_root, "/")
+
+        root_digest = hashlib.sha256(root_body).hexdigest()
+        if root_digest != expected_map["index.html"]:
+            fail(
+                f"Root page / SHA-256 mismatch against expected index.html: "
+                f"expected {expected_map['index.html']}, got {root_digest}"
+            )
+
+        root_text = root_body.decode("utf-8")
+        if "RELAYS" in root_text or "Content-Security-Policy" not in root_text:
+            fail("Root page / content check failed")
+        logs.append(f"[ok] HTTPS root page /: 200, exact bytes + headers + cache policy verified ({headers_root.get('cache-control')})")
+
+        # 3. Verify /SHA256SUMS matches independent manifest AND has no-cache + security headers.
+        status_sums, headers_sums, sums_body = fetch(f"{base_url}/SHA256SUMS")
+        if status_sums != 200:
+            fail(f"GET {base_url}/SHA256SUMS returned HTTP {status_sums}")
+        check_unversioned_cache(headers_sums, "/SHA256SUMS")
+        check_security_headers(headers_sums, "/SHA256SUMS")
+        if sums_body != expected_bytes:
+            fail(f"Live /SHA256SUMS does not match independent manifest {expected_sums_path}")
+        logs.append(f"[ok] Live /SHA256SUMS matches {expected_sums_path} (Cache-Control: {headers_sums.get('cache-control')})")
+
+        # 4. Verify every file listed in the independent expected manifest.
+        expected_mimes = {
+            ".html": "text/html",
+            ".js": "javascript",
+            ".css": "text/css",
+            ".wasm": "application/wasm",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".webmanifest": "manifest+json",
+        }
+
+        wasm_checked = 0
+        immutable_checked = 0
+        for expected_digest, rel in entries:
+            if rel == "index.html":
+                # With Cloudflare htmlHandling="auto-trailing-slash", /index.html
+                # canonicalizes to / (307). Verify its redirect/cache policy too (root
+                # bytes were already verified above).
+                st_idx, hdrs_idx, body_idx = fetch(f"{base_url}/index.html")
+                if st_idx in (301, 302, 307, 308):
+                    loc = hdrs_idx.get("location", "")
+                    if loc not in ("/", f"{base_url}/"):
+                        fail(f"Unexpected redirect target for /index.html: {loc!r}")
+                    check_unversioned_cache(hdrs_idx, "/index.html")
+                    check_security_headers(hdrs_idx, "/index.html")
+                    continue
+                if st_idx != 200:
+                    fail(f"GET {base_url}/index.html returned HTTP {st_idx}")
+                st, hdrs, body = st_idx, hdrs_idx, body_idx
+            else:
+                st, hdrs, body = fetch(f"{base_url}/{rel}")
+                if st != 200:
+                    fail(f"GET {base_url}/{rel} returned HTTP {st}")
+
+            actual_digest = hashlib.sha256(body).hexdigest()
+            if actual_digest != expected_digest:
+                fail(f"SHA-256 mismatch for {rel}: expected {expected_digest}, got {actual_digest}")
+
+            suffix = pathlib.Path(rel).suffix.lower()
+            if suffix in expected_mimes:
+                mime = hdrs.get("content-type", "").lower()
+                if expected_mimes[suffix] not in mime:
+                    fail(f"Unexpected Content-Type for {rel}: {mime!r} (expected {expected_mimes[suffix]!r})")
+                if suffix == ".wasm":
+                    wasm_checked += 1
+
+            if rel.startswith("assets-"):
+                asset_cc = hdrs.get("cache-control", "").lower()
+                if "immutable" not in asset_cc or "max-age=31536000" not in asset_cc or "no-cache" in asset_cc:
+                    fail(f"Unexpected Cache-Control for versioned asset {rel}: {asset_cc!r}")
+                immutable_checked += 1
+            else:
+                check_unversioned_cache(hdrs, f"/{rel}")
+
+            if hdrs.get("x-content-type-options", "").lower() != "nosniff":
+                fail(f"Missing X-Content-Type-Options: nosniff on {rel}")
+
+        if wasm_checked == 0:
+            fail("No .wasm file verified in expected SHA256SUMS")
+        if immutable_checked == 0:
+            fail("No versioned /assets-* files verified in expected SHA256SUMS")
+
+        logs.append(f"[ok] Verified {len(entries)} files (SHA-256 + MIME + Cache-Control; {wasm_checked} wasm, {immutable_checked} immutable assets)")
+
+        # 5. Verify excluded / non-public paths return 404.
+        for blocked in ("/serve.py", "/README.txt", "/test-pattern.html", "/test-pattern.js", "/_headers"):
+            st, _, _ = fetch(f"{base_url}{blocked}")
+            if st != 404:
+                fail(f"Expected 404 for excluded path {blocked}, got HTTP {st}")
+
+        logs.append("[ok] Excluded paths return 404")
+        assert_within_deadline("completion of edge pass")
+        return logs
+
+    attempt = 0
+    while True:
+        assert_within_deadline(f"attempt {attempt + 1}")
+        attempt += 1
+        try:
+            logs = verify_edge_once()
+            # If retries occurred, reconfirm target version still holds 100% traffic
+            # before reporting success.
+            if attempt > 1 and expected_version:
+                check_expected_version()
+            assert_within_deadline("final verification check")
+            for line in logs:
+                print(line)
+            break
+        except DeadlineExceeded:
+            raise
+        except (VerifyError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            if deadline is None:
+                raise SystemExit(f"VERIFY FAILED: {exc}")
+            rem = remaining_budget()
+            if rem is None or rem <= retry_interval:
+                raise SystemExit(
+                    f"VERIFY FAILED: {exc} (total wait budget {wait_seconds:g}s exhausted after {attempt} attempt(s); "
+                    f"{max(0.0, rem or 0.0):.2f}s remaining < retry interval {retry_interval:g}s)"
+                )
+            print(f"[retry {attempt}] Edge propagation pending ({exc}); retrying in {retry_interval:g}s ({rem:.2f}s left)...", file=sys.stderr)
+            time.sleep(retry_interval)
+            assert_within_deadline(f"retry backoff after attempt {attempt}")
+except DeadlineExceeded as exc:
+    raise SystemExit(f"VERIFY FAILED: {exc}")
 except VerifyError as exc:
     raise SystemExit(f"VERIFY FAILED: {exc}")
-
-
-def verify_edge_once():
-    logs = []
-    # 1. Verify HTTP -> HTTPS redirect on the root domain (standard port 443 only).
-    if parsed.port is None:
-        conn = http.client.HTTPConnection(host, 80, timeout=15)
-        try:
-            conn.request("HEAD", "/", headers={"Host": host, "User-Agent": "DeskPane-Deploy-Verify/1.0"})
-            resp = conn.getresponse()
-            loc = resp.getheader("Location") or ""
-            if resp.status not in (301, 302, 307, 308) or not loc.startswith(f"https://{host}"):
-                fail(f"Expected HTTP->HTTPS redirect for http://{host}/, got status={resp.status} location={loc!r}")
-            logs.append(f"[ok] HTTP -> HTTPS redirect: {resp.status} -> {loc}")
-        finally:
-            conn.close()
-
-    # 2. Verify root page (/) HTTPS response, headers, cache policy, and EXACT bytes.
-    status_root, headers_root, root_body = fetch(f"{base_url}/")
-    if status_root != 200:
-        fail(f"GET {base_url}/ returned HTTP {status_root}")
-
-    ct = headers_root.get("content-type", "")
-    if "text/html" not in ct.lower():
-        fail(f"Unexpected Content-Type for /: {ct!r}")
-
-    check_unversioned_cache(headers_root, "/")
-    check_security_headers(headers_root, "/")
-
-    root_digest = hashlib.sha256(root_body).hexdigest()
-    if root_digest != expected_map["index.html"]:
-        fail(
-            f"Root page / SHA-256 mismatch against expected index.html: "
-            f"expected {expected_map['index.html']}, got {root_digest}"
-        )
-
-    root_text = root_body.decode("utf-8")
-    if "RELAYS" in root_text or "Content-Security-Policy" not in root_text:
-        fail("Root page / content check failed")
-    logs.append(f"[ok] HTTPS root page /: 200, exact bytes + headers + cache policy verified ({headers_root.get('cache-control')})")
-
-    # 3. Verify /SHA256SUMS matches independent manifest AND has no-cache + security headers.
-    status_sums, headers_sums, sums_body = fetch(f"{base_url}/SHA256SUMS")
-    if status_sums != 200:
-        fail(f"GET {base_url}/SHA256SUMS returned HTTP {status_sums}")
-    check_unversioned_cache(headers_sums, "/SHA256SUMS")
-    check_security_headers(headers_sums, "/SHA256SUMS")
-    if sums_body != expected_bytes:
-        fail(f"Live /SHA256SUMS does not match independent manifest {expected_sums_path}")
-    logs.append(f"[ok] Live /SHA256SUMS matches {expected_sums_path} (Cache-Control: {headers_sums.get('cache-control')})")
-
-    # 4. Verify every file listed in the independent expected manifest.
-    expected_mimes = {
-        ".html": "text/html",
-        ".js": "javascript",
-        ".css": "text/css",
-        ".wasm": "application/wasm",
-        ".svg": "image/svg+xml",
-        ".png": "image/png",
-        ".webmanifest": "manifest+json",
-    }
-
-    wasm_checked = 0
-    immutable_checked = 0
-    for expected_digest, rel in entries:
-        if rel == "index.html":
-            # With Cloudflare htmlHandling="auto-trailing-slash", /index.html
-            # canonicalizes to / (307). Verify its redirect/cache policy too (root
-            # bytes were already verified above).
-            st_idx, hdrs_idx, body_idx = fetch(f"{base_url}/index.html")
-            if st_idx in (301, 302, 307, 308):
-                loc = hdrs_idx.get("location", "")
-                if loc not in ("/", f"{base_url}/"):
-                    fail(f"Unexpected redirect target for /index.html: {loc!r}")
-                check_unversioned_cache(hdrs_idx, "/index.html")
-                check_security_headers(hdrs_idx, "/index.html")
-                continue
-            if st_idx != 200:
-                fail(f"GET {base_url}/index.html returned HTTP {st_idx}")
-            st, hdrs, body = st_idx, hdrs_idx, body_idx
-        else:
-            st, hdrs, body = fetch(f"{base_url}/{rel}")
-            if st != 200:
-                fail(f"GET {base_url}/{rel} returned HTTP {st}")
-
-        actual_digest = hashlib.sha256(body).hexdigest()
-        if actual_digest != expected_digest:
-            fail(f"SHA-256 mismatch for {rel}: expected {expected_digest}, got {actual_digest}")
-
-        suffix = pathlib.Path(rel).suffix.lower()
-        if suffix in expected_mimes:
-            mime = hdrs.get("content-type", "").lower()
-            if expected_mimes[suffix] not in mime:
-                fail(f"Unexpected Content-Type for {rel}: {mime!r} (expected {expected_mimes[suffix]!r})")
-            if suffix == ".wasm":
-                wasm_checked += 1
-
-        if rel.startswith("assets-"):
-            asset_cc = hdrs.get("cache-control", "").lower()
-            if "immutable" not in asset_cc or "max-age=31536000" not in asset_cc or "no-cache" in asset_cc:
-                fail(f"Unexpected Cache-Control for versioned asset {rel}: {asset_cc!r}")
-            immutable_checked += 1
-        else:
-            check_unversioned_cache(hdrs, f"/{rel}")
-
-        if hdrs.get("x-content-type-options", "").lower() != "nosniff":
-            fail(f"Missing X-Content-Type-Options: nosniff on {rel}")
-
-    if wasm_checked == 0:
-        fail("No .wasm file verified in expected SHA256SUMS")
-    if immutable_checked == 0:
-        fail("No versioned /assets-* files verified in expected SHA256SUMS")
-
-    logs.append(f"[ok] Verified {len(entries)} files (SHA-256 + MIME + Cache-Control; {wasm_checked} wasm, {immutable_checked} immutable assets)")
-
-    # 5. Verify excluded / non-public paths return 404.
-    for blocked in ("/serve.py", "/README.txt", "/test-pattern.html", "/test-pattern.js", "/_headers"):
-        st, _, _ = fetch(f"{base_url}{blocked}")
-        if st != 404:
-            fail(f"Expected 404 for excluded path {blocked}, got HTTP {st}")
-
-    logs.append("[ok] Excluded paths return 404")
-    return logs
-
-
-deadline = time.monotonic() + wait_seconds
-attempt = 0
-while True:
-    attempt += 1
-    try:
-        for line in verify_edge_once():
-            print(line)
-        break
-    except (VerifyError, urllib.error.URLError, TimeoutError, OSError) as exc:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise SystemExit(f"VERIFY FAILED: {exc}")
-        sleep_for = min(retry_interval, remaining)
-        print(f"[retry {attempt}] Edge propagation pending ({exc}); retrying in {sleep_for:.1f}s...", file=sys.stderr)
-        time.sleep(sleep_for)
+finally:
+    if deadline is not None and hasattr(signal, "setitimer"):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if old_alarm_handler is not None:
+            signal.signal(signal.SIGALRM, old_alarm_handler)
 PY

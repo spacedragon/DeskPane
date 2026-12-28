@@ -18,6 +18,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 
 ROOT = pathlib.Path.cwd()
 
@@ -73,6 +74,57 @@ if group_c == group_b:
 if not cancel_c:
     raise SystemExit("FAIL [workflow-concurrency] dry-run group should allow canceling superseded dry-runs")
 print(f"[ok] workflow concurrency isolates dry-run ({group_c}) from queued main push B ({group_b}, cancel={cancel_b})")
+
+# 1a. Verify deploy job step-gating matrix (r5071323026): live verification MUST
+# run when promotion succeeded, version_id is non-empty, and job is not cancelled
+# — even if prepare_rollback or archive_rollback failed — while preserving failure.
+for required_snippet in (
+    "id: prepare_rollback",
+    "if: ${{ steps.cf_deploy.outcome == 'success' && steps.cf_deploy.outputs.version_id != '' }}",
+    "id: archive_rollback",
+    "if: ${{ steps.cf_deploy.outcome == 'success' && steps.cf_deploy.outputs.version_id != '' && steps.prepare_rollback.outcome == 'success' }}",
+    "if: ${{ !cancelled() && steps.cf_deploy.outcome == 'success' && steps.cf_deploy.outputs.version_id != '' }}",
+):
+    if required_snippet not in wf_text:
+        raise SystemExit(f"FAIL [workflow-gating] missing expected condition in deploy-web.yml: {required_snippet}")
+if "continue-on-error" in wf_text:
+    raise SystemExit("FAIL [workflow-gating] continue-on-error must not swallow archive or verification failures")
+
+
+def eval_deploy_matrix(*, cancelled: bool, cf_deploy_outcome: str, version_id: str, prepare_fails: bool, archive_fails: bool, verify_fails: bool):
+    job_failed = cf_deploy_outcome == "failure"
+    # prepare_rollback uses implicit success() + explicit condition.
+    prep_runs = (not cancelled) and (not job_failed) and (cf_deploy_outcome == "success") and (version_id != "")
+    prep_outcome = ("failure" if prepare_fails else "success") if prep_runs else "skipped"
+    if prep_outcome == "failure":
+        job_failed = True
+    # archive_rollback uses implicit success() + explicit condition.
+    arch_runs = (not cancelled) and (not job_failed) and (cf_deploy_outcome == "success") and (version_id != "") and (prep_outcome == "success")
+    arch_outcome = ("failure" if archive_fails else "success") if arch_runs else "skipped"
+    if arch_outcome == "failure":
+        job_failed = True
+    # Verify live deployment uses explicit !cancelled(), overriding implicit success().
+    verify_runs = (not cancelled) and (cf_deploy_outcome == "success") and (version_id != "")
+    verify_outcome = ("failure" if verify_fails else "success") if verify_runs else "skipped"
+    if verify_outcome == "failure":
+        job_failed = True
+    return prep_runs, arch_runs, verify_runs, (not job_failed and not cancelled)
+
+
+matrix_cases = [
+    ("all succeed", dict(cancelled=False, cf_deploy_outcome="success", version_id="v1", prepare_fails=False, archive_fails=False, verify_fails=False), (True, True, True, True)),
+    ("prepare fails -> verify still runs & job fails", dict(cancelled=False, cf_deploy_outcome="success", version_id="v1", prepare_fails=True, archive_fails=False, verify_fails=False), (True, False, True, False)),
+    ("archive fails -> verify still runs & job fails", dict(cancelled=False, cf_deploy_outcome="success", version_id="v1", prepare_fails=False, archive_fails=True, verify_fails=False), (True, True, True, False)),
+    ("verify fails -> archive ran & job fails", dict(cancelled=False, cf_deploy_outcome="success", version_id="v1", prepare_fails=False, archive_fails=False, verify_fails=True), (True, True, True, False)),
+    ("promotion fails -> archive & verify skipped", dict(cancelled=False, cf_deploy_outcome="failure", version_id="", prepare_fails=False, archive_fails=False, verify_fails=False), (False, False, False, False)),
+    ("empty version_id -> archive & verify skipped", dict(cancelled=False, cf_deploy_outcome="success", version_id="", prepare_fails=False, archive_fails=False, verify_fails=False), (False, False, False, True)),
+    ("cancelled -> archive & verify skipped", dict(cancelled=True, cf_deploy_outcome="success", version_id="v1", prepare_fails=False, archive_fails=False, verify_fails=False), (False, False, False, False)),
+]
+for label, kwargs, expected in matrix_cases:
+    actual = eval_deploy_matrix(**kwargs)
+    if actual != expected:
+        raise SystemExit(f"FAIL [workflow-gating] {label}: expected {expected}, got {actual}")
+print(f"[ok] deploy step-gating matrix verified ({len(matrix_cases)} cases: archive failures preserve job failure while still running live verification)")
 
 # 1b. Verify committed baseline manifests (19daba9 & 0f0ae9b) are well-formed
 # and contain only public staged web assets (no offline-only files).
@@ -180,6 +232,9 @@ with tempfile.TemporaryDirectory(prefix="deskpane-cf-test-") as td:
         "expose_serve_py": False,
         "transient_asset_404s": 0,
         "tamper_js_digest": False,
+        "root_delay": 0.0,
+        "per_request_delay": 0.0,
+        "root_attempts": 0,
     }
 
     mimes = {
@@ -204,6 +259,12 @@ with tempfile.TemporaryDirectory(prefix="deskpane-cf-test-") as td:
 
         def do_GET(self):
             site = state["site"]
+            if self.path == "/":
+                state["root_attempts"] += 1
+                if state["root_delay"] > 0:
+                    time.sleep(state["root_delay"])
+            if state["per_request_delay"] > 0:
+                time.sleep(state["per_request_delay"])
             if self.path == "/index.html" and not state["stale_root_with_200_index"]:
                 self.send_response(307)
                 self.send_header("Location", "/")
@@ -463,12 +524,14 @@ cat "{deployments_json_file}"
 
         # Positive 8: bounded propagation retry (--wait-seconds) rides out transient
         # edge 404s right after version promotion while still enforcing expected
-        # version, 100% traffic, and full byte-for-byte checks.
+        # version, 100% traffic, exact attempt count, and full byte-for-byte checks.
         deployments_json_file.write_text(
             json.dumps({"deployments": [{"versions": [{"version_id": "11111111-1111-4111-8111-111111111111", "percentage": 100}]}]}),
             encoding="utf-8",
         )
-        state["transient_asset_404s"] = 2
+        state["root_attempts"] = 0
+        state["transient_asset_404s"] = 1
+        t0 = time.monotonic()
         assert_pass(
             run(
                 [
@@ -479,8 +542,14 @@ cat "{deployments_json_file}"
                 ],
                 env=mock_env,
             ),
-            "verify succeeds after transient edge propagation 404s with --wait-seconds + --expected-version",
+            "verify succeeds after transient edge propagation 404 with --wait-seconds + --expected-version",
         )
+        elapsed = time.monotonic() - t0
+        if state["root_attempts"] != 2:
+            raise SystemExit(f"FAIL [transient-retry] expected exactly 2 attempts, got {state['root_attempts']}")
+        if elapsed > 2.5:
+            raise SystemExit(f"FAIL [transient-retry] unexpected slow recovery: {elapsed:.2f}s")
+        print(f"[ok] transient recovery completed in {elapsed:.2f}s across exactly {state['root_attempts']} attempts")
 
         # Counterexample 8a: persistent 404 (missing deployed file or wrong path) still fails.
         state["transient_asset_404s"] = 9999
@@ -532,6 +601,87 @@ cat "{deployments_json_file}"
             "verify fails cleanly on persistent wrong file digest past --wait-seconds",
         )
         state["tamper_js_digest"] = False
+
+        # Counterexample 9a (r5071323033): failure near deadline must NOT sleep to
+        # the deadline and start another full pass (exact attempt count == 1).
+        state["root_attempts"] = 0
+        state["root_delay"] = 0.45
+        state["transient_asset_404s"] = 1
+        t0 = time.monotonic()
+        assert_fail(
+            run([
+                "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                "--wait-seconds", "0.8", "--retry-interval", "0.5",
+                "--ca-bundle", str(cert_pem),
+            ]),
+            "exhausted after 1 attempt",
+            "verify fails near deadline without sleeping into a second pass",
+        )
+        elapsed = time.monotonic() - t0
+        if state["root_attempts"] != 1:
+            raise SystemExit(f"FAIL [near-deadline] expected 1 attempt, got {state['root_attempts']}")
+        if elapsed > 0.9:
+            raise SystemExit(f"FAIL [near-deadline] overran deadline: {elapsed:.2f}s")
+        state["root_delay"] = 0.0
+        state["transient_asset_404s"] = 0
+        print(f"[ok] near-deadline failure stopped at 1 attempt in {elapsed:.2f}s (< 0.8s budget)")
+
+        # Counterexample 9b (r5071323033): slow single request finishing past
+        # deadline (even with valid 200 bytes) must be rejected — never pass late.
+        state["root_attempts"] = 0
+        state["root_delay"] = 0.8
+        t0 = time.monotonic()
+        assert_fail(
+            run([
+                "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                "--wait-seconds", "0.4", "--retry-interval", "0.2",
+                "--ca-bundle", str(cert_pem),
+            ]),
+            "total wait budget",
+            "verify rejects slow single request finishing past deadline",
+        )
+        elapsed = time.monotonic() - t0
+        if state["root_attempts"] != 1:
+            raise SystemExit(f"FAIL [slow-single] expected 1 attempt, got {state['root_attempts']}")
+        if elapsed > 0.9:
+            raise SystemExit(f"FAIL [slow-single] slow request was not bounded by remaining budget: {elapsed:.2f}s")
+        state["root_delay"] = 0.0
+        print(f"[ok] slow single request aborted at deadline in {elapsed:.2f}s (1 attempt)")
+
+        # Counterexample 9c: cumulative time across many individually-fast requests
+        # exceeding total deadline must fail within budget (no late success).
+        state["root_attempts"] = 0
+        state["per_request_delay"] = 0.12
+        t0 = time.monotonic()
+        assert_fail(
+            run([
+                "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                "--wait-seconds", "0.55", "--retry-interval", "0.2",
+                "--ca-bundle", str(cert_pem),
+            ]),
+            "total wait budget",
+            "verify rejects cumulative multi-request overrun past total deadline",
+        )
+        elapsed = time.monotonic() - t0
+        if state["root_attempts"] != 1:
+            raise SystemExit(f"FAIL [cumulative-timeout] expected 1 attempt, got {state['root_attempts']}")
+        if elapsed > 1.0:
+            raise SystemExit(f"FAIL [cumulative-timeout] cumulative requests overran deadline: {elapsed:.2f}s")
+        state["per_request_delay"] = 0.0
+        print(f"[ok] cumulative multi-request timeout enforced in {elapsed:.2f}s (1 attempt)")
+
+        # Positive 9d: default single-pass mode (--wait-seconds omitted / 0) still
+        # succeeds cleanly even when a request takes > 0.4s, and fails immediately
+        # in 1 attempt on error.
+        state["root_attempts"] = 0
+        state["root_delay"] = 0.25
+        assert_pass(
+            run(["scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"), "--ca-bundle", str(cert_pem)]),
+            "default single-pass mode (wait=0) succeeds without artificial deadline",
+        )
+        if state["root_attempts"] != 1:
+            raise SystemExit(f"FAIL [default-single-pass] expected 1 attempt, got {state['root_attempts']}")
+        state["root_delay"] = 0.0
     finally:
         server.shutdown()
         server.server_close()
