@@ -11,15 +11,15 @@ const live = (page) => page.locator('#picture.live').waitFor();
 const home = (page) => page.locator('#home').waitFor();
 const problem = (page, text) => page.locator('#problem').filter({ hasText: text }).waitFor();
 
-async function setup(t, { paired = false, start = true } = {}) {
+async function setup(t, { paired = false, start = true, second } = {}) {
   const host = await startHost({ paired });
   await host('fixture');
-  const record = await host('record');
+  let record = await host('record');
   const lookups = [];
   const site = await serve(host.relay, (req, res) => {
     lookups.push({ path: req.url, referrer: req.headers.referer });
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(record));
-  });
+  }, second ? [second.relay] : []);
   const context = await browser.newContext({ locale: 'en-US' });
   t.after(async () => {
     await context.close();
@@ -28,7 +28,7 @@ async function setup(t, { paired = false, start = true } = {}) {
   });
   // The signed directory protocol requires HTTPS. Substitute only the
   // loopback relay's socket transport after the signature has been checked.
-  await context.addInitScript((relay) => {
+  for (const relayHost of [host, second].filter(Boolean)) await context.addInitScript((relay) => {
     const local = (url) => String(url).replace('wss://' + relay, 'ws://' + relay)
       .replace('https://' + relay, 'http://' + relay);
     window.WebSocket = class extends WebSocket {
@@ -36,7 +36,7 @@ async function setup(t, { paired = false, start = true } = {}) {
     };
     const fetch = window.fetch;
     window.fetch = (url, options) => fetch(url instanceof Request ? new Request(local(url.url), url) : local(url), options);
-  }, host.relay);
+  }, relayHost.relay);
   const page = await context.newPage();
   page.setDefaultTimeout(18_000);
   const seen = watch(page);
@@ -44,7 +44,7 @@ async function setup(t, { paired = false, start = true } = {}) {
     await page.goto(site.url);
     await home(page);
   }
-  return { page, context, host, site, seen, lookups };
+  return { page, context, host, site, seen, lookups, route: (next) => { record = next; } };
 }
 
 async function enter(page, code, id = number) {
@@ -412,30 +412,55 @@ test('ending while a manual reconnect is pending still removes the guest from th
   assert.equal((await records(page)).length, 0);
 });
 
-test('the fifth guest is refused and earlier visits can still be selected and ended', async (t) => {
-  const { page, host } = await setup(t);
+test('the fifth guest is refused when four other tabs hold visits', async (t) => {
+  const { page, host, context, site } = await setup(t);
   for (let i = 0; i < 4; i++) {
-    await enter(page, await host('code'));
-    await live(page);
-    await page.click('#leave');
+    const other = await context.newPage();
+    await other.goto(site.url);
+    await home(other);
+    await enter(other, await host('code'));
+    await live(other);
+    await other.click('#leave');
     await until('free desktop', async () => !await host('active'));
   }
-  const entries = await records(page);
-  assert.equal(entries.length, 4);
+  await page.bringToFront();
   await enter(page, await host('code'));
   await problem(page, /guest list is full/);
-  assert.equal(await page.locator('#visit-choice option').count(), 4);
-  await page.selectOption('#visit-choice', { index: 3 });
-  await page.click('#end');
-  await until('one guest ended', async () => (await host('sessions')).length === 3);
-  await until('only the chosen visit was removed', async () => {
-    const remaining = await records(page);
-    return remaining.length === 3 && remaining.every((entry) => entry.id !== entries[3].id);
-  });
+  assert.equal((await host('sessions')).length, 4);
+});
+
+test('a replacement ends only the earlier confirmed visit to this Host', async (t) => {
+  const second = await startHost();
+  t.after(() => second.stop());
+  await second('fixture');
+  const { page, host, route } = await setup(t, { second });
+  const visit = async (target) => {
+    await enter(page, await target('code'));
+    await live(page);
+    await page.click('#leave');
+    await until('free desktop', async () => !await target('active'));
+  };
+  await visit(host);
+  const [first] = await records(page);
+  await visit(host);
+  await until('previous guest removed', async () => (await host('sessions')).length === 1);
+  const entries = await records(page);
+  assert.equal(entries.length, 1);
+  assert.ok(entries[0].id !== first.id);
+  route(await second('record'));
+  await page.reload();
+  await home(page);
+  await visit(second);
+  assert.equal(await page.locator('#visit-choice option').count(), 2);
   await page.selectOption('#visit-choice', { index: 1 });
   await page.click('#resume');
   await live(page);
-  assert.ok((await records(page))[0].id === entries[1].id);
+  assert.ok(await host('active') && !await second('active'));
+  await page.click('#leave');
+  await page.click('#end');
+  await until('only chosen visit ended', async () => (await host('sessions')).length === 0);
+  assert.equal((await second('sessions')).length, 1);
+  assert.equal((await records(page)).length, 1);
 });
 
 test('sharing permission can be granted later, while explicit revocation removes the visit', async (t) => {
