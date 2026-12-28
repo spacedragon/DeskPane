@@ -202,7 +202,6 @@ impl Reporter {
             || self.change
             || self.saved.recover.is_some()
             || self.saved.changes >= 3
-            || now.mono_ms < self.blocked_until
         {
             return false;
         }
@@ -227,7 +226,10 @@ impl Reporter {
         {
             self.finish(now, f.id, Reply::Unavailable(0));
         }
-        if self.flight.is_some() || now.mono_ms < self.blocked_until || self.waiting(now) {
+        if self.flight.is_some()
+            || (!self.change && now.mono_ms < self.blocked_until)
+            || self.waiting(now)
+        {
             return None;
         }
         let (relay, since) = self.relay.as_ref()?;
@@ -358,6 +360,8 @@ impl Reporter {
         match reply {
             Reply::Accepted(n) => return self.confirm(now, relay, n, change),
             Reply::Unavailable(delay) if change => {
+                // A recovery PUT must not inherit an older malformed PUT's hold.
+                self.blocked_until = 0;
                 let wait = if delay == 0 { 10_000 } else { delay.min(DAY) };
                 self.saved.recover = Some(now.mono_ms..now.mono_ms.saturating_add(wait));
             }
@@ -1202,6 +1206,20 @@ mod tests {
             Reporter::restore(&r.snapshot()).unwrap().usable_number(),
             None
         );
+    }
+
+    #[test]
+    fn bad_put_allows_click_and_recovery() {
+        let mut r = ready();
+        r.observe(t(1), Some(RELAY), true);
+        r.poll(t(1), &key(), false, false).unwrap();
+        r.respond(t(1), Reply::BadRequest);
+        assert!(r.poll(t(2), &key(), true, true).is_none());
+        assert!(r.change(t(2)));
+        assert!(r.poll(t(2), &key(), false, false).unwrap().change);
+        r.respond(t(2), Reply::Unavailable(0));
+        assert!(!r.change(t(3)));
+        assert!(!r.poll(t(10002), &key(), false, false).unwrap().change);
     }
 
     #[test]
