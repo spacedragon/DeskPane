@@ -24,27 +24,41 @@ describe("deployment check", { concurrency: true }, () => {
   let directory;
   let version;
   const servers = [];
+  let limited = 0;
 
   before(async () => {
-    directory = await start({}, "src/index.js");
+    directory = await start();
+    // The clock stands still, so every run lies within one minute of the limits.
+    await directory.at(Date.now());
     version = (await directory.fetch("/")).headers.get("x-directory-version");
     assert.ok(version);
   });
   after(async () => {
     for (const server of servers) server.close();
     await directory.stop();
+    // Most tests would not notice, or would even take it for the failure they expect.
+    assert.equal(limited, 0, "tests used up the limit of an address");
   });
 
-  /** Passes requests on, except where `change` returns something else. */
-  async function proxy(change) {
+  /**
+   * Passes requests on, except where `change` returns something else. Each proxy
+   * is another customer, so no test uses up the limits of another one. Tests
+   * must not ask `directory.url` themselves.
+   */
+  async function proxy(change = () => {}) {
+    const address = `192.0.2.${servers.length + 1}`;
     let count = 0;
     const server = createServer(async (request, response) => {
       const chunks = await Array.fromAsync(request);
       const passed = await fetch(new URL(request.url, directory.url), {
         method: request.method,
-        headers: request.headers.origin ? { Origin: request.headers.origin } : {},
+        headers: {
+          "CF-Connecting-IP": address,
+          ...(request.headers.origin && { Origin: request.headers.origin }),
+        },
         body: chunks.length ? Buffer.concat(chunks) : undefined,
       });
+      if (passed.status === 429) limited++;
       const answer = {
         status: passed.status,
         headers: Object.fromEntries(
@@ -73,7 +87,7 @@ describe("deployment check", { concurrency: true }, () => {
   });
 
   test("--write registers, finds and removes a key", async () => {
-    const { code, output } = await smoke(directory.url, "--write");
+    const { code, output } = await smoke(await proxy(), "--write");
     assert.equal(code, 0, output);
     assert.match(output, /Registered, found and removed [1-9]\d{8}/);
   });
@@ -98,12 +112,14 @@ describe("deployment check", { concurrency: true }, () => {
   });
 
   test("an old version that stays, or no waiting, fails", async () => {
-    const args = [directory.url, "--expected-version", "other", "--retry-interval", 0.1];
+    const args = [await proxy(), "--expected-version", "other", "--retry-interval", 0.1];
     for (const seconds of [0, 1]) {
       const began = performance.now();
       const { code, output } = await smoke(...args, "--wait-seconds", seconds);
       assert.equal(code, 1);
-      assert.match(output, /FAILED: .*answered by version/);
+      // The deadline may cut off the last attempt, which then fails for that.
+      assert.match(output, /answered by version/);
+      assert.match(output, /^FAILED: /m);
       assert.ok(performance.now() - began < 5_000);
     }
   });
@@ -159,7 +175,7 @@ describe("deployment check", { concurrency: true }, () => {
   }
 
   test("an empty expected version is an error, not a skipped check", async () => {
-    const { code } = await smoke(directory.url, "--expected-version", "");
+    const { code } = await smoke(await proxy(), "--expected-version", "");
     assert.equal(code, 1);
   });
 
