@@ -373,8 +373,8 @@ async fn local_directory_and_number_retry() {
         let update = reporter.complete(now(), report, reply);
         assert!(crate::directory::save(&path, &reporter).await);
         let number = reporter.number().unwrap();
-        f.rt.codes().number = (!reporter.stale()).then_some(number);
-        assert_eq!(f.rt.codes().number.is_none(), turn == 4);
+        f.rt.codes().number = reporter.usable_number();
+        assert_eq!(f.rt.codes().number, Some(number));
         match turn {
             0 => {
                 first = Some(number);
@@ -1284,9 +1284,142 @@ async fn background_directory(port: u16, relay: deskpane_iroh::RelayUrl) {
         ) == saved
     );
 
+    let path = f.rt.store.dir().join(crate::directory::snapshot_name(
+        id,
+        &format!("{base}/v1/host").parse().unwrap(),
+    ));
+    let original = f.rt.codes().number.unwrap();
+    let second_port: u16 = std::env::var("DESKPANE_SECOND_DIRECTORY_TEST_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let second = format!("http://127.0.0.1:{second_port}");
+    let switch = |base: &str| {
+        std::fs::write(
+            f.rt.store.dir().join("iroh.json"),
+            serde_json::json!({
+                "relay_url":url, "directory_url": base
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    drop(f._server);
+    switch(&second);
+    f._server = IrohServer::start_with_options(f.rt.clone(), 0, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.rt.codes().number.is_none());
+    let _code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let other = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(n) = f.rt.codes().number {
+                break n;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(client
+        .get(format!("{second}/v1/numbers/{}", other.digits()))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert_ne!(other, original);
+    drop(f._server);
+    switch(&base);
+
+    // Force a weekly renewal in A. Reads still succeed while reports get 503.
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    snapshot["due"] = 0.into();
+    std::fs::write(&path, snapshot.to_string()).unwrap();
+    let control = |data: serde_json::Value| {
+        client
+            .post(format!("{base}/control"))
+            .body(data.to_string())
+            .send()
+    };
+    control(serde_json::json!({"readOnly":true}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    f._server = IrohServer::start_with_options(f.rt.clone(), 0, false)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let response = control(serde_json::json!({"refusals":true}))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            if serde_json::from_slice::<serde_json::Value>(&response).unwrap()["count"]
+                .as_u64()
+                .unwrap_or_default()
+                > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for readonly in [true, false] {
+        if !readonly {
+            control(serde_json::json!({"readOnly":false,"now":now().unix_ms+120000}))
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            timeout(Duration::from_secs(20), async {
+                while f.rt.codes().number_stale {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(f.rt.codes().number, Some(original));
+        assert_eq!(f.rt.codes().number_stale, readonly);
+        assert!(client
+            .get(format!("{base}/v1/numbers/{}", original.digits()))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        let fresh = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .relay_mode(RelayMode::custom([url.parse().unwrap()]))
+            .bind()
+            .await
+            .unwrap();
+        let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+        let _ = token(
+            f.exchange(
+                &fresh,
+                &code,
+                None,
+                Some(Entry::Number(original.digits().into())),
+            )
+            .await
+            .1,
+        );
+        fresh.close().await;
+    }
+
     // Restart with the same saved mapping. The local Worker holds its clock
     // fixed, so the immediate PUT on re-enable gets a one-minute limit.
-    let path = f.rt.store.dir().join(format!("directory-{id}.json"));
+
     let confirmed = std::fs::read(&path).unwrap();
     drop(f._server);
     f._server = IrohServer::start_with_options(f.rt.clone(), 0, true)
@@ -1316,7 +1449,8 @@ async fn background_directory(port: u16, relay: deskpane_iroh::RelayUrl) {
     .await
     .unwrap();
     assert!(marker.exists());
-    assert!(f.rt.codes().number.is_none());
+    assert_eq!(f.rt.codes().number, Some(original));
+    assert!(f.rt.codes().number_stale);
 }
 
 #[tokio::test]
@@ -1886,4 +2020,35 @@ async fn review_stalled_cleanup_is_visible() {
     .unwrap();
     let status = serde_json::to_value(f.rt.status().await).unwrap();
     assert_eq!(status["desktop_restart_required"], false);
+}
+
+#[tokio::test]
+async fn mixed_guests_show_active_visit_and_end_all() {
+    use crate::local::{LocalHost, Request};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    let first = endpoint().await;
+    let second = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let _visit = token(f.exchange(&first, &code, None, Some(f.pass())).await.1);
+    let secret = f.rt.offer_session().await.unwrap();
+    let active =
+        f.rt.redeem_session(&deskpane_iroh::device_id(second.id()), "Active", &secret)
+            .await
+            .unwrap()
+            .auth_token
+            .unwrap();
+    let (_conn, reply) = f.desktop(&second, &active, false, false).await;
+    assert!(matches!(reply, MessageBody::Welcome(_)));
+    let status = panel.apply(Request::SessionStatus {}).await.unwrap();
+    assert!(status
+        .temporary
+        .unwrap()
+        .visitor
+        .unwrap()
+        .ends_with("Active"));
+    assert_eq!(f.rt.state.lock().await.temporary.len(), 2);
+    panel.apply(Request::EndSession {}).await.unwrap();
+    assert!(f.rt.state.lock().await.temporary.is_empty());
+    assert!(f.rt.codes().guests.is_empty());
 }

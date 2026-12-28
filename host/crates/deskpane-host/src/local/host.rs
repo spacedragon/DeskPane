@@ -375,6 +375,10 @@ impl LocalHost {
         };
         let (host, controller, devices, visitor) = {
             let st = rt.state.lock().await;
+            let visitor = st.temporary.iter()
+                .find(|c| active.as_ref() == Some(&c.client_id))
+                .or_else(|| st.temporary.first())
+                .map(|c| label(&crate::short_id::display_name(c)));
             let controller = active.map(|id| {
                 st.paired_clients
                     .iter()
@@ -384,7 +388,6 @@ impl LocalHost {
                     .unwrap_or_default()
             });
             let devices = devices_from_state(&st, pipe);
-            let visitor = st.temporary.first().map(|c| label(&crate::short_id::display_name(c)));
             (label(&st.host_name), controller, devices, visitor)
         };
         let pairing = rt.codes();

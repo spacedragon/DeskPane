@@ -101,7 +101,6 @@ jobs:
           tests=$(cargo test --locked --manifest-path host/Cargo.toml -p deskpane-host --lib --no-run --message-format=json |
             jq -r 'select(.reason=="compiler-artifact" and .target.name=="deskpane_host" and .profile.test and .executable!=null) | .executable')
           test -x "$tests"
-          "$tests" --ignored --exact short_id::tests::rtc_input_takeover
           node deploy/directory/tests/host-loopback.mjs "$PWD/host/target/debug/examples/local-relay" "$tests"
 
       # Neither needs a desktop. The first talks to a mock portal on a private

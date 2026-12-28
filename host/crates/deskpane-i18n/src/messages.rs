@@ -2225,9 +2225,9 @@ message!(session_revoke_key,
     "撤销连接码",
     "撤銷連線碼");
 message!(session_end,
-    "End browser session",
-    "结束浏览器会话",
-    "結束瀏覽器工作階段");
+    "End all guest sessions",
+    "结束所有访客会话",
+    "結束所有訪客工作階段");
 message!(session_needs_relay,
     "A browser can only connect through a relay, and none is connected. Check the network and the relay setting of this Host.",
     "浏览器只能经中继连接，但目前没有可用的中继。请检查网络和本机的中继设置。",

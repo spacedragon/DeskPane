@@ -1,36 +1,36 @@
-// Run the ignored host test with a local directory and a relay-only QUIC client.
-// Pass the local-relay executable, then the host test executable.
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { createInterface } from "node:readline";
-import { start } from "./directory.mjs";
+// Run the ignored Host tests with two isolated Workers and a relay-only QUIC client.
 import { fileURLToPath } from "node:url";
-process.chdir(fileURLToPath(new URL("..",import.meta.url)));
+import { start } from "./directory.mjs";
+import { runIgnored, withRelay } from "./host-runner.mjs";
 
+process.chdir(fileURLToPath(new URL("..", import.meta.url)));
 const [relayPath, hostTests] = process.argv.slice(2);
 if (!relayPath || !hostTests) throw new Error("expected local-relay and host test binaries");
-const worker = await start();
-try {
-  await worker.at(Date.now());
-  const relay = spawn(relayPath, [], { stdio: ["pipe", "pipe", "inherit"] });
+
+const env = { ...process.env, DESKPANE_LOOPBACK_ONLY: "1" };
+console.log(await runIgnored(hostTests, "short_id::tests::rtc_input_takeover", env));
+await withRelay(relayPath, async port => {
+  const workers = [];
+  // Include Worker startup and disposal in the outer deadline.
+  const watchdog = setTimeout(() => {
+    console.error("Local directory test deadline exceeded");
+    process.exit(1);
+  }, 120000);
   try {
-    const lines = createInterface({ input: relay.stdout });
-    const [port] = await Promise.race([once(lines, "line"), once(relay, "error").then(([e]) => { throw e; })]);
-    const test = spawn(hostTests, ["--ignored", "--exact", "short_id::tests::local_directory_and_number_retry"], {
-      env: {
-        ...process.env,
-        DESKPANE_LOOPBACK_ONLY: "1",
-        DESKPANE_RELAY_TEST_PORT: port,
-        DESKPANE_DIRECTORY_TEST_PORT: worker.url.port,
-      },
-      timeout: 60000,
-      stdio: "inherit",
-    });
-    const [code] = await once(test, "exit");
-    process.exitCode = code ?? 1;
+    for (let i = 0; i < 2; ++i) {
+      const worker = await start();
+      workers.push(worker);
+      await worker.at(Date.now());
+      await worker.control({ draws: i === 0 ? ["482913053", "223456781"] : ["100000006"] });
+    }
+    console.log(await runIgnored(hostTests, "short_id::tests::local_directory_and_number_retry", {
+      ...env,
+      DESKPANE_RELAY_TEST_PORT: port,
+      DESKPANE_DIRECTORY_TEST_PORT: workers[0].url.port,
+      DESKPANE_SECOND_DIRECTORY_TEST_PORT: workers[1].url.port,
+    }));
   } finally {
-    relay.stdin.end();
+    await Promise.all(workers.map(worker => worker.stop()));
+    clearTimeout(watchdog);
   }
-} finally {
-  await worker.stop();
-}
+});
