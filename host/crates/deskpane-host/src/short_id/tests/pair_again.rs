@@ -15,7 +15,7 @@ struct Reply {
 }
 
 impl Reply {
-    async fn get(mut self) -> Message {
+    async fn get(&mut self) -> Message {
         read(&mut self.rx).await.ok().unwrap()
     }
 
@@ -23,6 +23,22 @@ impl Reply {
     fn lose(self) -> (Endpoint, String, [u8; 16]) {
         (self.ep, self.code, self.attempt)
     }
+}
+
+/// Asks again for the result of an attempt.
+async fn retry(f: &Fixture, attempt: &(Endpoint, String, [u8; 16])) -> Message {
+    let (ep, code, attempt) = attempt;
+    let retry = Some((*attempt, Purpose::LongTerm));
+    f.exchange_kind(ep, code, retry, None, Kind::App).await.1
+}
+
+fn unknown(reply: Message) -> bool {
+    matches!(
+        reply,
+        Message::CodeError {
+            reason: Reason::RetryUnknown
+        }
+    )
 }
 
 /// Enters a new code for this device and leaves the answer to the caller.
@@ -101,6 +117,8 @@ struct Again {
     f: Fixture,
     device: deskpane_iroh::SecretKey,
     id: String,
+    /// How the first pairing can be fetched again.
+    first: (Endpoint, String, [u8; 16]),
     old: PairedClient,
     new: PairedClient,
     resume: oneshot::Sender<()>,
@@ -113,7 +131,9 @@ async fn again() -> (Again, Reply) {
 async fn again_on(f: Fixture) -> (Again, Reply) {
     let device = deskpane_iroh::SecretKey::generate();
     let id = deskpane_iroh::device_id(device.public());
-    token(enter(&f, &device).await.get().await);
+    let mut reply = enter(&f, &device).await;
+    token(reply.get().await);
+    let first = reply.lose();
     assert!(f.rt.set_file_transfer_enabled(&id, false).await.unwrap());
     let old = disk(&f).remove(0);
     assert!(old.terminal_enabled && !old.file_transfer_enabled);
@@ -130,6 +150,7 @@ async fn again_on(f: Fixture) -> (Again, Reply) {
             f,
             device,
             id,
+            first,
             old,
             new,
             resume,
@@ -156,11 +177,12 @@ async fn stopping_a_code_after_the_save_brings_the_earlier_pairing_back() {
                     f,
                     device,
                     id,
+                    first,
                     old,
                     new,
                     resume,
                 },
-                reply,
+                mut reply,
             ) = again().await;
             #[cfg(target_os = "linux")]
             let consent = {
@@ -218,6 +240,7 @@ async fn stopping_a_code_after_the_save_brings_the_earlier_pairing_back() {
             if access_off {
                 f.rt.set_control_enabled(true).await.unwrap();
             }
+            assert!(token(retry(&f, &first).await) == old.auth_token);
             assert!(admitted(&f, &device, &old.auth_token).await);
             let f = restart(f).await;
             assert!(!admitted(&f, &device, &new.auth_token).await);
@@ -234,11 +257,12 @@ async fn removing_the_device_meanwhile_leaves_neither_pairing() {
                 f,
                 device,
                 id,
+                first,
                 old,
                 new,
                 resume,
             },
-            reply,
+            mut reply,
         ) = again().await;
         let remove = {
             let (rt, id) = (f.rt.clone(), id.clone());
@@ -268,6 +292,7 @@ async fn removing_the_device_meanwhile_leaves_neither_pairing() {
         assert!(f.rt.unsaved.lock().unwrap().is_empty());
         assert!(disk(&f).is_empty() && listed(&f).await.is_empty());
         assert!(!f.rt.codes().host.is_paired(key(&id)));
+        assert!(unknown(retry(&f, &first).await));
         let f = restart(f).await;
         assert!(!admitted(&f, &device, &old.auth_token).await);
         assert!(!admitted(&f, &device, &new.auth_token).await);
@@ -280,12 +305,13 @@ async fn an_earlier_pairing_does_not_replace_a_newer_one() {
         Again {
             f,
             device,
+            first,
             old,
             new,
             resume,
             ..
         },
-        reply,
+        mut reply,
     ) = again().await;
     // Another process, which has the state file to itself at this point.
     let other = HostStore::new(f._dir.path()).unwrap();
@@ -301,6 +327,8 @@ async fn an_earlier_pairing_does_not_replace_a_newer_one() {
     assert!(refused(reply.get().await));
     f.rt.saves_idle().await;
     assert!(disk(&f) == [newest.clone()] && listed(&f).await == [newest.clone()]);
+    // The first token no longer works, so nobody may get it again.
+    assert!(unknown(retry(&f, &first).await));
     let f = restart(f).await;
     assert!(!admitted(&f, &device, &old.auth_token).await);
     assert!(!admitted(&f, &device, &new.auth_token).await);
@@ -313,7 +341,7 @@ async fn an_earlier_pairing_returns_without_what_was_withdrawn_meanwhile() {
         Again {
             f, id, old, resume, ..
         },
-        reply,
+        mut reply,
     ) = again().await;
     let withdraw = {
         let (rt, id) = (f.rt.clone(), id.clone());
@@ -358,20 +386,14 @@ async fn disconnecting_after_the_save_brings_the_earlier_pairing_back() {
             let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
             panel.apply(Request::Disconnect {}).await.unwrap();
         }
-        let (ep, code, attempt) = reply.lose();
+        let second = reply.lose();
         resume.send(()).unwrap();
         f.rt.saves_idle().await;
         let kept = if disconnect { &old } else { &new };
         assert!(disk(&f) == [kept.clone()] && listed(&f).await == [kept.clone()]);
-        let retry = Some((attempt, Purpose::LongTerm));
-        let (_, answer) = f.exchange_kind(&ep, &code, retry, None, Kind::App).await;
+        let answer = retry(&f, &second).await;
         if disconnect {
-            assert!(matches!(
-                answer,
-                Message::CodeError {
-                    reason: Reason::RetryUnknown
-                }
-            ));
+            assert!(unknown(answer));
         } else {
             assert!(token(answer) == new.auth_token);
         }
@@ -379,4 +401,41 @@ async fn disconnecting_after_the_save_brings_the_earlier_pairing_back() {
         assert_eq!(admitted(&f, &device, &old.auth_token).await, disconnect);
         assert_eq!(admitted(&f, &device, &new.auth_token).await, !disconnect);
     }
+}
+
+/// The Host claims the code and saves the pairing in separate steps. The hook
+/// runs between them, when the state lock is free.
+#[tokio::test]
+async fn a_disconnect_right_after_the_claim_is_not_missed() {
+    use crate::local::{LocalHost, Request};
+    let f = Fixture::configured(None, true).await;
+    let device = deskpane_iroh::SecretKey::generate();
+    let (done, disconnected) = oneshot::channel();
+    let runtime = f.rt.clone();
+    *f.rt.saves.claimed.lock().unwrap() = Some(Box::new(move || {
+        assert!(runtime.codes().host.pending_code().is_some());
+        std::thread::spawn(move || {
+            let panel = LocalHost::new(runtime, String::new(), None, || None);
+            let local = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            local.block_on(panel.apply(Request::Disconnect {})).unwrap();
+        })
+        .join()
+        .unwrap();
+        done.send(()).unwrap();
+    }));
+    let reply = enter(&f, &device).await;
+    disconnected.await.unwrap();
+    timeout(Duration::from_secs(30), async {
+        while f.rt.codes().host.pending_code().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.rt.saves_idle().await;
+    assert!(disk(&f).is_empty() && listed(&f).await.is_empty());
+    assert!(unknown(retry(&f, &reply.lose()).await));
 }

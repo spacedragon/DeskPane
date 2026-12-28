@@ -22,6 +22,9 @@ pub(crate) struct Saves {
     /// After the rename of a pairing by code, before it is accepted.
     #[cfg(test)]
     pub(crate) committed: Checkpoint,
+    /// Runs right after a code was claimed and the state lock released.
+    #[cfg(test)]
+    pub(crate) claimed: std::sync::Mutex<Option<Hook>>,
     // Pass ownership to the disk worker and back. Dropping a waiter must
     // not let more transactions pile up behind a stalled file operation.
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -38,6 +41,9 @@ struct Replaced {
     /// Only the entries of this device.
     old: HostState,
 }
+
+#[cfg(test)]
+pub(crate) type Hook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
 pub(crate) type Checkpoint =
@@ -940,7 +946,9 @@ impl HostRuntime {
             }
             for c in &next.paired_clients {
                 let k = key(&c.client_id);
-                if codes.writing != Some(k) && (!codes.host.is_paired(k)
+                // `pair_inner` already told the core about the one it accepts.
+                // Any other replaces what the core keeps for a retry.
+                if !self.saves.pairing(&c.client_id, &c.auth_token) && (!codes.host.is_paired(k)
                     || !current.paired_clients.iter().any(|old| old.client_id == c.client_id && old.auth_token == c.auth_token)) {
                     codes.change(k, true);
                 }

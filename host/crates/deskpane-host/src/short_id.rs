@@ -168,7 +168,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     let mut outcome = None;
     let mut first = Some((x, admission));
     loop {
-        let next = {
+        let (next, save) = {
             let mut state = rt.state.lock().await;
             let room = !rt.slots_reserved(&state, "");
             let mut codes = rt.codes();
@@ -206,8 +206,37 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 codes.guests.insert(*peer.as_bytes());
             }
-            next
+            // Register it before anybody can stop it, or a Disconnect that
+            // comes right now would miss it.
+            let save = match &next {
+                Outcome::Save {
+                    kind, device, name, ..
+                } => {
+                    let id = deskpane_iroh::device_id(
+                        EndpointId::from_bytes(device).map_err(|_| Reason::Refused)?,
+                    );
+                    let token = Token(Zeroizing::new(rand::random()));
+                    let client = client(id.clone(), name.clone(), &token, *kind);
+                    let grant = rt.saves.register(
+                        Withdrawal::Pairing(Credential {
+                            client_id: id,
+                            auth_token: client.auth_token.clone(),
+                        }),
+                        None,
+                    );
+                    Some((client, token, grant))
+                }
+                _ => None,
+            };
+            (next, save)
         };
+        #[cfg(test)]
+        if save.is_some() {
+            let claimed = rt.saves.claimed.lock().unwrap().take();
+            if let Some(claimed) = claimed {
+                claimed();
+            }
+        }
         let token = match next {
             Outcome::Wait(v) => {
                 outcome = Some(v);
@@ -215,24 +244,8 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 continue;
             }
             Outcome::Granted { token, .. } => token,
-            Outcome::Save {
-                guard,
-                kind,
-                device,
-                name,
-            } => {
-                let id = deskpane_iroh::device_id(
-                    EndpointId::from_bytes(&device).map_err(|_| Reason::Refused)?,
-                );
-                let token = Token(Zeroizing::new(rand::random()));
-                let client = client(id.clone(), name, &token, kind);
-                let grant = rt.saves.register(
-                    Withdrawal::Pairing(Credential {
-                        client_id: id,
-                        auth_token: client.auth_token.clone(),
-                    }),
-                    None,
-                );
+            Outcome::Save { guard, device, .. } => {
+                let (client, token, grant) = save.ok_or(Reason::Refused)?;
                 let host = rt.clone();
                 let saved = token.clone();
                 tokio::spawn(async move {
