@@ -519,3 +519,85 @@ test('the verified purpose reaches storage and an asynchronous failure stops the
   await page.evaluate(() => window.finishSave());
   await live(page);
 });
+
+test('a hidden tab resumes after skipping a busy retry and gets a new gap after a hidden Welcome', async (t) => {
+  const { page, host } = await setup(t);
+  await page.evaluate(async () => {
+    const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+    const { open } = RelayTransport.prototype;
+    const later = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => {
+      if (!window.expectSkip || ms !== 1000) return later(fn, ms, ...args);
+      window.expectSkip = false;
+      return later(() => { fn(...args); window.skipped = true; }, ms);
+    };
+    window.hide = (hidden) => {
+      Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    window.welcomes = 0;
+    RelayTransport.prototype.open = async function (options) {
+      if (window.refuseOnce) {
+        window.refuseOnce = false;
+        window.hide(true);
+        window.expectSkip = true;
+        throw { kind: 'host', code: 'session_busy' };
+      }
+      const link = await open.call(this, options);
+      const { listen } = link;
+      link.listen = (on) => {
+        window.cut = () => on.closed(false);
+        window.welcomes++;
+        return listen(on);
+      };
+      return link;
+    };
+  });
+  await enter(page, await host('code'));
+  await live(page);
+  await page.evaluate(() => { window.refuseOnce = true; window.cut(); });
+  await page.waitForFunction(() => window.skipped);
+  await until('old connection released', async () => !await host('active'));
+  await page.evaluate(() => window.hide(false));
+  await page.waitForFunction(() => window.welcomes === 2);
+  await page.locator('#cover').waitFor({ state: 'hidden' });
+
+  // The next successful Hello is in the background and has no first frame.
+  await page.evaluate(() => { window.hide(true); window.cut(); });
+  await until('first background loss', async () => !await host('active'));
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForFunction(() => window.welcomes === 3);
+  await page.evaluate(() => {
+    const now = performance.now.bind(performance);
+    const wall = Date.now;
+    let offset = 200_000;
+    performance.now = () => now() + offset;
+    Date.now = () => wall() + offset;
+    window.cut();
+    offset += 110_000;
+  });
+  await until('second background loss', async () => !await host('active'));
+  await page.evaluate(() => window.hide(false));
+  await page.waitForFunction(() => window.welcomes === 4);
+  await page.locator('#cover').waitFor({ state: 'hidden' });
+  assert.equal((await records(page)).length, 1);
+});
+
+test('ending clears access before a stalled notification and a restored tab cannot return', async (t) => {
+  const { page, host } = await setup(t);
+  await enter(page, await host('code'));
+  await live(page);
+  await page.click('#leave');
+  await page.locator('#remaining').filter({ hasText: /^Reconnect within/ }).waitFor();
+  await page.evaluate(async () => {
+    const { Client } = await import(new URL('./wasm/deskpane_web.js', document.querySelector('script[src$="main.js"]').src));
+    Client.prototype.end_visit = () => new Promise(() => {});
+  });
+  await page.click('#end');
+  await page.locator('#submit').filter({ hasText: /Ending visit/ }).waitFor();
+  assert.equal((await records(page)).length, 0);
+  await page.reload();
+  await home(page);
+  assert.ok(await page.locator('#resume').isHidden());
+  assert.equal((await records(page)).length, 0);
+});
