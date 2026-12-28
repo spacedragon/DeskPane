@@ -426,6 +426,12 @@ jobs:
           --skip transport::media::resume::missing_delta_expires_even_with_a_buffered_suffix
           ${{ matrix.skip }}
 
+      - name: Set up Node.js for the local directory
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
       - name: Client with an isolated directory
         if: runner.os == 'Linux'
         env:
