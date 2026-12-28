@@ -4,7 +4,7 @@ Status: approved by the owner on 2026-12-28, not implemented yet. Written agains
 
 A Host creates a six-character **one-time code**. Whoever enters it first is let in, and the code is used up. The Host decides when it creates the code what this grants: a **temporary visit** or a **long-term pairing**. The code works in three places: together with the nine-digit **short number**, for a Host found by **automatic discovery**, and with a **manual IP** address. This replaces the long connection code (Ticket), the six-digit pairing code and the session key of the browser.
 
-Labels used below: **[source]** was read in this repository or in the source of the named dependency, **[docs]** was read in official documentation, **[inferred]** follows from those but was not tested. Nothing was compiled or run for this document.
+Labels used below: **[source]** was read in this repository or in the source of the named dependency, **[docs]** was read in official documentation, **[inferred]** follows from those but was not tested, **[measured]** was measured locally in phase 1. Nothing else was compiled or run for this document.
 
 ## 1. Requirements
 
@@ -73,14 +73,14 @@ All rows **[source]**.
 
 - **#80** (WebRTC on the LAN) must land first. It makes a temporary identity and a pairing mutually exclusive in `temporary.rs` and `policy.rs`, which this design needs. It also enables WebRTC only for `guest` sessions. **A paired browser is not a guest, so without a change it would lose WebRTC and be treated as a full device**, including Host updates. Phase 6 replaces that Boolean by an access kind.
 - **#81** (full ICE) is stacked on #80 and touches the same negotiation. Its connection details show the text `iroh · …` (`viewer.js`), which breaks the rule against library names in the interface. Its STUN requests are independent of the directory.
-- Both PRs change `link.rs`, `transport.js`, `viewer.js`, `session.rs`, `temporary.rs` (#80), `messages.rs` and `web-client.md`. Phases 1 and 2 do not touch these files and can start now. Phase 3 and later should start from `main` after both PRs.
-- **#83** changes the deployment workflow and verification. Phase 1 adds a separate workflow and does not conflict, but should copy its retry rules.
+- Both PRs change `link.rs`, `transport.js`, `viewer.js`, `session.rs`, `temporary.rs` (#80), `messages.rs` and `web-client.md`. Phase 2 does not touch these files and can start now. Phase 3 and later should start from `main` after both PRs.
+- **#83** (deployment of the page) and **#85** (phase 1, the directory) are merged.
 
 ## 3. Short number
 
 | Question | Decision |
 | --- | --- |
-| Format | Nine digits, shown as `482 913 057`. The first is 1 to 9 and the last is a Damm check digit. That leaves 90 million numbers. Spaces and hyphens are ignored |
+| Format | Nine digits, shown as `482 913 053`. The first is 1 to 9 and the last is a Damm check digit ([directory.md](../../protocol/directory.md)). That leaves 90 million numbers. Spaces and hyphens are ignored |
 | Why a check digit | It catches every single wrong digit and every swap of neighbors, so a typing error does not reach another Host or cost a request |
 | Allocation | The directory draws a random number. A unique constraint and a retry handle collisions. The number is never derived from the key |
 | When | The first time the user creates a code, in the background. The code does not wait for it. Until then the Host contacts no directory. Updating DeskPane registers nobody |
@@ -88,7 +88,7 @@ All rows **[source]**.
 | Replace | **Change number** (更换短号), at most 3 times a day. An unused code stays valid, and the Host accepts it through the relay only with the new number (section 7.1). Paired devices are not affected, because they know the public key |
 | Expiry | Counted from the last accepted report. Until day 180 the number can be resolved. From day 180 to 365 it cannot, but is reserved for the same key. After day 365 it may be assigned to another Host |
 | Return after a pause | Before day 365 the next report brings back the same number, and it can be resolved at once. Later the Host asks for its saved number and gets it if it is still free, otherwise a new one. The Host then says 「短号已更换为 …」 |
-| Changed or removed numbers | Blocked for 365 days |
+| Changed or removed numbers | Blocked for 365 to 366 days, until the next 00:00 UTC after 365 days |
 | Reinstallation | Kept if the state directory is kept, as in an update. **Uninstall service** deletes the service state ([windows-host.md](../windows-host.md)), so the number changes and all devices must pair again, as today. The app and the Windows service have separate state and therefore separate numbers |
 | Running out | The API treats the number as text. Ten digits can be added later |
 
@@ -344,16 +344,30 @@ The Host accepts `device` only for the long-term purpose.
 
 | | New attempt, without `retry` | Retry |
 | --- | --- | --- |
-| Client key | Always fresh | The key of the earlier attempt. After a restart of the app, its device key |
+| Client key | Always fresh, never the device key of the app | The key of the earlier attempt. Only an app that was restarted during a long-term pairing uses its device key |
 | The Host checks against | The one unused code, or the used one for `code_used` | **Only the kept record of that key**, never another code. If it is still being saved, the Host waits for the outcome |
 | Result | A new guest or a new pairing | The same result with the same token. Nothing new is created and no purpose changes |
-| Otherwise | A key that is already a guest or paired is refused before KE2 | No kept record: `retry_unknown` before KE2, without counting |
+| What allows it to start | `entry` by the rules of section 7.5: the current number, a `pass`, or nothing in the LAN | Over QUIC, from anywhere: the proven key has a kept record. **The number does not matter**, so a retry also works after **Change number** |
+| What allows the result | The code, proven by KE3 | The same key **and** the code of the earlier attempt, proven by KE3 |
+| Attempts | Taken from the unused code (section 7.5) | **Never taken from the unused code.** Each kept record has 5 attempts of its own |
+| Otherwise | A key that is already a guest or paired is refused before KE2 | No kept record, or its 5 attempts are used up: `retry_unknown` before KE2. No counter of any code changes |
 
-- Over QUIC, `retry` must be the proven key of the connection. It then needs no `entry`, because the Host already knows this key. Over TLS (section 7.3) the `device` signature proves it before the Host returns anything. Until then such a retry takes one attempt of the kept code and gets it back after a valid KE3.
-- In a retry the client accepts only the purpose that it stored with the key. Any other stops before KE3.
-- `retry_unknown` means that the Host never accepted the earlier attempt or no longer keeps it. The client deletes that key. It may then start a new attempt with the code just entered, **with a fresh key**.
+- Over QUIC, `retry` must be the proven key of the connection, otherwise the Host refuses it before KE2. A retry with an `entry` is treated like one without. The limits for exchanges at the same time and per minute in section 7.5 apply to retries too.
+- Over TLS (section 7.3) the key is proven only by the `device` signature that comes with KE3. A retry there therefore needs `entry` like a new attempt, and returns nothing before the signature is checked.
+- In a retry the client accepts only the purpose that it stored for the attempt. Any other stops before KE3.
+- `retry_unknown` means that the Host never accepted the earlier attempt or no longer keeps it. The client cleans up as described below and shows the normal form. **It never turns a retry into a new attempt by itself.** The user submits number or address and code again, with a fresh key and under the rules for new attempts. From outside this needs the current number.
 
-**Counting.** The Host takes an attempt before it answers with KE2, because a guesser learns the result from KE2 and can simply hang up. It gives the attempt back after a valid KE3. A broken network can cost an attempt. A key that is already admitted is not counted. Section 7.5 divides the attempts.
+**What an attempt owns.** Cleaning up after `retry_unknown`, a refusal or the end of the 15 minutes deletes only this:
+
+| Client, purpose | Belongs to the attempt | After a restart or reload |
+| --- | --- | --- |
+| Browser, both | Its own unconfirmed record with the key made for this attempt (section 8.3) | Retry with that key |
+| App, temporary | Key and values in memory | Nothing is left, so no retry. The user needs a new code |
+| App, long-term | The fresh key in memory, and a pending entry on disk: public key, relay or address of the Host, purpose and time. No code, private key or token | Retry with the device key. The Host finds the kept record, because `device` proved that key in the first attempt. The result completes the entry |
+
+**Never deleted by an attempt:** `client_iroh.key`, which is the identity of the app for all Hosts ([`iroh.rs:144`](../../client-gpui/src/transport/iroh.rs#L144)), saved pairings with this or any other Host, and the records of other attempts. The app writes the pending entry before KE3, does not list it as a paired Host, and drops it after 15 minutes. An older pairing with the same Host stays until the new one is confirmed. If the Host had already replaced its token, that pairing gets `deskpane:invalid_token`, and the user pairs again.
+
+**Counting.** The Host takes an attempt before it answers with KE2, because a guesser learns the result from KE2 and can simply hang up. It gives the attempt back after a valid KE3. A broken network can cost an attempt. A retry takes an attempt of its kept record in the same way and never one of the unused code. Section 7.5 divides the attempts.
 
 **Never logged:** codes, KE messages, tokens and keys. Types that hold them print nothing in `Debug`, as `Secret` does today.
 
@@ -387,7 +401,7 @@ All ways end in the same exchange. They differ only in how the client finds the 
 
 ### 7.1 Short number
 
-The client looks up public key and relay (section 9), then connects. `entry` contains the number. For attempts through the relay the Host accepts only its **current** number and otherwise refuses without counting. The number is no secret, but this makes **Change number** effective: someone who resolved the old number still knows the public key, yet can no longer use up codes with it. The directory does not reveal a new number for a known key.
+The client looks up public key and relay (section 9), then connects. `entry` contains the number. For new attempts through the relay the Host accepts only its **current** number and otherwise refuses without counting. A retry does not depend on the number (section 6.2). The number is no secret, but this makes **Change number** effective: someone who resolved the old number still knows the public key, yet can no longer use up codes with it. The directory does not reveal a new number for a known key.
 
 ### 7.2 Automatic discovery
 
@@ -442,7 +456,7 @@ The Windows service already opens UDP in the firewall ([`installer.rs:843`](../.
 
 ### 7.4 Temporary link
 
-The link is `https://deskpane.app/#id=482913057&key=K7Q2MX`. The part after `#` is not sent to the server. With `?id=…&key=…`, number and code would be in every page request, in possible Cloudflare logs and in requests from preview robots, so the operator of the page and the directory could see the code. **The Host creates links only for the temporary purpose.** The page cannot see the purpose before connecting. If someone builds a link with a long-term code by hand, the page treats it like the same code typed in.
+The link is `https://deskpane.app/#id=482913053&key=K7Q2MX`. The part after `#` is not sent to the server. With `?id=…&key=…`, number and code would be in every page request, in possible Cloudflare logs and in requests from preview robots, so the operator of the page and the directory could see the code. **The Host creates links only for the temporary purpose.** The page cannot see the purpose before connecting. If someone builds a link with a long-term code by hand, the page treats it like the same code typed in.
 
 1. A small classic script `link.js` is the first script in `<head>`. It reads `location.hash`, immediately calls `history.replaceState(null, '', location.pathname)` and keeps the values in memory. It does not wait for modules or WebAssembly. The content security policy allows it, because it is a file of the same origin.
    - **Allowed before the fragment is removed:** the page itself and its static files from the same origin, which the browser requests on its own: `link.js`, and what it loads ahead, such as style sheet, icons, manifest and modules. With an empty cache these requests cannot be avoided. They contain neither the fragment nor, because of `no-referrer`, the address of the page.
@@ -469,7 +483,7 @@ All ways share the code, the claim and the attempts. Nobody gets more guesses by
 | Exchanges started per minute | 20 and 20, counted separately. More are refused as "busy" without using an attempt |
 
 - **LAN** means that the selected path is direct, and that address, network card and route belong to the same physical network. The check exists ([`interfaces.rs:193`](../../host/crates/deskpane-iroh/src/interfaces.rs#L193)) and is used for nearby approval. Everything else is outside: relay, VPN, forwarded ports, IPv6 and a path that is still undecided. The Host decides at every attempt.
-- `entry` must fit: the current number, a valid `pass`, or nothing, which is allowed only in the LAN. Otherwise the Host refuses before KE2 without counting.
+- For a new attempt, `entry` must fit: the current number, a valid `pass`, or nothing, which is allowed only in the LAN. Otherwise the Host refuses before KE2 without counting. Retries follow section 6.2 and do not touch the attempts in this table.
 - **A limit per address or key would not help** against strangers. Keys are free, and behind a relay the Host does not see the address.
 - The Host shows 「外网尝试过多，此码现在只能在局域网内使用」 and offers a new code. Outside, the client gets the general answer for wrong codes.
 - A new code starts with new attempts. Creating codes is never blocked, because every new code requires a click on the Host.
@@ -532,10 +546,10 @@ For both purposes the page writes the record after KE2 and before KE3. At this p
 - An unconfirmed record is not listed as a paired Host, and the page never connects with it by itself.
 - Every attempt has its own record. An unconfirmed one stands next to earlier records of the same Host and replaces them only when it is confirmed. A failed attempt therefore damages neither a working pairing nor an earlier attempt that can still be retried.
 - **After a reload** the page shows the normal form and above it 「上次连接未完成」 with two choices:
-  - **重试上次连接** asks for the code of that connection, because the page does not store codes. It sends `retry` with the stored key to the stored public key and relay. If the code is wrong, the page says 「请输入上次使用的码，或用新码重新连接」 and keeps the record.
+  - **重试上次连接** asks for the code of that connection, because the page does not store codes. It sends `retry` with the stored key to the stored public key and relay. If the code is wrong, the page says 「请输入上次使用的码，或用新码重新连接」 and keeps the record. On `retry_unknown` it says 「上次连接已无法恢复，请重新输入短号和码」.
   - **The normal form** always starts a new attempt with a fresh key, also for the same Host. It never reads the unconfirmed record. If the answer is `code_used`, the page points to **重试上次连接**.
 - While the page is open and still has the code in memory, it may retry by itself after a lost connection, also only with `retry`.
-- The record is deleted after 15 minutes, on `retry_unknown`, when the Host refuses the client after KE3, or when another attempt for the same Host is confirmed. A lost connection does not delete it. If it outlives a temporary visit, it is useless: the Host has forgotten the guest and answers `retry_unknown`.
+- Only the record of this attempt is deleted: after 15 minutes, on `retry_unknown`, when the Host refuses the client after KE3, or when another attempt for the same Host is confirmed. A lost connection does not delete it. If it outlives a temporary visit, it is useless: the Host has forgotten the guest and answers `retry_unknown`.
 
 ## 9. Directory
 
@@ -549,37 +563,20 @@ One Worker `deskpane-directory` at `https://id.deskpane.app` with one Durable Ob
 
 The page's `connect-src` gets `https://id.deskpane.app`. Self-hosted builds name their own with a new `--directory` option of `package-web.sh`.
 
-### 9.2 API
+### 9.2 Protocol
 
-| Request | Answer |
-| --- | --- |
-| `PUT /v1/host` with a signed record and optionally a wanted number | `{ "number": "482913057" }` |
-| `GET /v1/numbers/482913057` | The signed record, or 404 |
-| `GET /v1/keys/<64 hex characters>` | The signed record without the number, or 404 |
+Phase 1 is merged (#85). These documents are binding, and this section does not repeat them:
 
-Errors are `{ "error": "…" }` with `bad_request`, `not_found`, `clock` (contains the server time), `conflict`, `limited` or `unavailable`. `Cache-Control: no-store`. A removed and an unknown number look the same.
+- [directory.md](../../protocol/directory.md): number and check digit, signed record, requests, errors, lifetime and limits, with [test vectors](../../protocol/test-vectors/directory-v1.json).
+- [directory-cloudflare-deploy.md](../directory-cloudflare-deploy.md): deployment, rollback, rate limit, monitoring and what was measured.
 
-The signed record is binary with a fixed order, sent as base64url:
+What matters for the rest of this design:
 
-```text
-"deskpane-directory-v1" 0x00 | operation (1: put, 2: change number, 3: remove)
-| public key (32) | time in ms (u64)
-| relay length (u16) | relay in UTF-8
-| Ed25519 signature (64) over everything before it
-```
-
-The signature uses the device key. The prefix cannot be confused with what TLS 1.3 signs, which starts with 64 spaces. Workers can verify Ed25519 with WebCrypto **[docs]**. The time must be later than the stored one and within 10 minutes of the server. This stops replays. After a `clock` error the Host uses the server time, so a wrong clock on the Host does no harm. The wanted number only matters if the key has no number and that number is free, see 9.7. It is sent next to the signed record, not inside. Otherwise a lookup by key would reveal the number, and someone who knew the old one would learn the new one (section 7.1). The relay must be `https` with no user, query or fragment and at most 255 bytes.
-
-**Clients check the signature too.** For a paired Host this proves that the relay came from that Host. For a number it proves only that the record belongs to some key. The code proves the right one.
-
-```sql
-CREATE TABLE host (
-  key BLOB PRIMARY KEY, number INTEGER NOT NULL UNIQUE,
-  record BLOB NOT NULL, time_ms INTEGER NOT NULL, changes INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE TABLE retired (number INTEGER PRIMARY KEY, until_day INTEGER NOT NULL);
-CREATE TABLE daily (day INTEGER PRIMARY KEY, new_numbers INTEGER NOT NULL);
-```
+- The record is signed with the device key, and its prefix cannot be confused with what TLS 1.3 signs, which starts with 64 spaces. The Worker checks the signature before it calls the object.
+- The number is not part of the record and of no error. Otherwise a lookup by key would reveal it, and someone who knew the old number would learn the new one (section 7.1). For the same reason a Host sends its saved number next to the record.
+- `clock` and `conflict` both contain a suggested `time`. The Host waits one second and signs once more with it, so a wrong clock on the Host does no harm. If the answer to **Change number** is lost, it sends a put, not another change.
+- **Clients check the signature too.** For a paired Host this proves that the relay came from that Host. For a number it proves only that the record belongs to some key. The code proves the right one.
+- For each key the object stores the record, the signed time against replays, its own time of the last report (`reported_ms`), which decides about expiry, and the changes with their day (`change_day`). The table `removed` keeps signed time and changes of removed keys for a while, so an old record cannot bring a removed Host back.
 
 There is no name, IP address, code, device list or online state. The record contains its time, so anyone with the number can see that the Host was active at that time, at most about a week ago. Expired rows are removed by a daily alarm.
 
@@ -603,10 +600,10 @@ If the directory is down, paired devices connect as long as the relay is unchang
 
 ### 9.5 Limits and misuse
 
-1. The Worker rejects wrong formats and check digits before it calls the object.
-2. The one free WAF rate rule can count by IP over 10 seconds **[docs]**. Set it to 20 requests on this hostname. It should stop floods before they start the Worker **[inferred]**. Check that the zone does not already use its only rule.
-3. The object limits lookups to 30 a minute and new numbers to 10 a day per address, with IPv6 by /64. It keeps only an HMAC of the address with a random key in memory. A restart of the object resets this.
-4. At most 2,000 new numbers a day in total, 3 changes a day per key and one report a minute per key.
+1. The Worker rejects wrong formats, check digits and signatures before it calls the object.
+2. The one free WAF rate rule counts by IP over 10 seconds. On the free plan it can match only the path, not the hostname, so it applies to `/v1/` in the whole zone **[docs]**. The deployment guide has the values.
+3. The object limits lookups and assigned numbers per address, with IPv6 by /64, and puts and changes per key. It keeps only an HMAC of the address with a random key in memory. A restart of the object resets the limits per address.
+4. The daily limit for all together counts **only newly registered Hosts**. Changing a number does not count towards it. The values are in [directory.md](../../protocol/directory.md#lifetime-and-limits).
 5. The Workers rate limit binding is not used. It counts separately for each location, is approximate, its documentation advises against IP addresses as keys, and it does not say whether the free plan includes it **[docs]**.
 6. CORS allows `https://deskpane.app` and `http://127.0.0.1:8788`. Reading needs no preflight request.
 7. Invocation logs are off. By default they would contain addresses and request headers **[docs]**.
@@ -623,18 +620,16 @@ Official values, read on 2026-12-28 ([Workers](https://developers.cloudflare.com
 | Durable Object requests | 100,000 | One per valid Worker request |
 | Durable Object duration | 13,000 GB-s | At most about 11,060 for one object that never sleeps (86,400 s × 128 MB) |
 | Rows read | 5 million | 1 to 3 per request |
-| Rows written | 100,000 | About 2 per report **[inferred]** |
+| Rows written | 100,000 | 1 for a repeated report, 3 for a new or changed number **[measured]** |
 | Storage | 5 GB per account, plan for 1 GB per object | About 300 bytes per Host |
-| CPU per request | 10 ms | One signature check, to be measured |
+| CPU per request | 10 ms | About 1 ms locally **[measured]**, not verified on Cloudflare |
 
-If a Host causes 1/7 renewal, 1 relay change, 0.5 number lookups and 0.2 lookups by key a day, that is about 1.85 requests. **The free plan would then carry roughly 50,000 Hosts.** The rates are assumptions. Alert at 50 % of the daily requests. A second object would double the duration and exceed the free limit, so stay with one.
+If a Host causes 1/7 renewal, 1 relay change, 0.5 number lookups and 0.2 lookups by key a day, that is about 1.85 requests. **The free plan would then carry roughly 50,000 Hosts.** The rates are assumptions. Usage notifications exist only for paid accounts, so the metrics are read once a week, and 50 % of the daily requests is the point to act. A second object would double the duration and exceed the free limit, so stay with one.
 
 ### 9.7 Deployment, failure and rollback
 
-- Source in `deploy/directory/`, with its own workflow and GitHub environment `deskpane-directory-production`. Pull requests test without credentials.
-- **The first deployment, the custom domain and every change of the Durable Object class are made by the owner by hand.** Later code changes can use the same upload and promotion as the page. According to [web-cloudflare-deploy.md](../web-cloudflare-deploy.md), the page uses a token for one Worker. The Cloudflare permission page that was read does not describe such a token, so confirm the rights for the new Worker when creating it.
-- Table changes only add things, so the previous version keeps working after a rollback.
-- A variable `MODE=readonly` stops new reports without stopping lookups.
+- The steps are in [directory-cloudflare-deploy.md](../directory-cloudflare-deploy.md). **The first deployment, the custom domain and every change of the Durable Object class are made by the owner by hand.** Automatic deployment stays off until the owner turns it on.
+- Table changes only add things, so the previous version keeps working after a rollback. `MODE=readonly` stops reports without stopping lookups.
 - If the data is lost, Hosts report again and ask for the number they have saved. The first valid request gets it. A stranger who takes a number that way still has no code.
 
 ## 10. Interface
@@ -648,7 +643,7 @@ Text comes from the shared catalog in English, Simplified and Traditional Chines
 │                                                          │
 │  [ 自动发现 ]  [■ 短号 ]  [ 手动 IP ]                    │
 │                                                          │
-│  短号   [ 482 913 057                             ]      │
+│  短号   [ 482 913 053                             ]      │
 │  码     [ K7Q-2MX                                 ]      │
 │                                                          │
 │  在主机的“本机被控”页面生成码。                          │
@@ -710,7 +705,7 @@ One area for the code. First the purpose, then the code:
 
 ```text
 ┌─ 连接此电脑 ─────────────────────────────────────────────┐
-│  短号   482 913 057                    [复制]  [···]     │  ··· 更换短号 / 停用短号
+│  短号   482 913 053                    [复制]  [···]     │  ··· 更换短号 / 停用短号
 │  地址   192.0.2.20:39450               [复制]            │
 │                                                          │
 │  用途   (●) 临时使用   ( ) 长期配对                      │
@@ -719,7 +714,7 @@ One area for the code. First the purpose, then the code:
 └──────────────────────────────────────────────────────────┘
 
 ┌─ 连接此电脑 ─────────────────────────────────────────────┐
-│  短号   482 913 057                    [复制]  [···]     │
+│  短号   482 913 053                    [复制]  [···]     │
 │  地址   192.0.2.20:39450               [复制]            │
 │                                                          │
 │  临时使用                               剩余 9:41        │
@@ -762,7 +757,7 @@ One area for the code. First the purpose, then the code:
 │   办公室电脑                  [ 连接 ]  [ ··· ]          │  ··· 取消配对
 │                                                          │
 │  连接主机                                                │
-│   短号  [ 482 913 057 ]                                  │
+│   短号  [ 482 913 053 ]                                  │
 │   码    [ K7Q-2MX     ]                                  │
 │   如果主机选择了长期配对，此浏览器会记住主机。           │
 │   请勿在公用电脑上使用长期配对的码。                     │
@@ -878,7 +873,7 @@ Codes and purposes:
 - The answer to `code_finish` is dropped: a retry with the same key and code gets the same token, before and after a newer code is created. Another key with the used code gets `code_used` before that, and afterwards the general answer for wrong codes.
 - For a temporary code, a client that claims the long-term purpose, sends `device`, changes KE2 or repeats messages from another exchange never appears in the saved list. A changed purpose in the context makes the check of KE2 fail.
 - The key is in its final place before KE3 leaves the client, for all four rows in 6.2. The app writes nothing to disk for a temporary code.
-- Reload after KE3 and before `code_result`, for `sessionStorage` and IndexedDB, with a client that never knew a Host name: the record is read without error, has no name and no token, is not listed and does not connect by itself. **重试上次连接** with the same code keeps the key and gives the same token if the Host had accepted, and then the record has the verified name. If the Host had not accepted, the answer is `retry_unknown` and the next attempt has a fresh key.
+- Reload after KE3 and before `code_result`, for `sessionStorage` and IndexedDB, with a client that never knew a Host name: the record is read without error, has no name and no token, is not listed and does not connect by itself. **重试上次连接** with the same code keeps the key and gives the same token if the Host had accepted, and then the record has the verified name. If the Host had not accepted, the answer is `retry_unknown`, nothing starts by itself, and the next attempt has a fresh key.
 - **A new code while a record is unconfirmed**, for the same Host, once from temporary to long-term and once from long-term to temporary, with the first attempt accepted and not accepted by the Host: the new attempt has a fresh key and no `retry`, and gets only the purpose of the new code. The old key never appears in the new role on either side. The same with two codes of the same purpose.
 - A retry with the new code instead of the old one fails and does not use up the new code. A changed client that sends `retry` with a foreign key, or starts a new attempt with the key of a guest or a paired device, is refused.
 - Answers for "no code", "wrong code" and both purposes are equal in form and length.
@@ -892,7 +887,9 @@ Ways to connect:
 
 - Attempts over all ways add up: 10 end the code. After 5 from outside, the sixth from outside is refused and the LAN succeeds.
 - Discovery in the LAN without internet and with an **empty** `entry` succeeds with the right code. A wrong code there counts as a LAN attempt.
-- From outside, an empty `entry`, an old number and a used or expired `pass` are refused before KE2, and **the number of attempts does not change**. After **Change number**, a client with the old number uses up nothing.
+- From outside, a **new attempt** with an empty `entry`, an old number and a used or expired `pass` are refused before KE2, and **the number of attempts does not change**. After **Change number**, a client with the old number uses up nothing.
+- **Retry through the relay after Change number**, without `entry` and with an old one, while a new unused code exists: with a kept record, the right old code returns the same token. A wrong code takes one of the 5 attempts of the record, and after the fifth the answer is `retry_unknown`. Without a kept record it is `retry_unknown` before KE2. In all these cases the attempts of the new code, inside and outside, do not change. After `retry_unknown`, a new attempt with the old number is refused and one with the current number succeeds.
+- **The app is restarted between KE3 and `code_result` of a long-term pairing with Host B, while Host A is paired.** Once B had accepted: the retry with the device key returns the token, and the pending entry becomes the pairing. Once B had not: `retry_unknown` deletes only the pending entry. In both cases `client_iroh.key` is unchanged byte for byte, and Host A reconnects without a code. The same if B refuses, if the entry expires, and if B was already paired before.
 - With the outside places full, a LAN client is served at once.
 - Directory and relay unreachable, and relay turned off: the code appears, discovery and manual IP work with both purposes. No request leaves the LAN with the relay turned off.
 - A false Host in the LAN with its own key and certificate, for discovery and `location`: the client fails and sends neither KE3 nor the code.
@@ -930,8 +927,8 @@ A phase is done when its own cases pass. It does not wait for clients that are b
 | --- | --- |
 | 1 | Expiry and return of numbers |
 | 2 | Generated codes, equal answers, changed purpose and messages from another exchange, on the level of the library |
-| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `retry` and a new code after an unconfirmed attempt, `code_used`, all state changes including failed saves, a guest connecting and the user revoking during a save with both outcomes, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, restart of the Host, logs and state files |
-| 4 | App: place of the key for both purposes, false Host in the LAN, old Hosts, a click for takeover, short loss of network, terminal and file transfer during a takeover, restart of a paired app, nothing left of a temporary visit |
+| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `retry` also through the relay after a changed number, a new code after an unconfirmed attempt, `code_used`, all state changes including failed saves, a guest connecting and the user revoking during a save with both outcomes, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, restart of the Host, logs and state files |
+| 4 | App: place of the key for both purposes, restart during a long-term pairing with the device key and other pairings untouched, false Host in the LAN, old Hosts, a click for takeover, short loss of network, terminal and file transfer during a takeover, restart of a paired app, nothing left of a temporary visit |
 | 5 | Browser: place of the temporary key, reload and retry of an unconfirmed record in `sessionStorage`, a new code of the same purpose next to it, link with an empty cache, takeover from a guest with WebRTC, no automatic return after it, address and requests |
 | 6 | Browser: place of the long-term key, reload and retry of an unconfirmed record in IndexedDB, a new code with a change of purpose in both directions, takeover by a paired browser, restart of a paired browser |
 | 7 | Interface and tray: every state, no long-term and no old code while a guest has the desktop, message for a changed number |
@@ -955,7 +952,7 @@ A phase is done when its own cases pass. It does not wait for clients that are b
 | Cloudflare sees IP addresses with numbers and keys | Not stored by us. Described in the user documentation |
 | The directory is one object in one region | Slower for distant users. Only for the first connection and a changed relay |
 
-Assumptions to verify early: the size and WebAssembly build of `opaque-ke` and the check of KE2 with a copied state (phase 2), CPU time on the free plan, whether WAF limits stop requests before they count, the rights of the deployment token and row counts for index updates (all phase 1).
+Assumptions to verify early: the size and WebAssembly build of `opaque-ke` and the check of KE2 with a copied state (phase 2). What phase 1 has checked and what still needs the real service is listed in [directory-cloudflare-deploy.md](../directory-cloudflare-deploy.md#what-was-checked).
 
 ## 14. Decisions for the owner
 
