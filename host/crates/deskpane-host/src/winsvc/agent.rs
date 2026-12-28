@@ -15,6 +15,10 @@ async fn wait_for_stop(id: u32, stop: &Handle, port: u16, host: &LocalHost) {
     while unsafe {
         WaitForSingleObject(stop.0, 0) == WAIT_TIMEOUT && WTSGetActiveConsoleSessionId() == id
     } {
+        if host.retire_stalled_agent().await {
+            tracing::warn!("Desktop cleanup stalled. Returning the agent to the service supervisor.");
+            return;
+        }
         if Instant::now() >= next {
             host.publish_addresses(lan_route(port));
             next = Instant::now() + Duration::from_secs(10);
@@ -161,6 +165,7 @@ pub fn run(id: u32) -> Result<()> {
             host.stop().await;
             server.shutdown().await;
             host.wait_until_released().await;
+            host.runtime.finish_saves().await;
             ticker.abort();
             // Only the display this application added, never the driver.
             virtual_display.shutdown().await;

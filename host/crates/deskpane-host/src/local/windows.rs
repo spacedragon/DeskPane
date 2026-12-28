@@ -289,9 +289,9 @@ pub fn connect(channel: Channel) -> Result<NamedPipeClient> {
 /// to the Admin pipe. The agent still checks the writer on each request.
 pub fn panel_request() -> Request {
     if unsafe { administrator_member(null_mut()) } {
-        Request::CodeStatus {}
+        Request::PrivateStatus {}
     } else {
-        Request::PanelStatus {}
+        Request::AccessStatus {}
     }
 }
 
@@ -358,7 +358,7 @@ pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
     const SETUP: u32 = 240_000;
     let exe = match role {
         "--install" | "--upgrade" => return Ok((installer.to_path_buf(), SETUP)),
-        "--start" | "--stop" | "--uninstall" | "--resume" | "--review-code" | "--session-key" => {
+        "--start" | "--stop" | "--uninstall" | "--resume" | "--review-code" | "--review-visit" | "--review-pair" | "--change-number" | "--session-key" => {
             installed()?
         },
         _ if role
@@ -416,8 +416,20 @@ pub fn elevate_status(parent: HWND, role: &str, installer: &Path) -> Result<u32>
 /// Asks the user, through UAC, to run one service role, see `elevation`.
 /// Waits for it to finish, so never call this on a UI thread.
 pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
-    let generate = role == "--review-code";
-    if generate {
+    let generate = matches!(role, "--review-code" | "--review-visit" | "--review-pair");
+    if matches!(role, "--review-visit" | "--review-pair" | "--change-number") {
+        // Do not launch an unknown role on an earlier installation.
+        call(Request::AccessStatus {})?;
+        if unsafe { administrator_member(null_mut()) } {
+            let request = match role {
+                "--review-visit" => Use::Temporary.request(false),
+                "--review-pair" => Use::Pair.request(false),
+                _ => Request::ChangeNumber {},
+            };
+            return call(request).map(drop);
+        }
+    }
+    if role == "--review-code" {
         // An older installed program could mistake a new role for an app launch.
         // Require support before elevating. Never retry Generate as Operator.
         call(Request::PanelStatus {})?;

@@ -170,6 +170,31 @@ impl LocalHost {
     }
 
     /// Cancels every session and shell, then closes the QUIC endpoint.
+    /// The service supervisor restarts an exited agent. Close admission under
+    /// the state lock and let the normal shutdown path drain the old agent.
+    /// A failed withdrawal must never be lost to an automatic restart.
+    #[cfg(any(windows, test))]
+    pub(crate) async fn retire_stalled_agent(&self) -> bool {
+        let rt = &self.runtime;
+        if !rt.system_service || !rt.codes().restart_required() {
+            return false;
+        }
+        let _state = rt.state.lock().await;
+        let codes = rt.codes();
+        if !codes.restart_required() || !rt.unsaved.lock().unwrap().is_empty()
+            || !rt.pending_pairings().is_empty() || codes.writing.is_some()
+            || !codes.checking.is_empty() || !codes.removing.is_empty()
+            || codes.host.pending_code().is_some() || !codes.checks.is_empty()
+            || rt.terminals.running_count() != 0 || rt.file_transfers.active_count() != 0
+            || codes.change == NumberChange::Waiting
+        {
+            return false;
+        }
+        let Some(gate) = &rt.service_gate else { return false };
+        gate.send_replace(false);
+        true
+    }
+
     pub async fn stop(&mut self) {
         if let Some(gate) = &self.runtime.service_gate {
             let _state = self.runtime.state.lock().await;
@@ -575,6 +600,22 @@ mod tests {
             || true,
         ));
         LocalHost::new(Arc::new(rt), String::new(), None, || None)
+    }
+
+    #[tokio::test]
+    async fn stalled_service_defers_retirement_until_withdrawals_are_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let rt = &host.runtime;
+        assert!(!host.retire_stalled_agent().await);
+        rt.codes().cleanup_started = Some(Instant::now() - Duration::from_secs(16));
+        rt.unsaved.lock().unwrap().push(Arc::new(crate::policy::Withdrawal::Control));
+        assert!(!host.retire_stalled_agent().await);
+        assert!(*rt.service_gate.as_ref().unwrap().borrow());
+        rt.unsaved.lock().unwrap().clear();
+        assert!(host.retire_stalled_agent().await);
+        assert!(!*rt.service_gate.as_ref().unwrap().borrow());
+        assert!(host.apply(Request::Generate {}).await.is_err());
     }
 
     #[tokio::test]

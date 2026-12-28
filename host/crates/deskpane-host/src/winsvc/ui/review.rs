@@ -18,6 +18,7 @@ const BUTTON_BOTTOM: i32 = 22;
 struct Review {
     // None is an elevated request to issue a new code.
     id: Option<String>,
+    purpose: Use,
     snapshot: Snapshot,
     admin: bool,
     started: Instant,
@@ -268,11 +269,17 @@ unsafe fn content(dc: HDC, review: &Review, scale: i32, draw: bool) -> i32 {
         paragraph(dc, bounds(top, height), value, px(size), color, bold, draw)
     };
     if review.id.is_none() {
-        let mut y = row(px(16), 32, tr::pair_new_device(), 20, INK, true);
-        y = row(y + px(12), 48, tr::service_code_warning(), 16, RED, true);
-        y = row(y + px(8), 24, tr::code_secret(), 15, INK, false);
-        if let Some(code) = &s.code {
-            y = row(y + px(8), 44, code, 30, BLUE, true);
+        let mut y = row(px(16), 32, review.purpose.title(), 20, INK, true);
+        let warning = if review.purpose == Use::Temporary { tr::temporary_hint() } else { tr::service_code_warning() };
+        y = row(y + px(12), 48, warning, 16, RED, true);
+        if s.code.is_none() {
+            y = row(y + px(8), 24, tr::replace_offer(), 15, INK, false);
+        }
+        if let Some(code) = s.display_code() {
+            if let Some(number) = s.access.as_ref().and_then(|a| a.number.as_deref()) {
+                y = row(y + px(4), 24, number, 18, INK, false);
+            }
+            y = row(y + px(8), 44, &code, 30, BLUE, true);
             y = row(
                 y,
                 24,
@@ -337,7 +344,8 @@ fn button_text(allow: bool) -> &'static str {
         match (v.id.is_some(), allow) {
             (false, false) => tr::close(),
             (false, true) if v.snapshot.code.is_some() => tr::copy_pairing_info(),
-            (false, true) => tr::generate_code(),
+            (false, true) if v.purpose == Use::Legacy => tr::make_digits(),
+            (false, true) => tr::make_code(),
             (true, false) => tr::deny(),
             (true, true) if v.admin => tr::allow_pairing(),
             (true, true) => tr::review_admin(),
@@ -384,7 +392,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 Some(id) if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 => {
                     Request::Review { id: id.clone() }
                 }
-                None if displayed.is_some() => Request::CodeStatus {},
+                None if displayed.is_some() => Request::PrivateStatus {},
                 _ => Request::Status {},
             };
             let live = |s: &Snapshot| match &id {
@@ -443,17 +451,31 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 if allow && admin {
                     let code = CURRENT.with_borrow(|v| v.as_ref().unwrap().snapshot.code.clone());
                     if let Some(code) = code {
-                        if let Ok(s) = call(Request::CodeStatus {}) {
+                        if let Ok(s) = call(Request::PrivateStatus {}) {
                             if s.code.as_ref() == Some(&code) {
-                                if let Err(message) = s.copy_pairing_info(|text| copy(hwnd, text, true)) {
-                                    error(message);
+                                let mut link = false;
+                                if s.access.as_ref().is_some_and(|a| a.link_available()) {
+                                    let menu = CreatePopupMenu();
+                                    AppendMenuW(menu, 0, 1, wide(tr::copy_invite()).as_ptr());
+                                    AppendMenuW(menu, 0, 2, wide(tr::copy_link()).as_ptr());
+                                    let mut point = zeroed();
+                                    GetCursorPos(&mut point);
+                                    let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY,
+                                        point.x, point.y, 0, hwnd, null());
+                                    DestroyMenu(menu);
+                                    if choice == 0 { return 0; }
+                                    link = choice == 2;
+                                }
+                                if !s.invitation(link).is_some_and(|text| copy(hwnd, text, true).is_ok()) {
+                                    error(tr::copy_failed());
                                 }
                                 return 0;
                             }
                         }
                         error(tr::copy_failed());
                     } else {
-                        let s = match call(Request::Generate {}) {
+                        let purpose = CURRENT.with_borrow(|v| v.as_ref().unwrap().purpose);
+                        let s = match call(purpose.request(false)) {
                             Ok(s) => s,
                             Err(e) => {
                                 if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -465,7 +487,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                                 return 0;
                             }
                         };
-                        if let Some(seconds) = s.retry_seconds {
+                        if let Some(seconds) = s.retry_seconds.filter(|_| purpose == Use::Legacy) {
                             error(&tr::code_retry(seconds));
                             DestroyWindow(hwnd);
                             return 0;
@@ -562,7 +584,15 @@ unsafe fn create() -> Result<HWND> {
     Ok(hwnd)
 }
 
+pub(in crate::winsvc) fn show_code(purpose: Use) -> Result<()> {
+    show_review(None, true, purpose)
+}
+
 pub(in crate::winsvc) fn show(id: Option<String>, elevated: bool) -> Result<()> {
+    show_review(id, elevated, Use::Legacy)
+}
+
+fn show_review(id: Option<String>, elevated: bool, purpose: Use) -> Result<()> {
     let snapshot = call(Request::Status {})?;
     if !match &id {
         Some(id) => current(&snapshot, id),
@@ -573,6 +603,7 @@ pub(in crate::winsvc) fn show(id: Option<String>, elevated: bool) -> Result<()> 
     CURRENT.with_borrow_mut(|v| {
         *v = Some(Review {
             id: id.clone(),
+            purpose,
             snapshot,
             admin: elevated,
             started: Instant::now(),
@@ -716,6 +747,7 @@ mod tests {
         CURRENT.with_borrow_mut(|v| {
             *v = Some(Review {
                 id: Some("fake".into()),
+                purpose: Use::Legacy,
                 snapshot: s,
                 admin: true,
                 started: Instant::now(),

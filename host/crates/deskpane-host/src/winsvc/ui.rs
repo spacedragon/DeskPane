@@ -17,6 +17,12 @@ const TRAY: u32 = WM_APP + 7;
 const DONE: u32 = WM_APP + 8;
 // 1 and 2 are reserved for IDOK / IDCANCEL by IsDialogMessageW.
 const GENERATE: usize = 13;
+const PAIR: usize = 20;
+const LEGACY: usize = 21;
+const LINK: usize = 22;
+const NUMBER: usize = 23;
+const CHANGE: usize = 24;
+const FIRST_GUEST: usize = 100;
 const COLLAPSE: usize = 15;
 const COPY_CODE: usize = 17;
 const CANCEL_CODE: usize = 19;
@@ -112,13 +118,13 @@ impl View {
         [
             (
                 GENERATE,
-                if active_code {
+                if s.is_some_and(|s| s.access.is_some()) { tr::use_temporary() } else if active_code {
                     tr::generate_again()
                 } else {
                     tr::generate_code()
                 },
                 self.rect(44, 300, 128, 36),
-                can_pair && s.is_some_and(|s| s.retry_seconds.is_none()),
+                can_pair && s.is_some_and(|s| s.access.is_some() || s.retry_seconds.is_none()),
             ),
             (COPY, tr::copy_pairing_info(), self.rect(180, 300, 148, 36), s.is_some_and(|s| s.code.is_some())),
             (CANCEL_CODE, tr::cancel_code(), self.rect(336, 300, 116, 36), active_code),
@@ -229,7 +235,7 @@ unsafe fn refresh(hwnd: HWND) {
         return;
     }
     let snapshot = if matches!(status, Ok(Some(true))) {
-        call(panel_request()).ok()
+        call(panel_request()).or_else(|_| call(Request::PanelStatus {})).ok()
     } else {
         None
     };
@@ -352,6 +358,14 @@ unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
     DestroyMenu(menu);
     match choice {
         0 => (),
+        n if (FIRST_GUEST..FIRST_GUEST + 8).contains(&n) => {
+            if let Some(guest) = original.snapshot.as_ref().and_then(|s| s.access.as_ref())
+                .and_then(|a| a.visitors.get(n - FIRST_GUEST)) {
+                if call(Request::EndVisit { id: guest.id.clone() }).is_err() {
+                    error(tr::query_failed());
+                }
+            }
+        }
         DISCONNECT_DESKTOP | DISCONNECT_ALL => {
             // WM_TIMER may have changed VIEW while TrackPopupMenu was open.
             let offered = original.snapshot.as_ref().and_then(Snapshot::disconnect_target);
@@ -398,7 +412,28 @@ unsafe fn menu(hwnd: HWND) {
     let item = |id, label: &str, flags| AppendMenuW(menu, flags, id, wide(label).as_ptr());
     item(0, TITLE, MF_GRAYED);
     item(0, v.status(), MF_GRAYED);
-    if let Some(iroh) = v.snapshot.as_ref().and_then(|s| s.iroh.as_ref()) {
+    if let Some(a) = v.snapshot.as_ref().and_then(|s| s.access.as_ref()) {
+        if let Some(number) = &a.number {
+            item(NUMBER, &format!("{}  {number} · {}", tr::short_number(), tr::copy()), 0);
+            item(CHANGE, tr::number_change(), if a.change == NumberChange::Waiting { MF_GRAYED } else { 0 });
+        }
+        for message in [a.availability().map(String::from), a.receipt(), a.result(), a.blocker().map(String::from)].into_iter().flatten() {
+            item(0, &message, MF_GRAYED);
+        }
+        if let Some(s) = &v.snapshot {
+            if s.seconds > 0 {
+                item(0, &format!("{} · {}", a.purpose.title(), tr::expires_in(s.seconds / 60, s.seconds % 60)), MF_GRAYED);
+                item(0, tr::replace_offer(), MF_GRAYED);
+            }
+            if s.code.is_some() && a.link_available() { item(LINK, tr::copy_link(), 0); }
+            let flags = if !s.enabled || a.blocked.is_some() { MF_GRAYED } else { 0 };
+            item(PAIR, tr::use_pair(), flags);
+            item(LEGACY, tr::make_digits(), flags);
+        }
+        for (index, guest) in a.visitors.iter().enumerate() {
+            item(FIRST_GUEST + index, &format!("{} · {}", tr::end_guest(), guest.name.replace('&', "&&")), 0);
+        }
+    } else if let Some(iroh) = v.snapshot.as_ref().and_then(|s| s.iroh.as_ref()) {
         item(
             0,
             &tr::network_summary(format_iroh_summary(iroh)),
@@ -421,7 +456,8 @@ unsafe fn menu(hwnd: HWND) {
                     id,
                     REMOVE | TICKET | ADDRESS | COPY | CANCEL_CODE | DISCONNECT_DESKTOP | DISCONNECT_ALL
                 ))
-            || (id == GENERATE && v.snapshot.as_ref().is_some_and(|s| s.code.is_some()))
+            || (id == GENERATE && v.snapshot.as_ref().is_some_and(|s| s.access.is_none() && s.code.is_some()))
+            || (id == TICKET && v.snapshot.as_ref().is_some_and(|s| s.access.is_some()))
         {
             continue;
         }
@@ -507,15 +543,27 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             }
             return Ok(());
         }
-        GENERATE => "--review-code",
+        GENERATE if s.access.is_some() => "--review-visit",
+        GENERATE | LEGACY => "--review-code",
+        PAIR => "--review-pair",
+        CHANGE => {
+            if !confirm(tr::number_effect()) { return Ok(()); }
+            "--change-number"
+        }
+        NUMBER => return copy(hwnd, s.access.and_then(|a| a.number).ok_or_else(denied)?, false),
         COLLAPSE => {
             ShowWindow(hwnd, if v.added { SW_HIDE } else { SW_SHOWMINNOACTIVE });
             return Ok(());
         }
         DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, clicked_target(id)),
+        CANCEL_CODE if s.access.is_some() => return call(Request::VoidCode {}).map(drop),
         CANCEL_CODE => return call(Request::CancelCode {}).map(drop),
         COPY_CODE => {
             return copy(hwnd, s.code.ok_or_else(denied)?, true)
+                .map_err(|_| io::Error::other(tr::copy_failed()));
+        }
+        COPY | LINK if s.access.is_some() => {
+            return copy(hwnd, s.invitation(id == LINK).ok_or_else(denied)?, true)
                 .map_err(|_| io::Error::other(tr::copy_failed()));
         }
         COPY => {
@@ -718,7 +766,7 @@ unsafe fn paint(hwnd: HWND) {
     };
     label(44, 132, 585, 34, &detail, 14, secondary, 0);
     block(22, 208, 452, 316, WHITE, BORDER, 24);
-    label(44, 221, 184, 34, tr::pair_new_device(), 16, INK, 1);
+    label(44, 221, 244, 34, s.access.as_ref().map_or_else(tr::pair_new_device, |a| a.purpose.title()), 16, INK, 1);
     if s.seconds > 0 {
         label(
             294,
@@ -738,7 +786,7 @@ unsafe fn paint(hwnd: HWND) {
         256,
         408,
         38,
-        s.code.as_deref().unwrap_or(&hint),
+        s.display_code().as_deref().unwrap_or(&hint),
         if s.code.is_some() { 28 } else { 14 },
         INK,
         7,

@@ -156,6 +156,15 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
         HostOwner::Application(true) => Route::Direct,
         HostOwner::Service(true) if request.channel() != Channel::Admin => Route::Direct,
         HostOwner::Service(true) => match request {
+            Request::CreateCode { purpose, audio: false } => {
+                use deskpane_host::{local::Use, role::Role};
+                Route::Elevate(match purpose {
+                    Use::Temporary => Role::TemporaryCode,
+                    Use::Pair => Role::PairCode,
+                    Use::Legacy => return Route::Refuse,
+                }.argument())
+            }
+            Request::ChangeNumber {} => Route::Elevate(deskpane_host::role::Role::ChangeNumber.argument()),
             Request::Generate {} => Route::Elevate(deskpane_host::role::Role::Generate.argument()),
             Request::OfferSession {} => {
                 Route::Elevate(deskpane_host::role::Role::SessionKey.argument())
@@ -295,9 +304,15 @@ mod tests {
             Request::Approve { id: id.clone() },
             Request::Resume {},
             Request::Generate {},
+            Request::CreateCode { purpose: deskpane_host::local::Use::Pair, audio: false },
+            Request::CreateCode { purpose: deskpane_host::local::Use::Temporary, audio: false },
+            Request::ChangeNumber {},
             Request::OfferSession {},
         ];
         let reductions = [
+            Request::AccessStatus {},
+            Request::VoidCode {},
+            Request::EndVisit { id: id.clone() },
             Request::CancelCode {},
             Request::WithdrawKey {},
             Request::EndSession {},

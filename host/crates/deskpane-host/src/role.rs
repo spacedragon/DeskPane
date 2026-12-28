@@ -43,6 +43,9 @@ pub enum Role {
     Review(String),
     /// Opens the administrator review window. Never grants from argv.
     Generate,
+    TemporaryCode,
+    PairCode,
+    ChangeNumber,
     /// Copies a key for one browser session. The UAC prompt is the consent.
     SessionKey,
     /// The whole argument of a grant that no longer exists. An application of
@@ -71,6 +74,9 @@ impl Role {
             "--start" => Self::Start,
             "--stop" => Self::Stop,
             "--resume" => Self::Resume,
+            "--review-visit" => Self::TemporaryCode,
+            "--review-pair" => Self::PairCode,
+            "--change-number" => Self::ChangeNumber,
             "--review-code" => Self::Generate,
             "--session-key" => Self::SessionKey,
             _ => {
@@ -109,6 +115,9 @@ impl Role {
             Self::Start => "--start".into(),
             Self::Stop => "--stop".into(),
             Self::Resume => "--resume".into(),
+            Self::TemporaryCode => "--review-visit".into(),
+            Self::PairCode => "--review-pair".into(),
+            Self::ChangeNumber => "--change-number".into(),
             Self::Generate => "--review-code".into(),
             Self::SessionKey => "--session-key".into(),
             Self::Review(id) => format!("{REVIEW}{id}"),
@@ -199,6 +208,9 @@ mod tests {
             Role::Start,
             Role::Stop,
             Role::Resume,
+            Role::TemporaryCode,
+            Role::PairCode,
+            Role::ChangeNumber,
             Role::Generate,
             Role::SessionKey,
             Role::Review(id.clone()),

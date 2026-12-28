@@ -5,6 +5,13 @@ pub use crate::local::*;
 
 pub fn pairing_hint(s: &crate::local::Snapshot) -> String {
     use deskpane_i18n as tr;
+    if let Some(panel) = &s.access {
+        if let Some(message) = panel.receipt().or_else(|| panel.blocker().map(str::to_owned)) {
+            return message;
+        }
+        if s.seconds > 0 { return panel.purpose.title().into(); }
+        if let Some(number) = &panel.number { return number.clone(); }
+    }
     s.retry_seconds.map(tr::code_retry).unwrap_or_else(|| {
         if s.seconds > 0 {
             tr::code_still_valid().into()
