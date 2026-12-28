@@ -221,16 +221,8 @@ impl Codes {
         let mut found = self.find(&way).await?;
         let key = SecretKey::generate();
         let visit = IrohTransport::visit(key.clone());
-        let endpoint = match way {
-            // Loopback tests have no network that this could be limited to.
-            Way::Nearby(_) if !deskpane_iroh::loopback_only() => visit
-                .bind(RelayMode::Disabled, Some(&mut found.addr))
-                .await
-                .map(|endpoint| Arc::new(SharedEndpoint(endpoint))),
-            _ => visit.endpoint(&found.addr).await,
-        }
-        .map_err(Failure::Other)?;
-        let result = self.offer(&way, found, &endpoint, key, code, name).await;
+        let (endpoint, lan) = reach(&way, &visit, &mut found.addr).await?;
+        let result = self.offer(&way, found, &endpoint, lan, key, code, name).await;
         let (attempt, address, purpose, message) = result?;
         let visit = (purpose == Purpose::Temporary).then(|| visit.keeping(endpoint));
         Ok(granted(attempt, address, message, visit))
@@ -241,6 +233,7 @@ impl Codes {
         way: &Way,
         found: Found,
         endpoint: &Arc<SharedEndpoint>,
+        lan: bool,
         key: SecretKey,
         code: &str,
         name: &str,
@@ -260,11 +253,13 @@ impl Codes {
             Ok(connection) => connection,
         };
         // The Host admits an exchange without number or pass only on a path
-        // that both sides know to be local.
-        if matches!(way, Way::Nearby(_)) && !deskpane_iroh::loopback_only() {
-            deskpane_iroh::approval::wait_lan(&connection)
-                .await
-                .map_err(|_| Failure::Other(tr::lan_direct_unverifiable().into()))?;
+        // that both sides know to be local. It would call the code wrong.
+        if lan
+            && !deskpane_iroh::loopback_only()
+            && deskpane_iroh::approval::wait_lan(&connection).await.is_err()
+            && entry.is_none()
+        {
+            return Err(Failure::Other(tr::lan_direct_unverifiable().into()));
         }
         let line = Line { connection: &connection, me: key.public(), code, name };
         let mut proven = None;
@@ -461,6 +456,28 @@ impl Codes {
             Way::Address { host, port } => locate(host, *port).await,
         }
     }
+}
+
+/// The endpoint for a new exchange, and whether it is limited to the LAN.
+///
+/// A Host also has IPv6 addresses and relays, but it takes only a private IPv4
+/// path for the LAN. So a Host in the LAN is reached over nothing else.
+async fn reach(
+    way: &Way,
+    visit: &IrohTransport,
+    addr: &mut EndpointAddr,
+) -> Result<(Arc<SharedEndpoint>, bool), Failure> {
+    if !matches!(way, Way::Number(_)) {
+        let local = visit.try_bind(RelayMode::Disabled, Some(addr)).await.map_err(Failure::Other)?;
+        if let Some(endpoint) = local {
+            return Ok((Arc::new(SharedEndpoint(endpoint)), true));
+        }
+        if matches!(way, Way::Nearby(_)) {
+            return Err(Failure::Other(tr::lan_only().into()));
+        }
+        // An address in a VPN, for example. The Host gave a pass for it.
+    }
+    Ok((visit.endpoint(addr).await.map_err(Failure::Other)?, false))
 }
 
 fn refusal(reason: Reason) -> Failure {

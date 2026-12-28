@@ -7,7 +7,7 @@ use std::{
 
 use deskpane_iroh::{
     ALPN, ALPN_V2, Connection, Endpoint, EndpointAddr, PREFIX, RelayMode, RelayUrl, SecretKey,
-    device_id, iroh::endpoint::presets, load_secret, mdns, media_transport_config, parse_ticket,
+    device_id, iroh::endpoint::{Builder, presets}, load_secret, mdns, media_transport_config, parse_ticket,
 };
 
 use super::{
@@ -213,6 +213,16 @@ impl IrohTransport {
         mode: RelayMode,
         lan: Option<&mut deskpane_iroh::EndpointAddr>,
     ) -> Result<Endpoint, String> {
+        self.try_bind(mode, lan).await?.ok_or_else(|| tr::lan_only().into())
+    }
+
+    /// With `lan`, the endpoint has only IPv4 sockets in the networks of these
+    /// routes, and the other routes are removed. `None` if no route is local.
+    pub(super) async fn try_bind(
+        &self,
+        mode: RelayMode,
+        lan: Option<&mut deskpane_iroh::EndpointAddr>,
+    ) -> Result<Option<Endpoint>, String> {
         let secret = self.secret().await?;
         let builder = Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())
@@ -220,7 +230,17 @@ impl IrohTransport {
         let builder = deskpane_iroh::confine(builder, mode, 0).map_err(|_| tr::network_error())?;
         let discover = lan.is_none();
         let builder = match lan {
-            Some(addr) => deskpane_iroh::approval::bind_lan(builder, addr).ok_or(tr::lan_only())?,
+            Some(addr) => {
+                let mut routes = addr.clone();
+                let bound = tokio::task::spawn_blocking(move || {
+                    bind_lan(builder, &mut routes).map(|builder| (builder, routes))
+                });
+                let Some((builder, routes)) = bound.await.map_err(|_| tr::network_error())? else {
+                    return Ok(None);
+                };
+                *addr = routes;
+                builder
+            }
             None => builder,
         };
         #[cfg(test)]
@@ -253,8 +273,20 @@ impl IrohTransport {
                 .map_err(|_| tr::network_error())?
                 .add(service);
         }
-        Ok(endpoint)
+        Ok(Some(endpoint))
     }
+}
+
+fn bind_lan(builder: Builder, addr: &mut EndpointAddr) -> Option<Builder> {
+    // Tests have only this computer, and `confine` bound its IPv4 address.
+    #[cfg(test)]
+    if deskpane_iroh::loopback_only() {
+        addr.addrs.retain(|a| {
+            matches!(a, deskpane_iroh::iroh::TransportAddr::Ip(ip) if ip.is_ipv4() && ip.ip().is_loopback())
+        });
+        return (!addr.addrs.is_empty()).then_some(builder);
+    }
+    deskpane_iroh::approval::bind_lan(builder, addr)
 }
 
 /// The only address that a test with another computer uses, without relays or

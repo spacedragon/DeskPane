@@ -447,6 +447,46 @@ async fn a_refusal_after_the_proof_deletes_the_entry_and_a_lost_answer_keeps_it(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_host_in_the_lan_is_reached_only_over_ipv4() {
+    let app = App::new();
+    let host = Peer::start(ALPN, None, "K7Q-2MX", Purpose::Temporary, Reply::Accept).await;
+    let ipv4 = host.endpoint.bound_sockets()[0];
+    let ipv6: SocketAddr = "[::1]:39450".parse().unwrap();
+    let relay: RelayUrl = "https://relay.invalid".parse().unwrap();
+    let only_ipv6 = EndpointAddr::new(host.endpoint.id()).with_ip_addr(ipv6).with_relay_url(relay);
+    let all = only_ipv6.clone().with_ip_addr(ipv4);
+    let nearby = |addr| Way::Nearby(format!("{PREFIX}{}", EndpointTicket::new(addr)));
+
+    let granted = app.enter(nearby(all), "K7Q2MX").await.unwrap();
+    let used = parse_ticket(granted.record.address.strip_prefix(PREFIX).unwrap()).unwrap();
+    assert_eq!(used.addrs.len(), 1);
+    assert_eq!(used.ip_addrs().collect::<Vec<_>>(), [&ipv4]);
+
+    // The text is about the network, not about the code.
+    let away = app.enter(nearby(only_ipv6), "K7Q2MX").await;
+    assert!(matches!(&away, Err(Failure::Other(text)) if text == tr::lan_only()), "{away:?}");
+    assert_eq!(host.finished(), 1);
+
+    // A manual address has the same limit in the LAN, but may also be elsewhere.
+    for (ip, local) in [("127.0.0.1", true), ("::1", false), ("100.64.0.20", false)] {
+        let way = Way::Address { host: ip.into(), port: 39450 };
+        let route = SocketAddr::new(ip.parse().unwrap(), 39450);
+        let mut addr = EndpointAddr::new(host.endpoint.id()).with_ip_addr(route);
+        let visit = IrohTransport::visit(SecretKey::generate());
+        let (_endpoint, lan) = reach(&way, &visit, &mut addr).await.unwrap();
+        assert_eq!((lan, addr.ip_addrs().collect::<Vec<_>>()), (local, vec![&route]), "{ip}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_host_does_not_call_the_code_wrong() {
+    let app = App::new();
+    let host = Peer::start(ALPN, None, "K7Q-2MX", Purpose::LongTerm, Reply::Refuse(Reason::Busy)).await;
+    let result = app.enter(host.nearby(), "K7Q2MX").await;
+    assert!(matches!(result, Err(Failure::Busy)), "{result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_false_host_in_the_lan_learns_nothing() {
     let app = App::new();
     let fake = Peer::start(ALPN, None, "AAA-AAA", Purpose::LongTerm, Reply::Accept).await;

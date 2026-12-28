@@ -135,6 +135,26 @@ impl Fixture {
         take: bool,
         auto: bool,
     ) -> (deskpane_iroh::Connection, MessageBody) {
+        let (conn, tx, mut rx, reply) = self.desktop_stream(ep, token, take, auto).await;
+        tokio::spawn(async move {
+            let _ = rx.read_to_end(65536).await;
+            drop(tx);
+        });
+        (conn, reply)
+    }
+
+    async fn desktop_stream(
+        &self,
+        ep: &Endpoint,
+        token: &str,
+        take: bool,
+        auto: bool,
+    ) -> (
+        deskpane_iroh::Connection,
+        deskpane_iroh::SendStream,
+        deskpane_iroh::RecvStream,
+        MessageBody,
+    ) {
         let conn = ep
             .connect(self.addr.clone(), deskpane_iroh::ALPN)
             .await
@@ -156,11 +176,7 @@ impl Fixture {
             .await
             .unwrap()
             .unwrap();
-        tokio::spawn(async move {
-            let _ = rx.read_to_end(65536).await;
-            drop(tx);
-        });
-        (conn, msg.body)
+        (conn, tx, rx, msg.body)
     }
 }
 async fn endpoint() -> Endpoint {
@@ -628,7 +644,7 @@ async fn resume_stops_input_and_expires_disconnected_visits() {
     c.stop(Some(old));
     assert!(!c.host.accepts_input(old));
     assert!(c.host.guest(*ep.id().as_bytes()).is_none());
-    assert!(c.host.guest_open());
+    assert!(c.host.cleaning());
 }
 
 async fn start_exchange(
@@ -1764,7 +1780,7 @@ async fn quic_cancelled_takeovers_release_only_after_cleanup() {
         })
         .await
         .unwrap();
-        assert!(f.rt.codes().host.guest_open());
+        assert!(f.rt.codes().host.cleaning());
         release.send(()).unwrap();
         timeout(Duration::from_secs(2), async {
             while f.rt.codes().live.is_some() {
@@ -1787,6 +1803,42 @@ async fn quic_cancelled_takeovers_release_only_after_cleanup() {
             assert!(codes.host.accepts_input(live));
         }
     }
+}
+
+#[tokio::test]
+async fn paired_cleanup_blocks_pairing_without_reporting_a_guest() {
+    use crate::local::{LocalHost, Request};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    let owner = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let saved = token(f.exchange(&owner, &code, None, Some(f.pass())).await.1);
+    let (conn, reply) = f.desktop(&owner, &saved, false, false).await;
+    assert!(matches!(reply, MessageBody::Welcome(_)));
+
+    let (release, wait) = tokio::sync::oneshot::channel();
+    f.rt.codes().cleanup = Some(wait);
+    conn.close(0u32.into(), b"");
+    timeout(Duration::from_secs(5), async {
+        while !f.rt.codes().host.cleaning() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!f.rt.codes().host.guest_open());
+        let reply = panel.apply(Request::Generate {}).await.unwrap();
+        assert!(reply.code.is_none());
+        assert_eq!(reply.generation_error(), Some(deskpane_i18n::desktop_cleaning()));
+        assert_eq!(
+            f.rt.try_create_code(Purpose::LongTerm, false).await.err(),
+            reply.generation_error()
+        );
+        release.send(()).unwrap();
+        while f.rt.codes().host.cleaning() {
+            tokio::task::yield_now().await;
+        }
+        assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_some());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -1823,7 +1875,10 @@ async fn managed_guest_blocks_pipe_and_console() {
         .err()
         .unwrap();
     assert_eq!(reason.to_string(), deskpane_i18n::pair_guest_active());
-    assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
+    assert_eq!(
+        f.rt.try_create_code(Purpose::LongTerm, false).await.err(),
+        reply.generation_error()
+    );
     f.rt.end_session(Some(&deskpane_iroh::device_id(guest.id())))
         .await;
     assert!(matches!(
@@ -2155,7 +2210,72 @@ async fn review_pause_allows_paired_viewers() {
 }
 
 #[tokio::test]
-async fn review_wait_for_neighbor_before_charging() {
+async fn control_on_restores_input_for_a_paired_viewer() {
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    // App input can use the control stream without a browser video epoch.
+    let fresh = endpoint().await;
+    let (_pair, mut tx, mut rx, verified) = start_exchange(&f, &fresh, &code).await;
+    let finish = verified
+        .finish("App".into(), Kind::App, Some(ep.secret_key()))
+        .unwrap();
+    write(&mut tx, finish).await.ok().unwrap();
+    let saved = token(read(&mut rx).await.ok().unwrap());
+    f.rt.set_control_enabled(false).await.unwrap();
+    let (_conn, mut tx, mut rx, reply) = f.desktop_stream(&ep, &saved, false, false).await;
+    assert!(matches!(reply, MessageBody::Welcome(w) if !w.control_enabled));
+
+    timeout(Duration::from_secs(5), async {
+        for seq in [1, 2] {
+            if seq == 2 {
+                f.rt.set_control_enabled(true).await.unwrap();
+                loop {
+                    let msg = read_message(&mut rx).await.unwrap().unwrap();
+                    if let MessageBody::ControlState(state) = msg.body {
+                        assert!(state.active);
+                        break;
+                    }
+                }
+            }
+            let input = InputEventMessage::display(
+                seq,
+                InputEvent::Key {
+                    key: KeyCode::KeyA,
+                    pressed: true,
+                    repeat: false,
+                },
+            );
+            // The pong confirms the host processed the preceding input on this stream.
+            let ping = deskpane_protocol::Ping { seq, sent_at_ms: 0 };
+            for body in [MessageBody::InputEvent(input), MessageBody::Ping(ping)] {
+                write_message(&mut tx, &WireMessage::v1(body)).await.unwrap();
+            }
+            loop {
+                let msg = read_message(&mut rx).await.unwrap().unwrap();
+                if matches!(msg.body, MessageBody::Pong(p) if p.seq == seq) {
+                    break;
+                }
+            }
+            if seq == 1 {
+                assert!(f.desktop.recorded_inputs().is_empty());
+            }
+        }
+        assert!(matches!(
+            f.desktop.recorded_inputs()[..],
+            [crate::desktop::mock::RecordedInput::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                ..
+            }]
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn non_lan_discovery_returns_without_charging() {
     let f = Fixture::new().await;
     let ep = endpoint().await;
     let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
@@ -2166,7 +2286,7 @@ async fn review_wait_for_neighbor_before_charging() {
         .unwrap();
     assert!(matches!(result, Message::CodeError { .. }));
     assert_eq!(before, f.rt.codes().host.attempts());
-    assert!(start.elapsed() >= Duration::from_secs(4));
+    assert!(start.elapsed() < Duration::from_secs(4));
 }
 
 #[tokio::test]
@@ -2267,7 +2387,10 @@ async fn review_stalled_cleanup_is_visible() {
     tokio::time::sleep(Duration::from_secs(17)).await;
     let status = serde_json::to_value(f.rt.status().await).unwrap();
     assert_eq!(status["desktop_restart_required"], true);
-    assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
+    assert_eq!(
+        f.rt.try_create_code(Purpose::LongTerm, false).await.err(),
+        Some(deskpane_i18n::desktop_cleanup_stalled())
+    );
     release.send(()).unwrap();
     timeout(Duration::from_secs(3), async {
         while f.rt.active_session_client_id.lock().await.is_some() {

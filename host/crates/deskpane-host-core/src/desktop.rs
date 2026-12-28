@@ -50,10 +50,10 @@ impl Host {
         self.guests.get(&key)
     }
     pub fn guest_open(&self) -> bool {
-        matches!(
-            self.desktop,
-            Desktop::Live { guest: true, .. } | Desktop::Cleaning { .. }
-        )
+        matches!(self.desktop, Desktop::Live { guest: true, .. })
+    }
+    pub fn cleaning(&self) -> bool {
+        matches!(self.desktop, Desktop::Cleaning { .. })
     }
     /// Check under the host lock before beginning an external write.
     /// Serialize approvals and saves through the same writer.
@@ -246,14 +246,17 @@ impl Host {
         if let Desktop::Live { id, .. } = self.desktop {
             self.disconnected(last_tick, id);
         }
-        // A heartbeat can run before the wake observer. Count the sleep
-        // against that reconnect window too, without extending older gaps.
+        // A heartbeat can run before the wake observer. Count sleep from
+        // the last tick, but never backdate a gap past admission or extend
+        // an older gap. Wall time breaks ties when the monotonic clock stops.
+        let stamp = |t: &Time| (t.mono_ms, t.unix_ms);
         for guest in self.guests.values_mut() {
-            if guest.disconnected.is_some_and(|t| {
-                t.mono_ms > last_tick.mono_ms
-                    || (t.mono_ms == last_tick.mono_ms && t.unix_ms > last_tick.unix_ms)
-            }) {
-                guest.disconnected = Some(last_tick);
+            if guest
+                .disconnected
+                .as_ref()
+                .is_some_and(|gap| stamp(gap) >= stamp(&last_tick))
+            {
+                guest.disconnected = Some(std::cmp::max_by_key(last_tick, guest.admitted, stamp));
             }
         }
         let stop = self.cancel(None);
