@@ -357,7 +357,7 @@ async fn pump(
                             let msg = command(&msg.data)?;
                             match &msg.body {
                                 MessageBody::InputEvent(_) => counts.input_received += 1,
-                                MessageBody::VideoPresented(_) => counts.feedback += 1,
+                                MessageBody::VideoPresented(_) => counts.presentation_reports += 1,
                                 _ => {}
                             }
                             commands.try_send(msg).ok()?;

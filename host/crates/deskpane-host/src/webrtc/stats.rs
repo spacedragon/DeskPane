@@ -32,7 +32,9 @@ pub(super) struct Counts {
     pub dc_bytes: u64,
     pub input_received: u64,
     pub input_applied: u64,
-    pub feedback: u64,
+    // Received VideoPresented messages. A still frame can be confirmed
+    // repeatedly, and one report can cover several newly drawn frames.
+    pub presentation_reports: u64,
     pub ended: Option<&'static str>,
 }
 
@@ -75,7 +77,7 @@ impl Stats {
         tracing::info!(target: "deskpane_host::webrtc", session, elapsed_ms, reason=c.ended.unwrap_or(reason),
             ice=?c.ice, pair, socket=?c.selected, ready_ms=?c.ready_ms, rtp_bytes=c.rtp_bytes,
             h264_frames=c.video, opus_packets=c.audio, dc_messages=c.dc_messages, dc_bytes=c.dc_bytes,
-            input_received=c.input_received, input_applied=c.input_applied, presentations=c.feedback,
+            input_received=c.input_received, input_applied=c.input_applied, presentation_reports=c.presentation_reports,
             "WebRTC session");
         for (index, socket) in self.sockets.iter().enumerate() {
             tracing::info!(target: "deskpane_host::webrtc", session, socket=index, interface=socket.kind,

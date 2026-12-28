@@ -161,6 +161,46 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.equal((await host('sessions')).length, 0);
   });
 
+  it('a failed first WebRTC ping starts media only once over the relay', chrome, async (t) => {
+    const { host, page } = await setup(t, { lan: true });
+    await page.evaluate(async () => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      const starts = window.starts = { failures: 0, video: 0, audio: 0, stops: 0, frames: 0, packets: 0 };
+      RelayTransport.prototype.open = async function (...args) {
+        const link = await open.apply(this, args);
+        const { send, listen } = link;
+        link.send = (type, payload) => {
+          if (type === 'start_stream') starts.video++;
+          if (type === 'start_audio_stream') starts.audio++;
+          if (type === 'rtc_stop') starts.stops++;
+          return send(type, payload);
+        };
+        link.listen = (on) => listen({
+          ...on,
+          video(frame) { starts.frames++; on.video(frame); },
+          audio(...args) { starts.packets++; on.audio(...args); },
+        });
+        return link;
+      };
+      const { send } = RTCDataChannel.prototype;
+      RTCDataChannel.prototype.send = function (text) {
+        if (text === 'ping' && !starts.failures) {
+          starts.failures++;
+          throw new Error('simulated send failure');
+        }
+        return send.call(this, text);
+      };
+    });
+    await connect(page, await host('key'));
+    await until('relay control', () => page.locator('#stage.controlling').count());
+    await until('relay media', () => page.evaluate(() => window.starts.packets > 0 && window.starts.frames > 1));
+    const { failures, stops, video, audio } = await page.evaluate(() => window.starts);
+    assert.deepEqual({ failures, stops, video, audio }, { failures: 1, stops: 1, video: 1, audio: 1 });
+    assert.equal((await host('starts')).length, 1);
+    assert.equal((await host('sessions')).length, 1);
+  });
+
   it('silent ICE after slow authentication still brings up the relay desktop', chrome, async (t) => {
     const host = await startHost();
     const line = await slowLine(host.relay, 300);

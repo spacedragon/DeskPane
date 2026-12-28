@@ -74,7 +74,9 @@ export class LanPath {
       this.#firstFrame = setTimeout(() => this.#fail('picture'), 5000);
       this.#timer = setInterval(() => this.#tick(), 500);
       this.#tick();
-      this.#on.ready();
+      // The first ping can close the peer synchronously. Its fallback
+      // owns media startup in that case, even if queued as a microtask.
+      if (!this.#closed) this.#on.ready();
       return;
     }
     if (data === 'pong') {
