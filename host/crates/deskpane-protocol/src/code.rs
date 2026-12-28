@@ -128,10 +128,53 @@ impl<'de> serde::de::Visitor<'de> for Shape {
     }
 }
 
+fn forbidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn visible_name(s: &str) -> bool {
+    use icu_properties::{
+        props::{DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup as Group},
+        CodePointMapData, CodePointSetData,
+    };
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let ignored = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+    s.chars().any(|c| {
+        c != '\u{2800}'
+            && !ignored.contains(c)
+            && [
+                Group::Letter,
+                Group::Number,
+                Group::Punctuation,
+                Group::Symbol,
+            ]
+            .iter()
+            .any(|g| g.contains(categories.get(c)))
+    })
+}
+
+/// Prepare a local client or host name before constructing the wire message.
+/// Incoming frames are validated strictly and never silently repaired.
+pub fn clean_name(input: &str) -> String {
+    let mut name = String::new();
+    for c in input.chars().filter(|c| !forbidden(*c)) {
+        if name.len() + c.len_utf8() > 128 {
+            break;
+        }
+        name.push(c);
+    }
+    if !visible_name(&name) {
+        "DeskPane".into()
+    } else {
+        name
+    }
+}
+
 impl Message {
     fn validate(&self) -> Result<(), Invalid> {
         fn text(s: &str, max: usize) -> bool {
-            !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+            !s.trim().is_empty() && s.len() <= max && !s.chars().any(forbidden)
         }
         let valid = match self {
             Self::CodeStart { version, entry, .. } => {
@@ -147,12 +190,17 @@ impl Message {
             }
             Self::CodeFinish {
                 name, kind, device, ..
-            } => text(name, 128) && (*kind == Kind::App || device.is_none()),
+            } => text(name, 128) && visible_name(name) && (*kind == Kind::App || device.is_none()),
             Self::CodeResult {
                 host_id,
                 host_name,
                 token,
-            } => text(host_id, 128) && text(host_name, 128) && text(&token.0, 512),
+            } => {
+                text(host_id, 128)
+                    && text(host_name, 128)
+                    && visible_name(host_name)
+                    && text(&token.0, 512)
+            }
             _ => true,
         };
         valid.then_some(()).ok_or(Invalid)
