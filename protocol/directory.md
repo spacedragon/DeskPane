@@ -1,0 +1,67 @@
+# DeskPane directory protocol, version 1
+
+The directory maps a nine-digit **short number** to the public key and the home relay of a Host. It is an address book. It knows no codes, names or device lists, and knowing a number gives no access.
+
+The public instance is `https://id.deskpane.app`. The source is in [`deploy/directory/`](../deploy/directory/), and [directory-cloudflare-deploy.md](../docs/directory-cloudflare-deploy.md) describes how it is run. Test vectors for every implementation are in [`test-vectors/directory-v1.json`](test-vectors/directory-v1.json).
+
+## Short number
+
+Nine digits. The first is 1 to 9, the last is a [Damm](https://en.wikipedia.org/wiki/Damm_algorithm) check digit, which catches every single wrong digit and every swap of neighbors. `482913053` is valid, `482913057` is not. It is shown as `482 913 053`. Clients remove spaces and hyphens and check the digit before they ask. Treat the number as text: ten digits may come later.
+
+## Signed record
+
+Binary, in this order, integers in big-endian. The whole record is at most 384 bytes.
+
+| Field | Bytes |
+| --- | --- |
+| `deskpane-directory-v1` in ASCII and one zero byte | 22 |
+| Operation: 1 put, 2 change number, 3 remove | 1 |
+| Ed25519 public key of the Host, the same as its EndpointId | 32 |
+| Time in milliseconds since 1970 (UTC) | 8 |
+| Length of the relay address | 2 |
+| Relay address in UTF-8 | 0 to 255 |
+| Ed25519 signature over everything before it | 64 |
+
+- For put and change, the relay is an `https` URL without user, query or fragment. It must be spelled as the [URL standard](https://url.spec.whatwg.org/) writes it, for example `https://relay.example.org/` with the final slash. For remove, it must be empty.
+- In JSON, a record is base64url without padding. Unused bits at the end must be zero.
+
+## Requests
+
+| Request | Answer |
+| --- | --- |
+| `PUT /v1/host` with `{ "record": "…" }` | `{ "number": "482913053" }`, or `{}` for remove |
+| `GET /v1/numbers/482913053` | `{ "record": "…" }` |
+| `GET /v1/keys/<64 lowercase hex digits>` | `{ "record": "…" }`, without the number |
+
+`PUT` accepts an additional `"number"`: the number that the Host has saved. It only matters for a put when the directory has no number for the key, for example after data loss. If that number is free, the Host gets it back. Otherwise it gets a new one, so always save the number from the answer.
+
+**Check a record from an answer** before using it: the signature, operation 1 or 2, a valid relay, and for a lookup by key that it contains the requested key. A record found by number only proves that it belongs to *some* key. The code exchange proves the right one.
+
+Errors are `{ "error": "…" }`:
+
+| `error` | HTTP | Meaning |
+| --- | --- | --- |
+| `bad_request` | 400 | Wrong format, check digit, signature or method. Do not repeat it |
+| `clock` | 400 | The time in the record is more than 10 minutes off. Contains `time` |
+| `not_found` | 404 | Unknown, expired, changed and removed numbers look the same |
+| `conflict` | 409 | The time in the record is not later than in the last one. Contains `time` |
+| `limited` | 429 | Too many requests. `Retry-After` says for how many seconds |
+| `unavailable` | 503 | Read-only mode or an internal error |
+
+- `time` is the smallest time in milliseconds that the next record may contain. It is normally the time of the server. Sign again with it.
+- **If the answer to a change is lost, send a put.** It returns the current number. Repeating the change would replace the number again.
+- The number is never part of an error. Records are public, so whoever repeats the record of a Host must not learn its number.
+- An answer that is not JSON comes from Cloudflare, for example its rate limit or the used up daily limit. Treat it as `unavailable`. A web page only sees a failed request, because such answers have no CORS header.
+
+## Lifetime and limits
+
+| | |
+| --- | --- |
+| Not found any more | 180 days after the last accepted report |
+| Number kept for the same key | Until 365 days after the last accepted report |
+| Changed or removed numbers | Blocked for 365 days, then free |
+| Reports for one key | One put a minute, three changes a day. Registering again after a remove counts as a change |
+| Per IPv4 address or IPv6 /64 | 30 lookups a minute and 10 assigned numbers a day |
+| All together | 2,000 newly registered Hosts a day |
+
+Days start at 00:00 UTC.

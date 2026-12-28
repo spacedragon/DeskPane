@@ -1,0 +1,183 @@
+name: Directory Service
+
+# Pull requests and `main` only run local tests and a dry run, with read-only
+# permissions and no secrets. The deploy job is skipped until the owner has made
+# the first deployment by hand and set the repository variable
+# DIRECTORY_DEPLOY_ENABLED to `true`, see docs/directory-cloudflare-deploy.md.
+# A job that names an environment creates it without protection if it does not
+# exist, so the variable also guards manual runs.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'deploy/directory/**'
+      - 'protocol/directory.md'
+      - 'protocol/test-vectors/directory-v1.json'
+      - '.github/workflows/deploy-directory.yml'
+  pull_request:
+    paths:
+      - 'deploy/directory/**'
+      - 'protocol/directory.md'
+      - 'protocol/test-vectors/directory-v1.json'
+      - '.github/workflows/deploy-directory.yml'
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: 'Deploy to id.deskpane.app after the tests (main only)'
+        type: boolean
+        default: false
+
+permissions: {}
+
+# A test run never cancels or replaces a run that may deploy.
+concurrency:
+  group: >-
+    deploy-directory-${{
+      (github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.deploy))
+      && 'production'
+      || 'test'
+    }}-${{ github.ref }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.deploy)) }}
+
+env:
+  CF_SEND_TELEMETRY: "false"
+  NO_COLOR: "1"
+
+jobs:
+  test:
+    name: Test the directory service
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: deploy/directory
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install pinned tools
+        run: npm ci --ignore-scripts
+
+      - name: Tests in the local Workers runtime
+        run: npm test
+
+      - name: CPU time for each kind of request
+        run: npm run measure
+
+      - name: Validate the deployment (dry run)
+        run: npx cf workers versions create --dry-run
+
+  deploy:
+    name: Deploy to id.deskpane.app
+    needs: [test]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      vars.DIRECTORY_DEPLOY_ENABLED == 'true' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: deskpane-directory-production
+      url: https://id.deskpane.app/
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: deploy/directory
+    steps:
+      - name: Check deployment credentials
+        id: credentials
+        working-directory: .
+        env:
+          READY: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+        run: |
+          echo "ready=$READY" >> "$GITHUB_OUTPUT"
+          if [ "$READY" != "true" ]; then
+            message="CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is missing in the environment deskpane-directory-production. Nothing was deployed. See docs/directory-cloudflare-deploy.md."
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::$message"
+              exit 1
+            fi
+            echo "::warning::$message"
+          fi
+
+      - name: Checkout repository
+        if: steps.credentials.outputs.ready == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: steps.credentials.outputs.ready == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install pinned tools
+        if: steps.credentials.outputs.ready == 'true'
+        run: npm ci --ignore-scripts
+
+      # Unlike `cf deploy`, this cannot change the Durable Object class or the
+      # domain, so a token with the role Editor for this one Worker is enough.
+      - name: Upload and promote a version
+        id: cf_deploy
+        if: steps.credentials.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          npx cf workers versions create \
+            --tag "${GITHUB_SHA::12}" \
+            --message "Deploy ${GITHUB_SHA}" 2>&1 | tee "$RUNNER_TEMP/upload.log"
+          version_id="$(sed -nE 's/.*Worker Version ID:[[:space:]]*([0-9a-fA-F-]{36}).*/\1/p' "$RUNNER_TEMP/upload.log" | tail -n 1)"
+          if [ -z "$version_id" ]; then
+            echo "::error::No Worker Version ID in the output of cf workers versions create."
+            exit 1
+          fi
+          npx cf workers deployments create \
+            --worker deskpane-directory \
+            --strategy percentage \
+            --versions "[{\"version_id\":\"${version_id}\",\"percentage\":100}]"
+          echo "version_id=${version_id}" >> "$GITHUB_OUTPUT"
+
+      # Before the check, so a version that serves traffic always has a record.
+      - name: Prepare the rollback record
+        id: record
+        if: steps.cf_deploy.outcome == 'success'
+        env:
+          VERSION_ID: ${{ steps.cf_deploy.outputs.version_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/rollback-record"
+          cd "$RUNNER_TEMP/rollback-record"
+          printf '%s\n' "$VERSION_ID" > version_id.txt
+          printf '%s\n' "$GITHUB_SHA" > commit_sha.txt
+          printf '%s\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > run_url.txt
+
+      - name: Archive the rollback record
+        if: steps.record.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deskpane-directory-release-${{ github.sha }}
+          path: ${{ runner.temp }}/rollback-record
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Check the live service
+        if: ${{ !cancelled() && steps.cf_deploy.outcome == 'success' }}
+        env:
+          VERSION_ID: ${{ steps.cf_deploy.outputs.version_id }}
+        run: >-
+          node scripts/smoke.mjs https://id.deskpane.app
+          --expected-version "$VERSION_ID"
+          --wait-seconds 60
