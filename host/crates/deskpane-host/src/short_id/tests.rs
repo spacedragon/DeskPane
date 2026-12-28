@@ -1496,7 +1496,10 @@ async fn background_directory(port: u16, relay: deskpane_iroh::RelayUrl) {
     let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
     let number = timeout(Duration::from_secs(10), async {
         loop {
-            if let Some(n) = f.rt.codes().number {
+            // The live number is published before the snapshot is saved
+            // and the disabled marker is removed.
+            let number = f.rt.codes().number;
+            if let Some(n) = number.filter(|_| !marker.try_exists().unwrap()) {
                 break n;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1504,7 +1507,6 @@ async fn background_directory(port: u16, relay: deskpane_iroh::RelayUrl) {
     })
     .await
     .unwrap();
-    assert!(!marker.exists());
     let client = crate::directory::client().unwrap();
     let lookup = format!("{base}/v1/numbers/{}", number.digits());
     let data = client
@@ -2272,6 +2274,32 @@ async fn control_on_restores_input_for_a_paired_viewer() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn full_discovery_queue_only_blocks_unverified_paths() {
+    let f = Fixture::new().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let peer = deskpane_iroh::SecretKey::generate().public();
+    let context = || Connection::new(f.addr.id, peer, Bytes([1; 32]));
+    let (_, start) = Client::start(context(), Code::parse(&code).unwrap(), None).unwrap();
+    let request = Request::parse(context(), start).unwrap();
+    let waiters = tokio::sync::Semaphore::new(8);
+    // A successful wait alone cannot authorize a path that changed again.
+    let found = async { Ok((std::net::Ipv4Addr::LOCALHOST, 1).into()) };
+    let attempt = begin_exchange(&f.rt, &request, &waiters, || false, found).await;
+    assert!(matches!(attempt, Err(Reason::Refused)));
+    assert_eq!(f.rt.codes().host.attempts(), Some((0, 0)));
+
+    let _full = waiters.try_acquire_many(8).unwrap();
+    let no_wait = || async { panic!("a full queue must never start a wait") };
+    let attempt = begin_exchange(&f.rt, &request, &waiters, || false, no_wait()).await;
+    assert!(matches!(attempt, Err(Reason::Busy)));
+    assert_eq!(f.rt.codes().host.attempts(), Some((0, 0)));
+
+    let attempt = begin_exchange(&f.rt, &request, &waiters, || true, no_wait()).await;
+    assert!(attempt.is_ok());
+    assert_eq!(f.rt.codes().host.attempts(), Some((1, 0)));
 }
 
 #[tokio::test]
