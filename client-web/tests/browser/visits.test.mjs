@@ -1120,7 +1120,8 @@ test('paired browser reports a saved Host even when first access is denied and c
 
 test('paired browser can revoke on the Host even if the browser cannot clear storage', async (t) => {
   const { page, host } = await setup(t);
-  await pair(page, host);
+  await enter(page, await host('code', 'long'));
+  await live(page);
   await page.click('#unpair-live');
   await page.evaluate(() => { IDBObjectStore.prototype.put = () => { throw Error(); }; });
   await page.click('#host-confirm');
