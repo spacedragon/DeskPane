@@ -381,6 +381,15 @@ unsafe fn check(hwnd: HWND) {
 }
 
 unsafe fn copy_displayed(hwnd: HWND, shown: Snapshot) {
+    copy_displayed_with(hwnd, shown, call, |owner, text, private| copy(owner, text, private));
+}
+
+unsafe fn copy_displayed_with(
+    hwnd: HWND,
+    shown: Snapshot,
+    query: impl FnOnce(Request) -> Result<Snapshot> + Send + 'static,
+    write: impl FnOnce(HWND, String, bool) -> Result<()> + Send + 'static,
+) {
     if COPYING.get() { return; }
     let mut link = false;
     if shown.access.as_ref().is_some_and(AccessPanel::link_available) {
@@ -400,9 +409,9 @@ unsafe fn copy_displayed(hwnd: HWND, shown: Snapshot) {
     EnableWindow(GetDlgItem(hwnd, APPROVE as _), 0);
     let target = hwnd as usize;
     std::thread::spawn(move || {
-        let status = match call(Request::PrivateStatus {}) {
+        let status = match query(Request::PrivateStatus {}) {
             Ok(latest) => match shown.selected_copy(&latest, link, false) {
-                Some(text) => usize::from(copy(target as HWND, text, true).is_err()),
+                Some(text) => usize::from(write(target as HWND, text, true).is_err()),
                 None => 2,
             },
             Err(_) => 1,
@@ -773,38 +782,101 @@ mod tests {
         }
     }
 
-    #[test]
-    fn closing_during_copy_waits_for_success_or_timeout_without_a_second_click() {
-        for status in [0, 1] {
-            CURRENT.set(Some(Review {
-                id: None,
-                purpose: Use::Temporary,
-                expected: None,
-                snapshot: Snapshot::default(),
-                admin: true,
-                started: Instant::now(),
-                attention: None,
-                scale: 96,
-                elevate: false,
-            }));
-            unsafe {
-                let hwnd = create().unwrap();
-                COPYING.set(true);
-                let close = GetDlgItem(hwnd, DENY as _);
-                SendMessageW(hwnd, WM_COMMAND, DENY, 0);
-                assert!(!CLOSE_AFTER_COPY.get());
-                if status == 0 {
-                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
-                } else {
-                    SendMessageW(hwnd, WM_COMMAND, DENY, close as _);
-                }
-                assert_ne!(IsWindow(hwnd), 0);
-                assert!(CLOSE_AFTER_COPY.get());
-                SendMessageW(hwnd, COPIED, status, 0);
-                assert_eq!(IsWindow(hwnd), 0);
-                assert!(!COPYING.get() && !CLOSE_AFTER_COPY.get());
+    fn close_during_copy(timeout: bool) {
+        use std::sync::{mpsc, Arc, atomic::{AtomicUsize, Ordering}};
+
+        let shown = Snapshot {
+            enabled: true,
+            code: Some("123456".into()),
+            seconds: 30,
+            ..Default::default()
+        };
+        CURRENT.set(Some(Review {
+            id: None,
+            purpose: Use::Legacy,
+            expected: None,
+            snapshot: shown.clone(),
+            admin: true,
+            started: Instant::now(),
+            attention: None,
+            scale: 96,
+            elevate: false,
+        }));
+        let (started, queried) = mpsc::channel();
+        let (release, delayed) = mpsc::channel();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let written = writes.clone();
+        let expected = shown.pairing_info();
+        unsafe {
+            let hwnd = create().unwrap();
+            let owner = hwnd as usize;
+            assert_ne!(SetTimer(hwnd, 1, 10_000, None), 0);
+            copy_displayed_with(
+                hwnd,
+                shown.clone(),
+                move |request| {
+                    assert_eq!(request, Request::PrivateStatus {});
+                    started.send(()).unwrap();
+                    delayed.recv().unwrap()
+                },
+                move |target, text, private| {
+                    assert!(private && target as usize == owner && text == expected);
+                    written.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+            queried.recv_timeout(Duration::from_secs(5)).unwrap();
+            // A second click while the read is outstanding must do nothing.
+            let (second, duplicate) = mpsc::channel();
+            let again = writes.clone();
+            copy_displayed_with(
+                hwnd,
+                shown.clone(),
+                move |_| {
+                    second.send(()).unwrap();
+                    Err(io::ErrorKind::TimedOut.into())
+                },
+                move |_, _, _| {
+                    again.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+            assert_eq!(duplicate.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            let close = GetDlgItem(hwnd, DENY as _);
+            SendMessageW(hwnd, WM_COMMAND, DENY, 0);
+            assert!(!CLOSE_AFTER_COPY.get());
+            if timeout {
+                SendMessageW(hwnd, WM_COMMAND, DENY, close as _);
+            } else {
+                SendMessageW(hwnd, WM_CLOSE, 0, 0);
             }
+            assert_ne!(IsWindow(hwnd), 0);
+            assert!(CLOSE_AFTER_COPY.get());
+            assert_eq!(writes.load(Ordering::SeqCst), 0);
+            release.send(if timeout { Err(io::ErrorKind::TimedOut.into()) } else { Ok(shown) }).unwrap();
+
+            let mut message = zeroed();
+            loop {
+                assert!(GetMessageW(&mut message, hwnd, WM_TIMER, COPIED) > 0);
+                assert_ne!(message.message, WM_TIMER, "missing copy completion");
+                if message.message == COPIED { break; }
+            }
+            assert_eq!(message.wParam, usize::from(timeout));
+            DispatchMessageW(&message);
+            assert_eq!(writes.load(Ordering::SeqCst), usize::from(!timeout));
+            assert_eq!(IsWindow(hwnd), 0);
+            assert!(!COPYING.get() && !CLOSE_AFTER_COPY.get());
         }
+    }
+
+    #[test]
+    fn close_during_slow_copy_writes_the_private_clipboard_once() {
+        close_during_copy(false);
+    }
+
+    #[test]
+    fn close_during_copy_timeout_writes_nothing() {
+        close_during_copy(true);
     }
 
     #[test]

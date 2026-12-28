@@ -115,7 +115,7 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     }
     let mut child: Option<Agent> = None;
     let mut retry = Instant::now();
-    let mut tray_started = false;
+    let mut trays = TrayStarts::<Handle>::new();
     loop {
         let id = WTSGetActiveConsoleSessionId();
         CONSOLE.store(id, SeqCst);
@@ -133,10 +133,10 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
             .as_ref()
             .is_some_and(|a| WaitForSingleObject(a.process.0, 0) != WAIT_TIMEOUT);
         let changed = LOGON_CHANGED.swap(false, SeqCst);
-        match reconcile(id, child.as_ref().map(|a| a.id), exited, changed, stop) {
+        let action = reconcile(id, child.as_ref().map(|a| a.id), exited, changed, stop);
+        match action {
             Action::Retire => {
                 drop(child.take());
-                tray_started = false;
                 retry = Instant::now() + Duration::from_millis(if exited { 2000 } else { 0 });
             }
             Action::Spawn(id) if Instant::now() >= retry => {
@@ -170,15 +170,33 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
         // While an installer still checks this start, the update may roll
         // back. A tray opened now would outlive this service and keep the
         // single instance from the restored one, so it waits for the check.
-        if !tray_started && confirm.is_none() && id != 0 && id != u32::MAX {
-            let mut token = null_mut();
-            if WTSQueryUserToken(id, &mut token) != 0 {
-                tray_started = launch(&Handle(token), &Role::Tray.argument(), None).is_ok();
-            }
+        if confirm.is_none() {
+            trays.update(
+                id,
+                changed,
+                &action,
+                || {
+                    let mut token = null_mut();
+                    checked(WTSQueryUserToken(id, &mut token)).ok()?;
+                    let token = Handle(token);
+                    Some((ipc::logon(token.0).ok()?, token))
+                },
+                |process| tray_exit_code(process.0),
+                |token| launch(&token, &Role::Tray.argument(), None).ok(),
+            );
         }
         thread::sleep(Duration::from_millis(250));
     }
     report(SERVICE_STOPPED, 0);
+}
+
+fn tray_exit_code(process: HANDLE) -> Option<u32> {
+    unsafe {
+        if WaitForSingleObject(process, 0) != WAIT_OBJECT_0 { return None; }
+        let mut code = 0;
+        checked(GetExitCodeProcess(process, &mut code)).ok()?;
+        Some(code)
+    }
 }
 
 pub fn stop_event(id: u32) -> Vec<u16> {
@@ -331,6 +349,25 @@ pub(super) fn launch(token: &Handle, role: &str, job: Option<&Handle>) -> Result
         }
         Ok(process)
     }
+}
+
+#[test]
+fn tray_process_distinguishes_clean_exit_and_failure() -> Result<()> {
+    use std::{os::windows::io::AsRawHandle, process::Command};
+    const EXIT: &str = "DESKPANE_TEST_TRAY_EXIT";
+    if let Ok(code) = std::env::var(EXIT) {
+        std::process::exit(code.parse().unwrap());
+    }
+    assert_eq!(tray_exit_code(unsafe { GetCurrentProcess() }), None);
+    for code in [0, 1] {
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", "winsvc::service::tray_process_distinguishes_clean_exit_and_failure"])
+            .env(EXIT, code.to_string())
+            .spawn()?;
+        child.wait()?;
+        assert_eq!(tray_exit_code(child.as_raw_handle() as _), Some(code));
+    }
+    Ok(())
 }
 
 #[test]

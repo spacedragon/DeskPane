@@ -113,6 +113,60 @@ pub fn reconcile(
     }
 }
 
+/// A service start gets a fresh record. Fast user switching can bring
+/// back an existing logon, and Windows may recycle its console session ID.
+pub(crate) struct TrayStarts<P> {
+    checked: Option<u32>,
+    sessions: std::collections::HashMap<u32, TrayStart<P>>,
+}
+
+struct TrayStart<P> {
+    logon: (i32, u32),
+    // None means the tray already exited cleanly for this logon.
+    process: Option<P>,
+}
+
+impl<P> TrayStarts<P> {
+    pub(crate) fn new() -> Self {
+        Self { checked: None, sessions: std::collections::HashMap::new() }
+    }
+
+    pub(crate) fn update<U>(
+        &mut self,
+        id: u32,
+        changed: bool,
+        agent: &Action,
+        user: impl FnOnce() -> Option<((i32, u32), U)>,
+        exited: impl Fn(&P) -> Option<u32>,
+        launch: impl FnOnce(U) -> Option<P>,
+    ) {
+        if id == 0 || id == u32::MAX {
+            self.checked = None;
+            return;
+        }
+        if self.checked == Some(id) && !changed && *agent != Action::Retire {
+            return;
+        }
+        self.checked = None;
+        // Keep the existing crash recovery cadence. Only reconsider a
+        // launched tray on a console change or when retiring the agent.
+        self.sessions.retain(|_, start| {
+            match start.process.as_ref().and_then(&exited) {
+                Some(0) => start.process = None,
+                Some(_) => return false,
+                None => (),
+            }
+            true
+        });
+        let Some((logon, token)) = user() else { return };
+        if self.sessions.get(&id).is_none_or(|start| start.logon != logon) {
+            let Some(process) = launch(token) else { return };
+            self.sessions.insert(id, TrayStart { logon, process: Some(process) });
+        }
+        self.checked = Some(id);
+    }
+}
+
 /// Only unwind resources this invocation created. Never remove a binary if
 /// the SCM entry could still refer to it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -535,6 +589,103 @@ mod tests {
             );
         }
         assert_eq!(reconcile(9, None, false, false, true), Action::Keep);
+    }
+
+    type TrayProcess = std::rc::Rc<std::cell::Cell<Option<u32>>>;
+
+    #[derive(Default)]
+    struct Trays {
+        starts: Vec<(u32, u32)>,
+        processes: Vec<TrayProcess>,
+    }
+
+    impl Trays {
+        fn tick(
+            &mut self,
+            service: &mut TrayStarts<TrayProcess>,
+            id: u32,
+            logon: u32,
+            agent: Option<u32>,
+            exited: bool,
+            changed: bool,
+        ) {
+            let action = reconcile(id, agent, exited, changed, false);
+            service.update(
+                id, changed, &action,
+                || Some(((0, logon), (id, logon))),
+                |p| p.get(),
+                |token| {
+                    self.starts.push(token);
+                    let process = std::rc::Rc::new(std::cell::Cell::new(None));
+                    self.processes.push(process.clone());
+                    Some(process)
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn tray_quit_survives_two_agent_restarts_and_a_transient_detach() {
+        let mut service = TrayStarts::new();
+        let mut trays = Trays::default();
+        trays.tick(&mut service, 9, 10, None, false, false);
+        trays.processes[0].set(Some(0));
+        for _ in 0..2 {
+            trays.tick(&mut service, 9, 10, Some(9), true, false);
+            trays.tick(&mut service, 9, 10, None, false, false);
+        }
+        trays.tick(&mut service, u32::MAX, 0, Some(9), false, false);
+        trays.tick(&mut service, 9, 10, None, false, false);
+        assert_eq!(trays.starts, [(9, 10)]);
+    }
+
+    #[test]
+    fn tray_starts_for_a_new_logon_even_with_a_reused_session_id() {
+        let mut service = TrayStarts::new();
+        let mut trays = Trays::default();
+        trays.tick(&mut service, 9, 10, None, false, false);
+        trays.processes[0].set(Some(0));
+        trays.tick(&mut service, 11, 11, Some(9), false, false);
+        trays.tick(&mut service, 9, 10, Some(11), false, false);
+        assert_eq!(trays.starts, [(9, 10), (11, 11)]);
+        trays.tick(&mut service, 9, 12, None, false, true);
+        assert_eq!(trays.starts, [(9, 10), (11, 11), (9, 12)]);
+    }
+
+    #[test]
+    fn tray_retries_missing_tokens_and_failed_launches_without_an_agent_restart() {
+        let mut service = TrayStarts::new();
+        let mut trays = Trays::default();
+        service.update(9, false, &Action::Spawn(9), || None::<(_, ())>, |_| None, |_| panic!());
+        service.update(9, false, &Action::Keep, || Some(((0, 10), ())), |_| None, |_| None);
+        trays.tick(&mut service, 9, 10, Some(9), false, false);
+        assert_eq!(trays.starts, [(9, 10)]);
+    }
+
+    #[test]
+    fn tray_starts_after_service_restart_for_the_same_logon() {
+        let mut trays = Trays::default();
+        let mut service = TrayStarts::new();
+        trays.tick(&mut service, 9, 10, None, false, false);
+        trays.processes[0].set(Some(0));
+        drop(service);
+        trays.tick(&mut TrayStarts::new(), 9, 10, None, false, false);
+        assert_eq!(trays.starts, [(9, 10), (9, 10)]);
+    }
+
+    #[test]
+    fn tray_running_through_agent_restart_is_not_duplicated_but_a_crash_is_retried() {
+        let mut service = TrayStarts::new();
+        let mut trays = Trays::default();
+        trays.tick(&mut service, 9, 10, None, false, false);
+        trays.tick(&mut service, 9, 10, Some(9), true, false);
+        trays.tick(&mut service, 9, 10, None, false, false);
+        assert_eq!(trays.starts.len(), 1);
+        trays.processes[0].set(Some(1));
+        trays.tick(&mut service, 9, 10, Some(9), false, false);
+        assert_eq!(trays.starts.len(), 1);
+        trays.tick(&mut service, 9, 10, Some(9), true, false);
+        assert_eq!(trays.starts.len(), 2);
     }
 
     #[test]
