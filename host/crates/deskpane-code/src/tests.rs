@@ -448,10 +448,10 @@ fn answer_time_does_not_reveal_a_record() {
 }
 
 #[test]
-fn reject_invisible_names() {
+fn reject_control_and_bidi_names() {
     for c in [
-        '\u{061c}', '\u{200b}', '\u{200d}', '\u{200f}', '\u{202e}', '\u{2060}', '\u{2069}',
-        '\u{feff}',
+        '\n', '\u{80}', '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}',
+        '\u{2069}',
     ] {
         let (_, v) = exchange(Temporary);
         let mut msg = finish(v);
@@ -460,4 +460,46 @@ fn reject_invisible_names() {
         }
         assert!(msg.frame().is_err());
     }
+}
+
+#[test]
+fn joiners_in_client_and_host_names() {
+    let name = "A\u{200c}B\u{200d}C".to_owned();
+    let (_, v) = exchange(Temporary);
+    let finish = v.finish(name.clone(), Kind::App, None).unwrap();
+    assert!(finish.frame().is_ok());
+    let result = Message::CodeResult {
+        host_name: name,
+        host_id: "host".into(),
+        token: Token("token".into()),
+    };
+    assert!(result.frame().is_ok());
+}
+#[test]
+fn sanitize_before_client_finish() {
+    let (_, v) = exchange(Temporary);
+    let finish = v.finish("\u{202e}\n".into(), Kind::App, None).unwrap();
+    assert!(finish.frame().is_ok());
+}
+
+#[test]
+fn cleaned_host_names_fit_the_result_frame() {
+    use deskpane_protocol::code::clean_name;
+    for input in [
+        "\n\u{202a}",
+        "A\u{200c}B\u{200d}C",
+        &format!("{}💻", "a".repeat(127)),
+        &" ".repeat(130),
+    ] {
+        let name = clean_name(input);
+        assert!(name.len() <= 128 && !name.trim().is_empty());
+        let result = Message::CodeResult {
+            host_name: name,
+            host_id: "host".into(),
+            token: Token("token".into()),
+        };
+        assert!(result.frame().is_ok());
+    }
+    assert_eq!(clean_name("A\u{200c}B\u{200d}C"), "A\u{200c}B\u{200d}C");
+    assert_eq!(clean_name("a\u{061c}\n\u{2068}b"), "ab");
 }

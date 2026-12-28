@@ -110,12 +110,22 @@ impl Claim {
         self.attempt == s.attempt && (self.peer == s.peer || self.device == s.peer)
     }
 }
-/// Move this guard into the durable writer. Drop only if no write committed.
+/// Move into the durable writer. Only saved(None) confirms that nothing
+/// committed. Dropping this guard requires disk reconciliation.
 pub struct SaveGuard(Arc<()>);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Revocation {
     Done,
     Pending,
+    CheckDisk,
+}
+/// The writer disappeared without reporting whether the pairing committed.
+/// Keep the device locked out until the serial writer has checked the disk.
+pub struct DiskCheck {
+    pub code: Id,
+    pub key: Key,
+    pub stop: Option<Id>,
+    pub withdrawn: bool,
 }
 struct Pending {
     writer: Weak<()>,
@@ -137,6 +147,7 @@ struct Gate {
 /// Dropping the exchange releases its slot but keeps the attempt charged.
 #[must_use]
 pub struct Exchange {
+    original: Arc<()>,
     slot: Arc<()>,
     retry: Option<Arc<deskpane_code::Kept>>,
     start: Start,
@@ -160,6 +171,7 @@ struct Proof {
 }
 #[must_use]
 pub struct Verified {
+    original: Arc<()>,
     kind: Kind,
     claim: Claim,
     name: String,
@@ -192,6 +204,9 @@ pub struct Host {
     disabled: bool,
     current: Option<Current>,
     pending: Option<Pending>,
+    disk_checks: VecDeque<DiskCheck>,
+    // Tracks fresh exchanges through verification and any wait for another writer.
+    originals: HashMap<Attempt, Weak<()>>,
     kept: HashMap<Attempt, Kept>,
     paired: HashSet<Key>,
     guests: HashMap<Key, Guest>,
@@ -204,9 +219,37 @@ impl Host {
         self.serial += 1;
         Id(self.serial)
     }
+    fn reap_writer(&mut self) {
+        let Some(p) = self.pending.take_if(|p| p.writer.strong_count() == 0) else {
+            return;
+        };
+        let code = p.claim.record.id;
+        self.current.take_if(|c| c.record.id == code);
+        let key = p.claim.device;
+        let stop = self
+            .pairing_changed(key, false)
+            .expect("removal is unconditional");
+        self.disk_checks.push_back(DiskCheck {
+            code,
+            key,
+            stop,
+            withdrawn: p.withdrawn,
+        });
+    }
+    /// Drain under the state lock after tick or a CheckDisk result. The caller
+    /// owns the reconciliation until durable removal or verified restoration.
+    pub fn take_disk_check(&mut self) -> Option<DiskCheck> {
+        self.reap_writer();
+        self.disk_checks.pop_front()
+    }
+    fn is_original(&self, attempt: Attempt, original: &Arc<()>) -> bool {
+        self.originals
+            .get(&attempt)
+            .is_some_and(|w| w.ptr_eq(&Arc::downgrade(original)))
+    }
     pub fn tick(&mut self, now: Time) {
-        // Abandoned writes must not leave later claims waiting forever.
-        self.pending.take_if(|p| p.writer.strong_count() == 0);
+        self.reap_writer();
+        self.originals.retain(|_, w| w.strong_count() != 0);
         self.expire_charges();
         self.passes.retain(|_, t| now.elapsed(*t) < MINUTE);
         self.guests
@@ -302,6 +345,9 @@ impl Host {
             if self.pending.as_ref().is_some_and(|p| p.claim.matches(&s)) {
                 return Err(Error::WaitForSave);
             }
+            // The restarted app may already be using its device key. Before
+            // KE3 only the random attempt identifies the unclaimed request.
+            self.originals.remove(&s.attempt);
             let k = self
                 .kept
                 .get_mut(&s.attempt)
@@ -313,6 +359,7 @@ impl Host {
         } else {
             if self.paired.contains(&s.peer)
                 || self.guests.contains_key(&s.peer)
+                || self.originals.contains_key(&s.attempt)
                 || self.kept.contains_key(&s.attempt)
                 || self.pending.as_ref().is_some_and(|p| {
                     p.claim.attempt == s.attempt
@@ -339,7 +386,12 @@ impl Host {
         };
         gate.running.push(Arc::downgrade(&slot));
         gate.starts.push_back(now.mono_ms);
+        let original = Arc::new(());
+        if !s.retry && record.is_some() {
+            self.originals.insert(s.attempt, Arc::downgrade(&original));
+        }
         Ok(Exchange {
+            original,
             slot,
             retry,
             start: s,
@@ -404,6 +456,9 @@ impl Host {
                 token: k.token.clone(),
             });
         }
+        if !self.is_original(s.attempt, &x.original) {
+            return Err(Error::Refused);
+        }
         if let Some(c) = self.current.as_mut().filter(|c| c.record.id == record.id) {
             c.total -= 1;
             c.outside -= u8::from(s.outside);
@@ -415,6 +470,7 @@ impl Host {
         self.admit(
             now,
             Verified {
+                original: x.original,
                 kind,
                 claim: Claim {
                     credential,
@@ -433,6 +489,9 @@ impl Host {
     pub fn admit(&mut self, now: Time, v: Verified, room: bool) -> Result<Outcome, Error> {
         self.tick(now);
         let a = &v.claim;
+        if !self.is_original(a.attempt, &v.original) {
+            return Err(Error::Refused);
+        }
         if self
             .pending
             .as_ref()
@@ -543,6 +602,11 @@ impl Host {
         Ok(self.grant(now, p.claim, token))
     }
     pub fn revoke(&mut self, id: Id) -> (Revocation, Option<Id>) {
+        self.reap_writer();
+        if let Some(check) = self.disk_checks.iter_mut().find(|c| c.code == id) {
+            check.withdrawn = true;
+            return (Revocation::CheckDisk, check.stop);
+        }
         let mut status = Revocation::Done;
         if let Some(p) = self.pending.as_mut().filter(|p| p.claim.record.id == id) {
             p.withdrawn = true;
@@ -565,6 +629,10 @@ impl Host {
         self.disabled = !on;
         if !on {
             self.epoch += 1;
+            self.originals.clear();
+            for check in &mut self.disk_checks {
+                check.withdrawn = true;
+            }
 
             self.current = None;
             self.guests.clear();

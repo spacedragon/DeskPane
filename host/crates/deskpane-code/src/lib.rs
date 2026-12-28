@@ -217,7 +217,7 @@ impl Verified {
         });
         Ok(Message::CodeFinish {
             ke3: self.ke3,
-            name,
+            name: deskpane_protocol::code::clean_name(&name),
             kind,
             device,
         })
