@@ -755,7 +755,8 @@ impl MftHardwareEncoder {
     }
 
     fn pull_output_frame(&mut self) -> Result<Option<EncodedVideoFrame>, EncodeError> {
-        loop {
+        use super::mft_output::{pull, Output};
+        pull(self.is_async, || {
             let out_sample = if self.output_provides_samples {
                 None
             } else {
@@ -789,7 +790,7 @@ impl MftHardwareEncoder {
             match hr {
                 Ok(()) => {
                     let Some(out_s) = produced else {
-                        return Ok(None);
+                        return Ok(Output::Empty);
                     };
                     let contig = unsafe {
                         out_s.ConvertToContiguousBuffer().map_err(|e| {
@@ -812,7 +813,7 @@ impl MftHardwareEncoder {
                         let _ = contig.Unlock();
                     }
                     if annex_b.is_empty() {
-                        return Ok(None);
+                        return Ok(Output::Empty);
                     }
                     self.cached_ps
                         .update_from_annex_b(self.config.codec, &annex_b);
@@ -864,7 +865,7 @@ impl MftHardwareEncoder {
                             self.expected = None;
                         }
                     }
-                    return Ok(Some(EncodedVideoFrame {
+                    Ok(Output::Sample(EncodedVideoFrame {
                         recovery,
                         codec: self.config.codec,
                         is_idr,
@@ -872,29 +873,30 @@ impl MftHardwareEncoder {
                         width: self.config.width,
                         height: self.config.height,
                         annex_b,
-                    }));
+                    }))
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                    return Ok(None);
-                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(Output::Empty),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    if let Ok(avail) = unsafe { self.transform.GetOutputAvailableType(0, 0) } {
-                        let _ = unsafe { self.transform.SetOutputType(0, &avail, 0) };
-                        if let Ok(info) = unsafe { self.transform.GetOutputStreamInfo(0) } {
-                            self.output_provides_samples =
-                                (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-                            self.output_buffer_size = info.cbSize.max(1024 * 1024);
-                        }
-                    }
-                    continue;
+                    let failure = |op: &str, e: windows::core::Error| {
+                        EncodeError::Backend(format!("MFT stream change {op} failed: 0x{:08X}", e.code().0 as u32))
+                    };
+                    let avail = unsafe { self.transform.GetOutputAvailableType(0, 0) }
+                        .map_err(|e| failure("GetOutputAvailableType", e))?;
+                    unsafe { self.transform.SetOutputType(0, &avail, 0) }
+                        .map_err(|e| failure("SetOutputType", e))?;
+                    let info = unsafe { self.transform.GetOutputStreamInfo(0) }
+                        .map_err(|e| failure("GetOutputStreamInfo", e))?;
+                    self.output_provides_samples =
+                        (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+                    self.output_buffer_size = info.cbSize.max(1024 * 1024);
+                    tracing::info!(is_async = self.is_async, "MFT output stream change negotiated");
+                    Ok(Output::FormatChanged)
                 }
-                Err(e) => {
-                    return Err(EncodeError::Backend(format!(
-                        "MFT ProcessOutput failed: 0x{:08X}", e.code().0 as u32
-                    )));
-                }
+                Err(e) => Err(EncodeError::Backend(format!(
+                    "MFT ProcessOutput failed: 0x{:08X}", e.code().0 as u32
+                ))),
             }
-        }
+        })
     }
 }
 
