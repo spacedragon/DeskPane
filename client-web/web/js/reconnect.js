@@ -1,5 +1,5 @@
 // Session keys expire sooner than guests. The Host enforces both deadlines.
-export const GAP_MS = { legacy: 180_000, guest: 300_000 };
+export const GAP_MS = { legacy: 180_000, guest: 300_000, paired: Infinity };
 export const BUSY_MS = 12_000;
 const TRANSIENT = new Set([
   'relay_unreachable', 'host_unreachable', 'connection_lost', 'network_unavailable', 'host_timeout',
@@ -7,7 +7,7 @@ const TRANSIENT = new Set([
 
 /** A lost socket can still own the desktop while the Host cleans it up. */
 export function retryDelay(error, { access, attempt, elapsed, resuming, automatic, busyElapsed }) {
-  if (elapsed >= GAP_MS[access] || error.message === 'taken_over') return null;
+  if (elapsed >= GAP_MS[access] || error.message === 'taken_over' || error.holder === 'guest') return null;
   if (error.kind === 'host' && error.code === 'session_busy') {
     return automatic && busyElapsed < BUSY_MS ? Math.min(1000, BUSY_MS - busyElapsed) : null;
   }

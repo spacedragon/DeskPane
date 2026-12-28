@@ -29,6 +29,7 @@ export class Directory {
   #delay = 15;
   #blocked;
   #verify;
+  #queries = new Map();
 
   constructor(verify) {
     this.#verify = verify;
@@ -41,10 +42,29 @@ export class Directory {
   async lookup(number) {
     if (this.#cache?.number === number) return this.#cache.route;
     if (this.#blocked?.until > Date.now()) throw failure(this.#blocked.code);
+    const route = await this.#request('numbers/' + number);
+    this.#cache = { number, route };
+    return route;
+  }
+
+  // The public key is already known. A number change cannot redirect a
+  // pairing. Coalesce simultaneous retries and share the cooldown across tabs.
+  lookupHost(host, reserve) {
+    if (this.#queries.has(host)) return this.#queries.get(host);
+    const query = (async () => {
+      if (!/^[0-9a-f]{64}$/.test(host) || this.#blocked?.until > Date.now() || !await reserve()) return;
+      const route = await this.#request('keys/' + host);
+      if (route.host === host) return route;
+    })().finally(() => this.#queries.delete(host));
+    this.#queries.set(host, query);
+    return query;
+  }
+
+  async #request(path) {
     const base = document.querySelector('meta[name="directory"]').content;
     let response, body, wait;
     try {
-      response = await fetch(new URL('/v1/numbers/' + number, base), {
+      response = await fetch(new URL('/v1/' + path, base), {
         cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
         signal: AbortSignal.timeout(12_000),
       });
@@ -53,7 +73,6 @@ export class Directory {
       body = await readBody(response);
       if (response.status === 200 && typeof body?.record === 'string' && !('error' in body)) {
         const route = this.#verify(body.record);
-        this.#cache = { number, route };
         this.#delay = 15;
         return route;
       }

@@ -1,5 +1,4 @@
-//! A code grants only a temporary desktop here. Never fall back to legacy
-//! redemption or disclose the final proof for an unsupported purpose.
+//! The verified purpose chooses storage before the browser sends its final proof.
 use crate::{key, link::release, refused, Client};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64, Engine};
 use deskpane_code::{Code, Number, Purpose};
@@ -122,7 +121,14 @@ impl Client {
         input: &str,
         retry: Option<String>,
         save: Function,
+        previous_purpose: Option<String>,
     ) -> Result<String, JsValue> {
+        let retry = match (retry, previous_purpose.as_deref()) {
+            (None, None) => None,
+            (Some(id), Some("temporary")) => Some((id, Purpose::Temporary)),
+            (Some(id), Some("paired")) => Some((id, Purpose::LongTerm)),
+            _ => return Err(refused("retry_unknown")),
+        };
         let code = Code::parse(input).map_err(|_| refused("code_format"))?;
         let endpoint = self.bind().await?;
         let result = timeout(
@@ -155,7 +161,7 @@ impl Client {
         endpoint: &Endpoint,
         number: &str,
         code: Code,
-        retry: Option<String>,
+        retry: Option<(String, Purpose)>,
         save: Function,
     ) -> Result<String, JsValue> {
         timeout(Duration::from_secs(10), endpoint.online())
@@ -175,8 +181,8 @@ impl Client {
             .map_err(lost)?;
         let context = deskpane_code::Connection::new(conn.remote_id(), endpoint.id(), export);
         let (client, start) = match &retry {
-            Some(attempt) => {
-                deskpane_code::Client::retry(context, code, Purpose::Temporary, stored(attempt)?)
+            Some((attempt, purpose)) => {
+                deskpane_code::Client::retry(context, code, *purpose, stored(attempt)?)
             }
             None => deskpane_code::Client::start(context, code, Some(Entry::Number(number.into()))),
         }
@@ -205,7 +211,7 @@ impl Client {
         })?;
         let purpose = match verified.purpose() {
             Purpose::Temporary => "temporary",
-            Purpose::LongTerm => return Err(refused("long_term")),
+            Purpose::LongTerm => "paired",
         };
         let saved = save
             .call3(
@@ -234,6 +240,7 @@ impl Client {
             Message::CodeError { reason } => Err(refused(match reason {
                 Reason::CodeUsed => "code_used",
                 Reason::RetryUnknown => "retry_unknown",
+                Reason::Busy if purpose == "paired" => "exchange_busy",
                 Reason::Busy => "finish_busy",
                 Reason::Refused => "finish_refused",
             })),

@@ -30,8 +30,10 @@ export class Visits {
   #locks = new Map();
   #client;
   #warn;
+  #pairs;
 
-  constructor(client, warn) {
+  constructor(client, warn, pairs) {
+    this.#pairs = pairs;
     this.#client = client;
     this.#warn = warn;
   }
@@ -126,16 +128,27 @@ export class Visits {
 
   async admit(route, number, code, previous) {
     if (previous && this.expired(previous)) {
-      this.remove(previous);
+      if (previous.purpose === 'paired') await this.#pairs.remove(previous);
+      else this.remove(previous);
       throw error('retry_unknown');
     }
     const client = this.#client(previous ?? route);
     const id = client.public_key();
-    let pending = previous;
+    let pending = previous, paired = previous?.purpose === 'paired';
     const release = previous ? null : await lock(id);
     try {
       const result = await client.exchange(number, code, previous?.attempt, async (attempt, secret, purpose) => {
-        if (purpose !== 'temporary' || (previous && purpose !== previous.purpose)) throw error('storage');
+        if (previous && purpose !== previous.purpose) throw error('storage');
+        if (purpose === 'paired') {
+          if (!this.#pairs) throw error('storage');
+          paired = true;
+          const entry = previous ?? { ...route, id, attempt, secret, created: Date.now(), pending: true,
+            purpose, transport: 'quic' };
+          await this.#pairs.prepare(entry, !!previous);
+          pending = entry;
+          return;
+        }
+        if (purpose !== 'temporary') throw error('storage');
         if (previous) {
           if (!this.#entries.includes(previous) || this.expired(previous)) throw error('retry_unknown');
           this.#save(this.#entries);
@@ -146,7 +159,8 @@ export class Visits {
         this.#save([entry, ...this.#entries]);
         this.#locks.set(id, release);
         pending = entry;
-      });
+      }, previous?.purpose);
+      if (paired) return await this.#pairs.confirm(pending, JSON.parse(result));
       // Publish name and token together, replacing only this attempt.
       if (!this.#entries.includes(pending)) throw error('retry_unknown');
       const confirmed = { ...pending, ...JSON.parse(result), until: Date.now() + GAP };
@@ -155,10 +169,14 @@ export class Visits {
       return confirmed;
     } catch (e) {
       if (pending && ['retry_unknown', 'finish_refused', 'finish_busy', 'code_used'].includes(e.code)) {
-        this.remove(pending);
+        if (paired) await this.#pairs.remove(pending);
+        else this.remove(pending);
       }
-      if (!pending) release?.();
+      if (!this.#pairs && paired) throw error('long_term');
+      if (paired && e.code === 'storage') throw error('pair_storage');
       throw e;
+    } finally {
+      if (paired || !pending) release?.();
     }
   }
 }

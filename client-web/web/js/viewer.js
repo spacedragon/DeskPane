@@ -122,6 +122,7 @@ export class Viewer {
     run.busy = null;
     // A hidden desktop can receive Welcome without ever displaying a frame.
     run.tries = 0;
+    if (run.transport.access === 'paired') run.resuming = true;
     this.#link = link;
     const desktop = new Desktop(link, {
       picture: this.picture,

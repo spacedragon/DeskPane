@@ -64,3 +64,23 @@ test('only the documented responses identify a missing number or a rate limit', 
   answer = undefined;
   await assert.rejects(lookup, { code: 'network_unavailable' });
 });
+
+test('a paired lookup coalesces callers and rejects another public key', async (t) => {
+  globalThis.document = { querySelector: () => ({ content: 'http://localhost' }) };
+  const host = 'a'.repeat(64);
+  const route = { host, relay: 'local' };
+  const directory = new Directory(() => route);
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.equal(url.pathname, '/v1/keys/' + host);
+    calls++;
+    return Response.json({ record: 'test' });
+  });
+  const lookup = () => directory.lookupHost(host, async () => true);
+  assert.deepEqual(await Promise.all([lookup(), lookup()]), [route, route]);
+  assert.equal(calls, 1);
+  assert.equal(await directory.lookupHost(host, async () => false), undefined);
+  assert.equal(calls, 1);
+  route.host = 'b'.repeat(64);
+  assert.equal(await lookup(), undefined);
+});
