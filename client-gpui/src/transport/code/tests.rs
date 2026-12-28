@@ -632,13 +632,15 @@ async fn a_local_directory_leads_to_hosts_by_number_and_by_key() {
     assert!(matches!(gone, Err(Failure::NumberUnknown)), "{gone:?}");
     assert!(directory().paired(host.endpoint.id()).await.is_none());
 
-    // Its own limit, which names a time.
+    // Its own limit names the rest of the minute. The Worker's clock stands
+    // still, and without the header the pause would be 60 seconds.
+    let pause: u64 = std::env::var("DESKPANE_DIRECTORY_TEST_PAUSE").unwrap().parse().unwrap();
     for asked in 0.. {
         assert!(asked < 40, "the directory limits lookups");
         match directory().number(&second).await {
             Lookup::NotFound => {}
             Lookup::Limited(wait) => {
-                assert!(wait <= Duration::from_secs(60), "{wait:?}");
+                assert_eq!(wait, Duration::from_secs(pause));
                 break;
             }
             other => panic!("{other:?}"),
