@@ -168,7 +168,7 @@ for (const fault of ['finish', 'result']) {
     await page.evaluate((key) => {
       const save = Storage.prototype.setItem;
       Storage.prototype.setItem = function (name, value) {
-        if (name === key && JSON.parse(value).length === 2) window.both = JSON.parse(value).every((v) => v.pending);
+        if (name === key && JSON.parse(value).length === 2) window.both ||= JSON.parse(value).every((v) => v.pending);
         return save.call(this, name, value);
       };
     }, storage);
@@ -176,7 +176,8 @@ for (const fault of ['finish', 'result']) {
     await live(page);
     const entries = await records(page);
     assert.ok(await page.evaluate(() => window.both));
-    assert.equal(entries.length, 1);
+    assert.equal(entries.length, 2);
+    assert.ok(entries[1].pending && entries[1].attempt === pending.attempt);
     assert.ok(entries[0].secret !== pending.secret && entries[0].attempt !== pending.attempt);
     assert.equal((await host('sessions')).length, fault === 'result' ? 2 : 1);
   });
@@ -330,7 +331,7 @@ test('a missed takeover reason is recovered by automatic Hello, never by claimin
   await enter(page, await host('code'));
   await live(page);
   assert.equal(await host('take'), true);
-  await page.locator('#reason').filter({ hasText: /took over|Another device/ }).waitFor();
+  await page.locator('#reason').filter({ hasText: /took over/ }).waitFor();
   assert.deepEqual(await page.evaluate(() => window.attempts), [false, true]);
   const [entry] = await records(page);
   await host('release');
@@ -384,9 +385,137 @@ test('a real occupied desktop stops automatic recovery after twelve seconds and 
   await host('release');
   await until('paired device disconnected', async () => !await host('active'));
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  assert.equal(await page.evaluate(() => window.retries.length), attempts.length);
   await page.reload();
   await page.locator('#resume').waitFor();
   assert.ok(!await host('active'));
   await page.click('#resume');
+  await live(page);
+});
+
+test('ending while a manual reconnect is pending still removes the guest from the Host', async (t) => {
+  const { page, host } = await setup(t);
+  await enter(page, await host('code'));
+  await live(page);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  await page.evaluate(async () => {
+    const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+    RelayTransport.prototype.open = () => new Promise(() => {});
+  });
+  await page.click('#resume');
+  await page.click('#more');
+  await page.click('#end-live');
+  await home(page);
+  await until('disconnected guest ended', async () => !(await host('sessions')).length);
+  await page.locator('#return').waitFor({ state: 'hidden' });
+  assert.equal((await records(page)).length, 0);
+});
+
+test('the fifth guest is refused and earlier visits can still be selected and ended', async (t) => {
+  const { page, host } = await setup(t);
+  for (let i = 0; i < 4; i++) {
+    await enter(page, await host('code'));
+    await live(page);
+    await page.click('#leave');
+    await until('free desktop', async () => !await host('active'));
+  }
+  const entries = await records(page);
+  assert.equal(entries.length, 4);
+  await enter(page, await host('code'));
+  await problem(page, /guest list is full/);
+  assert.equal(await page.locator('#visit-choice option').count(), 4);
+  await page.selectOption('#visit-choice', { index: 3 });
+  await page.click('#end');
+  await until('one guest ended', async () => (await host('sessions')).length === 3);
+  await until('only the chosen visit was removed', async () => {
+    const remaining = await records(page);
+    return remaining.length === 3 && remaining.every((entry) => entry.id !== entries[3].id);
+  });
+  await page.selectOption('#visit-choice', { index: 1 });
+  await page.click('#resume');
+  await live(page);
+  assert.ok((await records(page))[0].id === entries[1].id);
+});
+
+test('sharing permission can be granted later, while explicit revocation removes the visit', async (t) => {
+  const { page, host } = await setup(t);
+  await enter(page, await host('code'));
+  await live(page);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  await page.evaluate(async () => {
+    const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+    const { open } = RelayTransport.prototype;
+    RelayTransport.prototype.open = function (options) {
+      if (window.refusal) throw { kind: 'host', code: 'unauthorized', message: window.refusal };
+      return open.call(this, options);
+    };
+    window.refusal = 'deskpane:sharing_required';
+  });
+  await page.click('#resume');
+  await problem(page, /Allow sharing/);
+  assert.equal((await records(page)).length, 1);
+  await page.evaluate(() => { window.refusal = ''; });
+  await page.click('#resume');
+  await live(page);
+  await page.click('#leave');
+  await page.evaluate(() => { window.refusal = 'deskpane:revoked'; });
+  await page.click('#resume');
+  await problem(page, /no longer allows/);
+  assert.equal((await records(page)).length, 0);
+});
+
+test('a reload that times out waiting for its lock keeps the visit without opening a socket', async (t) => {
+  const { page, host, context, site } = await setup(t);
+  await enter(page, await host('code'));
+  await live(page);
+  const [entry] = await records(page);
+  const other = await context.newPage();
+  await other.goto(site.url);
+  await home(other);
+  await other.evaluate(async () => {
+    const { held } = await navigator.locks.query();
+    const { name } = held.find((lock) => lock.name.startsWith('deskpane-visit-'));
+    navigator.locks.request(name, () => new Promise(() => {}));
+  });
+  await page.bringToFront();
+  const sockets = [];
+  page.on('websocket', () => sockets.push(true));
+  await page.reload();
+  await problem(page, /previous page is still closing/);
+  assert.ok((await records(page))[0].id === entry.id);
+  assert.equal(sockets.length, 0);
+  await other.close();
+  await page.reload();
+  await live(page);
+});
+
+test('the verified purpose reaches storage and an asynchronous failure stops the final proof', async (t) => {
+  const { page, host } = await setup(t);
+  await page.evaluate(async () => {
+    const { Client } = await import(new URL('./wasm/deskpane_web.js', document.querySelector('script[src$="main.js"]').src));
+    const { exchange } = Client.prototype;
+    Client.prototype.exchange = function (number, code, attempt, save) {
+      return exchange.call(this, number, code, attempt, async (...args) => {
+        window.purpose = args[2];
+        await new Promise((resolve) => { window.finishSave = resolve; });
+        if (window.rejectSave) throw Error();
+        return save(...args);
+      });
+    };
+    window.rejectSave = true;
+  });
+  const code = await host('code');
+  await enter(page, code);
+  await page.waitForFunction(() => window.purpose === 'temporary');
+  await page.evaluate(() => window.finishSave());
+  await problem(page, /Allow site storage/);
+  assert.equal((await host('sessions')).length, 0);
+  assert.equal((await records(page)).length, 0);
+  await page.evaluate(() => { window.finishSave = null; window.rejectSave = false; });
+  await enter(page, code);
+  await page.waitForFunction(() => !!window.finishSave);
+  await page.evaluate(() => window.finishSave());
   await live(page);
 });

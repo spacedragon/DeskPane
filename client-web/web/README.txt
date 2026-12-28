@@ -18,7 +18,7 @@ paired device takes over, reconnect manually when the desktop is free.
 On shared computers, select "End visit" before you leave.
 
 For older Hosts, choose "Create and copy session key" under "Open in a
-browser". Expand "Use a session key" on the page, paste it and connect.
+browser". Expand "Use an older session key" on the page, paste it and connect.
 A session key works once within 5 minutes and stays in memory only.
 Disconnecting, closing or reloading the page ends this kind of session.
 

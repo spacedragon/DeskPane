@@ -22,7 +22,7 @@ function setup(t) {
     return {
       public_key: () => id,
       async exchange(number, action, attempt, save) {
-        save(attempt ?? id, 'test');
+        await save(attempt ?? id, 'test', 'temporary');
         const pending = JSON.parse(store.get(VISITS)).find((item) => item.id === id);
         assert.ok(pending.pending && !pending.token && !pending.name);
         if (action !== 'success') throw { code: action };

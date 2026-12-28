@@ -18,7 +18,7 @@ async function lock(id) {
     return await new Promise((resolve, reject) => {
       navigator.locks.request('deskpane-visit-' + id, reload ? { signal: abort.signal } : { ifAvailable: true },
         (held) => held ? new Promise((release) => resolve(release)) : reject(error('duplicate')))
-        .catch(() => reject(error(abort.signal.aborted ? 'duplicate' : 'storage')));
+        .catch(() => reject(error(reload && abort.signal.aborted ? 'lock_timeout' : 'storage')));
     });
   } finally {
     clearTimeout(timer);
@@ -80,14 +80,23 @@ export class Visits {
         return entry;
       } catch (e) {
         problem = e.code ?? 'storage';
+        // The outgoing document can still be shutting down. Retain the
+        // record, but never expose it to the UI without owning the lock.
+        if (problem === 'lock_timeout') return entry;
       }
     }));
     this.#save(owned.filter(Boolean));
     return problem;
   }
 
-  get pending() { return this.#entries.find((entry) => entry.pending); }
-  get confirmed() { return this.#entries.find((entry) => !entry.pending); }
+  get unfinished() { return this.#entries.filter((entry) => entry.pending && this.#locks.has(entry.id)); }
+  get available() { return this.#entries.filter((entry) => !entry.pending && this.#locks.has(entry.id)); }
+  get pending() { return this.unfinished[0]; }
+  get confirmed() { return this.available[0]; }
+  get automatic() {
+    const entry = this.#entries[0];
+    return entry && !entry.pending && !entry.reason && this.#locks.has(entry.id) ? entry : null;
+  }
 
   expired(entry) {
     return entry.pending ? Date.now() - entry.created >= PENDING
@@ -106,7 +115,8 @@ export class Visits {
   update(entry, changes) {
     if (!this.#entries.includes(entry)) return;
     Object.assign(entry, changes);
-    this.#save(this.#entries, { cleanup: changes.until != null });
+    const entries = changes.until === null ? [entry, ...this.#entries.filter((other) => other !== entry)] : this.#entries;
+    this.#save(entries, { cleanup: changes.until != null });
   }
 
   disconnected(entry, reason) {
@@ -124,24 +134,24 @@ export class Visits {
     let pending = previous;
     const release = previous ? null : await lock(id);
     try {
-      const result = await client.exchange(number, code, previous?.attempt, (attempt, secret) => {
+      const result = await client.exchange(number, code, previous?.attempt, async (attempt, secret, purpose) => {
+        if (purpose !== 'temporary' || (previous && purpose !== previous.purpose)) throw error('storage');
         if (previous) {
           if (!this.#entries.includes(previous) || this.expired(previous)) throw error('retry_unknown');
           this.#save(this.#entries);
           return;
         }
         const entry = { ...route, id, attempt, secret, created: Date.now(), pending: true,
-          purpose: 'temporary', transport: 'quic' };
+          purpose, transport: 'quic' };
         this.#save([entry, ...this.#entries]);
         this.#locks.set(id, release);
         pending = entry;
       });
-      // Publish the verified name and token in the same write. No earlier
-      // attempt for this Host is retired until this write succeeds.
+      // Publish name and token together, replacing only this attempt.
       if (!this.#entries.includes(pending)) throw error('retry_unknown');
       const confirmed = { ...pending, ...JSON.parse(result), until: Date.now() + GAP };
       delete confirmed.pending;
-      this.#save([confirmed, ...this.#entries.filter((entry) => entry.host !== confirmed.host)]);
+      this.#save([confirmed, ...this.#entries.filter((entry) => entry !== pending)]);
       return confirmed;
     } catch (e) {
       if (pending && ['retry_unknown', 'finish_refused', 'finish_busy', 'code_used'].includes(e.code)) {

@@ -117,6 +117,7 @@ export class Viewer {
       link.close();
       return this.#exit(error);
     }
+    clearTimeout(run.busy?.timer);
     run.busy = null;
     this.#link = link;
     const desktop = new Desktop(link, {
@@ -152,8 +153,19 @@ export class Viewer {
     const now = performance.now();
     if (!run.tries++) run.since = now;
     run.transport.lost?.();
-    if (error.code === 'session_busy') run.busy ??= { since: now, error };
-    else run.busy = null;
+    if (error.code === 'session_busy' && !run.busy) {
+      // Bound the whole busy period, including a stalled follow-up Hello.
+      const timer = setTimeout(() => {
+        if (run !== this.#run) return;
+        run.attempt = null;
+        run.transport.abort();
+        this.#stopRetry(run, error);
+      }, BUSY_MS);
+      run.busy = { since: now, error, timer };
+    } else if (error.code !== 'session_busy') {
+      clearTimeout(run.busy?.timer);
+      run.busy = null;
+    }
     const delay = retryDelay(error, {
       access: run.transport.access, attempt: run.tries, elapsed: now - run.since,
       resuming: run.resuming, automatic: run.attempt.automatic, busyElapsed: run.busy && now - run.busy.since,
@@ -170,13 +182,15 @@ export class Viewer {
   }
 
   #stopRetry(run, error) {
+    clearTimeout(run.wait);
+    clearTimeout(run.busy?.timer);
     return run.transport.access === 'legacy' ? this.#stopped(error) : this.#exit(error);
   }
 
   /** The page or the network is back, so waiting longer makes no sense. */
   #hurry() {
     const run = this.#run;
-    if (!run || run.stopped || this.#desktop || !run.tries || (run.busy && run.wait)) return;
+    if (!run || run.stopped || this.#desktop || !run.tries || run.busy) return;
     run.transport.abort();
     this.#attempt(run);
   }
@@ -211,6 +225,8 @@ export class Viewer {
     if (!run) return;
     this.#run = null;
     clearTimeout(run.wait);
+    clearTimeout(run.busy?.timer);
+    const notified = end && !!this.#desktop;
     this.#desktop?.stop({ end });
     run.transport.abort();
     this.picture.stop({ clear: true });
@@ -218,6 +234,7 @@ export class Viewer {
     this.#typing(false);
     this.#exitFullscreen();
     this.#sleep();
+    return notified;
   }
 
   /** What the user wants and the browser can do. */

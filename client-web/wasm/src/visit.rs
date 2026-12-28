@@ -5,10 +5,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64, Engine};
 use deskpane_code::{Code, Number, Purpose};
 use deskpane_protocol::code::{Bytes, Entry, Kind, Message, Reason, MAX_PAYLOAD};
 use iroh::{endpoint::RecvStream, Endpoint, EndpointId, SecretKey, Signature};
-use js_sys::Function;
+use js_sys::{Function, Promise};
 use n0_future::time::timeout;
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
 
 #[wasm_bindgen]
 pub fn short_number(input: &str) -> Result<String, JsValue> {
@@ -114,7 +115,7 @@ impl Client {
         self.identity.public().to_string()
     }
 
-    /// The synchronous save callback must succeed before KE3 can leave.
+    /// The save callback must resolve before KE3 can leave.
     pub async fn exchange(
         &self,
         number: &str,
@@ -202,15 +203,21 @@ impl Client {
                 "wrong_code"
             })
         })?;
-        if verified.purpose() != Purpose::Temporary {
-            return Err(refused("long_term"));
-        }
-        save.call2(
-            &JsValue::NULL,
-            &BASE64.encode(verified.attempt()).into(),
-            &BASE64.encode(self.identity.to_bytes()).into(),
-        )
-        .map_err(|_| refused("storage"))?;
+        let purpose = match verified.purpose() {
+            Purpose::Temporary => "temporary",
+            Purpose::LongTerm => return Err(refused("long_term")),
+        };
+        let saved = save
+            .call3(
+                &JsValue::NULL,
+                &BASE64.encode(verified.attempt()).into(),
+                &BASE64.encode(self.identity.to_bytes()).into(),
+                &purpose.into(),
+            )
+            .map_err(|_| refused("storage"))?;
+        JsFuture::from(Promise::resolve(&saved))
+            .await
+            .map_err(|_| refused("storage"))?;
         let finish = verified
             .finish(self.name.clone(), Kind::Browser, None)
             .map_err(lost)?;

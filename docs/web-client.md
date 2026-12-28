@@ -20,14 +20,14 @@ On a Host with a registered number, use `number` and `code` in the console. On t
 The Host chooses what the code allows. A temporary code admits one visitor within ten minutes. The browser stops before completing a long-term pairing. This counts as one attempt and leaves the code available within its normal time and attempt limits. Ask for a temporary code to use this page.
 
 - Reloading the tab resumes a visit. Turn sound back on with a click. **Disconnect** keeps access in this tab for up to five minutes. Each successful reconnect clears that deadline. There is no overall time limit.
-- When the desktop is in use or a paired device takes it over, wait until it is free and select **Reconnect** before the countdown ends. A visitor cannot take control from another user. A quick reload can also find the previous connection still closing.
+- When the desktop is in use or a paired device takes it over, wait until it is free and select **Reconnect** before the countdown ends. A visitor cannot take control from another user. During automatic recovery, the page retries a busy desktop once per second for up to twelve seconds while the old connection may be closing. A takeover stops recovery immediately. If more than one visit is available, select one by Host and time before reconnecting or ending it.
 - **On a shared computer, select End visit before leaving.** Closing the tab normally clears its storage, but a browser may restore it from disk. If the Host was unreachable, end the guest there too for immediate revocation.
-- If confirmation was interrupted, select **Retry last connection** and enter the previous code. The tab keeps the unfinished attempt for up to 15 minutes. The Host may already have forgotten it. Entering a short number and code in the normal form always starts a new attempt.
+- If confirmation was interrupted, select **Retry last connection** and enter the previous code. The tab keeps the unfinished attempt for up to 15 minutes. The Host may already have forgotten it. Entering a short number and code in the normal form always starts a new attempt. It leaves other visits and unfinished attempts intact. If several are unfinished, choose the correct one by time.
 - If number lookup fails, check the number on the Host and check connectivity. Respect any request to wait before trying again. Session keys still work without the directory. A custom relay needs a page built for that relay.
 
 ### Session key
 
-On the Host, under **Open in a browser**, select **Create and copy session key**. On the page, expand **Use a session key**, paste the key and select **Connect**.
+On the Host, under **Open in a browser**, select **Create and copy session key**. On the page, expand **Use an older session key**, paste the key and select **Connect**.
 
 The key works for one browser and for 5 minutes. The app never shows it, only copies it. A Host without the app offers `session-key` and `session-end` in its console. `revoke` is for paired devices and does not end a browser session.
 
@@ -47,7 +47,7 @@ Slide to move the pointer and tap to click. Two fingers scroll, a pinch zooms, a
 
 - **Temporary links are sensitive.** Use the fragment format `#id=…&key=…` only. A query string would send both values to the page server. The page clears the fragment immediately, before starting any request. The browser can fetch same-origin static assets in parallel and may have already recorded the link in history. Anyone handling the message that carried the link can read it.
 - **The directory sees the short number and source address.** Only the number is queried, without a referrer, cookies or code. A signed record identifies a public key and relay. The encrypted code exchange authenticates the Host. Neither the code nor the short number is kept in browser storage.
-- **One tab owns each visit.** Before sending its final proof the page writes a temporary identity and attempt, Host public key and relay to `sessionStorage`. Confirmation adds the verified Host name and token together. An exclusive Web Lock prevents a copied tab from using the same identity. A copy drops its own record. Scripts on the page origin and anyone with access to the browser profile could read this storage. Only open a page you trust.
+- **One tab owns each visit.** Before sending its final proof the page writes a temporary identity and attempt, Host public key and relay to `sessionStorage`. Confirmation adds the verified Host name and token together. An exclusive Web Lock prevents a copied tab from using the same identity. A copy drops its own record. If a reload waits two seconds without acquiring the lock, it keeps the record for a later reload and opens no connection. Scripts on the page origin and anyone with access to the browser profile could read this storage. Only open a page you trust.
 - **A session key works once.** The first browser that uses it gets the session, also if several try at the same moment. Creating another key withdraws an unused one.
 - **For session keys only.** The Host keeps it in memory only and does not list a paired device. After a lost connection the same page can come back within 3 minutes. **Disconnect**, closing or reloading the page, a new key that is used, **End browser session** and pausing remote access on the Host all end it for good.
 - **The rights are limited.** The session can see the screen, hear the sound if the Host shares it, and use the pointer and keyboard. The Host refuses it the terminal, files, the clipboard and gamepads.
@@ -106,6 +106,8 @@ This writes `dist/DeskPane-Web`, a ZIP and its SHA-256. The build includes the d
 ```bash
 scripts/package-web.sh --relay https://relay.example.org
 ```
+
+To use a self-hosted directory, add `--directory https://directory.example.org`. Supply one HTTPS origin without a path. This changes both the lookup address and the content security policy. Local tests may also use HTTP on loopback. The client reads up to 4,096 bytes per response and caps the lookup backoff at one hour.
 
 The same sources and tools give the same bytes. `SHA256SUMS` in the folder lists every file.
 

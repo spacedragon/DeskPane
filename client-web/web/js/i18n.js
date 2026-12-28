@@ -17,7 +17,8 @@ const TEXT = {
     'Enter the six characters from the Host. Uppercase and lowercase both work. On a shared computer, end your visit before you leave.',
     '输入主机上的 6 位码，不分大小写。在公用电脑上，请在离开前结束访问。',
     '輸入主機上的 6 位碼，不分大小寫。在公用電腦上，請在離開前結束存取。'],
-  legacy: ['Use a session key', '使用旧版临时连接码', '使用舊版臨時連線碼'],
+  legacy: ['Use an older session key', '使用旧版临时连接码', '使用舊版臨時連線碼'],
+  choose_visit: ['Choose a visit', '选择访问', '選擇存取'],
   unfinished: ['Your last connection did not finish', '上次连接未完成', '上次連線未完成'],
   recover: ['Retry last connection', '重试上次连接', '重試上次連線'],
   retry_hint: ['Enter the code you used last time.', '请输入上次使用的码。', '請輸入上次使用的碼。'],
@@ -40,7 +41,7 @@ const TEXT = {
   e_unavailable: ['The short number service is unavailable. Check your network and try again later.', '短号查询服务暂时不可用，请检查网络并稍后重试。', '短號查詢服務暫時無法使用，請檢查網路並稍後重試。'],
   e_entry_refused: ['The Host declined the connection. Check its current short number and try again.', '主机拒绝了连接，请确认主机当前的短号后重试。', '主機拒絕了連線，請確認主機目前的短號後重試。'],
   e_exchange_busy: ['The Host is busy. Try again later.', '主机正忙，请稍后重试。', '主機正忙，請稍後重試。'],
-  e_finish_busy: ['The Host is busy. Wait a moment and connect again.', '主机正忙，请稍后重新连接。', '主機正忙，請稍後重新連線。'],
+  e_finish_busy: ['The guest list is full. End a visit on the Host and try again.', '访客已满，请在主机上结束一个访问后再试。', '訪客已滿，請在主機上結束一個存取後再試。'],
   e_finish_refused: ['The Host declined the visit. Check remote access and request a new code.', '主机拒绝了访问，请确认已开启本机被控并获取新码。', '主機拒絕了存取，請確認已啟用本機受控並取得新碼。'],
   e_wrong_code: ['The code is incorrect, expired or withdrawn. Check it or create another on the Host.', '码不正确、已过期或已撤销，请在主机上确认或重新生成。', '碼不正確、已過期或已撤銷，請在主機上確認或重新產生。'],
   e_long_term: [
@@ -52,10 +53,13 @@ const TEXT = {
   e_retry_unknown: ['Your last connection cannot be recovered. Enter the short number and code again.', '上次连接已无法恢复，请重新输入短号和码。', '上次連線已無法恢復，請重新輸入短號和碼。'],
   e_retry_code: ['Enter the previous code, or cancel and connect with a new code.', '请输入上次使用的码，或取消后用新码重新连接。', '請輸入上次使用的碼，或取消後用新碼重新連線。'],
   e_storage: ['This tab could not keep your visit. Allow site storage or try another browser.', '此标签页无法保存访问凭据，请允许网站存储或换用其他浏览器。', '此分頁無法儲存存取憑證，請允許網站儲存資料或改用其他瀏覽器。'],
+  e_sharing: ['The Host needs permission to share its desktop. Allow sharing on the Host, then reconnect.', '主机尚未获准共享桌面，请在主机上允许共享后重新连接。', '主機尚未獲准分享桌面，請在主機上允許分享後重新連線。'],
+  e_unauthorized: ['The Host declined access. Check its remote access settings and reconnect.', '主机未允许访问，请检查主机的本机被控设置后重新连接。', '主機未允許存取，請檢查主機的本機受控設定後重新連線。'],
+  e_lock_timeout: ['The previous page is still closing. Wait a moment and reload this tab.', '上一页仍在关闭，请稍后刷新此标签页。', '上一頁仍在關閉，請稍後重新整理此分頁。'],
   e_duplicate: ['This visit is open in another tab. Return to that tab to continue.', '此访问已在其他标签页打开，请返回原标签页继续。', '此存取已在其他分頁開啟，請返回原分頁繼續。'],
   e_expired: ['The reconnect time has passed. Request a new code from the Host.', '重新连接的时间已过，请向主机要一个新的码。', '重新連線的時間已過，請向主機取得新碼。'],
   e_ended: ['The Host no longer allows this visit. Request a new code.', '主机已结束此次访问，请获取新码。', '主機已結束此次存取，請取得新碼。'],
-  e_end_offline: ['This tab forgot the visit. The Host could not be reached. End it there to stop access immediately.', '此标签页已清除访问凭据。无法联系主机，如需立即停止访问，请在主机上结束。', '此分頁已清除存取憑證。無法聯絡主機，如需立即停止存取，請在主機上結束。'],
+  e_end_offline: ['This tab forgot the visit. The Host may keep it for five minutes after disconnection. End it there to stop access immediately.', '此标签页已清除访问凭据。主机可能在断开后保留访问 5 分钟，如需立即停止访问，请在主机上结束。', '此分頁已清除存取憑證。主機可能在中斷後保留存取 5 分鐘，如需立即停止存取，請在主機上結束。'],
 
   key: ['Session key', '临时连接码', '臨時連線碼'],
   key_hint: [

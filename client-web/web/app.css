@@ -137,6 +137,7 @@ body:has(#session:not([hidden])) { background: var(--chrome); }
 #problem:empty { display: none; }
 #pending { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
 #return { overflow-wrap: anywhere; }
+#visit-choice, #attempt-choice { max-width: 100%; min-width: 0; }
 #remaining { font-variant-numeric: tabular-nums; }
 #legacy summary { color: var(--muted); cursor: pointer; padding: 6px 0; }
 #legacy > .hint { margin-top: 8px; }

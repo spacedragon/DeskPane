@@ -39,6 +39,7 @@
   </header>
 
   <section id="return" class="card" hidden>
+    <select id="visit-choice" data-t-label="choose_visit" hidden></select>
     <h2 id="reason"></h2>
     <p id="remaining"></p>
     <div class="actions">
@@ -49,6 +50,7 @@
   <form id="join" class="card" autocomplete="off" novalidate>
     <div id="pending" hidden>
       <h2 data-t="unfinished"></h2>
+      <select id="attempt-choice" data-t-label="unfinished" hidden></select>
       <button type="button" id="recover" data-t="recover"></button>
     </div>
     <label for="number" data-t="number"></label>

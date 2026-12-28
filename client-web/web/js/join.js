@@ -1,5 +1,5 @@
 import { Directory } from './directory.js';
-import { known, t } from './i18n.js';
+import { known, language, t } from './i18n.js';
 import { RelayTransport } from './transport.js';
 import { Visits } from './visits.js';
 import { Client, directory_route, short_number, visit_code } from './wasm/deskpane_web.js';
@@ -33,12 +33,33 @@ class VisitTransport extends RelayTransport {
 
 export function setupVisits({ viewer, name, show }) {
   const client = ({ host, relay, secret, token }) => Client.visit(host, relay, name, secret, token);
-  let active, retry, busy = false, problem = '', generation = 0;
+  let active, retry, selected, unfinished, busy = false, problem = '', generation = 0;
 
   const visits = new Visits(client, (code) => { problem = code; });
 
+  // Keep the same selection while updating the countdown or pruning a
+  // different entry. Option values are positions, never credentials.
+  function choose(id, entries, current) {
+    const field = $(id);
+    field.hidden = entries.length < 2;
+    if (!entries.includes(current)) current = entries[0];
+    if (!field.hidden) {
+      const labels = entries.map((entry, i) => {
+        const time = new Date(entry.created).toLocaleTimeString(language());
+        return [i + 1, entry.name, time].filter(Boolean).join(' · ');
+      });
+      if (field.length !== labels.length || labels.some((text, i) => field.options[i].text !== text)) {
+        field.replaceChildren(...labels.map((text, index) => new Option(text, index)));
+      }
+      field.selectedIndex = entries.indexOf(current);
+    }
+    return current;
+  }
+
   function render() {
-    const entry = visits.confirmed;
+    selected = choose('visit-choice', visits.available, selected);
+    unfinished = choose('attempt-choice', visits.unfinished, unfinished);
+    const entry = selected;
     $('return').hidden = !entry || !!active;
     if (entry && !active) {
       const remaining = Math.max(0, Math.ceil((entry.until - Date.now()) / 1000));
@@ -52,15 +73,16 @@ export function setupVisits({ viewer, name, show }) {
     $('submit').textContent = t(busy ? 'connecting' : retry ? 'recover' : 'connect');
     $('code-hint').textContent = t(retry ? 'retry_hint' : 'code_hint');
     $('problem').textContent = problem ? t(known('e_' + problem) ? 'e_' + problem : 'e_connection_lost') : '';
-    for (const node of document.querySelectorAll('#home button, #home input')) node.disabled = busy;
+    for (const node of document.querySelectorAll('#home button, #home input, #visit-choice, #attempt-choice')) node.disabled = busy;
   }
 
   function stop(error, end = false) {
     const entry = active;
     active = null;
-    viewer.leave(end || !entry);
+    const notified = viewer.leave(end || !entry);
     if (!entry) return;
-    if (end || error?.code === 'expired' || error?.code === 'unauthorized'
+    if (end && !notified) return endVisit(entry);
+    if (end || error?.code === 'expired'
         || ['deskpane:invalid_token', 'deskpane:revoked'].includes(error?.message)) {
       visits.remove(entry);
       if (!end) problem = error?.code === 'expired' ? 'expired' : 'ended';
@@ -68,7 +90,9 @@ export function setupVisits({ viewer, name, show }) {
       const reason = error?.message === 'taken_over' ? 'taken_over'
         : error?.code === 'session_busy' ? 'busy' : 'disconnected';
       visits.disconnected(entry, reason);
-      if (error && reason === 'disconnected') problem = error.code;
+      if (error && reason === 'disconnected') {
+        problem = error.message === 'deskpane:sharing_required' ? 'sharing' : error.code;
+      }
     }
     render();
   }
@@ -77,7 +101,7 @@ export function setupVisits({ viewer, name, show }) {
     if (!entry || visits.expired(entry)) return expire();
     problem = '';
     retry = null;
-    active = entry;
+    selected = active = entry;
     const transport = new VisitTransport(client(entry), visits, entry, automatic);
     $('end-live').hidden = false;
     show('session');
@@ -85,7 +109,7 @@ export function setupVisits({ viewer, name, show }) {
   }
 
   function expire() {
-    const entry = visits.confirmed;
+    const entry = active ?? selected;
     if (entry && visits.expired(entry)) {
       if (active) stop({ code: 'expired' });
       problem = 'expired';
@@ -96,9 +120,9 @@ export function setupVisits({ viewer, name, show }) {
       $('code').value = '';
       problem = 'retry_unknown';
     }
-    const pending = visits.pending;
+    const count = visits.unfinished.length;
     visits.prune();
-    if ((entry && (!active || visits.expired(entry))) || pending !== visits.pending) render();
+    if ((entry && !active) || count !== visits.unfinished.length) render();
   }
 
   function link(fragment) {
@@ -155,7 +179,7 @@ export function setupVisits({ viewer, name, show }) {
       problem = error.code ?? 'connection_lost';
       if (!previous && problem !== 'wrong_code') directory.forget();
       if (problem === 'code_used' && visits.pending) problem = 'used_retry';
-      if (previous && previous !== visits.pending) retry = null;
+      if (previous && !visits.unfinished.includes(previous)) retry = null;
     } finally {
       busy = false;
       render();
@@ -163,8 +187,16 @@ export function setupVisits({ viewer, name, show }) {
   }
 
   $('join').onsubmit = submit;
+  $('visit-choice').onchange = (event) => {
+    selected = visits.available[event.target.selectedIndex];
+    problem = '';
+    render();
+  };
+  $('attempt-choice').onchange = (event) => {
+    unfinished = visits.unfinished[event.target.selectedIndex];
+  };
   $('recover').onclick = () => {
-    retry = visits.pending;
+    retry = unfinished;
     $('code').value = problem = '';
     render();
     $('code').focus();
@@ -174,9 +206,8 @@ export function setupVisits({ viewer, name, show }) {
     $('code').value = problem = '';
     render();
   };
-  $('resume').onclick = () => open(visits.confirmed);
-  $('end').onclick = async () => {
-    const entry = visits.confirmed;
+  async function endVisit(entry) {
+    visits.disconnected(entry, 'disconnected');
     busy = true;
     problem = '';
     render();
@@ -187,7 +218,9 @@ export function setupVisits({ viewer, name, show }) {
       busy = false;
       render();
     }
-  };
+  }
+  $('resume').onclick = () => open(selected);
+  $('end').onclick = () => endVisit(selected);
   $('end-live').onclick = () => { stop(null, true); show('home'); };
   window.addEventListener('pagehide', () => {
     if (active) visits.disconnected(active, active.reason);
@@ -201,10 +234,12 @@ export function setupVisits({ viewer, name, show }) {
       window.addEventListener('deskpane-link', () => link(window.takeDeskPaneLink()));
       setInterval(expire, 1000);
       const linked = link(window.takeDeskPaneLink());
-      const entry = visits.confirmed;
-      if (!linked && entry && !entry.reason && !visits.pending) open(entry, true);
+      const entry = visits.automatic;
+      if (!linked && entry) open(entry, true);
       else {
-        if (entry && !entry.until) visits.disconnected(entry, 'disconnected');
+        for (const item of visits.available) {
+          if (!item.until) visits.disconnected(item, 'disconnected');
+        }
         show('home');
         render();
       }
