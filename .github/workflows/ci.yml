@@ -75,7 +75,11 @@ jobs:
 
       - name: Rust clippy
         working-directory: host
-        run: cargo clippy --locked -p deskpane-host --all-targets -- -D warnings
+        run: cargo clippy --locked -p deskpane-host -p deskpane-code --all-targets -- -D warnings
+
+      - name: Code exchange tests
+        working-directory: host
+        run: cargo test --locked -p deskpane-code -p deskpane-protocol
 
       - name: Rust tests
         working-directory: host
@@ -253,6 +257,21 @@ jobs:
           rustup target add wasm32-unknown-unknown
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang llvm ffmpeg
+
+      - name: Run code exchange tests in WebAssembly
+        working-directory: host
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 180
+          RUNNER_SHA256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
+        run: |
+          version=0.2.130
+          url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version"
+          curl -fsSL --retry 3 "$url/wasm-bindgen-$version-x86_64-unknown-linux-musl.tar.gz" -o "$RUNNER_TEMP/runner.tar.gz"
+          echo "$RUNNER_SHA256  $RUNNER_TEMP/runner.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/bindgen"
+          tar -xzf "$RUNNER_TEMP/runner.tar.gz" -C "$RUNNER_TEMP/bindgen" --strip-components=1
+          export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="$RUNNER_TEMP/bindgen/wasm-bindgen-test-runner"
+          cargo test --locked --release --target wasm32-unknown-unknown -p deskpane-code
 
       - name: Rust clippy
         working-directory: client-web

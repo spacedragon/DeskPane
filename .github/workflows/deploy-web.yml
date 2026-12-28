@@ -1,0 +1,256 @@
+name: Deploy Browser Client
+
+# Pull requests only build, test, stage, and run a dry-run upload with
+# read-only permissions and zero secrets. Production deployment runs only on
+# trusted `main` after this workflow's `build-and-verify` job passes for the
+# exact same commit SHA (independent of desktop/Host jobs in `ci.yml`), gated
+# by the `deskpane-web-production` GitHub Environment (restricted to `main`).
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'client-web/**'
+      - 'host/crates/deskpane-protocol/**'
+      - 'host/crates/deskpane-i18n/**'
+      - 'assets/brand/**'
+      - 'assets/localizations/**'
+      - 'scripts/package-web.sh'
+      - 'scripts/stage-web-cloudflare.sh'
+      - 'scripts/verify-web-deploy.sh'
+      - 'scripts/test-web-deploy-scripts.sh'
+      - 'deploy/cloudflare/**'
+      - '.github/workflows/deploy-web.yml'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'THIRD-PARTY-NOTICES.txt'
+  pull_request:
+    paths:
+      - 'client-web/**'
+      - 'host/crates/deskpane-protocol/**'
+      - 'host/crates/deskpane-i18n/**'
+      - 'assets/brand/**'
+      - 'assets/localizations/**'
+      - 'scripts/package-web.sh'
+      - 'scripts/stage-web-cloudflare.sh'
+      - 'scripts/verify-web-deploy.sh'
+      - 'scripts/test-web-deploy-scripts.sh'
+      - 'deploy/cloudflare/**'
+      - '.github/workflows/deploy-web.yml'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'THIRD-PARTY-NOTICES.txt'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, verify, and dry-run only without deploying'
+        type: boolean
+        default: false
+
+permissions: {}
+
+# Isolate manual dry-run dispatches and pull requests from production main
+# deploys so a manual dry-run can never evict a queued main deployment.
+concurrency:
+  group: >-
+    deploy-web-${{
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+      && 'dry-run'
+      || (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+      && 'production'
+      || 'pr'
+    }}-${{ github.ref }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))) }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CF_SEND_TELEMETRY: "false"
+  NO_COLOR: "1"
+
+jobs:
+  build-and-verify:
+    name: Build, test, and dry-run Cloudflare deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: client-web
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install WebAssembly compiler and FFmpeg
+        run: |
+          rustup target add wasm32-unknown-unknown
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm ffmpeg
+
+      - name: Rust clippy
+        working-directory: client-web
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Rust tests
+        working-directory: client-web
+        run: cargo test --locked
+
+      - name: Page unit tests
+        working-directory: client-web/tests
+        run: |
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+          npm run unit
+
+      - name: Package browser client
+        run: |
+          scripts/package-web.sh
+          scripts/package-web.sh --name DeskPane-Web-Loopback --relay http://127.0.0.1:3340
+
+      - name: Browser tests (Chrome)
+        run: |
+          (cd client-web && cargo build --locked --release -p web-test-host)
+          cd client-web/tests
+          npx playwright install chrome
+          WEB_BROWSER=chrome npm run browser
+
+      - name: Run deployment script self-tests
+        run: scripts/test-web-deploy-scripts.sh
+
+      - name: Stage static site for Cloudflare
+        run: scripts/stage-web-cloudflare.sh
+
+      - name: Install pinned Cloudflare CLI
+        working-directory: deploy/cloudflare
+        run: npm ci
+
+      - name: Validate Cloudflare deployment (dry run)
+        working-directory: deploy/cloudflare
+        run: npx cf workers versions create ../../dist/deskpane-web-site --dry-run
+
+      - name: Upload verified static site
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deskpane-web-site
+          path: dist/deskpane-web-site
+          include-hidden-files: false
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: Deploy to deskpane.app
+    needs: [build-and-verify]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: deskpane-web-production
+      url: https://deskpane.app/
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout deployment config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Download verified static site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deskpane-web-site
+          path: dist/deskpane-web-site
+
+      - name: Install pinned Cloudflare CLI
+        working-directory: deploy/cloudflare
+        run: npm ci
+
+      - name: Check required deployment credentials
+        env:
+          HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+          HAS_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ] || [ "$HAS_ACCOUNT" != "true" ]; then
+            echo "Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID in the deskpane-web-production environment." >&2
+            echo "See docs/web-cloudflare-deploy.md for the least-privilege token setup." >&2
+            exit 1
+          fi
+
+      - name: Upload and promote static assets version with cf
+        id: cf_deploy
+        working-directory: deploy/cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          # Upload a new version without touching triggers/domains, then promote
+          # it to 100% traffic so CI only needs single-Worker Editor permission.
+          output="$(npx cf workers versions create ../../dist/deskpane-web-site \
+            --tag "${GITHUB_SHA::12}" \
+            --message "Deploy ${GITHUB_SHA}" 2>&1)"
+          printf '%s\n' "$output"
+          version_id="$(printf '%s\n' "$output" | python3 -c 'import re, sys; m = re.findall(r"Worker Version ID:\s*([0-9a-fA-F-]{36})", sys.stdin.read()); print(m[-1] if m else "")')"
+          if [ -z "$version_id" ]; then
+            echo "Failed to parse Worker Version ID from cf workers versions create output." >&2
+            exit 1
+          fi
+          npx cf workers deployments create \
+            --worker deskpane-web \
+            --strategy percentage \
+            --versions "[{\"version_id\":\"${version_id}\",\"percentage\":100}]"
+          echo "version_id=${version_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare independent rollback record
+        id: prepare_rollback
+        if: ${{ steps.cf_deploy.outcome == 'success' && steps.cf_deploy.outputs.version_id != '' }}
+        run: |
+          mkdir -p dist/rollback-record
+          cp dist/deskpane-web-site/SHA256SUMS dist/rollback-record/SHA256SUMS
+          printf '%s\n' "${{ steps.cf_deploy.outputs.version_id }}" > dist/rollback-record/version_id.txt
+          printf '%s\n' "${GITHUB_SHA}" > dist/rollback-record/commit_sha.txt
+          printf '%s\n' "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > dist/rollback-record/run_url.txt
+
+      - name: Archive independent rollback record
+        id: archive_rollback
+        if: ${{ steps.cf_deploy.outcome == 'success' && steps.cf_deploy.outputs.version_id != '' && steps.prepare_rollback.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deskpane-web-release-${{ github.sha }}
+          path: dist/rollback-record
+          include-hidden-files: false
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Verify live deployment
+        if: ${{ !cancelled() && steps.cf_deploy.outcome == 'success' && steps.cf_deploy.outputs.version_id != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: >-
+          scripts/verify-web-deploy.sh
+          https://deskpane.app
+          dist/deskpane-web-site/SHA256SUMS
+          --expected-version "${{ steps.cf_deploy.outputs.version_id }}"
+          --wait-seconds 60
