@@ -15,6 +15,8 @@ use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
+pub(crate) mod tls;
+
 pub const ALPN: &[u8] = b"deskpane/code/1";
 
 pub fn key(id: &str) -> Key {
@@ -76,12 +78,18 @@ async fn read(stream: &mut (impl AsyncRead + Unpin)) -> Result<Message, Reason> 
 }
 async fn write(stream: &mut (impl AsyncWrite + Unpin), msg: Message) -> Result<(), Reason> {
     let bytes = msg.frame().map_err(|_| Reason::Refused)?;
-    stream.write_all(&bytes).await.map_err(|_| Reason::Refused)
+    stream
+        .write_all(&bytes)
+        .await
+        .map_err(|_| Reason::Refused)?;
+    // TLS may still hold a part of it.
+    stream.flush().await.map_err(|_| Reason::Refused)
 }
 fn reason(e: Error) -> Reason {
     match e {
         Error::Used => Reason::CodeUsed,
         Error::RetryUnknown => Reason::RetryUnknown,
+        Error::DirectRequired => Reason::DirectRequired,
         Error::Busy | Error::Full => Reason::Busy,
         _ => Reason::Refused,
     }
@@ -163,8 +171,29 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     };
     write(s, reply).await?;
     let admission = proof.verify(read(s).await?).ok();
+    settle(&rt, x, admission, *peer.as_bytes()).await
+}
+
+/// The name under which this device is saved.
+fn device_id(a: &deskpane_code::Admission) -> Option<String> {
+    let id = a.identity?;
+    Some(if a.over_tls() {
+        deskpane_code::tls_device_id(&id)
+    } else {
+        deskpane_iroh::device_id(id)
+    })
+}
+
+/// Admit or save after the finish. `peer` is what the exchange began with.
+async fn settle(
+    rt: &Arc<HostRuntime>,
+    x: deskpane_host_core::Exchange,
+    admission: Option<deskpane_code::Admission>,
+    peer: Key,
+) -> Result<Message, Reason> {
     let kind = admission.as_ref().map(|a| a.kind);
-    let identity = admission.as_ref().map_or(peer, |a| a.identity);
+    let id = admission.as_ref().and_then(device_id);
+    let identity = admission.as_ref().and_then(|a| a.device()).unwrap_or(peer);
     let mut outcome = None;
     let mut first = Some((x, admission));
     loop {
@@ -176,10 +205,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 || codes
                     .removing
                     .iter()
-                    .any(|(_, id)| key(id) == *identity.as_bytes())
-                || codes.writing == Some(*identity.as_bytes())
+                    .any(|(_, id)| key(id) == identity)
+                || codes.writing == Some(identity)
                 || state.temporary.iter().any(|c| {
-                    key(&c.client_id) == *identity.as_bytes() && !codes.guests.contains(identity.as_bytes())
+                    key(&c.client_id) == identity && !codes.guests.contains(&identity)
                 })
             {
                 return Err(Reason::Refused);
@@ -197,14 +226,14 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 token,
             } = &next
             {
-                let guest = codes.host.guest(*peer.as_bytes()).ok_or(Reason::Refused)?;
-                let id = deskpane_iroh::device_id(peer);
+                let guest = codes.host.guest(peer).ok_or(Reason::Refused)?;
+                let id = id.clone().ok_or(Reason::Refused)?;
                 if !state.temporary.iter().any(|c| c.client_id == id) {
                     let mut visitor = client(id, guest.name.clone(), token, Kind::Browser);
                     visitor.kind = kind.ok_or(Reason::Refused)?;
                     state.temporary.push(visitor);
                 }
-                codes.guests.insert(*peer.as_bytes());
+                codes.guests.insert(peer);
             }
             next
         };
@@ -221,9 +250,8 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 device,
                 name,
             } => {
-                let id = deskpane_iroh::device_id(
-                    EndpointId::from_bytes(&device).map_err(|_| Reason::Refused)?,
-                );
+                let id = id.clone().ok_or(Reason::Refused)?;
+                rt.codes().saving.insert(device, id.clone());
                 let token = Token(Zeroizing::new(rand::random()));
                 let client = client(id.clone(), name, &token, kind);
                 let grant = rt.saves.register(
@@ -243,6 +271,12 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                         codes.before_save.remove(&device);
                         let _ = codes.host.saved(now(), guard, None);
                     }
+                    // A check that starts here still needs the ID.
+                    let mut codes = host.codes();
+                    if !codes.checking.contains(&device) {
+                        codes.saving.remove(&device);
+                    }
+                    drop(codes);
                     matches!(result, Ok(crate::policy::PairOutcome::Saved))
                 })
                 .await
@@ -348,13 +382,16 @@ pub async fn initial<S: AsyncRead + AsyncWrite + Unpin>(
             let mut loc = json!({});
             if let Some((id, port)) = codes.endpoint.and_then(|ep| ep.location(ip)) {
                 loc = json!({"key":id.to_string(),"port":port});
-                if let Ok(pass) = codes.host.issue_pass(now()) {
-                    loc["pass"] = json!(Bytes(pass))
-                }
+            }
+            // Without QUIC the client goes on over this connection.
+            if let Ok(pass) = codes.host.issue_pass(now()) {
+                loc["pass"] = json!(Bytes(pass))
             }
             loc
         };
         write_json(s, json!({"version":1,"type":"location","payload":location})).await?;
+        s.flush().await?;
+        tls::located();
         return Ok(None);
     }
     let msg: deskpane_protocol::WireMessage = serde_json::from_slice(&data)?;
@@ -521,7 +558,9 @@ impl HostRuntime {
             return Err("Remote access is off.");
         }
         let mut codes = self.codes();
-        codes.endpoint.ok_or("The QUIC endpoint is unavailable.")?;
+        if purpose == Purpose::Temporary {
+            codes.endpoint.ok_or("The QUIC endpoint is unavailable.")?;
+        }
         if purpose == Purpose::LongTerm {
             if let Some(reason) = codes.pairing_blocker() {
                 return Err(deskpane_i18n::peer_message(reason));
@@ -619,11 +658,26 @@ fn sleep_sample() -> Option<u64> {
 }
 
 pub async fn maintain(rt: Arc<HostRuntime>) {
+    maintain_while(rt, |_| true).await
+}
+
+/// Codes also work while QUIC is off. The QUIC endpoint takes over when it
+/// starts.
+pub(crate) async fn maintain_without_quic(rt: Arc<HostRuntime>) {
+    maintain_while(rt, |codes| codes.endpoint.is_none()).await
+}
+
+async fn maintain_while(rt: Arc<HostRuntime>, active: fn(&PairingCodes) -> bool) {
     let mut last = now();
     let mut slept = sleep_sample();
     let mut warned = false;
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
+        if !active(&rt.codes()) {
+            last = now();
+            slept = sleep_sample();
+            continue;
+        }
         let mut state = rt.state.lock().await;
         let mut next = state.clone();
         let mut checks = vec![];
@@ -660,13 +714,15 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
         for check in checks {
             let runtime = rt.clone();
             tokio::spawn(async move {
-                let Ok(public) = EndpointId::from_bytes(&check.key) else {
+                let known = runtime.codes().saving.get(&check.key).cloned();
+                let quic = || Some(deskpane_iroh::device_id(EndpointId::from_bytes(&check.key).ok()?));
+                let Some(id) = known.or_else(quic) else {
                     return;
                 };
-                let id = deskpane_iroh::device_id(public);
                 while runtime.reconcile(&check, &id).await.is_err() {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
+                runtime.codes().saving.remove(&check.key);
             });
         }
     }

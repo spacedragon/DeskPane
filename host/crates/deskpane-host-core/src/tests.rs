@@ -10,6 +10,7 @@ fn start(n: u8) -> Start {
     Start {
         tag: None,
         peer: [n; 32],
+        tls: false,
         attempt: [n; 16],
         retry: false,
         outside: false,
@@ -710,7 +711,7 @@ fn browser_save_and_request_binding() {
         .unwrap();
         let req = Request::parse(conn(), msg).unwrap();
         let start = Start::from_request(if swap { &other } else { &req }, false).unwrap();
-        assert!(start.peer == *req.peer().as_bytes());
+        assert!(start.peer == *req.peer().unwrap().as_bytes());
         let x = h.begin(t(0), start, None).unwrap();
         let (server, msg) = req.answer(x.credential()).unwrap();
         let msg = client
@@ -751,6 +752,127 @@ fn retry_ends_unclaimed_attempt_even_after_device_restart() {
         ));
         assert!(h.pending.is_none() && h.guests.is_empty());
     }
+}
+fn over_tls(n: u8, peer: u8, retry: bool) -> Start {
+    Start {
+        peer: [peer; 32],
+        tls: true,
+        retry,
+        ..start(n)
+    }
+}
+#[test]
+fn tls_never_admits_a_visitor_and_keeps_the_code() {
+    let mut h = Host::default();
+    h.create(t(0), Temporary, true).unwrap();
+    for n in 1..=6 {
+        let mut p = proof(n);
+        p.as_mut().unwrap().desktop_capable = false;
+        let x = h.begin(t(0), over_tls(n, n, false), None).unwrap();
+        assert!(matches!(
+            h.resolve(t(0), x, p, true),
+            Err(Error::DirectRequired)
+        ));
+        assert_eq!(h.attempts(), Some((0, 0)));
+    }
+    let x = h.begin(t(0), start(7), None).unwrap();
+    let _token = grant(h.resolve(t(0), x, proof(7), true));
+}
+#[test]
+fn tls_retry_is_found_by_its_attempt_and_answers_only_the_device() {
+    let mut h = Host::default();
+    h.create(t(0), LongTerm, false).unwrap();
+    let x = h.begin(t(0), over_tls(1, 20, false), None).unwrap();
+    let Ok(Outcome::Save { guard, device, .. }) = h.resolve(t(0), x, proof(9), true) else {
+        panic!()
+    };
+    assert_eq!(device, [9; 32]);
+    assert!(h.waiting_for_save(&over_tls(1, 21, true)));
+    assert!(!h.waiting_for_save(&retry(1, 9)));
+    grant(h.saved(t(0), guard, Some(Token::default())));
+    let code = h.attempts();
+
+    // The same key over QUIC is another device.
+    assert!(matches!(
+        h.begin(t(0), retry(1, 9), None),
+        Err(Error::RetryUnknown)
+    ));
+    // Another device uses up an attempt of this result and nothing else.
+    for n in 1..=4 {
+        let x = h.begin(t(0), over_tls(1, 30 + n, true), None).unwrap();
+        assert!(matches!(
+            h.resolve(t(0), x, proof(8), true),
+            Err(Error::RetryUnknown)
+        ));
+        assert_eq!(h.kept[&[1; 16]].failures, n);
+    }
+    let x = h.begin(t(0), over_tls(1, 40, true), None).unwrap();
+    let _token = grant(h.resolve(t(0), x, proof(9), true));
+    assert_eq!(h.kept[&[1; 16]].failures, 4);
+    let x = h.begin(t(0), over_tls(1, 41, true), None).unwrap();
+    assert!(h.resolve(t(0), x, None, true).is_err());
+    assert!(matches!(
+        h.begin(t(0), over_tls(1, 42, true), None),
+        Err(Error::RetryUnknown)
+    ));
+    assert_eq!(h.attempts(), code);
+}
+#[test]
+fn tls_retry_shows_its_entry_before_it_learns_anything() {
+    let mut h = Host::default();
+    let number = Number::canonical("482913053").unwrap();
+    h.create(t(0), LongTerm, false).unwrap();
+    let x = h.begin(t(0), over_tls(1, 20, false), None).unwrap();
+    let Ok(Outcome::Save { guard, .. }) = h.resolve(t(0), x, proof(9), true) else {
+        panic!()
+    };
+    let retry = |attempt, entry| Start {
+        outside: true,
+        entry,
+        ..over_tls(attempt, 21, true)
+    };
+    for attempt in [1, 2] {
+        for entry in [Entry::Lan, Entry::Pass([0; 32]), Entry::Number(number)] {
+            let mut s = retry(attempt, entry);
+            assert!(matches!(
+                h.check_entry(t(0), &mut s, None),
+                Err(Error::Refused)
+            ));
+            assert!(matches!(h.begin(t(0), s, None), Err(Error::Refused)));
+        }
+    }
+    // A pass counts once and lasts while its request waits for the save.
+    let pass = h.issue_pass(t(0)).unwrap();
+    let mut s = retry(1, Entry::Pass(pass));
+    h.check_entry(t(0), &mut s, None).unwrap();
+    assert!(h.waiting_for_save(&s));
+    grant(h.saved(t(0), guard, Some(Token::default())));
+    let x = h.begin(t(0), s, None).unwrap();
+    let _token = grant(h.resolve(t(0), x, proof(9), true));
+    let mut again = retry(1, Entry::Pass(pass));
+    assert!(matches!(
+        h.check_entry(t(0), &mut again, None),
+        Err(Error::Refused)
+    ));
+    // The limit on running checks comes first as well.
+    let pass = h.issue_pass(t(0)).unwrap();
+    let running: Vec<_> = (0..3)
+        .map(|_| {
+            let s = Start {
+                entry: Entry::Checked,
+                ..retry(1, Entry::Lan)
+            };
+            h.begin(t(0), s, None).unwrap()
+        })
+        .collect();
+    let mut s = retry(2, Entry::Pass(pass));
+    assert!(matches!(
+        h.check_entry(t(0), &mut s, None),
+        Err(Error::Busy)
+    ));
+    drop(running);
+    h.check_entry(t(0), &mut s, None).unwrap();
+    assert!(matches!(h.begin(t(0), s, None), Err(Error::RetryUnknown)));
 }
 #[test]
 fn retry_ends_waiting_proof() {

@@ -526,7 +526,9 @@ async fn locate_uses_only_the_tls_peer_address_family() {
                 assert_eq!(payload["port"], peer.port());
                 assert!(payload["pass"].is_string());
             } else {
-                assert_eq!(payload, &serde_json::json!({}));
+                // The client can go on over TLS.
+                assert!(payload["pass"].is_string());
+                assert_eq!(payload.as_object().unwrap().len(), 1);
             }
         }
     }
