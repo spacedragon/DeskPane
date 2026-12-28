@@ -75,6 +75,13 @@ impl Saves {
         grant
     }
 
+    /// `None` if the grant was revoked. `invalidate` waits for `send`, so that
+    /// nothing leaves after a cancellation has returned. Never block in it.
+    pub(crate) fn send_if_valid<T>(&self, grant: &Grant, send: impl FnOnce() -> T) -> Option<T> {
+        let _grants = self.grants.lock().unwrap();
+        (!grant.revoked()).then(send)
+    }
+
     pub(crate) fn invalidate(&self, withdrawal: &Withdrawal) {
         for grant in self.grants.lock().unwrap().iter().filter_map(Weak::upgrade) {
             use Withdrawal::*;
