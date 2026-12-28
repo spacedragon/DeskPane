@@ -77,6 +77,17 @@ impl Fixture {
         retry: Option<([u8; 16], Purpose)>,
         entry: Option<Entry>,
     ) -> ([u8; 16], Message) {
+        self.exchange_kind(ep, code, retry, entry, Kind::Browser)
+            .await
+    }
+    async fn exchange_kind(
+        &self,
+        ep: &Endpoint,
+        code: &str,
+        retry: Option<([u8; 16], Purpose)>,
+        entry: Option<Entry>,
+        kind: Kind,
+    ) -> ([u8; 16], Message) {
         let conn = ep.connect(self.addr.clone(), ALPN).await.unwrap();
         let mut export = Bytes([0; 32]);
         conn.export_keying_material(&mut export.0, deskpane_code::EXPORTER_LABEL, b"")
@@ -96,9 +107,7 @@ impl Fixture {
         }
         let verified = client.check(reply).unwrap();
         let attempt = verified.attempt();
-        let finish = verified
-            .finish("Visitor".into(), Kind::Browser, None)
-            .unwrap();
+        let finish = verified.finish("Visitor".into(), kind, None).unwrap();
         write(&mut tx, finish).await.ok().unwrap();
         (attempt, read(&mut rx).await.ok().unwrap())
     }
@@ -470,4 +479,153 @@ async fn resume_stops_input_and_expires_disconnected_visits() {
     assert!(!c.host.accepts_input(old));
     assert!(c.host.guest(*ep.id().as_bytes()).is_none());
     assert!(c.host.guest_open());
+}
+
+async fn start_exchange(
+    f: &Fixture,
+    ep: &Endpoint,
+    text: &str,
+) -> (
+    deskpane_iroh::Connection,
+    impl AsyncWrite + Unpin,
+    impl AsyncRead + Unpin,
+    deskpane_code::Verified,
+) {
+    let conn = ep.connect(f.addr.clone(), ALPN).await.unwrap();
+    let mut export = Bytes([0; 32]);
+    conn.export_keying_material(&mut export.0, deskpane_code::EXPORTER_LABEL, b"")
+        .unwrap();
+    let (client, start) = Client::start(
+        Connection::new(conn.remote_id(), ep.id(), export),
+        Code::parse(text).unwrap(),
+        Some(f.pass()),
+    )
+    .unwrap();
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    write(&mut tx, start).await.ok().unwrap();
+    let verified = client.check(read(&mut rx).await.ok().unwrap()).unwrap();
+    (conn, tx, rx, verified)
+}
+
+#[tokio::test]
+async fn quic_retry_before_finish_and_during_disk_commit() {
+    timeout(Duration::from_secs(25), async {
+        let f = Fixture::new().await;
+        let ep = endpoint().await;
+        let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+        let (_conn, mut tx, mut rx, verified) = start_exchange(&f, &ep, &code).await;
+        let (_, result) = f
+            .exchange(
+                &ep,
+                &code,
+                Some((verified.attempt(), Purpose::LongTerm)),
+                None,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Message::CodeError {
+                reason: Reason::RetryUnknown
+            }
+        ));
+        write(
+            &mut tx,
+            verified.finish("Test".into(), Kind::Browser, None).unwrap(),
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert!(matches!(
+            read(&mut rx).await,
+            Ok(Message::CodeError {
+                reason: Reason::Refused
+            })
+        ));
+        assert!(f.rt.store.load_state().unwrap().paired_clients.is_empty());
+
+        let stalled = f.rt.store.stall_next_save();
+        let (_conn, mut tx, mut rx, verified) = start_exchange(&f, &ep, &code).await;
+        let attempt = verified.attempt();
+        write(
+            &mut tx,
+            verified.finish("Test".into(), Kind::Browser, None).unwrap(),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let release = stalled.await.unwrap();
+        let retry = f.exchange(&ep, &code, Some((attempt, Purpose::LongTerm)), None);
+        tokio::pin!(retry);
+        assert!(timeout(Duration::from_millis(100), &mut retry)
+            .await
+            .is_err());
+        release.send(()).unwrap();
+        let (_, retried) = retry.await;
+        assert!(token(retried) == token(read(&mut rx).await.ok().unwrap()));
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn quic_device_key_survives_unconfirmed_second_pairing() {
+    let f = Fixture::new().await;
+    let device = deskpane_iroh::SecretKey::generate();
+    let restart = Endpoint::builder(presets::Minimal)
+        .secret_key(device.clone())
+        .clear_ip_transports()
+        .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let fresh = endpoint().await;
+    let (_conn, mut tx, mut rx, verified) = start_exchange(&f, &fresh, &code).await;
+    let attempt = verified.attempt();
+    write(
+        &mut tx,
+        verified
+            .finish("Test app".into(), Kind::App, Some(&device))
+            .unwrap(),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let first = token(read(&mut rx).await.ok().unwrap());
+    let stored = f.rt.store.load_state().unwrap();
+    assert_eq!(stored.paired_clients[0].kind, Kind::App);
+    assert_eq!(
+        stored.paired_clients[0].client_id,
+        deskpane_iroh::device_id(device.public())
+    );
+    let new = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let second = endpoint().await;
+    let (_conn, _tx, _rx, unconfirmed) = start_exchange(&f, &second, &new).await;
+    let (_, result) = f
+        .exchange(
+            &restart,
+            &new,
+            Some((unconfirmed.attempt(), Purpose::LongTerm)),
+            None,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Message::CodeError {
+            reason: Reason::RetryUnknown
+        }
+    ));
+    let (_, result) = f
+        .exchange_kind(
+            &restart,
+            &code,
+            Some((attempt, Purpose::LongTerm)),
+            None,
+            Kind::App,
+        )
+        .await;
+    assert!(token(result) == first);
+    assert!(f.rt.store.load_state().unwrap().paired_clients[0].auth_token == first);
 }

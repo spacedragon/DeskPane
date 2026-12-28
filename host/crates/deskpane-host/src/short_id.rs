@@ -25,6 +25,25 @@ pub fn key(id: &str) -> Key {
         .unwrap_or_else(|| Sha256::digest(id.as_bytes()).into())
 }
 
+pub fn display_name(c: &PairedClient) -> String {
+    let Some(id) = c
+        .client_id
+        .strip_prefix(PREFIX)
+        .and_then(|id| id.parse::<EndpointId>().ok())
+    else {
+        return c.client_name.clone();
+    };
+    let kind = match c.kind {
+        Kind::Browser => "Browser",
+        Kind::App => "App",
+    };
+    format!(
+        "{kind} {} · {}",
+        &id.to_string()[..8],
+        deskpane_protocol::code::clean_name(&c.client_name)
+    )
+}
+
 impl PairingCodes {
     pub fn stop(&self, id: Option<Id>) {
         if let Some((_, stop, _)) = self.live.as_ref().filter(|(live, ..)| Some(*live) == id) {
@@ -124,6 +143,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     };
     write(s, reply).await?;
     let admission = proof.verify(read(s).await?).ok();
+    let kind = admission.as_ref().map(|a| a.kind);
     let mut outcome = None;
     let mut first = Some((x, admission));
     loop {
@@ -159,9 +179,9 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 let guest = codes.host.guest(*peer.as_bytes()).ok_or(Reason::Refused)?;
                 let id = deskpane_iroh::device_id(peer);
                 if !state.temporary.iter().any(|c| c.client_id == id) {
-                    state
-                        .temporary
-                        .push(client(id, guest.name.clone(), token, Kind::Browser));
+                    let mut visitor = client(id, guest.name.clone(), token, Kind::Browser);
+                    visitor.kind = kind.ok_or(Reason::Refused)?;
+                    state.temporary.push(visitor);
                 }
                 codes.guests.insert(*peer.as_bytes());
             }
@@ -436,8 +456,10 @@ pub async fn acquire(
                     let who = codes
                         .live
                         .as_ref()
-                        .and_then(|(_, _, client)| codes.host.guest(key(client)))
-                        .map(|g| g.name.clone())
+                        .and_then(|(_, _, client)| {
+                            state.temporary.iter().find(|c| c.client_id == *client)
+                        })
+                        .map(display_name)
                         .unwrap_or_default();
                     return Err(Refusal::Guest(who));
                 }

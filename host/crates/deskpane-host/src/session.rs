@@ -1998,7 +1998,7 @@ async fn handle_control_session<S>(
         let mut st = runtime.state.lock().await;
         let client_flags =
             paired(&mut st, &hello).and_then(|c| {
-                let browser = c.kind == deskpane_protocol::code::Kind::Browser;
+                let browser = visitor || c.kind == deskpane_protocol::code::Kind::Browser;
                 (!browser || matches!(hello.session, None | Some(deskpane_protocol::SessionRequest::Desktop)))
                     .then_some((c.clipboard_enabled, c.file_transfer_enabled, browser))
             });

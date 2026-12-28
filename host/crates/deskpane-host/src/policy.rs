@@ -497,61 +497,66 @@ impl HostRuntime {
         let host = self.clone();
         let check = generation.clone();
         let route = nearby.as_ref().map(|lan| lan.check.clone());
-        let (turn, lock, latest, saved) = self.saves.disk.run(move || {
-            #[cfg(target_os = "linux")]
-            let lock = if route.is_some() { Ok(host.lock_pairings()?) } else { host.lock_pairings() };
-            let changed = std::cell::Cell::new(false);
-            let id = client.client_id.clone();
-            // A device whose revocation is not saved yet is no longer paired.
-            let revoked = host.unsaved_revocations(&id);
-            let failure = std::cell::OnceCell::<String>::new();
-            let (latest, saved) = host.store.update_if(|latest| {
-                // Recheck under the store lock. A new service credential must
-                // always fit in the panel and have an ID the pipe can revoke.
-                if !latest.control_enabled {
-                    return None;
-                }
-                if !crate::local::valid_device_id(&id) || host.device_limit_reached(latest, &id) {
-                    return None;
-                }
-                if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
-                    if route.is_some() && !revoked.iter().any(|w| **w == old) {
-                        return None;
-                    }
-                    #[cfg(target_os = "linux")]
-                    if let Err(e) = lock
-                        .as_ref()
-                        .map_or_else(|refused| Err(refused.clone()), |_| host.store.forget_consent(&id))
-                    {
-                        let _ = failure.set(e);
-                        return None;
-                    }
-                }
-                latest.paired_clients.retain(|c| c.client_id != id);
+        // The guard travels with the blocking write even if the async
+        // receiver is cancelled. Only a returned error proves that the
+        // final atomic rename did not happen.
+        let writing = pending.take();
+        let (returned, result) = self.saves.disk.run(move || {
+            let write = move || {
                 #[cfg(target_os = "linux")]
-                latest.device_clipboard_revisions.remove(&id);
-                latest.paired_clients.push(client);
-                Some(())
-            }, || {
-                changed.set(route.as_ref().is_some_and(|valid| {
-                    host.service_gate.as_ref().is_some_and(|g| !*g.borrow()) || !valid()
-                }));
-                !changed.get() && check.valid()
-            }).map_err(|e| e.to_string())?;
-            if let Some(e) = failure.into_inner() {
-                return Err(e);
-            }
-            #[cfg(target_os = "linux")]
-            let lock = lock.ok().flatten();
-            #[cfg(not(target_os = "linux"))]
-            let lock = None;
-            let failure = if changed.get() { PairOutcome::RouteChanged } else { PairOutcome::Failed };
-            Ok::<_, String>((turn, lock, latest, saved.ok_or(failure)))
-        }).await.inspect_err(|_| {
-            // The blocking worker vanished. Core schedules a disk check
-            // instead of assuming the atomic rename never happened.
-            drop(pending.take());
-        })??;
+                let lock = if route.is_some() { Ok(host.lock_pairings()?) } else { host.lock_pairings() };
+                let changed = std::cell::Cell::new(false);
+                let id = client.client_id.clone();
+                // A device whose revocation is not saved yet is no longer paired.
+                let revoked = host.unsaved_revocations(&id);
+                let failure = std::cell::OnceCell::<String>::new();
+                let (latest, saved) = host.store.update_if(|latest| {
+                    // Recheck under the store lock. A new service credential must
+                    // always fit in the panel and have an ID the pipe can revoke.
+                    if !latest.control_enabled {
+                        return None;
+                    }
+                    if !crate::local::valid_device_id(&id) || host.device_limit_reached(latest, &id) {
+                        return None;
+                    }
+                    if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
+                        if route.is_some() && !revoked.iter().any(|w| **w == old) {
+                            return None;
+                        }
+                        #[cfg(target_os = "linux")]
+                        if let Err(e) = lock
+                            .as_ref()
+                            .map_or_else(|refused| Err(refused.clone()), |_| host.store.forget_consent(&id))
+                        {
+                            let _ = failure.set(e);
+                            return None;
+                        }
+                    }
+                    latest.paired_clients.retain(|c| c.client_id != id);
+                    #[cfg(target_os = "linux")]
+                    latest.device_clipboard_revisions.remove(&id);
+                    latest.paired_clients.push(client);
+                    Some(())
+                }, || {
+                    changed.set(route.as_ref().is_some_and(|valid| {
+                        host.service_gate.as_ref().is_some_and(|g| !*g.borrow()) || !valid()
+                    }));
+                    !changed.get() && check.valid()
+                }).map_err(|e| e.to_string())?;
+                if let Some(e) = failure.into_inner() {
+                    return Err(e);
+                }
+                #[cfg(target_os = "linux")]
+                let lock = lock.ok().flatten();
+                #[cfg(not(target_os = "linux"))]
+                let lock = None;
+                let failure = if changed.get() { PairOutcome::RouteChanged } else { PairOutcome::Failed };
+                Ok::<_, String>((turn, lock, latest, saved.ok_or(failure)))
+            };
+            (writing, write())
+        }).await?;
+        *pending = returned;
+        let (turn, lock, latest, saved) = result?;
         if let Err(failure) = saved {
             self.publish(latest, None).await;
             return Ok(failure);

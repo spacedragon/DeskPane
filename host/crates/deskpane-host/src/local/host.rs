@@ -91,7 +91,7 @@ fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
         .take(if pipe { MAX_DEVICES } else { usize::MAX })
         .map(|c| Device {
             id: c.client_id.clone(),
-            name: label(&c.client_name),
+            name: label(&crate::short_id::display_name(c)),
             gamepad: c.gamepad_enabled,
             terminal: c.terminal_enabled,
             file_transfer: c.file_transfer_enabled,
@@ -367,11 +367,11 @@ impl LocalHost {
                     .iter()
                     .chain(&st.temporary)
                     .find(|c| c.client_id == id)
-                    .map(|c| label(&c.client_name))
+                    .map(|c| label(&crate::short_id::display_name(c)))
                     .unwrap_or_default()
             });
             let devices = devices_from_state(&st, pipe);
-            let visitor = st.temporary.first().map(|c| label(&c.client_name));
+            let visitor = st.temporary.first().map(|c| label(&crate::short_id::display_name(c)));
             (label(&st.host_name), controller, devices, visitor)
         };
         let pairing = rt.pairing_codes.lock().unwrap();
