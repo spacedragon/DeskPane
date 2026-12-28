@@ -689,7 +689,8 @@ impl HostRuntime {
             }
             for c in &next.paired_clients {
                 let k = key(&c.client_id);
-                if codes.writing != Some(k) && !current.paired_clients.iter().any(|old| old.client_id == c.client_id && old.auth_token == c.auth_token) {
+                if codes.writing != Some(k) && (!codes.host.is_paired(k)
+                    || !current.paired_clients.iter().any(|old| old.client_id == c.client_id && old.auth_token == c.auth_token)) {
                     codes.change(k, true);
                 }
             }
