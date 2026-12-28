@@ -576,7 +576,7 @@ fn exercise_recovery(scenario: Recovery) {
         s.ctrl.update(s.app, |ctrl, cx| {
             ctrl.handle_host_event(held.try_recv().unwrap(), cx);
             assert_eq!(ctrl.store_data.hosts[0].address, pairing.address);
-            assert_eq!(ctrl.pairing_store.load().hosts[0].address, pairing.address);
+            assert_eq!(ctrl.pairings.store().load().hosts[0].address, pairing.address);
             assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
             assert_eq!(ctrl.host_software(id).0, Some(tr::host_update_version(deskpane_host::VERSION)));
             assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_restart(TARGET)));
@@ -625,7 +625,7 @@ fn exercise_recovery(scenario: Recovery) {
             assert!(!ctrl.auto_reconnect && !ctrl.host_update.restarting(Some(id)));
             assert_eq!(trace.lock().dials.len(), 3);
             assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
-            let saved = ctrl.pairing_store.load();
+            let saved = ctrl.pairings.store().load();
             assert_eq!(saved.hosts[0].host_id, pairing.host_id);
             assert_eq!(saved.hosts[0].cert_fingerprint, pairing.cert_fingerprint);
             assert_eq!(saved.hosts[0].auth_token, pairing.auth_token);
@@ -651,7 +651,7 @@ fn exercise_recovery(scenario: Recovery) {
             assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_unverified().into()));
             assert!(!ctrl.is_host_connected_for(id) && !ctrl.host_update.restarting(Some(id)));
             assert_eq!(ctrl.store_data.hosts[0].address, pairing.address);
-            let disk = ctrl.pairing_store.load();
+            let disk = ctrl.pairings.store().load();
             assert_eq!(disk.hosts[0].address, pairing.address);
             assert_eq!(disk.hosts[0].cert_fingerprint, pairing.cert_fingerprint);
             assert_eq!(disk.hosts[0].auth_token, pairing.auth_token);

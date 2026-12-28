@@ -2528,6 +2528,26 @@ message!(quit_app,
     "Quit DeskPane",
     "退出 DeskPane",
     "結束 DeskPane");
+message!(quit_unsaved,
+    "Your latest device changes aren’t saved yet",
+    "最近的设备更改尚未保存",
+    "最近的裝置變更尚未儲存");
+message!(quit_unsaved_text,
+    "DeskPane is still trying to save them. If you quit now, a device you removed may come back, clipboard sync may turn on again, or a new pairing may be lost.",
+    "DeskPane 仍在尝试保存。如果现在退出，已移除的设备可能会重新出现，剪贴板同步可能会再次开启，新的配对也可能丢失。",
+    "DeskPane 仍在嘗試儲存。如果現在結束，已移除的裝置可能會重新出現，剪貼簿同步可能會再次開啟，新的配對也可能遺失。");
+message!(quit_save_problem(e: Display),
+    "The last attempt failed: {e}",
+    "上次保存失败：{e}",
+    "上次儲存失敗：{e}");
+message!(keep_waiting,
+    "Keep waiting",
+    "继续等待",
+    "繼續等待");
+message!(quit_anyway,
+    "Quit anyway",
+    "仍要退出",
+    "仍要結束");
 message!(sharing_required,
     "Check that the Host allows sharing with this device, then click “Open desktop” again",
     "请确认主机已对此设备启用共享，然后手动点击“进入桌面”",

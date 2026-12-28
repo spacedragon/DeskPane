@@ -442,6 +442,11 @@ fn the_form_is_locked_until_its_answer_arrives() {
             };
             let granted = Granted { attempt: [7; 16], record, visit: None };
             answer(&view, requests(&view, cx), Ok(granted), cx);
+            let start = std::time::Instant::now();
+            while busy(&view, cx) {
+                assert!(start.elapsed().as_secs() < 20, "the pairing was never saved");
+                draw(cx);
+            }
             view.read_with(cx, |view, cx| {
                 assert!(!view.pairing.open);
                 let ctrl = view.controller.read(cx);
@@ -674,7 +679,7 @@ fn hiding_the_window_cancels_like_closing_it() {
                     ctrl.handle_host_event(event, cx);
                     assert!(ctrl.store_data.hosts.is_empty());
                     assert_eq!(*ctrl.host_link(), HostLink::Disconnected);
-                    assert!(ctrl.pairing_store.load().hosts.is_empty());
+                    assert!(ctrl.pairings.store().load().hosts.is_empty());
                 });
                 // What the Host has accepted can still be finished.
                 cx.update(|window, cx| {
@@ -702,7 +707,9 @@ fn an_open_dialog_drops_an_attempt_that_the_host_has_forgotten() {
                 ctrl.refresh_unfinished(cx);
             });
             // It is read in the background.
+            let start = std::time::Instant::now();
             while ctrl.read_with(cx, |ctrl, _| ctrl.unfinished().is_empty()) {
+                assert!(start.elapsed().as_secs() < 20, "the attempt was never read");
                 cx.run_until_parked();
                 std::thread::yield_now();
             }

@@ -1381,7 +1381,7 @@ impl HostSessionClient {
                         if outbound.lock().delivery.stalled(heartbeat_timeout) {
                             break Err(tr::send_failed("desktop clipboard withdrawal timed out"));
                         }
-                        if last_rx.elapsed() > heartbeat_timeout {
+                        if is_silent(last_rx, Instant::now(), heartbeat_timeout) {
                             break Err(tr::heartbeat_timeout().to_string());
                         }
                     }
@@ -2381,6 +2381,20 @@ async fn only_quic_desktops_wait_for_portal_heartbeats() {
         let received = desktop_reply(&mut bytes.as_slice(), over_iroh, &mut None).await.unwrap().unwrap();
         assert_eq!(received, Some(expected));
     }
+}
+
+/// Whether a Host that was last heard at `last` counts as lost.
+fn is_silent(last: Instant, now: Instant, timeout: Duration) -> bool {
+    now.saturating_duration_since(last) > timeout
+}
+
+/// The scenarios with a lost network wait for the real loss. This is the limit.
+#[test]
+fn a_host_is_lost_after_6_seconds_of_silence() {
+    let timeout = Duration::from_millis(deskpane_protocol::DEFAULT_HEARTBEAT_TIMEOUT_MS.into());
+    let last = Instant::now();
+    let after = |ms| is_silent(last, last + Duration::from_millis(ms), timeout);
+    assert_eq!([0, 3_000, 6_000, 6_001].map(after), [false, false, false, true]);
 }
 
 #[cfg(test)]
