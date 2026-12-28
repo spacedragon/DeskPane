@@ -544,8 +544,18 @@ fn every_failure_is_shown_next_to_its_field() {
 fn an_address_that_seems_older_needs_its_fingerprint() {
     without_host(|control| {
         dialog(control, |view, cx| {
+            // It never answers, so only this test does. The usual port could
+            // belong to a real Host.
+            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = silent.local_addr().unwrap().port();
             tab(&view, Method::Address, cx);
             enter(&view, Field::Address, "127.0.0.1", cx);
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    let port = port.to_string();
+                    view.pairing.port.update(cx, |input, cx| input.set_value(port, window, cx));
+                });
+            });
             enter(&view, Field::Code, CODE, cx);
             assert!(sends(&view, cx, |cx| submit(&view, false, cx)));
             answer(&view, requests(&view, cx), Err(Failure::OldHost), cx);
