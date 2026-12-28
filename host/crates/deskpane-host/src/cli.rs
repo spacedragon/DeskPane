@@ -632,6 +632,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         let (panel, _) = console_access(&runtime, iroh.as_ref()).await;
                                         if let Some(number) = &panel.number { println!("{number}"); }
                                         if let Some(hint) = panel.availability() { println!("{hint}"); }
+                                        if let Some(result) = panel.result() { println!("{result}"); }
                                     }
                                     "change-number" => {
                                         if !confirm_number_change(&parts) {

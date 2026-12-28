@@ -129,6 +129,17 @@ async fn send_after_save(
     send.await.unwrap_or(Reply::Unavailable(0))
 }
 
+// An ordinary renewal can assign a different number after a long absence.
+// No interactive receiver exists in that case. Publish the same notice as
+// for a completed local request, alongside the confirmed number.
+fn publish_number(codes: &mut crate::pairing::PairingCodes, reporter: &Reporter, update: &Update) {
+    codes.number = reporter.usable_number();
+    codes.number_stale = reporter.stale();
+    if matches!(update, Update::Changed(_)) && codes.change != crate::local::NumberChange::Waiting {
+        codes.change = crate::local::NumberChange::Changed;
+    }
+}
+
 pub(crate) async fn run_report<F: std::future::Future<Output = bool>>(
     reporter: &mut Reporter,
     report: Report,
@@ -137,21 +148,16 @@ pub(crate) async fn run_report<F: std::future::Future<Output = bool>>(
     send: impl std::future::Future<Output = Result<Reply, reqwest::Error>>,
     rt: &HostRuntime,
 ) -> (Update, bool) {
-    let publish = |r: &Reporter| {
-        let mut codes = rt.codes();
-        codes.number = r.usable_number();
-        codes.number_stale = r.stale();
-    };
     // The durable snapshot must anticipate a crash after dispatch. The live
     // number only becomes uncertain once the HTTP request can actually run.
     let reply = send_after_save(persist(reporter.snapshot()), click, async {
-        publish(reporter);
+        publish_number(&mut rt.codes(), reporter, &Update::None);
         send.await
     })
     .await;
     let accepted = !report.change && matches!(reply, Reply::Accepted(_));
     let update = reporter.complete(now(), report, reply);
-    publish(reporter);
+    publish_number(&mut rt.codes(), reporter, &update);
     let saved = persist(reporter.snapshot()).await;
     if !saved {
         tracing::warn!("Could not save directory status");
@@ -254,8 +260,7 @@ impl Directory {
                 let (active, created) = {
                     let mut codes = rt.codes();
                     codes.host.tick(now());
-                    codes.number = reporter.usable_number();
-                    codes.number_stale = reporter.stale();
+                    publish_number(&mut codes, &reporter, &Update::None);
                     (
                         codes.host.attempts().is_some(),
                         std::mem::take(&mut codes.created),
@@ -410,6 +415,36 @@ mod tests {
             assert!(r.poll(t(1001), &key, false, false).is_none());
         }
     }
+    #[test]
+    fn renewal_after_a_long_absence_shows_only_an_actual_number_change() {
+        for days in [179u64, 181, 364, 366] {
+            for reallocated in [false, true] {
+                let key = SecretKey::generate();
+                let mut reporter = Reporter::restore(&ready(&key).snapshot()).unwrap();
+                let time = t(days * 86_400_000);
+                reporter.observe(time, Some(RELAY), false);
+                let report = reporter.poll(time, &key, true, true).unwrap();
+                assert!(!report.change);
+                let changed = days >= 365 && reallocated;
+                let result =
+                    Number::canonical(if changed { "100000006" } else { "482913053" }).unwrap();
+                let update = reporter.complete(time, report, Reply::Accepted(result));
+                let mut codes = crate::pairing::PairingCodes::default();
+                publish_number(&mut codes, &reporter, &update);
+                assert_eq!(codes.number, Some(result));
+                let panel = crate::local::AccessPanel {
+                    number: Some(result.grouped()),
+                    change: codes.number_change(),
+                    ..Default::default()
+                };
+                assert_eq!(panel.result().is_some(), changed);
+                if changed {
+                    assert!(panel.result().unwrap().contains(&result.grouped()));
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_explicit_reenable_reports_again() {
         let key = SecretKey::generate();

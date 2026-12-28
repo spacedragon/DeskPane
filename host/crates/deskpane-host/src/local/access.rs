@@ -312,7 +312,7 @@ impl AccessPanel {
         Some(match self.change {
             NumberChange::Idle => return None,
             NumberChange::Waiting => tr::number_working().into(),
-            NumberChange::Changed => tr::number_done().into(),
+            NumberChange::Changed => tr::number_done(self.number.as_deref()?),
             NumberChange::Limited(seconds) => tr::number_limited(seconds),
             NumberChange::Failed => tr::number_failed().into(),
             NumberChange::Unknown => tr::number_unsure().into(),
@@ -433,6 +433,7 @@ mod tests {
         ] {
             let panel = AccessPanel {
                 change: reply.into(),
+                number: Some("482 913 053".into()),
                 ..Default::default()
             };
             assert_eq!(panel.change, expected);

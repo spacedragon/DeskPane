@@ -4631,10 +4631,10 @@ message!(number_working,
     "Changing the short number…",
     "正在更换短号…",
     "正在更換短號…");
-message!(number_done,
-    "Number changed. Share the new number or link.",
-    "短号已更换，请使用新短号或网址。",
-    "短號已更換，請使用新短號或網址。");
+message!(number_done(number: Display),
+    "The short number changed to {number}. Share the new number or link.",
+    "短号已更换为 {number}，请使用新短号或网址。",
+    "短號已更換為 {number}，請使用新短號或網址。");
 message!(number_limited(seconds: Display),
     "The number did not change. Try again in {seconds} seconds.",
     "更换过于频繁，短号未变，请在 {seconds} 秒后重试。",
