@@ -4212,7 +4212,7 @@ async fn nearby_disconnect_before_commit_allows_only_the_same_peer_to_retry() {
         drop(peer);
         tokio::time::timeout(Duration::from_secs(2), pair).await.unwrap();
         drop(resume);
-        rt.finish_saves().await;
+        rt.saves_done().await;
         assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
         assert!(rt.pending_pairings().is_empty());
         assert!(!allow_prompt(&mut rt.lan_prompts.lock().unwrap(), now, "other"));
@@ -4262,14 +4262,17 @@ async fn cancelling_nearby_before_handoff_releases_the_lock_and_reservation() {
             let resume = tokio::time::timeout(Duration::from_secs(2), rollback).await.unwrap().unwrap();
             #[cfg(target_os = "linux")]
             assert!(rt.lock_pairings().is_err());
+            // Shutdown does not wait for a slow disk. The slot stays taken until
+            // the removal is saved.
+            rt.finish_saves().await;
             assert!(rt.slots_reserved(&disk, "next"));
             drop(resume);
-            rt.finish_saves().await;
+            rt.saves_done().await;
             assert!(!rt.slots_reserved(&disk, "next"));
         } else {
             drop(pair);
             drop(resume);
-            rt.finish_saves().await;
+            rt.saves_done().await;
         }
         assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
         assert!(rt.state.lock().await.paired_clients.is_empty());
