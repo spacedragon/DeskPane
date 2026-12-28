@@ -39,20 +39,21 @@ Configuration lives in [`deploy/cloudflare/cloudflare.config.ts`](../deploy/clou
 
 [`.github/workflows/deploy-web.yml`](../.github/workflows/deploy-web.yml) runs with minimal permissions (`permissions: {}` at workflow scope, `contents: read` on jobs) and never uses `pull_request_target`:
 
-1. **Pull requests** touching web client, shared protocol/i18n crates, brand assets, or deployment files run the `build-and-verify` job only: Rust clippy, Rust tests, JS unit tests, production packaging, Chrome browser tests, staging validation, and `npx cf deploy ../../dist/deskpane-web-site --dry-run`. Pull requests never receive deployment credentials.
-2. **Pushes to `main`** (including future merges such as WebRTC updates) run the same `build-and-verify` job first. Only after every check passes does the `deploy` job run inside the `deskpane-web-production` GitHub Environment (restricted to `main`), uploading the verified artifact and running `scripts/verify-web-deploy.sh` against `https://deskpane.app/`.
+1. **Pull requests** touching web client, shared protocol/i18n crates, brand assets, or deployment files run the `build-and-verify` job only: Rust clippy, Rust tests, JS unit tests, production packaging, Chrome browser tests, staging validation, and `npx cf workers versions create ../../dist/deskpane-web-site --dry-run`. Pull requests never receive deployment credentials.
+2. **Pushes to `main`** (including future merges such as WebRTC updates) run the same `build-and-verify` job first. Only after every check passes does the `deploy` job run inside the `deskpane-web-production` GitHub Environment (restricted to `main`). It uploads a new static-assets Worker version (`cf workers versions create`) and shifts 100% traffic to it (`cf workers deployments create`) without touching zone/domain bindings, then runs `scripts/verify-web-deploy.sh` against `https://deskpane.app/`.
 3. **Manual runs** (`workflow_dispatch`) can trigger a dry run on any branch or a production deploy from `main`.
 
 ### One-time GitHub Environment credential setup
 
-Configure these two secrets in the **`deskpane-web-production`** GitHub Environment (**Settings -> Environments -> deskpane-web-production**), never as repository-wide secrets:
+Cloudflare does not currently support native GitHub Actions OIDC / Workload Identity Federation for Workers API deployments. The tightest official credential supported by Cloudflare is a **single-Worker-scoped Account API token** stored strictly inside the `main`-only **`deskpane-web-production`** GitHub Environment (**Settings -> Environments -> deskpane-web-production**), never as a repository-wide secret:
 
-- `CLOUDFLARE_ACCOUNT_ID`: the Cloudflare Account ID that owns `deskpane.app`.
-- `CLOUDFLARE_API_TOKEN`: a dedicated **Account-owned API token** with least-privilege permissions:
-  - **Worker `deskpane-web` (single-resource scope)**: **Workers Scripts: Edit** (or **Workers Editor** scoped to `deskpane-web`)
-  - **Zone `deskpane.app` (single-zone scope)**: **Workers Routes: Write** (required so `cf deploy` can reconcile the `deskpane.app` custom domain)
+- `CLOUDFLARE_ACCOUNT_ID`: the Cloudflare Account ID that owns `deskpane.app` (already set in the environment).
+- `CLOUDFLARE_API_TOKEN`: a dedicated **Account-owned API token** with **only one single-resource permission**:
+  - **Worker `deskpane-web` (single-Worker resource scope)**: **Workers `Editor`**
 
-Never export or reuse a personal `cf auth login` OAuth credential in CI, and never grant account-wide Admin, DNS, or billing permissions to the deployment token.
+Because CI deploys via `cf workers versions create` + `cf workers deployments create` after the `deskpane.app` Custom Domain is already attached, the CI token needs **no zone permissions, no `Workers Routes: Write`, no DNS permissions, no `Workers Admin` (cannot create or delete Workers), and no access to any other Worker or Cloudflare product**.
+
+Never export or reuse a personal `cf auth login` OAuth credential in CI, and never grant account-wide Admin, zone/DNS, or billing permissions to the deployment token.
 
 ## Manual build, deploy, and verification
 
@@ -61,10 +62,21 @@ From the repository root, with `cf` authenticated locally (`cf auth whoami`) or 
 ```bash
 scripts/package-web.sh
 scripts/stage-web-cloudflare.sh
-(cd deploy/cloudflare && npm ci && npx cf deploy ../../dist/deskpane-web-site --dry-run)
-(cd deploy/cloudflare && npx cf deploy ../../dist/deskpane-web-site)
+(cd deploy/cloudflare && npm ci && npx cf workers versions create ../../dist/deskpane-web-site --dry-run)
+```
+
+For routine versioned deploys (requiring only single-Worker `Editor` permission):
+
+```bash
+(cd deploy/cloudflare && npx cf workers versions create ../../dist/deskpane-web-site)
+(cd deploy/cloudflare && npx cf workers deployments create \
+  --worker deskpane-web \
+  --strategy percentage \
+  --versions '[{"version_id":"<NEW_VERSION_ID>","percentage":100}]')
 scripts/verify-web-deploy.sh https://deskpane.app dist/deskpane-web-site/SHA256SUMS
 ```
+
+Only initial bootstrap or changes to `domains` / triggers in `cloudflare.config.ts` require `npx cf deploy ../../dist/deskpane-web-site` (which also requires zone `Workers Routes: Write`).
 
 `scripts/verify-web-deploy.sh` checks HTTP-to-HTTPS redirection, security headers, `Cache-Control` rules, `application/wasm` MIME type, SHA-256 checksums for every published file, and `404` responses for excluded paths.
 

@@ -53,6 +53,7 @@ concurrency:
 env:
   CARGO_INCREMENTAL: "0"
   CF_SEND_TELEMETRY: "false"
+  NO_COLOR: "1"
 
 jobs:
   build-and-verify:
@@ -122,7 +123,7 @@ jobs:
 
       - name: Validate Cloudflare deployment (dry run)
         working-directory: deploy/cloudflare
-        run: npx cf deploy ../../dist/deskpane-web-site --dry-run
+        run: npx cf workers versions create ../../dist/deskpane-web-site --dry-run
 
       - name: Upload verified static site
         if: >-
@@ -181,15 +182,28 @@ jobs:
             exit 1
           fi
 
-      - name: Deploy static assets with cf
+      - name: Upload and promote static assets version with cf
         working-directory: deploy/cloudflare
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: >-
-          npx cf deploy ../../dist/deskpane-web-site
-          --tag "${GITHUB_SHA::12}"
-          --message "Deploy ${GITHUB_SHA}"
+        run: |
+          set -euo pipefail
+          # Upload a new version without touching triggers/domains, then promote
+          # it to 100% traffic so CI only needs single-Worker Editor permission.
+          output="$(npx cf workers versions create ../../dist/deskpane-web-site \
+            --tag "${GITHUB_SHA::12}" \
+            --message "Deploy ${GITHUB_SHA}" 2>&1)"
+          printf '%s\n' "$output"
+          version_id="$(printf '%s\n' "$output" | python3 -c 'import re, sys; m = re.findall(r"Worker Version ID:\s*([0-9a-fA-F-]{36})", sys.stdin.read()); print(m[-1] if m else "")')"
+          if [ -z "$version_id" ]; then
+            echo "Failed to parse Worker Version ID from cf workers versions create output." >&2
+            exit 1
+          fi
+          npx cf workers deployments create \
+            --worker deskpane-web \
+            --strategy percentage \
+            --versions "[{\"version_id\":\"${version_id}\",\"percentage\":100}]"
 
       - name: Verify live deployment
         run: scripts/verify-web-deploy.sh https://deskpane.app dist/deskpane-web-site/SHA256SUMS
