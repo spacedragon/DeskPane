@@ -1496,7 +1496,10 @@ async fn background_directory(port: u16, relay: deskpane_iroh::RelayUrl) {
     let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
     let number = timeout(Duration::from_secs(10), async {
         loop {
-            if let Some(n) = f.rt.codes().number {
+            // The live number is published before the snapshot is saved
+            // and the disabled marker is removed.
+            let number = f.rt.codes().number;
+            if let Some(n) = number.filter(|_| !marker.try_exists().unwrap()) {
                 break n;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1504,7 +1507,6 @@ async fn background_directory(port: u16, relay: deskpane_iroh::RelayUrl) {
     })
     .await
     .unwrap();
-    assert!(!marker.exists());
     let client = crate::directory::client().unwrap();
     let lookup = format!("{base}/v1/numbers/{}", number.digits());
     let data = client
