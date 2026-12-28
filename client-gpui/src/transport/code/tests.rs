@@ -65,7 +65,7 @@ impl Host {
         state.paired_clients.iter().map(|c| (c.client_id.clone(), c.auth_token.clone())).collect()
     }
 
-    async fn free(&self) {
+    pub(crate) async fn free(&self) {
         timeout(Duration::from_secs(5), async {
             while self.rt.active_session_client_id.lock().await.is_some() {
                 sleep(Duration::from_millis(10)).await;
@@ -127,6 +127,18 @@ impl App {
     fn key(&self) -> Vec<u8> {
         std::fs::read(self.dir.path().join("client_iroh.key")).unwrap()
     }
+}
+
+/// Another app that enters a code.
+pub(crate) async fn enter(way: Way, code: &str) -> Result<Granted, Failure> {
+    App::new().enter(way, code).await
+}
+
+/// Another app that is paired with a long-term code, and its files.
+pub(crate) async fn pair(way: Way, code: &str) -> (PairedHostRecord, Desk, tempfile::TempDir) {
+    let app = App::new();
+    let granted = app.enter(way, code).await.unwrap();
+    (granted.record, Desk::new(app.codes.device.clone()), app.dir)
 }
 
 pub(crate) struct Desk {

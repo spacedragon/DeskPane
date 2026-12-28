@@ -20,6 +20,7 @@ use crate::model::virtual_display;
 use crate::model::viewport::{PointF, SizeF, effective_video_rect, normalized_video_point};
 use crate::sync::{EffectiveSyncMode, SyncModePolicy};
 use crate::ui::controller::{AppController, NoticeLevel};
+use crate::ui::visit_card::{self, Actions};
 use crate::ui::theme::{format_duration_hms, status_dot, tokens};
 
 #[cfg(test)]
@@ -242,6 +243,32 @@ fn system_shortcuts_row(keys: &'static str, switch: Switch) -> Div {
 }
 
 impl SessionWindowView {
+    const VISIT: Actions<Self> = Actions {
+        cancel: |view, cx| {
+            view.controller.update(cx, |ctrl, cx| {
+                // The message in its place offers to try again.
+                ctrl.push_session_toast(NoticeLevel::Info, tr::desktop_in_use_later());
+                ctrl.leave_guest(cx);
+            });
+        },
+        take_over: |view, cx| view.controller.update(cx, |ctrl, cx| ctrl.take_over(cx)),
+        end: |view, cx| {
+            view.controller.update(cx, |ctrl, cx| {
+                if let Some(id) = ctrl.session_host_id().map(str::to_owned) {
+                    ctrl.end_visit(&id, cx);
+                    ctrl.focus_main_window(cx);
+                }
+            });
+        },
+        reconnect: |view, cx| {
+            view.controller.update(cx, |ctrl, cx| {
+                if let Some(id) = ctrl.session_host_id().map(str::to_owned) {
+                    ctrl.reconnect_visit(&id, cx);
+                }
+            });
+        },
+    };
+
     pub fn new(
         controller: Entity<AppController>,
         window: &mut Window,
@@ -883,7 +910,7 @@ impl SessionWindowView {
                     )
                 },
             )
-            .when_some(host.map(|h| h.host_id.clone()), |bar, host_id| {
+            .when_some(ctrl.paired_session_host().map(|h| h.host_id.clone()), |bar, host_id| {
                 bar.child(
                     Button::new("sess-btn-file-transfer")
                         .accessibility_label(tr::file_transfer())
@@ -1285,25 +1312,27 @@ impl SessionWindowView {
             .flex_col()
             .gap(px(14.0))
             .when_some(ctrl.session_host(), |panel, host| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(0xA1A1AA))
+                                .child(tr::display()),
+                        )
+                        .child(preferences::displays(
+                            &self.controller,
+                            host,
+                            Surface::Session,
+                            cx,
+                        )),
+                )
+            })
+            .when_some(ctrl.paired_session_host(), |panel, host| {
                 panel
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(0xA1A1AA))
-                                    .child(tr::display()),
-                            )
-                            .child(preferences::displays(
-                                &self.controller,
-                                host,
-                                Surface::Session,
-                                cx,
-                            )),
-                    )
                     .child(
                         div()
                             .flex()
@@ -2109,7 +2138,7 @@ impl SessionWindowView {
                                 });
                             })),
                     ))
-                    .children(ctrl.session_host().and_then(|host| {
+                    .children(ctrl.paired_session_host().and_then(|host| {
                         preferences::gamepad_row(&self.controller, host, Surface::Session, cx)
                     }))
                     .child(
@@ -2354,7 +2383,8 @@ impl Render for SessionWindowView {
             .map(|h| h.host_name.clone())
             .unwrap_or_else(|| "Host".to_string());
         let connecting = (host_connecting && toast.is_none()).then(|| tr::connecting_name(&host_name));
-        let drop_hint = if ctrl.session_host().is_some() {
+        let panel = ctrl.session_panel();
+        let drop_hint = if ctrl.paired_session_host().is_some() {
             tr::ft_drop_hint(&host_name)
         } else {
             tr::ft_drop_no_host().to_owned()
@@ -2724,6 +2754,17 @@ impl Render for SessionWindowView {
                                         .children(super::chrome::RELEASE_KEYS.map(Kbd::label))
                                         .child(tr::release_hint(if cfg!(target_os = "macos") { " " } else { "" }, super::chrome::this_computer())),
                                 ),
+                        )
+                    })
+                    .when_some(panel, |canvas, panel| {
+                        canvas.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(visit_card::card(&panel, Self::VISIT, cx)),
                         )
                     })
                     // Local controls are occluding siblings of the input

@@ -200,9 +200,9 @@ message!(pair_host_first,
     "需先配对主机",
     "需要先配對主機");
 message!(network_video_needs_repair,
-    "This device uses the older TLS connection. Pair it again with automatic discovery or a connection code (Ticket) to use network video",
-    "当前设备为传统 TLS 连接，需通过自动发现或连接码（Ticket）重新配对以启用网络视频",
-    "目前的裝置使用傳統 TLS 連線，需要透過自動探索或連線碼（Ticket）重新配對才能使用網路視訊");
+    "This device uses the older TLS connection. Pair it again with automatic discovery or its short number to use network video",
+    "当前设备为传统 TLS 连接，需通过自动发现或短号重新配对以启用网络视频",
+    "目前的裝置使用傳統 TLS 連線，需要透過自動探索或短號重新配對才能使用網路視訊");
 message!(network_video_not_enabled,
     "This Host does not have network video enabled",
     "当前主机未启用网络视频串流",
@@ -472,21 +472,21 @@ message!(reselect_discovered,
     "请重新选择已发现的设备",
     "請重新選擇已探索到的裝置");
 message!(lan_only,
-    "This works only on the same LAN. Check the network, or use a connection code and a pairing code",
-    "仅支持同一局域网直连，请检查网络或改用连接码和配对码",
-    "僅支援同一區域網路內的直接連線，請檢查網路，或改用連線碼和配對碼");
+    "This works only on the same LAN. Check the network, or use the short number or a manual IP",
+    "仅支持同一局域网直连，请检查网络，或改用短号或手动 IP",
+    "僅支援同一區域網路內的直接連線，請檢查網路，或改用短號或手動 IP");
 message!(host_device_identity_changed,
     "The device identity of the Host does not match the saved pairing",
     "主机的设备身份与配对记录不符",
     "主機的裝置身分與配對記錄不符");
 message!(direct_pairing_unavailable,
-    "The other device does not support direct pairing or cannot be reached. Update the Host, or use a connection code and a pairing code",
-    "对方不支持直接配对或暂不可达，请更新主机或改用连接码和配对码",
-    "對方不支援直接配對或暫時無法連線，請更新主機，或改用連線碼和配對碼");
+    "The other device does not support direct pairing or cannot be reached. Update the Host, or use the short number or a manual IP",
+    "对方不支持直接配对或暂不可达，请更新主机，或改用短号或手动 IP",
+    "對方不支援直接配對或暫時無法連線，請更新主機，或改用短號或手動 IP");
 message!(lan_direct_unverifiable,
-    "Could not verify a direct LAN connection. Use a connection code and a pairing code",
-    "无法验证局域网直连，请改用连接码和配对码",
-    "無法驗證區域網路直接連線，請改用連線碼和配對碼");
+    "Could not verify a direct LAN connection. Use the short number or a manual IP",
+    "无法验证局域网直连，请改用短号或手动 IP",
+    "無法驗證區域網路直接連線，請改用短號或手動 IP");
 message!(host_identity_unverified,
     "Could not verify the device identity of the Host",
     "主机的设备身份验证失败",
@@ -877,9 +877,9 @@ message!(route_pending,
     "直连路径尚未就绪，申请未送审，请稍后重新发现设备",
     "直接連線尚未就緒，要求未送審，請稍後重新探索裝置");
 message!(route_invalid,
-    "Could not verify a direct LAN connection. The request was not sent. Use a connection code and a pairing code",
-    "无法验证局域网直连，申请未送审，请改用连接码和配对码",
-    "無法驗證區域網路直接連線，要求未送審，請改用連線碼和配對碼");
+    "Could not verify a direct LAN connection. The request was not sent. Use the short number or a manual IP",
+    "无法验证局域网直连，申请未送审，请改用短号或手动 IP",
+    "無法驗證區域網路直接連線，要求未送審，請改用短號或手動 IP");
 message!(route_changed,
     "The direct LAN connection changed during pairing. Start pairing again once the network is stable",
     "配对期间局域网直连发生变化，请在网络稳定后重新发起配对",
@@ -896,10 +896,6 @@ message!(approval_timeout,
     "Nobody approved the request in time. Try again and check it within 30 seconds in the Host window, or under “Review request” in the tray",
     "等待批准超时，请重新申请并在 30 秒内通过主机弹窗或托盘「查看申请」核对",
     "等待核准逾時，請重新提出要求，並在 30 秒內透過主機視窗或系統匣的「檢視要求」核對");
-message!(approval_unavailable,
-    "Windows cannot show the request now. Make sure that someone is signed in and the DeskPane tray is running",
-    "Windows 暂时无法审核，请确认已登录且 DeskPane 托盘正在运行",
-    "Windows 暫時無法審核，請確認已登入且 DeskPane 系統匣程式正在執行");
 message!(request_cancelled,
     "The request was cancelled. Start pairing again",
     "申请已取消，请重新发起配对",
@@ -1472,18 +1468,10 @@ message!(search_devices,
     "Search devices",
     "搜索设备",
     "搜尋裝置");
-message!(paste_ticket,
-    "Paste connection code or pairing info",
-    "粘贴连接码或配对信息",
-    "貼上連線碼或配對資訊");
 message!(address_hint,
     "e.g. 192.168.1.20 or 100.64.0.20",
     "例如 192.168.1.20 或 100.64.0.20",
     "例如 192.168.1.20 或 100.64.0.20");
-message!(pairing_code_hint,
-    "6-digit pairing code",
-    "6 位配对码（如 123456）",
-    "6 位配對碼（如 123456）");
 message!(fingerprint_hint,
     "Optional fingerprint (saved on pairing if blank)",
     "可选：SHA-256 证书指纹（留空则配对时固定）",
@@ -1492,10 +1480,6 @@ message!(control_started(name: Display),
     "“{name}” started controlling this computer",
     "「{name}」开始控制本机",
     "「{name}」開始控制本機");
-message!(choose_lan,
-    "Choose a Host on the local network",
-    "请选择局域网中的主机",
-    "請選擇區域網路中的主機");
 message!(invalid_ticket,
     "Invalid connection code. Copy it from the Host again",
     "无法识别连接码，请从主机重新复制",
@@ -1992,22 +1976,14 @@ message!(discover,
     "Discover",
     "自动发现",
     "自動探索");
-message!(connection_code,
-    "Connection code",
-    "连接码",
-    "連線碼");
 message!(manual_ip,
     "Manual IP",
     "手动 IP",
     "手動 IP");
-message!(discover_hint,
-    "Choose a device and compare both groups of digits on the Host. For a command-line Host or an unverified LAN connection, use a connection code and a pairing code.",
-    "点选设备后，请在主机上核对两组数字。若主机从命令行启动或无法验证局域网直连，请用连接码和配对码。",
-    "選擇裝置後，請在主機上核對兩組數字。若主機從命令列啟動或無法驗證區域網路直接連線，請用連線碼和配對碼。");
 message!(discovering,
-    "Looking for devices… Check local network access or use a connection code if none appear",
-    "正在自动发现局域网设备… 若未发现，请检查本地网络权限或使用连接码",
-    "自動探索中… 找不到區域網路裝置？請檢查本機網路權限或用連線碼");
+    "Looking for devices… Check local network access, or use the short number if none appear",
+    "正在自动发现局域网设备… 若未发现，请检查本地网络权限或使用短号",
+    "自動探索中… 找不到區域網路裝置？請檢查本機網路權限或使用短號");
 message!(host_address,
     "Host IP or address",
     "主机 IP / 地址",
@@ -2016,10 +1992,6 @@ message!(port,
     "Port",
     "端口",
     "連線埠");
-message!(one_time_code,
-    "6-digit one-time pairing code",
-    "6 位一次性配对码",
-    "6 位一次性配對碼");
 message!(optional_fingerprint,
     "TLS 1.3 certificate SHA-256 fingerprint (optional)",
     "TLS 1.3 证书 SHA-256 指纹（可选校验）",
@@ -2032,10 +2004,170 @@ message!(pairing,
     "Pairing…",
     "配对中…",
     "配對中…");
-message!(pair,
-    "Pair",
-    "开始配对",
-    "開始配對");
+message!(short_number,
+    "Short number",
+    "短号",
+    "短號");
+message!(one_code,
+    "Code",
+    "码",
+    "碼");
+message!(code_from_host,
+    "Create the code under “Remote access” on the Host.",
+    "在主机的“本机被控”页面生成码。",
+    "在主機的「本機受控」頁面產生碼。");
+message!(approval_hint,
+    "No code? Ask someone at the Host to approve. This pairs permanently.",
+    "没有码？让主机上的人批准，批准后长期配对。",
+    "沒有碼？請主機旁的人核准，核准後長期配對。");
+message!(request_approval,
+    "Request approval",
+    "请求批准",
+    "要求核准");
+message!(approval_choose,
+    "Choose a Host first",
+    "请先选择主机",
+    "請先選擇主機");
+message!(approval_other_network,
+    "The Host is not on the same local network, so it cannot approve",
+    "主机不在同一局域网内，无法请求批准",
+    "主機不在同一區域網路內，無法要求核准");
+message!(approval_unsupported,
+    "This Host cannot approve requests. Enter a code",
+    "此主机不支持批准，请输入码",
+    "此主機不支援核准，請輸入碼");
+message!(number_invalid,
+    "The short number is wrong. Check it",
+    "短号有误，请检查",
+    "短號有誤，請檢查");
+message!(number_unknown,
+    "This short number was not found. Check it on the Host",
+    "找不到此短号，请在主机上确认",
+    "找不到此短號，請在主機上確認");
+message!(number_is_code,
+    "This is the code. Enter it in the next field",
+    "这是码，请填在下一栏",
+    "這是碼，請填在下一欄");
+message!(code_wrong,
+    "The code is wrong, expired or revoked. Check it on the Host or create a new one",
+    "码不正确、已过期或已撤销，请在主机上确认或重新生成",
+    "碼不正確、已過期或已撤銷，請在主機上確認或重新產生");
+message!(code_used,
+    "This code has been used. Create a new one on the Host",
+    "此码已被使用，请在主机上重新生成",
+    "此碼已被使用，請在主機上重新產生");
+message!(code_used_retry,
+    "This code has been used. If you used it for the last connection, choose “Retry last connection”",
+    "此码已被使用。如果是上次连接用的码，请选择“重试上次连接”",
+    "此碼已被使用。如果是上次連線用的碼，請選擇「重試上次連線」");
+message!(code_for_old_clients,
+    "This code is for older clients. Create a new one on the Host",
+    "这是给旧版客户端用的码，请在主机上重新生成",
+    "這是給舊版用戶端用的碼，請在主機上重新產生");
+message!(host_busy,
+    "The Host is busy. Try again later",
+    "主机正忙，请稍后重试",
+    "主機忙碌中，請稍後重試");
+message!(host_silent,
+    "The Host does not answer. Check that it is on, online and has “Remote access” turned on",
+    "主机没有响应，请确认它已开机、联网并开启“本机被控”",
+    "主機沒有回應，請確認它已開機、連線並開啟「本機受控」");
+message!(address_silent,
+    "Cannot connect to this address. Check the address, port and firewall",
+    "无法连接此地址，请检查地址、端口和防火墙",
+    "無法連線到此位址，請檢查位址、連線埠和防火牆");
+message!(directory_silent,
+    "Short numbers cannot be looked up now. On the same local network, use discovery or a manual IP with the same code",
+    "暂时无法查询短号。在同一局域网内可用自动发现或手动 IP，码不变",
+    "暫時無法查詢短號。在同一區域網路內可用自動探索或手動 IP，碼不變");
+message!(only_tcp,
+    "This network allows only TCP, so no picture can be shown. Use the short number, or allow UDP 39450. The code is still valid",
+    "此网络只允许 TCP 连接，无法显示画面。请改用短号，或允许 UDP 39450。此码仍有效",
+    "此網路只允許 TCP 連線，無法顯示畫面。請改用短號，或允許 UDP 39450。此碼仍有效");
+message!(host_outdated,
+    "This Host is older. Update it first, or enter the 6-digit code that it shows",
+    "此主机版本较旧，请先更新主机，或输入主机上显示的 6 位数字码",
+    "此主機版本較舊，請先更新主機，或輸入主機上顯示的 6 位數字碼");
+message!(host_outdated_nearby,
+    "This Host is older. Update it first, or use “Request approval”",
+    "此主机版本较旧，请先更新主机，或使用“请求批准”",
+    "此主機版本較舊，請先更新主機，或使用「要求核准」");
+message!(last_connection_unfinished,
+    "The last connection did not finish",
+    "上次连接未完成",
+    "上次連線未完成");
+message!(retry_last_connection,
+    "Retry last connection",
+    "重试上次连接",
+    "重試上次連線");
+message!(retry_code_wrong,
+    "Enter the code you used last time, or connect again with a new code",
+    "请输入上次使用的码，或用新码重新连接",
+    "請輸入上次使用的碼，或用新碼重新連線");
+message!(retry_code_needed,
+    "Enter the code you used last time",
+    "请输入上次使用的码",
+    "請輸入上次使用的碼");
+message!(retry_unknown,
+    "The last connection can no longer be restored. Enter the short number and code again",
+    "上次连接已无法恢复，请重新输入短号和码",
+    "上次連線已無法恢復，請重新輸入短號和碼");
+message!(connected_and_saved,
+    "Connected. This Host is saved in “My devices”",
+    "已连接，此主机已保存到“我的设备”",
+    "已連線，此主機已儲存到「我的裝置」");
+message!(visit_not_saved,
+    "Temporary connection. This Host is not saved. You need a new code after being disconnected for more than 5 minutes",
+    "临时连接，不会保存此主机。断开超过 5 分钟后需要新的码",
+    "臨時連線，不會儲存此主機。中斷超過 5 分鐘後需要新的碼");
+message!(visit_tag,
+    "Temporary",
+    "临时",
+    "臨時");
+message!(end_visit,
+    "End visit",
+    "结束访问",
+    "結束存取");
+message!(take_over,
+    "Take over",
+    "接管",
+    "接管");
+message!(desktop_taken_over,
+    "A paired device took over this Host.",
+    "已配对设备接管了此主机。",
+    "已配對裝置接管了此主機。");
+message!(desktop_in_use_later,
+    "Another device is using this Host. Try again later",
+    "其他设备正在使用此主机，请稍后重试",
+    "其他裝置正在使用此主機，請稍後重試");
+message!(visit_time_over,
+    "The time to reconnect is over. Ask the Host for a new code",
+    "重新连接的时间已过，请向主机要一个新的码",
+    "重新連線的時間已過，請向主機索取新的碼");
+message!(disconnected_from(name: Display),
+    "Disconnected from “{name}”",
+    "已断开“{name}”",
+    "已中斷「{name}」");
+message!(visit_time_left(time: Display),
+    "You can reconnect within {time}. After that you need a new code.",
+    "可在 {time} 内重新连接，之后需要新的码。",
+    "可在 {time} 內重新連線，之後需要新的碼。");
+message!(visit_time_left_after(time: Display),
+    "When that device leaves, you can reconnect within {time}. After that you need a new code.",
+    "对方离开后，可在 {time} 内重新连接，之后需要新的码。",
+    "對方離開後，可在 {time} 內重新連線，之後需要新的碼。");
+message!(desktop_in_use_time(time: Display),
+    "Another device is using this Host. You can try again within {time}",
+    "其他设备正在使用此主机。{time} 内可以再试",
+    "其他裝置正在使用此主機。{time} 內可以再試");
+message!(guest_has_desktop(name: Display),
+    "The temporary visitor “{name}” is using this Host.",
+    "临时访客“{name}”正在使用此主机。",
+    "臨時訪客「{name}」正在使用此主機。");
+message!(take_over_effect,
+    "Taking over disconnects them.",
+    "接管后，对方会断开。",
+    "接管後，對方會中斷。");
 message!(confirm_unpair(host_name: Display),
     "Unpair {host_name}?",
     "取消配对 {host_name}？",

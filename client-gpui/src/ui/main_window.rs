@@ -2,8 +2,8 @@ mod app_settings;
 mod pairing;
 mod presence;
 mod unpair;
+mod visit;
 
-use pairing::pasted_pairing;
 use unpair::UnpairDialog;
 
 use deskpane_i18n as tr;
@@ -51,13 +51,6 @@ enum OpenPopover {
     Notifications,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PairMethod {
-    Lan,
-    Ticket,
-    Manual,
-}
-
 pub struct MainWindowView {
     controller: Entity<AppController>,
     local_host: Entity<LocalHostPanel>,
@@ -67,18 +60,10 @@ pub struct MainWindowView {
     search_input: Entity<InputState>,
     search_query: String,
 
-    // Pairing modal
-    pair_modal_open: bool,
-    pair_method: PairMethod,
-    pair_ticket_input: Entity<InputState>,
+    pairing: pairing::Pairing,
     lan_hosts: std::collections::BTreeMap<deskpane_iroh::EndpointId, deskpane_iroh::LanHost>,
-    lan_selection: Option<deskpane_iroh::EndpointId>,
     lan_error: Option<String>,
     presence: presence::Presence,
-    pair_addr_input: Entity<InputState>,
-    pair_port_input: Entity<InputState>,
-    pair_code_input: Entity<InputState>,
-    pair_fp_input: Entity<InputState>,
 
     // Unpair confirmation modal (spec §13 secondary confirmation)
     unpair: Option<UnpairDialog>,
@@ -100,7 +85,7 @@ enum DeviceAction {
 fn device_actions<V: 'static>(
     window: &mut Window,
     cx: &mut Context<V>,
-    activate: fn(&mut V, DeviceAction, &mut Context<V>),
+    activate: fn(&mut V, DeviceAction, &mut Window, &mut Context<V>),
 ) -> Div {
     let mut button = |id: &'static str,
                       label: &'static str,
@@ -138,7 +123,7 @@ fn device_actions<V: 'static>(
                             .text_color(rgb(tokens::PRIMARY))
                     })
                     .active(|s| s.bg(rgb(tokens::PRIMARY_SOFT_BORDER)))
-                    .on_click(cx.listener(move |view, _, _, cx| activate(view, action, cx)))
+                    .on_click(cx.listener(move |view, _, window, cx| activate(view, action, window, cx)))
             })
             .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
             .when(action == Some(DeviceAction::Watch), |b| {
@@ -298,20 +283,7 @@ impl MainWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::search_devices()));
-        let pair_ticket_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(tr::paste_ticket()));
-        let pair_addr_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder(tr::address_hint()));
-        let pair_port_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("39450")
-                .default_value("39450")
-        });
-        let pair_code_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(tr::pairing_code_hint()));
-        let pair_fp_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr::fingerprint_hint())
-        });
+        let pairing = pairing::Pairing::new(&controller, window, cx);
 
         let (audio_volume_slider, ctrl_obs, vol_sub) =
             preferences::bind_volume(&controller, Surface::Settings, window, cx);
@@ -385,17 +357,10 @@ impl MainWindowView {
             popover: OpenPopover::None,
             search_input,
             search_query: String::new(),
-            pair_modal_open: false,
-            pair_method: PairMethod::Lan,
-            pair_ticket_input,
+            pairing,
             lan_hosts: Default::default(),
-            lan_selection: None,
             lan_error: None,
             presence: presence::Presence::start(window, cx),
-            pair_addr_input,
-            pair_port_input,
-            pair_code_input,
-            pair_fp_input,
             unpair: None,
             audio_volume_slider,
             _subscriptions: vec![
@@ -410,7 +375,7 @@ impl MainWindowView {
         cx.notify();
     }
 
-    fn activate_device_action(&mut self, action: DeviceAction, cx: &mut Context<Self>) {
+    fn activate_device_action(&mut self, action: DeviceAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             DeviceAction::Terminal => {
                 let id = self.controller.read(cx).selected_host_id.clone();
@@ -418,7 +383,7 @@ impl MainWindowView {
                     self.controller
                         .update(cx, |ctrl, cx| ctrl.open_terminal_window(Some(id), cx));
                 } else {
-                    self.open_pair_modal(cx);
+                    self.open_pair_modal(window, cx);
                 }
             }
             DeviceAction::Files => {
@@ -427,7 +392,7 @@ impl MainWindowView {
                     self.controller
                         .update(cx, |ctrl, cx| ctrl.open_file_transfer_window(Some(id), cx));
                 } else {
-                    self.open_pair_modal(cx);
+                    self.open_pair_modal(window, cx);
                 }
             }
             DeviceAction::Settings => {
@@ -448,79 +413,6 @@ impl MainWindowView {
             target
         };
         cx.notify();
-    }
-
-    fn open_pair_modal(&mut self, cx: &mut Context<Self>) {
-        if self.unpair.is_some() {
-            return;
-        }
-        self.popover = OpenPopover::None;
-        self.pair_method = PairMethod::Lan;
-        self.pair_modal_open = true;
-        self.lan_selection = None;
-        self.controller.update(cx, |ctrl, _| {
-            ctrl.pairing_status = None;
-        });
-        cx.notify();
-    }
-
-    fn submit_pairing(&mut self, cx: &mut Context<Self>) {
-        let mut code = self
-            .pair_code_input
-            .read(cx)
-            .value()
-            .trim()
-            .replace([' ', '-'], "");
-        let target = match self.pair_method {
-            PairMethod::Lan => self
-                .lan_selection
-                .and_then(|id| {
-                    self.lan_hosts
-                        .get(&id)
-                        .filter(|host| host.nearby)
-                        .map(|host| (format!("iroh:{}", host.ticket), 0, Some(id.to_string())))
-                })
-                .ok_or(tr::choose_lan()),
-            PairMethod::Ticket => {
-                let raw = self.pair_ticket_input.read(cx).value().trim().to_string();
-                if let Some(info) = pasted_pairing(&raw) {
-                    code = info.code;
-                    Ok((info.address, info.port, Some(info.pin)))
-                } else {
-                    deskpane_iroh::parse_ticket(&raw)
-                        .map(|peer| (format!("iroh:{raw}"), 0, Some(peer.id.to_string())))
-                        .map_err(|_| tr::invalid_ticket())
-                }
-            }
-            PairMethod::Manual => {
-                let addr = self.pair_addr_input.read(cx).value().trim().to_string();
-                let port = self.pair_port_input.read(cx).value().trim().parse::<u16>();
-                let fp = self.pair_fp_input.read(cx).value().trim().to_string();
-                match port {
-                    Ok(port)
-                        if port > 0
-                            && !addr.is_empty()
-                            && !addr.starts_with(deskpane_iroh::PREFIX) =>
-                    {
-                        Ok((addr, port, (!fp.is_empty()).then_some(fp)))
-                    }
-                    _ => Err(tr::invalid_address()),
-                }
-            }
-        };
-        self.controller.update(cx, |ctrl, cx| {
-            match target {
-                Err(e) => ctrl.pairing_status = Some(Err(e.into())),
-                Ok((addr, port, fp)) if self.pair_method == PairMethod::Lan => {
-                    ctrl.start_pairing(addr, port, None, fp)
-                }
-                Ok(_) if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) => {
-                    ctrl.pairing_status = Some(Err(tr::enter_six_digits().into()));
-                }
-                Ok((addr, port, fp)) => ctrl.start_pairing(addr, port, Some(code), fp),
-            }
-            cx.notify();
-        });
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -597,8 +489,8 @@ impl MainWindowView {
                             .ghost()
                             .xsmall()
                             .tooltip(tr::pair_new_device())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_pair_modal(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_pair_modal(window, cx);
                             })),
                     ),
             )
@@ -631,6 +523,9 @@ impl MainWindowView {
                             Self::select_device,
                         )
                     }))
+                    .children(ctrl.visits().map(|host| {
+                        self.visit_row(host, selected_id == Some(host.host_id.as_str()), cx)
+                    }))
                     .children(self.render_nearby(&query, cx)),
             )
             .children(self.render_local_group(cx))
@@ -662,8 +557,8 @@ impl MainWindowView {
                         .cursor_pointer()
                         .text_color(rgb(tokens::FG))
                         .hover(|h| h.bg(rgb(tokens::LIST_ACTIVE)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_pair_modal(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_pair_modal(window, cx);
                         }))
                         .child(
                             Icon::new(LucideIcon::Link)
@@ -996,7 +891,7 @@ impl MainWindowView {
                                                     .cursor_pointer()
                                                     .shadow_md()
                                                     .hover(|h| h.bg(rgb(0xF4F4F5)))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                         let has_host = this
                                                             .controller
                                                             .read(cx)
@@ -1011,7 +906,7 @@ impl MainWindowView {
                                                                 );
                                                                 cx.notify();
                                                             });
-                                                            this.open_pair_modal(cx);
+                                                            this.open_pair_modal(window, cx);
                                                             return;
                                                         }
                                                         this.controller.update(cx, |ctrl, cx| {
@@ -2269,212 +2164,6 @@ impl MainWindowView {
         }
     }
 
-    fn render_pair_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.pair_modal_open {
-            return None;
-        }
-        let ctrl = self.controller.read(cx);
-        let in_progress = ctrl.pairing_in_progress;
-        let status = ctrl.pairing_status.clone();
-        let has_info = self.pair_method == PairMethod::Ticket
-            && pasted_pairing(&self.pair_ticket_input.read(cx).value()).is_some();
-
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(rgba(0x00000066))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(440.0))
-                        .p(px(24.0))
-                        .rounded(px(12.0))
-                        .bg(rgb(tokens::BG))
-                        .border_1()
-                        .border_color(rgb(tokens::BORDER))
-                        .shadow_xl()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(16.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(tr::pair_host()),
-                                )
-                                .child(
-                                    Button::new("btn-close-pair")
-                                        .icon(Icon::new(LucideIcon::X).size(px(16.0)))
-                                        .ghost()
-                                        .xsmall()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.controller.update(cx, |ctrl, _| ctrl.cancel_pairing());
-                                            this.pair_modal_open = false;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(div().flex().gap(px(8.0)).children([
-                            (PairMethod::Lan, tr::discover()),
-                            (PairMethod::Ticket, tr::connection_code()),
-                            (PairMethod::Manual, tr::manual_ip()),
-                        ].into_iter().map(|(method, label)| {
-                            Button::new(label).label(label).small().disabled(in_progress)
-                                .when(method == self.pair_method, |b| b.primary())
-                                .when(method != self.pair_method, |b| b.outline())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pair_method = method;
-                                    this.controller.update(cx, |ctrl, _| ctrl.pairing_status = None);
-                                    cx.notify();
-                                }))
-                        })))
-                        .when(self.pair_method == PairMethod::Lan, |modal| {
-                            modal.child(div().id("lan-hosts").flex().flex_col().gap(px(6.0))
-                                .max_h(px(135.0)).overflow_y_scroll()
-                                .text_size(px(12.0)).text_color(rgb(tokens::MUTED_FG))
-                                .child(tr::discover_hint())
-                                .when(!self.lan_hosts.values().any(|h| h.nearby), |list| {
-                                    list.child(self.lan_error.clone().unwrap_or_else(||
-                                        tr::discovering().into()))
-                                })
-                                .children(self.lan_hosts.iter().filter(|(_, h)| h.nearby).map(|(&id, host)| {
-                                    let key = id.to_string();
-                                    let label = format!("{}…{} · {}", &key[..10], &key[58..], host.name);
-                                    Button::new(SharedString::from(id.to_string())).label(label).small()
-                                        .disabled(in_progress)
-                                        .when(self.lan_selection == Some(id), |b| b.primary())
-                                        .when(self.lan_selection != Some(id), |b| b.outline())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.lan_selection = Some(id);
-                                            this.submit_pairing(cx);
-                                            cx.notify();
-                                        }))
-                                })))
-                        })
-                        .when(self.pair_method == PairMethod::Ticket, |modal| {
-                            modal.child(Input::new(&self.pair_ticket_input).small())
-                        })
-                        .when(self.pair_method == PairMethod::Manual, |modal| {
-                            modal.child(
-                            div()
-                                .flex()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .text_color(rgb(tokens::MUTED_FG))
-                                                .child(tr::host_address()),
-                                        )
-                                        .child(Input::new(&self.pair_addr_input).small()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(96.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .text_color(rgb(tokens::MUTED_FG))
-                                                .child(tr::port()),
-                                        )
-                                        .child(Input::new(&self.pair_port_input).small()),
-                                ),
-                        )
-                        })
-                        .when(self.pair_method != PairMethod::Lan && !has_info, |modal| modal.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(tokens::MUTED_FG))
-                                        .child(tr::one_time_code()),
-                                )
-                                .child(Input::new(&self.pair_code_input).small()),
-                        ))
-                        .when(self.pair_method == PairMethod::Manual, |modal| {
-                            modal.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(tokens::MUTED_FG))
-                                        .child(tr::optional_fingerprint()),
-                                )
-                                .child(Input::new(&self.pair_fp_input).small()),
-                        )
-                        })
-                        .when_some(status, |modal, res| {
-                            let (bg, fg, text) = match res {
-                                Ok(ok) => (tokens::SUCCESS_TAG_BG, tokens::SUCCESS_TAG_FG, ok),
-                                Err(err) => (0xFEF2F2, tokens::DANGER_FG, err),
-                            };
-                            modal.child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(bg))
-                                    .text_color(rgb(fg))
-                                    .text_size(px(12.0))
-                                    .child(text),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .pt(px(4.0))
-                                .child(
-                                    Button::new("btn-cancel-pair")
-                                        .label(if in_progress { tr::cancel_request() } else { tr::close() })
-                                        .outline()
-                                        .small()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.controller.update(cx, |ctrl, _| ctrl.cancel_pairing());
-                                            this.pair_modal_open = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .when(self.pair_method != PairMethod::Lan, |buttons| buttons.child(
-                                    Button::new("btn-submit-pair")
-                                        .label(if in_progress { tr::pairing() } else { tr::pair() })
-                                        .primary()
-                                        .small()
-                                        .disabled(in_progress)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_pairing(cx);
-                                        })),
-                                )),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
-
     fn select_device(&mut self, host_id: String, cx: &mut Context<Self>) {
         self.nav = SidebarNav::DeviceDetail;
         self.popover = OpenPopover::None;
@@ -2486,7 +2175,7 @@ impl MainWindowView {
     }
 
     fn request_unpair(&mut self, host_id: String, cx: &mut Context<Self>) {
-        if self.pair_modal_open || self.unpair.is_some() {
+        if self.pairing.open || self.unpair.is_some() {
             return;
         }
         self.popover = OpenPopover::None;
@@ -2526,6 +2215,7 @@ impl Render for MainWindowView {
         let content: AnyElement = match self.nav {
             SidebarNav::LocalHost => div().flex_1().min_w_0().h_full()
                 .child(self.local_host.clone()).into_any_element(),
+            _ if self.visit_selected(cx) => self.render_visit(cx).unwrap_or_else(div).into_any_element(),
             SidebarNav::DeviceDetail => self.render_device_detail(window, cx).into_any_element(),
             SidebarNav::CaptureCard => self.render_capture_and_audio_view(cx).into_any_element(),
             SidebarNav::DeviceSettings => self.render_settings_view(cx).into_any_element(),
@@ -2573,6 +2263,7 @@ impl Render for MainWindowView {
             .child(content)
             .children(self.render_popovers(cx))
             .children(self.render_pair_modal(cx))
+            .children(self.render_guest_question(cx))
             .children(self.render_unpair_confirm_modal(cx))
     }
 }

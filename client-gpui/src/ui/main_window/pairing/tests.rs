@@ -1,0 +1,276 @@
+//! The real main window with its keyboard. Nothing leaves this process.
+use std::{prelude::v1::test, sync::Arc};
+
+use super::*;
+use crate::platform::local_host::{LocalHostControl, tests::without_host};
+use deskpane_iroh::{EndpointAddr, EndpointTicket, LanHost, SecretKey};
+use gpui_kit::{TestAppContext, VisualTestContext};
+
+type View = Entity<MainWindowView>;
+
+const NUMBER: &str = "482 913 053";
+const CODE: &str = "K7Q-2MX";
+
+fn dialog(control: Arc<LocalHostControl>, run: impl FnOnce(View, &mut VisualTestContext)) {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.update(|cx| cx.new(|cx| AppController::new(Some("test".into()), None, cx)));
+    let local = app.new(|cx| LocalHostPanel::new(control, cx));
+    let (view, cx) =
+        app.add_window_view(|window, cx| MainWindowView::new(ctrl, local, window, cx));
+    cx.update(|window, cx| view.update(cx, |view, cx| view.open_pair_modal(window, cx)));
+    draw(cx);
+    run(view, cx);
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+fn tab(view: &View, method: Method, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.pairing_method(method, window, cx));
+    });
+    draw(cx);
+}
+
+/// Replaces the text of a field, as typing or pasting does.
+fn enter(view: &View, field: Field, text: &str, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let input = match field {
+                Field::Number => &view.pairing.number,
+                Field::Address => &view.pairing.address,
+                _ => &view.pairing.code,
+            };
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            view.focus_field(field, window, cx);
+        })
+    });
+    draw(cx);
+    if !text.is_empty() {
+        cx.simulate_input(text);
+    }
+    draw(cx);
+}
+
+fn problem(view: &View, cx: &mut VisualTestContext) -> Option<Problem> {
+    view.read_with(cx, |view, cx| view.pairing_problem(cx))
+}
+
+fn text(view: &View, field: Field, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |view, cx| {
+        let form = &view.pairing;
+        view.typed(if field == Field::Number { &form.number } else { &form.code }, cx)
+    })
+}
+
+fn busy(view: &View, cx: &mut VisualTestContext) -> bool {
+    view.read_with(cx, |view, cx| view.controller.read(cx).pairing_in_progress)
+}
+
+fn stop(view: &View, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| view.controller.update(cx, |ctrl, _| ctrl.cancel_pairing()));
+}
+
+fn at(field: Field, text: &str) -> Option<Problem> {
+    Some((field, text.into()))
+}
+
+#[test]
+fn the_code_stays_when_the_tab_changes_and_enter_submits() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            enter(&view, Field::Code, CODE, cx);
+            for method in [Method::Number, Method::Address, Method::Nearby] {
+                tab(&view, method, cx);
+                assert_eq!(text(&view, Field::Code, cx), CODE);
+            }
+            // Nobody was chosen.
+            enter(&view, Field::Code, CODE, cx);
+            cx.simulate_keystrokes("enter");
+            assert_eq!(problem(&view, cx), at(Field::Nearby, tr::approval_choose()));
+
+            tab(&view, Method::Number, cx);
+            for (number, expected) in [
+                ("482 913 054", tr::number_invalid()),
+                ("", tr::number_invalid()),
+                ("K7Q-2MX", tr::number_is_code()),
+            ] {
+                enter(&view, Field::Number, number, cx);
+                cx.simulate_keystrokes("enter");
+                assert_eq!(problem(&view, cx), at(Field::Number, expected), "{number}");
+            }
+            // The message goes as soon as the field changes.
+            enter(&view, Field::Number, NUMBER, cx);
+            assert_eq!(problem(&view, cx), None);
+            assert!(!busy(&view, cx));
+            cx.simulate_keystrokes("enter");
+            assert!(busy(&view, cx));
+            stop(&view, cx);
+
+            for (code, expected) in [
+                ("482 913", tr::code_for_old_clients()),
+                ("K7Q-2M", tr::code_wrong()),
+            ] {
+                enter(&view, Field::Code, code, cx);
+                cx.simulate_keystrokes("enter");
+                assert_eq!(problem(&view, cx), at(Field::Code, expected), "{code}");
+                assert!(!busy(&view, cx));
+            }
+            // An empty code only moves on to its field.
+            enter(&view, Field::Code, "", cx);
+            enter(&view, Field::Number, NUMBER, cx);
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input(CODE);
+            draw(cx);
+            assert_eq!(text(&view, Field::Code, cx), CODE);
+            assert!(!busy(&view, cx));
+
+            cx.simulate_keystrokes("escape");
+            view.read_with(cx, |view, _| assert!(!view.pairing.open));
+            assert_eq!(text(&view, Field::Code, cx), "");
+        });
+    });
+}
+
+#[test]
+fn pasting_number_and_code_fills_both_fields() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            for (field, pasted) in [
+                (Field::Code, "482 913 053 K7Q-2MX"),
+                (Field::Number, "https://deskpane.app/#id=482913053&key=K7Q2MX"),
+            ] {
+                enter(&view, Field::Number, "", cx);
+                enter(&view, field, pasted, cx);
+                assert_eq!(text(&view, Field::Number, cx), NUMBER);
+                assert_eq!(text(&view, Field::Code, cx), CODE);
+                view.read_with(cx, |view, _| assert_eq!(view.pairing.method, Method::Number));
+                assert!(!busy(&view, cx), "nothing connects by itself");
+            }
+        });
+    });
+}
+
+#[test]
+fn old_codes_and_approval_use_only_the_old_way() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            let form = |view: &View, approval, code: &str, cx: &mut VisualTestContext| {
+                view.read_with(cx, |view, cx| view.pairing_form(approval, code, cx))
+            };
+            tab(&view, Method::Address, cx);
+            enter(&view, Field::Address, "192.0.2.20", cx);
+            assert!(matches!(
+                form(&view, false, "482 913", cx),
+                Ok(Submission::Old { port: 39450, code: Some(code), pin: None, .. }) if code == "482913"
+            ));
+            assert!(matches!(
+                form(&view, false, CODE, cx),
+                Ok(Submission::Code(Plan::New(Way::Address { port: 39450, .. })))
+            ));
+
+            let id = SecretKey::generate().public();
+            let addr = EndpointAddr::new(id).with_ip_addr("192.0.2.20:39450".parse().unwrap());
+            let ticket = EndpointTicket::new(addr).to_string();
+            tab(&view, Method::Number, cx);
+            let info = format!("123456 192.0.2.20:39450 {ticket} SHA256 {}", "ab".repeat(32));
+            enter(&view, Field::Number, &info, cx);
+            assert_eq!(text(&view, Field::Code, cx), "123456");
+            let key = id.to_string();
+            assert!(matches!(
+                form(&view, false, "123456", cx),
+                Ok(Submission::Old { port: 0, code: Some(_), pin: Some(pin), .. }) if pin == key
+            ));
+            enter(&view, Field::Number, &ticket, cx);
+            let refused = form(&view, false, CODE, cx).err();
+            assert_eq!(refused, at(Field::Code, tr::enter_six_digits()));
+
+            tab(&view, Method::Nearby, cx);
+            view.update(cx, |view, _| {
+                let host = LanHost { name: "Office".into(), ticket, nearby: true };
+                view.lan_hosts.insert(id, host);
+                view.pairing.nearby = Some(id);
+            });
+            draw(cx);
+            assert!(matches!(
+                form(&view, true, "", cx),
+                Ok(Submission::Old { port: 0, code: None, pin: Some(pin), .. }) if pin == key
+            ));
+            // Even six digits take the new way here, which never sends them.
+            for code in [CODE, "482913"] {
+                let result = form(&view, false, code, cx);
+                assert!(matches!(result, Ok(Submission::Code(Plan::New(Way::Nearby(_))))));
+            }
+        });
+    });
+}
+
+#[test]
+fn an_unfinished_connection_can_be_repeated_with_its_code() {
+    without_host(|control| {
+        let id = SecretKey::generate().public();
+        let addr = EndpointAddr::new(id).with_ip_addr("127.0.0.1:1".parse().unwrap());
+        let address = format!("{}{}", deskpane_iroh::PREFIX, EndpointTicket::new(addr));
+        let path = crate::platform::profile_dir().join("client_pending.json");
+        let store = crate::model::pending::PendingStore::new(path);
+        store.add(crate::model::pending::Pending::new([7; 16], address)).unwrap();
+        dialog(control, |view, cx| {
+            let lost = view.read_with(cx, |view, cx| {
+                let [lost] = view.controller.read(cx).unfinished() else { panic!() };
+                lost.clone()
+            });
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.retry_pairing(lost, window, cx));
+            });
+            draw(cx);
+            // It waits for the code, which nobody saved.
+            assert!(!busy(&view, cx));
+            cx.simulate_keystrokes("enter");
+            assert_eq!(problem(&view, cx), at(Field::Code, tr::retry_code_needed()));
+            enter(&view, Field::Code, "482913", cx);
+            cx.simulate_keystrokes("enter");
+            assert_eq!(problem(&view, cx), at(Field::Code, tr::retry_code_wrong()));
+            enter(&view, Field::Code, CODE, cx);
+            cx.simulate_keystrokes("enter");
+            assert!(busy(&view, cx));
+            stop(&view, cx);
+            // The normal form always begins a new attempt.
+            tab(&view, Method::Address, cx);
+            enter(&view, Field::Address, "192.0.2.20", cx);
+            view.read_with(cx, |view, cx| {
+                let result = view.pairing_form(false, CODE, cx);
+                assert!(matches!(result, Ok(Submission::Code(Plan::New(_)))));
+            });
+        });
+        assert_eq!(store.list().len(), 1);
+    });
+}
+
+#[test]
+fn every_failure_is_shown_next_to_its_field() {
+    use Field::*;
+    let cases = [
+        (Failure::NumberUnknown, Number, tr::number_unknown()),
+        (Failure::DirectoryUnavailable, Number, tr::directory_silent()),
+        (Failure::NoAnswer, General, tr::host_silent()),
+        (Failure::AddressUnreachable, Address, tr::address_silent()),
+        (Failure::OnlyTcp, Address, tr::only_tcp()),
+        (Failure::WrongCode, Code, tr::code_wrong()),
+        (Failure::WrongRetryCode, Code, tr::retry_code_wrong()),
+        (Failure::CodeUsed, Code, tr::code_used()),
+        (Failure::Busy, General, tr::host_busy()),
+        (Failure::RetryUnknown, General, tr::retry_unknown()),
+        (Failure::OldHost, Code, tr::host_outdated()),
+        (Failure::OldCode, Code, tr::code_for_old_clients()),
+    ];
+    for (failure, field, text) in cases {
+        assert_eq!(explain(&failure, Method::Number, false), (field, text.into()));
+    }
+    let used = explain(&Failure::CodeUsed, Method::Number, true);
+    assert_eq!(used, (Code, tr::code_used_retry().into()));
+    let old = explain(&Failure::OldHost, Method::Nearby, false);
+    assert_eq!(old, (Code, tr::host_outdated_nearby().into()));
+}

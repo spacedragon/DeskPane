@@ -500,6 +500,11 @@ impl SessionLifecycle {
         self.automatic_attempts = if explicit { 0 } else { self.automatic_attempts.saturating_add(1) };
     }
 
+    /// False for an automatic reconnect.
+    pub(crate) fn asked_by_user(&self) -> bool {
+        self.automatic_attempts == 0
+    }
+
     pub(crate) fn retry_delay(&self) -> Option<u64> {
         Self::RETRY_SECONDS.get(self.automatic_attempts).copied()
     }

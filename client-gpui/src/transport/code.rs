@@ -55,6 +55,12 @@ pub struct Unconfirmed {
     pub key: Option<SecretKey>,
 }
 
+impl Unconfirmed {
+    pub fn host(&self) -> Option<EndpointId> {
+        Some(parse_ticket(self.address.strip_prefix(PREFIX)?).ok()?.id)
+    }
+}
+
 impl From<Pending> for Unconfirmed {
     fn from(entry: Pending) -> Self {
         Self {

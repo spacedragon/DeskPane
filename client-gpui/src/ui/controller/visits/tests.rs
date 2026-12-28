@@ -1,0 +1,338 @@
+//! The real controller with a Host of this repository, on loopback only.
+use std::{path::Path, prelude::v1::test};
+
+use super::*;
+use crate::{
+    model::store::{ClientPrefsData, PairedHostRecord},
+    platform::TEST_PROFILE,
+    transport::{
+        client::{Opening, Refusal, shared_runtime},
+        code::{
+            Way,
+            tests::{Desk, Host, Seen},
+        },
+    },
+};
+use gpui_kit::{AppContext as _, Entity, TestAppContext};
+
+struct App {
+    app: TestAppContext,
+    ctrl: Entity<AppController>,
+    profile: tempfile::TempDir,
+}
+
+fn start(app: &mut TestAppContext, profile: &Path) -> Entity<AppController> {
+    TEST_PROFILE.set(Some(profile.to_path_buf()));
+    let ctrl =
+        app.update(|cx| cx.new(|cx| AppController::new(Some("test".into()), None, cx)));
+    TEST_PROFILE.set(None);
+    ctrl
+}
+
+impl App {
+    fn new() -> Self {
+        let profile = tempfile::tempdir().unwrap();
+        let prefs = ClientPrefsData { skip_update_check: true, ..Default::default() };
+        let text = serde_json::to_vec(&prefs).unwrap();
+        std::fs::write(profile.path().join("client_prefs.json"), text).unwrap();
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let ctrl = start(&mut app, profile.path());
+        Self { app, ctrl, profile }
+    }
+
+    fn restart(&mut self) {
+        self.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
+        shared_runtime().block_on(self.act(|ctrl, _| ctrl.shutdown()));
+        self.ctrl = start(&mut self.app, self.profile.path());
+    }
+
+    fn act<T>(
+        &mut self,
+        act: impl FnOnce(&mut AppController, &mut Context<AppController>) -> T,
+    ) -> T {
+        let result = self.ctrl.update(&mut self.app, act);
+        self.app.run_until_parked();
+        result
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&AppController) -> bool) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(40) {
+            // The periodic tasks of the controller wait for this clock.
+            self.app.executor().advance_clock(Duration::from_millis(10));
+            self.app.run_until_parked();
+            if self.ctrl.read_with(&self.app, |ctrl, _| done(ctrl)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let link = self.act(|ctrl, _| format!("{:?} {:?}", ctrl.host_link(), ctrl.code_failure));
+        panic!("timed out: {what}: {link}");
+    }
+
+    fn enter(&mut self, way: Way, code: &str) {
+        let code = Zeroizing::new(code.to_owned());
+        self.act(|ctrl, _| ctrl.connect_with_code(Plan::New(way), code));
+        self.until("an answer to the code", |ctrl| !ctrl.pairing_in_progress);
+    }
+
+    fn connected(&mut self) {
+        self.until("the desktop", |ctrl| {
+            ctrl.host_link().is_connected() && ctrl.session_window.is_some()
+        });
+    }
+
+    fn files(&self) -> Vec<(String, String)> {
+        std::fs::read_dir(self.profile.path())
+            .unwrap()
+            .map(|file| file.unwrap())
+            .filter(|file| file.file_type().unwrap().is_file())
+            .map(|file| {
+                let text = std::fs::read(file.path()).unwrap();
+                let name = file.file_name().into_string().unwrap();
+                (name, String::from_utf8_lossy(&text).into_owned())
+            })
+            .collect()
+    }
+
+    fn panel(&mut self) -> Panel {
+        self.act(|ctrl, _| ctrl.session_panel()).expect("a panel")
+    }
+}
+
+fn code(host: &Host, purpose: Purpose) -> String {
+    shared_runtime().block_on(host.code(purpose))
+}
+
+fn host(name: &str) -> Host {
+    shared_runtime().block_on(Host::start(name))
+}
+
+fn guests(host: &Host) -> usize {
+    shared_runtime().block_on(async { host.rt.state.lock().await.temporary.len() })
+}
+
+/// A visitor in another app.
+fn visitor(host: &Host) -> (Desk, PairedHostRecord) {
+    shared_runtime().block_on(async {
+        let code = host.code(Purpose::Temporary).await;
+        let granted = crate::transport::code::tests::enter(host.way(), &code).await.unwrap();
+        (Desk::new(granted.visit.unwrap()), granted.record)
+    })
+}
+
+fn text(panel: &Panel) -> &str {
+    match panel {
+        Panel::Visit { text, .. } => text,
+        Panel::TakeOver { .. } => panic!("no visit"),
+    }
+}
+
+#[test]
+fn a_visit_opens_the_desktop_returns_within_five_minutes_and_leaves_nothing() {
+    let (host, mut app) = (host("Guest room"), App::new());
+    let before = app.files();
+    app.enter(host.way(), &code(&host, Purpose::Temporary));
+    let (id, token) = app.act(|ctrl, _| {
+        let visit = &ctrl.visits[0].record;
+        (visit.host_id.clone(), visit.auth_token.clone())
+    });
+    app.connected();
+    app.act(|ctrl, _| {
+        assert!(ctrl.store_data.hosts.is_empty() && ctrl.pairing_store.load().hosts.is_empty());
+        // Only the desktop.
+        assert!(ctrl.paired_session_host().is_none() && !ctrl.host_gamepad);
+        assert!(!ctrl.desktop_access.clipboard && !ctrl.host_virtual_display);
+        assert!(ctrl.unfinished().is_empty());
+        ctrl.edit_profile(Surface::Session, |p| p.brightness_percent = 70);
+        ctrl.save_preferences();
+    });
+
+    app.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
+    let left = tr::visit_time_left("4:");
+    let left = left.split("4:").next().unwrap();
+    let Some(Panel::Visit { title, text, over: false, .. }) =
+        app.act(|ctrl, _| ctrl.visit_panel(&id))
+    else {
+        panic!()
+    };
+    assert!(title.contains("Guest room") && text.starts_with(left), "{title} {text}");
+    app.act(|ctrl, cx| ctrl.reconnect_visit(&id, cx));
+    app.connected();
+    assert_eq!(app.act(|ctrl, _| ctrl.visit_panel(&id).map(|_| ctrl.session_panel())), Some(None));
+
+    // The wall clock counts the time asleep.
+    app.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
+    app.act(|ctrl, _| {
+        ctrl.age_visit(&id, LIFE - Duration::from_secs(30));
+        ctrl.expire_visits();
+        assert!(ctrl.own_transport(&id).is_ok());
+        ctrl.age_visit(&id, Duration::from_secs(31));
+        ctrl.expire_visits();
+        assert!(ctrl.own_transport(&id).is_err() && ctrl.visits[0].record.auth_token.is_empty());
+        let Some(Panel::Visit { text, over: true, .. }) = ctrl.visit_panel(&id) else { panic!() };
+        assert_eq!(text, tr::visit_time_over());
+    });
+    app.act(|ctrl, cx| ctrl.end_visit(&id, cx));
+    app.act(|ctrl, _| {
+        assert!(ctrl.visits.is_empty() && ctrl.selected_host_id.is_none());
+        assert!(ctrl.session_history.is_empty());
+    });
+
+    let names = |files: &[(String, String)]| {
+        files.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>()
+    };
+    let after = app.files();
+    assert_eq!(names(&after), names(&before), "no new file");
+    let key = id.strip_prefix(crate::model::store::VISIT).unwrap();
+    for (name, text) in &after {
+        for secret in [key, &token, "Guest room"] {
+            assert!(!text.contains(secret), "{name} contains {secret}");
+        }
+    }
+}
+
+#[test]
+fn ending_a_visit_tells_the_host_with_and_without_a_connection() {
+    let (host, mut app) = (host("Guest room"), App::new());
+    for connected in [true, false] {
+        app.enter(host.way(), &code(&host, Purpose::Temporary));
+        app.connected();
+        assert_eq!(guests(&host), 1);
+        if !connected {
+            app.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
+        }
+        app.act(|ctrl, cx| {
+            let id = ctrl.visits[0].record.host_id.clone();
+            ctrl.end_visit(&id, cx);
+            assert!(ctrl.session_window.is_none() && ctrl.selected_host_id.is_none());
+        });
+        app.until("the Host forgot the visit", |_| guests(&host) == 0);
+    }
+}
+
+#[test]
+fn a_long_term_code_saves_the_host_and_a_restarted_app_needs_no_code() {
+    let (host, other) = (host("Office"), host("Other"));
+    let mut app = App::new();
+    app.enter(other.way(), &code(&other, Purpose::LongTerm));
+    app.connected();
+    let key = |app: &App| std::fs::read(app.profile.path().join("client_iroh.key")).unwrap();
+    let before = key(&app);
+
+    // Another desktop is open, so this one waits.
+    app.enter(host.way(), &code(&host, Purpose::LongTerm));
+    app.act(|ctrl, _| {
+        assert_eq!(ctrl.pairing_status, Some(Ok(tr::connected_and_saved().into())));
+        assert_eq!(ctrl.session_host().unwrap().host_name, "Other");
+        assert_eq!(ctrl.pairing_store.load().hosts.len(), 2);
+        assert!(ctrl.codes.pending.list().is_empty() && ctrl.unfinished().is_empty());
+    });
+
+    app.restart();
+    assert_eq!(key(&app), before);
+    for name in ["Office", "Other"] {
+        app.act(|ctrl, cx| {
+            let id = ctrl.store_data.hosts.iter().find(|h| h.host_name == name);
+            let id = id.unwrap().host_id.clone();
+            ctrl.select_host(id);
+            ctrl.open_or_focus_session_window(ControlState::Controlling, cx);
+        });
+        app.connected();
+        app.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
+    }
+}
+
+#[test]
+fn only_a_click_takes_the_desktop_from_a_visitor() {
+    let (host, mut app) = (host("Office"), App::new());
+    app.enter(host.way(), &code(&host, Purpose::LongTerm));
+    app.connected();
+    app.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
+    let (guest, record) = visitor(&host);
+    let rt = shared_runtime();
+    let open = |opening| rt.block_on(guest.open(&record, opening));
+    assert_eq!(open(Opening::default()), Seen::Connected("Office".into()));
+
+    // No window opened yet, so the main window asks.
+    let view = |ctrl: &mut AppController, cx: &mut Context<_>| {
+        ctrl.open_or_focus_session_window(ControlState::ViewOnly, cx)
+    };
+    app.act(view);
+    app.until("the question", |ctrl| ctrl.guest_question().is_some());
+    app.act(|ctrl, cx| {
+        assert!(!ctrl.is_session_open() && ctrl.last_connect_error.is_none());
+        ctrl.leave_guest(cx);
+        assert!(ctrl.guest_question().is_none());
+    });
+    app.act(view);
+    app.until("the question", |ctrl| ctrl.guest_question().is_some());
+    app.act(|ctrl, cx| ctrl.take_over(cx));
+    app.connected();
+    app.act(|ctrl, _| {
+        assert!(ctrl.guest_question().is_none() && !ctrl.take_over);
+        assert_eq!(ctrl.desired_control_state(), ControlState::ViewOnly);
+    });
+    assert_eq!(rt.block_on(guest.next()), Seen::Refused(Refusal::TakenOver));
+
+    // The desktop is lost for a moment, and the visitor is faster.
+    app.act(|ctrl, cx| {
+        ctrl.auto_reconnect = true;
+        let session = ctrl.session_window;
+        ctrl.disconnect_host();
+        ctrl.manual_disconnect = false;
+        assert!(session.is_some());
+        cx.notify();
+    });
+    rt.block_on(host.free());
+    assert_eq!(open(Opening::default()), Seen::Connected("Office".into()));
+    app.act(|ctrl, _| ctrl.retry_desktop(false));
+    app.until("the question in the session window", |ctrl| {
+        matches!(ctrl.session_panel(), Some(Panel::TakeOver { .. }))
+    });
+    app.act(|ctrl, _| {
+        assert!(ctrl.lifecycle.reconnect_delay(true, false).is_none(), "nothing without a click");
+        assert!(!ctrl.took_over && ctrl.session_toast.is_none());
+    });
+    app.act(|ctrl, cx| ctrl.take_over(cx));
+    app.connected();
+}
+
+#[test]
+fn a_visitor_sees_who_took_over_and_how_long_it_can_return() {
+    let (host, mut app) = (host("Office"), App::new());
+    let rt = shared_runtime();
+    let (paired, owner, _files) = rt.block_on(async {
+        let code = host.code(Purpose::LongTerm).await;
+        crate::transport::code::tests::pair(host.way(), &code).await
+    });
+    app.enter(host.way(), &code(&host, Purpose::Temporary));
+    app.connected();
+    let take = Opening { take_over: true, ..Default::default() };
+    assert_eq!(rt.block_on(owner.open(&paired, take)), Seen::Connected("Office".into()));
+    app.until("the takeover", |ctrl| ctrl.session_panel().is_some());
+    let panel = app.panel();
+    let Panel::Visit { title, over: false, .. } = &panel else { panic!("{panel:?}") };
+    assert_eq!(title, tr::desktop_taken_over());
+    assert!(text(&panel).contains("4:"), "{panel:?}");
+    app.act(|ctrl, _| assert!(ctrl.lifecycle.reconnect_delay(true, false).is_none()));
+
+    // Still in use. The time runs on.
+    app.act(|ctrl, _| {
+        let id = ctrl.visits[0].record.host_id.clone();
+        ctrl.age_visit(&id, Duration::from_secs(60));
+        ctrl.retry_host_connection();
+    });
+    app.until("the refusal", |ctrl| ctrl.session_panel().is_some());
+    let panel = app.panel();
+    let expected = tr::desktop_in_use_time("3:");
+    let expected = expected.split("3:").next().unwrap();
+    assert!(text(&panel).starts_with(expected) && text(&panel).contains("3:"), "{panel:?}");
+
+    owner.client.disconnect();
+    rt.block_on(host.free());
+    app.act(|ctrl, _| ctrl.retry_host_connection());
+    app.connected();
+    app.act(|ctrl, _| assert!(ctrl.session_panel().is_none()));
+}

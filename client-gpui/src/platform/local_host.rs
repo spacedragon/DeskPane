@@ -1072,6 +1072,15 @@ pub(crate) mod tests {
         });
     }
 
+    /// For tests of windows that need the panel but no Host.
+    pub(crate) fn without_host(test: impl FnOnce(std::sync::Arc<LocalHostControl>)) {
+        isolated_test(|| {
+            let control = std::sync::Arc::new(LocalHostControl::default());
+            control.auto_start.lock().suppressed += 1;
+            test(control);
+        });
+    }
+
     pub(crate) fn with_busy_port(turn_off: impl FnOnce(std::sync::Arc<LocalHostControl>)) {
         isolated_test(|| {
             let control = std::sync::Arc::new(LocalHostControl::default());
