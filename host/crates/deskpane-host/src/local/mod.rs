@@ -247,8 +247,14 @@ impl Snapshot {
     /// Whether the Host is an earlier version that still withholds something
     /// from a paired device.
     pub fn withholds(&self) -> bool {
-        let everything = |d: &Device| d.gamepad && d.terminal && d.file_transfer;
-        !self.devices.is_empty() && !(self.clipboard_allowed && self.devices.iter().all(everything))
+        // The service pipe rejects new fields. Use the Host-generated
+        // display label only for this compatibility hint, never for access.
+        self.devices.iter().any(|d| {
+            let browser = d.id.strip_prefix(deskpane_iroh::PREFIX)
+                .and_then(|s| s.parse::<deskpane_iroh::EndpointId>().ok())
+                .is_some_and(|id| d.name.starts_with(&format!("Browser {} · ", &id.to_string()[..8])));
+            !browser && !(self.clipboard_allowed && d.gamepad && d.terminal && d.file_transfer)
+        })
     }
 
     pub fn disconnect_target(&self) -> Option<DisconnectTarget> {

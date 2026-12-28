@@ -315,6 +315,7 @@ pub async fn initial<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     rt: &HostRuntime,
     ip: Option<std::net::IpAddr>,
+    peer: Option<EndpointId>,
 ) -> Result<Option<(deskpane_protocol::WireMessage, Intent)>, deskpane_protocol::FrameError> {
     use deskpane_protocol::{FrameError, MAX_FRAME_BYTES};
     use serde_json::json;
@@ -334,6 +335,29 @@ pub async fn initial<S: AsyncRead + AsyncWrite + Unpin>(
     let mut data = Zeroizing::new(vec![0; n]);
     s.read_exact(&mut data).await?;
     let raw: serde_json::Value = serde_json::from_slice(&data)?;
+    if raw["version"] == 1 && raw["type"] == "unpair_browser" {
+        // The authenticated QUIC endpoint is the only possible target.
+        // Bind removal to this exact token, even across a concurrent re-pair.
+        let Some((peer, token)) = peer.zip(raw["payload"]["auth_token"].as_str()) else {
+            return Ok(None);
+        };
+        let id = deskpane_iroh::device_id(peer);
+        let removal = {
+            let mut state = rt.state.lock().await;
+            let Some(client) = state.paired_clients.iter().find(|c|
+                c.client_id == id && c.kind == Kind::Browser
+                    && crate::pairing::constant_time_eq(c.auth_token.as_bytes(), token.as_bytes())
+            ) else {
+                return Ok(None);
+            };
+            let credential = Credential { client_id: id, auth_token: client.auth_token.clone() };
+            rt.withdraw(&mut state, Withdrawal::Pairing(credential))
+        };
+        if rt.persist(removal).await.is_ok() {
+            write_json(s, json!({"version":1,"type":"browser_unpaired","payload":{}})).await?;
+        }
+        return Ok(None);
+    }
     if let Some(ip) =
         ip.filter(|_| raw["version"] == 1 && raw["type"] == "locate" && raw["payload"] == json!({}))
     {
