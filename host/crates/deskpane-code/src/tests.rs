@@ -1,0 +1,282 @@
+use super::*;
+use deskpane_protocol::code::{Reason, Token, MAX_PAYLOAD};
+use Purpose::*;
+
+fn code() -> Code {
+    Code::parse("K7Q-2MX").unwrap()
+}
+fn key(n: u8) -> SecretKey {
+    SecretKey::from_bytes(&[n; 32])
+}
+fn conn() -> Connection {
+    Connection::new(key(1).public(), key(2).public(), Bytes([3; 32]))
+}
+fn entry() -> Option<Entry> {
+    Some(Entry::Number("482913053".into()))
+}
+fn wire(m: Message) -> Message {
+    Message::decode(&m.frame().unwrap()).unwrap()
+}
+fn begin() -> (Client, Message) {
+    Client::start(conn(), code(), entry()).unwrap()
+}
+fn exchange(p: Purpose) -> (Host, Verified) {
+    let (client, start) = begin();
+    let (host, reply) = Request::parse(conn(), wire(start))
+        .unwrap()
+        .answer(Some((&code(), p)))
+        .unwrap();
+    let verified = client.check(wire(reply)).unwrap();
+    assert_eq!(verified.purpose(), p);
+    (host, verified)
+}
+fn finish(v: Verified) -> Message {
+    wire(v.finish("App".into(), Kind::App, None).unwrap())
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn numbers() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/test-vectors/directory-v1.json"
+    ))
+    .unwrap();
+    for group in ["valid", "invalid"] {
+        for value in vectors["numbers"][group].as_array().unwrap() {
+            assert_eq!(
+                Number::canonical(value.as_str().unwrap()).is_ok(),
+                group == "valid"
+            );
+        }
+    }
+    let n = Number::parse("482 913-053").unwrap();
+    assert_eq!(n.grouped(), "482 913 053");
+    assert_eq!(n.digits(), "482913053");
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn inputs() {
+    assert_eq!(*Code::parse("oI-l aB3").unwrap().grouped(), "011-AB3");
+    for bad in [
+        "123456",
+        "o01234",
+        "ABCDEF0",
+        "ABCD",
+        "ABCDEU",
+        "ABC\tDEF",
+        "ＡBCDEF",
+        &"x".repeat(65),
+    ] {
+        assert!(Code::parse(bad).is_err())
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn million_codes() {
+    for _ in 0..1_000_000 {
+        let c = Code::generate();
+        assert!(c.0.iter().any(u8::is_ascii_uppercase));
+        assert!(c
+            .0
+            .iter()
+            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(b)));
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn both_purposes() {
+    for p in [Temporary, LongTerm] {
+        let (h, v) = exchange(p);
+        let a = h
+            .verify(wire(
+                v.finish("Browser".into(), Kind::Browser, None).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(a.purpose, p);
+        assert!(a.identity == conn().client);
+    }
+    let (h, v) = exchange(LongTerm);
+    let device = key(4);
+    let a = h
+        .verify(wire(
+            v.finish("App".into(), Kind::App, Some(&device)).unwrap(),
+        ))
+        .unwrap();
+    assert!(a.identity == device.public());
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn wrong_and_dummy_replies() {
+    let mut lengths = Vec::new();
+    let wrong = Code::parse("K7Q2MY").unwrap();
+    for record in [
+        None,
+        Some((&wrong, Temporary)),
+        Some((&wrong, LongTerm)),
+        Some((&code(), LongTerm)),
+    ] {
+        let (client, start) = begin();
+        let (_, reply) = Request::parse(conn(), start)
+            .unwrap()
+            .answer(record)
+            .unwrap();
+        lengths.push(reply.frame().unwrap().len());
+        assert_eq!(client.check(reply).is_ok(), lengths.len() == 4);
+    }
+    assert!(lengths.iter().all(|n| *n == lengths[0]));
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn connection_fields() {
+    for field in 0..4 {
+        let (client, mut start) = begin();
+        let mut c = conn();
+        match field {
+            0 => c.host = key(5).public(),
+            1 => c.client = key(5).public(),
+            2 => c.exporter.0[0] ^= 1,
+            _ => {
+                if let Message::CodeStart { entry, .. } = &mut start {
+                    *entry = Some(Entry::Number("100000006".into()))
+                }
+            }
+        }
+        let (_, reply) = Request::parse(c, start)
+            .unwrap()
+            .answer(Some((&code(), Temporary)))
+            .unwrap();
+        assert!(client.check(reply).is_err());
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn retry_and_purpose() {
+    for p in [Temporary, LongTerm] {
+        let (client, mut start) = Client::retry(conn(), code(), Temporary).unwrap();
+        if let Message::CodeStart { entry: e, .. } = &mut start {
+            *e = entry()
+        }
+        let r = Request::parse(conn(), wire(start)).unwrap();
+        assert!(r.entry().is_none() && r.retry_key() == Some(conn().client));
+        let (_, reply) = r.answer(Some((&code(), p))).unwrap();
+        assert_eq!(client.check(reply).is_ok(), p == Temporary);
+    }
+    let (_, start) = Client::retry(conn(), code(), LongTerm).unwrap();
+    let mut c = conn();
+    c.client = key(6).public();
+    assert!(Request::parse(c, start).is_err());
+    wire(Message::CodeError {
+        reason: Reason::RetryUnknown,
+    });
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn device_proof() {
+    for field in 0..6 {
+        let p = if field == 0 { Temporary } else { LongTerm };
+        let (h, v) = exchange(p);
+        let mut c = conn();
+        let mut num = Number::canonical("482913053").unwrap();
+        match field {
+            1 => c.host = key(6).public(),
+            2 => c.client = key(6).public(),
+            3 => c.exporter.0[1] ^= 1,
+            4 => num = Number::canonical("100000006").unwrap(),
+            _ => (),
+        }
+        let mut m = finish(v);
+        if let Message::CodeFinish { device, .. } = &mut m {
+            *device = Some(Device {
+                key: Bytes(*key(4).public().as_bytes()),
+                signature: Bytes(
+                    key(if field == 5 { 5 } else { 4 })
+                        .sign(&c.context(p, Some(num)))
+                        .to_bytes(),
+                ),
+            })
+        }
+        assert!(h.verify(m).is_err());
+    }
+    let (_, v) = exchange(Temporary);
+    assert!(v.finish("App".into(), Kind::App, Some(&key(4))).is_err());
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn mixed_messages() {
+    let (client, _) = begin();
+    let (_, start) = begin();
+    let (_, reply) = Request::parse(conn(), start)
+        .unwrap()
+        .answer(Some((&code(), Temporary)))
+        .unwrap();
+    assert!(client.check(reply).is_err());
+    let (h, _) = exchange(Temporary);
+    let (_, v) = exchange(Temporary);
+    assert!(h.verify(finish(v)).is_err());
+    let (client, start) = begin();
+    assert!(client.check(start).is_err());
+    let (client, start) = begin();
+    let (_, mut reply) = Request::parse(conn(), start)
+        .unwrap()
+        .answer(Some((&code(), Temporary)))
+        .unwrap();
+    if let Message::CodeReply { ke2 } = &mut reply {
+        ke2.0[319] ^= 1
+    }
+    assert!(client.check(reply).is_err());
+    let (_, mut start) = begin();
+    if let Message::CodeStart { ke1, .. } = &mut start {
+        ke1.0.fill(255)
+    }
+    assert!(Request::parse(conn(), start).unwrap().answer(None).is_err());
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn bounds() {
+    let (_, start) = begin();
+    let mut frame = start.frame().unwrap();
+    for i in 0..frame.len() {
+        assert!(Message::decode(&frame[..i]).is_err())
+    }
+    frame.push(0);
+    assert!(Message::decode(&frame).is_err());
+    for payload in [
+        r#"{"code_reply":{"ke2":"!"}}"#,
+        r#"{"code_reply":{"ke2":"AA"}}"#,
+        &"x".repeat(MAX_PAYLOAD + 1),
+        &format!(r#"{{"code_reply":{{"ke2":"{}"}}}}"#, "A".repeat(428)),
+    ] {
+        let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(payload.as_bytes());
+        assert!(Message::decode(&bytes).is_err());
+    }
+    let result = |n| Message::CodeResult {
+        host_id: "host".into(),
+        host_name: "name".into(),
+        token: Token("a".repeat(n)),
+    };
+    wire(result(512));
+    assert!(result(513).frame().is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn identifiers_and_domain() {
+    let c = conn();
+    assert!(c.ids().server == Some(c.host.as_bytes().as_slice()));
+    assert!(c.ids().client == Some(c.client.as_bytes().as_slice()));
+    assert!(c
+        .context(Temporary, None)
+        .starts_with(b"\0\x0fdeskpane/code/1"));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn reject_modified_finish() {
+    let (h, v) = exchange(LongTerm);
+    let mut m = finish(v);
+    if let Message::CodeFinish { ke3, .. } = &mut m {
+        ke3.0[0] ^= 1
+    }
+    assert!(h.verify(m).is_err());
+}

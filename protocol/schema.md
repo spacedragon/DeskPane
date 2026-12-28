@@ -329,3 +329,81 @@ Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabili
   - QUIC stream priority order: `CONTROL_STREAM_PRIORITY (10) > VIDEO_KEYFRAME_STREAM_PRIORITY (5) > VIDEO_STREAM_PRIORITY (0) > FILE_STREAM_PRIORITY (-10)`.
   - Outbound control queue priority order: `Control` (including `file_transfer_cancel`) > `Input` > `Clipboard` > `FileTransfer`.
   - Bulk file transfer chunks stay strictly bounded (`8..=48 KiB`) and dynamically reduce chunk size and send rate (with AIMD recovery) whenever active video queueing delay rises or a keyframe (IDR) is in flight. Cancelling a transfer or dropping a file-transfer connection does not affect desktop control, video, audio, terminals, or other transfers.
+
+## One-time code exchange v1 (library only)
+
+The proposed QUIC stream uses one exchange per connection. No listener or
+ALPN is enabled in this phase. These messages are separate from control
+messages. Never send a new code in a legacy pairing request.
+
+A number has the canonical form in [directory.md](directory.md). User input
+may include ASCII spaces and hyphens. Codes have six random characters from
+`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, displayed as two groups of three.
+Redraw all-digit results. Ignore ASCII spaces and hyphens, uppercase ASCII,
+map O to 0 and I or L to 1, and reject all-digit results. Both inputs are
+limited to 64 bytes before normalization. Only a user input consisting of
+six actual digits can be considered for a legacy flow.
+
+### Frames
+
+Use the four-byte big-endian length prefix with exactly one UTF-8 JSON
+object per payload. Check the 1 to 2048 byte bound before allocation.
+Each object has one member named below whose value is an object.
+Reject unknown fields. Binary fields use unpadded base64url without JSON
+escapes. Sizes below are decoded bytes. Text is nonblank without control
+characters, measured in UTF-8 bytes. Omit absent optional fields.
+
+| Member | Fields |
+| --- | --- |
+| `code_start` | `version` integer 1, optional `entry`, optional `retry` (32), `ke1` (96) |
+| `code_reply` | `ke2` (320) |
+| `code_finish` | `ke3` (64), `name` (text up to 128), `kind` (`browser` or `app`), optional `device` |
+| `code_result` | `host_id` and `host_name` (text up to 128 each), `token` (text up to 512) |
+| `code_error` | `reason` of `refused`, `busy`, `code_used` or `retry_unknown` |
+
+For a fresh key, `entry` is an object with one member, either `number`
+(the current nine-digit string with a valid Damm digit) or `pass` (32 random
+bytes from manual location). Only LAN admission allows omission. Check
+admission and charge an attempt before replying. A missing code uses the
+OPAQUE dummy response. Both purposes and wrong codes have the same reply
+shape and length. Never log codes, KE messages, keys, passes or tokens.
+
+### Authentication
+
+Use opaque-ke 4.0.1 with Ristretto255, TripleDH, SHA-512 and Identity KSF.
+The credential identifier is the ASCII string `deskpane/code/1`. Both
+OPAQUE identifiers are the corresponding raw 32-byte EndpointIds. The Host
+performs registration locally for each attempt once the authenticated client
+key is known. Registration messages never leave the Host.
+
+Concatenate the following fields in order, each prefixed by its unsigned
+16-bit big-endian byte length.
+
+1. ASCII `deskpane/code/1`
+2. ASCII `temporary` or `long-term` from the Host record
+3. Host EndpointId
+4. Client EndpointId
+5. Canonical ASCII number for a number entry, otherwise the empty string
+6. 32 bytes exported from this connection using label
+   `EXPORTER-deskpane-code-1` and empty exporter context
+
+Use this byte string as the OPAQUE context. The client checks KE2 first
+with temporary, then long-term using a copy of its state. Stop before KE3
+if neither matches or the purpose is unsupported. Store the identity for
+the authenticated purpose before sending KE3. Only a long-term app may
+send `device`, an object with `key` (32-byte Ed25519 public key) and
+`signature` (64-byte Ed25519 signature of the same context by that key).
+Verify KE3 and any device proof before admission. Without a device proof
+the identity is the authenticated client EndpointId.
+
+### QUIC retry
+
+A retry supplies the earlier key as `retry`. Require equality with the
+authenticated client EndpointId before KE2. Ignore entry and use the empty
+number field, even after a number change. Use only the kept record for
+that key and only the purpose stored by the client. A missing or exhausted
+record returns `retry_unknown` before KE2. Each kept record has five
+attempts independent of the unused code. A successful retry returns the
+original result. Never start a fresh attempt automatically. A user-initiated
+new attempt always uses a fresh key and normal entry checks. Record lookup,
+counters, persistence and atomic claims belong to the Host integration phase.

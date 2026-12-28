@@ -1,0 +1,156 @@
+//! Separate framing for the proposed code stream. No control-stream dispatch.
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::{Zeroize, Zeroizing};
+
+pub const MAX_PAYLOAD: usize = 2048;
+#[derive(Debug, PartialEq, Eq)]
+pub struct Invalid;
+
+pub struct Bytes<const N: usize>(pub [u8; N]);
+impl<const N: usize> Drop for Bytes<N> {
+    fn drop(&mut self) {
+        self.0.zeroize()
+    }
+}
+impl<const N: usize> Serialize for Bytes<N> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&Zeroizing::new(B64.encode(self.0.as_slice())))
+    }
+}
+impl<'de, const N: usize> Deserialize<'de> for Bytes<N> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let encoded = <&str>::deserialize(d)?;
+        let mut bytes = Self([0; N]);
+        if B64.decode_slice(encoded, &mut bytes.0) != Ok(N) {
+            return Err(D::Error::custom("invalid bytes"));
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Entry {
+    Number(String),
+    Pass(Bytes<32>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Device {
+    pub key: Bytes<32>,
+    pub signature: Bytes<64>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Browser,
+    App,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    Refused,
+    Busy,
+    CodeUsed,
+    RetryUnknown,
+}
+
+/// The token is opaque text in the control protocol.
+#[derive(Serialize, Deserialize)]
+pub struct Token(pub String);
+impl Drop for Token {
+    fn drop(&mut self) {
+        self.0.zeroize()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Message {
+    CodeStart {
+        version: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        entry: Option<Entry>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry: Option<Bytes<32>>,
+        ke1: Bytes<96>,
+    },
+    CodeReply {
+        ke2: Bytes<320>,
+    },
+    CodeFinish {
+        ke3: Bytes<64>,
+        name: String,
+        kind: Kind,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device: Option<Device>,
+    },
+    CodeResult {
+        host_id: String,
+        host_name: String,
+        token: Token,
+    },
+    CodeError {
+        reason: Reason,
+    },
+}
+
+impl Message {
+    fn validate(&self) -> Result<(), Invalid> {
+        fn text(s: &str, max: usize) -> bool {
+            !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+        }
+        let valid = match self {
+            Self::CodeStart { version, entry, .. } => {
+                *version == 1
+                    && match entry {
+                        Some(Entry::Number(n)) => {
+                            n.len() == 9
+                                && !n.starts_with('0')
+                                && n.bytes().all(|b| b.is_ascii_digit())
+                        }
+                        _ => true,
+                    }
+            }
+            Self::CodeFinish {
+                name, kind, device, ..
+            } => text(name, 128) && (*kind == Kind::App || device.is_none()),
+            Self::CodeResult {
+                host_id,
+                host_name,
+                token,
+            } => text(host_id, 128) && text(host_name, 128) && text(&token.0, 512),
+            _ => true,
+        };
+        valid.then_some(()).ok_or(Invalid)
+    }
+
+    pub fn frame(&self) -> Result<Zeroizing<Vec<u8>>, Invalid> {
+        self.validate()?;
+        let mut frame = Zeroizing::new(Vec::with_capacity(4 + MAX_PAYLOAD));
+        frame.extend([0; 4]);
+        serde_json::to_writer(&mut *frame, self).map_err(|_| Invalid)?;
+        let len = frame.len() - 4;
+        if len > MAX_PAYLOAD {
+            return Err(Invalid);
+        }
+        frame[..4].copy_from_slice(&(len as u32).to_be_bytes());
+        Ok(frame)
+    }
+
+    /// Check the advertised limit before allocating a receive buffer as well.
+    pub fn decode(frame: &[u8]) -> Result<Self, Invalid> {
+        if !(5..=MAX_PAYLOAD + 4).contains(&frame.len())
+            || frame[..4] != ((frame.len() - 4) as u32).to_be_bytes()
+        {
+            return Err(Invalid);
+        }
+        let message: Self = serde_json::from_slice(&frame[4..]).map_err(|_| Invalid)?;
+        message.validate()?;
+        Ok(message)
+    }
+}
