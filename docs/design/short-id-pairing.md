@@ -1,6 +1,6 @@
 # Short numbers and one-time codes for pairing and temporary visits
 
-Status: proposal, not implemented. Written on 2026-12-28 against `main` at `0f0ae9b`, [#80](https://github.com/spacedragon/DeskPane/pull/80) at `0d9b09b` and [#81](https://github.com/spacedragon/DeskPane/pull/81) at `48875dc`. Line numbers refer to `main`.
+Status: approved by the owner on 2026-12-28, not implemented yet. Written against `main` at `0f0ae9b`, [#80](https://github.com/spacedragon/DeskPane/pull/80) at `0d9b09b` and [#81](https://github.com/spacedragon/DeskPane/pull/81) at `48875dc`. Line numbers refer to `main`.
 
 A Host creates a six-character **one-time code**. Whoever enters it first is let in, and the code is used up. The Host decides when it creates the code what this grants: a **temporary visit** or a **long-term pairing**. The code works in three places: together with the nine-digit **short number**, for a Host found by **automatic discovery**, and with a **manual IP** address. This replaces the long connection code (Ticket), the six-digit pairing code and the session key of the browser.
 
@@ -19,9 +19,10 @@ Fixed by the owner:
 7. The browser accepts both purposes. A temporary code also works as a link: `https://deskpane.app/#id=…&key=…`. A browser pairing is stored in the browser. **A paired browser can only operate the desktop.**
 8. The Host can revoke an unused code and remove a device that is already paired, including a browser. Revoking and disconnecting by the Host end sessions at once.
 9. Nearby approval with one click stays, as an alternative to entering a code.
-10. **At most one client controls a desktop.** A client that opens a desktop while someone controls it watches first and takes over only by clicking. When the controller leaves or loses its connection, control is free at once, and those watching keep watching until they click.
-11. A paired app or browser can take over from a temporary guest. The guest is not disconnected. It keeps picture and sound, loses keyboard and mouse at once and is told so. It keeps its right to reconnect, but comes back watching. A guest cannot take over from a paired device. It can take control when nobody has it.
-12. The directory is a separate Worker at `id.deskpane.app`. The owner makes the first deployment.
+10. **A Host serves one desktop connection at a time**, as today. There is no shared or view-only desktop next to it. Terminals, file transfers and other sessions without a desktop work alongside it, as today.
+11. A paired app or browser can take over the desktop from a temporary guest, only by an explicit click. The guest's desktop connection ends and its keys are released, but it keeps its right to reconnect within 5 minutes. Once the desktop is free, the guest can come back by clicking and has normal control again. A guest can never take over from a paired device. Between paired devices nothing changes.
+12. While a guest has the desktop open, the Host creates no long-term codes. An unused one becomes invalid when a guest connects.
+13. The directory is a separate Worker at `id.deskpane.app`. The owner makes the first deployment.
 
 Not included: accounts, a list of online Hosts, a relay of our own, push notifications and approval on the Host after a correct code.
 
@@ -63,14 +64,14 @@ All rows **[source]**.
 - **Manual IP has no network picture today.** A session over TLS never gets video or sound from the Host ([`session.rs:2267`](../../host/crates/deskpane-host/src/session.rs#L2267)), and a TLS pairing never learns a QUIC route ([`routes.rs:33`](../../client-gpui/src/transport/routes.rs#L33)). Such a device has terminal, files and control with a capture card.
 - **A code and nearby approval exclude each other today.** While a code is active, the Host answers every nearby request with "busy" ([`session.rs:1575`](../../host/crates/deskpane-host/src/session.rs#L1575)), and creating a code cancels a waiting request ([`local/host.rs:279`](../../host/crates/deskpane-host/src/local/host.rs#L279)). Both must change, or the two ways cannot stand side by side.
 - **The present failure budget is shared by all codes.** Ten wrong guesses in a minute also stop the Host from creating a code ([`pairing.rs:43`](../../host/crates/deskpane-host/src/pairing.rs#L43)). A stranger could use that to block pairing.
-- **Only one desktop session is possible.** Section 5.4 lists what depends on it.
+- **Only one desktop session is possible** ([`session.rs:2095`](../../host/crates/deskpane-host/src/session.rs#L2095)). This stays. Appendix A lists what depends on it.
 - **Host timers do not count sleep on every system.** Rust's `Instant` pauses during sleep on macOS and Linux. [`lan.rs`](../../host/crates/deskpane-iroh/src/lan.rs) already compares wall time for that reason, `temporary.rs` does not.
 - **Browser documentation is ahead of the code.** [web-client.md](../web-client.md) says that a second tab offers to take over. No such code exists in `client-web/web/js`.
-- **iroh has its own address lookup**, but DeskPane does not use it (`presets::Minimal`). It could replace "public key to relay", yet it republishes every 5 minutes, which is a heartbeat to a third party, and it cannot map short numbers. This proposal does not use it.
+- **iroh has its own address lookup**, but DeskPane does not use it (`presets::Minimal`). It could replace "public key to relay", yet it republishes every 5 minutes, which is a heartbeat to a third party, and it cannot map short numbers. This design does not use it.
 
 ### 2.3 Open pull requests
 
-- **#80** (WebRTC on the LAN) must land first. It makes a temporary identity and a pairing mutually exclusive in `temporary.rs` and `policy.rs`, which this design needs. It also enables WebRTC only for `guest` sessions. **A paired browser is not a guest, so without a change it would lose WebRTC and be treated as a full device**, including Host updates. Phase 6 replaces that Boolean by an access kind. #80 also stops WebRTC as soon as the client is not in control, so watching needs a change (phase 9).
+- **#80** (WebRTC on the LAN) must land first. It makes a temporary identity and a pairing mutually exclusive in `temporary.rs` and `policy.rs`, which this design needs. It also enables WebRTC only for `guest` sessions. **A paired browser is not a guest, so without a change it would lose WebRTC and be treated as a full device**, including Host updates. Phase 6 replaces that Boolean by an access kind.
 - **#81** (full ICE) is stacked on #80 and touches the same negotiation. Its connection details show the text `iroh · …` (`viewer.js`), which breaks the rule against library names in the interface. Its STUN requests are independent of the directory.
 - Both PRs change `link.rs`, `transport.js`, `viewer.js`, `session.rs`, `temporary.rs` (#80), `messages.rs` and `web-client.md`. Phases 1 and 2 do not touch these files and can start now. Phase 3 and later should start from `main` after both PRs.
 - **#83** changes the deployment workflow and verification. Phase 1 adds a separate workflow and does not conflict, but should copy its retry rules.
@@ -135,6 +136,7 @@ A code only decides **who** gets in. Its purpose decides **what** the Host grant
 ```
 
 - The purpose, and on Linux the choice about sound, are fixed at creation and part of the record. No message can change them.
+- An unused long-term code also becomes VOID when a guest connects (section 4.5).
 - **Only a verified and admitted client uses up a code.** Opening the link, a preview, looking up the number and a wrong code do not. A wrong code counts as a failed attempt.
 - **The change to CLAIMING happens under the state lock of the Host**, like today's redemption, for all ways to connect. If two clients submit the right code together, one wins, even if one uses the LAN and the other the internet. The other waits for the outcome and gets `code_used`: 「此码已被使用」. If saving failed, the code is active again and the other client may take it.
 - **`code_used` goes only to a client that proved the code.** Everyone else gets one answer for wrong, expired, revoked and missing codes, so a stranger cannot learn whether a code exists. This precise answer is available until the Host creates the next code or the 10 minutes end.
@@ -144,24 +146,22 @@ A code only decides **who** gets in. Its purpose decides **what** the Host grant
 
 ### 4.3 A guest and the 5 minutes
 
-After success the Host stores the client's EndpointId, a random token, a name, the audio choice of the code and whether the guest may only watch. The code plays no further role. Several guests can exist if the user created several codes (limit 4). **A new code does not affect clients that are already connected**, unlike today, where redeeming a new key ends the earlier session.
+After success the Host stores the client's EndpointId, a random token, a name, the audio choice of the code and whether the guest was taken over. The code plays no further role. Several guests can exist if the user created several codes (limit 4). **A new code does not affect clients that are already connected**, unlike today, where redeeming a new key ends the earlier session.
 
 ```text
-              Hello, control is free        a paired device takes over
-  admitted ─────────► CONTROLLING ────────────────────────► WATCHING
-                       ▲       │  ◄────────────────────────  ▲     │
-                       │       │   clicks 接管, control free │     │
-     Hello, nobody else│       │ connection            Hello │     │ connection
-     had control since │       ▼ ended                       │     ▼ ended
-                      AWAY, may control              AWAY, may only watch
-                               │                                   │
-                               │ > 5 minutes           > 5 minutes │
-                               └──────────────► GONE ◄─────────────┘
-
-  To GONE from every state: disconnected or revoked by the Host, access off, restart
+                          Hello, the desktop is free
+  admitted ─► DISCONNECTED ─────────────────────────► IN USE
+                 │      ▲                                │
+                 │      └────────────────────────────────┘
+                 │        connection ended, or a paired
+     > 5 minutes │        device took over
+                 ▼
+               GONE ◄── from both states: disconnected or revoked by the Host,
+                        access off, restart
 ```
 
-- Both AWAY states are the same 5 minutes. The difference is the remembered role: whoever was taken over comes back watching, and so does a guest if someone else had control while it was away.
+- A guest is either using the desktop or disconnected. There is no third state.
+- After a takeover the guest is disconnected like after a lost network, but does not come back by itself (section 5.3).
 - **To reconnect**, the client opens a new QUIC connection with the same key and sends its token. iroh proves the key. The Host checks both, as `paired` does today.
 - **The timer starts when the Host notices the end.** A regular close is immediate. A lost network is noticed after 6 seconds without a message (`DEFAULT_HEARTBEAT_TIMEOUT_MS`). The client sees at most these few seconds in its favor. An accepted Hello clears the timer. A guest that never opens a desktop has 5 minutes from admission.
 - **Being refused because the desktop is in use does not stop the timer.**
@@ -177,9 +177,8 @@ A guest can stay for days if it is never gone for more than 5 minutes. This is w
 - A temporary code gives away one visit of unknown length, not 10 minutes of access.
 - An unattended browser tab stays connected until someone ends it.
 - Someone who copies the guest's key and token from the browser can take over the visit while the owner is disconnected.
-- **A guest that was taken over still sees and hears everything** the paired user does on that desktop.
 
-Measures without a limit: the Host shows every guest with its name, role, duration and **Disconnect** (断开). The tray and the banner show a running visit as today. A paired client that controls the desktop sees 「1 位访客正在观看」 all the time. Turning off remote access and restarting the Host end all guests. The text next to the code says that the visit lasts until it is ended.
+Measures without a limit: the Host shows every guest with its name, state, duration and **Disconnect** (断开). The tray and the banner show a running visit as today. A paired device can take over at any time. Turning off remote access and restarting the Host end all guests. The text next to the code says that the visit lasts until it is ended.
 
 ### 4.5 Temporary never becomes permanent
 
@@ -190,7 +189,14 @@ Measures without a limit: the Host shows every guest with its name, role, durati
 - Pairing after a visit needs a new code with the long-term purpose and a new key.
 - Guests have no terminal, files, clipboard, gamepad, virtual display or Host updates.
 
-**One gap remains outside the protocol.** A guest sees the screen of the Host. It could read a long-term code that someone creates there, or create one itself while it controls the desktop. Nearby approval already refuses every request while a desktop session is open ([`session.rs:1574`](../../host/crates/deskpane-host/src/session.rs#L1574)), but creating a code has no such check today **[source]**. Proposal: as long as a guest has the desktop open, the Host creates no long-term codes and voids an unused one when the guest connects. The user has to disconnect the guest first. This is a barrier against a careless moment, not against a guest who controls the computer and installs something else. It is the second question in section 14.
+**A guest sees the screen of the Host**, so it could read a long-term code there, or create one itself while it has control. Nearby approval already refuses every request while a desktop session is open ([`session.rs:1574`](../../host/crates/deskpane-host/src/session.rs#L1574)), but creating a code has no such check today **[source]**. Therefore:
+
+- **While a guest has the desktop open, the Host creates no long-term codes**, neither in the interface nor in the console nor through the service pipe. This includes old six-digit codes, which always pair for the long term. The user has to disconnect the guest first.
+- **When a guest connects, also when it reconnects, an unused long-term code becomes invalid.** Both rules are checked under the state lock, in the same step that gives the guest the desktop. So either the code comes first and is voided, or the guest comes first and the code is refused. No picture is sent before.
+- A pairing whose client has already proven the code (CLAIMING) is completed. The code is of no use to the guest then.
+- Temporary codes can still be created. Someone who reads one gets no more than the guest already has.
+
+This is a barrier against a careless moment, not against a guest who controls the computer and installs something else.
 
 ## 5. Ending access, control and takeover
 
@@ -202,8 +208,9 @@ Measures without a limit: the Host shows every guest with its name, role, durati
 | Revoke while a pairing is being saved | The pending pairing is withdrawn. The existing withdrawal mechanism already covers this race | None |
 | Create another code, whatever its purpose | The unused code becomes invalid | Not affected |
 | Remove a paired device or browser | Token removed from memory at once and then from disk | All its desktops, terminals and transfers end at once |
-| Host disconnects a guest, or revokes its used code | The guest loses its right to reconnect at once | Ends at once, whether controlling or watching |
-| A paired device takes over from a guest | The guest keeps its right to reconnect, but only to watch | **Continues without input** |
+| Host disconnects a guest, or revokes its used code | The guest loses its right to reconnect at once | Ends at once |
+| A paired device takes over from a guest | The guest keeps its right to reconnect for 5 minutes | The guest's desktop connection ends |
+| A guest connects or reconnects | An unused long-term code becomes invalid | Not affected |
 | Turn off remote access | The code and all guests end. Pairings stay but cannot connect | All end |
 | Restart the Host | The code and all guests end. Pairings stay | All end, paired devices can return |
 
@@ -211,106 +218,57 @@ Measures without a limit: the Host shows every guest with its name, role, durati
 - Removing a device works while remote access is off, as today.
 - A removed browser gets `deskpane:invalid_token` when it connects. It has verified the public key of the Host by then, so it can say 「此主机已取消配对」 and offer to delete the entry.
 
-### 5.2 Who has control
+### 5.2 One desktop connection
 
-These rules follow [ADR 0001](../adr/0001-concurrent-host-sessions.md). Guests add the last three rows. The ADR should be extended with them when phase 9 is built.
+| Someone wants the desktop | It is free | A guest has it | A paired device has it |
+| --- | --- | --- | --- |
+| Paired device, opened by the user | Gets it | "In use by a guest" with **接管** | "In use", as today |
+| Paired device, automatic reconnect | Gets it | The same message. **It never takes over by itself** | "In use", retried as today |
+| Guest, opened or **重新连接** clicked | Gets it with normal control | "In use" | "In use", no way to take over |
+| Guest, automatic reconnect | Gets it, unless it was taken over | "In use" | "In use" |
 
-| Situation | Result |
-| --- | --- |
-| A client opens the desktop, control is free | It gets control |
-| Several open it at the same moment | One gets control, the others watch |
-| A client opens the desktop while someone has control | It watches and sees **接管** |
-| A paired client clicks **接管** | It gets control. The former controller watches |
-| The controller leaves, switches to view only or loses its connection | Control is free as soon as the Host notices. Held keys and buttons are released. Those watching keep watching and can click **接管** |
-| The former controller reconnects by itself | It gets control back if control is free, unless it had been taken over. For a guest, also unless anyone else had control meanwhile |
-| A guest is watching, a paired device has control | **接管** is not offered. The Host refuses a request anyway |
-| A guest is watching, control is free | The guest can click **接管** |
-| A guest that was taken over reconnects | It watches, even if control is free, until it clicks **接管** |
+- Terminals, file transfers and other sessions without a desktop do not take the place and are not touched by a takeover.
+- The desktop is free as soon as the Host notices that a connection ended, without a grace period, as in [ADR 0001](../adr/0001-concurrent-host-sessions.md). The view-only part of that ADR is still not implemented, and this design does not change it.
+- "In use" never extends the 5 minutes of a guest.
 
-**A takeover is always a click.** Automatic reconnects never contain the request. This applies to the app and to paired browsers alike.
+### 5.3 Takeover
 
-### 5.3 Protocol and races
+**Protocol.** All fields are optional and used only by clients and Hosts that announce the capability `guest_takeover`. Old paired clients get "in use" as today.
 
-The new capability is `shared_desktop`. Hello also says whether the user opened the desktop or whether this is a reconnect of a client that was controlling or watching.
+- `session_busy` contains `holder: guest` and the name of the guest if a paired device was refused because of one. A guest learns only that the desktop is in use.
+- Hello contains `take_over: true` only when the user has just clicked **接管**. Each click opens exactly one connection with it.
+- Hello contains `automatic: true` when the client reconnects without a click.
 
-- Host to client: `desktop_control { role, holder: none, guest or device, can_take, revision }`, after Welcome and at every change. A guest does not learn the name of a paired device.
-- Client to Host: `take_control { revision }`, only after a click. `revision` is the state the user saw.
+**Takeover names the role, not one connection.** It means "give me the desktop if a guest has it". If the request named a certain connection, a guest who reconnects again and again would make every click stale.
 
-The Host keeps **one owner per desktop**: the session and a number that grows with every change. Takeover runs under one lock in the order of the ADR: mark the old owner as watching, release its keys, buttons and gamepad, then enter the new owner, then inform both. Every input is checked against owner and number under the same lock, also input that arrives through WebRTC. If releasing fails, input stays off and an error is shown.
+**On the Host:**
+
+1. Under the state lock: check that the sender is paired, that access is on and that a guest has the desktop. A `take_over` from a guest is ignored.
+2. In the same step, mark the guest as taken over and reserve the place for this one connection. From now on everybody else gets "in use".
+3. End the guest's desktop connection with the reason `taken_over`. The present stop signal drops the whole session, also during a blocked write. Its cleanup releases keys, buttons and gamepad and stops picture, sound and WebRTC. **The guest is not removed.** The present "disconnect" of the Host does that in addition ([`local/host.rs:189`](../../host/crates/deskpane-host/src/local/host.rs#L189)) and must not be reused as it is.
+4. When the cleanup has finished, check pairing and access again, then let the paired device in. Its input is accepted only from here on.
+5. If the cleanup takes longer than 5 seconds, the reservation ends and the paired device gets "in use". The place becomes free when the cleanup is really done.
+
+**The guest** sees 「已配对设备接管了此主机」 with the time left and **重新连接**. The 5 minutes start when its connection ends. The page does not reconnect by itself. The Host makes sure of it: it refuses `automatic` from a guest that was taken over with `taken_over`, so that a guest who missed the reason and takes it for a network failure also stops. A click clears the mark if the desktop is free, and the guest has normal control again. If the desktop is in use, it gets 「其他设备正在使用此主机」 and can try again until the 5 minutes are over.
+
+### 5.4 Races
 
 | Race | Result |
 | --- | --- |
-| Two paired devices click together | The first wins. The second has an old `revision`, sees the new holder and can click again |
-| The guest leaves just before the click arrives | Control is free, and the click takes it |
-| Another client got control just before | Old `revision`: refused, the new state is shown |
-| Input of the old controller arrives late | Dropped, because its number is old. It does not become valid if it gets control again |
-| The new controller is removed, or access is turned off, during takeover | The pairing is checked again under the state lock. Control stays free. The guest keeps watching |
-| The guest reconnects during takeover | It comes back watching. The role is stored with the guest, not with the connection |
-| An old session ends late | It clears only its own entry. Today the cleanup clears the slot of whoever is in it ([`session.rs:2158`](../../host/crates/deskpane-host/src/session.rs#L2158)), which is safe only because nobody else can enter before |
+| The guest reconnects while the takeover is running | "In use", because the place is reserved |
+| The guest reconnects again and again while the paired device has the desktop | "In use" every time. Its 5 minutes continue, and the paired device notices nothing |
+| The guest leaves, or its connection is replaced, just before the click arrives | If the place is free, the click simply opens the desktop. If the same or another guest has it by then, the click takes over |
+| Another paired device has got the desktop just before | "In use". The click does not work against paired devices |
+| Two paired devices click together | The first reserves the place, the second gets "in use" |
+| The new device disappears during the takeover | The reservation ends with its connection. The place is free, and the guest can click **重新连接** |
+| The new device is removed, or access is turned off, during the takeover | Step 4 refuses it. If access is off, the guest is gone too |
+| **The paired device loses its connection briefly** | The Host notices after at most 6 seconds. Until then everybody gets "in use", also the device itself, which tries again as today. Then the place is free, and the first to arrive gets it. If a guest clicks first, the automatic reconnect of the paired device finds the guest, stops and shows **接管**. It does not take the desktop back by itself |
+| Guest and paired device arrive at a free desktop together | One gets it under the lock. If it is the guest, the paired device sees **接管** |
+| Late input of the guest | Never applied. The session that would read it has ended before the paired device gets in, also for input over WebRTC |
+| An old session ends late | It clears only its own entry. Today the cleanup clears the place of whoever is in it ([`session.rs:2158`](../../host/crates/deskpane-host/src/session.rs#L2158)), which would delete a reservation. Entry and reservation need a number of their own |
+| A long-term code is created while a guest connects | Decided under the state lock, see 4.5 |
 
-A client without the capability cannot watch and gets "in use" as today. If such a client is taken over, the Host stops its input and sends the existing `control_state` with `active: false` ([`session.rs:3807`](../../host/crates/deskpane-host/src/session.rs#L3807)). It then looks like a pause by the Host.
-
-### 5.4 What assumes a single session today
-
-All rows **[source]** unless noted.
-
-| Area | Today | Needed |
-| --- | --- | --- |
-| Admission | One ID and one `DesktopSession` for the Host ([`session.rs:2095`](../../host/crates/deskpane-host/src/session.rs#L2095), [`:757`](../../host/crates/deskpane-host/src/session.rs#L757)) | A list of sessions and a separate owner of control. Status, tray, `DisconnectDesktop`, `end_when_gone` and the nearby check read these fields |
-| Input | Every session holds its own keys, and the client itself says whether it is active ([`session.rs:3134`](../../host/crates/deskpane-host/src/session.rs#L3134)). The only limit is that there is one session | The Host decides who may send input |
-| End of a session | Clears file and image offers, clipboard and Linux sharing of the whole Host ([`session.rs:2146`](../../host/crates/deskpane-host/src/session.rs#L2146)) | Only the owner's resources, or a watcher that leaves would break the controller |
-| Gamepad | A session claims it when it starts and thereby takes it from the previous one ([`session.rs:2321`](../../host/crates/deskpane-host/src/session.rs#L2321), [`gamepad.rs:94`](../../host/crates/deskpane-host/src/gamepad.rs#L94)) | Claim it with control |
-| Clipboard | One source per desktop ([`session.rs:1162`](../../host/crates/deskpane-host/src/session.rs#L1162)) | Belongs to the owner. Watchers get none |
-| Virtual display | Belongs to the controlling client | Stays with the owner. Watchers follow layout changes |
-| **Capture, Windows** | Every stream starts its own duplication of the display ([`dxgi.rs:831`](../../host/crates/deskpane-media-win/src/capture/dxgi.rs#L831)). Windows refuses a second one of the same display in one process with `E_INVALIDARG` ([docs](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput), **[docs]**). **A second session would get no picture** | One capture per display for all sessions |
-| Encoder, Windows | One pipeline per stream, with its own bitrate, repair and picture size. But a failure puts the encoder type on hold for the whole process ([`policy.rs:1329`](../../host/crates/deskpane-media-win/src/encode/policy.rs#L1329)) | Own pipeline is right. A failure of a watcher must not affect the controller |
-| Capture and encoder, Linux | One helper process with one video and one audio route, encoding in software. A second stream replaces the first ([`linux/mod.rs:876`](../../host/crates/deskpane-host/src/linux/mod.rs#L876), [`:76`](../../host/crates/deskpane-host/src/linux/mod.rs#L76)) | Several routes in the helper |
-| Sound, Windows | One recording and one Opus encoder per stream. The documentation says nothing against several recordings **[docs]** | Test two. If it fails, share the recording |
-| WebRTC, #80 | The peer belongs to its session, so several can exist. But it is **stopped when the client is not in control**, and it is offered only to guests | Keep it for watching. Only the input channel closes |
-| Pressure on file transfers | One value for the Host, written by the current stream ([`session.rs:3419`](../../host/crates/deskpane-host/src/session.rs#L3419)) | Only the controller's stream writes it |
-
-### 5.5 One encoding for all, or one for each
-
-| | One shared encoding | One encoding per client |
-| --- | --- | --- |
-| Codec | The common one. The WebRTC path of #80 needs H.264, so the controller's app would lose HEVC and 4:4:4 | Each its own |
-| Size, frame rate | The same for all | Each its own. A phone gets 1080p, the controller its full size |
-| Bitrate | The slowest client decides, or it drops frames | Each its own |
-| Lost packets | Every repair request changes the stream of all. Repair with older reference frames follows what **one** receiver has | Each its own, as in the code today |
-| Weak guest | Its new key frames cause peaks for the controller | Its own queue drops frames. The controller notices nothing on the network side |
-| Cost | Hardly more than today | One color conversion and one hardware session more |
-| Change to the code | Rate control, repair and presentation in `video_stream.rs` would need a new design | The pipeline stays. Only capture is taken out and shared |
-
-**Recommendation: one shared capture, one encoding per client.** The capture thread already hands pictures over through a mailbox that keeps only the newest one ([`capture_worker.rs:136`](../../host/crates/deskpane-media-win/src/pipeline/capture_worker.rs#L136)), so a slow reader does not hold it up. It needs one mailbox per client, and the frame rate, cursor and preview settings must move from the capture ([`capture_worker.rs:189`](../../host/crates/deskpane-media-win/src/pipeline/capture_worker.rs#L189)) to the readers.
-
-**The controller comes first:**
-
-- A watcher gets at most 1080p, 30 frames a second and 8 Mbit/s. It does not raise the capture rate.
-- Each client has its own connection ([ADR 0002](../adr/0002-connection-per-session.md)), queue and rate control. If the controller's rate control reports congestion, watchers go down to 2 Mbit/s first.
-- If the encoder is overloaded or no hardware session is free, the watcher loses its picture and is told so. The controller never falls back to a slower encoder because of a watcher.
-- **At most two desktop sessions at first, and at most one of them a guest.** One place thus always remains for a paired device. Raise the number after measurements.
-
-**Performance risks.** All of these need measuring on real machines, nothing was measured:
-
-- Both encoders and the capture use one graphics context with a lock. A long conversion for the watcher can delay the controller by part of a frame. If so, the watcher needs its own device with a shared texture, which is more work.
-- Weak integrated graphics may not manage a 4K stream at 60 or 120 frames together with a second one.
-- NVIDIA lists 12 simultaneous encoder sessions for current GeForce cards ([table](https://developer.nvidia.com/video-encode-decode-support-matrix), **[docs]**). No limits were found for Intel, AMD and old drivers.
-- A second software encoder on Linux costs about as much processor time as the first. On a Steam Deck this is probably too much **[inferred]**. There, only a small and slow second picture, or sharing one encoding, will work.
-- Both streams share the upload of the Host.
-
-**Size.** This is the largest phase of the plan. It splits into four pull requests: sessions and owner of control without pictures (medium), shared capture and second encoder on Windows (large), app and browser including WebRTC while watching (medium), Linux (medium to large, can follow later). Until its part is done, a Linux Host behaves as described in 5.6. Most of the risk is in the second part and in testing on NVIDIA, AMD and Intel.
-
-### 5.6 Before shared desktops exist
-
-**Shared desktops are not required for the first release of short numbers.** Codes, pairing, links and reconnecting work without them. Only takeover behaves differently, because the Host can serve one desktop. Proposal for that time:
-
-- A paired device that finds a guest in the desktop sees 「临时访客“Chrome · Windows”正在使用此主机」 and **接管**. `session_busy` gets the optional fields `holder` and `visit` for this, sent only to clients that announce support. The click opens one new connection whose Hello contains `take_over` with this visit.
-- The Host checks under the state lock that the pairing is valid and the same guest is still there. It marks the guest as "may only watch", ends its desktop connection, which releases its keys, waits up to 5 seconds until the slot is empty and gives it to the paired device. The slot is reserved meanwhile. If the wait fails, the paired device gets "in use" and can try again.
-- **The guest loses the picture but keeps its 5 minutes.** Its page says 「已配对设备接管了此主机，暂时无法观看」. It does not reconnect by itself. If the desktop becomes free within the 5 minutes, **重新连接** brings it back watching, and it can then click **接管**. After that it needs a new code.
-- The Host already enforces the role, so nothing changes for the guest later except that the picture continues.
-- Between paired devices nothing changes until phase 9: the second one gets "in use".
-
-This differs from requirement 11 in one point, the lost picture, and therefore needs the owner's consent. It is the first question in section 14.
+A modified guest can leave out `automatic` and thereby come back to a **free** desktop without a click. That gives it nothing that a click would not. It never gets a desktop that is in use.
 
 ## 6. Key exchange
 
@@ -386,7 +344,7 @@ The Host accepts `device` only for the long-term purpose. For a retry it recogni
 | Someone in the LAN | Announce a false Host with a familiar name, or answer in place of an IP address, and then guess once for each time the user submits. Use up the attempts | Learn the code, pass the exchange on to the real Host |
 | Someone with the number | Reach the Host through the relay, use up the 5 attempts for outside, cause load | Tell whether a code exists or what it is for, pair without the code, block the LAN |
 | Someone with a way to the Host and the code | Use the code first. The owner then sees "used" and the unknown name on the Host | Use it a second time, get more than the purpose of the code |
-| A guest | Take control when nobody has it, watch and listen | Pair, take over from a paired device, get control by reconnecting |
+| A guest | Use the desktop when it is free, also after a takeover | Pair, take over from a paired device, get a desktop that is in use by reconnecting |
 | Another Host after a wrong answer | See the name and kind of the client only after guessing the code | Read the code |
 
 The remaining weakness against strangers is availability, see 7.5.
@@ -512,7 +470,7 @@ A report that arrives later completes the display without changing the code. A H
 
 ### 8.1 Temporary visit
 
-The key, public key, relay and Host name go to `sessionStorage` when KE2 has shown the temporary purpose, before the page sends KE3. The token follows as soon as it arrives. After a reload the page reconnects by itself, with the role that the Host remembers. Sound waits for a click. The page stops after 5 minutes instead of 2 (`GIVE_UP_MS`). The desktop app keeps the same values in memory only.
+The key, public key, relay and Host name go to `sessionStorage` when KE2 has shown the temporary purpose, before the page sends KE3. The token follows as soon as it arrives. After a reload the page reconnects by itself, but not after a takeover. Sound waits for a click. The page stops after 5 minutes instead of 2 (`GIVE_UP_MS`). The desktop app keeps the same values in memory only.
 
 | Risk | Handling |
 | --- | --- |
@@ -680,7 +638,7 @@ Text comes from the shared catalog in English, Simplified and Traditional Chines
 │                                                          │
 │  [ 自动发现 ]  [ 短号 ]  [■ 手动 IP ]                    │
 │                                                          │
-│  地址   [ 192.168.1.20           ]  端口 [ 39450 ]       │
+│  地址   [ 192.0.2.20             ]  端口 [ 39450 ]       │
 │  码     [ K7Q-2MX                                 ]      │
 │                                                          │
 │                                  [ 关闭 ]  [ 连接 ]      │
@@ -717,7 +675,7 @@ One area for the code. First the purpose, then the code:
 ```text
 ┌─ 连接此电脑 ─────────────────────────────────────────────┐
 │  短号   482 913 057                    [复制]  [···]     │  ··· 更换短号 / 停用短号
-│  地址   192.168.1.20:39450             [复制]            │
+│  地址   192.0.2.20:39450               [复制]            │
 │                                                          │
 │  用途   (●) 临时使用   ( ) 长期配对                      │
 │         连上后不限时长，断开超过 5 分钟需要新码。        │
@@ -726,7 +684,7 @@ One area for the code. First the purpose, then the code:
 
 ┌─ 连接此电脑 ─────────────────────────────────────────────┐
 │  短号   482 913 057                    [复制]  [···]     │
-│  地址   192.168.1.20:39450             [复制]            │
+│  地址   192.0.2.20:39450               [复制]            │
 │                                                          │
 │  临时使用                               剩余 9:41        │
 │                                                          │
@@ -739,7 +697,7 @@ One area for the code. First the purpose, then the code:
 └──────────────────────────────────────────────────────────┘
 
 ┌─ 临时访问 ───────────────────────────────────────────────┐
-│  Chrome · Windows   只读观看   1 小时 12 分     [断开]   │
+│  Chrome · Windows   使用中     1 小时 12 分     [断开]   │
 │  Safari · iPhone    已断开，4:32 内可重连       [断开]   │
 └──────────────────────────────────────────────────────────┘
 ┌─ 已配对设备 ─────────────────────────────────────────────┐
@@ -753,7 +711,7 @@ One area for the code. First the purpose, then the code:
 - If a code is unused, creating another one says 「上一个码将作废」 next to the button, without a question. The purpose of an existing code cannot be changed.
 - As soon as a code is used, the area shows 「已被“Chrome · Windows”使用」 with the purpose, and **重新生成**. The other states are 「已过期」, 「已撤销」, 「错误次数过多，已作废」 and 「外网尝试过多，此码现在只能在局域网内使用」.
 - The states of number and link are in section 7.6. The code area is never hidden because of them.
-- While a guest has the desktop open, **长期配对** is disabled: 「请先断开临时访客」 (section 4.5).
+- While a guest has the desktop open, **长期配对** and the old code are disabled: 「请先断开临时访客」. If a guest connects while a long-term code is unused, the area shows 「有临时访客接入，长期配对码已作废」 (section 4.5).
 - Removing asks once: 「移除“Chrome · Windows”？正在进行的连接会立即断开，之后需要新的码。」
 - Linux keeps its choice about sound as a checkbox for temporary use: 「允许听到此电脑的声音」.
 - With the Windows service, creating a code still needs an administrator, and ordinary users see only purpose and time left. The device menu, the tray and the console show the same states.
@@ -791,34 +749,31 @@ After 断开 in a temporary visit:
 
 A link opens the same page with both fields filled in. Without paired Hosts the first section is missing. The warning about shared computers appears **before** connecting, because the purpose is known only afterwards. **取消配对** right after the success is the way back.
 
-### 10.4 Control bar, app and browser
+### 10.4 Desktop in use, app and browser
 
 ```text
-A guest after a takeover:
+A paired device while a guest has the desktop:
 ┌──────────────────────────────────────────────────────────┐
-│  只读观看 · 已配对设备正在控制                           │
+│  临时访客“Chrome · Windows”正在使用此主机。              │
+│  接管后，对方会断开。                                    │
+│                                  [ 取消 ]  [ 接管 ]      │
 └──────────────────────────────────────────────────────────┘
 
-Nobody has control:
+The guest after a takeover:
 ┌──────────────────────────────────────────────────────────┐
-│  只读观看 · 当前无人控制                    [ 接管 ]     │
-└──────────────────────────────────────────────────────────┘
-
-A paired device while a guest has control:
-┌──────────────────────────────────────────────────────────┐
-│  “访客 Chrome · Windows”正在控制            [ 接管 ]     │
+│  已配对设备接管了此主机。                                │
+│  对方离开后，可在 4:32 内重新连接，之后需要新的码。      │
+│                   [ 结束访问 ]   [ 重新连接 ]            │
 └──────────────────────────────────────────────────────────┘
 ```
 
 | Situation | Text |
 | --- | --- |
-| The guest was taken over | 已配对设备接管了控制。你可以继续观看，键盘和鼠标已停用 |
-| A paired device was taken over by another | “MacBook Pro”接管了控制。你可以继续观看，或再次接管 |
-| The controller has left | 当前无人控制，点“接管”开始控制 |
-| Click came too late | 控制权刚刚发生变化，请重试 |
-| Before phase 9, guest | 已配对设备接管了此主机，暂时无法观看。4:32 内可重新连接，之后需要新的码 |
-| No place left | 观看人数已满，请稍后重试 |
-| Watcher without a picture for lack of capacity | 主机性能不足，暂时无法观看 |
+| Paired device, automatic reconnect finds a guest | The first sketch. Nothing happens without a click |
+| Takeover failed or came too late | 其他设备正在使用此主机，请稍后重试 |
+| Guest clicks while the desktop is in use | 其他设备正在使用此主机。4:32 内可以再试 |
+| The 5 minutes are over | 重新连接的时间已过，请向主机要一个新的码 |
+| Paired device finds another paired device | 其他设备正在控制, as today |
 
 ### 10.5 Keeping new and old codes apart
 
@@ -847,36 +802,33 @@ The new code and the old six digits have the same length. These measures prevent
 - Until phase 7 replaces the interface, the present **Create pairing code** counts as this choice, so nothing breaks in between.
 - **A new client uses it** only for a Host that does not know the new messages, and only if the user typed six digits. The client first tries the new way. It never sends a code with a letter in the old way, even if someone in the network pretends to be an old Host. Only for old Hosts does manual IP show the optional fingerprint field, because there the old weakness remains.
 - With an old Host found by discovery, the client does not accept six digits, because the announced key would be unverified. Nearby approval compares digits and is safe.
-- **Removal:** two more stable releases and at least 90 days after the new Host interface of phase 7. Phase 10 then removes the six digits, Tickets in the dialog, old pairing info and session keys at both ends. An app that is older then can still use saved pairings and nearby approval, and has to be updated for a new pairing with a code.
+- **Removal:** two more stable releases and at least 90 days after the new Host interface of phase 7. Phase 9 then removes the six digits, Tickets in the dialog, old pairing info and session keys at both ends. An app that is older then can still use saved pairings and nearby approval, and has to be updated for a new pairing with a code.
 
 Other points:
 
 - A Host rolled back to 0.2.3-rc.5 or earlier forgets which devices are browsers, and a later update then grants them terminal and files (`trust_pairings`, [`config.rs:93`](../../host/crates/deskpane-host/src/config.rs#L93)). Remove paired browsers before such a rollback.
-- The service pipe rejects unknown fields, so new data goes only into answers to new requests, as `temporary` does today. Old requests stay for old trays. An old tray sees the first desktop session only.
+- The service pipe rejects unknown fields, so new data goes only into answers to new requests, as `temporary` does today. Old requests stay for old trays.
 - **Relay turned off** (`relay_url: "off"`): no number, no report, no link. An existing number stays reserved. Codes work in the LAN. **Own relay:** codes work in the app, but the published page cannot contact that relay.
 - **QUIC turned off** (`enabled: false` in `iroh.json`): only the TLS fallback of section 7.3 is left, for long-term pairing.
-- The Swift client in `client-macos/` has its own dialog with Ticket and six digits. It is not changed. It needs an old code from the Host and loses new pairings with phase 10.
+- The Swift client in `client-macos/` has its own dialog with Ticket and six digits. It is not changed. It needs an old code from the Host and loses new pairings with phase 9.
 
 ## 12. Phases
 
-Each phase is one pull request that can be merged alone, except phase 9. No phase shows a feature before the other side supports it.
+Each phase is one pull request that can be merged alone. No phase shows a feature before the other side supports it.
 
 | # | Content | Main files | Done when |
 | --- | --- | --- | --- |
 | 1 | **Directory.** Worker, object, signature check, limits, deployment guide | `deploy/directory/`, new workflow, `docs/` | Local tests cover collisions, replay, clock errors, expiry, change, limits and CORS. CPU stays under 10 ms. The owner makes the first deployment |
 | 2 | **Codes and key exchange.** Number, code, OPAQUE wrapper with purpose in the context, `device` signature, messages, documentation of the protocol | New crate `deskpane-code`, `deskpane-protocol`, `protocol/schema.md` | Tests for wrong code, wrong key, wrong connection, changed purpose and swapped messages. Builds for all platforms and WebAssembly in CI, size recorded |
-| 3 | **Host.** One code record, new ALPN, `locate`, divided attempts, guests with roles, takeover as in 5.6, code and approval side by side, reports, console commands. No new interface | `iroh_server.rs`, `server.rs`, `session.rs`, `temporary.rs`, `pairing.rs`, `policy.rs`, `config.rs`, `cli.rs`, `README.md` | The tests of 12.1 pass against a local directory, and those for the LAN without any directory |
+| 3 | **Host.** One code record, new ALPN, `locate`, divided attempts, guests, takeover, no long-term codes while a guest has the desktop, code and approval side by side, reports, console commands. No new interface | `iroh_server.rs`, `server.rs`, `session.rs`, `temporary.rs`, `pairing.rs`, `policy.rs`, `config.rs`, `cli.rs`, `README.md` | The tests of 12.1 pass against a local directory, and those for the LAN without any directory |
 | 4 | **App.** Three tabs with one code, both purposes, temporary key in memory, takeover, lookup for paired Hosts with a new relay | `main_window.rs`, `main_window/pairing.rs`, `transport/`, `controller.rs`, catalog | Every way works with a console Host for both purposes. Nothing of a temporary visit remains on disk. No lookup from `presence.rs` |
 | 5 | **Browser, temporary.** Link, both fields, `sessionStorage`, tab lock, session keys still accepted. Stops before KE3 for long-term codes | `client-web/`, `package-web.sh`, `docs/web-client.md` | Reload continues the visit, a duplicated tab does not. The link leaves the address before any other request. A page that only loads uses up nothing |
 | 6 | **Browser, long-term.** IndexedDB, list, unpairing, access kind instead of `guest`, takeover | `client-web/`, `session.rs`, `policy.rs`, `local/` | WebRTC works for paired browsers. Terminal, files and updates are refused. Removing it on the Host ends the session at once |
-| 7 | **Host interface.** One code area, purpose, countdown, link, guests with roles, devices, old code, tray, elevation | `local_host.rs`, `local/`, `winsvc/`, catalog, `docs/pairing.md` | All states of 7.6 and 10.2 on Windows, Linux and macOS in three languages. Old trays work with the new service |
+| 7 | **Host interface.** One code area, purpose, countdown, link, guests, devices, old code, tray, elevation | `local_host.rs`, `local/`, `winsvc/`, catalog, `docs/pairing.md` | All states of 7.6 and 10.2 on Windows, Linux and macOS in three languages. Old trays work with the new service |
 | 8 | **Only TCP.** The exchange over TLS for long-term pairing | `server.rs`, `session.rs`, `transport/tls.rs`, `deskpane-code` | With UDP blocked, pairing works and the certificate is saved. Temporary codes are refused and stay valid |
-| 9 | **Shared desktop**, sections 5.2 to 5.5, in four pull requests: 9a sessions and owner of control, 9b shared capture and second encoder on Windows, 9c app and browser, 9d Linux | 9a `session.rs`, `gamepad.rs`, `local/`, `capabilities.rs`. 9b `deskpane-media-win/src/pipeline*`, `video_stream.rs`, `audio_stream.rs`. 9c `client-gpui/`, `client-web/`, `webrtc.rs`. 9d `linux/` | The tests for shared desktops in 12.1 and the limits below on real machines with NVIDIA, AMD and Intel |
-| 10 | **Removal** of the six digits, Tickets in the interface and session keys | As above | No earlier than section 11 says, and after phase 8 |
+| 9 | **Removal** of the six digits, Tickets in the interface and session keys | As above | No earlier than section 11 says, and after phase 8 |
 
-1 and 2 are independent. 3 needs both, and #80 and #81. 4 and 5 need 3 and can run in parallel. 6 needs 5. 7 needs 4 to 6. **The first release of short numbers is complete with phase 7.** 8 needs 4. 9a needs 3, 9c needs 9a and 9b, 4 and 6. **Phase 9 is not required for the first release**, if the owner accepts section 5.6.
-
-**Limits for phase 9**, compared with one client on the same machine: with one watcher, the controller's median and 95th percentile of the time from capture to sending grow by at most 2 ms, its frame rate drops by at most 2 %, and its bitrate stays the same if the upload has room. A watcher with 5 % packet loss and 1 Mbit/s makes no measurable difference for the controller. These numbers are proposals. If a machine misses them, it does not offer watching.
+1 and 2 are independent. 3 needs both, and #80 and #81. 4 and 5 need 3 and can run in parallel. 6 needs 5. 7 needs 4 to 6. **The first release of short numbers is complete with phase 7.** 8 needs 4. 9 needs 8.
 
 ### 12.1 Tests that decide
 
@@ -908,13 +860,14 @@ Guests and control:
 
 - Admission at 9:59 and 10:01. Reconnect after 4:59 and 5:01, repeated over several hours, with the timer cleared each time.
 - Sleep during a visit and while disconnected, clock moved in both directions.
-- Takeover while the guest holds a key, a mouse button or drags: they are released before the first input of the new controller. Later input of the guest has no effect, over QUIC and WebRTC.
-- A guest that was taken over reconnects 100 times, also with changed messages: always watching. With free control, a click gives it control.
-- Every race of 5.3. Automatic reconnects never contain a takeover.
-- Before phase 9: takeover leaves the guest its 5 minutes. A failed takeover leaves no occupied slot.
-- Each row of section 5.1, with a controlling and a watching guest, WebRTC and a terminal of a paired app.
-- While a guest has the desktop, the Host creates no long-term code.
-- Shared desktop: a watcher that comes, goes, stalls or crashes does not interrupt picture, sound, clipboard, gamepad, files and virtual display of the controller. Different sizes, frame rates and codecs at the same time. Lock screen, change of resolution and removed displays with two clients.
+- Takeover while the guest holds a key, a mouse button or drags: they are released before the first input of the paired device. Later input of the guest has no effect, over QUIC and WebRTC. A running terminal and file transfer continue.
+- After a takeover the guest is still registered. It returns after 4:59 with a click and has normal control, and is refused after 5:01. An automatic reconnect is refused, also if the reason for the end was lost.
+- A guest that reconnects 100 times in a row, during a takeover and while the paired device has the desktop, never gets in, and its 5 minutes do not start again. A single click of the paired device is enough against such a guest.
+- The paired device loses its network for 3, 8 and 20 seconds, with and without a guest that clicks meanwhile. Its automatic reconnects never contain `take_over`.
+- `take_over` from a guest, and from a paired device against another one, has no effect.
+- Every other race of 5.4. A failed takeover leaves neither a reservation nor an occupied place.
+- Each row of section 5.1, with a guest in both states, WebRTC and a terminal of a paired app.
+- While a guest has the desktop, the Host creates no long-term and no old code, through interface, tray, console and pipe. When a guest connects or reconnects, an unused one is void before the first picture. Both orders of creating and connecting at the same moment, repeated.
 
 General:
 
@@ -926,8 +879,8 @@ General:
 | Risk | Assessment |
 | --- | --- |
 | Temporary visits without a time limit | Accepted by the owner, see 4.4 |
-| A guest that was taken over sees what the paired user does | Follows from requirement 11. The controller sees that someone is watching, the Host can disconnect the guest |
-| A guest reads a long-term code from the screen or creates one | Barrier in 4.5, needs a decision. No protection against a guest who installs something |
+| The guest gets the desktop when a paired device loses its connection | The paired device takes it back with one click. A grace period would keep the desktop occupied after every lost connection |
+| A guest gets at a long-term code | Not while it has the desktop, see 4.5. No protection against a guest who installs something |
 | A stranger with the number uses up the outside attempts or the free daily requests | Costs availability outside, not access. The LAN keeps 5 attempts and approval. Change the number |
 | Someone in the LAN uses up all attempts | Approval by one click, or a new code. A console Host has only the latter |
 | 30 bits are less than the 35 of the first draft | Enough, because guessing is only possible online and ends after 10 attempts |
@@ -937,14 +890,24 @@ General:
 | Malicious browser extensions, a copied browser profile | Desktop access until removed on the Host |
 | Cloudflare sees IP addresses with numbers and keys | Not stored by us. Described in the user documentation |
 | The directory is one object in one region | Slower for distant users. Only for the first connection and a changed relay |
-| Watching slows down the controller | Limits in section 12, first with two sessions only |
 
-Assumptions to verify early: the size and WebAssembly build of `opaque-ke` and the check of KE2 with a copied state (phase 2), CPU time on the free plan, whether WAF limits stop requests before they count, the rights of the deployment token and row counts for index updates (all phase 1), and for phase 9 a small experiment with one capture and two encoders on the three graphics vendors before 9b starts.
+Assumptions to verify early: the size and WebAssembly build of `opaque-ke` and the check of KE2 with a copied state (phase 2), CPU time on the free plan, whether WAF limits stop requests before they count, the rights of the deployment token and row counts for index updates (all phase 1).
 
 ## 14. Decisions for the owner
 
-1. **How does takeover work until shared desktops exist (phase 9)?**
-   - **Recommended:** release short numbers without waiting. If a paired device takes over, the guest loses the picture for that time but keeps its 5 minutes, and comes back watching (section 5.6). If the paired device stays longer than 5 minutes, the guest needs a new code.
-   - Alternative: wait with the first release until phase 9 is done. Everything then behaves as required from the start, but the largest and least certain phase delays the rest.
-   - Alternative: no takeover until phase 9. The paired device sees "in use", and someone has to disconnect the guest at the Host. This is the least work, but the owner of the computer can be locked out by a guest.
-2. **May long-term codes be created while a guest has the desktop open?** Recommended: no, because the guest could read the code from the screen (section 4.5). The user has to disconnect the guest first. The alternative is to allow it with a warning.
+None are open. The owner has approved this design. The last two decisions are in requirements 10 to 12: one desktop connection at a time, with takeover from a guest by a click, and no long-term codes while a guest has the desktop.
+
+## Appendix A. If shared viewing is wanted later
+
+Not planned, not part of any phase and not needed by anything above. This keeps what was found in the code, all **[source]** unless noted.
+
+**What stands in the way of two desktop sessions:**
+
+- **Windows capture.** Every stream opens its own duplication of the display ([`dxgi.rs:831`](../../host/crates/deskpane-media-win/src/capture/dxgi.rs#L831)). Windows refuses a second one of the same display in one process ([docs](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput), **[docs]**).
+- **Linux.** The helper has one video and one audio route, and a second stream replaces the first ([`linux/mod.rs:876`](../../host/crates/deskpane-host/src/linux/mod.rs#L876)). Encoding is done in software.
+- **Input.** The client itself says whether it is active ([`session.rs:3134`](../../host/crates/deskpane-host/src/session.rs#L3134)). The Host would need an owner of control.
+- **Resources of the whole Host.** The end of any session clears file and image offers and the clipboard ([`session.rs:2146`](../../host/crates/deskpane-host/src/session.rs#L2146)), and every new session takes the gamepad ([`session.rs:2321`](../../host/crates/deskpane-host/src/session.rs#L2321)).
+- **Encoder failures** put the encoder type on hold for the whole process ([`policy.rs:1329`](../../host/crates/deskpane-media-win/src/encode/policy.rs#L1329)).
+- **WebRTC** in #80 stops when the client is not in control.
+
+**Direction:** one shared capture and one encoding per client. The capture already keeps only the newest picture for its reader ([`capture_worker.rs:136`](../../host/crates/deskpane-media-win/src/pipeline/capture_worker.rs#L136)). A shared encoding would force codec, size and bitrate of the weaker client on both, and repairs for one receiver would disturb the other. The second encoding costs graphics or processor time and upload, which was not measured.
