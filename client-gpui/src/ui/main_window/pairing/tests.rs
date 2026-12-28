@@ -66,12 +66,22 @@ fn text(view: &View, field: Field, cx: &mut VisualTestContext) -> String {
     })
 }
 
-fn busy(view: &View, cx: &mut VisualTestContext) -> bool {
-    view.read_with(cx, |view, cx| view.controller.read(cx).pairing_in_progress)
+/// Whether the form reached the controller, which can already have an answer.
+fn sent(view: &View, cx: &mut VisualTestContext) -> bool {
+    view.read_with(cx, |view, cx| {
+        let ctrl = view.controller.read(cx);
+        ctrl.pairing_in_progress || ctrl.code_failure.is_some() || ctrl.pairing_status.is_some()
+    })
 }
 
 fn stop(view: &View, cx: &mut VisualTestContext) {
-    view.update(cx, |view, cx| view.controller.update(cx, |ctrl, _| ctrl.cancel_pairing()));
+    view.update(cx, |view, cx| {
+        view.controller.update(cx, |ctrl, _| {
+            ctrl.cancel_pairing();
+            ctrl.pairing_status = None;
+        });
+        view.forget_problem(cx);
+    });
 }
 
 fn at(field: Field, text: &str) -> Option<Problem> {
@@ -105,9 +115,9 @@ fn the_code_stays_when_the_tab_changes_and_enter_submits() {
             // The message goes as soon as the field changes.
             enter(&view, Field::Number, NUMBER, cx);
             assert_eq!(problem(&view, cx), None);
-            assert!(!busy(&view, cx));
+            assert!(!sent(&view, cx));
             cx.simulate_keystrokes("enter");
-            assert!(busy(&view, cx));
+            assert!(sent(&view, cx));
             stop(&view, cx);
 
             for (code, expected) in [
@@ -117,7 +127,7 @@ fn the_code_stays_when_the_tab_changes_and_enter_submits() {
                 enter(&view, Field::Code, code, cx);
                 cx.simulate_keystrokes("enter");
                 assert_eq!(problem(&view, cx), at(Field::Code, expected), "{code}");
-                assert!(!busy(&view, cx));
+                assert!(!sent(&view, cx));
             }
             // An empty code only moves on to its field.
             enter(&view, Field::Code, "", cx);
@@ -126,7 +136,7 @@ fn the_code_stays_when_the_tab_changes_and_enter_submits() {
             cx.simulate_input(CODE);
             draw(cx);
             assert_eq!(text(&view, Field::Code, cx), CODE);
-            assert!(!busy(&view, cx));
+            assert!(!sent(&view, cx));
 
             cx.simulate_keystrokes("escape");
             view.read_with(cx, |view, _| assert!(!view.pairing.open));
@@ -148,7 +158,7 @@ fn pasting_number_and_code_fills_both_fields() {
                 assert_eq!(text(&view, Field::Number, cx), NUMBER);
                 assert_eq!(text(&view, Field::Code, cx), CODE);
                 view.read_with(cx, |view, _| assert_eq!(view.pairing.method, Method::Number));
-                assert!(!busy(&view, cx), "nothing connects by itself");
+                assert!(!sent(&view, cx), "nothing connects by itself");
             }
         });
     });
@@ -227,7 +237,7 @@ fn an_unfinished_connection_can_be_repeated_with_its_code() {
             });
             draw(cx);
             // It waits for the code, which nobody saved.
-            assert!(!busy(&view, cx));
+            assert!(!sent(&view, cx));
             cx.simulate_keystrokes("enter");
             assert_eq!(problem(&view, cx), at(Field::Code, tr::retry_code_needed()));
             enter(&view, Field::Code, "482913", cx);
@@ -235,7 +245,7 @@ fn an_unfinished_connection_can_be_repeated_with_its_code() {
             assert_eq!(problem(&view, cx), at(Field::Code, tr::retry_code_wrong()));
             enter(&view, Field::Code, CODE, cx);
             cx.simulate_keystrokes("enter");
-            assert!(busy(&view, cx));
+            assert!(sent(&view, cx));
             stop(&view, cx);
             // The normal form always begins a new attempt.
             tab(&view, Method::Address, cx);
@@ -273,7 +283,7 @@ fn the_six_digits_that_are_shown_are_sent() {
                     submit(&view, button, cx);
                     let expected = at(Field::Code, tr::enter_six_digits());
                     assert_eq!(problem(&view, cx), expected, "{code} {button}");
-                    assert!(!busy(&view, cx));
+                    assert!(!sent(&view, cx));
                 }
                 enter(&view, Field::Code, "654 321", cx);
                 view.read_with(cx, |view, cx| {
@@ -285,7 +295,7 @@ fn the_six_digits_that_are_shown_are_sent() {
                     ));
                 });
                 submit(&view, button, cx);
-                assert!(busy(&view, cx), "{button}");
+                assert!(sent(&view, cx), "{button}");
                 stop(&view, cx);
             }
         });
@@ -322,7 +332,7 @@ fn a_pasted_link_replaces_the_attempt_that_was_chosen_before() {
                     ));
                 });
                 submit(&view, button, cx);
-                assert!(busy(&view, cx), "{button}");
+                assert!(sent(&view, cx), "{button}");
                 stop(&view, cx);
             }
         });
