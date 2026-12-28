@@ -149,9 +149,9 @@ fn a_visit_opens_the_desktop_returns_within_five_minutes_and_leaves_nothing() {
     let (host, mut app) = (host("Guest room"), App::new());
     let before = app.files();
     app.enter(host.way(), &code(&host, Purpose::Temporary));
-    let (id, token) = app.act(|ctrl, _| {
+    let (id, key, token) = app.act(|ctrl, _| {
         let visit = &ctrl.visits[0].record;
-        (visit.host_id.clone(), visit.auth_token.clone())
+        (visit.host_id.clone(), visit.cert_fingerprint.clone(), visit.auth_token.clone())
     });
     app.connected();
     app.act(|ctrl, _| {
@@ -200,12 +200,90 @@ fn a_visit_opens_the_desktop_returns_within_five_minutes_and_leaves_nothing() {
     };
     let after = app.files();
     assert_eq!(names(&after), names(&before), "no new file");
-    let key = id.strip_prefix(crate::model::store::VISIT).unwrap();
+    assert!(id.contains(&key));
     for (name, text) in &after {
-        for secret in [key, &token, "Guest room"] {
+        for secret in [&key, &token, "Guest room"] {
             assert!(!text.contains(secret), "{name} contains {secret}");
         }
     }
+}
+
+#[test]
+fn a_new_visit_replaces_the_card_of_an_older_one_at_the_same_host() {
+    let (host, mut app) = (host("Guest room"), App::new());
+    let present = |app: &mut App| {
+        app.act(|ctrl, _| {
+            assert_eq!(ctrl.visits.len(), 1);
+            let id = ctrl.visits[0].record.host_id.clone();
+            assert_eq!(ctrl.selected_host_id.as_ref(), Some(&id));
+            assert_eq!(ctrl.session_host_id(), Some(id.as_str()));
+            assert!(ctrl.own_transport(&id).is_ok_and(|transport| transport.is_some()));
+            id
+        })
+    };
+    let enter = |app: &mut App| {
+        app.enter(host.way(), &code(&host, Purpose::Temporary));
+        app.connected();
+        present(app)
+    };
+    let mut last = enter(&mut app);
+
+    // The card is in the main window, with some time left and without any.
+    for age in [Duration::ZERO, LIFE] {
+        app.act(|ctrl, cx| {
+            ctrl.exit_desktop_session("test", cx);
+            ctrl.age_visit(&last, age);
+            ctrl.expire_visits();
+            assert_eq!(ctrl.own_transport(&last).is_err(), age == LIFE);
+        });
+        let new = enter(&mut app);
+        assert_ne!(new, last);
+        last = new;
+    }
+
+    // The card is in the session window, which stays for the new visit.
+    let window = app.act(|ctrl, _| {
+        ctrl.auto_reconnect = false;
+        let window = ctrl.session_window;
+        ctrl.disconnect_host();
+        ctrl.lifecycle.host_link = HostLink::Error("test".into());
+        ctrl.age_visit(&last, LIFE);
+        ctrl.expire_visits();
+        assert!(matches!(ctrl.session_panel(), Some(Panel::Visit { over: true, .. })));
+        window
+    });
+    let new = enter(&mut app);
+    assert_ne!(new, last);
+    app.act(|ctrl, _| assert!(window.is_some() && ctrl.session_window == window));
+
+    // Nothing late about the older visit ends the present one.
+    app.act(|ctrl, cx| {
+        ctrl.end_visit(&last, cx);
+        ctrl.expire_visits();
+    });
+    app.connected();
+    assert_eq!(present(&mut app), new);
+}
+
+#[test]
+fn a_connected_visit_and_a_new_one_at_the_same_host_are_separate() {
+    let (host, mut app) = (host("Guest room"), App::new());
+    // Both have a code before the first of them opens the desktop.
+    let (_, record) = visitor(&host);
+    app.enter(host.way(), &code(&host, Purpose::Temporary));
+    app.connected();
+    let old = app.act(|ctrl, _| ctrl.visits[0].record.host_id.clone());
+    app.act(|ctrl, cx| {
+        let transport = ctrl.visits[0].transport.clone().unwrap();
+        ctrl.add_visit(record.clone(), transport);
+        assert!(ctrl.replace_visits(&record.host_id, cx).is_none());
+        assert_eq!(ctrl.visits.len(), 2);
+        assert!(ctrl.host_link().is_connected() && ctrl.session_window.is_some());
+        ctrl.end_visit(&old, cx);
+        assert_eq!(ctrl.visits.len(), 1);
+        assert_eq!(ctrl.visits[0].record.host_id, record.host_id);
+        assert!(ctrl.own_transport(&record.host_id).is_ok_and(|t| t.is_some()));
+    });
 }
 
 #[test]
