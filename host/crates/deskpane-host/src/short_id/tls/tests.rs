@@ -342,6 +342,7 @@ async fn a_retry_ends_an_attempt_without_a_finish() {
         let other = SecretKey::generate();
         let (_, _, others) = desk.pair(&other).await;
         let device = SecretKey::generate();
+        let (_, _, earlier) = desk.pair(&device).await;
         let code = desk.code(Purpose::LongTerm).await;
 
         let lost = desk.start(&code).await;
@@ -360,11 +361,14 @@ async fn a_retry_ends_an_attempt_without_a_finish() {
         );
         assert_eq!(late.finish(&device).await, Err(Reason::Refused));
         assert_eq!(desk.used(), Some((2, 2)));
-        assert_eq!(desk.saved().len(), 1);
+        assert!(matches!(
+            desk.hello(&id(&device), &earlier).await,
+            MessageBody::Welcome(_)
+        ));
 
         // The code still works, and the other device was never touched.
-        desk.start(&code).await.finish(&device).await.unwrap();
-        assert_eq!(desk.saved().len(), 2);
+        let token = desk.start(&code).await.finish(&device).await.unwrap();
+        assert!(token != earlier && desk.saved().len() == 2);
         assert!(matches!(
             desk.hello(&id(&other), &others).await,
             MessageBody::Welcome(_)
@@ -451,6 +455,16 @@ async fn another_device_gets_nothing_and_uses_up_only_this_result() {
             let started = desk.retry(&code, attempt).await.unwrap();
             let answer = match n {
                 0 => started.finish_with(Some(&stranger), replay).await,
+                1 => {
+                    let unsigned = |m: &mut Message| {
+                        if let Message::CodeFinish { device, .. } = m {
+                            *device = None
+                        }
+                    };
+                    started.finish_with(Some(&stranger), unsigned).await
+                }
+                // It leaves after the Host has proven itself.
+                2 => continue,
                 _ => started.finish(&stranger).await,
             };
             assert_eq!(answer, Err(Reason::RetryUnknown));
@@ -481,6 +495,7 @@ async fn a_retry_waits_for_the_disk() {
         within(async {
             let desk = Desk::new().await;
             let device = SecretKey::generate();
+            let (_, _, earlier) = desk.pair(&device).await;
             let code = desk.code(Purpose::LongTerm).await;
             let stalled = desk.rt.store.stall_next_save();
             let Started { mut wire, verified } = desk.start(&code).await;
@@ -514,8 +529,12 @@ async fn a_retry_waits_for_the_disk() {
                 let again = desk.retry(&code, attempt).await.unwrap();
                 let token = again.finish(&device).await.unwrap();
                 assert_eq!(desk.saved()[0].auth_token, token);
+                assert_ne!(token, earlier);
             } else {
-                assert!(desk.saved().is_empty());
+                assert!(matches!(
+                    desk.hello(&id(&device), &earlier).await,
+                    MessageBody::Welcome(_)
+                ));
                 assert_eq!(desk.used(), Some((0, 0)));
                 desk.start(&code).await.finish(&device).await.unwrap();
             }

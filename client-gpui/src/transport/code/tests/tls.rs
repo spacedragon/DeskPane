@@ -245,6 +245,10 @@ async fn a_restart_while_the_host_saves_resumes_the_same_attempt() {
     let before = Some((1, 1));
     assert_eq!(host.rt.code_attempts(), before);
     let [entry] = &app.codes.pending.list()[..] else { panic!() };
+    // The user gives up once. That keeps the entry.
+    let impatient = timeout(Duration::from_millis(300), app.retry(entry.clone(), &code)).await;
+    assert!(impatient.is_err());
+    assert_eq!(app.codes.pending.list(), [entry.clone()]);
     let release = async {
         sleep(Duration::from_millis(400)).await;
         assert!(host.paired().await.is_empty());
