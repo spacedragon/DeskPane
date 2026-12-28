@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{watch, OnceCell, Semaphore},
+    sync::{watch, Semaphore},
     time::Instant,
 };
 
@@ -65,8 +65,8 @@ impl std::fmt::Debug for RelayDns {
 // Share a short round across QAD, HTTPS retries and the relay dial.
 struct Round {
     start: Instant,
-    v4: OnceCell<Answer>,
-    v6: OnceCell<Answer>,
+    v4: watch::Receiver<Option<Answer>>,
+    v6: watch::Receiver<Option<Answer>>,
     system: OnceLock<watch::Receiver<Option<Vec<IpAddr>>>>,
 }
 
@@ -92,12 +92,7 @@ impl RelayDns {
                 return Some(r.clone());
             }
         }
-        let r = Arc::new(Round {
-            start: Instant::now(),
-            v4: OnceCell::new(),
-            v6: OnceCell::new(),
-            system: OnceLock::new(),
-        });
+        let r = Arc::new(Round::start(self.primary.clone(), host.to_owned()));
         *slot = Some(r.clone());
         Some(r)
     }
@@ -113,41 +108,18 @@ impl RelayDns {
         let system = self.system;
         let permits = self.permits.clone();
         Box::pin(async move {
-            let query = |v4, limit| {
-                let primary = &primary;
-                let name = &host;
-                async move {
-                    if v4 {
-                        primary
-                            .lookup_ipv4(name, limit)
-                            .await
-                            .map(|a| a.collect::<Vec<_>>())
-                    } else {
-                        primary
-                            .lookup_ipv6(name, limit)
-                            .await
-                            .map(|a| a.collect::<Vec<_>>())
-                    }
-                }
-            };
             let convert = |a: Vec<IpAddr>| Box::new(a.into_iter().filter_map(pick)) as BoxIter<T>;
             let Some(round) = round else {
-                return query(v4, DNS_TIMEOUT).await.map(convert);
+                return query(&primary, &host, v4, DNS_TIMEOUT).await.map(convert);
             };
-            let first = round
-                .family(v4)
-                .get_or_init(|| query(v4, PRIMARY.saturating_sub(round.start.elapsed())))
-                .await;
-            if has_addresses(first) {
-                return answer(first).map(convert);
+            let first = round.family(v4).await;
+            if has_addresses(&first) {
+                return first.map(convert);
             }
-            let other = round
-                .family(!v4)
-                .get_or_init(|| query(!v4, PRIMARY.saturating_sub(round.start.elapsed())))
-                .await;
+            let other = round.family(!v4).await;
             // Do not override an explicit NXDOMAIN for the relay name.
-            if !has_addresses(other)
-                && ![first, other]
+            if !has_addresses(&other)
+                && ![&first, &other]
                     .iter()
                     .any(|res| matches!(res, Err(DnsError::NxDomain { .. })))
             {
@@ -161,7 +133,7 @@ impl RelayDns {
                     }
                 }
             }
-            answer(first).map(convert)
+            first.map(convert)
         })
     }
 }
@@ -198,12 +170,58 @@ fn system_result(
 
 type Answer = Result<Vec<IpAddr>, DnsError>;
 
+async fn query(primary: &DnsResolver, host: &str, v4: bool, limit: Duration) -> Answer {
+    if v4 {
+        primary
+            .lookup_ipv4(host, limit)
+            .await
+            .map(Iterator::collect)
+    } else {
+        primary
+            .lookup_ipv6(host, limit)
+            .await
+            .map(Iterator::collect)
+    }
+}
+
 impl Round {
-    fn family(&self, v4: bool) -> &OnceCell<Answer> {
-        if v4 {
-            &self.v4
-        } else {
-            &self.v6
+    // A single-family QAD probe can precede HTTPS. Start both families on
+    // the same clock so the first one cannot consume the other's budget.
+    // Publish each result independently for relay dials racing IPv4 and IPv6.
+    fn start(primary: DnsResolver, host: String) -> Self {
+        let start = Instant::now();
+        let (tx4, v4) = watch::channel(None);
+        let (tx6, v6) = watch::channel(None);
+        tokio::spawn(async move {
+            let lookup = |v4| query(&primary, &host, v4, PRIMARY.saturating_sub(start.elapsed()));
+            tokio::join!(
+                async {
+                    let _ = tx4.send(Some(lookup(true).await));
+                },
+                async {
+                    let _ = tx6.send(Some(lookup(false).await));
+                },
+            );
+        });
+        Self {
+            start,
+            v4,
+            v6,
+            system: OnceLock::new(),
+        }
+    }
+
+    async fn family(&self, v4: bool) -> Answer {
+        // Clone the original receiver, which has never consumed the one
+        // update. A cancelled waiter cannot cancel another caller's lookup.
+        let mut rx = if v4 { self.v4.clone() } else { self.v6.clone() };
+        let _ = rx.changed().await;
+        let value = rx.borrow();
+        match value.as_ref() {
+            Some(result) => answer(result),
+            None => Err(DnsError::NoResponse {
+                meta: Default::default(),
+            }),
         }
     }
 }

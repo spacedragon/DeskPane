@@ -11,6 +11,7 @@ enum Reply {
     Error,
     Negative,
     Pending,
+    Delayed,
 }
 
 #[derive(Debug)]
@@ -19,6 +20,10 @@ fn reply<T: Send + 'static>(kind: Reply, addr: T) -> Lookup<T> {
     Box::pin(async move {
         let values = match kind {
             Reply::Address => vec![addr],
+            Reply::Delayed => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                vec![addr]
+            }
             Reply::Empty => vec![],
             Reply::Timeout => {
                 return Err(DnsError::Timeout {
@@ -136,6 +141,43 @@ async fn slow_primary_is_bounded_and_other_family_does_not_block_dial() {
         .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn single_family_probe_preserves_the_other_family_after_timeout() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    async fn check(slow_v4: bool) {
+        let (a, aaaa, expected) = if slow_v4 {
+            (
+                Reply::Pending,
+                Reply::Delayed,
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            )
+        } else {
+            (
+                Reply::Delayed,
+                Reply::Pending,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
+        };
+        let dns = wrap(a, aaaa, |_| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::NotFound.into())
+        });
+        // A single-family QAD query starts the round. No other caller
+        // drives the healthy family until the first one has timed out.
+        let probe = if slow_v4 {
+            dns.lookup_ipv4(NAME, DNS_TIMEOUT).await.map(|a| a.count())
+        } else {
+            dns.lookup_ipv6(NAME, DNS_TIMEOUT).await.map(|a| a.count())
+        };
+        assert!(matches!(probe, Err(DnsError::Timeout { .. })));
+        for _ in 0..2 {
+            assert_eq!(get(&dns).await.unwrap(), vec![expected]);
+        }
+    }
+    tokio::join!(check(true), check(false));
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
