@@ -768,6 +768,9 @@ impl HostRuntime {
             if let Some((guard, token)) = pending.take() {
                 codes.before_save.remove(&key);
                 let code = codes.host.pending_code();
+                if generation.revoked() {
+                    codes.host.withdraw_save();
+                }
                 match codes.host.saved(crate::directory::now(), guard, Some(token)) {
                     Ok(Outcome::Granted { .. }) => true,
                     Ok(Outcome::Withdraw { stop, .. }) => {

@@ -5,16 +5,23 @@ use crate::config::{HostState, PairedClient};
 use tokio::sync::oneshot;
 
 /// Holds the connection open until the answer is there.
-struct Reply(
-    Endpoint,
-    deskpane_iroh::Connection,
-    deskpane_iroh::SendStream,
-    deskpane_iroh::RecvStream,
-);
+struct Reply {
+    ep: Endpoint,
+    _conn: deskpane_iroh::Connection,
+    _tx: deskpane_iroh::SendStream,
+    rx: deskpane_iroh::RecvStream,
+    code: String,
+    attempt: [u8; 16],
+}
 
 impl Reply {
     async fn get(mut self) -> Message {
-        read(&mut self.3).await.ok().unwrap()
+        read(&mut self.rx).await.ok().unwrap()
+    }
+
+    /// Closes the connection. The rest is what a client needs to retry.
+    fn lose(self) -> (Endpoint, String, [u8; 16]) {
+        (self.ep, self.code, self.attempt)
     }
 }
 
@@ -23,11 +30,19 @@ async fn enter(f: &Fixture, device: &deskpane_iroh::SecretKey) -> Reply {
     let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
     let ep = endpoint().await;
     let (conn, mut tx, rx, verified) = start_exchange(f, &ep, &code).await;
+    let attempt = verified.attempt();
     let finish = verified
         .finish("App".into(), Kind::App, Some(device))
         .unwrap();
     write(&mut tx, finish).await.ok().unwrap();
-    Reply(ep, conn, tx, rx)
+    Reply {
+        ep,
+        _conn: conn,
+        _tx: tx,
+        rx,
+        code: code.to_string(),
+        attempt,
+    }
 }
 
 fn disk(f: &Fixture) -> Vec<PairedClient> {
@@ -92,7 +107,10 @@ struct Again {
 }
 
 async fn again() -> (Again, Reply) {
-    let f = Fixture::new().await;
+    again_on(Fixture::new().await).await
+}
+
+async fn again_on(f: Fixture) -> (Again, Reply) {
     let device = deskpane_iroh::SecretKey::generate();
     let id = deskpane_iroh::device_id(device.public());
     token(enter(&f, &device).await.get().await);
@@ -317,4 +335,48 @@ async fn an_earlier_pairing_returns_without_what_was_withdrawn_meanwhile() {
         ..old
     };
     assert!(disk(&f) == [expected.clone()] && listed(&f).await == [expected]);
+}
+
+/// Unlike a client that only lost the answer, which can still fetch it.
+#[tokio::test]
+async fn disconnecting_after_the_save_brings_the_earlier_pairing_back() {
+    use crate::local::{LocalHost, Request};
+    for disconnect in [false, true] {
+        let managed = Fixture::configured(None, true).await;
+        let (
+            Again {
+                f,
+                device,
+                old,
+                new,
+                resume,
+                ..
+            },
+            reply,
+        ) = again_on(managed).await;
+        if disconnect {
+            let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+            panel.apply(Request::Disconnect {}).await.unwrap();
+        }
+        let (ep, code, attempt) = reply.lose();
+        resume.send(()).unwrap();
+        f.rt.saves_idle().await;
+        let kept = if disconnect { &old } else { &new };
+        assert!(disk(&f) == [kept.clone()] && listed(&f).await == [kept.clone()]);
+        let retry = Some((attempt, Purpose::LongTerm));
+        let (_, answer) = f.exchange_kind(&ep, &code, retry, None, Kind::App).await;
+        if disconnect {
+            assert!(matches!(
+                answer,
+                Message::CodeError {
+                    reason: Reason::RetryUnknown
+                }
+            ));
+        } else {
+            assert!(token(answer) == new.auth_token);
+        }
+        let f = restart(f).await;
+        assert_eq!(admitted(&f, &device, &old.auth_token).await, disconnect);
+        assert_eq!(admitted(&f, &device, &new.auth_token).await, !disconnect);
+    }
 }

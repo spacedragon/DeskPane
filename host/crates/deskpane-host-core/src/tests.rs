@@ -233,16 +233,20 @@ fn void_during_save() {
 /// The earlier pairing stays as it was, with its retry.
 #[test]
 fn void_during_save_keeps_an_earlier_pairing() {
-    for access_off in [false, true] {
+    for cause in 0..3 {
         let mut h = Host::default();
         let first = pair(&mut h, 1, 0);
         let _token = grant(h.saved(t(0), first, Some(Token::default())));
         let again = pair(&mut h, 2, 0);
-        if access_off {
-            h.set_access(false);
-            h.set_access(true);
-        } else {
-            h.revoke(h.current.as_ref().unwrap().record.id);
+        match cause {
+            0 => {
+                h.set_access(false);
+                h.set_access(true);
+            }
+            1 => {
+                h.revoke(h.current.as_ref().unwrap().record.id);
+            }
+            _ => h.withdraw_save(),
         }
         assert!(matches!(
             h.saved(t(0), again, Some(Token::default())),

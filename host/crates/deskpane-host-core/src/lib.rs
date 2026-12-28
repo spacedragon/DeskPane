@@ -657,6 +657,13 @@ impl Host {
     pub fn save_withdrawn(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.withdrawn)
     }
+    /// The Host stopped this pairing without voiding its code, for example by
+    /// ending all connections.
+    pub fn withdraw_save(&mut self) {
+        if let Some(p) = &mut self.pending {
+            p.withdrawn = true;
+        }
+    }
     pub fn saved(
         &mut self,
         now: Time,
