@@ -504,8 +504,7 @@ fn fresh_images_after_reopening() {
     client.set_local_clipboard(true);
     client.set_local_images(true);
     let source = Source::default();
-    let mut app = TestAppContext::single();
-    app.update(gpui_kit::init);
+    let mut app = network_app();
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
     ctrl.update(&mut app, |ctrl, cx| {
         assert!(ctrl.video_devices.is_empty() && ctrl.current_frame.is_none());
@@ -609,8 +608,7 @@ fn a_copy_that_crosses_the_notice_is_refused_and_never_pastes_the_older_one() {
     client.set_local_clipboard(true);
     client.set_local_images(true);
     let source = Source::default();
-    let mut app = TestAppContext::single();
-    app.update(gpui_kit::init);
+    let mut app = network_app();
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
     ctrl.update(&mut app, |ctrl, cx| {
         assert!(ctrl.video_devices.is_empty() && ctrl.current_frame.is_none());

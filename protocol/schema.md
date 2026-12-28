@@ -349,7 +349,8 @@ Manual IP starts with the version 1 TLS control frame `locate` and an
 empty object payload. The Host replies with `location` and a payload
 containing `key` (EndpointId), `port` (actual bound UDP port) and, when
 available, `pass` (32 bytes in unpadded base64url, single use, one minute).
-Without a QUIC listener the payload is empty. Connect to the original IP.
+Use the UDP port for the TLS peer's address family. If QUIC is not listening
+on that family, the payload is empty. Connect to the original IP.
 Authenticate the returned identity through the code exchange. There is no
 TLS code exchange in this phase.
 

@@ -33,7 +33,7 @@ pub struct IrohConfig {
     /// - `None`: uses the caller's default port (normally [`DEFAULT_QUIC_PORT`] = `39450`).
     /// - `Some(0)`: binds an OS-assigned ephemeral UDP port.
     /// - `Some(port)`: attempts to bind `0.0.0.0:port` (and optional `[::]:port`),
-    ///   falling back to ephemeral port `0` with a warning if already in use.
+    ///   falling back to ephemeral port `0` with a warning if it cannot be had.
     pub bind_port: Option<u16>,
 }
 
@@ -83,6 +83,13 @@ fn bind_error_kind(err: &BindError) -> std::io::ErrorKind {
         }
         _ => std::io::ErrorKind::Other,
     }
+}
+
+/// Whether only this port is the problem, so that another one can still work.
+/// Windows reserves blocks of ports for its own services. It answers "access
+/// denied" for those, and for some ports that another program holds alone.
+fn port_unavailable(kind: std::io::ErrorKind) -> bool {
+    matches!(kind, std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)
 }
 
 async fn bind_endpoint(
@@ -197,7 +204,7 @@ impl IrohServer {
         let approvals = runtime.service_gate.is_some()
             && runtime.approval_tx.is_some()
             && !runtime.auto_approve_pairing;
-        let endpoint = match bind_endpoint(
+        let (endpoint, fallback) = match bind_endpoint(
             secret.clone(),
             mode.clone(),
             &name,
@@ -206,21 +213,33 @@ impl IrohServer {
         )
         .await
         {
-            Ok(ep) => ep,
-            Err(err) if target_port != 0 && err.kind() == std::io::ErrorKind::AddrInUse => {
-                tracing::warn!(
-                    port = target_port,
-                    error = %err,
-                    "fixed QUIC UDP port {target_port} is already in use; falling back to ephemeral UDP port 0"
-                );
-                bind_endpoint(secret.clone(), mode, &name, 0, approvals)
+            Ok(ep) => (ep, None),
+            Err(err) if target_port != 0 && port_unavailable(err.kind()) => {
+                let ep = bind_endpoint(secret.clone(), mode, &name, 0, approvals)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                (ep, Some(err))
             }
             Err(err) => return Err(err.to_string()),
         };
         let bound_sockets = endpoint.bound_sockets();
-        runtime.codes().endpoint = bound_sockets.iter().find(|a| a.is_ipv4()).or(bound_sockets.first()).map(|a| (endpoint.id(), a.port()));
+        if let Some(err) = fallback {
+            let ports = bound_sockets
+                .iter()
+                .map(|addr| {
+                    let family = if addr.is_ipv4() { "IPv4" } else { "IPv6" };
+                    format!("{family} UDP {}", addr.port())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::warn!(
+                port = target_port,
+                error = %err,
+                "fixed QUIC UDP port {target_port} unavailable, using {ports}"
+            );
+        }
+        runtime.codes().endpoint =
+            crate::pairing::CodeEndpoint::from_sockets(endpoint.id(), &bound_sockets);
         tracing::info!(
             requested_port = target_port,
             ?bound_sockets,

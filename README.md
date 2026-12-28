@@ -128,7 +128,7 @@ For Windows and Linux Hosts running the app on a directly connected private IPv4
 
 For manual addresses and tickets, run `pair` on the Host and enter the six digits on the client. No further approval is needed on updated Hosts. Prefer a trusted ticket or a pinned certificate. See [Pairing](docs/pairing.md) for the five-minute limit, security and older Hosts.
 
-Run `ticket` for fresh routes. Copy just the `ticket` value, never the ready JSON containing the pairing code. The ticket includes the public EndpointId and network addresses, which can reveal LAN addresses. For remote access check that `relay_url` is populated. The Host may still be joining a relay when it first prints the banner. The default QUIC UDP port follows the TCP listen port (normally 39450). An explicit `bind_port` in the Host configuration overrides it. Zero selects an ephemeral port. A conflict on the fixed UDP port also falls back to an ephemeral port. Permit UDP traffic on the intended private network.
+Run `ticket` for fresh routes. Copy just the `ticket` value, never the ready JSON containing the pairing code. The ticket includes the public EndpointId and network addresses, which can reveal LAN addresses. For remote access check that `relay_url` is populated. The Host may still be joining a relay when it first prints the banner. The default QUIC UDP port follows the TCP listen port (normally 39450). An explicit `bind_port` in the Host configuration overrides it. Zero selects an ephemeral port. If the fixed UDP port is in use or the system denies it, the Host selects a free port and logs the actual UDP port for each address family in a startup warning. Permit UDP traffic on the intended private network.
 
 **Discovery and reconnect.** Both ends use `_deskpane-v2._udp` DNS-SD on available IPv4 and IPv6 interfaces. They also support the original `_deskpane._udp` announcements. Only IP hints are accepted from multicast. Automatic announcements exclude recognized tunnels and the 198.18.0.0/15 benchmark range used by some proxies. Manual routes and trusted VPN addresses remain usable.
 
@@ -165,6 +165,7 @@ On Windows, **User Interface Privilege Isolation (UIPI)** prevents standard (Med
   New-NetFirewallRule -DisplayName "DeskPane Foreground (TCP 39450)" -Program (Resolve-Path .\deskpane-host.exe).Path -Direction Inbound -Protocol TCP -LocalPort 39450 -Action Allow -Profile Private
   New-NetFirewallRule -DisplayName "DeskPane Foreground (UDP 39450)" -Program (Resolve-Path .\deskpane-host.exe).Path -Direction Inbound -Protocol UDP -LocalPort 39450 -Action Allow -Profile Private
   ```
+  If UDP `39450` is busy or the system denies it, check the startup warning for the replacement IPv4 and IPv6 ports, which can differ. On Private networks, allow UDP for this program by omitting `-LocalPort 39450` from the UDP rule or specify the actual ports shown in the warning.
 
 ### 2. Build & Test the macOS Client
 
