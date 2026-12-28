@@ -39,6 +39,12 @@ function publicCandidate(line) {
     && ['host', 'srflx'].includes(kind) && Number(port) >= 1024 && scope(address).startsWith('public');
 }
 
+const LOCAL_DEADLINE = 3500;
+const INTERNET_DEADLINE = 5500;
+const LAN_GRACE = 250;
+const PUBLIC_CHECK_WINDOW = 3000;
+const MAX_INTERNET_DEADLINE = 7500;
+
 export class LanPath {
   #internet = false;
   #local = new Set();
@@ -53,6 +59,8 @@ export class LanPath {
   #pending = null;
   #flush = null;
   #timer;
+  #started = 0;
+  #deadline = 0;
   #closed = false;
   #pong = 0;
   #firstFrame;
@@ -72,7 +80,10 @@ export class LanPath {
 
   async start(audio, internet = false) {
     this.#internet = internet;
-    this.#timer = setTimeout(() => this.#fail('timeout'), internet ? 5500 : 3500);
+    this.#started = performance.now();
+    const budget = internet ? INTERNET_DEADLINE : LOCAL_DEADLINE;
+    this.#deadline = this.#started + budget;
+    this.#timer = setTimeout(() => this.#fail('timeout'), budget);
     try {
       const iceServers = internet ? [{ urls: 'stun:stun.cloudflare.com:3478' }] : [];
       const pc = this.#pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
@@ -121,6 +132,16 @@ export class LanPath {
     this.#pc.addIceCandidate({ candidate, sdpMLineIndex: 0 }).catch(() => {});
   }
 
+  #ensureWindow(minRemaining) {
+    if (!this.#internet || this.#closed || this.active) return;
+    const now = performance.now();
+    const target = Math.min(this.#started + MAX_INTERNET_DEADLINE, now + minRemaining);
+    if (target <= this.#deadline) return;
+    this.#deadline = target;
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => this.#fail('timeout'), Math.max(0, target - now));
+  }
+
   async answer(sdp) {
     try {
       // Start with private Host addresses. Defer public host and reflexive
@@ -131,12 +152,18 @@ export class LanPath {
         return '';
       });
       await this.#pc.setRemoteDescription({ type: 'answer', sdp });
-      if (this.#internet && !this.#closed) this.#grace = setTimeout(() => {
-        if (this.#closed || this.active) return;
-        this.#trickle = true;
-        for (const line of this.#local) this.#on.candidate(line);
-        for (const line of this.#remote) this.#add(line);
-      }, 250);
+      if (this.#internet && !this.#closed && !this.active) {
+        // Slow signalling must not starve public ICE checks after the answer
+        // arrives, while keeping total negotiation bounded on silence.
+        this.#ensureWindow(LAN_GRACE + PUBLIC_CHECK_WINDOW);
+        this.#grace = setTimeout(() => {
+          if (this.#closed || this.active) return;
+          this.#ensureWindow(PUBLIC_CHECK_WINDOW);
+          this.#trickle = true;
+          for (const line of this.#local) this.#on.candidate(line);
+          for (const line of this.#remote) this.#add(line);
+        }, LAN_GRACE);
+      }
     } catch {
       this.#fail('answer');
     }

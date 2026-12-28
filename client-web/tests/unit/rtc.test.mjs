@@ -142,3 +142,154 @@ test('loss of channel pongs has a distinct cause even on a still desktop', async
   p.at(2500, false);
   assert.deepEqual(p.failures, ['pong']);
 });
+
+async function negotiation(t, { internet = true, offerDelay = 0, answerApplyDelay = 0 } = {}) {
+  const events = [], failures = [], submitted = [], added = [];
+  let now = 0, pc, nextId = 1;
+  const timers = new Map();
+  const dc = { readyState: 'open', bufferedAmount: 0, send() {} };
+  const replace = (name, value) => {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+    t.after(() => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]);
+  };
+  const schedule = (fn, ms, repeat = false) => {
+    const id = nextId++;
+    timers.set(id, { at: now + Math.max(0, ms), ms: Math.max(0, ms), fn, repeat });
+    return id;
+  };
+  const cancel = (id) => { timers.delete(id); };
+  const sleep = (ms) => new Promise((resolve) => schedule(resolve, ms));
+  const advanceTo = async (target) => {
+    while (true) {
+      let next = null;
+      for (const [id, entry] of timers) {
+        if (entry.at <= target && (!next || entry.at < next.entry.at)) next = { id, entry };
+      }
+      if (!next) break;
+      now = next.entry.at;
+      if (next.entry.repeat) next.entry.at = now + next.entry.ms;
+      else timers.delete(next.id);
+      next.entry.fn();
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    }
+    now = target;
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  replace('performance', { now: () => now });
+  replace('setTimeout', (fn, ms = 0) => schedule(fn, ms, false));
+  replace('clearTimeout', cancel);
+  replace('setInterval', (fn, ms = 0) => schedule(fn, ms, true));
+  replace('clearInterval', cancel);
+  replace('RTCRtpReceiver', { getCapabilities: () => ({
+    codecs: [{ mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1' }],
+  }) });
+  replace('RTCPeerConnection', class {
+    constructor() { pc = this; }
+    addTransceiver() { return { setCodecPreferences() {} }; }
+    createDataChannel() { return dc; }
+    async createOffer() {
+      if (offerDelay) await sleep(offerDelay);
+      return { sdp: 'offer' };
+    }
+    async setLocalDescription() {}
+    async setRemoteDescription() {
+      if (answerApplyDelay) await sleep(answerApplyDelay);
+    }
+    async addIceCandidate(init) { added.push({ at: now, candidate: init.candidate }); }
+    async getStats() { return new Map(); }
+    close() { events.push({ at: now, step: 'close' }); }
+  });
+  const lan = new LanPath({ drawTrack: () => true, on: { shown() {} } }, null, {
+    offer() { events.push({ at: now, step: 'offer' }); },
+    candidate(line) { submitted.push({ at: now, candidate: line }); },
+    ready() { events.push({ at: now, step: 'ready' }); },
+    fallback(reason) { failures.push({ at: now, reason }); },
+  });
+  t.after(() => lan.close());
+  const started = lan.start(false, internet);
+  return {
+    lan, dc, events, failures, submitted, added, started,
+    now: () => now,
+    emitLocal: (candidate) => pc.onicecandidate?.({ candidate: { candidate } }),
+    ready: () => dc.onmessage({ data: 'ready' }),
+    advanceTo,
+  };
+}
+
+test('normal full ICE timing and missing answers keep the 5500ms fallback unchanged', async (t) => {
+  const silent = await negotiation(t, { internet: true });
+  await silent.started;
+  await silent.advanceTo(5499);
+  assert.deepEqual(silent.failures, []);
+  await silent.advanceTo(5500);
+  assert.deepEqual(silent.failures, [{ at: 5500, reason: 'timeout' }]);
+
+  const local = await negotiation(t, { internet: false });
+  await local.started;
+  await local.advanceTo(3499);
+  assert.deepEqual(local.failures, []);
+  await local.advanceTo(3500);
+  assert.deepEqual(local.failures, [{ at: 3500, reason: 'timeout' }]);
+
+  // Reproduces synth04-ice02 timing (answer applied at +1689ms, trickle at +1939ms):
+  // over 3500ms remain, so the 5500ms deadline is not widened.
+  const medium = await negotiation(t, { internet: true, offerDelay: 13, answerApplyDelay: 5 });
+  await medium.advanceTo(1684);
+  const answer = medium.lan.answer('a=candidate:1 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  await medium.advanceTo(1689);
+  await answer;
+  medium.emitLocal('candidate:2 1 udp 100 8.8.8.8 4000 typ srflx raddr 0.0.0.0 rport 0');
+  await medium.advanceTo(1939);
+  assert.equal(medium.submitted.length, 1);
+  assert.equal(medium.submitted[0].at, 1939);
+  await medium.advanceTo(5499);
+  assert.deepEqual(medium.failures, []);
+  await medium.advanceTo(5500);
+  assert.deepEqual(medium.failures, [{ at: 5500, reason: 'timeout' }]);
+});
+
+test('slow signalling preserves a bounded public ICE check window without unbounded waits', async (t) => {
+  // Reproduces synth06-auth28 slow signalling: offer at +1364ms, answer at +3175ms,
+  // answerApplied at +3848ms, public trickle at +4098ms. A ready arriving at +5700ms
+  // (after the old 5500ms timeout) now succeeds.
+  const lateReady = await negotiation(t, { internet: true, offerDelay: 1364, answerApplyDelay: 673 });
+  await lateReady.advanceTo(3175);
+  lateReady.emitLocal('candidate:2 1 udp 100 8.8.8.8 4000 typ srflx raddr 0.0.0.0 rport 0');
+  const applied = lateReady.lan.answer(
+    'a=candidate:1 1 udp 100 192.168.1.2 4000 typ host\r\n'
+    + 'a=candidate:3 1 udp 100 2606:4700:4700::1111 4001 typ host\r\n',
+  );
+  await lateReady.advanceTo(3848);
+  await applied;
+  await lateReady.advanceTo(4098);
+  assert.equal(lateReady.submitted.length, 1);
+  assert.equal(lateReady.added.length, 1);
+  await lateReady.advanceTo(5700);
+  assert.deepEqual(lateReady.failures, []);
+  lateReady.ready();
+  assert.equal(lateReady.lan.active, true);
+  assert.deepEqual(lateReady.failures, []);
+
+  // Under the same slow signalling with silent ICE, fallback remains bounded
+  // at +7098ms (3000ms after trickle, strictly capped at 7500ms).
+  const slowSilent = await negotiation(t, { internet: true, offerDelay: 1364, answerApplyDelay: 673 });
+  await slowSilent.advanceTo(3175);
+  const slowApplied = slowSilent.lan.answer('a=candidate:1 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  await slowSilent.advanceTo(3848);
+  await slowApplied;
+  await slowSilent.advanceTo(7097);
+  assert.deepEqual(slowSilent.failures, []);
+  await slowSilent.advanceTo(7098);
+  assert.deepEqual(slowSilent.failures, [{ at: 7098, reason: 'timeout' }]);
+
+  // Even a very late answer applied at +5300ms cannot push fallback past 7500ms.
+  const veryLate = await negotiation(t, { internet: true });
+  await veryLate.started;
+  await veryLate.advanceTo(5300);
+  await veryLate.lan.answer('a=candidate:1 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  await veryLate.advanceTo(7499);
+  assert.deepEqual(veryLate.failures, []);
+  await veryLate.advanceTo(7500);
+  assert.deepEqual(veryLate.failures, [{ at: 7500, reason: 'timeout' }]);
+});

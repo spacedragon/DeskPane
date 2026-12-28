@@ -233,7 +233,6 @@ async fn read_socket(
                 packet
             }
             Err(err) if recoverable_recv_error(&err) => {
-                #[cfg(test)]
                 counter.recoverable_errors.fetch_add(1, Relaxed);
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 if consecutive_errors > IMMEDIATE_RECV_RETRIES {
@@ -254,16 +253,24 @@ async fn read_socket(
             if on_link(from.ip()) {
                 counter.on_link.fetch_add(1, Relaxed);
             }
+        } else if stats::binding(&buf[..len], [1, 1]) {
+            counter.inbound_responses.fetch_add(1, Relaxed);
+        } else {
+            counter.inbound_other.fetch_add(1, Relaxed);
         }
         let lan = on_link(from.ip())
             && matches!(from.ip(), std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback());
-        if (lan || (full && !local.ip().is_loopback() && ice::public(from.ip())))
-            && tx
+        if lan || (full && !local.ip().is_loopback() && ice::public(from.ip())) {
+            counter.forwarded.fetch_add(1, Relaxed);
+            if tx
                 .send((local, from, buf[..len].to_vec()))
                 .await
                 .is_err()
-        {
-            break;
+            {
+                break;
+            }
+        } else {
+            counter.dropped_source.fetch_add(1, Relaxed);
         }
     }
 }
@@ -283,11 +290,18 @@ impl IceMode {
     }
 }
 
-type NetworkEntry = (
-    std::net::IpAddr,
-    Box<dyn Fn(std::net::IpAddr) -> bool + Send + 'static>,
-    &'static str,
-);
+struct NetworkEntry {
+    addr: std::net::IpAddr,
+    index: u32,
+    on_link: Box<dyn Fn(std::net::IpAddr) -> bool + Send + 'static>,
+    kind: &'static str,
+}
+
+struct BoundSocket {
+    local: SocketAddr,
+    index: u32,
+    socket: Arc<UdpSocket>,
+}
 
 async fn negotiate(
     sdp: &str,
@@ -299,11 +313,14 @@ async fn negotiate(
     let networks: Vec<NetworkEntry> = deskpane_iroh::rtc_networks(mode.full)
         .into_iter()
         .take(8)
-        .map(|(net, kind)| {
-            let addr = net.addr();
-            let on_link: Box<dyn Fn(std::net::IpAddr) -> bool + Send + 'static> =
-                Box::new(move |ip| net.contains(&ip));
-            (addr, on_link, kind)
+        .map(|entry| {
+            let net = entry.net;
+            NetworkEntry {
+                addr: net.addr(),
+                index: entry.index,
+                on_link: Box::new(move |ip| net.contains(&ip)),
+                kind: entry.kind,
+            }
         })
         .collect();
     negotiate_on(sdp, session, revoked, mode, networks).await
@@ -334,7 +351,13 @@ async fn negotiate_on(
     let (packets, rx) = mpsc::channel(128);
     let mut readers = tokio::task::JoinSet::new();
     let mut counters = Vec::new();
-    for (addr, on_link, kind) in networks.into_iter().take(8) {
+    for NetworkEntry {
+        addr,
+        index,
+        on_link,
+        kind,
+    } in networks.into_iter().take(8)
+    {
         if addr.is_ipv6() && !ice::public(addr) {
             continue;
         }
@@ -347,9 +370,14 @@ async fn negotiate_on(
         if rtc.add_local_candidate(candidate).is_none() {
             continue;
         }
-        sockets.push((local, socket.clone()));
+        sockets.push(BoundSocket {
+            local,
+            index,
+            socket: socket.clone(),
+        });
         let counter = Arc::new(stats::Socket {
             kind,
+            family: if local.is_ipv6() { "IPv6" } else { "IPv4" },
             ..Default::default()
         });
         counters.push(counter.clone());
@@ -432,17 +460,35 @@ fn send(rtc: &mut Rtc, id: ChannelId, data: &[u8]) -> Option<()> {
     rtc.channel(id)?.write(false, data).ok()?.then_some(())
 }
 
+fn record_route(
+    socket_stats: &stats::Socket,
+    is_stun: bool,
+    local: std::net::IpAddr,
+    if_index: u32,
+    dest: SocketAddr,
+) {
+    let mut routes = socket_stats.routes.lock().unwrap();
+    let slot = if is_stun {
+        &mut routes.stun
+    } else {
+        &mut routes.remote
+    };
+    if slot.is_none() {
+        *slot = deskpane_iroh::inspect_udp_route(local, if_index, dest);
+    }
+}
+
 type Packet = (SocketAddr, SocketAddr, Vec<u8>);
 async fn pump(
     mut rtc: Rtc,
-    sockets: Vec<(SocketAddr, Arc<UdpSocket>)>,
+    sockets: Vec<BoundSocket>,
     mut packets: mpsc::Receiver<Packet>,
     mut media: mpsc::Receiver<Sample>,
     commands: mpsc::Sender<WireMessage>,
     stats: &Stats,
     mode: IceMode,
 ) -> Option<()> {
-    let mut resolving = mode.full && !mode.isolated && sockets.iter().any(|(a, _)| a.is_ipv4());
+    let mut resolving = mode.full && !mode.isolated && sockets.iter().any(|s| s.local.is_ipv4());
     let service = ice::server();
     tokio::pin!(service);
     let mut probes = Vec::new();
@@ -461,16 +507,17 @@ async fn pump(
             match rtc.poll_output().ok()? {
                 Output::Timeout(when) => break when,
                 Output::Transmit(t) => {
-                    let i = sockets.iter().position(|(addr, _)| *addr == t.source)?;
+                    let i = sockets.iter().position(|s| s.local == t.source)?;
                     let check = stats::binding(&t.contents, [0, 1]);
                     if sockets[i]
-                        .1
+                        .socket
                         .send_to(&t.contents, t.destination)
                         .await
                         .is_err()
                     {
                         // One unreachable ICE destination must not kill another path.
                         if check || stats::binding(&t.contents, [1, 1]) {
+                            stats.sockets[i].outbound_fail.fetch_add(1, Relaxed);
                             continue;
                         }
                         return None;
@@ -492,7 +539,7 @@ async fn pump(
                         counts.select(peer.selected_candidate_pair, |local| {
                             sockets
                                 .iter()
-                                .position(|(addr, _)| *addr == local)
+                                .position(|s| s.local == local)
                                 .or_else(|| {
                                     mappings
                                         .iter()
@@ -556,17 +603,21 @@ async fn pump(
             _ = tokio::time::sleep_until(next.min(deadline).into()) => {
                 rtc.handle_input(Input::Timeout(Instant::now())).ok()?;
             }
-            server = &mut service, if resolving && channel.is_none() => {
+            (server, discovery) = &mut service, if resolving && channel.is_none() => {
                 resolving = false;
+                stats.counts.lock().unwrap().stun = discovery;
                 if let Some(server) = server {
-                    for (i, (addr, _)) in sockets.iter().enumerate() {
-                        if addr.is_ipv4() { probes.push((i, ice::Probe::new(server))); }
+                    for (i, bound) in sockets.iter().enumerate() {
+                        if bound.local.is_ipv4() {
+                            record_route(&stats.sockets[i], true, bound.local.ip(), bound.index, server);
+                            probes.push((i, ice::Probe::new(server)));
+                        }
                     }
                 }
             }
             _ = tokio::time::sleep_until(retry), if !probes.is_empty() && attempts < 3 && channel.is_none() => {
                 for (i, probe) in &probes {
-                    probe.send(&sockets[*i].1, stats, *i).await;
+                    probe.send(&sockets[*i].socket, stats, *i).await;
                 }
                 retry = tokio::time::Instant::now() + Duration::from_millis(500 << attempts);
                 attempts += 1;
@@ -574,7 +625,7 @@ async fn pump(
             packet = packets.recv() => {
                 let (destination, source, bytes) = packet?;
                 if channel.is_none() && stats::binding(&bytes, [1, 1]) {
-                    if let Some((i, probe)) = probes.iter_mut().find(|(i, _)| sockets[*i].0 == destination) {
+                    if let Some((i, probe)) = probes.iter_mut().find(|(i, _)| sockets[*i].local == destination) {
                         if let Some(addr) = probe.mapped(source, &bytes) {
                             stats.sockets[*i].mapped.fetch_add(1, Relaxed);
                             if let Ok(c) = Candidate::server_reflexive(addr, destination, "udp") {
@@ -596,6 +647,12 @@ async fn pump(
                 Sample::Candidate(line) => {
                     if mode.full && channel.is_none() {
                         if let Some(candidate) = ice::remote(&line, mode.isolated) {
+                            let dest = candidate.addr();
+                            for (i, bound) in sockets.iter().enumerate() {
+                                if bound.local.is_ipv4() == dest.is_ipv4() {
+                                    record_route(&stats.sockets[i], false, bound.local.ip(), bound.index, dest);
+                                }
+                            }
                             rtc.add_remote_candidate(candidate);
                             // Before the first inbound datagram the ICE agent has
                             // no clock. Start checks even behind two closed NATs.
@@ -1014,7 +1071,12 @@ mod tests {
                 full: true,
                 isolated: true,
             },
-            vec![(loopback, Box::new(move |ip| ip == loopback) as _, "loopback")],
+            vec![NetworkEntry {
+                addr: loopback,
+                index: 0,
+                on_link: Box::new(move |ip| ip == loopback),
+                kind: "loopback",
+            }],
         )
         .await
         .expect("negotiate_on should bind loopback socket");
@@ -1101,5 +1163,67 @@ mod tests {
         assert!(peer.stats.counts.lock().unwrap().ready_ms.is_some());
         assert!(peer.stats.sockets[0].checks.load(Relaxed) >= 1);
         assert!(peer.stats.sockets[0].responses.load(Relaxed) >= 1);
+        assert!(peer.stats.sockets[0].forwarded.load(Relaxed) >= 1);
+    }
+
+    #[tokio::test]
+    async fn reader_classifies_requests_responses_other_and_dropped_sources() {
+        let local: SocketAddr = "192.168.10.4:41030".parse().unwrap();
+        let lan_peer: SocketAddr = "192.168.10.5:41031".parse().unwrap();
+        let pub_peer: SocketAddr = "8.8.8.8:41032".parse().unwrap();
+        let bench_peer: SocketAddr = "198.18.0.5:41033".parse().unwrap();
+        let req = binding_request_packet();
+        let mut resp = req.clone();
+        resp[0] = 1;
+        let other = vec![0x16, 0xfe, 0xff, 0x00];
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = ScriptedRecv {
+            steps: std::collections::VecDeque::from([
+                Ok((req.clone(), lan_peer)),
+                Ok((resp.clone(), pub_peer)),
+                Ok((other.clone(), pub_peer)),
+                Ok((resp.clone(), bench_peer)),
+            ]),
+            calls,
+        };
+        let counter = Arc::new(stats::Socket {
+            kind: "ethernet",
+            family: "IPv4",
+            ..Default::default()
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(read_socket(
+            source,
+            move |ip| ip == lan_peer.ip(),
+            local,
+            true,
+            counter.clone(),
+            tx,
+        ));
+        for expected_from in [lan_peer, pub_peer, pub_peer] {
+            let (_dst, from, _bytes) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, expected_from);
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while counter.dropped_source.load(Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(counter.checks.load(Relaxed), 1);
+        assert_eq!(counter.on_link.load(Relaxed), 1);
+        assert_eq!(counter.inbound_responses.load(Relaxed), 2);
+        assert_eq!(counter.inbound_other.load(Relaxed), 1);
+        assert_eq!(counter.forwarded.load(Relaxed), 3);
+        assert_eq!(counter.dropped_source.load(Relaxed), 1);
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

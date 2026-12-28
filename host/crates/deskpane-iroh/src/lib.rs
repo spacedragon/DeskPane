@@ -6,12 +6,28 @@ pub mod in_flight;
 pub mod trace;
 use deskpane_protocol::messages::{TraceStage, VideoTrace};
 mod interfaces;
-pub use interfaces::lan_address;
+pub use interfaces::{lan_address, RtcNetwork, UdpRouteCheck};
+
+/// Read-only Windows comparison of system default vs source-bound UDP routing
+/// for an already-selected destination. Sends no packets and changes no policy.
+pub fn inspect_udp_route(
+    local: std::net::IpAddr,
+    if_index: u32,
+    dest: std::net::SocketAddr,
+) -> Option<UdpRouteCheck> {
+    interfaces::inspect_udp_route(local, if_index, dest)
+}
 
 /// Private IPv4 for legacy peers. Full ICE may also use physical uplinks.
-pub fn rtc_networks(full: bool) -> Vec<(netdev::ipnet::IpNet, &'static str)> {
+pub fn rtc_networks(full: bool) -> Vec<RtcNetwork> {
     if loopback_only() {
-        return vec![(netdev::ipnet::Ipv4Net::new(std::net::Ipv4Addr::LOCALHOST, 32).unwrap().into(), "loopback")];
+        return vec![RtcNetwork {
+            net: netdev::ipnet::Ipv4Net::new(std::net::Ipv4Addr::LOCALHOST, 32)
+                .unwrap()
+                .into(),
+            index: 0,
+            kind: "loopback",
+        }];
     }
     interfaces::rtc_networks(full)
 }
