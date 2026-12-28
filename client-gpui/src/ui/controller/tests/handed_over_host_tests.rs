@@ -467,6 +467,10 @@ impl Session<'_, Handoff> {
         let (start, count) = (log[last].0, NativeBridge::clipboard_change_count());
         self.until("the end of the observation", |_| {
             for (at, entry) in wire_log::since(last + 1) {
+                // A stalled thread looks late, and finds more than belongs here.
+                if at - start > time {
+                    continue;
+                }
                 let after = (at - start).as_secs_f32();
                 match entry {
                     Wire::End(why) => panic!("observation incomplete, control stream ended after {after:.3}s: {why}"),
