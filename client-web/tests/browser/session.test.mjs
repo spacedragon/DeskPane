@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createSocket } from 'node:dgram';
 import { after, describe, it } from 'node:test';
 import { down, undisturbed } from './attempt.mjs';
 import { acknowledge, barcode, BROWSER, connect, enter, launch, serve, slowLine, startHost, until, watch } from './fixture.mjs';
@@ -158,6 +159,87 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await until('closed peer', () => page.evaluate(() => window.peer.connectionState === 'closed'));
     await until('withdrawn key', async () => (await cover(page)).includes('was used, withdrawn or has expired'));
     assert.equal((await host('sessions')).length, 0);
+  });
+
+  it('silent ICE after slow authentication still brings up the relay desktop', chrome, async (t) => {
+    const host = await startHost();
+    const line = await slowLine(host.relay, 300);
+    const site = await serve(line.relay);
+    const page = await browser.newPage({ locale: 'en-US' });
+    // Terminate checks at a silent loopback UDP socket. No mock PeerConnection
+    // or application shortcut. Only the destination port in the answer changes.
+    const sink = createSocket('udp4');
+    let checks = 0;
+    t.after(async () => {
+      sink.close();
+      await page.context().close();
+      site.stop();
+      line.stop();
+      await host.stop();
+    });
+    sink.on('message', (packet) => {
+      if (packet.length >= 20 && packet.readUInt16BE() === 1 && packet.readUInt32BE(4) === 0x2112a442) checks++;
+    });
+    await new Promise((ready) => sink.bind(0, '127.0.0.1', ready));
+    await page.goto(site.url);
+    await acknowledge(page);
+    await page.evaluate(async (port) => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const data = window.progress = { offers: 0, answers: 0, stops: 0, frames: 0, packets: 0, connected: false };
+      const { open } = RelayTransport.prototype;
+      const now = () => Math.round(performance.now() - data.start);
+      document.querySelector('#go').addEventListener('click', () => { data.start = performance.now(); }, true);
+      RelayTransport.prototype.open = async function (...args) {
+        const link = await open.apply(this, args);
+        data.auth = now();
+        const { send, listen } = link;
+        link.send = (type, payload) => {
+          if (type === 'rtc_offer') { data.offers++; data.offer = now(); }
+          if (type === 'rtc_stop') { data.stops++; data.stop = now(); data.timeout = payload.reason === 'timeout'; }
+          return send(type, payload);
+        };
+        link.listen = (on) => listen({
+          ...on,
+          audio(...args) { data.packets++; on.audio(...args); },
+          video(frame) { data.first ??= now(); data.frames++; on.video(frame); },
+          closed(...args) { data.closed = now(); on.closed(...args); },
+        });
+        return link;
+      };
+      const { setRemoteDescription } = RTCPeerConnection.prototype;
+      RTCPeerConnection.prototype.setRemoteDescription = async function (description) {
+        this.oniceconnectionstatechange = () => {
+          if (['connected', 'completed'].includes(this.iceConnectionState)) data.connected = true;
+        };
+        const sdp = description.sdp.replace(/^(a=candidate:.* 127\.0\.0\.1 )\d+ /gm, (_, prefix) => `${prefix}${port} `);
+        await setRemoteDescription.call(this, { type: description.type, sdp });
+        data.answers++; data.answer = now();
+      };
+    }, sink.address().port);
+    const progress = () => page.evaluate(() => window.progress);
+    await enter(page, await host('key', line.port));
+    try {
+      await until('control after silent ICE', () => page.locator('#stage.controlling').count(), 25_000);
+      await page.evaluate(() => { window.progress.control = Math.round(performance.now() - window.progress.start); });
+      await page.locator('#picture.live').waitFor();
+      await moves(page);
+      await until('relay audio', async () => (await progress()).packets >= 150);
+      await holdW(page, host);
+      await page.keyboard.up('KeyW');
+      await until('relay release', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+      await moves(page);
+      const p = await progress();
+      assert.equal(p.offers, 1);
+      assert.equal(p.answers, 1);
+      assert.equal(p.stops, 1);
+      assert.ok(p.timeout && !p.connected && checks > 0);
+      assert.ok(p.auth >= 3000 && p.stop - p.auth >= 3450);
+      assert.ok(p.first > p.stop && p.frames > 1);
+      assert.equal(p.closed, undefined);
+      assert.equal((await host('sessions')).length, 1);
+    } finally {
+      t.diagnostic(JSON.stringify({ checks, ...await progress() }));
+    }
   });
 
   it('WebRTC cannot sustain a session when only signalling is cut', chrome, async (t) => {

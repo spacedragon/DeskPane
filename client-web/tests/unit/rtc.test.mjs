@@ -42,7 +42,7 @@ async function path(t) {
     shown, failures, dc, lan,
     tag: (timestamp, seq) => message(JSON.stringify([timestamp, 41, seq, false])),
     draw: (rtpTimestamp) => draw(0, { rtpTimestamp }),
-    at(ms) { now = ms; message('pong'); tick(); },
+    at(ms, pong = true) { now = ms; if (pong) message('pong'); tick(); },
   };
 }
 
@@ -92,4 +92,22 @@ test('drawing a queued frame retains the deadline of its successor', async (t) =
   p.at(1500); p.draw(18);
   p.at(3400);
   assert.deepEqual(p.failures, ['stalled']);
+});
+
+test('a tag without a first picture uses the full ready-to-picture budget', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = await path(t);
+  p.tag(1, 1);
+  p.at(4000);
+  t.mock.timers.tick(4999);
+  assert.deepEqual(p.failures, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(p.failures, ['picture']);
+});
+
+test('loss of channel pongs has a distinct cause even on a still desktop', async (t) => {
+  const p = await path(t);
+  p.tag(1, 1); p.draw(1);
+  p.at(2500, false);
+  assert.deepEqual(p.failures, ['pong']);
 });
