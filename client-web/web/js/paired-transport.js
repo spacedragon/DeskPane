@@ -64,13 +64,13 @@ export class PairedTransport {
       try { return await dial(alternate, takeOver); }
       catch (error) {
         if (!lost(error)) throw error;
-        await remember(null);
+        // Both routes can be offline during the same network change.
       }
     }
     try {
       return await dial(entry.relay, takeOver && !alternate);
     } catch (error) {
-      if (!lost(error)) throw error;
+      if (!lost(error) || alternate) throw error;
       let route;
       try {
         route = await this.#directory.lookupHost(entry.host, () => this.#pairs.reserveLookup(entry));
@@ -78,21 +78,17 @@ export class PairedTransport {
         if (lookup.code === 'pair_missing') throw lookup;
         throw error;
       }
-      if (!route || route.relay === entry.relay || route.relay === alternate || attempt !== this.#attempt) throw error;
+      if (!route || route.relay === entry.relay || attempt !== this.#attempt) throw error;
       const pending = { relay: route.relay, until: Date.now() + 300_000 };
       await remember(pending);
       // Never repeat a takeover request after an ambiguous network failure.
-      try { return await dial(route.relay, false); }
-      catch (failure) {
-        if (lost(failure)) await remember(null);
-        throw failure;
-      }
+      return dial(route.relay, false);
     }
   }
 
   connected() {
     const entry = this.#entry;
-    if (entry.relay !== this.#relay) {
+    if (entry.relay !== this.#relay || entry.candidate) {
       const relay = this.#relay;
       this.#pairs.update(entry, { relay, candidate: null }).then(() => {
         entry.relay = relay;

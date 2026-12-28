@@ -69,6 +69,19 @@ async fn reply(recv: &mut RecvStream, max: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+// Only read the application close from this authenticated Host connection.
+// Never promote a transport diagnostic or an arbitrary peer string to a reason.
+fn close_reason(conn: &Connection) -> &'static str {
+    match conn.close_reason() {
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => match close.reason.as_ref() {
+            b"taken_over" => "taken_over",
+            b"revoked" => "revoked",
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
 fn rtt(conn: &Connection) -> Option<Duration> {
     let path = conn.paths().iter().find(|p| p.is_selected()).map(|p| p.id())?;
     conn.rtt(path)
@@ -221,7 +234,11 @@ impl Client {
                 }
                 Err(error)
             }
-            _ => Err(refused("connection_lost")),
+            _ => Err(match close_reason(&conn) {
+                "revoked" => failure("host", "unauthorized", "deskpane:revoked"),
+                "taken_over" => failure("host", "session_busy", "taken_over"),
+                _ => refused("connection_lost"),
+            }),
         }
     }
 
@@ -354,14 +371,7 @@ impl Session {
                 }
             }
             shared.stop();
-            let reason = match shared.conn.close_reason() {
-                Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => match close.reason.as_ref() {
-                    b"taken_over" => "taken_over",
-                    b"revoked" => "revoked",
-                    _ => "",
-                },
-                _ => "",
-            };
+            let reason = close_reason(&shared.conn);
             shared.conn.close(0u32.into(), b"session ended");
             let _ = closed.call1(&JsValue::NULL, &reason.into());
         });

@@ -1233,3 +1233,40 @@ test('a successful recovery allows a new twelve-second window on the next discon
   assert.equal((await records(page))[0].busySince, start + 10_000);
   assert.equal(await page.evaluate(() => window.deadline), 12_000);
 });
+
+for (const reason of ['revoked', 'taken_over']) {
+  test('authenticated close before Welcome stops automatic recovery on ' + reason, async (t) => {
+    const { page, host } = await setup(t);
+    await page.evaluate(async () => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      window.dials = [];
+      RelayTransport.prototype.open = async function (options) {
+        window.dials.push(options.automatic);
+        const link = await open.call(this, options);
+        const { listen } = link;
+        link.listen = (on) => {
+          window.cut = () => on.closed(false);
+          return listen(on);
+        };
+        return link;
+      };
+    });
+    if (reason === 'revoked') await pair(page, host);
+    else {
+      await enter(page, await host('code'));
+      await live(page);
+    }
+    await host('fixture', reason);
+    await page.evaluate(() => window.cut());
+    if (reason === 'revoked') {
+      await hostStatus(page, /no longer recognizes/);
+      await page.locator(savedConnect).waitFor();
+    } else {
+      await page.locator('#reason').filter({ hasText: /took over/ }).waitFor();
+      await page.locator('#resume').waitFor();
+    }
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    assert.deepEqual(await page.evaluate(() => window.dials), [false, true]);
+  });
+}

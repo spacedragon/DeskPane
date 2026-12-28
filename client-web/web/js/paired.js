@@ -118,6 +118,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
     } else if (error) {
       if (['deskpane:invalid_token', 'deskpane:revoked'].includes(error.message)) notice = 'pair_removed';
       else if (sharingNotice(error.message)) notice = sharingNotice(error.message);
+      else if (error.message === 'taken_over') notice = 'pair_taken';
       else if (error.code === 'session_busy') notice = 'pair_busy';
       else notice = error.code || 'connection_lost';
     }

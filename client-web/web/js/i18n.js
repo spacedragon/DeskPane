@@ -19,7 +19,7 @@ const TEXT = {
     '輸入主機上的 6 位碼，不分大小寫。'],
   browser: ['Browser', '浏览器', '瀏覽器'],
   host_more: ['More options for {name}', '“{name}”的更多选项', '「{name}」的更多選項'],
-  legacy: ['Use an older session key', '使用旧版临时连接码', '使用舊版臨時連線碼'],
+  legacy: ['Use a legacy session key', '使用旧版会话密钥', '使用舊版工作階段金鑰'],
   choose_visit: ['Choose a visit', '选择访问', '選擇存取'],
   unfinished: ['Your last connection did not finish', '上次连接未完成', '上次連線未完成'],
   recover: ['Retry last connection', '重试上次连接', '重試上次連線'],
@@ -72,6 +72,7 @@ const TEXT = {
   move_question: ['“{name}” is open in another tab. Disconnect that tab and open here?', '“{name}”已在其他标签页打开。断开那里的连接，在此打开？', '「{name}」已在其他分頁開啟。中斷該分頁的連線，在此開啟？'],
   e_move_timeout: ['The other tab did not respond. Disconnect it there and try again.', '其他标签页未响应。请在该页断开后重试。', '其他分頁未回應。請在該分頁中斷連線後重試。'],
   e_pair_moved: ['Opened in another tab. Continue there.', '已在其他标签页打开，请在那里继续。', '已在其他分頁開啟，請在該處繼續。'],
+  e_pair_taken: ['A paired device took over this Host. Connect again when it disconnects.', '已配对设备接管了此主机，请在对方断开后重新连接。', '已配對裝置接管了此主機，請在對方中斷連線後重新連線。'],
   e_pair_busy: ['Another device is using this Host. Try again when it disconnects.', '其他设备正在使用此主机，请在对方断开后重试。', '其他裝置正在使用此主機，請在對方中斷連線後重試。'],
   e_pair_prepare: [
     'Browser pairing storage failed before confirmation. The code was not used. Allow site storage, free space or leave private browsing, then try again.',
@@ -101,17 +102,17 @@ const TEXT = {
   e_ended: ['The Host no longer allows this visit. Request a new code.', '主机已结束此次访问，请获取新码。', '主機已結束此次存取，請取得新碼。'],
   e_end_offline: ['This tab forgot the visit but could not notify the Host. The Host may keep it for five minutes after disconnection. End it there to stop access immediately.', '此标签页已清除访问凭据，但未能通知主机。主机可能在断开后保留访问 5 分钟，如需立即停止访问，请在主机上结束。', '此分頁已清除存取憑證，但未能通知主機。主機可能在中斷後保留存取 5 分鐘，如需立即停止存取，請在主機上結束。'],
 
-  key: ['Session key', '临时连接码', '臨時連線碼'],
+  key: ['Legacy session key', '会话密钥', '工作階段金鑰'],
   key_hint: [
-    'On the computer you want to reach, open DeskPane, turn on remote access and choose “Create and copy session key”.',
-    '在要访问的电脑上打开 DeskPane，开启“本机被控”，然后选择“生成并复制临时连接码”。',
-    '在要存取的電腦上開啟 DeskPane，啟用「本機受控」，然後選擇「產生並複製臨時連線碼」。'],
+    'On the computer you want to reach, open DeskPane, turn on remote access and copy the session key for browsers.',
+    '在要访问的电脑上打开 DeskPane，开启“本机被控”，然后复制供浏览器使用的会话密钥。',
+    '在要存取的電腦上開啟 DeskPane，啟用「本機受控」，然後複製供瀏覽器使用的工作階段金鑰。'],
   key_private: [
-    'This session key works once. Closing or reloading the page ends this session.',
-    '旧版临时连接码只能使用一次，关闭或刷新页面即结束此次会话。',
-    '舊版臨時連線碼只能使用一次，關閉或重新整理頁面即結束此次工作階段。'],
+    'This legacy session key works once. Closing or reloading the page ends this session.',
+    '旧版会话密钥只能使用一次，关闭或刷新页面即结束此次会话。',
+    '舊版工作階段金鑰只能使用一次，關閉或重新整理頁面即結束此次工作階段。'],
   connect: ['Connect', '连接', '連線'],
-  new_key: ['Enter a new key', '输入新的连接码', '輸入新的連線碼'],
+  new_key: ['Enter a new key', '输入新的会话密钥', '輸入新的工作階段金鑰'],
 
   connecting: ['Connecting…', '正在连接…', '正在連線…'],
   connecting_hint: [
@@ -199,19 +200,19 @@ const TEXT = {
   e_load: ['The page could not be loaded completely. Reload it', '页面未能完整加载，请刷新', '頁面未能完整載入，請重新整理'],
   e_undecodable: ['This browser cannot decode the Host’s picture', '此浏览器无法解码主机的画面', '此瀏覽器無法解碼主機的畫面'],
   e_no_video: ['This Host does not offer network video', '此主机不提供网络视频', '此主機不提供網路視訊'],
-  e_empty: ['Paste the session key first', '请先粘贴临时连接码', '請先貼上臨時連線碼'],
+  e_empty: ['Paste the session key first', '请先粘贴会话密钥', '請先貼上工作階段金鑰'],
   e_invalid_key: [
     'This is not a complete session key. Copy it again on the Host',
-    '这不是完整的临时连接码，请在主机上重新复制',
-    '這不是完整的臨時連線碼，請在主機上重新複製'],
+    '这不是完整的会话密钥，请在主机上重新复制',
+    '這不是完整的工作階段金鑰，請在主機上重新複製'],
   e_pairing_info: [
     'This is for pairing the DeskPane app. For a browser, create a session key on the Host',
-    '这是用于配对 DeskPane 应用的信息。在浏览器中使用时，请在主机上生成临时连接码',
-    '這是用於配對 DeskPane 應用程式的資訊。在瀏覽器中使用時，請在主機上產生臨時連線碼'],
+    '这是用于配对 DeskPane 应用的信息。在浏览器中使用时，请在主机上生成会话密钥',
+    '這是用於配對 DeskPane 應用程式的資訊。在瀏覽器中使用時，請在主機上產生工作階段金鑰'],
   e_key_spent: [
     'This key was used, withdrawn or has expired. Create a new one on the Host',
-    '此连接码已使用、已撤销或已过期，请在主机上重新生成',
-    '此連線碼已使用、已撤銷或已過期，請在主機上重新產生'],
+    '此会话密钥已使用、已撤销或已过期，请在主机上重新生成',
+    '此工作階段金鑰已使用、已撤銷或已過期，請在主機上重新產生'],
   e_network_unavailable: ['You are offline. Reconnect to the network and try again.', '网络已断开，请联网后重试。', '網路已中斷，請連上網路後重試。'],
   e_relay_unreachable: [
     'The relay cannot be reached. Check the network, a proxy or a content blocker',
