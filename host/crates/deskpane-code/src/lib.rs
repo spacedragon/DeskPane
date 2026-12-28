@@ -144,6 +144,8 @@ impl Client {
                 result.session_key.zeroize();
                 result.export_key.zeroize();
                 return Ok(Verified {
+                    retry: self.expected.is_some(),
+                    client: self.connection.client,
                     purpose,
                     context,
                     ke3: Bytes(
@@ -160,6 +162,8 @@ impl Client {
 
 /// Store the chosen identity for this purpose before sending the finish.
 pub struct Verified {
+    retry: bool,
+    client: EndpointId,
     purpose: Purpose,
     context: Zeroizing<Vec<u8>>,
     ke3: Bytes<64>,
@@ -174,7 +178,9 @@ impl Verified {
         kind: Kind,
         key: Option<&SecretKey>,
     ) -> Result<Message, Invalid> {
-        if key.is_some() && (self.purpose != Purpose::LongTerm || kind != Kind::App) {
+        if key.is_some() != needs_device(self.purpose, kind, self.retry)
+            || key.is_some_and(|k| k.public() == self.client)
+        {
             return Err(Invalid);
         }
         let device = key.map(|k| Device {
@@ -269,6 +275,7 @@ impl Request {
             .map_err(|_| Invalid)?;
         Ok((
             Host {
+                retry: self.retry,
                 connection: self.connection,
                 state: result.state,
                 context,
@@ -286,10 +293,17 @@ impl Request {
 }
 
 pub struct Host {
+    retry: bool,
     connection: Connection,
     state: ServerLogin<Suite>,
     context: Zeroizing<Vec<u8>>,
     purpose: Option<Purpose>,
+}
+
+// On retry the transport key selects the kept result. Never let a retry
+// substitute another identity for the original pairing.
+fn needs_device(purpose: Purpose, kind: Kind, retry: bool) -> bool {
+    !retry && purpose == Purpose::LongTerm && kind == Kind::App
 }
 
 pub struct Admission {
@@ -320,11 +334,14 @@ impl Host {
             .session_key
             .zeroize();
         let purpose = self.purpose.ok_or(Invalid)?;
+        if device.is_some() != needs_device(purpose, kind, self.retry) {
+            return Err(Invalid);
+        }
         let identity = if let Some(device) = device {
-            if purpose != Purpose::LongTerm || kind != Kind::App {
+            let id = EndpointId::from_bytes(&device.key.0).map_err(|_| Invalid)?;
+            if id == self.connection.client {
                 return Err(Invalid);
             }
-            let id = EndpointId::from_bytes(&device.key.0).map_err(|_| Invalid)?;
             id.verify(&self.context, &Signature::from_bytes(&device.signature.0))
                 .map_err(|_| Invalid)?;
             id

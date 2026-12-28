@@ -99,6 +99,32 @@ pub enum Message {
     },
 }
 
+// Serde accepts structs as positional arrays and Option fields as null.
+// Check the JSON shape first without retaining a second copy of any secrets.
+// The typed pass below checks member names, required fields and values.
+struct Shape;
+impl<'de> Deserialize<'de> for Shape {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(Shape)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for Shape {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("object, string or unsigned integer")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, Shape>()?.is_some() {}
+        Ok(self)
+    }
+    fn visit_str<E: Error>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E: Error>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+}
+
 impl Message {
     fn validate(&self) -> Result<(), Invalid> {
         fn text(s: &str, max: usize) -> bool {
@@ -149,6 +175,7 @@ impl Message {
         {
             return Err(Invalid);
         }
+        serde_json::from_slice::<Shape>(&frame[4..]).map_err(|_| Invalid)?;
         let message: Self = serde_json::from_slice(&frame[4..]).map_err(|_| Invalid)?;
         message.validate()?;
         Ok(message)

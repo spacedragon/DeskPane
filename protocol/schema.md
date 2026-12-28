@@ -349,7 +349,7 @@ six actual digits can be considered for a legacy flow.
 Use the four-byte big-endian length prefix with exactly one UTF-8 JSON
 object per payload. Check the 1 to 2048 byte bound before allocation.
 Each object has one member named below whose value is an object.
-Reject unknown fields. Binary fields use unpadded base64url without JSON
+Reject unknown fields, positional arrays and explicit nulls. Binary fields use unpadded base64url without JSON
 escapes. Sizes below are decoded bytes. Text is nonblank without control
 characters, measured in UTF-8 bytes. Omit absent optional fields.
 
@@ -390,15 +390,19 @@ Concatenate the following fields in order, each prefixed by its unsigned
 Use this byte string as the OPAQUE context. The client checks KE2 first
 with temporary, then long-term using a copy of its state. Stop before KE3
 if neither matches or the purpose is unsupported. Store the identity for
-the authenticated purpose before sending KE3. Only a long-term app may
-send `device`, an object with `key` (32-byte Ed25519 public key) and
+the authenticated purpose before sending KE3. A fresh long-term app pairing requires
+`device`, an object with `key` (32-byte Ed25519 public key) and
 `signature` (64-byte Ed25519 signature of the same context by that key).
-Verify KE3 and any device proof before admission. Without a device proof
-the identity is the authenticated client EndpointId.
+Require a key distinct from the fresh transport identity. Verify KE3 and
+the device signature before saving the pairing for that persistent key.
+All other exchanges omit `device`. Browser and temporary admissions use the
+authenticated client EndpointId.
 
 ### QUIC retry
 
-A retry supplies the earlier key as `retry`. Require equality with the
+A retry supplies the earlier key as `retry`. After a restart a long-term app
+uses the proven persistent device key. The authenticated retry key selects
+the kept result and cannot replace the identity saved by the first attempt. Require equality with the
 authenticated client EndpointId before KE2. Ignore entry and use the empty
 number field, even after a number change. Use only the kept record for
 that key and only the purpose stored by the client. A missing or exhausted

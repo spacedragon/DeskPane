@@ -31,7 +31,9 @@ fn exchange(p: Purpose) -> (Host, Verified) {
     (host, verified)
 }
 fn finish(v: Verified) -> Message {
-    wire(v.finish("App".into(), Kind::App, None).unwrap())
+    let device = key(4);
+    let proof = (v.purpose() == LongTerm).then_some(&device);
+    wire(v.finish("App".into(), Kind::App, proof).unwrap())
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -279,4 +281,69 @@ fn reject_modified_finish() {
         ke3.0[0] ^= 1
     }
     assert!(h.verify(m).is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn app_requires_persistent_identity() {
+    let (_, v) = exchange(LongTerm);
+    assert!(v.finish("App".into(), Kind::App, None).is_err());
+    let (_, v) = exchange(LongTerm);
+    assert!(v.finish("App".into(), Kind::App, Some(&key(2))).is_err());
+    let (h, v) = exchange(LongTerm);
+    let mut stripped = finish(v);
+    if let Message::CodeFinish { device, .. } = &mut stripped {
+        *device = None
+    }
+    assert!(h.verify(wire(stripped)).is_err());
+
+    let saved = {
+        let (h, v) = exchange(LongTerm);
+        h.verify(finish(v)).unwrap().identity
+    };
+    // A restarted app has only its durable device key. Use a new exporter.
+    let reconnect = || Connection::new(key(1).public(), key(4).public(), Bytes([9; 32]));
+    let (client, start) = Client::retry(reconnect(), code(), LongTerm).unwrap();
+    let r = Request::parse(reconnect(), wire(start)).unwrap();
+    assert!(r.retry_key() == Some(saved));
+    let (h, reply) = r.answer(Some((&code(), LongTerm))).unwrap();
+    let v = client.check(wire(reply)).unwrap();
+    let a = h
+        .verify(wire(v.finish("App".into(), Kind::App, None).unwrap()))
+        .unwrap();
+    assert!(a.identity == saved);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn object_frames_omit_absent_fields() {
+    fn decode(json: &str) -> Result<Message, deskpane_protocol::code::Invalid> {
+        let mut frame = (json.len() as u32).to_be_bytes().to_vec();
+        frame.extend(json.as_bytes());
+        Message::decode(&frame)
+    }
+    let ke1 = "A".repeat(128);
+    let ke3 = "A".repeat(86);
+    let key = "A".repeat(43);
+    assert!(decode(&format!(
+        r#"{{"code_start":{{"version":1,"ke1":"{ke1}"}}}}"#
+    ))
+    .is_ok());
+    assert!(decode(&format!(
+        r#"{{"code_finish":{{"ke3":"{ke3}","name":"[null]","kind":"app"}}}}"#
+    ))
+    .is_ok());
+    for field in ["entry", "retry"] {
+        assert!(decode(&format!(
+            r#"{{"code_start":{{"version":1,"ke1":"{ke1}","{field}":null}}}}"#
+        ))
+        .is_err());
+    }
+    assert!(decode(&format!(
+        r#"{{"code_finish":{{"ke3":"{ke3}","name":"App","kind":"app","device":null}}}}"#
+    ))
+    .is_err());
+    assert!(decode(&format!(r#"{{"code_finish":{{"ke3":"{ke3}","name":"App","kind":"app","device":["{key}","{ke3}"]}}}}"#)).is_err());
+    assert!(decode(r#"{"code_error":["busy"]}"#).is_err());
+    assert!(decode(r#"{"code_result":["id","host","token"]}"#).is_err());
 }
