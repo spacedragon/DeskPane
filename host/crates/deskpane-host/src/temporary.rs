@@ -92,6 +92,11 @@ impl HostRuntime {
         if !self.accepts_sessions(state.control_enabled) {
             return Err(INVALID);
         }
+        // A temporary identity must never share device-scoped grants or
+        // preferences with an already paired client.
+        if state.paired_clients.iter().any(|c| c.client_id == client_id) {
+            return Err(INVALID);
+        }
         let response = |token: &str| PairResponse {
             approved: true,
             host_id: state.host_id.clone(),
@@ -227,6 +232,27 @@ mod tests {
         host.runtime.end_session(Some("iroh:a")).await;
         assert!(!host.accepts(&first).await);
         assert_eq!(host.redeem("iroh:a", &secret).await.unwrap_err(), INVALID);
+    }
+
+    #[tokio::test]
+    async fn a_guest_never_shares_an_identity_with_a_pairing() {
+        let host = host();
+        let secret = host.runtime.offer_session().await.unwrap();
+        let hello = host.redeem("iroh:a", &secret).await.unwrap();
+        host.runtime.adopt_for_test(|state| {
+            let mut device = state.temporary[0].clone();
+            device.auth_token = "different".into();
+            device.terminal_enabled = true;
+            device.file_transfer_enabled = true;
+            state.paired_clients.push(device);
+        }).await;
+        let mut state = host.runtime.state.lock().await;
+        assert!(state.temporary.is_empty());
+        assert!(paired(&mut state, &hello).is_none());
+        drop(state);
+        let next = host.runtime.offer_session().await.unwrap();
+        assert_eq!(host.redeem("iroh:a", &next).await.unwrap_err(), INVALID);
+        assert!(host.redeem("iroh:b", &next).await.is_ok());
     }
 
     #[tokio::test]

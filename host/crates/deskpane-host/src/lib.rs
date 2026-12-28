@@ -36,6 +36,7 @@ pub mod server;
 pub mod service_clipboard;
 pub mod session;
 mod temporary;
+mod webrtc;
 mod session_images;
 pub mod terminal;
 pub mod update;

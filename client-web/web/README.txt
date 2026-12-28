@@ -18,6 +18,11 @@ of other computers.
 
 The browser stores neither the key nor an identity.
 
+Keep the relay connection open. On the same private IPv4 subnet the browser
+also tries WebRTC for the picture, sound and controls. The session details
+show the selected path. If direct UDP is unavailable the relay carries the
+session. No additional pairing or firewall changes are required.
+
 test-pattern.html is a synthetic picture for tests of the connection.
 
 SHA256SUMS lists all files. Instructions and limits:

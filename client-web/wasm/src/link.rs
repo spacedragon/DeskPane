@@ -210,6 +210,7 @@ fn capabilities(sound: bool) -> Capabilities {
     Capabilities {
         clipboard_text: false,
         video_stream: true,
+        webrtc_lan: true,
         audio_stream: sound,
         video_visibility: true,
         desktop_input: true,

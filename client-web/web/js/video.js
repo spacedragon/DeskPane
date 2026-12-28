@@ -118,6 +118,19 @@ export class Picture {
     this.on.shown(frame);
   }
 
+  drawTrack(video) {
+    const { videoWidth: width, videoHeight: height } = video;
+    if (!width || !height || video.readyState < 2) return false;
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+    }
+    this.context.drawImage(video, 0, 0);
+    this.stats.frames++;
+    this.stats.codec = 'h264';
+    return true;
+  }
+
   #broken(decoder, codec, epoch) {
     if (decoder !== this.#decoder) return;
     const last = [...this.#inside.values()].at(-1);

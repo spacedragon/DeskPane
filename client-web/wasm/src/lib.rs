@@ -1,8 +1,8 @@
 //! The network half of the browser client: connection, credentials, wire protocol
 //! and media framing. The page itself decodes, draws and handles input.
 //!
-//! The page only sees ordered control messages, whole video frames and audio
-//! packets. A later direct media path can deliver the same without changing it.
+//! WebRTC descriptions use this same control stream. Direct RTP and data
+//! channels live in the browser and close with this session.
 use wasm_bindgen::prelude::*;
 
 mod attempt;

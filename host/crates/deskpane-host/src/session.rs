@@ -1264,7 +1264,7 @@ pub(crate) fn paired<'a>(
     state: &'a mut HostState,
     hello: &deskpane_protocol::Hello,
 ) -> Option<&'a mut PairedClient> {
-    state.paired_clients.iter_mut().chain(&mut state.temporary).find(|c| {
+    state.temporary.iter_mut().chain(&mut state.paired_clients).find(|c| {
         c.client_id == hello.client_id
             && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes())
     })
@@ -1979,6 +1979,8 @@ async fn handle_control_session<S>(
                 clipboard_enabled,
                 file_transfer_enabled,
                 st.selected_display_id.clone(),
+                st.temporary.iter().any(|c| c.client_id == hello.client_id
+                    && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes())),
             )),
         }
     };
@@ -1991,6 +1993,7 @@ async fn handle_control_session<S>(
         mut clipboard_enabled,
         mut file_transfer_enabled,
         preferred_display_id,
+        guest,
     ) = match verified {
         Ok(verified) => verified,
         Err(message) => {
@@ -2176,6 +2179,13 @@ async fn handle_control_session<S>(
             self.held.release_all(self.desktop.as_ref())
         }
 
+        fn stop_direct(&mut self) {
+            self.release_input();
+            self.input_epoch = None;
+            if let Some(video) = self.active_video.take() { video.stop(); }
+            if let Some(audio) = self.active_audio.take() { audio.stop(); }
+        }
+
         /// The same for a changed display. Input sent for the old one is void.
         fn retire_input(&mut self) {
             self.release_input();
@@ -2256,7 +2266,7 @@ async fn handle_control_session<S>(
     let session_id = Uuid::new_v4().to_string();
     let bridge = runtime.service_clipboard.as_ref();
     let supports_desktop_input = desktop.desktop_control_supported();
-    let supports_clipboard = desktop.clipboard_supported()
+    let supports_clipboard = !guest && desktop.clipboard_supported()
         && (runtime.service_gate.is_none()
             || (hello.capabilities.clipboard_text && bridge.is_some()));
     #[cfg(target_os = "linux")]
@@ -2288,11 +2298,11 @@ async fn handle_control_session<S>(
     let pcm =
         hello.capabilities.pcm_s16le && hello.capabilities.audio_stream && supports_audio_stream;
     let host_scene =
-        hello.capabilities.host_scene && video_policy && runtime.scene_source.is_some();
+        !guest && hello.capabilities.host_scene && video_policy && runtime.scene_source.is_some();
     let virtual_display = runtime
         .virtual_display
         .clone()
-        .filter(|_| hello.capabilities.virtual_display && supports_desktop_input);
+        .filter(|_| !guest && hello.capabilities.virtual_display && supports_desktop_input);
     let mut preferences = if host_scene && hello.capabilities.app_scene {
         let store = runtime.store.clone();
         let id = hello.client_id.clone();
@@ -2382,11 +2392,14 @@ async fn handle_control_session<S>(
     // `paired` also accepts a temporary session, which must not replace the Host.
     let updates = hello.capabilities.host_update.as_deref() == Some("")
         && hello.capabilities.control_state
-        && !runtime.state.lock().await.temporary.iter().any(|c| c.client_id == hello.client_id);
+        && !guest;
     let mut update = crate::update::Visit::default();
     let mut confirm_update = updates && hello.capabilities.host_update_commit;
     let mut committed = runtime.update_committed.clone();
+    let webrtc_lan = guest && hello.capabilities.webrtc_lan && independent && host_control_enabled
+        && hello.capabilities.video_stream && hello.capabilities.control_state;
     let negotiated_caps = Capabilities {
+        webrtc_lan,
         host_update: updates.then(|| crate::VERSION.to_owned()),
         host_update_commit: confirm_update,
         gamepad: slot_guard.gamepad.is_some(),
@@ -2587,6 +2600,8 @@ async fn handle_control_session<S>(
     let mut discard_copies = false;
     let mut toggling: Option<tokio::sync::oneshot::Receiver<bool>> = None;
     let mut deferred = std::collections::VecDeque::new();
+    let mut rtc: Option<crate::webrtc::Peer> = None;
+    let mut offered = false;
 
     loop {
         let mut check_clipboard = std::mem::take(&mut check_files);
@@ -2835,7 +2850,11 @@ async fn handle_control_session<S>(
                         && !control_paused_for_display_change && control_rx.is_empty());
                 }
             }
-            let written = if matches!(msg.body, MessageBody::ClipboardUpdate(_)) {
+            let written = if let Some(peer) = &rtc {
+                // A partial write ends this connection and drops all held input.
+                let Some(result) = peer.guard_write(write_message(&mut writer, &msg)).await else { return };
+                result
+            } else if matches!(msg.body, MessageBody::ClipboardUpdate(_)) {
                 write_text_frame(&mut writer, &msg, text_epoch, &runtime.text_epoch).await
             } else {
                 write_message(&mut writer, &msg).await
@@ -2869,6 +2888,8 @@ async fn handle_control_session<S>(
         // can arrive during that read, even after a matching heartbeat.
         let confirming = update.confirmed();
         let still_allowed = confirming && update_allowed(update.controlling);
+        let mut direct = false;
+        let poll_direct = crate::webrtc::can_poll(rtc.is_some(), !control_rx.is_empty());
         tokio::select! {
             ready = async { committed.wait_for(|ready| *ready).await.is_ok() }, if confirm_update => {
                 confirm_update = false;
@@ -2942,6 +2963,15 @@ async fn handle_control_session<S>(
                             (&mut next).await
                         }
                     }
+                } else if poll_direct {
+                    tokio::select! {
+                        biased;
+                        incoming = &mut next => incoming,
+                        msg = crate::webrtc::receive(&mut rtc) => {
+                            direct = true;
+                            return Some(Ok(Some(msg)));
+                        }
+                    }
                 } else {
                     (&mut next).await
                 };
@@ -2970,7 +3000,18 @@ async fn handle_control_session<S>(
                 };
                 match incoming {
                     Ok(Some(msg)) => {
-                        last_activity = Instant::now();
+                        // SCTP traffic must never renew a lost signalling session.
+                        if !direct {
+                            last_activity = Instant::now();
+                        } else if !control_rx.is_empty() {
+                            // A notice raced the precheck. Keep this one command
+                            // with its peer until control changes are applied.
+                            if let Some(peer) = &mut rtc { peer.defer(msg); }
+                            continue;
+                        } else if !host_control_enabled || !current_control() {
+                            slot_guard.release_input();
+                            if !matches!(msg.body, MessageBody::RtcStop { .. }) { continue; }
+                        }
                         // A client may send its first copy immediately after the
                         // switch. Only those messages depend on its commit.
                         let refuse_copy = discard_copies || toggling.is_some();
@@ -3005,6 +3046,32 @@ async fn handle_control_session<S>(
                             }
                         }
                         match msg.body {
+                            MessageBody::RtcOffer { sdp } if webrtc_lan && !offered
+                                && slot_guard.active_video.is_none() && slot_guard.active_audio.is_none()
+                                && host_control_enabled && current_control() => {
+                                offered = true;
+                                let Some(conn) = iroh_conn.as_ref() else { continue };
+                                let answer = match crate::webrtc::accept(
+                                    &sdp, &hello.client_id, &session_id, &runtime, conn.clone(),
+                                ).await {
+                                    Some((peer, sdp)) => {
+                                        rtc = Some(peer);
+                                        MessageBody::RtcAnswer { sdp }
+                                    }
+                                    None => {
+                                        tracing::info!(target:"deskpane_host::webrtc", session=%session_id, reason="unavailable", "WebRTC session");
+                                        MessageBody::RtcStop { reason: "unavailable".into() }
+                                    },
+                                };
+                                outbound.push(WireMessage::v1(answer));
+                            }
+                            MessageBody::RtcStop { reason } if rtc.is_some() => {
+                                if let Some(mut peer) = rtc.take() { peer.stopped(&reason); }
+                                slot_guard.stop_direct();
+                                if direct {
+                                    outbound.push(WireMessage::v1(MessageBody::RtcStop { reason: "closed".into() }));
+                                }
+                            }
                             MessageBody::Ping(ping) => {
                                 outbound.push(WireMessage::v1(MessageBody::Pong(Pong {
                                     seq: ping.seq,
@@ -3079,6 +3146,10 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ControlState(state) => {
+                                if !state.active && rtc.take().is_some() {
+                                    slot_guard.stop_direct();
+                                    outbound.push(WireMessage::v1(MessageBody::RtcStop { reason: "paused".into() }));
+                                }
                                 discard_copies |= !state.active;
                                 if image_state && !state.active {
                                     images.pause();
@@ -3176,6 +3247,17 @@ async fn handle_control_session<S>(
                                 runtime.gamepad.lock().unwrap().update(claim, next);
                             }
                             MessageBody::InputEvent(ev) => {
+                                if direct != rtc.is_some() || (guest && !network_selected) { continue; }
+                                // Serialize guest input with replacement and revocation,
+                                // including commands that were buffered in SCTP.
+                                let _grant = if guest {
+                                    let mut state = runtime.state.lock().await;
+                                    if !state.control_enabled || paired(&mut state, &hello).is_none() {
+                                        slot_guard.release_input();
+                                        continue;
+                                    }
+                                    Some(state)
+                                } else { None };
                                 if last_input.is_some_and(|last| ev.seq <= last) { continue; }
                                 last_input = Some(ev.seq);
                                 let accepted = if network_selected {
@@ -3215,6 +3297,8 @@ async fn handle_control_session<S>(
                                     if let Err(e) = result {
                                         slot_guard.held.release_all(desktop.as_ref());
                                         tracing::warn!("input injection error: {e}");
+                                    } else if let Some(peer) = &rtc {
+                                        peer.applied();
                                     }
                                     if let Some(video) = &slot_guard.active_video { video.record_input(began.elapsed()); }
                                 }
@@ -3333,6 +3417,9 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::StartStream(mut req) => {
+                                if rtc.is_some() {
+                                    req.codec_prefs = vec![deskpane_protocol::VideoCodec::H264];
+                                }
                                 if !video_policy {
                                     req.policy = None;
                                     #[cfg(target_os = "linux")]
@@ -3400,7 +3487,9 @@ async fn handle_control_session<S>(
                                         &req,
                                         selected_display_id.as_deref(),
                                         hello.capabilities.gpui_bt601_surface,
-                                        conn.clone(),
+                                        crate::video_stream::MediaPath {
+                                            conn: conn.clone(), direct: rtc.as_ref().map(|p| p.media.clone()),
+                                        },
                                         video_status_tx.clone(),
                                         (visibility, independent && supports_hevc_recovery, adaptive_encoding, adaptive_encoding_steps),
                                     ) {
@@ -3477,6 +3566,10 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::StopStream(stop) => {
+                                if stop.stream_id == 0 && rtc.take().is_some() {
+                                    slot_guard.stop_direct();
+                                    outbound.push(WireMessage::v1(MessageBody::RtcStop { reason: "stopped".into() }));
+                                }
                                 if stop.stream_id == 0 {
                                     network_selected = false;
                                     scene_read = None;
@@ -3583,7 +3676,9 @@ async fn handle_control_session<S>(
                                     match ActiveAudioStream::start(
                                         provider,
                                         &req,
-                                        conn.clone(),
+                                        crate::video_stream::MediaPath {
+                                            conn: conn.clone(), direct: rtc.as_ref().map(|p| p.media.clone()),
+                                        },
                                         audio_status_tx.clone(),
                                         pcm_address,
                                         route_rx.clone(),
@@ -3665,9 +3760,7 @@ async fn handle_control_session<S>(
                                     },
                                 )));
                             }
-                            other => {
-                                tracing::debug!("ignoring unexpected session message: {:?}", other);
-                            }
+                            _ => tracing::debug!("ignoring unexpected session message"),
                         }
                     }
                     Ok(None) => {
@@ -3781,6 +3874,10 @@ async fn handle_control_session<S>(
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             if !enabled {
+                                if rtc.take().is_some() {
+                                    slot_guard.stop_direct();
+                                    outbound.push(WireMessage::v1(MessageBody::RtcStop { reason: "paused".into() }));
+                                }
                                 // The snapshot and command subscription share the policy lock.
                                 // Count ordered edges, never jump to the newest watch value:
                                 // off/on/off/on can all be waiting here at once. Lag ends the visit.
@@ -3821,6 +3918,10 @@ async fn handle_control_session<S>(
                             })));
                         }
                         HostControlCommand::RevokeClient(revoked_id) if revoked_id == hello.client_id => {
+                            if let Some(mut peer) = rtc.take() {
+                                peer.stopped("revoked");
+                                slot_guard.stop_direct();
+                            }
                             if let Some(video) = &slot_guard.active_video {
                                 video.pause_preview();
                             }
@@ -4011,6 +4112,7 @@ async fn handle_control_session<S>(
                 }
             }
             _ = tick.tick() => {
+                if let Some(peer) = &rtc { peer.report(); }
                 // Keep the periodic refresh from winning the controlled race.
                 #[cfg(test)]
                 if first.is_some() { continue; }

@@ -651,6 +651,7 @@ fn run_windows_display_pipeline<F>(
             let mut last_compact = None::<std::time::Instant>;
             let mut stalled_since = None;
             let mut media_only = false;
+            let mut duplication_lost = false;
             let mut last_bgra: Option<capture_worker::Image> = None;
             let mut output = OutputFence::default();
             let run = (|| -> Result<(), String> {
@@ -793,7 +794,8 @@ fn run_windows_display_pipeline<F>(
                     tracing::trace!(target: "video_timing", stream_id = config.stream_id,
                         mono_us = monotonic_us(), "capture_start");
                     let fresh = capture.acquire_frame(timeout).map_err(|e| {
-                        media_only = capture_worker::duplication_lost(&e);
+                        duplication_lost = capture_worker::duplication_lost(&e);
+                        media_only = duplication_lost;
                         e.to_string()
                     })?;
                     if capture.sample.protected && !masked {
@@ -1211,7 +1213,13 @@ fn run_windows_display_pipeline<F>(
                 let same = media_only && capture.can_restart_media();
                 if !reported || (media_outage && !same) {
                     media_outage = same;
-                    tracing::warn!(%reason, "desktop invalidated");
+                    // A parallel capture can fail during encoding. The outer
+                    // error alone then no longer identifies a lost duplication.
+                    tracing::warn!(%reason, tier = tier.name(), codec = codec.label(),
+                        pipeline_run_ms = created.elapsed().as_millis() as u64,
+                        duplication_lost = duplication_lost || capture.lost_duplication(),
+                        encoder_failure = runtime_failure.is_some(), input_preserved = same,
+                        "desktop invalidated");
                     let stream_id = config.stream_id;
                     let reason = runtime_failure.as_ref().map_or_else(
                         || reason.clone(), |failure| failure.reason.diagnostic_id().to_string(),

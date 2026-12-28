@@ -5,6 +5,8 @@ use crate::ColorMatrix;
 #[cfg(any(windows, test))]
 mod async_wait;
 #[cfg(any(windows, test))]
+mod mft_output;
+#[cfg(any(windows, test))]
 mod vbv;
 #[cfg(any(windows, test))]
 mod hevc_ltr;

@@ -49,6 +49,10 @@ impl WireMessage {
         }
 
         match &self.body {
+            MessageBody::RtcOffer { sdp } | MessageBody::RtcAnswer { sdp }
+                if sdp.is_empty() || sdp.len() > 32 * 1024 => {
+                    return Err("invalid RTC description size".into());
+                }
             MessageBody::SetVideoPolicy(p)
             | MessageBody::StartStream(StartStream { policy: Some(p), .. }) if !p.valid() => {
                 return Err("invalid video bitrate ceiling".into())
@@ -154,6 +158,10 @@ pub enum MessageBody {
     VideoStreamStatus(VideoStreamStatus),
     VideoHealth(Box<VideoHealth>),
     VideoPresented(VideoPresented),
+    /// Only inside the authenticated desktop stream, after webrtc_lan negotiation.
+    RtcOffer { sdp: String },
+    RtcAnswer { sdp: String },
+    RtcStop { reason: String },
     VideoTrace(Vec<VideoTrace>),
     PcmAvailable(bool),
     SceneLock(Option<Scene>),
@@ -304,6 +312,8 @@ pub struct Capabilities {
     #[serde(default, skip_serializing_if = "is_false")]
     pub video_stream: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub webrtc_lan: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub audio_stream: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pcm_s16le: bool,
@@ -384,6 +394,7 @@ impl Default for Capabilities {
             clipboard_policy: None,
             text_control_epoch: None,
             video_stream: false,
+            webrtc_lan: false,
             audio_stream: false,
             pcm_s16le: false,
             host_scene: false,

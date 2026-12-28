@@ -46,7 +46,7 @@ export class Viewer {
     this.canvas = $('picture');
     this.view = new View($('stage'), this.canvas);
     this.wheel = new Wheel();
-    this.input = new Input((type, payload) => this.#link?.send(type, payload), { mac: MAC });
+    this.input = new Input((type, payload) => this.#desktop?.input(type, payload), { mac: MAC });
     this.picture = new Picture(this.canvas, {
       shown: (frame) => this.#shown(frame),
       needKey: (epoch, reason) => this.#desktop?.needKey(epoch, reason),
@@ -312,7 +312,9 @@ export class Viewer {
 
   #measure() {
     const desktop = this.#desktop;
-    const { frames, bytes, codec } = this.picture.stats;
+    const { frames, codec } = this.picture.stats;
+    const lan = desktop?.lanStats;
+    const bytes = this.picture.stats.bytes + (lan?.video ?? 0);
     const now = performance.now();
     const last = this.#rate;
     this.#rate = { frames, bytes, now };
@@ -324,8 +326,14 @@ export class Viewer {
       [t('stat_path'), t(desktop.route)],
       [t('stat_rtt'), rtt == null ? '–' : `${Math.round(rtt)} ms`],
       [t('stat_video'), desktop.picturing ? `${width} × ${height} ${{ h264: 'H.264', hevc: 'HEVC' }[codec] ?? ''}` : '–'],
-      [t('stat_rate'), `${Math.round((frames - last.frames) / seconds)} fps · ${((bytes - last.bytes) * 8 / seconds / 1e6).toFixed(1)} Mbps`],
-      ...(this.#noSound() ? [[t('stat_no_sound'), t(this.#noSound())]] : this.sound.running ? [[t('stat_sound'), `${this.sound.buffered} ms`]] : []),
+      [t('stat_rate'), `${Math.round((frames - last.frames) / seconds)} fps · ${(Math.max(0, bytes - last.bytes) * 8 / seconds / 1e6).toFixed(1)} Mbps`],
+      ...(lan ? [
+        [t('stat_drawn'), String(lan.frames)],
+        ['RTP H.264', `${lan.video} B`],
+        ['RTP Opus', `${lan.audio} B`],
+        [t('stat_input'), `${lan.inputs} · ${lan.bytes} B`],
+      ] : desktop.fallback ? [[t('stat_fallback'), desktop.fallback]] : []),
+      ...(lan ? [] : this.#noSound() ? [[t('stat_no_sound'), t(this.#noSound())]] : this.sound.running ? [[t('stat_sound'), `${this.sound.buffered} ms`]] : []),
     ];
     $('stats').replaceChildren(...rows.flatMap((row) => row.map((text, i) => {
       const cell = document.createElement(i ? 'dd' : 'dt');

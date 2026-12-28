@@ -1912,16 +1912,30 @@ pub struct ActiveVideoStream {
     stopped: AtomicBool,
 }
 
+/// A stream chooses its transport once. A fallback starts a new stream and
+/// therefore a new presentation and input epoch.
+pub struct MediaPath {
+    pub(crate) conn: Connection,
+    pub(crate) direct: Option<crate::webrtc::Sink>,
+}
+
+impl From<Connection> for MediaPath {
+    fn from(conn: Connection) -> Self {
+        Self { conn, direct: None }
+    }
+}
+
 impl ActiveVideoStream {
     pub fn start(
         provider: &dyn VideoStreamProvider,
         req: &StartStream,
         default_display_id: Option<&str>,
         gpui_bt601_surface: bool,
-        conn: Connection,
+        path: impl Into<MediaPath>,
         status_tx: StatusSender,
         (visibility, recovery, adaptive_encoding, adaptive_encoding_steps): (bool, bool, bool, bool),
     ) -> Result<Self, String> {
+        let MediaPath { conn, direct } = path.into();
         let display_id = match &req.target {
             CaptureTarget::Display { display_id } => {
                 if display_id.trim().is_empty() {
@@ -1968,7 +1982,7 @@ impl ActiveVideoStream {
             let mut g = gate.lock().unwrap();
             g.recovery = control;
             g.status_notify = Some((token, status_tx.clone()));
-            if let Some(rtt) = selected_path_rtt(&conn) {
+            if let Some(rtt) = selected_path_rtt(&conn).filter(|_| direct.is_none()) {
                 g.rate = rate::Rate::new(START_BPS, rtt.as_millis() as u64);
             }
             g.set_policy(initial_policy);
@@ -2027,6 +2041,24 @@ impl ActiveVideoStream {
                 tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
                     "dequeue");
                 let revoked = || generation.as_ref().is_some_and(|g| !g.current());
+                if let Some(tx) = &direct {
+                    let Ok(slot) = tx.reserve().await else { break };
+                    let mut g = lock_gate(&shared, "rtc");
+                    if g.epoch != epoch || g.ticket != ticket || revoked() { continue; }
+                    if frame.codec != deskpane_protocol::VideoCodec::H264 { break; }
+                    if frame.is_idr { g.written = Some(seq); }
+                    if g.sent.is_empty() {
+                        if let Some(info) = g.format.clone() { let _ = status_tx.send((token, info)); }
+                    }
+                    if g.sent.len() == 256 { g.sent.pop_front(); }
+                    g.sent.push_back(seq);
+                    g.sent_bytes(Instant::now(), seq, frame.annex_b.len() as u32);
+                    g.stats.idrs += u32::from(frame.is_idr);
+                    slot.send(crate::webrtc::Sample::Video {
+                        generation, epoch, seq, key: frame.is_idr, data: frame.annex_b,
+                    });
+                    continue;
+                }
                 let is_key = frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_));
                 let route = selected_route(&conn);
                 let rtt = route.map_or(Duration::from_millis(20), |r| r.rtt);
@@ -2484,6 +2516,9 @@ impl ActiveVideoStream {
 
     pub fn resync(&self, req: &deskpane_protocol::RequestIdr) -> bool {
         let mut g = self.gate.lock().unwrap();
+        if req.reason == "rtc_pli" && req.epoch != Some(g.epoch) {
+            return false;
+        }
         if g.recovery.is_some() {
             if req.epoch == Some(g.epoch) {
                 g.incident(TraceStage::Requested, 0);
@@ -3432,6 +3467,21 @@ mod tests {
             assert_eq!(g.repair.unwrap().plan, repair.frame.recovery);
             assert_eq!(g.repair.unwrap().seq, Some(repair.seq));
         }
+    }
+
+    #[test]
+    fn rtc_pli_repairs_only_the_epoch_that_was_sent() {
+        let mut gate = Gate::new(60);
+        let control = Arc::new(RecoveryControl::default());
+        gate.recovery = Some(control.clone());
+        gate.format = Some(status(0, VideoStreamState::Running, None));
+        let old = crate::webrtc::pli(gate.epoch);
+        gate.invalidate();
+        gate.request_repair(old.epoch, None);
+        assert_eq!(*control.pending.lock().unwrap(), Recovery::Normal);
+        let current = crate::webrtc::pli(gate.epoch);
+        gate.request_repair(current.epoch, None);
+        assert_eq!(*control.pending.lock().unwrap(), Recovery::Compact);
     }
 
     #[test]

@@ -57,6 +57,10 @@ fn physical(i: &Interface) -> bool {
 pub(crate) type Network = (Ipv4Net, u32);
 
 pub(crate) fn networks() -> impl Iterator<Item = Network> {
+    physical_networks().map(|(net, index, _)| (net, index))
+}
+
+pub(crate) fn physical_networks() -> impl Iterator<Item = (Ipv4Net, u32, &'static str)> {
     netdev::get_interfaces()
         .into_iter()
         .filter(physical)
@@ -64,7 +68,9 @@ pub(crate) fn networks() -> impl Iterator<Item = Network> {
             i.ipv4
                 .into_iter()
                 .filter(|n| n.addr().is_private())
-                .map(move |n| (n, i.index))
+                .map(move |n| (n, i.index, if matches!(i.if_type, InterfaceType::Wireless80211) {
+                    "wifi"
+                } else { "ethernet" }))
         })
 }
 

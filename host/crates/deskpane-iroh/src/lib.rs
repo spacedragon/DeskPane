@@ -7,6 +7,14 @@ pub mod trace;
 use deskpane_protocol::messages::{TraceStage, VideoTrace};
 mod interfaces;
 pub use interfaces::lan_address;
+
+/// Private IPv4 interfaces and masks for host-only WebRTC candidates.
+pub fn rtc_networks() -> Vec<(netdev::ipnet::Ipv4Net, &'static str)> {
+    if loopback_only() {
+        return vec![(netdev::ipnet::Ipv4Net::new(std::net::Ipv4Addr::LOCALHOST, 32).unwrap(), "loopback")];
+    }
+    interfaces::physical_networks().map(|(net, _, kind)| (net, kind)).collect()
+}
 mod lan;
 use bytes::{BufMut, BytesMut};
 use deskpane_protocol::{MediaDatagramHeader, MAX_UNI_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN};

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createSocket } from 'node:dgram';
 import { after, describe, it } from 'node:test';
 import { down, undisturbed } from './attempt.mjs';
 import { acknowledge, barcode, BROWSER, connect, enter, launch, serve, slowLine, startHost, until, watch } from './fixture.mjs';
@@ -9,13 +10,37 @@ after(() => browser.close());
 await (await startHost()).stop();
 
 /** One test Host, one page and a fresh browser profile. */
-async function setup(t, { host: options, context: contextOptions, from = browser } = {}) {
+async function setup(t, { host: options, context: contextOptions, from = browser, lan = false } = {}) {
   const host = await startHost(options);
   const site = await serve(host.relay);
   const context = await from.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US', ...contextOptions });
   const page = await context.newPage();
   page.setDefaultTimeout(12_000);
   const seen = watch(page);
+  // Keep the original relay and WebCodecs coverage independent of LAN support.
+  await context.addInitScript((lan) => {
+    if (!lan) window.RTCPeerConnection = undefined;
+    else window.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(...args) { super(...args); window.peer = this; }
+      createDataChannel(...args) {
+        const dc = super.createDataChannel(...args);
+        const send = dc.send.bind(dc);
+        window.dc = dc;
+        window.sent = { moves: 0, keys: 0, buttons: 0, max: 0 };
+        dc.send = (text) => {
+          send(text);
+          const counts = window.sent;
+          counts.max = Math.max(counts.max, dc.bufferedAmount);
+          if (text === 'ping') return;
+          const kind = JSON.parse(text).payload.event?.kind;
+          if (kind === 'mouse_move_abs') counts.moves++;
+          if (kind === 'key') counts.keys++;
+          if (kind === 'mouse_button') counts.buttons++;
+        };
+        return dc;
+      }
+    };
+  }, lan);
   t.after(async () => {
     await context.close();
     site.stop();
@@ -52,10 +77,18 @@ const attempt = (page, host, action, options) => undisturbed({
 
 /** Ends with W down on the Host. */
 async function holdW(page, host) {
-  const log = await attempt(page, host, async () => {
+  let log = await attempt(page, host, async () => {
     await page.keyboard.up('KeyW');
     await page.keyboard.down('KeyW');
   });
+  // A relay pong can overtake a press on the independent SCTP stream.
+  // Poll only the Host log. Never send another press while awaiting delivery.
+  if (!log.includes('KeyW, pressed: true')) {
+    await until('the Host receives the press', async () => {
+      log += (await host('inputs')).join('\n');
+      return log.includes('KeyW, pressed: true');
+    });
+  }
   assert.ok(down(log, 'KeyW'), log);
 }
 
@@ -69,6 +102,245 @@ const cover = (page) => page.locator('#cover').innerText();
 
 // Every test has its own Host, relay and browser profile.
 describe(BROWSER, { concurrency: 4 }, () => {
+  const chrome = { skip: BROWSER !== 'chrome' };
+
+  it('WebRTC carries H.264, Opus and input, then releases on fallback', chrome, async (t) => {
+    const { host, page } = await connected(t, { lan: true });
+    await page.click('#more');
+    const details = () => page.locator('#stats').innerText();
+    await until('direct media', async () => /WebRTC · LAN/.test(await details()));
+    await until('native sound', async () => /RTP Opus\s+[1-9]\d* B/.test(await details()));
+    await until('Opus playback', () => page.evaluate(async () => [...(await window.peer.getStats()).values()]
+      .some((r) => r.type === 'inbound-rtp' && r.kind === 'audio' && r.totalSamplesReceived > 0 && r.totalAudioEnergy > 0)));
+    assert.match(await details(), /Frames shown\s+[1-9]/);
+    await moves(page);
+    await page.click('#more');
+    await page.locator('#stage').focus();
+    await host('inputs');
+    await page.evaluate(() => {
+      const stage = document.getElementById('stage');
+      const move = (i) => stage.dispatchEvent(new PointerEvent('pointermove', {
+        bubbles: true, pointerType: 'mouse', clientX: 200 + (i % 400), clientY: 300,
+      }));
+      for (let i = 0; i < 5000; i++) move(i);
+      stage.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', key: 'w' }));
+      stage.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW', key: 'w' }));
+    });
+    const inputs = [];
+    await until('press and release after a pointer burst', async () => {
+      inputs.push(...await host('inputs'));
+      return inputs.some((e) => /KeyW, pressed: false/.test(e));
+    });
+    assert.equal(inputs.filter((e) => e.includes('KeyW')).length, 2);
+    assert.match(inputs[0], /MouseMove/);
+    const counts = await page.evaluate(() => window.sent);
+    assert.ok(counts.moves < 10 && counts.moves > 0);
+    assert.equal(counts.keys, 2);
+    assert.ok(counts.max < 16384);
+    await page.mouse.move(330, 300);
+    await page.mouse.down();
+    await page.mouse.move(470, 400, { steps: 10 });
+    await page.mouse.up();
+    await until('release after drag', async () => {
+      inputs.push(...await host('inputs'));
+      return inputs.some((e) => /Left, pressed: false/.test(e));
+    });
+    assert.equal(await page.evaluate(() => window.sent.buttons), 2);
+    assert.match(inputs.join(' '), /Left, pressed: true.*MouseMove.*Left, pressed: false/);
+    await holdW(page, host);
+    await page.evaluate(() => window.peer.close());
+    await until('held key released', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+    await page.keyboard.up('KeyW');
+    await until('control over relay', () => page.locator('#stage.controlling').count());
+    await page.click('#more');
+    await until('relay', async () => /Encrypted relay/.test(await details()));
+    await moves(page);
+    assert.equal((await host('sessions')).length, 1);
+  });
+
+  it('revocation closes WebRTC and releases held input', chrome, async (t) => {
+    const { host, page } = await connected(t, { lan: true });
+    assert.equal(await page.evaluate(() => window.dc.readyState), 'open');
+    await holdW(page, host);
+    await host('end');
+    await until('release', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+    await until('closed peer', () => page.evaluate(() => window.peer.connectionState === 'closed'));
+    await until('withdrawn key', async () => (await cover(page)).includes('was used, withdrawn or has expired'));
+    assert.equal((await host('sessions')).length, 0);
+  });
+
+  it('a failed first WebRTC ping starts media only once over the relay', chrome, async (t) => {
+    const { host, page } = await setup(t, { lan: true });
+    await page.evaluate(async () => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      const starts = window.starts = { failures: 0, video: 0, audio: 0, stops: 0, frames: 0, packets: 0 };
+      RelayTransport.prototype.open = async function (...args) {
+        const link = await open.apply(this, args);
+        const { send, listen } = link;
+        link.send = (type, payload) => {
+          if (type === 'start_stream') starts.video++;
+          if (type === 'start_audio_stream') starts.audio++;
+          if (type === 'rtc_stop') starts.stops++;
+          return send(type, payload);
+        };
+        link.listen = (on) => listen({
+          ...on,
+          video(frame) { starts.frames++; on.video(frame); },
+          audio(...args) { starts.packets++; on.audio(...args); },
+        });
+        return link;
+      };
+      const { send } = RTCDataChannel.prototype;
+      RTCDataChannel.prototype.send = function (text) {
+        if (text === 'ping' && !starts.failures) {
+          starts.failures++;
+          throw new Error('simulated send failure');
+        }
+        return send.call(this, text);
+      };
+    });
+    await connect(page, await host('key'));
+    await until('relay control', () => page.locator('#stage.controlling').count());
+    await until('relay media', () => page.evaluate(() => window.starts.packets > 0 && window.starts.frames > 1));
+    const { failures, stops, video, audio } = await page.evaluate(() => window.starts);
+    assert.deepEqual({ failures, stops, video, audio }, { failures: 1, stops: 1, video: 1, audio: 1 });
+    assert.equal((await host('starts')).length, 1);
+    assert.equal((await host('sessions')).length, 1);
+  });
+
+  it('silent ICE after slow authentication still brings up the relay desktop', chrome, async (t) => {
+    const host = await startHost();
+    const line = await slowLine(host.relay, 300);
+    const site = await serve(line.relay);
+    const page = await browser.newPage({ locale: 'en-US' });
+    // Terminate checks at a silent loopback UDP socket. No mock PeerConnection
+    // or application shortcut. Only the destination port in the answer changes.
+    const sink = createSocket('udp4');
+    let checks = 0;
+    t.after(async () => {
+      sink.close();
+      await page.context().close();
+      site.stop();
+      line.stop();
+      await host.stop();
+    });
+    sink.on('message', (packet) => {
+      if (packet.length >= 20 && packet.readUInt16BE() === 1 && packet.readUInt32BE(4) === 0x2112a442) checks++;
+    });
+    await new Promise((ready) => sink.bind(0, '127.0.0.1', ready));
+    await page.goto(site.url);
+    await acknowledge(page);
+    await page.evaluate(async (port) => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const data = window.progress = { offers: 0, answers: 0, stops: 0, frames: 0, packets: 0, connected: false };
+      const { open } = RelayTransport.prototype;
+      const now = () => Math.round(performance.now() - data.start);
+      document.querySelector('#go').addEventListener('click', () => { data.start = performance.now(); }, true);
+      RelayTransport.prototype.open = async function (...args) {
+        const link = await open.apply(this, args);
+        data.auth = now();
+        const { send, listen } = link;
+        link.send = (type, payload) => {
+          if (type === 'rtc_offer') { data.offers++; data.offer = now(); }
+          if (type === 'rtc_stop') { data.stops++; data.stop = now(); data.timeout = payload.reason === 'timeout'; }
+          return send(type, payload);
+        };
+        link.listen = (on) => listen({
+          ...on,
+          audio(...args) { data.packets++; on.audio(...args); },
+          video(frame) { data.first ??= now(); data.frames++; on.video(frame); },
+          closed(...args) { data.closed = now(); on.closed(...args); },
+        });
+        return link;
+      };
+      const { setRemoteDescription } = RTCPeerConnection.prototype;
+      RTCPeerConnection.prototype.setRemoteDescription = async function (description) {
+        this.oniceconnectionstatechange = () => {
+          if (['connected', 'completed'].includes(this.iceConnectionState)) data.connected = true;
+        };
+        const sdp = description.sdp.replace(/^(a=candidate:.* 127\.0\.0\.1 )\d+ /gm, (_, prefix) => `${prefix}${port} `);
+        await setRemoteDescription.call(this, { type: description.type, sdp });
+        data.answers++; data.answer = now();
+      };
+    }, sink.address().port);
+    const progress = () => page.evaluate(() => window.progress);
+    await enter(page, await host('key', line.port));
+    try {
+      await until('control after silent ICE', () => page.locator('#stage.controlling').count(), 25_000);
+      await page.evaluate(() => { window.progress.control = Math.round(performance.now() - window.progress.start); });
+      await page.locator('#picture.live').waitFor();
+      await moves(page);
+      await until('relay audio', async () => (await progress()).packets >= 150);
+      await holdW(page, host);
+      await page.keyboard.up('KeyW');
+      await until('relay release', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+      await moves(page);
+      const p = await progress();
+      assert.equal(p.offers, 1);
+      assert.equal(p.answers, 1);
+      assert.equal(p.stops, 1);
+      assert.ok(p.timeout && !p.connected && checks > 0);
+      assert.ok(p.auth >= 3000 && p.stop - p.auth >= 3450);
+      assert.ok(p.first > p.stop && p.frames > 1);
+      assert.equal(p.closed, undefined);
+      assert.equal((await host('sessions')).length, 1);
+    } finally {
+      t.diagnostic(JSON.stringify({ checks, ...await progress() }));
+    }
+  });
+
+  it('WebRTC cannot sustain a session when only signalling is cut', chrome, async (t) => {
+    const host = await startHost();
+    const line = await slowLine(host.relay, 5);
+    const site = await serve(line.relay);
+    const page = await browser.newPage({ locale: 'en-US' });
+    t.after(async () => {
+      line.stop();
+      await page.context().close();
+      site.stop();
+      await host.stop();
+    });
+    await page.goto(site.url);
+    await page.evaluate(() => {
+      window.RTCPeerConnection = class extends RTCPeerConnection {
+        constructor(...args) { super(...args); window.peer = this; }
+      };
+      // Hold the press past the relay pong and the first Host log read.
+      // The signalling cut must wait for its actual arrival, without retrying it.
+      const { send } = RTCDataChannel.prototype;
+      window.presses = 0;
+      RTCDataChannel.prototype.send = function (text) {
+        const event = text !== 'ping' && JSON.parse(text).payload.event;
+        if (event?.kind !== 'key' || !event.pressed) return send.call(this, text);
+        window.presses++;
+        window.deliver = () => {
+          delete window.deliver;
+          send.call(this, text);
+        };
+      };
+    });
+    await acknowledge(page);
+    await connect(page, await host('key', line.port));
+    await until('control', () => page.locator('#stage.controlling').count());
+    const peer = await page.evaluateHandle(() => window.peer);
+    assert.equal(await peer.evaluate((pc) => pc.connectionState), 'connected');
+    await holdW(page, async (command) => {
+      const lines = await host(command);
+      await page.evaluate(() => window.deliver?.());
+      return lines;
+    });
+    assert.equal(await page.evaluate(() => window.presses), 1);
+    // A fallback during the wait would already have closed the peer and
+    // released the key, satisfying both assertions below before the cut.
+    assert.ok(await peer.evaluate((pc) => pc === window.peer && pc.connectionState === 'connected'));
+    assert.doesNotMatch((await host('inputs')).join('\n'), /KeyW, pressed: false/);
+    line.stop();
+    await until('release on lost heartbeat', async () =>
+      (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)), 12000);
+    await until('closed peer', () => peer.evaluate((pc) => pc.connectionState === 'closed'));
+  });
+
   it('one pasted key shows the picture and is kept nowhere', async (t) => {
     const { host, page, seen, site } = await setup(t);
     const key = await host('key');
@@ -457,6 +729,54 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.ok(await page.locator('#cover').isHidden());
   });
 
+  for (const lan of [true, false]) {
+    it(`a media restart keeps the input desktop on ${lan ? 'WebRTC' : 'relay'}`, chrome, async (t) => {
+      const { page, host } = await setup(t, { lan });
+      await page.evaluate(async () => {
+        const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+        const { open } = RelayTransport.prototype;
+        RelayTransport.prototype.open = async function (...args) {
+          const link = await open.apply(this, args);
+          const { listen } = link;
+          link.listen = (on) => listen({
+            ...on,
+            message(msg) {
+              on.message(msg);
+              if (msg.type === 'video_health') {
+                const { epoch, input_epoch, latest } = msg.payload;
+                window.health = { epoch, input: input_epoch, gap: latest == null };
+              }
+            },
+          });
+          return link;
+        };
+      });
+      await connect(page, await host('key'));
+      await until('control', () => page.locator('#stage.controlling').count());
+      const current = () => page.evaluate(() => window.health);
+      const before = await current();
+      await holdW(page, host);
+      await host('restart', 'on');
+      await until('new video epoch without a picture', async () => {
+        const h = await current();
+        return h.epoch !== before.epoch && h.gap;
+      });
+      assert.equal((await current()).input, before.input);
+      assert.equal(await page.locator('#stage.controlling').count(), 1);
+      assert.equal((await host('inputs')).length, 0);
+      await page.keyboard.up('KeyW');
+      await until('physical release during restart', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+      assert.ok((await current()).gap);
+      await host('restart', 'off');
+      await moves(page);
+      if (lan) assert.equal(await page.evaluate(() => window.dc.readyState), 'open');
+      await holdW(page, host);
+      await host('switch');
+      await until('automatic release on real switch', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+      await page.keyboard.up('KeyW');
+    });
+  }
+
   it('a protected desktop stops input until it is shown', async (t) => {
     const { host, page } = await connected(t);
     await holdW(page, host);
@@ -546,6 +866,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const page = await context.newPage();
     await page.goto(site.url);
     await acknowledge(page);
+    await page.evaluate(() => { window.RTCPeerConnection = undefined; });
     await enter(page, await host('key', line.port));
     await page.locator('#picture.live').waitFor({ timeout: 20_000 });
     await until('control', () => page.locator('#stage.controlling').count());
