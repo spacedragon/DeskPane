@@ -90,6 +90,8 @@ function respond(request, env, { retryAfter, ...answer }) {
   const origin = request.headers.get("origin");
   if (origin && env.ALLOWED_ORIGINS.split(" ").includes(origin)) {
     headers.set("Access-Control-Allow-Origin", origin);
+    // Pages do not see this header otherwise.
+    headers.set("Access-Control-Expose-Headers", "Retry-After");
   }
   return Response.json(answer, { status: answer.error ? STATUS[answer.error] : 200, headers });
 }
