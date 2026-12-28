@@ -6,6 +6,7 @@ use deskpane_protocol::{code::Entry, Capabilities, MessageBody, WireMessage};
 use tokio::time::timeout;
 
 struct Fixture {
+    desktop: Arc<MockDesktopBackend>,
     _dir: tempfile::TempDir,
     _server: IrohServer,
     rt: Arc<HostRuntime>,
@@ -21,13 +22,10 @@ impl Fixture {
         let mut state = store.load_state().unwrap();
         state.host_name = "Test\u{200e} host".into();
         store.save_state(&state).unwrap();
-        let rt = Arc::new(HostRuntime::new(
-            store,
-            state,
-            Arc::new(MockDesktopBackend::default()),
-            true,
-            None,
-        ));
+        let desktop = Arc::new(MockDesktopBackend::default());
+        let mut runtime = HostRuntime::new(store, state, desktop.clone(), true, None);
+        runtime.video_stream_provider = Some(Arc::new(Picture));
+        let rt = Arc::new(runtime);
         if let Some(url) = &relay {
             std::fs::write(
                 dir.path().join("iroh.json"),
@@ -53,6 +51,7 @@ impl Fixture {
             EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], port).into())
         };
         Self {
+            desktop,
             _dir: dir,
             _server: server,
             rt,
@@ -628,4 +627,321 @@ async fn quic_device_key_survives_unconfirmed_second_pairing() {
         .await;
     assert!(token(result) == first);
     assert!(f.rt.store.load_state().unwrap().paired_clients[0].auth_token == first);
+}
+
+use crate::video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider};
+use deskpane_media_win::{
+    EncodedVideoFrame, EncoderTier, StreamPipelineConfig, StreamPipelineEvent,
+};
+use deskpane_protocol::{
+    read_message, write_message, InputEvent, InputEventMessage, KeyCode, VideoCodec, VideoPresented,
+};
+
+struct Picture;
+struct Capture(VideoSink);
+impl VideoStreamProducerHandle for Capture {
+    fn request_idr(&self) {
+        self.frame();
+    }
+    fn stop(&self) {}
+}
+impl Capture {
+    fn frame(&self) {
+        self.0.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
+            recovery: Default::default(),
+            codec: VideoCodec::H264,
+            is_idr: true,
+            capture_ts_us: 1,
+            width: 1280,
+            height: 720,
+            annex_b: vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21],
+        }));
+    }
+}
+impl VideoStreamProvider for Picture {
+    fn start_stream(
+        &self,
+        config: StreamPipelineConfig,
+        sink: VideoSink,
+    ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+        sink.push(StreamPipelineEvent::Started {
+            stream_id: config.stream_id,
+            codec: VideoCodec::H264,
+            tier: EncoderTier::Nvenc,
+            width: 1280,
+            height: 720,
+            fps: 30,
+        });
+        #[cfg(not(windows))]
+        sink.push(StreamPipelineEvent::Capture {
+            acquire: Default::default(),
+            polled_at: std::time::Instant::now(),
+            desktop_id: 7,
+            idle: false,
+            reused: false,
+            wait_us: 0,
+            convert_us: 0,
+            encode_us: 0,
+            target_bps: 6_000_000,
+            rate: (true, Some(0)),
+        });
+        let capture = Capture(sink);
+        capture.frame();
+        Ok(Box::new(capture))
+    }
+}
+
+struct DataChannel {
+    rtc: str0m::Rtc,
+    socket: tokio::net::UdpSocket,
+    id: str0m::channel::ChannelId,
+}
+impl DataChannel {
+    async fn open(tx: &mut deskpane_iroh::SendStream, rx: &mut deskpane_iroh::RecvStream) -> Self {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut rtc = str0m::Rtc::builder()
+            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .set_sctp_max_message_size(4096)
+            .build(std::time::Instant::now());
+        let mut changes = rtc.sdp_api();
+        changes.add_media(
+            str0m::media::MediaKind::Video,
+            str0m::media::Direction::RecvOnly,
+            None,
+            None,
+            None,
+        );
+        let id = changes.add_channel("deskpane-v1".into());
+        let (offer, pending) = changes.apply().unwrap();
+        write_message(
+            tx,
+            &WireMessage::v1(MessageBody::RtcOffer {
+                sdp: offer.to_sdp_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        loop {
+            match read_message(rx).await.unwrap().unwrap().body {
+                MessageBody::RtcAnswer { sdp } => {
+                    rtc.sdp_api()
+                        .accept_answer(
+                            pending,
+                            str0m::change::SdpAnswer::from_sdp_string(&sdp).unwrap(),
+                        )
+                        .unwrap();
+                    break;
+                }
+                MessageBody::RtcStop { .. } => panic!("offer refused"),
+                _ => {}
+            }
+        }
+        rtc.add_local_candidate(
+            str0m::Candidate::host(socket.local_addr().unwrap(), "udp").unwrap(),
+        )
+        .unwrap();
+        let mut client = Self { rtc, socket, id };
+        assert_eq!(client.pump(true).await, b"ready");
+        client
+    }
+    fn send(&mut self, body: &MessageBody) {
+        assert!(self
+            .rtc
+            .channel(self.id)
+            .unwrap()
+            .write(false, &serde_json::to_vec(body).unwrap())
+            .unwrap());
+    }
+    async fn pump(&mut self, wait: bool) -> Vec<u8> {
+        use std::time::Instant;
+        use str0m::{
+            net::{Protocol, Receive},
+            Event, Input, Output,
+        };
+        let mut buf = [0; 2048];
+        loop {
+            match self.rtc.poll_output().unwrap() {
+                Output::Transmit(t) => {
+                    self.socket
+                        .send_to(&t.contents, t.destination)
+                        .await
+                        .unwrap();
+                }
+                Output::Event(Event::ChannelData(msg)) if wait && msg.id == self.id => {
+                    return msg.data
+                }
+                Output::Event(_) => {}
+                Output::Timeout(next) => {
+                    if !wait {
+                        return vec![];
+                    }
+                    tokio::select! {
+                        _=tokio::time::sleep_until(next.into())=> self.rtc.handle_input(Input::Timeout(Instant::now())).unwrap(),
+                        packet=self.socket.recv_from(&mut buf)=>{
+                            let (n,source)=packet.unwrap();
+                            let input=Input::Receive(Instant::now(),Receive{proto:Protocol::Udp,source,destination:self.socket.local_addr().unwrap(),contents:buf[..n].try_into().unwrap()});
+                            if self.rtc.accepts(&input){self.rtc.handle_input(input).unwrap();}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn input_takeover(direct: bool) {
+    use crate::desktop::mock::RecordedInput;
+    use deskpane_protocol::{CaptureTarget, StartStream, StreamCursorMode};
+    let f = Fixture::new().await;
+    let guest = endpoint().await;
+    let owner = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let saved = token(f.exchange(&owner, &code, None, Some(f.pass())).await.1);
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let visitor = token(f.exchange(&guest, &code, None, Some(f.pass())).await.1);
+    let conn = guest
+        .connect(f.addr.clone(), deskpane_iroh::ALPN_V2)
+        .await
+        .unwrap();
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    let caps = Capabilities {
+        video_stream: true,
+        video_visibility: true,
+        desktop_input: direct,
+        control_state: direct,
+        webrtc_lan: direct,
+        ..Default::default()
+    };
+    write_message(
+        &mut tx,
+        &WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: deskpane_iroh::device_id(guest.id()),
+            client_name: "Guest".into(),
+            auth_token: visitor,
+            capabilities: caps,
+            session: None,
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w) = read_message(&mut rx).await.unwrap().unwrap().body else {
+        panic!("no welcome")
+    };
+    assert!(w.capabilities.video_stream);
+    assert_eq!(w.capabilities.webrtc_lan, direct);
+    let mut rtc = if direct {
+        Some(DataChannel::open(&mut tx, &mut rx).await)
+    } else {
+        None
+    };
+    write_message(
+        &mut tx,
+        &WireMessage::v1(MessageBody::StartStream(StartStream {
+            policy: None,
+            stream_id: 0,
+            target: CaptureTarget::Display {
+                display_id: "DISPLAY1".into(),
+            },
+            codec_prefs: vec![VideoCodec::H264],
+            max_width: 1920,
+            max_height: 1080,
+            scale_factor: 1.0,
+            max_fps: 30,
+            cursor_mode: StreamCursorMode::RemoteOnly,
+        })),
+    )
+    .await
+    .unwrap();
+    let (epoch, seq, input_epoch) = if let Some(dc) = rtc.as_mut() {
+        let (_, epoch, seq, _): (u32, u32, u16, bool) =
+            serde_json::from_slice(&dc.pump(true).await).unwrap();
+        let input = loop {
+            if let MessageBody::VideoHealth(h) = read_message(&mut rx).await.unwrap().unwrap().body
+            {
+                if h.epoch == epoch && h.latest.is_some() {
+                    break h.input_epoch.unwrap();
+                }
+            }
+        };
+        (epoch, seq, input)
+    } else {
+        let (h, _) = deskpane_iroh::read_media_uni_frame(&mut conn.accept_uni().await.unwrap())
+            .await
+            .unwrap();
+        (
+            h.video_epoch().unwrap(),
+            h.frame_seq,
+            h.video_epoch().unwrap(),
+        )
+    };
+    let key = |seq| {
+        let mut e = InputEventMessage::display(
+            seq,
+            InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+        );
+        e.video_epoch = Some(input_epoch);
+        MessageBody::InputEvent(e)
+    };
+    for body in [
+        MessageBody::VideoPresented(VideoPresented { epoch, seq }),
+        key(1),
+    ] {
+        if let Some(dc) = rtc.as_mut() {
+            dc.send(&body);
+            dc.pump(false).await;
+        } else {
+            write_message(&mut tx, &WireMessage::v1(body))
+                .await
+                .unwrap();
+        }
+    }
+    while f.desktop.recorded_inputs().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (release, wait) = tokio::sync::oneshot::channel();
+    f.rt.codes().cleanup = Some(wait);
+    let takeover = f.desktop(&owner, &saved, true, false);
+    tokio::pin!(takeover);
+    assert!(timeout(Duration::from_millis(250), &mut takeover)
+        .await
+        .is_err());
+    assert!(f.rt.codes().reservation.is_some());
+    if let Some(dc) = rtc.as_mut() {
+        dc.send(&key(2));
+        dc.pump(false).await;
+    } else {
+        let _ = write_message(&mut tx, &WireMessage::v1(key(2))).await;
+    }
+    release.send(()).unwrap();
+    let (_live, result) = takeover.await;
+    assert!(matches!(result, MessageBody::Welcome(_)));
+    assert!(matches!(
+        f.desktop.recorded_inputs()[..],
+        [
+            RecordedInput::Key { pressed: true, .. },
+            RecordedInput::Key { pressed: false, .. }
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn quic_input_takeover() {
+    timeout(Duration::from_secs(15), input_takeover(false))
+        .await
+        .unwrap();
+}
+#[tokio::test]
+#[ignore = "requires DESKPANE_LOOPBACK_ONLY=1 for isolated ICE"]
+async fn rtc_input_takeover() {
+    assert!(deskpane_iroh::loopback_only());
+    timeout(Duration::from_secs(15), input_takeover(true))
+        .await
+        .unwrap();
 }

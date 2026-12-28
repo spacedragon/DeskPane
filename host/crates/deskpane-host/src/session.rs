@@ -907,6 +907,13 @@ impl HostRuntime {
         let mut revocations = self.unsaved_revocations(client_id);
         {
             let mut st = self.state.lock().await;
+            {
+                let key = crate::short_id::key(client_id);
+                let mut codes = self.codes();
+                if codes.checking.contains(&key) {
+                    codes.change(key, false);
+                }
+            }
             let mut devices = self.pending_pairings();
             devices.retain(|c| c.client_id == client_id);
             if let Some(device) = Credential::of(&st, client_id) {
@@ -2220,6 +2227,7 @@ async fn handle_control_session<S>(
                 if codes.live.as_ref().map(|(id,..)| *id) != lease {return}
                 *rt.desktop_session.lock().unwrap() = None;
                 *active = None;
+                codes.legacy_guest = false;
                 if let Some(id) = lease {
                     codes.live = None;
                     if let Some(next) = codes.host.closed(crate::directory::now(), id) {
@@ -2333,6 +2341,9 @@ async fn handle_control_session<S>(
         (providers, runtime.linux_share.clone())
     };
     let (video_provider, audio_provider) = providers;
+    let audio_provider = audio_provider.filter(|_| {
+        runtime.codes().host.guest(crate::short_id::key(&hello.client_id)).is_none_or(|g| g.audio)
+    });
     let desktop = slot_guard.desktop.clone();
     let mut displays = desktop.list_displays().unwrap_or_default();
     let mut selected_display_id =
@@ -3680,7 +3691,6 @@ async fn handle_control_session<S>(
                                         active.stop();
                                         slot_guard.release_input();
                                     } else {
-                                        slot_guard.track(active.completion());
                                         slot_guard.active_video = Some(active);
                                     }
                                 }
@@ -3842,7 +3852,6 @@ async fn handle_control_session<S>(
                                             video.set_pcm(false);
                                         }
                                     } else {
-                                        slot_guard.track(active.completion());
                                         slot_guard.active_audio = Some(active);
                                     }
                                 }

@@ -138,6 +138,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     write(s, reply).await?;
     let admission = proof.verify(read(s).await?).ok();
     let kind = admission.as_ref().map(|a| a.kind);
+    let identity = admission.as_ref().map_or(peer, |a| a.identity);
     let mut outcome = None;
     let mut first = Some((x, admission));
     loop {
@@ -149,10 +150,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 || codes
                     .removing
                     .iter()
-                    .any(|(_, id)| key(id) == *peer.as_bytes())
-                || codes.writing == Some(*peer.as_bytes())
+                    .any(|(_, id)| key(id) == *identity.as_bytes())
+                || codes.writing == Some(*identity.as_bytes())
                 || state.temporary.iter().any(|c| {
-                    key(&c.client_id) == *peer.as_bytes() && !codes.guests.contains(peer.as_bytes())
+                    key(&c.client_id) == *identity.as_bytes() && !codes.guests.contains(identity.as_bytes())
                 })
             {
                 return Err(Reason::Refused);
@@ -212,7 +213,9 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                     let mut pending = Some((guard, saved));
                     let result = host.pair_inner(client, None, grant, &mut pending).await;
                     if let Some((guard, _)) = pending {
-                        let _ = host.codes().host.saved(now(), guard, None);
+                        let mut codes = host.codes();
+                        codes.before_save.remove(&device);
+                        let _ = codes.host.saved(now(), guard, None);
                     }
                     matches!(result, Ok(crate::policy::PairOutcome::Saved))
                 })
@@ -395,6 +398,11 @@ pub async fn acquire(
                 if active.is_some() || codes.host.guest_open() || codes.reservation.is_some() {
                     return Err(Refusal::Busy);
                 }
+                codes.active = None;
+                if codes.long_term {
+                    codes.host.replace_unused();
+                }
+                codes.legacy_guest = true;
                 *active = Some(hello.client_id.clone());
                 return Ok(None);
             }
@@ -475,10 +483,14 @@ impl HostRuntime {
         }
         let mut codes = self.codes();
         codes.endpoint?;
+        if purpose == Purpose::LongTerm && codes.legacy_guest {
+            return None;
+        }
         let (id, code) = codes.host.create(now(), purpose, audio).ok()?;
         let display = code.grouped();
         codes.active = None;
         codes.current = Some(id);
+        codes.long_term = purpose == Purpose::LongTerm;
         codes.created = true;
         Some(display)
     }
@@ -608,22 +620,12 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
         for check in checks {
             let runtime = rt.clone();
             tokio::spawn(async move {
-                // We do not have a verified pre-write snapshot. Never
-                // restore an uncertain credential. Use the serial remover.
                 let Ok(public) = EndpointId::from_bytes(&check.key) else {
                     return;
                 };
                 let id = deskpane_iroh::device_id(public);
-                while runtime.revoke_client(&id).await.is_err() {
+                while runtime.reconcile(&check, &id).await.is_err() {
                     tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-                let mut codes = runtime.codes();
-                if codes
-                    .host
-                    .finish_disk_check(&check, deskpane_host_core::DiskResult::Removed)
-                    .is_ok()
-                {
-                    codes.checking.remove(&check.key);
                 }
             });
         }

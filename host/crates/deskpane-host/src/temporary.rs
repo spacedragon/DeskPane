@@ -99,6 +99,7 @@ impl HostRuntime {
         let reserved = {
             let codes = self.codes();
             codes.guests.contains(&key) || codes.writing == Some(key)
+                || codes.checking.contains(&key) || codes.removing.iter().any(|(_, id)| id == client_id)
         };
         if reserved || state.paired_clients.iter().any(|c| c.client_id == client_id) {
             return Err(INVALID);

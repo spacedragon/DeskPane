@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 pub(crate) fn now() -> Time {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -46,14 +46,17 @@ pub(crate) async fn put(
         .get("retry-after")
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
+    let status = response.status().as_u16();
     let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > 4096 - data.len() {
-            return Ok(Reply::Unavailable(retry.unwrap_or(0).saturating_mul(1000)));
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= 4096 - data.len() => data.extend_from_slice(&chunk),
+            Ok(None) => return Ok(Reply::parse(status, &data, retry)),
+            // An incomplete body cannot confirm a directory operation. Keep
+            // the status and Retry-After for the edge backoff policy.
+            _ => return Ok(Reply::parse(status, &[], retry)),
         }
-        data.extend_from_slice(&chunk);
     }
-    Ok(Reply::parse(response.status().as_u16(), &data, retry))
 }
 
 pub(crate) async fn save(path: &Path, reporter: &Reporter) -> bool {
@@ -87,8 +90,10 @@ fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update) 
     let _ = tx.send(message);
 }
 
+type ChangeSlot = Arc<std::sync::Mutex<Option<oneshot::Sender<oneshot::Sender<String>>>>>;
+
 pub(crate) struct Directory {
-    change: mpsc::Sender<oneshot::Sender<String>>,
+    change: ChangeSlot,
     task: tokio::task::JoinHandle<()>,
     runtime: Arc<HostRuntime>,
 }
@@ -101,7 +106,8 @@ impl Drop for Directory {
 impl Directory {
     pub async fn change(&self) -> String {
         let (tx, rx) = oneshot::channel();
-        if self.change.try_send(tx).is_ok() {
+        let idle = self.change.lock().unwrap().take();
+        if idle.is_some_and(|slot| slot.send(tx).is_ok()) {
             if let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(45), rx).await {
                 return answer;
             }
@@ -127,7 +133,8 @@ impl Directory {
             .store
             .dir()
             .join(format!("directory-{}.json", endpoint.id()));
-        let (change, mut rx) = mpsc::channel::<oneshot::Sender<String>>(1);
+        let change = ChangeSlot::default();
+        let idle = change.clone();
         let rt = runtime.clone();
         let task = tokio::spawn(async move {
             let mut reporter = tokio::fs::read(&path)
@@ -141,9 +148,16 @@ impl Directory {
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                // Publish a single opportunity only while idle. A click during
+                // HTTP or snapshot I/O must never run after the request ends.
+                let (slot, mut rx) = oneshot::channel();
+                *idle.lock().unwrap() = Some(slot);
                 let request = tokio::select! {
-                    _ = timer.tick() => None,
-                    Some(tx) = rx.recv() => Some(tx),
+                    _ = timer.tick() => {
+                        idle.lock().unwrap().take();
+                        rx.try_recv().ok()
+                    },
+                    result = &mut rx => result.ok(),
                 };
                 let relay = endpoint.addr().relay_urls().next().map(ToString::to_string);
                 let observed = reporter.observe(now(), relay.as_deref(), reenabled);
@@ -226,34 +240,41 @@ mod tests {
     }
     #[tokio::test]
     async fn oversized_reply_preserves_delay() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let url = format!("http://{}/v1/host", socket.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut s, _) = socket.accept().await.unwrap();
-            let mut data = [0; 1024];
-            let _ = s.read(&mut data).await.unwrap();
-            s.write_all(
-                b"HTTP/1.1 429 Limited\r\nContent-Length: 4097\r\nRetry-After: 120\r\n\r\n",
-            )
-            .await
-            .unwrap();
-            s.write_all(&[b' '; 4097]).await.unwrap();
-        });
-        let key = SecretKey::generate();
-        let mut r = Reporter::default();
-        r.observe(t(0), Some(RELAY), false);
-        let mut report = r.poll(t(0), &key, true, true).unwrap();
-        let reply = put(&client().unwrap(), &url, std::mem::take(&mut report.body))
-            .await
-            .unwrap();
-        server.await.unwrap();
-        assert_eq!(reply, Reply::Unavailable(120_000));
-        r.complete(t(0), report, reply);
-        assert!(r.poll(t(119_999), &key, true, true).is_none());
-        assert!(r.poll(t(120_000), &key, true, true).is_some());
+        for (header, bytes, delay) in [
+            ("Retry-After: 120\r\n", 4097, 120_000),
+            ("", 4097, 15_000),
+            ("Retry-After: 90\r\n", 2, 90_000),
+        ] {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let url = format!("http://{}/v1/host", socket.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut s, _) = socket.accept().await.unwrap();
+                let mut data = [0; 1024];
+                let _ = s.read(&mut data).await.unwrap();
+                s.write_all(
+                    format!("HTTP/1.1 429 Limited\r\nContent-Length: 4097\r\n{header}\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+                s.write_all(&[b' '; 4097][..bytes]).await.unwrap();
+            });
+            let key = SecretKey::generate();
+            let mut r = Reporter::default();
+            r.observe(t(0), Some(RELAY), false);
+            let mut report = r.poll(t(0), &key, true, true).unwrap();
+            let reply = put(&client().unwrap(), &url, std::mem::take(&mut report.body))
+                .await
+                .unwrap();
+            server.await.unwrap();
+            assert_eq!(reply, Reply::Unavailable(delay));
+            r.complete(t(0), report, reply);
+            assert!(r.poll(t(delay - 1), &key, true, true).is_none());
+            assert!(r.poll(t(delay), &key, true, true).is_some());
+        }
     }
     #[test]
     fn one_click_gets_one_answer_even_on_clock_or_conflict() {

@@ -354,7 +354,7 @@ impl HostRuntime {
         turn: tokio::sync::OwnedMutexGuard<()>,
         pairing_lock: Option<crate::config::FileLock>,
     ) -> Result<(), String> {
-        if !self.unsaved.lock().unwrap().contains(&withdrawal) {
+        if !self.unsaved.lock().unwrap().iter().any(|w| Arc::ptr_eq(w, &withdrawal)) {
             return Ok(());
         }
         let store = self.store.clone();
@@ -389,6 +389,37 @@ impl HostRuntime {
         self.unsaved.lock().unwrap().iter()
             .filter(|w| matches!(w.as_ref(), Withdrawal::Pairing(c) if c.client_id == client_id))
             .cloned().collect()
+    }
+
+    // A check keeps the key locked across retries. Compare under the same
+    // serial turn as writes, then let the core veto a concurrent withdrawal.
+    pub(crate) async fn reconcile(&self, check: &deskpane_host_core::DiskCheck, id: &str) -> Result<(), String> {
+        use deskpane_host_core::DiskResult;
+        let turn = self.saves.turn.clone().lock_owned().await;
+        let store = self.store.clone();
+        let latest = self.saves.disk.run(move || store.read_current()).await?
+            .map_err(|e| e.to_string())?;
+        {
+            let mut current = self.state.lock().await;
+            let mut codes = self.codes();
+            let same = codes.before_save.get(&check.key).is_some_and(|old|
+                latest.paired_clients.contains(old) && self.unsaved_revocations(id).is_empty());
+            if same && latest.control_enabled && current.control_enabled
+                && codes.host.finish_disk_check(check, DiskResult::Restored).is_ok() {
+                codes.before_save.remove(&check.key);
+                codes.checking.remove(&check.key);
+                drop(codes);
+                self.publish_locked(&mut current, latest, None);
+                return Ok(());
+            }
+        }
+        drop(turn);
+        self.revoke_client(id).await?;
+        let mut codes = self.codes();
+        codes.host.finish_disk_check(check, DiskResult::Removed).map_err(|_| "Disk check expired")?;
+        codes.before_save.remove(&check.key);
+        codes.checking.remove(&check.key);
+        Ok(())
     }
 
     pub(crate) async fn include_saved_pairing(
@@ -480,20 +511,24 @@ impl HostRuntime {
         let key = crate::short_id::key(&client.client_id);
         // The disk turn serializes all pairings. Exclude guest admission for
         // this key until publication or durable rollback, including on error.
-        struct Writing<'a>(&'a HostRuntime);
+        struct Writing<'a>(&'a HostRuntime, u64);
         impl Drop for Writing<'_> {
             fn drop(&mut self) {
-                self.0.codes().writing = None;
+                let mut codes = self.0.codes();
+                if codes.writer_epoch == self.1 {
+                    codes.writing = None;
+                }
             }
         }
-        {
+        let _writing = {
             let mut codes = self.codes();
             if codes.host.check_pairing(key).is_err() || codes.removing.iter().any(|(_,id)| id==&client.client_id) {
                 return Ok(PairOutcome::Failed);
             }
             codes.writing = Some(key);
-        }
-        let _writing = Writing(self);
+            codes.writer_epoch = codes.writer_epoch.wrapping_add(1);
+            Writing(self, codes.writer_epoch)
+        };
         let host = self.clone();
         let check = generation.clone();
         let route = nearby.as_ref().map(|lan| lan.check.clone());
@@ -501,6 +536,7 @@ impl HostRuntime {
         // receiver is cancelled. Only a returned error proves that the
         // final atomic rename did not happen.
         let writing = pending.take();
+        let guarded = writing.is_some();
         let (returned, result) = self.saves.disk.run(move || {
             let write = move || {
                 #[cfg(target_os = "linux")]
@@ -530,6 +566,13 @@ impl HostRuntime {
                         {
                             let _ = failure.set(e);
                             return None;
+                        }
+                    }
+                    if guarded {
+                        let mut codes = host.codes();
+                        codes.before_save.remove(&key);
+                        if let Some(old) = latest.paired_clients.iter().find(|c| c.client_id == id) {
+                            codes.before_save.insert(key, old.clone());
                         }
                     }
                     latest.paired_clients.retain(|c| c.client_id != id);
@@ -565,6 +608,7 @@ impl HostRuntime {
             use deskpane_host_core::Outcome;
             let mut codes = self.codes();
             if let Some((guard, token)) = pending.take() {
+                codes.before_save.remove(&key);
                 let code = codes.host.pending_code();
                 match codes.host.saved(crate::directory::now(), guard, Some(token)) {
                     Ok(Outcome::Granted { .. }) => true,
@@ -682,7 +726,10 @@ impl HostRuntime {
             }
             for old in &current.paired_clients {
                 if !next.paired_clients.iter().any(|c| c.client_id == old.client_id) {
-                    codes.change(key(&old.client_id), false);
+                    let k = key(&old.client_id);
+                    if !codes.checking.contains(&k) {
+                        codes.change(k, false);
+                    }
                 }
             }
             for old in &current.temporary {

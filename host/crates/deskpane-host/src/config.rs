@@ -18,7 +18,7 @@ pub enum ConfigError {
     Cert(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PairedClient {
     #[serde(default)]
     pub kind: deskpane_protocol::code::Kind,

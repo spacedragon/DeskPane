@@ -26,6 +26,8 @@ pub(crate) struct PairingCodes {
     pub checking: std::collections::HashSet<[u8; 32]>,
     pub locates: std::collections::HashMap<std::net::IpAddr, VecDeque<Instant>>,
     pub endpoint: Option<(deskpane_iroh::EndpointId, u16)>,
+    pub before_save: std::collections::HashMap<[u8; 32], crate::config::PairedClient>,
+    pub writer_epoch: u64,
     pub writing: Option<[u8; 32]>,
     #[cfg(test)]
     pub cleanup: Option<oneshot::Receiver<()>>,
@@ -38,6 +40,8 @@ pub(crate) struct PairingCodes {
     pub guests: std::collections::HashSet<[u8; 32]>,
     pub number: Option<deskpane_code::Number>,
     pub created: bool,
+    pub legacy_guest: bool,
+    pub long_term: bool,
     pub current: Option<deskpane_host_core::Id>,
     pub removing: Vec<(deskpane_host_core::Id, String)>,
     pub active: Option<ActivePairingWindow>,
@@ -60,7 +64,7 @@ impl PairingCodes {
     }
 
     pub fn open(&mut self, code: Option<String>, ttl: Duration) -> Option<String> {
-        if self.host.guest_open() {
+        if self.legacy_guest || self.host.guest_open() {
             return None;
         }
         self.prune_failures(Instant::now());
