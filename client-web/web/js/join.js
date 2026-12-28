@@ -20,6 +20,7 @@ class VisitTransport extends RelayTransport {
 
   open(options) {
     if (this.visits.expired(this.entry)) throw { code: 'expired' };
+    if (options.automatic && !this.visits.canRetry(this.entry)) throw { code: 'manual' };
     return super.open(options);
   }
 
@@ -111,7 +112,7 @@ export function setupVisits({ viewer, name, show }) {
       const reason = error?.message === 'taken_over' ? 'taken_over'
         : error?.code === 'session_busy' ? 'busy' : 'disconnected';
       visits.disconnected(entry, reason);
-      if (error && reason === 'disconnected') {
+      if (error && error.code !== 'manual' && reason === 'disconnected') {
         problem = sharingNotice(error.message) ?? error.code;
       }
     }
