@@ -19,7 +19,7 @@ const HEAD: usize = PREFIX.len() + 1 + 32 + 8 + 2;
 const SIGNATURE: usize = 64;
 const MAX_RECORD: usize = HEAD + 255 + SIGNATURE;
 const MAX_ANSWER: usize = 4096;
-const TIMEOUT: Duration = Duration::from_secs(8);
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 8 });
 /// A paired Host that does not answer is looked up at most this often.
 const PER_HOST: Duration = Duration::from_secs(5 * 60);
 /// A number can move to another Host, so its route is not kept for longer.
@@ -151,6 +151,8 @@ impl Directory {
             _ => {
                 let wait = FIRST_WAIT.saturating_mul(1 << state.failures.min(8)).min(LONGEST_WAIT);
                 let wait = retry.map_or(wait, |s| Duration::from_secs(s).max(wait));
+                // Whoever sent it must not stop all other lookups for longer.
+                let wait = wait.min(LONGEST_WAIT);
                 state.wait = paused.max(Some(now + wait));
                 state.failures = state.failures.saturating_add(1);
             }
@@ -164,6 +166,7 @@ fn waiting(state: &State, now: Instant) -> bool {
 }
 
 async fn fetch(url: &str) -> Option<(u16, Option<u64>, Vec<u8>)> {
+    let end = tokio::time::Instant::now() + TIMEOUT;
     let request = async {
         // As in the updater: ring, without changing the process default.
         #[allow(deprecated)]
@@ -175,7 +178,7 @@ async fn fetch(url: &str) -> Option<(u16, Option<u64>, Vec<u8>)> {
             .ok()?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let mut response = reqwest::Client::builder()
+        reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -185,26 +188,25 @@ async fn fetch(url: &str) -> Option<(u16, Option<u64>, Vec<u8>)> {
             .header("accept", "application/json")
             .send()
             .await
-            .ok()?;
-        let status = response.status().as_u16();
-        let retry = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok()?.parse().ok());
-        let mut body = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_ANSWER => {
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                // Not an answer of the directory, but its pause still counts.
-                _ => return Some((status, retry, Vec::new())),
-            }
-        }
-        Some((status, retry, body))
+            .ok()
     };
-    tokio::time::timeout(TIMEOUT, request).await.ok()?
+    let mut response = tokio::time::timeout_at(end, request).await.ok()??;
+    let status = response.status().as_u16();
+    let retry = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok()?.parse().ok());
+    let mut body = Vec::new();
+    loop {
+        match tokio::time::timeout_at(end, response.chunk()).await {
+            Ok(Ok(Some(chunk))) if body.len() + chunk.len() <= MAX_ANSWER => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => return Some((status, retry, body)),
+            // Not an answer of the directory, but its pause still counts.
+            _ => return Some((status, retry, Vec::new())),
+        }
+    }
 }
 
 /// Others can answer in place of the directory, also with JSON. Only its own
@@ -387,6 +389,54 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn no_answer_pauses_lookups_for_more_than_an_hour() {
+        let number = Number::parse("482913053").unwrap();
+        // The last one does not fit into 64 bits, so it counts as no pause.
+        for (seconds, known) in [
+            ("3600", true),
+            ("3601", true),
+            ("18446744073709551615", true),
+            ("99999999999999999999", false),
+        ] {
+            for (status, body) in [(429, r#"{"error":"limited"}"#), (429, "error code: 1015"), (503, "")] {
+                let header = format!("Retry-After: {seconds}\r\n");
+                let (url, _) = serve(http(status, &header, body)).await;
+                let directory = Directory::new(&url);
+                directory.number(&number).await;
+                let left = directory.state.lock().wait.unwrap() - Instant::now();
+                let most = if known { LONGEST_WAIT } else { Duration::from_secs(60) };
+                assert!(left <= most, "{seconds} {body} {left:?}");
+                assert!(!known || left > LONGEST_WAIT - Duration::from_secs(20), "{left:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pause_counts_even_if_the_body_never_arrives() {
+        let head = "HTTP/1.1 429 X\r\nRetry-After: 90\r\nContent-Length: 20\r\n\r\n";
+        let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let directory = Directory::new(&format!("http://{}", socket.local_addr().unwrap()));
+        let number = Number::parse("482913053").unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let accepted = count.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut stream, _)) = socket.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 2048]).await;
+                let _ = stream.write_all(head.as_bytes()).await;
+                open.push(stream);
+            }
+        });
+        for _ in 0..2 {
+            assert_eq!(directory.number(&number).await, Lookup::Unavailable);
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let left = directory.state.lock().wait.unwrap() - Instant::now();
+        assert!(left > Duration::from_secs(80), "{left:?}");
+    }
+
+    #[tokio::test]
     async fn a_late_answer_does_not_end_the_pause_of_another_request() {
         let limited = http(429, "Retry-After: 40\r\n", r#"{"error":"limited"}"#);
         let short = http(429, "Retry-After: 5\r\n", r#"{"error":"limited"}"#);
@@ -408,7 +458,10 @@ pub(crate) mod tests {
                 }
                 first.write_all(late.as_bytes()).await.unwrap();
             };
-            tokio::join!(directory.number(&number), directory.number(&number), answers);
+            let all = async {
+                tokio::join!(directory.number(&number), directory.number(&number), answers)
+            };
+            tokio::time::timeout(Duration::from_secs(20), all).await.expect("both lookups and a pause");
             let until = directory.state.lock().wait.unwrap();
             assert!(until - Instant::now() > Duration::from_secs(35), "{late}");
             // The third question is not sent before that.
