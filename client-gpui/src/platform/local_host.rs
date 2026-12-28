@@ -171,7 +171,7 @@ impl LocalHostControl {
         )
         .then(|| {
             // Older services reject new request types. Never infer a desktop ID.
-            let query = Request::PanelStatus {};
+            let query = Request::AccessStatus {};
             #[cfg(windows)]
             let query = if matches!(owner, HostOwner::Service(_)) {
                 deskpane_host::local::windows::panel_request()
@@ -179,12 +179,17 @@ impl LocalHostControl {
                 query
             };
             self.direct(owner, query).ok().or_else(|| {
+                if matches!(owner, HostOwner::Service(_)) {
+                    if let Ok(legacy) = self.direct(owner, Request::PanelStatus {}) {
+                        return Some(legacy);
+                    }
+                }
                 upgrade
                     .then(|| self.direct(owner, Request::Status {}).ok())
                     .flatten()
             }).map(|mut snapshot| {
                 // An older service rejects the question.
-                if matches!(owner, HostOwner::Service(_)) && !upgrade {
+                if snapshot.access.is_none() && matches!(owner, HostOwner::Service(_)) && !upgrade {
                     let session = self.direct(owner, Request::SessionStatus {});
                     snapshot.temporary = session.ok().and_then(|s| s.temporary);
                 }

@@ -14,12 +14,14 @@ use std::time::Duration;
 use deskpane_host::display_driver::{Detection, Outcome, PINNED, fetch::Step};
 use parking_lot::Mutex;
 
-use deskpane_host::local::{Device, DisconnectTarget, Request, SharingSetup, Snapshot, SystemSharing};
+mod access;
+use deskpane_host::local::{Use, Device, DisconnectTarget, Request, SharingSetup, Snapshot, SystemSharing};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     switch::Switch,
+    menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -40,6 +42,7 @@ const QUIET: bool = cfg!(any(windows, target_os = "linux"));
 #[derive(Clone)]
 enum Action {
     Request(fn(String) -> Request, String),
+    Create(Use, bool),
     Revoke(String),
     Disconnect(DisconnectTarget),
     Service(ServiceTask),
@@ -70,6 +73,7 @@ impl Action {
     fn run(self, control: &LocalHostControl) -> std::io::Result<()> {
         match self {
             Self::Request(make, id) => control.request(make(id)),
+            Self::Create(purpose, audio) => control.request(purpose.request(audio)),
             Self::Revoke(id) => control.revoke(id),
             Self::Disconnect(target) => control.disconnect(target),
             Self::Service(task) => control.service(task),
@@ -99,6 +103,8 @@ pub struct LocalHostPanel {
     router: RoleRouter,
     busy: bool,
     error: Option<String>,
+    purpose: Use,
+    audio: bool,
     confirm: Option<Confirm>,
     #[cfg(windows)]
     gamepad_driver: Driver,
@@ -189,6 +195,8 @@ impl LocalHostPanel {
             router: RoleRouter::default(),
             busy: false,
             error: None,
+            purpose: Use::Temporary,
+            audio: false,
             confirm: None,
             #[cfg(windows)]
             gamepad_driver: Driver::Unknown,
@@ -361,6 +369,7 @@ impl LocalHostPanel {
         let urgent = matches!(&action, Action::Disconnect(_) | Action::TurnOff)
             || matches!(&action, Action::Request(make, id)
             if matches!(make(id.clone()), Request::Disconnect {}
+                | Request::VoidCode {} | Request::EndVisit { .. }
                 | Request::CancelCode {}
                 | Request::WithdrawKey {}
                 | Request::EndSession {}
@@ -561,13 +570,17 @@ impl LocalHostPanel {
                     .gap(px(20.0))
                     .children(self.render_request(&s, cx))
                     .when(running, |page| {
-                        page.children(
+                        page.when_some(s.access.as_ref(), |page, access| {
+                            page.child(self.render_access(&s, access, cx))
+                                .children(self.render_visitors(access, cx))
+                        }).children(
                             s.system_sharing
                                 .as_ref()
                                 .map(|sharing| self.render_system_sharing(&s, sharing, cx)),
                         )
-                        .children(self.render_session(&s, cx))
-                        .child(self.render_pairing(&s, cx))
+                        .when(s.access.is_none(), |page| page
+                            .children(self.render_session(&s, cx))
+                            .child(self.render_pairing(&s, cx)))
                     })
                     .when(
                         running
@@ -1006,6 +1019,8 @@ impl LocalHostPanel {
     }
 
     fn render_device(&self, index: usize, device: &Device, cx: &mut Context<Self>) -> Div {
+        let (kind, name) = device.description();
+        let handle = cx.weak_entity();
         let revoke = device.clone();
         let needs_connection_code = self.status.snapshot.as_ref()
             .and_then(|s| s.system_sharing.as_ref())
@@ -1032,28 +1047,28 @@ impl LocalHostPanel {
                             .size(px(16.0))
                             .text_color(rgb(tokens::SECONDARY_FG)),
                     )
-                    .child(div().truncate().child(device.name.clone()))
-                    .child(muted(device.short_id()))
+                    .child(div().truncate().child(name.to_owned()))
+                    .child(muted(kind))
                     .when(needs_connection_code, |el| {
                         el.child(muted(tr::desktop_needs_connection_code()))
                     }),
             )
-            .child(
-                self.button(("local-revoke", index), tr::revoke_pairing(), cx, move |this, cx| {
-                    this.ask(
-                        Confirm {
-                            title: tr::revoke_question(&revoke.name, revoke.short_id()),
-                            detail: tr::revoke_detail().into(),
-                            button: tr::revoke_pairing(),
+            .child(Button::new(("local-device-menu", index))
+                .accessibility_label(tr::device_actions())
+                .label("…").small().ghost().disabled(self.busy)
+                .dropdown_menu(move |menu, _, _| {
+                    let handle = handle.clone();
+                    let revoke = revoke.clone();
+                    menu.item(PopupMenuItem::new(tr::remove_access()).on_click(move |_, _, cx| {
+                        let _ = handle.update(cx, |this, cx| this.ask(Confirm {
+                            title: tr::remove_device(revoke.description().1),
+                            detail: tr::remove_effect().into(),
+                            button: tr::remove_access(),
                             danger: true,
                             action: Action::Revoke(revoke.id.clone()),
-                        },
-                        cx,
-                    )
-                })
-                .flex_shrink_0()
-                .disabled(self.busy),
-            )
+                        }, cx));
+                    }))
+                }))
     }
 
     #[cfg(not(windows))]

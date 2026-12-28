@@ -242,3 +242,99 @@ impl Snapshot {
         }
     }
 }
+
+use deskpane_i18n as tr;
+
+impl Use {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Temporary => tr::use_temporary(),
+            Self::Pair => tr::use_pair(),
+            Self::Legacy => tr::use_digits(),
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Temporary => tr::temporary_hint(),
+            Self::Pair => tr::pair_hint_new(),
+            Self::Legacy => tr::legacy_hint(),
+        }
+    }
+
+    pub fn request(self, audio: bool) -> super::Request {
+        match self {
+            Self::Legacy => super::Request::Generate {},
+            _ => super::Request::CreateCode {
+                purpose: self,
+                audio: audio && self == Self::Temporary,
+            },
+        }
+    }
+}
+
+impl AccessPanel {
+    pub fn availability(&self) -> Option<&'static str> {
+        Some(match self.reach {
+            Reach::Waiting => tr::number_wait(),
+            Reach::Stale => tr::number_stale(),
+            Reach::RelayOff => tr::number_off(),
+            Reach::Offline => tr::number_offline(),
+            Reach::LocalOnly => tr::number_local(),
+            Reach::Ready => return None,
+        })
+    }
+
+    pub fn result(&self) -> Option<String> {
+        Some(match self.change {
+            NumberChange::Idle => return None,
+            NumberChange::Waiting => tr::number_working().into(),
+            NumberChange::Changed => tr::number_done().into(),
+            NumberChange::Limited(seconds) => tr::number_limited(seconds),
+            NumberChange::Failed => tr::number_failed().into(),
+            NumberChange::Unknown => tr::number_unsure().into(),
+        })
+    }
+
+    pub fn blocker(&self) -> Option<&'static str> {
+        self.blocked.map(|b| match b {
+            Block::Guest => tr::pair_guest_active(),
+            Block::Cleaning => tr::desktop_cleaning(),
+            Block::Stalled => tr::desktop_cleanup_stalled(),
+        })
+    }
+
+    pub fn receipt(&self) -> Option<String> {
+        Some(match &self.status {
+            OfferStatus::Empty | OfferStatus::Open => return None,
+            OfferStatus::LanOnly => tr::offer_local().into(),
+            OfferStatus::Used(name) if name.is_empty() => tr::offer_spent().into(),
+            OfferStatus::Used(name) => tr::offer_used(name),
+            OfferStatus::Expired => tr::offer_expired().into(),
+            OfferStatus::Withdrawn => tr::offer_withdrawn().into(),
+            OfferStatus::GuestJoined => tr::offer_guest().into(),
+            OfferStatus::Exhausted => tr::offer_exhausted().into(),
+        })
+    }
+}
+
+impl super::Device {
+    /// Compatibility display tags on the old pipe are never used to grant access.
+    pub fn description(&self) -> (&'static str, &str) {
+        for (prefix, kind) in [("Browser", tr::browser_kind()), ("App", tr::app_kind())] {
+            if let Some(name) = self
+                .name
+                .strip_prefix(prefix)
+                .and_then(|v| v.strip_prefix(" · "))
+            {
+                return (kind, name);
+            }
+            if let Some(id) = self.id.strip_prefix("iroh:").and_then(|id| id.get(..8)) {
+                if let Some(name) = self.name.strip_prefix(&format!("{prefix} {id} · ")) {
+                    return (kind, name);
+                }
+            }
+        }
+        (tr::app_kind(), &self.name)
+    }
+}
