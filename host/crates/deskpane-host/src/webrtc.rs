@@ -261,7 +261,6 @@ async fn read_socket(
         let lan = on_link(from.ip())
             && matches!(from.ip(), std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback());
         if lan || (full && !local.ip().is_loopback() && ice::public(from.ip())) {
-            counter.forwarded.fetch_add(1, Relaxed);
             if tx
                 .send((local, from, buf[..len].to_vec()))
                 .await
@@ -269,6 +268,7 @@ async fn read_socket(
             {
                 break;
             }
+            counter.forwarded.fetch_add(1, Relaxed);
         } else {
             counter.dropped_source.fetch_add(1, Relaxed);
         }
@@ -303,6 +303,122 @@ struct BoundSocket {
     socket: Arc<UdpSocket>,
 }
 
+type RouteInspectFn = Arc<
+    dyn Fn(std::net::IpAddr, u32, SocketAddr) -> Option<deskpane_iroh::UdpRouteCheck>
+        + Send
+        + Sync,
+>;
+
+struct RouteJob {
+    socket: std::sync::Weak<stats::Socket>,
+    is_stun: bool,
+    local: std::net::IpAddr,
+    if_index: u32,
+    dest: SocketAddr,
+}
+
+const ROUTE_SAMPLE_QUEUE: usize = 16;
+const ROUTE_SAMPLE_CONCURRENCY: usize = 2;
+
+struct RouteSampler {
+    tx: Option<mpsc::Sender<RouteJob>>,
+    _cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl RouteSampler {
+    fn system() -> Self {
+        if cfg!(windows) {
+            Self::spawn(Arc::new(deskpane_iroh::inspect_udp_route))
+        } else {
+            Self {
+                tx: None,
+                _cancel: None,
+            }
+        }
+    }
+
+    fn spawn(inspect: RouteInspectFn) -> Self {
+        let (tx, mut rx) = mpsc::channel::<RouteJob>(ROUTE_SAMPLE_QUEUE);
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let permits = Arc::new(tokio::sync::Semaphore::new(ROUTE_SAMPLE_CONCURRENCY));
+        tokio::spawn(async move {
+            loop {
+                let job = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => break,
+                    job = rx.recv() => match job {
+                        Some(job) => job,
+                        None => break,
+                    },
+                };
+                if job.socket.upgrade().is_none() {
+                    continue;
+                }
+                let permit = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => break,
+                    permit = permits.clone().acquire_owned() => match permit {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    },
+                };
+                if job.socket.upgrade().is_none() {
+                    drop(permit);
+                    continue;
+                }
+                let inspect = inspect.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if job.socket.upgrade().is_none() {
+                        return;
+                    }
+                    let result = inspect(job.local, job.if_index, job.dest);
+                    if let Some(socket) = job.socket.upgrade() {
+                        socket.routes.lock().unwrap().publish(job.is_stun, result);
+                    }
+                });
+            }
+        });
+        Self {
+            tx: Some(tx),
+            _cancel: Some(cancel_tx),
+        }
+    }
+
+    fn request(
+        &self,
+        socket: &Arc<stats::Socket>,
+        is_stun: bool,
+        local: std::net::IpAddr,
+        if_index: u32,
+        dest: SocketAddr,
+    ) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        if !socket.routes.lock().unwrap().reserve(is_stun) {
+            return;
+        }
+        let job = RouteJob {
+            socket: Arc::downgrade(socket),
+            is_stun,
+            local,
+            if_index,
+            dest,
+        };
+        if tx.try_send(job).is_err() {
+            socket.routes.lock().unwrap().publish(is_stun, None);
+        }
+    }
+}
+
+struct PumpConfig {
+    mode: IceMode,
+    routes: RouteSampler,
+    #[cfg(test)]
+    stun_server: Option<SocketAddr>,
+}
+
 async fn negotiate(
     sdp: &str,
     session: &str,
@@ -323,16 +439,23 @@ async fn negotiate(
             }
         })
         .collect();
-    negotiate_on(sdp, session, revoked, mode, networks).await
+    let config = PumpConfig {
+        mode,
+        routes: RouteSampler::system(),
+        #[cfg(test)]
+        stun_server: None,
+    };
+    negotiate_on(sdp, session, revoked, config, networks).await
 }
 
 async fn negotiate_on(
     sdp: &str,
     session: &str,
     revoked: impl std::future::Future<Output = ()> + Send + 'static,
-    mode: IceMode,
+    config: PumpConfig,
     networks: Vec<NetworkEntry>,
 ) -> Option<(Peer, String)> {
+    let mode = config.mode;
     // All remote candidates must pass the bounded trickle filter.
     if sdp.contains("a=candidate:") {
         return None;
@@ -407,7 +530,7 @@ async fn negotiate_on(
                     progress.counts.lock().unwrap().ended = Some("authority_closed");
                     None
                 },
-                outcome = pump(rtc, sockets, rx, samples, commands, &progress, mode) => outcome,
+                outcome = pump(rtc, sockets, rx, samples, commands, &progress, config) => outcome,
             }
         }
         .with_subscriber(tracing::Dispatch::none()),
@@ -460,24 +583,6 @@ fn send(rtc: &mut Rtc, id: ChannelId, data: &[u8]) -> Option<()> {
     rtc.channel(id)?.write(false, data).ok()?.then_some(())
 }
 
-fn record_route(
-    socket_stats: &stats::Socket,
-    is_stun: bool,
-    local: std::net::IpAddr,
-    if_index: u32,
-    dest: SocketAddr,
-) {
-    let mut routes = socket_stats.routes.lock().unwrap();
-    let slot = if is_stun {
-        &mut routes.stun
-    } else {
-        &mut routes.remote
-    };
-    if slot.is_none() {
-        *slot = deskpane_iroh::inspect_udp_route(local, if_index, dest);
-    }
-}
-
 type Packet = (SocketAddr, SocketAddr, Vec<u8>);
 async fn pump(
     mut rtc: Rtc,
@@ -486,12 +591,31 @@ async fn pump(
     mut media: mpsc::Receiver<Sample>,
     commands: mpsc::Sender<WireMessage>,
     stats: &Stats,
-    mode: IceMode,
+    config: PumpConfig,
 ) -> Option<()> {
-    let mut resolving = mode.full && !mode.isolated && sockets.iter().any(|s| s.local.is_ipv4());
+    let mode = config.mode;
+    let routes = config.routes;
+    let mut probes = Vec::new();
+    #[cfg(test)]
+    let has_stun_override = if let Some(server) = config.stun_server {
+        for (i, bound) in sockets.iter().enumerate() {
+            if bound.local.is_ipv4() {
+                routes.request(&stats.sockets[i], true, bound.local.ip(), bound.index, server);
+                probes.push((i, ice::Probe::new(server)));
+            }
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(test))]
+    let has_stun_override = false;
+    let mut resolving = !has_stun_override
+        && mode.full
+        && !mode.isolated
+        && sockets.iter().any(|s| s.local.is_ipv4());
     let service = ice::server();
     tokio::pin!(service);
-    let mut probes = Vec::new();
     let mut attempts = 0;
     let mut retry = tokio::time::Instant::now();
     let mut mappings = Vec::new();
@@ -609,7 +733,7 @@ async fn pump(
                 if let Some(server) = server {
                     for (i, bound) in sockets.iter().enumerate() {
                         if bound.local.is_ipv4() {
-                            record_route(&stats.sockets[i], true, bound.local.ip(), bound.index, server);
+                            routes.request(&stats.sockets[i], true, bound.local.ip(), bound.index, server);
                             probes.push((i, ice::Probe::new(server)));
                         }
                     }
@@ -650,7 +774,7 @@ async fn pump(
                             let dest = candidate.addr();
                             for (i, bound) in sockets.iter().enumerate() {
                                 if bound.local.is_ipv4() == dest.is_ipv4() {
-                                    record_route(&stats.sockets[i], false, bound.local.ip(), bound.index, dest);
+                                    routes.request(&stats.sockets[i], false, bound.local.ip(), bound.index, dest);
                                 }
                             }
                             rtc.add_remote_candidate(candidate);
@@ -1067,9 +1191,13 @@ mod tests {
             &offer_sdp,
             "closed-candidate-test",
             std::future::pending(),
-            IceMode {
-                full: true,
-                isolated: true,
+            PumpConfig {
+                mode: IceMode {
+                    full: true,
+                    isolated: true,
+                },
+                routes: RouteSampler::system(),
+                stun_server: None,
             },
             vec![NetworkEntry {
                 addr: loopback,
@@ -1225,5 +1353,394 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reader_counts_forwarded_only_after_send_succeeds() {
+        let local: SocketAddr = "127.0.0.1:41040".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:41041".parse().unwrap();
+        let req = binding_request_packet();
+
+        // Dropped receiver before any send: packet is received and counted in checks,
+        // never counted as forwarded.
+        let counter = Arc::new(stats::Socket::default());
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let task = tokio::spawn(read_socket(
+            ScriptedRecv {
+                steps: std::collections::VecDeque::from([Ok((req.clone(), peer))]),
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+            move |ip| ip == local.ip(),
+            local,
+            true,
+            counter.clone(),
+            tx,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(counter.forwarded.load(Relaxed), 0);
+
+        // Full queue: first packet enters queue (forwarded == 1); second packet blocks
+        // in tx.send and must NOT increment forwarded until dequeued or if receiver closes.
+        let counter = Arc::new(stats::Socket::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        let task = tokio::spawn(read_socket(
+            ScriptedRecv {
+                steps: std::collections::VecDeque::from([
+                    Ok((req.clone(), peer)),
+                    Ok((req.clone(), peer)),
+                ]),
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+            move |ip| ip == local.ip(),
+            local,
+            true,
+            counter.clone(),
+            tx,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while counter.checks.load(Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(counter.forwarded.load(Relaxed), 1);
+        assert!(rx.recv().await.is_some());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while counter.forwarded.load(Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Blocked on full queue, then receiver drops: blocked packet is never counted.
+        let counter = Arc::new(stats::Socket::default());
+        let (tx, rx) = mpsc::channel(1);
+        let task = tokio::spawn(read_socket(
+            ScriptedRecv {
+                steps: std::collections::VecDeque::from([
+                    Ok((req.clone(), peer)),
+                    Ok((req, peer)),
+                ]),
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+            move |ip| ip == local.ip(),
+            local,
+            true,
+            counter.clone(),
+            tx,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while counter.checks.load(Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(counter.forwarded.load(Relaxed), 1);
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(counter.forwarded.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn paused_route_inspector_does_not_block_probes_candidates_stats_or_new_sessions() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::{Condvar, Mutex};
+
+        struct Gate {
+            state: Mutex<(usize, bool)>,
+            cv: Condvar,
+        }
+        impl Gate {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    state: Mutex::new((0, false)),
+                    cv: Condvar::new(),
+                })
+            }
+            fn enter_and_wait(&self) {
+                let mut guard = self.state.lock().unwrap();
+                guard.0 += 1;
+                self.cv.notify_all();
+                while !guard.1 {
+                    guard = self.cv.wait(guard).unwrap();
+                }
+            }
+            fn wait_entered(&self, count: usize) {
+                let mut guard = self.state.lock().unwrap();
+                while guard.0 < count {
+                    guard = self.cv.wait(guard).unwrap();
+                }
+            }
+            fn release(&self) {
+                let mut guard = self.state.lock().unwrap();
+                guard.1 = true;
+                self.cv.notify_all();
+            }
+        }
+
+        let sample = deskpane_iroh::UdpRouteCheck {
+            sys_ok: true,
+            sys_if_kind: "loopback",
+            sys_same_if: false,
+            sys_same_src: true,
+            sys_on_link: true,
+            src_ok: true,
+            src_if_kind: "loopback",
+            src_same_if: false,
+            src_matches_sys_if: true,
+            unbound_connect_ok: true,
+            unbound_connect_same_src: true,
+            bound_connect_ok: true,
+            weak_host_send: None,
+            weak_host_recv: None,
+        };
+
+        let make_client = || {
+            let mut client = Rtc::builder()
+                .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+                .clear_codecs()
+                .enable_h264(true)
+                .enable_opus(true, false)
+                .set_sctp_max_message_size(4096)
+                .build(Instant::now());
+            let mut changes = client.sdp_api();
+            changes.add_media(
+                MediaKind::Video,
+                str0m::media::Direction::RecvOnly,
+                None,
+                None,
+                None,
+            );
+            let dc = changes.add_channel("deskpane-v1".into());
+            let (offer, pending) = changes.apply().unwrap();
+            (client, dc, offer.to_sdp_string(), pending)
+        };
+
+        let fake_stun = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fake_stun_addr = fake_stun.local_addr().unwrap();
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let (mut client, client_dc, offer_sdp, pending) = make_client();
+
+        let gate = Gate::new();
+        let gate_in = gate.clone();
+        let inspector: RouteInspectFn = Arc::new(move |_, _, _| {
+            gate_in.enter_and_wait();
+            Some(sample)
+        });
+
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (mut peer, answer_sdp) = negotiate_on(
+            &offer_sdp,
+            "route-async-test",
+            std::future::pending(),
+            PumpConfig {
+                mode: IceMode {
+                    full: true,
+                    isolated: true,
+                },
+                routes: RouteSampler::spawn(inspector),
+                stun_server: Some(fake_stun_addr),
+            },
+            vec![NetworkEntry {
+                addr: loopback,
+                index: 0,
+                on_link: Box::new(move |ip| ip == loopback),
+                kind: "loopback",
+            }],
+        )
+        .await
+        .expect("negotiate_on should start with paused route inspector");
+
+        let answer = str0m::change::SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
+        client.sdp_api().accept_answer(pending, answer).unwrap();
+        client
+            .add_local_candidate(Candidate::host(client_addr, "udp").unwrap())
+            .unwrap();
+
+        // Wait until the STUN route inspection is actively blocked in the background.
+        let g = gate.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || g.wait_entered(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // While the inspector is STILL paused:
+        // 1) STUN probe packet is transmitted without waiting.
+        let mut stun_buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), fake_stun.recv_from(&mut stun_buf))
+            .await
+            .expect("STUN probe must proceed while route inspector is paused")
+            .unwrap();
+        assert!(stats::binding(&stun_buf[..n], [0, 1]));
+
+        // 2) Candidate handling, stats reporting, and full ICE/DTLS/DC ready proceed.
+        peer.candidate(format!(
+            "candidate:live 1 udp 2113929214 127.0.0.1 {} typ host",
+            client_addr.port()
+        ));
+        let g2 = gate.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || g2.wait_entered(2)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        peer.report();
+
+        let mut buf = [0u8; 2048];
+        let ready = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let next = loop {
+                    match client.poll_output().unwrap() {
+                        Output::Timeout(when) => break when,
+                        Output::Transmit(t) => {
+                            let _ = client_sock.send_to(&t.contents, t.destination).await;
+                        }
+                        Output::Event(Event::ChannelData(msg))
+                            if msg.id == client_dc && msg.data == b"ready" =>
+                        {
+                            return true;
+                        }
+                        Output::Event(_) => {}
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep_until(next.into()) => {
+                        client.handle_input(Input::Timeout(Instant::now())).unwrap();
+                    }
+                    res = client_sock.recv_from(&mut buf) => {
+                        let (len, source) = res.unwrap();
+                        if let Ok(contents) = buf[..len].try_into() {
+                            let input = Input::Receive(
+                                Instant::now(),
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source,
+                                    destination: client_addr,
+                                    contents,
+                                },
+                            );
+                            if client.accepts(&input) {
+                                client.handle_input(input).unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("ICE/DTLS/DataChannel must reach ready while route inspector is paused");
+        assert!(ready);
+        assert!(peer.stats.counts.lock().unwrap().ready_ms.is_some());
+        assert_eq!(peer.stats.sockets[0].routes.lock().unwrap().stun.ready(), None);
+        assert_eq!(peer.stats.sockets[0].routes.lock().unwrap().remote.ready(), None);
+
+        // Releasing the gate publishes both route samples without blocking.
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (s, r) = {
+                    let routes = peer.stats.sockets[0].routes.lock().unwrap();
+                    (routes.stun.ready(), routes.remote.ready())
+                };
+                if s == Some(sample) && r == Some(sample) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("released inspector should publish route samples");
+        drop(peer);
+
+        // Late completion after session shutdown must not block drop or pollute a new session.
+        let gate_late = Gate::new();
+        let gate_late_in = gate_late.clone();
+        let late_inspector: RouteInspectFn = Arc::new(move |_, _, _| {
+            gate_late_in.enter_and_wait();
+            Some(sample)
+        });
+        let (_c1, _dc1, offer1, _p1) = make_client();
+        let (peer1, _) = negotiate_on(
+            &offer1,
+            "route-late-session-1",
+            std::future::pending(),
+            PumpConfig {
+                mode: IceMode {
+                    full: true,
+                    isolated: true,
+                },
+                routes: RouteSampler::spawn(late_inspector),
+                stun_server: Some(fake_stun_addr),
+            },
+            vec![NetworkEntry {
+                addr: loopback,
+                index: 0,
+                on_link: Box::new(move |ip| ip == loopback),
+                kind: "loopback",
+            }],
+        )
+        .await
+        .unwrap();
+        let gl = gate_late.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || gl.wait_entered(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let weak_socket = Arc::downgrade(&peer1.stats.sockets[0]);
+        drop(peer1);
+
+        let (_c2, _dc2, offer2, _p2) = make_client();
+        let (peer2, _) = negotiate_on(
+            &offer2,
+            "route-late-session-2",
+            std::future::pending(),
+            PumpConfig {
+                mode: IceMode {
+                    full: true,
+                    isolated: true,
+                },
+                routes: RouteSampler::system(),
+                stun_server: None,
+            },
+            vec![NetworkEntry {
+                addr: loopback,
+                index: 0,
+                on_link: Box::new(move |ip| ip == loopback),
+                kind: "loopback",
+            }],
+        )
+        .await
+        .unwrap();
+
+        gate_late.release();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(weak_socket.upgrade().is_none());
+        assert_eq!(peer2.stats.sockets[0].routes.lock().unwrap().stun, stats::RouteSlot::Empty);
+        assert_eq!(peer2.stats.sockets[0].routes.lock().unwrap().remote, stats::RouteSlot::Empty);
     }
 }

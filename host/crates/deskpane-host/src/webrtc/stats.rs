@@ -6,10 +6,56 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RouteSlot {
+    #[default]
+    Empty,
+    Pending,
+    Ready(deskpane_iroh::UdpRouteCheck),
+    Unavailable,
+}
+
+impl RouteSlot {
+    pub fn ready(self) -> Option<deskpane_iroh::UdpRouteCheck> {
+        match self {
+            Self::Ready(check) => Some(check),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SocketRoutes {
-    pub stun: Option<deskpane_iroh::UdpRouteCheck>,
-    pub remote: Option<deskpane_iroh::UdpRouteCheck>,
+    pub stun: RouteSlot,
+    pub remote: RouteSlot,
+}
+
+impl SocketRoutes {
+    pub fn reserve(&mut self, is_stun: bool) -> bool {
+        let slot = if is_stun {
+            &mut self.stun
+        } else {
+            &mut self.remote
+        };
+        if matches!(slot, RouteSlot::Empty) {
+            *slot = RouteSlot::Pending;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn publish(&mut self, is_stun: bool, result: Option<deskpane_iroh::UdpRouteCheck>) {
+        let slot = if is_stun {
+            &mut self.stun
+        } else {
+            &mut self.remote
+        };
+        *slot = match result {
+            Some(check) => RouteSlot::Ready(check),
+            None => RouteSlot::Unavailable,
+        };
+    }
 }
 
 #[derive(Default)]
@@ -143,8 +189,11 @@ impl Stats {
                 inbound_responses=socket.inbound_responses.load(Relaxed), inbound_other=socket.inbound_other.load(Relaxed),
                 dropped_source=socket.dropped_source.load(Relaxed), forwarded=socket.forwarded.load(Relaxed),
                 replies=socket.responses.load(Relaxed), recv_errors=socket.recoverable_errors.load(Relaxed), "WebRTC ICE");
-            let routes = socket.routes.lock().unwrap();
-            for (target_kind, check) in [("stun", routes.stun), ("remote", routes.remote)] {
+            let (stun_route, remote_route) = {
+                let routes = socket.routes.lock().unwrap();
+                (routes.stun.ready(), routes.remote.ready())
+            };
+            for (target_kind, check) in [("stun", stun_route), ("remote", remote_route)] {
                 let Some(r) = check else { continue };
                 tracing::info!(target: "deskpane_host::webrtc", session, socket=index, interface=socket.kind, family=socket.family,
                     target_kind, sys_ok=r.sys_ok, sys_if_kind=r.sys_if_kind, sys_same_if=r.sys_same_if,

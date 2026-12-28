@@ -293,3 +293,105 @@ test('slow signalling preserves a bounded public ICE check window without unboun
   await veryLate.advanceTo(7500);
   assert.deepEqual(veryLate.failures, [{ at: 7500, reason: 'timeout' }]);
 });
+
+test('duplicate answers, late answers after close, and delayed grace callbacks remain bounded', async (t) => {
+  // Duplicate answer before grace fires does not double-trickle or exceed the 7500ms cap.
+  const dup = await negotiation(t, { internet: true });
+  await dup.started;
+  dup.emitLocal('candidate:1 1 udp 100 8.8.8.8 4000 typ srflx raddr 0.0.0.0 rport 0');
+  await dup.advanceTo(4500);
+  await dup.lan.answer(
+    'a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n'
+    + 'a=candidate:3 1 udp 100 1.1.1.1 4001 typ srflx\r\n',
+  );
+  await dup.advanceTo(4600);
+  await dup.lan.answer(
+    'a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n'
+    + 'a=candidate:3 1 udp 100 1.1.1.1 4001 typ srflx\r\n',
+  );
+  await dup.advanceTo(4850);
+  assert.equal(dup.submitted.length, 1);
+  assert.equal(dup.added.length, 1);
+  await dup.advanceTo(7499);
+  assert.deepEqual(dup.failures, []);
+  await dup.advanceTo(7500);
+  assert.deepEqual(dup.failures, [{ at: 7500, reason: 'timeout' }]);
+
+  // Late answer arriving after the 5500ms timeout cannot renew the timer or open the channel.
+  const late = await negotiation(t, { internet: true });
+  await late.started;
+  await late.advanceTo(5500);
+  assert.deepEqual(late.failures, [{ at: 5500, reason: 'timeout' }]);
+  await late.lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  late.ready();
+  assert.equal(late.lan.active, false);
+  assert.equal(late.failures.length, 1);
+
+  // Delayed grace callback (event loop stalls grace from +4098ms to +4900ms) stays pinned at 7500ms.
+  const timers = new Map();
+  let now = 0, nextId = 1, graceId = null, pc;
+  const failures = [], submitted = [];
+  const dc = { readyState: 'open', bufferedAmount: 0, send() {} };
+  const replace = (name, value) => {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+    t.after(() => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]);
+  };
+  replace('performance', { now: () => now });
+  replace('setTimeout', (fn, ms = 0) => {
+    const id = nextId++;
+    if (ms === 250) graceId = id;
+    timers.set(id, { at: now + Math.max(0, ms), fn });
+    return id;
+  });
+  replace('clearTimeout', (id) => { timers.delete(id); });
+  replace('clearInterval', (id) => { timers.delete(id); });
+  replace('RTCRtpReceiver', { getCapabilities: () => ({
+    codecs: [{ mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1' }],
+  }) });
+  replace('RTCPeerConnection', class {
+    constructor() { pc = this; }
+    addTransceiver() { return { setCodecPreferences() {} }; }
+    createDataChannel() { return dc; }
+    async createOffer() { return { sdp: 'offer' }; }
+    async setLocalDescription() {}
+    async setRemoteDescription() {}
+    async addIceCandidate() {}
+    close() {}
+  });
+  const advance = async (target) => {
+    while (true) {
+      let next = null;
+      for (const [id, entry] of timers) {
+        if (entry.at <= target && (!next || entry.at < next.entry.at)) next = { id, entry };
+      }
+      if (!next) break;
+      now = next.entry.at;
+      timers.delete(next.id);
+      next.entry.fn();
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    }
+    now = target;
+  };
+  const lan = new LanPath({ drawTrack: () => true, on: { shown() {} } }, null, {
+    offer() {},
+    candidate(line) { submitted.push({ at: now, line }); },
+    ready() {},
+    fallback(reason) { failures.push({ at: now, reason }); },
+  });
+  t.after(() => lan.close());
+  await lan.start(false, true);
+  pc.onicecandidate({ candidate: { candidate: 'candidate:1 1 udp 100 8.8.8.8 4000 typ srflx raddr 0.0.0.0 rport 0' } });
+  now = 3848;
+  await lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  assert.ok(graceId !== null && timers.has(graceId));
+  // Delay the 250ms grace callback until +4900ms (past +4098ms).
+  timers.get(graceId).at = 4900;
+  await advance(4900);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].at, 4900);
+  await advance(7499);
+  assert.deepEqual(failures, []);
+  await advance(7500);
+  assert.deepEqual(failures, [{ at: 7500, reason: 'timeout' }]);
+});

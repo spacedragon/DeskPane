@@ -143,6 +143,7 @@ export class LanPath {
   }
 
   async answer(sdp) {
+    if (this.#closed) return;
     try {
       // Start with private Host addresses. Defer public host and reflexive
       // addresses in both directions until the LAN has had a head start.
@@ -152,10 +153,11 @@ export class LanPath {
         return '';
       });
       await this.#pc.setRemoteDescription({ type: 'answer', sdp });
-      if (this.#internet && !this.#closed && !this.active) {
+      if (this.#internet && !this.#closed && !this.active && !this.#trickle) {
         // Slow signalling must not starve public ICE checks after the answer
         // arrives, while keeping total negotiation bounded on silence.
         this.#ensureWindow(LAN_GRACE + PUBLIC_CHECK_WINDOW);
+        clearTimeout(this.#grace);
         this.#grace = setTimeout(() => {
           if (this.#closed || this.active) return;
           this.#ensureWindow(PUBLIC_CHECK_WINDOW);
