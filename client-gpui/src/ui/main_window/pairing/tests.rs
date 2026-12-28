@@ -397,7 +397,12 @@ fn the_form_is_locked_until_its_answer_arrives() {
                 let id = requests(&view, cx);
                 answer(&view, id - 1, Err(Failure::Busy), cx);
                 assert!(busy(&view, cx) && problem(&view, cx).is_none());
-                answer(&view, id, Err(Failure::WrongCode), cx);
+                // A busy Host has not judged the code, which can be sent again.
+                answer(&view, id, Err(Failure::Busy), cx);
+                assert_eq!(problem(&view, cx), at(Field::General, tr::host_busy()));
+                assert_eq!(form(&view, cx), shown);
+                assert!(sends(&view, cx, |cx| submit(&view, button, cx)));
+                answer(&view, requests(&view, cx), Err(Failure::WrongCode), cx);
                 assert_eq!(problem(&view, cx), at(Field::Code, tr::code_wrong()));
                 assert_eq!(form(&view, cx), shown);
                 // It is open again, and an edit removes the message.
