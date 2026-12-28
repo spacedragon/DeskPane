@@ -113,10 +113,14 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|_| Reason::Refused)?;
     // Only discovery needs an unresolved route to become a LAN route.
     // No attempt is charged while waiting. Recheck the selected path below.
-    if request.entry().is_none() && request.retry_key().is_none()
-        && deskpane_iroh::approval::verified(conn).is_none()
-    {
-        let _ = deskpane_iroh::approval::wait_lan(conn).await;
+    if request.entry().is_none() && request.retry_key().is_none() {
+        // Bound discovery work before admission without consuming attempts
+        // or competing with nearby approval for a slot.
+        static WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let _permit = WAITERS.try_acquire().map_err(|_| Reason::Refused)?;
+        deskpane_iroh::approval::wait_lan(conn)
+            .await
+            .map_err(|_| Reason::Refused)?;
     }
     let x = loop {
         let outside = deskpane_iroh::approval::verified(conn).is_none_or(|a| !a.is_ipv4());
@@ -402,7 +406,11 @@ pub async fn acquire(
             let visitor = codes.guests.contains(&k);
             if temporary && !visitor {
                 // Legacy session keys use their own reconnect policy.
-                if active.is_some() || codes.host.guest_open() || codes.reservation.is_some() {
+                if active.is_some()
+                    || codes.host.guest_open()
+                    || codes.host.cleaning()
+                    || codes.reservation.is_some()
+                {
                     return Err(Refusal::Busy);
                 }
                 codes.active = None;
@@ -486,22 +494,31 @@ pub async fn acquire(
 
 impl HostRuntime {
     pub async fn create_code(&self, purpose: Purpose, audio: bool) -> Option<Zeroizing<String>> {
+        self.try_create_code(purpose, audio).await.ok()
+    }
+    pub(crate) async fn try_create_code(
+        &self,
+        purpose: Purpose,
+        audio: bool,
+    ) -> Result<Zeroizing<String>, &'static str> {
         let state = self.state.lock().await;
         if !state.control_enabled || self.service_gate.as_ref().is_some_and(|g| !*g.borrow()) {
-            return None;
+            return Err("Remote access is off.");
         }
         let mut codes = self.codes();
-        codes.endpoint?;
-        if purpose == Purpose::LongTerm && codes.legacy_guest {
-            return None;
+        codes.endpoint.ok_or("The QUIC endpoint is unavailable.")?;
+        if purpose == Purpose::LongTerm {
+            if let Some(reason) = codes.pairing_blocker() {
+                return Err(deskpane_i18n::peer_message(reason));
+            }
         }
-        let (id, code) = codes.host.create(now(), purpose, audio).ok()?;
+        let (id, code) = codes.host.create(now(), purpose, audio).map_err(|_| "Remote access is off.")?;
         let display = code.grouped();
         codes.active = None;
         codes.current = Some(id);
         codes.long_term = purpose == Purpose::LongTerm;
         codes.created = true;
-        Some(display)
+        Ok(display)
     }
     pub async fn revoke_code(&self) -> deskpane_host_core::Revocation {
         let mut state = self.state.lock().await;
