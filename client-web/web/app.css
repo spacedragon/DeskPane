@@ -131,3 +131,12 @@ body:has(#session:not([hidden])) { background: var(--chrome); }
 @media (max-width: 640px) {
   #control span { display: none; }
 }
+
+#join input { font-size: 18px; font-variant-numeric: tabular-nums; letter-spacing: .08em; }
+#code { text-transform: uppercase; }
+#problem:empty { display: none; }
+#pending { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+#return { overflow-wrap: anywhere; }
+#remaining { font-variant-numeric: tabular-nums; }
+#legacy summary { color: var(--muted); cursor: pointer; padding: 6px 0; }
+#legacy > .hint { margin-top: 8px; }

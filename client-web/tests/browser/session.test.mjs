@@ -453,7 +453,8 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const { host, page, seen, site } = await setup(t);
     const key = await host('key');
     await page.locator('#home').waitFor();
-    assert.equal(await page.locator('#home input').count(), 1, 'nothing else to fill in');
+    await page.click('#legacy summary');
+    assert.equal(await page.locator('#connect input').count(), 1);
     await page.fill('#key', key);
     assert.equal(await page.locator('#key').evaluate((node) => getComputedStyle(node).webkitTextSecurity), 'disc');
     await page.keyboard.press('Enter');
@@ -483,6 +484,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const { host, page, site } = await setup(t);
     await page.locator('#home').waitFor();
     const key = await host('key');
+    await page.click('#legacy summary');
     const problem = () => page.locator('#key-status').textContent();
     for (const [text, reason] of [
       ['hello', /not a complete session key/], [key.slice(0, -1), /not a complete session key/],

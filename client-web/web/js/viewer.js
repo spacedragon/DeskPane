@@ -72,7 +72,7 @@ export class Viewer {
     return this.#run !== null;
   }
 
-  /** Must be called from a click, which also allows sound. */
+  /** A restored visit waits for a click before enabling sound. */
   connect(transport) {
     this.leave();
     const run = { transport, name: '', tries: 0, since: 0, resuming: false, wait: null };
@@ -80,8 +80,9 @@ export class Viewer {
     this.canvas.classList.remove('live');
     this.view.fit();
     this.input.release('disconnect');
-    this.#startSound();
-    this.sound.muted = this.#settings.muted;
+    this.waitForSound = !!transport.automatic;
+    if (!this.waitForSound) this.#startSound();
+    this.sound.muted = this.waitForSound || this.#settings.muted;
     $('host-name').textContent = '';
     this.#openPanel(false);
     this.#cover({ title: t('connecting'), text: t('connecting_hint'), busy: true });
@@ -95,13 +96,15 @@ export class Viewer {
     const attempt = run.attempt = {};
     let link;
     try {
-      link = await run.transport.open({ sound: this.sound.format !== null });
+      link = await run.transport.open({ sound: this.sound.format !== null,
+        automatic: !!run.transport.automatic || run.tries > 0 });
     } catch (error) {
       if (run === this.#run && run.attempt === attempt) this.#failed(run, error);
       return;
     }
     // Someone left while the Host was still answering.
-    if (run !== this.#run || run.attempt !== attempt) return link.close({ end: run !== this.#run });
+    if (run !== this.#run || run.attempt !== attempt) return link.close({ end: !run.transport.visit && run !== this.#run });
+    run.transport.connected?.();
     this.#link = link;
     const desktop = new Desktop(link, {
       picture: this.picture,
@@ -135,9 +138,10 @@ export class Viewer {
   #failed(run, error) {
     const now = performance.now();
     if (!run.tries++) run.since = now;
-    const delay = retryDelay(error, { attempt: run.tries, elapsed: now - run.since, resuming: run.resuming });
+    run.transport.lost?.();
+    const delay = retryDelay(error, { attempt: run.tries, elapsed: now - run.since, resuming: run.resuming || !!run.transport.visit });
     this.render();
-    if (delay === null) return this.#stopped(error);
+    if (delay === null) return run.transport.visit ? this.#exit(error) : this.#stopped(error);
     this.#cover(run.resuming ? { title: t('reconnecting'), busy: true }
       : { title: t('connecting'), text: this.explain(error), busy: true });
     // A hidden page cannot show anything. It continues when it is back.
@@ -177,12 +181,12 @@ export class Viewer {
   }
 
   /** Ends the session, or gives up connecting. */
-  leave() {
+  leave(end = !this.#run?.transport.visit) {
     const run = this.#run;
     if (!run) return;
     this.#run = null;
     clearTimeout(run.wait);
-    this.#desktop?.stop({ end: true });
+    this.#desktop?.stop({ end });
     run.transport.abort();
     this.picture.stop({ clear: true });
     this.sound.close();
@@ -193,7 +197,7 @@ export class Viewer {
 
   /** What the user wants and the browser can do. */
   get #listening() {
-    return !this.#settings.muted && !this.sound.failed;
+    return !this.waitForSound && !this.#settings.muted && !this.sound.failed;
   }
 
   async #startSound() {
@@ -328,7 +332,7 @@ export class Viewer {
       [t('stat_video'), desktop.picturing ? `${width} × ${height} ${{ h264: 'H.264', hevc: 'HEVC' }[codec] ?? ''}` : '–'],
       [t('stat_rate'), `${Math.round((frames - last.frames) / seconds)} fps · ${(Math.max(0, bytes - last.bytes) * 8 / seconds / 1e6).toFixed(1)} Mbps`],
       ...(lan ? [
-        [t('stat_signal'), 'iroh · ' + t('relay')],
+        [t('stat_signal'), t('relay')],
         ['ICE', lan.pair || '–'],
         [t('stat_drawn'), String(lan.frames)],
         ['RTP H.264', `${lan.video} B`],
@@ -513,6 +517,7 @@ export class Viewer {
     };
     $('sound').onclick = () => {
       const muted = this.#listening;
+      this.waitForSound = false;
       this.sound.muted = muted;
       if (!muted) this.#startSound();
       store({ muted });
@@ -601,7 +606,7 @@ export class Viewer {
       if (!document.fullscreenElement && this.#fullscreen) this.#exitFullscreen();
     });
     // The Host lets go of keys at once if this still gets out.
-    window.addEventListener('pagehide', () => this.#desktop?.stop({ end: true }));
+    window.addEventListener('pagehide', () => this.leave());
     // The keyboard of a phone covers the page instead of resizing it.
     const viewport = window.visualViewport;
     const resize = () => {

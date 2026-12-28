@@ -56,7 +56,7 @@ test('a lost session is retried, a refused one is not', () => {
     assert.equal(retryDelay(error, { attempt: 1, elapsed: 0, resuming: true }), null);
   }
   const busy = { kind: 'host', code: 'session_busy' };
-  assert.equal(retryDelay(busy, { attempt: 1, elapsed: 0, resuming: false }), 1000);
+  assert.equal(retryDelay(busy, { attempt: 1, elapsed: 0, resuming: false }), null);
   assert.equal(retryDelay(busy, { attempt: 9, elapsed: 12_000, resuming: true }), null);
 });
 

@@ -38,6 +38,32 @@
     <label class="language"><span class="unseen" data-t="language"></span><select id="language"></select></label>
   </header>
 
+  <section id="return" class="card" hidden>
+    <h2 id="reason"></h2>
+    <p id="remaining"></p>
+    <div class="actions">
+      <button id="end" data-t="end_visit"></button>
+      <button id="resume" class="primary" data-t="resume"></button>
+    </div>
+  </section>
+  <form id="join" class="card" autocomplete="off" novalidate>
+    <div id="pending" hidden>
+      <h2 data-t="unfinished"></h2>
+      <button type="button" id="recover" data-t="recover"></button>
+    </div>
+    <label for="number" data-t="number"></label>
+    <input id="number" placeholder="482 913 053" inputmode="numeric" autocomplete="off" spellcheck="false">
+    <label for="code" data-t="code"></label>
+    <input id="code" class="secret" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-describedby="code-hint problem">
+    <p id="code-hint" class="hint" data-t="code_hint"></p>
+    <p id="problem" class="bad" role="status"></p>
+    <div class="actions">
+      <button id="fresh" type="button" hidden data-t="cancel"></button>
+      <button id="submit" class="primary" data-t="connect"></button>
+    </div>
+  </form>
+  <details id="legacy">
+  <summary data-t="legacy"></summary>
   <form id="connect" class="card" autocomplete="off" novalidate>
     <label for="key" data-t="key"></label>
     <input id="key" class="secret" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="key-status key-hint">
@@ -46,6 +72,7 @@
     <div class="actions"><button id="go" class="primary" data-t="connect"></button></div>
   </form>
   <p class="hint" data-t="key_private"></p>
+  </details>
 </main>
 
 <main id="session" hidden>
@@ -69,6 +96,7 @@
       <button id="fit" type="button" data-t="reset_zoom"></button>
       <button id="cad" type="button" data-t="send_cad"></button>
     </div>
+    <button id="end-live" data-t="end_visit" hidden></button>
     <h3 data-t="details"></h3>
     <dl id="stats"></dl>
     <p class="hint" id="panel-help"></p>

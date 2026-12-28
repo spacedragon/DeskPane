@@ -147,6 +147,7 @@ export async function connect(page, key) {
 
 export async function enter(page, key) {
   await page.locator('#home').waitFor();
+  await page.locator('#legacy').evaluate((node) => { node.open = true; });
   await page.fill('#key', key);
   await page.click('#go');
 }
