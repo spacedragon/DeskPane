@@ -290,6 +290,28 @@ test("this version still works with columns that a later one has added", async (
   }
 });
 
+test("a client that lost the answer to a change gets the number with a put", async (t) => {
+  const directory = await directoryFor(t);
+  const host = newHost();
+  await directory.control({ draws: [FIRST] });
+  await directory.register(host);
+  await directory.pass(5 * MINUTE);
+  await directory.control({ draws: [SECOND, THIRD] });
+  await directory.change(host);
+
+  // The change counts as a report, so the first try is too early.
+  await directory.pass(10_000);
+  const early = await directory.register(host, { wanted: FIRST });
+  assert.deepEqual([early.status, early.error, early.number], [429, "limited", undefined]);
+  assert.equal(early.headers.get("retry-after"), "50");
+
+  await directory.pass(Number(early.headers.get("retry-after")) * 1000);
+  const late = await directory.register(host, { wanted: FIRST });
+  assert.deepEqual([late.status, late.number], [200, SECOND]);
+  assert.equal((await directory.number(SECOND)).status, 200);
+  assert.equal((await directory.number(FIRST)).status, 404);
+});
+
 test("changing without a number gives one, removing without a number does nothing", async (t) => {
   const directory = await directoryFor(t);
   const host = newHost();
@@ -452,6 +474,7 @@ test("only the listed pages may read answers, errors included", async (t) => {
   }
   const { headers } = await directory.number(number);
   assert.equal(headers.get("access-control-allow-origin"), null);
+  assert.equal(headers.get("access-control-expose-headers"), null);
   assert.equal(headers.get("vary"), "Origin");
   assert.equal(headers.get("cache-control"), "no-store");
   // Pages only read, which needs no preflight request.
@@ -527,6 +550,23 @@ test("base64url with leftover bits is refused, so a record has one spelling", as
   const last = digits[digits.indexOf(sent.at(-1)) + 1];
   const { body } = await directory.put({ record: sent.slice(0, -1) + last });
   assert.equal(body.error, "bad_request");
+});
+
+// tests/browser.test.mjs checks the same in a real browser.
+test("the wait after a limited lookup is exposed to allowed pages only", async (t) => {
+  const directory = await directoryFor(t);
+  const look = (Origin) => directory.number(FIRST, { headers: { Origin } });
+  for (let i = 0; i < 30; i++) await look("https://deskpane.app");
+  for (const [origin, exposed] of [
+    ["https://deskpane.app", "Retry-After"],
+    ["http://127.0.0.1:8788", "Retry-After"],
+    ["https://example.org", null],
+  ]) {
+    const { status, headers } = await look(origin);
+    assert.equal(status, 429);
+    assert.equal(headers.get("retry-after"), "60");
+    assert.equal(headers.get("access-control-expose-headers"), exposed);
+  }
 });
 
 // The free plan allows 100,000 written and 5 million read rows a day.

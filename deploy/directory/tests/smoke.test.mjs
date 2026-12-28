@@ -123,6 +123,41 @@ describe("deployment check", { concurrency: true }, () => {
     });
   }
 
+  // The rate rule of Cloudflare answers without the Worker. The text was seen on
+  // the real service. The JSON follows the documentation of Cloudflare, and is
+  // marked no-store here, so that only the content gives it away.
+  for (const [name, headers, body] of [
+    ["text", { "content-type": "text/plain" }, "error code: 1015"],
+    [
+      "JSON",
+      { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+      JSON.stringify({
+        title: "Error 1015: You are being rate limited",
+        status: 429,
+        error_code: 1015,
+        error_name: "rate_limited",
+        cloudflare_error: true,
+        retryable: true,
+        retry_after: 7,
+      }),
+    ],
+  ]) {
+    const limited = { status: 429, headers: { ...headers, "retry-after": "7" }, body };
+
+    test(`a 429 of Cloudflare as ${name} is not taken for an answer of the directory`, async () => {
+      const { code, output } = await smoke(await proxy((answer) => Object.assign(answer, limited)));
+      assert.equal(code, 1, output);
+      assert.match(output, /^FAILED: .*HTTP 429/m);
+    });
+
+    test(`a 429 of Cloudflare as ${name} is waited for`, async () => {
+      const url = await proxy((answer, count) => count < 2 && Object.assign(answer, limited));
+      const { code, output } = await smoke(url, "--retry-interval", 0.1, "--wait-seconds", 20);
+      assert.equal(code, 0, output);
+      assert.match(output, /Attempt 2: .*HTTP 429/);
+    });
+  }
+
   test("an empty expected version is an error, not a skipped check", async () => {
     const { code } = await smoke(directory.url, "--expected-version", "");
     assert.equal(code, 1);

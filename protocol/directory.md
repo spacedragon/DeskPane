@@ -45,13 +45,30 @@ Errors are `{ "error": "…" }`:
 | `clock` | 400 | The time in the record is more than 10 minutes off. Contains `time` |
 | `not_found` | 404 | Unknown, expired, changed and removed numbers look the same |
 | `conflict` | 409 | The time in the record is not later than in the last one. Contains `time` |
-| `limited` | 429 | Too many requests. `Retry-After` says for how many seconds |
+| `limited` | 429 | Too many requests. The header `Retry-After` says how many seconds to wait. Allowed pages can read it |
 | `unavailable` | 503 | Read-only mode or an internal error |
 
 - `time` is a suggestion for the next record, in milliseconds: the time of the server, or one millisecond after the last record if that is later. **Wait one second, then sign with it.** The wait matters if the last record was almost 10 minutes ahead of the server. The suggested time can then be just outside the 10 minutes, and an immediate request would get `clock`. Later records add the time that has passed since.
-- **If the answer to a change is lost, send a put.** It returns the current number. Repeating the change would replace the number again.
+- **If the answer to a change is lost, send a put.** It returns the current number. Repeating the change would replace the number again. A put is refused with `limited` for one minute after any accepted put or change of the key, so this put normally gets a 429 first. Wait for `Retry-After`, sign a new record and send the put again. The same applies if the answer to the first registration is lost.
 - The number is never part of an error. Records are public, so whoever repeats the record of a Host must not learn its number.
-- An answer that is not JSON comes from Cloudflare, for example its rate limit or the used up daily limit. Treat it as `unavailable`. A web page only sees a failed request, because such answers have no CORS header.
+
+### Answers that do not come from the directory
+
+Cloudflare answers some requests itself, before they reach the directory: when an address sends too many requests in a short time (429, error 1015), when the free daily limit is used up (error 1027), or when something is wrong. Their format is not fixed. [Cloudflare documents](https://developers.cloudflare.com/fundamentals/reference/error-responses/) HTML, Markdown and **also JSON**, depending on the `Accept` header and the settings of the zone. **Therefore decide by the content, not by the status or the content type:**
+
+- An answer comes from the directory only if its body is a JSON object in the format above: `record`, `number` or `{}` with 200, or an `error` from the table with the status next to it.
+- **Only a 429 with `"error": "limited"` is a limit of the directory.** Treat every other 429 as `unavailable`.
+- Treat everything else that is not in this format as `unavailable` too, and never as `not_found`. The JSON of Cloudflare has fields such as `error_code` and `status`, but no `error`.
+
+| | Limit of the directory | Any other 429 |
+| --- | --- | --- |
+| Reason | A limit in the table below | Normally more than about 20 requests in 10 seconds from one address |
+| App or Host | Wait for `Retry-After` | Treat as `unavailable`: wait for `Retry-After` if there is one, otherwise 15 seconds, and double the wait with each further failure |
+| Web page | Can read status, body and `Retry-After` | Can read nothing if the CORS header is missing. `fetch` then fails with a `TypeError`, as without a network. Wait 15 seconds and double as well |
+
+A page often cannot tell such a 429 from a missing connection. It should say that the directory cannot be reached, not that the number is wrong.
+
+Seen on `id.deskpane.app` on 2026-12-28, with `Accept: application/json` and an allowed `Origin`: a 429 with `text/plain`, the body `error code: 1015`, `Retry-After: 7` and no CORS header. This is an example, not a promise. Cloudflare can change it at any time.
 
 ## Lifetime and limits
 
@@ -60,7 +77,7 @@ Errors are `{ "error": "…" }`:
 | Not found any more | Exactly 180 days after the last accepted report, by the clock of the server |
 | Number kept for the same key | Until exactly 365 days after the last accepted report. Then it is free |
 | Changed or removed numbers | Blocked for 365 days and then until the next 00:00 UTC, so between 365 and 366 days |
-| Reports for one key | One put a minute, three changes a day. Registering again on the same UTC day as a remove counts as a change |
+| Reports for one key | One put a minute, counted from the last accepted put or change. Three changes a day, without a wait between them. Registering again on the same UTC day as a remove counts as a change |
 | Per IPv4 address or IPv6 /64 | 30 lookups a minute and 10 assigned numbers a day |
 | All together | 2,000 newly registered Hosts a day |
 
