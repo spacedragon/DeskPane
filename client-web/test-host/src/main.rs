@@ -317,18 +317,27 @@ async fn run() {
         display("DISPLAY1", 0, size),
         display("DISPLAY2", size.0 as i32, size),
     ]));
-    let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
-    runtime.video_stream_provider = Some(Arc::new(Scene(stage.clone())));
-    runtime.audio_stream_provider = None;
-    if silent.is_empty() {
-        runtime.audio_stream_provider = Some(Arc::new(Scene(stage.clone())));
-    }
-    let runtime = Arc::new(runtime);
-    let server = IrohServer::start_with_default_port(runtime.clone(), 0).await.unwrap().unwrap();
-    // Loopback does not wait for the relay by itself.
-    while server.status().relay_url.is_none() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let start = |store, state| {
+        let desktop = desktop.clone();
+        let stage = stage.clone();
+        let audio = silent.is_empty();
+        async move {
+            let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+            runtime.video_stream_provider = Some(Arc::new(Scene(stage.clone())));
+            runtime.audio_stream_provider = None;
+            if audio {
+                runtime.audio_stream_provider = Some(Arc::new(Scene(stage.clone())));
+            }
+            let runtime = Arc::new(runtime);
+            let server = IrohServer::start_with_default_port(runtime.clone(), 0).await.unwrap().unwrap();
+            // Loopback does not wait for the relay by itself.
+            while server.status().relay_url.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            (runtime, server)
+        }
+    };
+    let (mut runtime, mut server) = start(store, state).await;
     println!("{}", json!({ "relay": url }));
 
     let mut reported = 0;
@@ -364,6 +373,17 @@ async fn run() {
                 .map(|c| json!([c.client_id, c.client_name]))
                 .collect::<Vec<_>>()),
             "end" => json!(runtime.end_session(None).await),
+            "revoke-browser" => {
+                let id = runtime.active_session_client_id.lock().await.clone().unwrap();
+                json!(runtime.revoke_client(&id).await.unwrap())
+            }
+            "restart-host" => {
+                server.shutdown().await;
+                let store = HostStore::new(dir.path()).unwrap();
+                let state = store.load_state().unwrap();
+                (runtime, server) = start(store, state).await;
+                Value::Null
+            }
             "saved" => json!(std::fs::read_to_string(dir.path().join("host_state.json")).unwrap()),
             "control" => json!(runtime.set_control_enabled(argument == "on").await.is_ok()),
             "active" => json!(*runtime.active_session_client_id.lock().await),

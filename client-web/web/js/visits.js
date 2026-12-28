@@ -140,7 +140,6 @@ export class Visits {
       const result = await client.exchange(number, code, previous?.attempt, async (attempt, secret, purpose) => {
         if (previous && purpose !== previous.purpose) throw error('storage');
         if (purpose === 'paired') {
-          if (!this.#pairs) throw error('storage');
           paired = true;
           const entry = previous ?? { ...route, id, attempt, secret, created: Date.now(), pending: true,
             purpose, transport: 'quic' };
@@ -178,7 +177,6 @@ export class Visits {
         if (paired) await this.#pairs.remove(pending);
         else this.remove(pending);
       }
-      if (!this.#pairs && paired) throw error('long_term');
       if (paired && e.code === 'storage') throw error('pair_storage');
       throw e;
     } finally {

@@ -183,7 +183,7 @@ for (const fault of ['finish', 'result']) {
   });
 }
 
-test('check digits, refusal before proof, wrong code, unsupported pairing and storage failure', async (t) => {
+test('check digits, refusal before proof, wrong code, paired and temporary storage failures', async (t) => {
   const { page, host, lookups } = await setup(t);
   const code = await host('code', 'long');
   await enter(page, code, '482913057');
@@ -197,6 +197,7 @@ test('check digits, refusal before proof, wrong code, unsupported pairing and st
   assert.deepEqual(await host('fixture'), [0, 0]);
   await enter(page, code === 'ABC-123' ? 'CDE123' : 'ABC123');
   await problem(page, /incorrect/);
+  await page.evaluate(() => { IDBObjectStore.prototype.put = () => { throw Error(); }; });
   await enter(page, code);
   await problem(page, /Browser pairing/);
   assert.equal(lookups.length, 3);
@@ -625,4 +626,50 @@ test('ending clears access before a stalled notification and a restored tab cann
   await home(page);
   assert.ok(await page.locator('#resume').isHidden());
   assert.equal((await records(page)).length, 0);
+});
+
+const savedBrowsers = async (host) => JSON.parse(await host('saved')).paired_browsers ?? [];
+const savedConnect = '#host-list .primary';
+const savedRemove = '#host-list button:not(.primary)';
+const hostStatus = (page, text) => page.locator('#host-status').filter({ hasText: text }).waitFor();
+
+async function pair(page, host) {
+  const code = await host('code', 'long');
+  await enter(page, code);
+  await live(page);
+  await page.click('#remembered-close');
+  return code;
+}
+
+test('paired browser holds a desktop lock only while connected and can unpair on both sides', async (t) => {
+  const { page, host, context, site } = await setup(t);
+  await pair(page, host);
+  const other = await context.newPage();
+  await other.goto(site.url);
+  await other.click(savedConnect);
+  await other.locator('#host-confirm').filter({ hasText: /Open in this tab/ }).waitFor();
+  await live(page);
+  assert.equal((await savedBrowsers(host)).length, 1);
+  await other.click('#host-confirm');
+  await hostStatus(page, /another tab/);
+  await live(other);
+  await other.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  await other.click(savedRemove);
+  await other.click('#host-confirm');
+  await hostStatus(other, /and the Host/);
+  assert.equal((await savedBrowsers(host)).length, 0);
+  await page.locator(savedConnect).waitFor({ state: 'hidden' });
+});
+
+test('paired browser is disconnected on Host removal and keeps its entry until explicitly removed', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  assert.equal(await host('revoke-browser'), true);
+  await home(page);
+  await hostStatus(page, /no longer recognizes/);
+  await page.click(savedConnect);
+  await hostStatus(page, /no longer recognizes/);
+  await page.locator(savedRemove).waitFor();
+  assert.ok(!await host('active'));
 });

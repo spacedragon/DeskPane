@@ -38,6 +38,18 @@
     <label class="language"><span class="unseen" data-t="language"></span><select id="language"></select></label>
   </header>
 
+  <section id="hosts" class="card" hidden>
+    <h2 id="hosts-title" data-t="hosts"></h2>
+    <div id="host-list"></div>
+    <p id="host-status" role="status"></p>
+    <div id="host-choice" hidden>
+      <p id="host-question" role="status"></p>
+      <div class="actions">
+        <button id="host-cancel" data-t="cancel"></button>
+        <button id="host-confirm" class="primary"></button>
+      </div>
+    </div>
+  </section>
   <section id="return" class="card" hidden>
     <select id="visit-choice" data-t-label="choose_visit" hidden></select>
     <h2 id="reason"></h2>
@@ -58,6 +70,7 @@
     <label for="code" data-t="code"></label>
     <input id="code" class="secret" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-describedby="code-hint problem">
     <p id="code-hint" class="hint" data-t="code_hint"></p>
+    <p class="hint" data-t="privacy"></p>
     <p id="problem" class="bad" role="status"></p>
     <div class="actions">
       <button id="fresh" type="button" hidden data-t="cancel"></button>
@@ -86,6 +99,13 @@
     <h2 id="cover-title" role="status"></h2>
     <p id="cover-text"></p>
     <div class="actions" id="cover-actions"></div>
+  </div>
+  <div id="remembered" hidden>
+    <p id="remembered-text" role="status"></p>
+    <div class="actions">
+      <button id="unpair-live" data-t="unpair"></button>
+      <button id="remembered-close" data-t="dismiss"></button>
+    </div>
   </div>
   <p id="banner" role="status" hidden></p>
   <button id="handle" data-t-label="show_bar" hidden><span></span></button>
