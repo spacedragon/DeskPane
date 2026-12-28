@@ -32,9 +32,10 @@ function toast(text) {
 function browserName() {
   const agent = navigator.userAgent;
   const name = [['Edg', 'Edge'], ['Firefox', 'Firefox'], ['FxiOS', 'Firefox'], ['CriOS', 'Chrome'], ['Chrome', 'Chrome'], ['Safari', 'Safari']]
-    .find(([mark]) => agent.includes(mark))?.[1] ?? 'Browser';
+    .find(([mark]) => agent.includes(mark))?.[1];
   const system = [['iPhone', 'iPhone'], ['iPad', 'iPad'], ['Android', 'Android'], ['Windows', 'Windows'], ['Mac', 'Mac'], ['CrOS', 'ChromeOS'], ['Linux', 'Linux']]
     .find(([mark]) => agent.includes(mark))?.[1];
+  if (!name) return t('browser');
   return system ? `${name} · ${system}` : name;
 }
 
@@ -132,7 +133,8 @@ async function start() {
   await viewer.prepare();
   // Before a key is spent on a picture that never appears.
   if (!viewer.codecs.length) return notice(t('e_undecodable'));
-  join = setupVisits({ viewer, name: browserName(), show });
+  $('iphone').hidden = !/iPhone/.test(navigator.userAgent);
+  join = setupVisits({ viewer, name: browserName, show });
   render();
   await join.start();
 }

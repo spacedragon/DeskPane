@@ -640,7 +640,8 @@ test('ending clears access before a stalled notification and a restored tab cann
 
 const savedBrowsers = async (host) => JSON.parse(await host('saved')).paired_browsers ?? [];
 const savedConnect = '#host-list .primary';
-const savedRemove = '#host-list button:not(.primary)';
+const savedMenu = '#host-list [aria-expanded]';
+const savedRemove = '#host-list .unpair';
 const hostStatus = (page, text) => page.locator('#host-status').filter({ hasText: text }).waitFor();
 
 async function pair(page, host) {
@@ -665,6 +666,11 @@ test('paired browser holds a desktop lock only while connected and can unpair on
   await live(other);
   await other.click('#leave');
   await until('free desktop', async () => !await host('active'));
+  assert.ok(await other.locator(savedRemove).isHidden());
+  await other.click(savedMenu);
+  await other.keyboard.press('Escape');
+  assert.ok(await other.locator(savedRemove).isHidden());
+  await other.click(savedMenu);
   await other.click(savedRemove);
   await other.click('#host-confirm');
   await hostStatus(other, /and the Host/);
@@ -680,6 +686,7 @@ test('paired browser is disconnected on Host removal and keeps its entry until e
   await hostStatus(page, /no longer recognizes/);
   await page.click(savedConnect);
   await hostStatus(page, /no longer recognizes/);
+  await page.click(savedMenu);
   await page.locator(savedRemove).waitFor();
   assert.ok(!await host('active'));
 });

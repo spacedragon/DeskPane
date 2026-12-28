@@ -2077,7 +2077,10 @@ async fn browser_scope_and_host_diagnostics() {
         .await;
     let token = token(result);
     let saved = f.rt.store.read_current().unwrap().paired_clients.remove(0);
-    assert!(display_name(&saved).starts_with(&format!("Browser {} · ", &ep.id().to_string()[..8])));
+    assert_eq!(display_name(&saved, std::slice::from_ref(&saved)), saved.client_name);
+    let mut other = saved.clone();
+    other.client_id = "other".into();
+    assert!(display_name(&saved, &[other]).ends_with(&ep.id().to_string()[..8]));
     assert!(
         !saved.gamepad_enabled
             && !saved.clipboard_enabled

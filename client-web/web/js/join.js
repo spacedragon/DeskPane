@@ -33,7 +33,7 @@ class VisitTransport extends RelayTransport {
 }
 
 export function setupVisits({ viewer, name, show }) {
-  const client = ({ host, relay, secret, token }) => Client.visit(host, relay, name, secret, token);
+  const client = ({ host, relay, secret, token }) => Client.visit(host, relay, name(), secret, token);
   let active, retry, selected, unfinished, busy = false, problem = '', generation = 0;
 
   const paired = setupPaired({

@@ -145,6 +145,8 @@ body:has(#session:not([hidden])) { background: var(--chrome); }
 #host-list, #host-choice { display: grid; gap: 12px; }
 #host-list:empty, #host-status:empty { display: none; }
 #host-list > div { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#host-list > div > div { position: relative; }
+#host-list .unpair { position: absolute; top: 100%; right: 0; z-index: 2; white-space: nowrap; box-shadow: 0 3px 12px #0003; }
 #host-list bdi { flex: 1 1 96px; }
 #hosts, #remembered { overflow-wrap: anywhere; }
 #remembered {

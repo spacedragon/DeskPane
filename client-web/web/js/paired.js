@@ -42,6 +42,23 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
   });
   const find = (entry) => pairs.confirmed.find((v) => v.id === entry.id);
 
+  let menu;
+  function dismiss() {
+    if (!menu) return;
+    menu.button.setAttribute('aria-expanded', 'false');
+    menu.remove.hidden = true;
+    menu = null;
+  }
+  document.addEventListener('click', (event) => {
+    if (!menu?.group.contains(event.target)) dismiss();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (menu && event.key === 'Escape') {
+      menu.button.focus();
+      dismiss();
+    }
+  });
+
   function draw() {
     const entries = pairs.confirmed;
     if (prompt && !find(prompt.entry)) prompt = null;
@@ -50,6 +67,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
     $('host-status').textContent = notice ? t(known('e_' + notice) ? 'e_' + notice : 'e_connection_lost') : '';
     const labels = JSON.stringify([entries.map(({ id, name }) => [id, name]), t('connect')]);
     if (labels !== list) {
+      dismiss();
       list = labels;
       $('host-list').replaceChildren(...entries.map((entry) => {
         const row = document.createElement('div');
@@ -61,8 +79,28 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
         connect.onclick = () => open(entry);
         const remove = document.createElement('button');
         remove.textContent = t('unpair');
-        remove.onclick = () => ask('unpair', entry);
-        row.append(name, remove, connect);
+        remove.className = 'unpair';
+        remove.hidden = true;
+        remove.onclick = () => { dismiss(); ask('unpair', entry); };
+        const group = document.createElement('div');
+        const button = document.createElement('button');
+        button.textContent = '…';
+        button.setAttribute('aria-label', t('host_more', { name: entry.name }));
+        button.setAttribute('aria-expanded', 'false');
+        button.onclick = () => {
+          const open = remove.hidden;
+          dismiss();
+          if (open) {
+            menu = { button, group, remove };
+            button.setAttribute('aria-expanded', 'true');
+            remove.hidden = false;
+          }
+        };
+        group.onfocusout = (event) => {
+          if (menu?.group === group && event.relatedTarget && !group.contains(event.relatedTarget)) dismiss();
+        };
+        group.append(button, remove);
+        row.append(name, connect, group);
         return row;
       }));
     }

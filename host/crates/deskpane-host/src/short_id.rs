@@ -25,23 +25,20 @@ pub fn key(id: &str) -> Key {
         .unwrap_or_else(|| Sha256::digest(id.as_bytes()).into())
 }
 
-pub fn display_name(c: &PairedClient) -> String {
-    let Some(id) = c
-        .client_id
-        .strip_prefix(PREFIX)
-        .and_then(|id| id.parse::<EndpointId>().ok())
-    else {
-        return c.client_name.clone();
-    };
-    let kind = match c.kind {
-        Kind::Browser => "Browser",
-        Kind::App => "App",
-    };
-    format!(
-        "{kind} {} · {}",
-        &id.to_string()[..8],
-        deskpane_protocol::code::clean_name(&c.client_name)
-    )
+/// The reported name is a label, never an authorization input. Disambiguate
+/// only identical visible labels within the relevant list.
+pub fn display_name(c: &PairedClient, peers: &[PairedClient]) -> String {
+    let visible = |v: &PairedClient| crate::local::label(&deskpane_protocol::code::clean_name(&v.client_name));
+    let name = visible(c);
+    if peers.iter().any(|p| p.client_id != c.client_id && visible(p) == name) {
+        let suffix = key(&c.client_id);
+        return format!(
+            "{} · {:02x}{:02x}{:02x}{:02x}",
+            name.chars().take(37).collect::<String>(),
+            suffix[0], suffix[1], suffix[2], suffix[3]
+        );
+    }
+    name
 }
 
 impl PairingCodes {
@@ -525,7 +522,7 @@ pub async fn acquire(
                         .and_then(|(_, _, client)| {
                             state.temporary.iter().find(|c| c.client_id == *client)
                         })
-                        .map(display_name)
+                        .map(|c| display_name(c, &state.temporary))
                         .unwrap_or_default();
                     return Err(Refusal::Guest(who));
                 }

@@ -91,7 +91,18 @@ fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
         .take(if pipe { MAX_DEVICES } else { usize::MAX })
         .map(|c| Device {
             id: c.client_id.clone(),
-            name: label(&crate::short_id::display_name(c)),
+            name: {
+                let name = crate::short_id::display_name(c, &state.paired_clients);
+                let kind = match c.kind {
+                    deskpane_protocol::code::Kind::Browser => "Browser",
+                    deskpane_protocol::code::Kind::App => "App",
+                };
+                if c.client_id.starts_with(deskpane_iroh::PREFIX) {
+                    // Leave room for the distinguishing suffix in long labels.
+                    let skip = (name.chars().count() + kind.len() + 3).saturating_sub(48);
+                    format!("{kind} · {}", name.chars().skip(skip).collect::<String>())
+                } else { name }
+            },
             gamepad: c.gamepad_enabled,
             terminal: c.terminal_enabled,
             file_transfer: c.file_transfer_enabled,
@@ -372,13 +383,13 @@ impl LocalHost {
             let visitor = st.temporary.iter()
                 .find(|c| active.as_ref() == Some(&c.client_id))
                 .or_else(|| st.temporary.first())
-                .map(|c| label(&crate::short_id::display_name(c)));
+                .map(|c| crate::short_id::display_name(c, &st.temporary));
             let controller = active.map(|id| {
                 st.paired_clients
                     .iter()
                     .chain(&st.temporary)
                     .find(|c| c.client_id == id)
-                    .map(|c| label(&crate::short_id::display_name(c)))
+                    .map(|c| crate::short_id::display_name(c, if st.temporary.contains(c) { &st.temporary } else { &st.paired_clients }))
                     .unwrap_or_default()
             });
             let devices = devices_from_state(&st, pipe);

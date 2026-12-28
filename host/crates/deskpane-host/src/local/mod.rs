@@ -252,7 +252,7 @@ impl Snapshot {
         self.devices.iter().any(|d| {
             let browser = d.id.strip_prefix(deskpane_iroh::PREFIX)
                 .and_then(|s| s.parse::<deskpane_iroh::EndpointId>().ok())
-                .is_some_and(|id| d.name.starts_with(&format!("Browser {} · ", &id.to_string()[..8])));
+                .is_some_and(|id| d.name.starts_with("Browser · ") || d.name.starts_with(&format!("Browser {} · ", &id.to_string()[..8])));
             !browser && !(self.clipboard_allowed && d.gamepad && d.terminal && d.file_transfer)
         })
     }
