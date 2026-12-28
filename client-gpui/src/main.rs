@@ -261,6 +261,7 @@ fn main() {
                                     window_state.clone(),
                                 );
                                 cx.update(|cx| {
+                                    if manage { window_state.request_access(); }
                                     show_or_reopen_linux_main_window(
                                         ctrl,
                                         host,
@@ -271,9 +272,6 @@ fn main() {
                                         token,
                                         cx,
                                     );
-                                    if manage {
-                                        local_host.update(cx, |panel, cx| panel.manage(cx));
-                                    }
                                 });
                             }
                             TrayEvent::Disconnect(target) => {
@@ -524,6 +522,9 @@ fn show_or_reopen_linux_main_window(
             })
             .is_ok();
         if ok {
+            if window_state.take_access() {
+                local_host.update(cx, |panel, cx| panel.manage(cx));
+            }
             if focus {
                 cx.activate(true);
             }
@@ -537,6 +538,8 @@ fn show_or_reopen_linux_main_window(
     let reopen_state = window_state.clone();
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         reopen_state.finish_reopen();
+        let manage = reopen_state.take_access();
+        local_host.update(cx, |panel, _| panel.tray_only(false));
         bind_linux_main_window(
             window,
             cx,
@@ -546,7 +549,11 @@ fn show_or_reopen_linux_main_window(
             tray,
             reopen_state,
         );
-        build_main_window(controller, local_host, window, cx)
+        let view = build_main_window(controller, local_host.clone(), window, cx);
+        if manage {
+            cx.defer(move |cx| local_host.update(cx, |panel, cx| panel.manage(cx)));
+        }
+        view
     });
     cx.spawn(async move |cx| {
         match opening.await {

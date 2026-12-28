@@ -45,6 +45,31 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
     assert!(host.status().snapshot.unwrap().enabled);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let snapshot = || host.status().snapshot.unwrap();
+    // Use the real request path and retain the poll result until after a
+    // newer action has completed. A stale result cannot restore the offer.
+    use deskpane_host::local::{OfferStatus, Use};
+    let mut controls = deskpane_gpui::model::local_host::OfferControls::default();
+    for purpose in [Use::Legacy, Use::Pair] {
+        controls.purpose = purpose;
+        host.request(controls.purpose.request(false)).unwrap();
+        let shown = snapshot();
+        let old = controls.revision();
+        assert!(controls.observe(old, Some(&shown)));
+        let offer = shown.access.as_ref().unwrap();
+        assert_eq!(offer.purpose, purpose);
+        assert_eq!(offer.status, OfferStatus::Open);
+        let action = controls.invalidate();
+        host.request(Request::VoidCode { generation: offer.generation }).unwrap();
+        let closed = snapshot();
+        assert_eq!(closed.access.as_ref().unwrap().status, OfferStatus::Withdrawn);
+        assert!(controls.observe(action, Some(&closed)));
+        assert!(!controls.observe(old, Some(&shown)));
+        assert_eq!(controls.purpose, Use::Temporary);
+        controls.purpose = purpose;
+        controls.reset();
+        host.request(controls.purpose.request(false)).unwrap();
+        assert_eq!(snapshot().access.unwrap().purpose, Use::Temporary);
+    }
     let (record, transport) = pairing::pair(&rt, profile.path(), "visitor", snapshot, |request| {
         host.request(request).unwrap()
     });

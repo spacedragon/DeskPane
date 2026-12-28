@@ -72,6 +72,7 @@ pub struct MainWindowTrayState {
 struct LinuxWindowState {
     hidden_to_tray: bool,
     reopening: bool,
+    manage: bool,
     loss_generation: u64,
 }
 
@@ -84,6 +85,9 @@ impl MainWindowTrayState {
     pub fn set_hidden(&self, hidden: bool) {
         self.inner.borrow_mut().hidden_to_tray = hidden;
     }
+
+    pub fn request_access(&self) { self.inner.borrow_mut().manage = true; }
+    pub fn take_access(&self) -> bool { std::mem::take(&mut self.inner.borrow_mut().manage) }
 
     pub fn begin_reopen(&self) -> bool {
         let mut state = self.inner.borrow_mut();
@@ -134,6 +138,7 @@ pub fn bind_main_window(
         let can_restore = tray.as_ref().is_some_and(|t| t.shown());
         if can_restore {
             cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+            panel.update(cx, |p, _| p.tray_only(true));
             window_state.set_hidden(true);
             true
         } else if visiting {
@@ -177,6 +182,7 @@ pub fn bind_main_window(
             let (panel, reachable, hidden) = &on_visibility;
             if visibility.is_visible() {
                 hidden.set(false);
+                panel.update(cx, |p, _| p.tray_only(false));
             } else {
                 let host = panel.read(cx);
                 if host.incoming() >= Incoming::Viewing
@@ -222,6 +228,7 @@ pub fn bind_main_window(
             controller.update(cx, |ctrl, cx| ctrl.main_window_hidden(cx));
         }
         if can_restore || outgoing {
+            panel.update(cx, |p, _| p.tray_only(true));
             hidden.set(can_restore);
             chrome::hide(window);
             false

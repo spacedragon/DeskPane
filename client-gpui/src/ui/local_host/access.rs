@@ -14,6 +14,19 @@ impl LocalHostPanel {
             && let Some(a) = &s.access
         {
             parts.extend(a.number.clone());
+            if !s.enabled { parts.push(tr::control_paused().into()); }
+            if let Some(wait) = s.retry_seconds { parts.push(tr::code_retry(wait)); }
+            for visitor in &a.visitors {
+                let seconds = visitor.seconds;
+                let state = if visitor.connected {
+                    tr::guest_in_use(format_duration_hms(seconds))
+                } else if seconds > 0 {
+                    tr::guest_gap(format!("{}:{:02}", seconds / 60, seconds % 60))
+                } else {
+                    tr::guest_idle().to_owned()
+                };
+                parts.push(format!("{} · {state}", visitor.name));
+            }
             if s.seconds > 0 {
                 parts.push(a.purpose.title().into());
                 parts.push(tr::expires_in(s.seconds / 60, s.seconds % 60));
@@ -95,7 +108,7 @@ impl LocalHostPanel {
         let blocked = panel.blocked.is_some();
         let active = s.seconds > 0;
         let generation = panel.generation;
-        let choice = self.purpose;
+        let choice = self.offer.purpose;
         let mut view = card(tr::host_code());
         if let Some(number) = &panel.number {
             view = view.child(
@@ -110,6 +123,13 @@ impl LocalHostPanel {
                     .child(self.copy_value("copy-number", number, cx))
                     .child(
                         self.button("number-change", tr::number_change(), cx, |this, cx| {
+                            #[cfg(windows)]
+                            if matches!(this.status.owner, HostOwner::Service(_))
+                                && matches!(deskpane_host::local::windows::panel_request(), Request::AccessStatus {}) {
+                                // The elevated helper confirms the change.
+                                this.run(Action::plain(|_| Request::ChangeNumber {}), cx);
+                                return;
+                            }
                             this.ask(
                                 Confirm {
                                     title: tr::number_confirm().into(),
@@ -150,6 +170,9 @@ impl LocalHostPanel {
                         .rounded(px(8.))
                         .bg(rgb(tokens::BORDER_SUBTLE))
                         .child(panel.purpose.title())
+                        .when(panel.purpose == Use::Temporary && s.system_sharing.is_some(), |row| {
+                            row.child(muted(if panel.audio { tr::offer_sound() } else { tr::offer_silent() }))
+                        })
                         .children(s.display_code().map(|code| {
                             div()
                                 .text_size(px(28.))
@@ -215,17 +238,19 @@ impl LocalHostPanel {
                     ),
             );
         }
+        if !s.enabled { view = view.child(muted(tr::control_paused())); }
+        if active { view = view.child(muted(tr::next_offer())); }
         if panel.reach != Reach::LocalOnly {
             view = view.child(
                 actions().children([Use::Temporary, Use::Pair].into_iter().enumerate().map(
                     |(i, purpose)| {
                         self.button(("purpose", i), purpose.title(), cx, move |this, cx| {
-                            this.purpose = purpose;
-                            this.audio = false;
+                            this.offer.purpose = purpose;
+                            this.offer.audio = false;
                             cx.notify();
                         })
                         .when(choice == purpose, |b| b.primary())
-                        .disabled(blocked && purpose == Use::Pair)
+                        .disabled(!s.enabled || (blocked && purpose == Use::Pair))
                     },
                 )),
             );
@@ -233,24 +258,25 @@ impl LocalHostPanel {
         if panel.reach == Reach::LocalOnly && choice != Use::Legacy {
             return view.child(
                 self.button("legacy-offer", tr::use_legacy(), cx, |this, cx| {
-                    this.purpose = Use::Legacy;
-                    this.audio = false;
+                    this.offer.purpose = Use::Legacy;
+                    this.offer.audio = false;
                     cx.notify();
                 })
                 .ghost()
-                .disabled(blocked),
+                .disabled(!s.enabled || blocked),
             );
         }
         view = view.child(muted(choice.hint()));
         #[cfg(target_os = "linux")]
         if choice == Use::Temporary && s.system_sharing.is_some() {
+            if active { view = view.child(muted(tr::next_audio())); }
             view = view.child(
                 actions().child(
                     gpui_kit::component::checkbox::Checkbox::new("guest-audio")
                         .label(tr::visit_audio())
-                        .checked(self.audio)
+                        .checked(self.offer.audio)
                         .on_change(cx.listener(|this, enabled: &bool, _, cx| {
-                            this.audio = *enabled;
+                            this.offer.audio = *enabled;
                             cx.notify();
                         })),
                 ),
@@ -271,27 +297,24 @@ impl LocalHostPanel {
             actions()
                 .child(
                     self.button("create-offer", generate, cx, move |this, cx| {
-                        let audio = std::mem::take(&mut this.audio);
+                        let audio = std::mem::take(&mut this.offer.audio);
                         this.run(Action::Create(choice, audio), cx);
                     })
                     .primary()
                     .disabled(
-                        !s.enabled
-                            || self.busy
-                            || (choice != Use::Temporary && blocked)
-                            || (choice == Use::Legacy && s.retry_seconds.is_some()),
+                        self.busy || !s.allows_code(choice),
                     ),
                 )
                 .when(active, |row| row.child(muted(tr::replace_offer())))
                 .when(choice != Use::Legacy, |row| {
                     row.child(
                         self.button("legacy-offer", tr::use_legacy(), cx, |this, cx| {
-                            this.purpose = Use::Legacy;
-                            this.audio = false;
+                            this.offer.purpose = Use::Legacy;
+                            this.offer.audio = false;
                             cx.notify();
                         })
                         .ghost()
-                        .disabled(blocked),
+                        .disabled(!s.enabled || blocked),
                     )
                 }),
         )

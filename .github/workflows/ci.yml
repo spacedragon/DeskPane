@@ -422,7 +422,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-client0 libxkbcommon0 libxcb1 libxkbcommon-x11-0 xvfb xauth mesa-vulkan-drivers
+          sudo apt-get install -y libwayland-client0 libxkbcommon0 libxcb1 libxkbcommon-x11-0 dbus-x11 xvfb xauth mesa-vulkan-drivers
 
       # Also builds the application, with the features that the tests need.
       - name: Build the client and its tests
@@ -499,3 +499,10 @@ jobs:
         run: >-
           xvfb-run -a cargo test --locked --test linux_display --
           --ignored --exact headless_variables_decide_whether_a_window_appears
+
+      - name: Reopen Remote access from the Linux tray
+        if: runner.os == 'Linux'
+        working-directory: client-gpui
+        run: >-
+          xvfb-run -a cargo test --locked --test linux_tray --
+          --ignored --exact access_reopens_the_host_panel_after_close_to_tray

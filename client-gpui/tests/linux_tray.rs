@@ -519,3 +519,64 @@ fn updated_launch_queues_and_inherits_instance_name() {
 
     new.close();
 }
+
+/// Requires an isolated X server. Closing the actual main window removes
+/// the old view's event subscription before the tray opens its replacement.
+#[test]
+#[ignore = "runs separately on Xvfb"]
+fn access_reopens_the_host_panel_after_close_to_tray() {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, MapState},
+    };
+    struct App(Child);
+    impl Drop for App {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let bus = PrivateBus::start().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let items = Arc::new(Mutex::new(Vec::new()));
+        let conn = Builder::address(bus.address.as_str()).unwrap()
+            .serve_at("/StatusNotifierWatcher", FakeWatcher { items: items.clone(), host_registered: true }).unwrap()
+            .build().await.unwrap();
+        conn.request_name("org.kde.StatusNotifierWatcher").await.unwrap();
+        let (x, screen) = x11rb::connect(None).unwrap();
+        let root = x.setup().roots[screen].root;
+        let atom = |name| x.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let title = atom(b"_NET_WM_NAME");
+        let windows = || x.query_tree(root).unwrap().reply().unwrap().children;
+        let visible = |expected: &str| windows().into_iter().find(|&id| {
+            x.get_window_attributes(id).unwrap().reply().is_ok_and(|w| w.map_state == MapState::VIEWABLE)
+                && x.get_property(false, id, title, AtomEnum::ANY, 0, 100).unwrap().reply()
+                    .is_ok_and(|p| p.value == expected.as_bytes())
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let _app = App(Command::new(env!("CARGO_BIN_EXE_deskpane-gpui"))
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            .env("DESKPANE_PROFILE_DIR", dir.path())
+            .env("DESKPANE_STATE_DIR", dir.path().join("host"))
+            .env("HOME", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("DESKPANE_LOOPBACK_ONLY", "1")
+            .env("DESKPANE_MOCK_DESKTOP", "1")
+            .env("LANG", "en_US.UTF-8")
+            .env_remove("WAYLAND_DISPLAY").env_remove("WAYLAND_SOCKET")
+            .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
+        let limit = Duration::from_secs(30);
+        assert!(wait_until(limit, || !items.lock().unwrap().is_empty() && visible("DeskPane").is_some()));
+        let service = items.lock().unwrap()[0].clone();
+        let menu = read_menu_items(&conn, &service, "/MenuBar").await;
+        let original = visible("DeskPane").unwrap();
+        let close = ClientMessageEvent::new(32, original, atom(b"WM_PROTOCOLS"),
+            [atom(b"WM_DELETE_WINDOW"), 0, 0, 0, 0]);
+        x.send_event(false, original, EventMask::NO_EVENT, close).unwrap().check().unwrap();
+        assert!(wait_until(limit, || !windows().contains(&original)), "main window did not close");
+        click_menu_item(&conn, &service, "/MenuBar", menu[3].0).await;
+        assert!(wait_until(limit, || visible("DeskPane · Remote access").is_some()),
+            "the recreated window did not display Remote access");
+    });
+}

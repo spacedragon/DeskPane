@@ -177,6 +177,40 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
     }
 }
 
+/// Choices apply only to the next offer. A terminal receipt must not
+/// carry a privileged selection over to a later visit to this page.
+#[derive(Default)]
+pub struct OfferControls {
+    pub purpose: deskpane_host::local::Use,
+    pub audio: bool,
+    last: Option<(u64, bool)>,
+    revision: u64,
+}
+
+impl OfferControls {
+    pub fn reset(&mut self) {
+        self.purpose = deskpane_host::local::Use::Temporary;
+        self.audio = false;
+    }
+
+    pub fn revision(&self) -> u64 { self.revision }
+
+    pub fn invalidate(&mut self) -> u64 {
+        self.revision = self.revision.wrapping_add(1);
+        self.revision
+    }
+
+    pub fn observe(&mut self, revision: u64, snapshot: Option<&Snapshot>) -> bool {
+        if self.revision != revision { return false; }
+        let current = snapshot.and_then(|s| s.access.as_ref().map(|a| (a.generation, s.seconds > 0)));
+        if current != self.last && current.is_none_or(|(_, active)| !active) {
+            self.reset();
+        }
+        self.last = current;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

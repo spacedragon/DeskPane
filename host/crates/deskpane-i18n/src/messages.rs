@@ -4747,3 +4747,23 @@ message!(menu_changed,
     "The Host status changed. Reopen the menu and try again.",
     "主机状态已变化，请重新打开菜单再试。",
     "主機狀態已變更，請重新開啟選單再試。");
+
+message!(next_offer,
+    "Next code",
+    "下一个码",
+    "下一個碼");
+
+message!(offer_sound,
+    "Sound allowed",
+    "允许声音",
+    "允許聲音");
+
+message!(offer_silent,
+    "No sound",
+    "不允许声音",
+    "不允許聲音");
+
+message!(next_audio,
+    "Sound changes apply only to the next code.",
+    "声音设置只对下一个码生效。",
+    "聲音設定只對下一個碼生效。");

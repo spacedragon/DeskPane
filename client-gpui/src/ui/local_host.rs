@@ -106,8 +106,8 @@ pub struct LocalHostPanel {
     router: RoleRouter,
     busy: bool,
     error: Option<String>,
-    purpose: Use,
-    audio: bool,
+    offer: crate::model::local_host::OfferControls,
+    tray_only: bool,
     confirm: Option<Confirm>,
     #[cfg(windows)]
     gamepad_driver: Driver,
@@ -145,7 +145,8 @@ impl LocalHostPanel {
                 let mut round = 0u32;
                 loop {
                     // The driver changes rarely and enumerating it costs more.
-                    let driver = round.is_multiple_of(20);
+                    let Ok((revision, hidden)) = this.update(cx, |this, _| (this.offer.revision(), this.tray_only)) else { return };
+                    let driver = !hidden && round.is_multiple_of(20);
                     round = round.wrapping_add(1);
                     let control = control.clone();
                     let (status, detection) = cx
@@ -167,6 +168,7 @@ impl LocalHostPanel {
                         return;
                     }
                     let applied = this.update(cx, |this, cx| {
+                        if !this.offer.observe(revision, status.snapshot.as_ref()) { return; }
                         if let Some(drivers) = detection {
                             this.driver = drivers.0;
                             this.driver_support = drivers.1;
@@ -180,7 +182,9 @@ impl LocalHostPanel {
                     if applied.is_err() {
                         return;
                     }
-                    cx.background_executor().timer(POLL).await;
+                    // Keep the tray live without polling driver state or
+                    // repainting a closed window twice per second.
+                    cx.background_executor().timer(if hidden { Duration::from_secs(1) } else { POLL }).await;
                 }
             })
         };
@@ -198,8 +202,8 @@ impl LocalHostPanel {
             router: RoleRouter::default(),
             busy: false,
             error: None,
-            purpose: Use::Temporary,
-            audio: false,
+            offer: Default::default(),
+            tray_only: false,
             confirm: None,
             #[cfg(windows)]
             gamepad_driver: Driver::Unknown,
@@ -214,6 +218,8 @@ impl LocalHostPanel {
     }
 
     fn apply(&mut self, status: Status, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        let old_tray = self.tray_only.then(|| self.tray());
         // A Host that was stopped on purpose ends its sessions at once.
         // Only a running one can be late with an answer.
         let running = matches!(
@@ -237,7 +243,19 @@ impl LocalHostPanel {
         if status.snapshot.is_some() || !running || self.router.incoming() == Incoming::Idle {
             self.status = status;
         }
+        #[cfg(target_os = "linux")]
+        if old_tray.is_some_and(|old| old == self.tray()) { return; }
         cx.notify();
+    }
+
+    pub fn leave_access(&mut self) {
+        self.offer.reset();
+        self.confirm = None;
+    }
+
+    pub fn tray_only(&mut self, hidden: bool) {
+        self.tray_only = hidden;
+        if hidden { self.leave_access(); }
     }
 
     pub fn supported(&self) -> bool {
@@ -389,6 +407,7 @@ impl LocalHostPanel {
             return;
         }
         self.busy |= !urgent;
+        let revision = self.offer.invalidate();
         self.error = None;
         let control = self.control.clone();
         cx.spawn(async move |this, cx| {
@@ -403,6 +422,11 @@ impl LocalHostPanel {
                 if !urgent {
                     this.busy = false;
                 }
+                if !this.offer.observe(revision, status.snapshot.as_ref()) {
+                    cx.notify();
+                    return;
+                }
+                this.offer.invalidate();
                 // The user closing the UAC prompt is an answer, not an error.
                 const CANCELLED: i32 = 1223;
                 this.error = result
