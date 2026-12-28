@@ -165,6 +165,7 @@ On Windows, **User Interface Privilege Isolation (UIPI)** prevents standard (Med
   New-NetFirewallRule -DisplayName "DeskPane Foreground (TCP 39450)" -Program (Resolve-Path .\deskpane-host.exe).Path -Direction Inbound -Protocol TCP -LocalPort 39450 -Action Allow -Profile Private
   New-NetFirewallRule -DisplayName "DeskPane Foreground (UDP 39450)" -Program (Resolve-Path .\deskpane-host.exe).Path -Direction Inbound -Protocol UDP -LocalPort 39450 -Action Allow -Profile Private
   ```
+  If UDP `39450` is busy or the system denies it, check the startup warning for the replacement IPv4 and IPv6 ports, which can differ. On Private networks, allow UDP for this program by omitting `-LocalPort 39450` from the UDP rule or specify the actual ports shown in the warning.
 
 ### 2. Build & Test the macOS Client
 
