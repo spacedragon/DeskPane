@@ -91,6 +91,26 @@ pub struct AccessPanel {
     pub visitors: Vec<Visitor>,
 }
 
+impl PairingCodes {
+    pub(crate) fn number_change(&self) -> NumberChange {
+        match (self.change, self.change_at) {
+            (NumberChange::Limited(seconds), Some(at)) => {
+                match seconds.saturating_sub(at.elapsed().as_secs()) {
+                    0 => NumberChange::Idle,
+                    left => NumberChange::Limited(left),
+                }
+            }
+            (state, _) => state,
+        }
+    }
+}
+
+impl NumberChange {
+    pub fn blocked(self) -> bool {
+        matches!(self, Self::Waiting | Self::Limited(_))
+    }
+}
+
 impl AccessPanel {
     pub fn link_available(&self) -> bool {
         self.number.is_some()
@@ -125,7 +145,7 @@ impl AccessPanel {
             } else {
                 Reach::Ready
             },
-            change: codes.change,
+            change: codes.number_change(),
             blocked: match codes.pairing_blocker() {
                 Some("deskpane:desktop_cleanup_stalled") => Some(Block::Stalled),
                 Some("deskpane:desktop_cleaning") => Some(Block::Cleaning),
@@ -336,5 +356,115 @@ impl super::Device {
             }
         }
         (tr::app_kind(), &self.name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskpane_code::{Number, Purpose};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn reachability_preserves_local_codes_and_limits_links() {
+        let mut codes = PairingCodes::default();
+        let state = HostState::default();
+        let read = |codes: &mut PairingCodes, off, offline| {
+            AccessPanel::read(codes, &state, None, 0, off, offline, false)
+        };
+        assert_eq!(read(&mut codes, false, false).0.reach, Reach::LocalOnly);
+        codes.endpoint = crate::pairing::CodeEndpoint::from_sockets(
+            deskpane_iroh::SecretKey::generate().public(),
+            &["127.0.0.1:1".parse().unwrap()],
+        );
+        codes.current = Some(
+            codes
+                .host
+                .create(now(), Purpose::Temporary, false)
+                .unwrap()
+                .0,
+        );
+        let (mut panel, secret, seconds) = read(&mut codes, false, false);
+        assert!(secret.is_none() && seconds > 0);
+        assert_eq!(panel.reach, Reach::Waiting);
+        assert!(!panel.link_available());
+        codes.number = Some(Number::parse("482913053").unwrap());
+        for (off, offline, stale, expected) in [
+            (true, false, false, Reach::RelayOff),
+            (false, true, false, Reach::Offline),
+            (false, false, true, Reach::Stale),
+            (false, false, false, Reach::Ready),
+        ] {
+            codes.number_stale = stale;
+            panel = read(&mut codes, off, offline).0;
+            assert_eq!(panel.reach, expected);
+            assert_eq!(panel.status, OfferStatus::Open);
+            assert_eq!(panel.availability().is_none(), expected == Reach::Ready);
+            assert_eq!(
+                panel.link_available(),
+                matches!(expected, Reach::Ready | Reach::Stale)
+            );
+        }
+        let mut late = now();
+        late.mono_ms += 600_000;
+        codes.host.tick(late);
+        let (panel, secret, seconds) = read(&mut codes, false, false);
+        assert!(secret.is_none() && seconds == 0);
+        assert_eq!(panel.status, OfferStatus::Expired);
+        assert!(!panel.link_available());
+    }
+
+    #[test]
+    fn number_change_messages_and_retry_window_follow_the_directory_result() {
+        let mut codes = PairingCodes::default();
+        let update = Update::Changed(Number::parse("482913053").unwrap());
+        for (reply, expected) in [
+            (update, NumberChange::Changed),
+            (
+                Update::ChangeLimited { retry_ms: 60_001 },
+                NumberChange::Limited(61),
+            ),
+            (Update::ChangeFailed, NumberChange::Failed),
+            (Update::None, NumberChange::Unknown),
+        ] {
+            let panel = AccessPanel {
+                change: reply.into(),
+                ..Default::default()
+            };
+            assert_eq!(panel.change, expected);
+            assert!(panel.result().is_some_and(|s| !s.is_empty()));
+        }
+        assert!(NumberChange::Waiting.blocked());
+        codes.change = NumberChange::Limited(61);
+        codes.change_at = Some(Instant::now());
+        assert!(codes.number_change().blocked());
+        codes.change_at = Some(Instant::now() - Duration::from_secs(62));
+        assert_eq!(codes.number_change(), NumberChange::Idle);
+    }
+
+    #[test]
+    fn every_closed_offer_and_blocker_has_an_explanation() {
+        let mut panel = AccessPanel {
+            number: Some("482 913 053".into()),
+            reach: Reach::Ready,
+            ..Default::default()
+        };
+        for status in [
+            OfferStatus::Expired,
+            OfferStatus::LanOnly,
+            OfferStatus::Used(String::new()),
+            OfferStatus::Used("Example".into()),
+            OfferStatus::Exhausted,
+            OfferStatus::GuestJoined,
+            OfferStatus::Withdrawn,
+        ] {
+            panel.status = status;
+            assert!(panel.receipt().is_some_and(|s| !s.is_empty()));
+            assert!(!panel.link_available());
+        }
+        for block in [Block::Guest, Block::Cleaning, Block::Stalled] {
+            panel.blocked = Some(block);
+            assert!(panel.blocker().is_some_and(|s| !s.is_empty()));
+        }
     }
 }

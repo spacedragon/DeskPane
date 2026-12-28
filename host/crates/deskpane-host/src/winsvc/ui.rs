@@ -415,7 +415,7 @@ unsafe fn menu(hwnd: HWND) {
     if let Some(a) = v.snapshot.as_ref().and_then(|s| s.access.as_ref()) {
         if let Some(number) = &a.number {
             item(NUMBER, &format!("{}  {number} · {}", tr::short_number(), tr::copy()), 0);
-            item(CHANGE, tr::number_change(), if a.change == NumberChange::Waiting { MF_GRAYED } else { 0 });
+            item(CHANGE, tr::number_change(), if a.change.blocked() { MF_GRAYED } else { 0 });
         }
         for message in [a.availability().map(String::from), a.receipt(), a.result(), a.blocker().map(String::from)].into_iter().flatten() {
             item(0, &message, MF_GRAYED);

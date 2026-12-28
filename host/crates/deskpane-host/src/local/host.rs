@@ -83,10 +83,13 @@ pub(crate) fn label(name: &str) -> String {
         .collect()
 }
 
-fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
+fn devices_from_state(state: &HostState, pipe: bool, include_browsers: bool) -> Vec<Device> {
     // Only service replies cross a bounded pipe. In-process callers must be
     // able to revoke every saved credential, including legacy TLS identities.
     state.paired_clients.iter()
+        // A legacy tray interprets a restricted device as an outdated
+        // service. Only the new status request understands browser access.
+        .filter(|c| include_browsers || c.kind == deskpane_protocol::code::Kind::App)
         .filter(|c| !pipe || valid_device_id(&c.client_id))
         .take(if pipe { MAX_DEVICES } else { usize::MAX })
         .map(|c| Device {
@@ -114,7 +117,7 @@ fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
 /// listening socket. Missing state returns an empty list without creating an identity.
 pub fn saved_devices(dir: &Path) -> Result<Vec<Device>> {
     let state = HostStore::read_if_present(dir).map_err(io::Error::other)?;
-    Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
+    Ok(state.map(|s| devices_from_state(&s, false, true)).unwrap_or_default())
 }
 
 /// Inspect a second identity without writing a lock or creating files there.
@@ -122,7 +125,7 @@ pub fn saved_devices(dir: &Path) -> Result<Vec<Device>> {
 #[cfg(target_os = "linux")]
 pub fn earlier_devices(dir: &Path) -> Result<Vec<Device>> {
     let state = HostStore::inspect(dir).map_err(io::Error::other)?;
-    Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
+    Ok(state.map(|s| devices_from_state(&s, false, true)).unwrap_or_default())
 }
 
 /// Revokes a paired device directly in `dir` while no foreground Host is
@@ -169,7 +172,6 @@ impl LocalHost {
         }
     }
 
-    /// Cancels every session and shell, then closes the QUIC endpoint.
     /// The service supervisor restarts an exited agent. Close admission under
     /// the state lock and let the normal shutdown path drain the old agent.
     /// A failed withdrawal must never be lost to an automatic restart.
@@ -195,6 +197,7 @@ impl LocalHost {
         true
     }
 
+    /// Cancels every session and shell, then closes the QUIC endpoint.
     pub async fn stop(&mut self) {
         if let Some(gate) = &self.runtime.service_gate {
             let _state = self.runtime.state.lock().await;
@@ -332,7 +335,7 @@ impl LocalHost {
             Request::ChangeNumber {} if *gate.borrow() => {
                 let directory = self.live_quic().and_then(IrohServer::directory).ok_or_else(denied)?;
                 let mut codes = rt.codes();
-                if codes.change == NumberChange::Waiting || codes.number.is_none() {
+                if codes.number_change().blocked() || codes.number.is_none() {
                     return Err(denied());
                 }
                 let reply = directory.change_update();
@@ -340,7 +343,9 @@ impl LocalHost {
                 let rt = rt.clone();
                 tokio::spawn(async move {
                     let result = reply.await;
-                    rt.codes().change = result.into();
+                    let mut codes = rt.codes();
+                    codes.change_at = Some(Instant::now());
+                    codes.change = result.into();
                 });
             }
             Request::Generate {} if *gate.borrow() => {
@@ -443,7 +448,7 @@ impl LocalHost {
                 .map(|c| crate::short_id::display_name(c, &st.temporary));
             let details = access.then(|| AccessPanel::read(
                 &mut rt.codes(), &st, active.as_deref(), elapsed,
-                self.iroh.as_ref().is_none_or(|q| q.directory().is_none()),
+                self.iroh.as_ref().is_some_and(|q| q.relay_off),
                 addresses.lan.is_none() && iroh.as_ref().is_none_or(|q| q.relay_url.is_none()), private,
             ));
             let controller = active.map(|id| {
@@ -454,7 +459,7 @@ impl LocalHost {
                     .map(|c| crate::short_id::display_name(c, if st.temporary.contains(c) { &st.temporary } else { &st.paired_clients }))
                     .unwrap_or_default()
             });
-            let devices = devices_from_state(&st, pipe);
+            let devices = devices_from_state(&st, pipe, !pipe || access);
             (label(&st.host_name), controller, devices, visitor, details)
         };
         let pairing = rt.codes();
@@ -616,6 +621,36 @@ mod tests {
         assert!(host.retire_stalled_agent().await);
         assert!(!*rt.service_gate.as_ref().unwrap().borrow());
         assert!(host.apply(Request::Generate {}).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_trays_never_mistake_browsers_for_incomplete_app_pairings() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let id = deskpane_iroh::device_id(deskpane_iroh::SecretKey::generate().public());
+        host.runtime.state.lock().await.paired_clients.push(crate::config::PairedClient {
+            client_id: id.clone(),
+            client_name: "Example".into(),
+            kind: deskpane_protocol::code::Kind::Browser,
+            auth_token: String::new(),
+            terminal_enabled: false,
+            file_transfer_enabled: false,
+            clipboard_enabled: false,
+            gamepad_enabled: false,
+            gamepad_revision: 0,
+            paired_at_unix: 1,
+        });
+        for req in [Request::Status {}, Request::PanelStatus {}, Request::TrayStatus {}] {
+            let previous = host.apply(req).await.unwrap();
+            assert!(previous.devices.is_empty());
+            assert!(!previous.withholds());
+        }
+        let current = host.apply(Request::AccessStatus {}).await.unwrap();
+        assert_eq!(current.devices.len(), 1);
+        let device = &current.devices[0];
+        assert_eq!(device.id, id);
+        assert_eq!(device.description(), (deskpane_i18n::browser_kind(), "Example"));
+        assert!(!device.terminal && !device.gamepad && !device.file_transfer);
     }
 
     #[tokio::test]
@@ -1131,7 +1166,7 @@ mod tests {
             .collect();
         store.save_state(&state).unwrap();
 
-        let pipe = devices_from_state(&state, true);
+        let pipe = devices_from_state(&state, true, true);
         assert_eq!(pipe.len(), MAX_DEVICES);
         assert_eq!(pipe[0].id, "client-1");
         let local = saved_devices(dir.path()).unwrap();

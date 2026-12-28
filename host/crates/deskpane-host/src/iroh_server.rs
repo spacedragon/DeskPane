@@ -147,6 +147,7 @@ pub struct IrohServer {
     maintenance: tokio::task::JoinHandle<()>,
     runtime: Arc<HostRuntime>,
     directory: Option<crate::directory::Directory>,
+    pub(crate) relay_off: bool,
     configured_port: Option<u16>,
 }
 
@@ -192,7 +193,8 @@ impl IrohServer {
         let secret =
             load_secret(&runtime.store.dir().join("host_iroh.key")).map_err(|e| e.to_string())?;
         let mode = relay_mode(config.relay_url.as_deref())?;
-        let use_relay = !matches!(mode, RelayMode::Disabled) && !deskpane_iroh::loopback_only();
+        let relay_off = matches!(mode, RelayMode::Disabled);
+        let use_relay = !relay_off && !deskpane_iroh::loopback_only();
         #[cfg(test)]
         let use_relay = use_relay || (!matches!(mode, RelayMode::Disabled)
             && deskpane_iroh::loopback_only() && config.directory_url.starts_with("http://127.0.0.1:"));
@@ -315,6 +317,7 @@ impl IrohServer {
             maintenance,
             runtime: owner,
             directory,
+            relay_off,
             configured_port: config.bind_port,
         })
     }

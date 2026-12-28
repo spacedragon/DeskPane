@@ -1,6 +1,6 @@
 //! Render only the Host's current offer. Purpose selects the next one.
 use super::*;
-use deskpane_host::local::{AccessPanel, Block, NumberChange, OfferStatus, Reach, Visitor};
+use deskpane_host::local::{AccessPanel, Block, OfferStatus, Reach, Visitor};
 
 fn actions() -> Div {
     div().flex().items_center().flex_wrap().gap(px(8.0))
@@ -18,8 +18,13 @@ impl LocalHostPanel {
                 parts.push(a.purpose.title().into());
                 parts.push(tr::expires_in(s.seconds / 60, s.seconds % 60));
             }
-            parts.extend(a.blocker().map(String::from).or_else(|| a.result()).or_else(|| a.receipt())
-                .or_else(|| a.availability().map(String::from)));
+            parts.extend(
+                a.blocker()
+                    .map(String::from)
+                    .or_else(|| a.result())
+                    .or_else(|| a.receipt())
+                    .or_else(|| a.availability().map(String::from)),
+            );
         }
         parts.join(" · ")
     }
@@ -88,14 +93,10 @@ impl LocalHostPanel {
         panel: &AccessPanel,
         cx: &mut Context<Self>,
     ) -> Div {
-        let waiting = panel.change == NumberChange::Waiting;
+        let waiting = panel.change.blocked();
         let blocked = panel.blocked.is_some();
         let active = s.seconds > 0;
-        let choice = if panel.reach == Reach::LocalOnly {
-            Use::Legacy
-        } else {
-            self.purpose
-        };
+        let choice = self.purpose;
         let mut view = card(tr::host_code());
         if let Some(number) = &panel.number {
             view = view.child(
@@ -225,21 +226,30 @@ impl LocalHostPanel {
                 )),
             );
         }
+        if panel.reach == Reach::LocalOnly && choice != Use::Legacy {
+            return view.child(
+                self.button("legacy-offer", tr::use_legacy(), cx, |this, cx| {
+                    this.purpose = Use::Legacy;
+                    this.audio = false;
+                    cx.notify();
+                })
+                .ghost()
+                .disabled(blocked),
+            );
+        }
         view = view.child(muted(choice.hint()));
         #[cfg(target_os = "linux")]
         if choice == Use::Temporary && s.system_sharing.is_some() {
             view = view.child(
-                actions()
-                    .child(
-                        Switch::new("guest-audio")
-                            .accessibility_label(tr::visit_audio())
-                            .checked(self.audio)
-                            .on_change(cx.listener(|this, enabled: &bool, _, cx| {
-                                this.audio = *enabled;
-                                cx.notify();
-                            })),
-                    )
-                    .child(muted(tr::visit_audio())),
+                actions().child(
+                    gpui_kit::component::checkbox::Checkbox::new("guest-audio")
+                        .label(tr::visit_audio())
+                        .checked(self.audio)
+                        .on_change(cx.listener(|this, enabled: &bool, _, cx| {
+                            this.audio = *enabled;
+                            cx.notify();
+                        })),
+                ),
             );
         }
         if choice != Use::Temporary && matches!(self.status.owner, HostOwner::Service(_)) {
