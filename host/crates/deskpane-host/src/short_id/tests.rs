@@ -2275,6 +2275,32 @@ async fn control_on_restores_input_for_a_paired_viewer() {
 }
 
 #[tokio::test]
+async fn full_discovery_queue_only_blocks_unverified_paths() {
+    let f = Fixture::new().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let peer = deskpane_iroh::SecretKey::generate().public();
+    let context = || Connection::new(f.addr.id, peer, Bytes([1; 32]));
+    let (_, start) = Client::start(context(), Code::parse(&code).unwrap(), None).unwrap();
+    let request = Request::parse(context(), start).unwrap();
+    let waiters = tokio::sync::Semaphore::new(8);
+    // A successful wait alone cannot authorize a path that changed again.
+    let found = async { Ok((std::net::Ipv4Addr::LOCALHOST, 1).into()) };
+    let attempt = begin_exchange(&f.rt, &request, &waiters, || false, found).await;
+    assert!(matches!(attempt, Err(Reason::Refused)));
+    assert_eq!(f.rt.codes().host.attempts(), Some((0, 0)));
+
+    let _full = waiters.try_acquire_many(8).unwrap();
+    let no_wait = || async { panic!("a full queue must never start a wait") };
+    let attempt = begin_exchange(&f.rt, &request, &waiters, || false, no_wait()).await;
+    assert!(matches!(attempt, Err(Reason::Busy)));
+    assert_eq!(f.rt.codes().host.attempts(), Some((0, 0)));
+
+    let attempt = begin_exchange(&f.rt, &request, &waiters, || true, no_wait()).await;
+    assert!(attempt.is_ok());
+    assert_eq!(f.rt.codes().host.attempts(), Some((1, 0)));
+}
+
+#[tokio::test]
 async fn non_lan_discovery_returns_without_charging() {
     let f = Fixture::new().await;
     let ep = endpoint().await;
