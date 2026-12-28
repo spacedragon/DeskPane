@@ -1129,3 +1129,144 @@ test('paired browser can revoke on the Host even if the browser cannot clear sto
   assert.equal((await savedBrowsers(host)).length, 0);
   assert.equal((await vault(page)).length, 1);
 });
+
+async function busyReload(t) {
+  const { page, host } = await setup(t, { paired: true });
+  await enter(page, await host('code'));
+  await live(page);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  assert.equal(await host('take'), true);
+  // Model an unannounced disconnect just before a background reload.
+  const start = await page.evaluate((key) => {
+    const entries = JSON.parse(sessionStorage.getItem(key));
+    entries[0].reason = null;
+    sessionStorage.setItem(key, JSON.stringify(entries));
+    sessionStorage.wall = Date.now();
+    return +sessionStorage.wall;
+  }, storage);
+  await page.route('**/js/main.js', async (route) => {
+    const response = await route.fetch();
+    const body = `
+      import { retryClock } from './reconnect.js';
+      Date.now = () => +sessionStorage.wall;
+      retryClock.now = () => 0;
+      retryClock.schedule = (fn, ms) => {
+        if (ms > 1000) window.deadline = ms;
+        else window.retry = fn;
+      };
+      window.hide = (hidden) => {
+        Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+      };
+      window.hide(true);
+      window.dials = [];
+      const open = RelayTransport.prototype.open;
+      RelayTransport.prototype.open = function (options) {
+        window.dials.push(options.automatic);
+        return open.call(this, options);
+      };
+    ` + await response.text();
+    await route.fulfill({ response, body });
+  });
+  await page.reload();
+  await page.locator('#session').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.dials), []);
+  await page.evaluate(() => window.hide(false));
+  await page.waitForFunction(() => !!window.retry);
+  const [entry] = await records(page);
+  assert.equal(entry.reason, 'busy');
+  assert.equal(entry.busySince, start);
+  return { page, host, start };
+}
+
+test('a hidden reload at ten seconds cannot return when the holder leaves at thirteen', async (t) => {
+  const { page, host, start } = await busyReload(t);
+  await page.evaluate(() => { sessionStorage.wall = +sessionStorage.wall + 10_000; });
+  await page.reload();
+  await page.locator('#session').waitFor();
+  assert.equal(await page.evaluate(() => window.deadline), 2000);
+  assert.equal((await records(page))[0].busySince, start);
+  await page.evaluate(() => { sessionStorage.wall = +sessionStorage.wall + 3000; });
+  await host('release');
+  await until('holder left', async () => !await host('active'));
+  await page.evaluate(() => window.hide(false));
+  await page.locator('#resume').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.dials), []);
+  assert.equal((await records(page))[0].busySince, null);
+  await page.reload();
+  await page.locator('#resume').waitFor();
+  await page.evaluate(() => window.hide(false));
+  await page.click('#resume');
+  await live(page);
+  assert.deepEqual(await page.evaluate(() => window.dials), [false]);
+});
+
+for (const offset of [-1, 12_000]) {
+  test('a frozen monotonic clock cannot extend recovery when wall time changes by ' + offset, async (t) => {
+    const { page } = await busyReload(t);
+    await page.evaluate((delta) => {
+      sessionStorage.wall = +sessionStorage.wall + delta;
+      window.retry();
+    }, offset);
+    await page.locator('#resume').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.dials), [true]);
+  });
+}
+
+test('a successful recovery allows a new twelve-second window on the next disconnect', async (t) => {
+  const { page, host, start } = await busyReload(t);
+  await host('release');
+  await until('holder left', async () => !await host('active'));
+  await page.evaluate(() => {
+    sessionStorage.wall = +sessionStorage.wall + 10_000;
+    window.retry();
+  });
+  await live(page);
+  assert.equal((await records(page))[0].busySince, null);
+  await page.reload();
+  await page.locator('#session').waitFor();
+  await until('free desktop', async () => !await host('active'));
+  assert.equal(await host('take'), true);
+  await page.evaluate(() => window.hide(false));
+  await page.waitForFunction(() => !!window.retry);
+  assert.equal((await records(page))[0].busySince, start + 10_000);
+  assert.equal(await page.evaluate(() => window.deadline), 12_000);
+});
+
+for (const reason of ['revoked', 'taken_over']) {
+  test('authenticated close before Welcome stops automatic recovery on ' + reason, async (t) => {
+    const { page, host } = await setup(t);
+    await page.evaluate(async () => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      window.dials = [];
+      RelayTransport.prototype.open = async function (options) {
+        window.dials.push(options.automatic);
+        const link = await open.call(this, options);
+        const { listen } = link;
+        link.listen = (on) => {
+          window.cut = () => on.closed(false);
+          return listen(on);
+        };
+        return link;
+      };
+    });
+    if (reason === 'revoked') await pair(page, host);
+    else {
+      await enter(page, await host('code'));
+      await live(page);
+    }
+    await host('fixture', reason);
+    await page.evaluate(() => window.cut());
+    if (reason === 'revoked') {
+      await hostStatus(page, /no longer recognizes/);
+      await page.locator(savedConnect).waitFor();
+    } else {
+      await page.locator('#reason').filter({ hasText: /took over/ }).waitFor();
+      await page.locator('#resume').waitFor();
+    }
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    assert.deepEqual(await page.evaluate(() => window.dials), [false, true]);
+  });
+}

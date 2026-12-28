@@ -31,7 +31,7 @@ or closing a private window can erase pairings. On iPhone, add the page to
 your Home Screen before pairing.
 
 For older Hosts, choose "Create and copy session key" under "Open in a
-browser". Expand "Use an older session key" on the page, paste it and connect.
+browser". Expand "Use a legacy session key" on the page, paste it and connect.
 A session key works once within 5 minutes and stays in memory only.
 Disconnecting, closing or reloading the page ends this kind of session.
 

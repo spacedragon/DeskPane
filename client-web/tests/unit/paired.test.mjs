@@ -60,7 +60,7 @@ test('a single takeover click is never replayed after an uncertain failure', asy
   });
   await assert.rejects(transport.open({ automatic: false }), { code: 'connection_lost' });
   await assert.rejects(transport.open({ automatic: false }), { code: 'connection_lost' });
-  assert.deepEqual(claims, [true, false, false]);
+  assert.deepEqual(claims, [true, false, false, false]);
 });
 
 test('a stale candidate cannot strand a saved relay after both go offline', async () => {
@@ -69,6 +69,7 @@ test('a stale candidate cannot strand a saved relay after both go offline', asyn
   let online = false, looked = false;
   const transport = new PairedTransport(entry, {
     pairs: { async update() {} },
+    ready() {},
     directory: { async lookupHost() {
       if (looked) return;
       looked = true;
@@ -81,10 +82,13 @@ test('a stale candidate cannot strand a saved relay after both go offline', asyn
     } }),
   });
   await assert.rejects(transport.open({ automatic: true }), { code: 'connection_lost' });
-  assert.equal(entry.candidate, null);
+  assert.equal(entry.candidate.relay, 'stale');
   online = true;
   await transport.open({ automatic: true });
-  assert.deepEqual(calls, ['saved', 'stale', 'saved']);
+  transport.connected();
+  await Promise.resolve();
+  assert.equal(entry.candidate, null);
+  assert.deepEqual(calls, ['saved', 'stale', 'stale', 'saved']);
 });
 
 test('connect and unpair share a bounded candidate and can fall back within the cooldown', async (t) => {
@@ -100,7 +104,10 @@ test('connect and unpair share a bounded candidate and can fall back within the 
   };
   await unpairHost(entry, dial);
   const next = structuredClone(entry);
-  await new PairedTransport(next, { make: dial, pairs: { async update() {} } }).open({ automatic: true });
+  const transport = new PairedTransport(next, { make: dial, pairs: { async update() {} }, ready() {} });
+  await transport.open({ automatic: true });
+  transport.connected();
+  await Promise.resolve();
   assert.equal(next.candidate, null);
   t.mock.timers.tick(300000);
   await unpairHost(entry, dial);
@@ -116,3 +123,48 @@ test('a failed lookup reservation does not turn a network loss into a storage re
   });
   await assert.rejects(transport.open({ automatic: true }), lost);
 });
+
+for (const action of ['reconnect', 'take over', 'unpair']) {
+  test(action + ' uses the new relay when both routes failed after a busy reply', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+    const vault = { relay: 'old' };
+    const calls = [];
+    let state = 'busy', lookups = 0;
+    const make = ({ relay }) => {
+      const attempt = async ({ takeOver = false } = {}) => {
+        calls.push([relay, takeOver]);
+        if (relay === 'old' || state === 'offline') throw { kind: 'client', code: 'connection_lost' };
+        if (state === 'busy') throw { kind: 'host', code: 'session_busy', holder: 'guest' };
+        return {};
+      };
+      return { open: attempt, unpair: attempt };
+    };
+    const tab = (takeOver = false) => new PairedTransport(structuredClone(vault), {
+      make, takeOver, ready() {},
+      pairs: { async update(entry, changes) { Object.assign(vault, changes); } },
+      directory: { async lookupHost() { lookups++; return { relay: 'new' }; } },
+    });
+    await assert.rejects(tab().open({ automatic: true }), { holder: 'guest' });
+    state = 'offline';
+    await assert.rejects(tab().open({ automatic: true }), { code: 'connection_lost' });
+    t.mock.timers.tick(30_000);
+    assert.deepEqual(calls.map(([relay]) => relay), ['old', 'new', 'new', 'old']);
+    assert.equal(vault.relay, 'old');
+    assert.equal(vault.candidate.relay, 'new');
+    state = 'online';
+    if (action === 'unpair') {
+      await unpairHost(structuredClone(vault), make);
+    } else {
+      const next = tab(action === 'take over');
+      await next.open({ automatic: action === 'reconnect' });
+      assert.equal(vault.relay, 'old');
+      next.connected();
+      assert.equal(vault.relay, 'new');
+      assert.equal(vault.candidate, null);
+      await next.open({ automatic: true });
+    }
+    assert.equal(calls.at(-1)[0], 'new');
+    assert.equal(calls.filter(([, take]) => take).length, action === 'take over' ? 1 : 0);
+    assert.equal(lookups, 1);
+  });
+}

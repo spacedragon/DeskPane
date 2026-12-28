@@ -1437,6 +1437,15 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
         }
         MessageBody::Hello(hello) => {
+            #[cfg(feature = "browser-tests")]
+            if let Some(conn) = &iroh_conn {
+                for reason in ["revoked", "taken_over"] {
+                    if runtime.drop_browser_frame(reason) {
+                        conn.close(0u32.into(), reason.as_bytes());
+                        return;
+                    }
+                }
+            }
             let independent_session = matches!(
                 hello.session,
                 Some(

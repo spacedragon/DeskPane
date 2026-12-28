@@ -24,11 +24,13 @@ class VisitTransport extends RelayTransport {
   }
 
   connected() {
-    this.visits.update(this.entry, { until: null, reason: null });
+    this.visits.update(this.entry, { until: null, reason: null, busySince: null });
   }
 
-  lost() {
-    this.visits.disconnected(this.entry, this.entry.reason);
+  get busySince() { return this.automatic ? this.entry.busySince : null; }
+
+  lost(busySince) {
+    this.visits.disconnected(this.entry, busySince == null ? this.entry.reason : 'busy', busySince);
   }
 }
 
@@ -249,7 +251,7 @@ export function setupVisits({ viewer, name, show }) {
   };
   $('end-live').onclick = () => { stop(null, true); show('home'); };
   window.addEventListener('pagehide', () => {
-    if (active) visits.disconnected(active, active.reason);
+    if (active) visits.disconnected(active, active.reason, active.busySince);
   });
 
   return {

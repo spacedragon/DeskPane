@@ -556,7 +556,7 @@ impl HostRuntime {
     }
 
     #[cfg(feature = "browser-tests")]
-    fn drop_browser_frame(&self, frame: &str) -> bool {
+    pub(crate) fn drop_browser_frame(&self, frame: &str) -> bool {
         let mut codes = self.codes();
         if codes.drop_exchange == Some(frame) {
             codes.drop_exchange = if frame == "finish" { Some("result") } else { None };
