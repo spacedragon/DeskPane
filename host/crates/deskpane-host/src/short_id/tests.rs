@@ -1790,6 +1790,42 @@ async fn quic_cancelled_takeovers_release_only_after_cleanup() {
 }
 
 #[tokio::test]
+async fn paired_cleanup_blocks_pairing_without_reporting_a_guest() {
+    use crate::local::{LocalHost, Request};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    let owner = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let saved = token(f.exchange(&owner, &code, None, Some(f.pass())).await.1);
+    let (conn, reply) = f.desktop(&owner, &saved, false, false).await;
+    assert!(matches!(reply, MessageBody::Welcome(_)));
+
+    let (release, wait) = tokio::sync::oneshot::channel();
+    f.rt.codes().cleanup = Some(wait);
+    conn.close(0u32.into(), b"");
+    timeout(Duration::from_secs(5), async {
+        while !f.rt.codes().host.cleaning() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!f.rt.codes().host.guest_open());
+        let reply = panel.apply(Request::Generate {}).await.unwrap();
+        assert!(reply.code.is_none());
+        assert_eq!(reply.generation_error(), Some(deskpane_i18n::desktop_cleaning()));
+        assert_eq!(
+            f.rt.try_create_code(Purpose::LongTerm, false).await.err(),
+            reply.generation_error()
+        );
+        release.send(()).unwrap();
+        while f.rt.codes().host.cleaning() {
+            tokio::task::yield_now().await;
+        }
+        assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_some());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn managed_guest_blocks_pipe_and_console() {
     use crate::local::{LocalHost, Request};
     let f = Fixture::configured(None, true).await;
@@ -1823,7 +1859,10 @@ async fn managed_guest_blocks_pipe_and_console() {
         .err()
         .unwrap();
     assert_eq!(reason.to_string(), deskpane_i18n::pair_guest_active());
-    assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
+    assert_eq!(
+        f.rt.try_create_code(Purpose::LongTerm, false).await.err(),
+        reply.generation_error()
+    );
     f.rt.end_session(Some(&deskpane_iroh::device_id(guest.id())))
         .await;
     assert!(matches!(
@@ -2267,7 +2306,10 @@ async fn review_stalled_cleanup_is_visible() {
     tokio::time::sleep(Duration::from_secs(17)).await;
     let status = serde_json::to_value(f.rt.status().await).unwrap();
     assert_eq!(status["desktop_restart_required"], true);
-    assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
+    assert_eq!(
+        f.rt.try_create_code(Purpose::LongTerm, false).await.err(),
+        Some(deskpane_i18n::desktop_cleanup_stalled())
+    );
     release.send(()).unwrap();
     timeout(Duration::from_secs(3), async {
         while f.rt.active_session_client_id.lock().await.is_some() {
