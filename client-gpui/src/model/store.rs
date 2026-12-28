@@ -275,7 +275,9 @@ impl PairingStore {
         record: PairedHostRecord,
         current: &ClientStoreData,
     ) -> std::io::Result<ClientStoreData> {
-        self.save_one(Some(current), Change::Pair { record, attempt: None, request: 0 })
+        let known = current.hosts.iter().filter(|host| host.host_id == record.host_id);
+        let replaces = known.map(Grant::of).collect();
+        self.save_one(Some(current), Change::Pair { record, replaces, attempt: None, request: 0 })
     }
 
     pub fn remove_host(

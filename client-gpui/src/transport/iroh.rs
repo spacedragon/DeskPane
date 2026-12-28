@@ -6,9 +6,10 @@ use std::{
 };
 
 use deskpane_iroh::{
-    ALPN, ALPN_V2, Connection, Endpoint, EndpointAddr, PREFIX, RelayMode, RelayUrl, SecretKey,
+    ALPN, ALPN_V2, Connection, Endpoint, EndpointAddr, EndpointId, PREFIX, RelayMode, RelayUrl, SecretKey,
     device_id, iroh::endpoint::{Builder, presets}, load_secret, mdns, media_transport_config, parse_ticket,
 };
+use tokio::sync::oneshot;
 
 use super::{
     BoxFuture, ConnectedTransport, HostTransport, TlsTcpTransport, TransportError, TransportTarget,
@@ -198,16 +199,17 @@ impl IrohTransport {
                     .map_err(|_| DialError::Silent)?,
             }
         };
-        let guard = EndpointGuard {
+        let mut guard = EndpointGuard {
             endpoint,
             connection: conn.clone(),
             ending: Default::default(),
+            accepted: None,
         };
         if conn.remote_id() != host_id {
             return Err(tr::host_identity_unverified().into());
         }
         if let (Some(directory), Some(relay)) = (&self.directory, relay) {
-            confirm(directory.clone(), conn.clone(), relay);
+            guard.accepted = confirm(directory.clone(), conn.clone(), relay);
         }
         let (send, recv) = conn.open_bi().await.map_err(|_| tr::network_error())?;
         let priority = target
@@ -310,25 +312,50 @@ impl IrohTransport {
 }
 
 /// The Host may answer over another route first. Its relay counts only once
-/// this connection, which the Host's key protects, runs over it as well.
-fn confirm(directory: Arc<Directory>, connection: Connection, relay: RelayUrl) {
+/// this connection, which the Host's key protects, runs over it as well. It is
+/// worth saving once the Host has also accepted the session, which the caller
+/// tells through the returned sender.
+fn confirm(directory: Arc<Directory>, connection: Connection, relay: RelayUrl) -> Option<oneshot::Sender<()>> {
     use deskpane_iroh::iroh::{TransportAddr, endpoint::Path};
     let id = connection.remote_id();
-    if directory.route(id).as_ref() == Some(&relay) {
-        return;
+    if directory.is_accepted(id, &relay) {
+        return None;
     }
     let over = |path: &Path<'_>, relay: &RelayUrl| {
         matches!(path.remote_addr(), TransportAddr::Relay(url) if url == relay)
     };
-    if connection.paths().iter().any(|path| over(&path, &relay)) {
-        return directory.answered(id, relay);
+    let (tx, rx) = oneshot::channel();
+    let confirmed = connection.paths().iter().any(|path| over(&path, &relay));
+    if confirmed {
+        directory.answered(id, relay.clone());
     }
     tokio::spawn(async move {
+        let wanted = relay.clone();
         // Ends with the connection.
-        if connection.paths_stream().wait_any(|path| over(path, &relay)).await.is_some() {
-            directory.answered(id, relay);
-        }
+        let path = async {
+            confirmed || connection.paths_stream().wait_any(|path| over(path, &wanted)).await.is_some()
+        };
+        learn(&directory, id, relay, path, rx).await;
     });
+    Some(tx)
+}
+
+/// Both must happen on one connection, in any order.
+async fn learn(
+    directory: &Directory,
+    id: EndpointId,
+    relay: RelayUrl,
+    path: impl Future<Output = bool>,
+    accepted: oneshot::Receiver<()>,
+) {
+    if !path.await {
+        return;
+    }
+    directory.answered(id, relay.clone());
+    // Without an answer, the Host refused the session or it ended before.
+    if accepted.await.is_ok() {
+        directory.accepted(id, relay);
+    }
 }
 
 fn bind_lan(builder: Builder, addr: &mut EndpointAddr) -> Option<Builder> {
@@ -453,6 +480,16 @@ pub struct EndpointGuard {
     connection: Connection,
     /// Set when the user gives up a visit, not only its connection.
     pub(super) ending: Arc<AtomicBool>,
+    accepted: Option<oneshot::Sender<()>>,
+}
+
+impl EndpointGuard {
+    /// The Host has sent its Welcome on this connection.
+    pub(super) fn accepted(&mut self) {
+        if let Some(accepted) = self.accepted.take() {
+            let _ = accepted.send(());
+        }
+    }
 }
 
 impl Drop for EndpointGuard {
@@ -468,26 +505,6 @@ impl Drop for EndpointGuard {
 
 /// Let QUIC deliver the connection close before releasing the UDP sockets.
 /// Otherwise the Host can keep the session busy until its heartbeat expires.
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The scenarios with a lost network wait for the real end of a dial. This
-    /// is when that is, to the millisecond.
-    #[tokio::test(start_paused = true)]
-    async fn a_dial_without_an_answer_ends_after_12_seconds() {
-        let start = tokio::time::Instant::now();
-        let silent = in_time(DIAL, std::future::pending::<Result<(), DialError>>()).await;
-        assert!(matches!(silent, Err((true, TransportError::Timeout { timeout_secs: 12, .. }))));
-        assert_eq!(start.elapsed(), Duration::from_secs(12));
-        let late = async {
-            tokio::time::sleep(DIAL - Duration::from_millis(1)).await;
-            Ok(())
-        };
-        assert!(in_time(DIAL, late).await.is_ok());
-    }
-}
-
 pub(super) struct SharedEndpoint(pub(super) Endpoint);
 
 impl Drop for SharedEndpoint {
@@ -527,4 +544,67 @@ pub fn discover() -> async_channel::Receiver<DiscoveryUpdate> {
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scenarios with a lost network wait for the real end of a dial. This
+    /// is when that is, to the millisecond.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_without_an_answer_ends_after_12_seconds() {
+        let start = tokio::time::Instant::now();
+        let silent = in_time(DIAL, std::future::pending::<Result<(), DialError>>()).await;
+        assert!(matches!(silent, Err((true, TransportError::Timeout { timeout_secs: 12, .. }))));
+        assert_eq!(start.elapsed(), Duration::from_secs(12));
+        let late = async {
+            tokio::time::sleep(DIAL - Duration::from_millis(1)).await;
+            Ok(())
+        };
+        assert!(in_time(DIAL, late).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_relay_is_saved_after_its_path_and_a_welcome_in_any_order() {
+        let id = SecretKey::generate().public();
+        let relay: RelayUrl = "https://relay.example.org".parse().unwrap();
+        // What happens on the connection, in this order.
+        for (events, routes, saved) in [
+            (["path", "welcome"], 1, 1),
+            (["welcome", "path"], 1, 1),
+            // Refused or ended before the Welcome.
+            (["path", "end"], 1, 0),
+            (["end", ""], 0, 0),
+            (["welcome", "end"], 0, 0),
+        ] {
+            let directory = Directory::new("off");
+            let learned = directory.learned();
+            let ((path, confirmed), (accepted, welcome)) = (oneshot::channel(), oneshot::channel());
+            let (mut path, mut accepted) = (Some(path), Some(accepted));
+            let path_seen = async { confirmed.await.is_ok() };
+            let mut task = Box::pin(learn(&directory, id, relay.clone(), path_seen, welcome));
+            let mut done = false;
+            for event in events {
+                assert!(learned.is_empty(), "{events:?}");
+                match event {
+                    "path" => path.take().unwrap().send(()).unwrap(),
+                    "welcome" => accepted.take().unwrap().send(()).unwrap(),
+                    // The session drops its end with the connection.
+                    _ => drop((path.take(), accepted.take())),
+                }
+                tokio::select! {
+                    biased;
+                    () = &mut task, if !done => done = true,
+                    () = std::future::ready(()) => {}
+                }
+            }
+            assert!(done, "{events:?}");
+            assert_eq!(directory.route(id).iter().count(), routes, "{events:?}");
+            assert_eq!(learned.len(), saved, "{events:?}");
+            // Another connection over the same relay has nothing new to tell.
+            directory.accepted(id, relay.clone());
+            assert_eq!(learned.len(), 1);
+        }
+    }
 }

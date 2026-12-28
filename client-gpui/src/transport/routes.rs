@@ -1,5 +1,5 @@
 //! Only a connection that the pinned key protects may teach us new persistent
-//! routes: after a Welcome, or for a relay as soon as the Host answers over it.
+//! routes, and only after a Welcome. A relay must also carry that connection.
 use std::{io, net::SocketAddr};
 
 use crate::model::{
@@ -55,8 +55,8 @@ impl RouteRefresh {
         Self::merge(record, direct, ticket)
     }
 
-    /// The paired Host has answered over this relay. It is recorded as the
-    /// newest one even if the address contains it already.
+    /// The paired Host has accepted a session over this relay. It is recorded
+    /// as the newest one even if the address contains it already.
     pub fn over_relay(record: &PairedHostRecord, relay: RelayUrl) -> Option<Self> {
         let old = parse_ticket(record.address.strip_prefix(PREFIX)?).ok()?;
         Self::same_host(record, EndpointAddr::new(old.id).with_relay_url(relay))

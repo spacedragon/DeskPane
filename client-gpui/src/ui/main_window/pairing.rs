@@ -391,6 +391,13 @@ impl MainWindowView {
         }
         self.forget_problem(cx);
         self.pairing.submitted = self.form_text(cx);
+        // The Host may have dropped the result since the last look at the list.
+        self.controller.update(cx, |ctrl, cx| ctrl.expire_unfinished(cx));
+        if self.retry_is_over(cx) {
+            self.pairing.retry = None;
+            self.pairing.problem = Some((Field::General, tr::retry_unknown().into()));
+            return cx.notify();
+        }
         let code = Zeroizing::new(self.typed(&self.pairing.code, cx));
         match self.pairing_form(approval, &code, cx) {
             Err((field, text)) => {

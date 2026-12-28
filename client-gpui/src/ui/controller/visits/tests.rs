@@ -603,9 +603,17 @@ fn a_relay_that_any_connection_found_is_saved() {
     app.act(|ctrl, _| {
         assert!(relays(ctrl, &ctrl.store_data.hosts[0]).is_empty());
         let id = ctrl.store_data.hosts[0].cert_fingerprint.parse().unwrap();
+        // An answer alone is not saved, because the Host can still refuse.
         ctrl.codes.directory.answered(id, relay.clone());
     });
     app.app.run_until_parked();
+    app.act(|ctrl, _| {
+        assert!(ctrl.pairings.is_saved());
+        let id = ctrl.store_data.hosts[0].cert_fingerprint.parse().unwrap();
+        ctrl.codes.directory.accepted(id, relay.clone());
+    });
+    app.app.run_until_parked();
+    app.act(|ctrl, _| assert!(!ctrl.pairings.is_saved()));
     drop(held);
     app.until("the saved relay", |ctrl| {
         let saved = ctrl.pairings.store().load().hosts;
@@ -633,7 +641,7 @@ impl SlowDisk {
             ctrl.exit_desktop_session("test", cx);
             ctrl.pairings.disk.hold();
             let id = ctrl.store_data.hosts[0].cert_fingerprint.parse().unwrap();
-            ctrl.codes.directory.answered(id, "https://relay.example.org".parse().unwrap());
+            ctrl.codes.directory.accepted(id, "https://relay.example.org".parse().unwrap());
             ctrl.pairings.store().path().to_owned()
         });
         app.until("the write of the relay", |ctrl| !ctrl.pairings.is_saved());
@@ -1217,7 +1225,7 @@ fn a_repeated_pairing_that_cannot_be_saved_stays_unfinished() {
     let answer = |ctrl: &mut AppController, cx: &mut Context<_>| {
         ctrl.pair_generation += 1;
         ctrl.pairing_in_progress = true;
-        ctrl.retried = Some(entry.attempt);
+        ctrl.retried = Some((entry.attempt, None));
         ctrl.pending_pair_target = Some(PendingPair::new(String::new(), 0));
         let granted = Granted { attempt: entry.attempt, record: paired.clone(), visit: None };
         ctrl.code_finished(ctrl.pair_generation, Ok(granted), None, cx);
