@@ -1,7 +1,19 @@
-// A busy response can precede the first Welcome on a replacement relay.
-// Keep the candidate in this tab for the user's next click. Persist it only
-// when the Host accepts the desktop.
-const candidates = new Map();
+// A signed directory record is only a candidate. Keep it with this
+// pairing in the encrypted vault until Welcome confirms the route.
+function candidate(entry) {
+  const remaining = entry.candidate?.until - Date.now();
+  if (remaining > 0 && remaining <= 300_000) return entry.candidate.relay;
+}
+
+export async function unpairHost(entry, client) {
+  const relay = candidate(entry);
+  if (relay && relay !== entry.relay) {
+    try { return await client({ ...entry, relay }).unpair(); }
+    catch { /* A stale route cannot prevent an attempt on the saved one. */ }
+  }
+  await client(entry).unpair();
+}
+
 const unreachable = new Set(['host_unreachable', 'relay_unreachable', 'host_timeout', 'connection_lost']);
 
 export class PairedTransport {
@@ -23,11 +35,6 @@ export class PairedTransport {
     this.#make = make;
     this.#ready = ready;
     this.#takeOver = takeOver;
-    for (const [id, route] of candidates) {
-      if (route.until <= Date.now()) candidates.delete(id);
-    }
-    const candidate = candidates.get(entry.id);
-    this.#relay = candidate?.until > Date.now() ? candidate.relay : entry.relay;
   }
 
   abort() {
@@ -40,29 +47,46 @@ export class PairedTransport {
     const entry = this.#entry;
     const takeOver = this.#takeOver && !options.automatic;
     this.#takeOver = false;
-    const dial = (claim) => {
-      if (attempt !== this.#attempt) throw { code: 'connection_lost' };
-      this.#transport = this.#make({ ...entry, relay: this.#relay });
+    const dial = (relay, claim) => {
+      if (attempt !== this.#attempt) throw { kind: 'client', code: 'connection_lost' };
+      this.#relay = relay;
+      this.#transport = this.#make({ ...entry, relay });
       return this.#transport.open({ ...options, takeOver: claim });
     };
+    const lost = (error) => attempt === this.#attempt && error.kind === 'client' && unreachable.has(error.code);
+    const remember = async (route) => {
+      entry.candidate = route;
+      try { await this.#pairs.update(entry, { candidate: route }); }
+      catch (error) { if (error.code === 'pair_missing') throw error; }
+    };
+    const alternate = candidate(entry);
+    if (alternate && alternate !== entry.relay) {
+      try { return await dial(alternate, takeOver); }
+      catch (error) {
+        if (!lost(error)) throw error;
+        await remember(null);
+      }
+    }
     try {
-      return await dial(takeOver);
+      return await dial(entry.relay, takeOver && !alternate);
     } catch (error) {
-      if (attempt !== this.#attempt || error.kind !== 'client' || !unreachable.has(error.code)) throw error;
+      if (!lost(error)) throw error;
       let route;
       try {
         route = await this.#directory.lookupHost(entry.host, () => this.#pairs.reserveLookup(entry));
       } catch (lookup) {
-        // Missing directory data cannot invalidate a saved Host. During
-        // recovery, keep trying the existing relay through a network loss.
-        if (lookup.code === 'pair_missing' || lookup.code === 'pair_storage') throw lookup;
+        if (lookup.code === 'pair_missing') throw lookup;
         throw error;
       }
-      if (!route || route.relay === this.#relay || attempt !== this.#attempt) throw error;
-      this.#relay = route.relay;
-      candidates.set(entry.id, { relay: this.#relay, until: Date.now() + 300_000 });
+      if (!route || route.relay === entry.relay || route.relay === alternate || attempt !== this.#attempt) throw error;
+      const pending = { relay: route.relay, until: Date.now() + 300_000 };
+      await remember(pending);
       // Never repeat a takeover request after an ambiguous network failure.
-      return dial(false);
+      try { return await dial(route.relay, false); }
+      catch (failure) {
+        if (lost(failure)) await remember(null);
+        throw failure;
+      }
     }
   }
 
@@ -70,9 +94,9 @@ export class PairedTransport {
     const entry = this.#entry;
     if (entry.relay !== this.#relay) {
       const relay = this.#relay;
-      this.#pairs.update(entry, { relay }).then(() => {
+      this.#pairs.update(entry, { relay, candidate: null }).then(() => {
         entry.relay = relay;
-        candidates.delete(entry.id);
+        entry.candidate = null;
       }, () => this.#ready('pair_storage'));
     }
     this.#ready();

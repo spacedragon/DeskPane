@@ -1,5 +1,5 @@
 import { Directory } from './directory.js';
-import { known, language, t } from './i18n.js';
+import { known, language, sharingNotice, t } from './i18n.js';
 import { setupPaired } from './paired.js';
 import { RelayTransport } from './transport.js';
 import { Visits } from './visits.js';
@@ -110,7 +110,7 @@ export function setupVisits({ viewer, name, show }) {
         : error?.code === 'session_busy' ? 'busy' : 'disconnected';
       visits.disconnected(entry, reason);
       if (error && reason === 'disconnected') {
-        problem = error.message === 'deskpane:sharing_required' ? 'sharing' : error.code;
+        problem = sharingNotice(error.message) ?? error.code;
       }
     }
     render();

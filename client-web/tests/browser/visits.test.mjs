@@ -358,12 +358,15 @@ test('a real occupied desktop stops automatic recovery after twelve seconds and 
   await page.evaluate(async () => {
     const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
     const { open } = RelayTransport.prototype;
+    const { retryClock } = await import(new URL('./reconnect.js', document.querySelector('script[src$="main.js"]').src));
     const resume = new Promise((go) => { window.resumeNetwork = go; });
     window.retries = [];
     RelayTransport.prototype.open = async function (options) {
       if (window.cutNetwork) {
         await resume;
         window.retries.push({ automatic: options.automatic, at: performance.now() });
+        if (window.retries.length === 2) throw { kind: 'client', code: 'connection_lost' };
+        if (window.retries.length === 4) return new Promise(() => {});
       }
       try {
         const link = await open.call(this, options);
@@ -374,7 +377,18 @@ test('a real occupied desktop stops automatic recovery after twelve seconds and 
         };
         return link;
       } catch (error) {
-        if (error.code === 'session_busy') window.firstBusy ??= performance.now();
+        if (error.code === 'session_busy' && !window.firstBusy) {
+          window.firstBusy = performance.now();
+          window.now = window.firstBusy;
+          retryClock.now = () => window.now;
+          retryClock.cancel = (id) => { if (id) window[id] = null; };
+          retryClock.schedule = (fn, ms) => {
+            const id = ms === 12_000 ? 'deadline' : 'retry';
+            if (id === 'deadline') window.due = window.now + ms;
+            window[id] = fn;
+            return id;
+          };
+        }
         throw error;
       }
     };
@@ -385,13 +399,40 @@ test('a real occupied desktop stops automatic recovery after twelve seconds and 
   await until('guest disconnected', async () => !await host('active'));
   assert.equal(await host('take'), true);
   await page.evaluate(() => window.resumeNetwork());
-  await page.waitForFunction(() => window.firstBusy);
+  await page.waitForFunction(() => window.deadline && window.retry);
+  await page.evaluate(async () => {
+    window.hide = (hidden) => {
+      Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('online'));
+    };
+    window.now += 1000;
+    window.retry();
+    await Promise.resolve();
+    await Promise.resolve();
+    window.hide(true);
+    window.now += 6000;
+    window.retry();
+  });
+  assert.equal(await page.evaluate(() => window.retries.length), 2);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: false });
+    window.retry = null;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForFunction(() => !!window.retry);
+  await page.evaluate(() => {
+    window.now += 1000;
+    window.retry();
+  });
+  await page.waitForFunction(() => window.retries.length === 4);
+  await page.evaluate(() => { window.now = window.due; window.deadline(); });
   await page.locator('#reason').filter({ hasText: /Another device/ }).waitFor();
   const { elapsed, attempts } = await page.evaluate(() => ({
-    elapsed: performance.now() - window.firstBusy, attempts: window.retries,
+    elapsed: window.now - window.firstBusy, attempts: window.retries,
   }));
-  assert.ok(elapsed >= 12_000);
-  assert.ok(attempts.length > 1 && attempts.length <= 12);
+  assert.equal(elapsed, 12_000);
+  assert.equal(attempts.length, 4);
   assert.ok(attempts.every((attempt) => attempt.automatic));
   await host('release');
   await until('paired device disconnected', async () => !await host('active'));
@@ -599,9 +640,9 @@ test('a hidden tab resumes after skipping a busy retry and gets a new gap after 
   await page.locator('#cover').waitFor({ state: 'hidden' });
 
   // The next successful Hello is in the background and has no first frame.
-  await page.evaluate(() => { window.hide(true); window.cut(); });
+  await page.evaluate(() => { window.cut(); });
   await until('first background loss', async () => !await host('active'));
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.evaluate(() => { window.dispatchEvent(new Event('online')); window.hide(true); });
   await page.waitForFunction(() => window.welcomes === 3);
   await page.evaluate(() => {
     const now = performance.now.bind(performance);
@@ -681,8 +722,36 @@ test('paired browser holds a desktop lock only while connected and can unpair on
 test('paired browser is disconnected on Host removal and keeps its entry until explicitly removed', async (t) => {
   const { page, host } = await setup(t);
   await pair(page, host);
+  if (direct) {
+    await page.click('#more');
+    await until('playing sound', async () => /Audio received\s+[1-9]\d* B|Sound buffer\s+[1-9]\d* ms/
+      .test(await page.innerText('#stats')));
+    await page.click('#more');
+  }
+  await page.locator('#stage.controlling').waitFor();
+  await page.focus('#stage');
+  await page.keyboard.down('KeyW');
+  await page.mouse.move(330, 300);
+  await page.mouse.down();
+  let events = '';
+  await until('held key and pointer', async () => {
+    events += (await host('inputs')).join();
+    return events.includes('KeyW, pressed: true') && events.includes('Left, pressed: true');
+  });
   assert.equal(await host('revoke-browser'), true);
   await home(page);
+  await until('released both inputs', async () => {
+    events += (await host('inputs')).join();
+    return events.includes('KeyW, pressed: false') && events.includes('Left, pressed: false');
+  });
+  await until('audio stopped', async () => !(await host('sounding')));
+  assert.ok(await page.evaluate(() => {
+    const canvas = document.querySelector('#picture');
+    const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    return pixels.every((value, i) => i % 4 === 3 || !value);
+  }));
+  await page.mouse.up();
+  await page.keyboard.up('KeyW');
   await hostStatus(page, /no longer recognizes/);
   await page.click(savedConnect);
   await hostStatus(page, /no longer recognizes/);
@@ -934,19 +1003,23 @@ test('paired browser refreshes a stale relay through the local directory once pe
     const url = (name) => new URL(name, document.querySelector('script[src$="main.js"]').src);
     const { Pairings } = await import(url('./pairings.js'));
     const { RelayTransport } = await import(url('./transport.js'));
-    const { open } = RelayTransport.prototype;
     const pairs = new Pairings(() => {});
     await pairs.restore();
     await pairs.update(pairs.confirmed[0], { relay: 'https://127.0.0.1:1/' });
     let first = true;
-    RelayTransport.prototype.open = async function (options) {
+    RelayTransport.prototype.open = async function () {
       if (first) {
         first = false;
         throw { kind: 'client', code: 'host_unreachable' };
       }
-      return open.call(this, options);
+      throw { kind: 'host', code: 'session_busy', holder: 'guest' };
     };
   });
+  await page.click(savedConnect);
+  await page.locator('#host-confirm').filter({ hasText: /Take over/ }).waitFor();
+  const [busy] = await vault(page);
+  assert.ok(busy.relay !== original.relay && busy.candidate.relay === original.relay);
+  await page.reload();
   await page.click(savedConnect);
   await live(page);
   await until('new relay saved', async () => (await vault(page))[0].relay === original.relay);
@@ -963,6 +1036,8 @@ test('paired browser refreshes a stale relay through the local directory once pe
   assert.equal(await reserve(), false);
   await page.clock.setFixedTime(new Date(lookupAfter));
   assert.equal((await Promise.all([reserve(), reserve()])).filter(Boolean).length, 1);
+  await page.clock.setFixedTime(new Date(lookupAfter - 86400_000));
+  assert.equal(await reserve(), true);
 });
 
 test('paired browser preserves a working pairing through a failed confirmation write', async (t) => {
@@ -996,6 +1071,7 @@ test('paired browser preserves a working pairing through a failed confirmation w
   await live(page);
   const after = await vault(page);
   assert.ok(after.length === 1 && !after[0].pending && after[0].id === pending.id);
+  await until('replaced browser retired', async () => (await savedBrowsers(host)).length === 1);
 });
 
 test('paired browser can use two Hosts in different tabs with separate identities', async (t) => {
@@ -1017,4 +1093,39 @@ test('paired browser can use two Hosts in different tabs with separate identitie
   await other.locator(savedConnect).nth(1).click();
   await live(other);
   assert.ok(await host('active') && await second('active'));
+});
+
+test('paired browser reports a saved Host even when first access is denied and clears it before notifying', async (t) => {
+  const { page, host } = await setup(t);
+  await page.evaluate(async () => {
+    const url = (name) => new URL(name, document.querySelector('script[src$="main.js"]').src);
+    const { RelayTransport } = await import(url('./transport.js'));
+    const { Client } = await import(url('./wasm/deskpane_web.js'));
+    RelayTransport.prototype.open = async () => {
+      throw { kind: 'host', code: 'unauthorized', message: 'deskpane:system_sharing_required' };
+    };
+    Client.prototype.unpair = () => new Promise(() => { window.notifying = true; });
+  });
+  await enter(page, await host('code', 'long'));
+  await page.locator('#saved-text').filter({ hasText: /remembers .Test Host/ }).waitFor();
+  await hostStatus(page, /Allow sharing/);
+  await page.click('#saved-unpair');
+  await page.click('#host-confirm');
+  await page.waitForFunction(() => window.notifying);
+  assert.equal((await vault(page)).length, 0);
+  await page.reload();
+  await home(page);
+  assert.equal((await vault(page)).length, 0);
+});
+
+test('paired browser can revoke on the Host even if the browser cannot clear storage', async (t) => {
+  const { page, host } = await setup(t);
+  await enter(page, await host('code', 'long'));
+  await live(page);
+  await page.click('#unpair-live');
+  await page.evaluate(() => { IDBObjectStore.prototype.put = () => { throw Error(); }; });
+  await page.click('#host-confirm');
+  await hostStatus(page, /Could not clear/);
+  assert.equal((await savedBrowsers(host)).length, 0);
+  assert.equal((await vault(page)).length, 1);
 });

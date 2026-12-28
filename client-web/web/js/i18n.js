@@ -89,7 +89,11 @@ const TEXT = {
   e_retry_unknown: ['Your last connection cannot be recovered. Enter the short number and code again.', '上次连接已无法恢复，请重新输入短号和码。', '上次連線已無法恢復，請重新輸入短號和碼。'],
   e_retry_code: ['Enter the previous code, or cancel and connect with a new code.', '请输入上次使用的码，或取消后用新码重新连接。', '請輸入上次使用的碼，或取消後用新碼重新連線。'],
   e_storage: ['This tab could not keep your visit. Allow site storage or try another browser.', '此标签页无法保存访问凭据，请允许网站存储或换用其他浏览器。', '此分頁無法儲存存取憑證，請允許網站儲存資料或改用其他瀏覽器。'],
-  e_sharing: ['The Host needs permission to share its desktop. Allow sharing on the Host, then reconnect.', '主机尚未获准共享桌面，请在主机上允许共享后重新连接。', '主機尚未獲准分享桌面，請在主機上允許分享後重新連線。'],
+  e_sharing_denied: [
+    'The system declined desktop sharing. Open remote access on the Host, allow sharing in system settings and reconnect.',
+    '系统拒绝了桌面共享。请在主机打开“本机被控”，在系统设置中允许共享后重连。',
+    '系統拒絕了桌面分享。請在主機開啟「本機受控」，在系統設定中允許分享後重新連線。'],
+  e_sharing: ['The Host needs permission to share its desktop. Allow sharing under remote access on the Host, then reconnect.', '主机尚未获准共享桌面，请在主机“本机被控”中允许共享后重新连接。', '主機尚未獲准分享桌面，請在主機「本機受控」中允許分享後重新連線。'],
   e_unauthorized: ['The Host declined access. Check its remote access settings and reconnect.', '主机未允许访问，请检查主机的本机被控设置后重新连接。', '主機未允許存取，請檢查主機的本機受控設定後重新連線。'],
   e_lock_timeout: ['The previous page is still closing. Wait a moment and reload this tab.', '上一页仍在关闭，请稍后刷新此标签页。', '上一頁仍在關閉，請稍後重新整理此分頁。'],
   e_duplicate: ['This visit is open in another tab. Return to that tab to continue.', '此访问已在其他标签页打开，请返回原标签页继续。', '此存取已在其他分頁開啟，請返回原分頁繼續。'],
@@ -267,3 +271,10 @@ export function label(node, text) {
 }
 
 export const all = TEXT;
+
+export function sharingNotice(reason) {
+  if (['deskpane:system_sharing_required', 'deskpane:sharing_required'].includes(reason)) return 'sharing';
+  if (['deskpane:kde_denied', 'deskpane:system_sharing_failed', 'deskpane:sharing_identity_error'].includes(reason)) {
+    return 'sharing_denied';
+  }
+}

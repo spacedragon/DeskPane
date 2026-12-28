@@ -83,8 +83,13 @@ export class Pairings {
           const live = entries.filter((entry) => !entry.pending || Date.now() - entry.created < TTL);
           const result = change?.(live);
           if ((change && result !== false) || live.length !== entries.length) {
-            await write(db, key, live);
-            this.#channel?.postMessage('changed');
+            try {
+              await write(db, key, live);
+              this.#channel?.postMessage('changed');
+            } catch (e) {
+              // Pruning an expired attempt is optional on a read-only visit.
+              if (change && result !== false) throw e;
+            }
           }
           this.#entries = live;
           return result;
@@ -119,8 +124,9 @@ export class Pairings {
     navigator.storage?.persist?.().catch(() => {});
   }
 
-  confirm(entry, result) {
-    return this.#edit((entries) => {
+  async confirm(entry, result, retire) {
+    let replaced;
+    const saved = await this.#edit((entries) => {
       const index = entries.findIndex((v) => v.id === entry.id && v.pending && !v.superseded);
       if (index < 0) throw error('retry_unknown');
       const confirmed = { ...entries[index], ...result };
@@ -132,6 +138,7 @@ export class Pairings {
         const old = entries[i];
         if (old.host !== entry.host) continue;
         if (!old.pending) {
+          replaced = old;
           confirmed.lookupAfter = old.lookupAfter;
           entries.splice(i, 1);
         }
@@ -140,12 +147,14 @@ export class Pairings {
       entries.unshift(confirmed);
       return confirmed;
     });
+    if (replaced) Promise.resolve().then(() => retire(replaced)).catch(() => {});
+    return saved;
   }
 
   remove(entry) {
     return this.#edit((entries) => {
       const index = entries.findIndex((v) => v.id === entry.id && !!v.pending === !!entry.pending);
-      if (index >= 0) entries.splice(index, 1);
+      return index < 0 ? false : entries.splice(index, 1)[0];
     });
   }
 
@@ -153,7 +162,8 @@ export class Pairings {
     return this.#edit((entries) => {
       const current = entries.find((v) => v.id === entry.id && !v.pending);
       if (!current) throw error('pair_missing');
-      if (current.lookupAfter > Date.now()) return false;
+      const left = current.lookupAfter - Date.now();
+      if (left > 0 && left <= 300_000) return false;
       current.lookupAfter = Date.now() + 300_000;
       return true;
     });

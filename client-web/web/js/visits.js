@@ -1,3 +1,4 @@
+import { unpairHost } from './paired-transport.js';
 // One tab owns each browser identity. Never open its relay endpoint before
 // acquiring the lock, even for a pending retry or an explicit End visit.
 import { GAP_MS } from './reconnect.js';
@@ -161,7 +162,7 @@ export class Visits {
         this.#locks.set(id, release);
         pending = entry;
       }, previous?.purpose);
-      if (paired) return await this.#pairs.confirm(pending, JSON.parse(result));
+      if (paired) return await this.#pairs.confirm(pending, JSON.parse(result), (old) => unpairHost(old, this.#client));
       // Publish name and token together, replacing only this attempt.
       if (!this.#entries.includes(pending)) throw error('retry_unknown');
       const confirmed = { ...pending, ...JSON.parse(result), until: Date.now() + GAP };
