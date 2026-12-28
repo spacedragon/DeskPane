@@ -856,6 +856,14 @@ impl HostRuntime {
         }).await.expect("the saves are stuck");
     }
 
+    /// For tests that look at the result. A write can take longer than
+    /// `finish_saves` waits. The limit here only ends a deadlock.
+    #[cfg(test)]
+    pub(crate) async fn saves_done(&self) {
+        tokio::time::timeout(Duration::from_secs(60), self.drain_saves()).await
+            .expect("the saves are stuck").expect("a save failed");
+    }
+
     /// Acknowledged changes are already durable. Give outstanding session
     /// requests and any failed withdrawals a bounded time to finish. Whatever
     /// is still not saved then is back after the next start.
