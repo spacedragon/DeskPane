@@ -40,7 +40,6 @@ export class Directory {
 
   async lookup(number) {
     if (this.#cache?.number === number) return this.#cache.route;
-    if (!navigator.onLine) throw failure('network_unavailable');
     if (this.#blocked?.until > Date.now()) throw failure(this.#blocked.code);
     const base = document.querySelector('meta[name="directory"]').content;
     let response, body, wait;

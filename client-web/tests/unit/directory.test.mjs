@@ -58,5 +58,9 @@ test('only the documented responses identify a missing number or a rate limit', 
   assert.equal(calls, before + 1);
   Object.defineProperty(navigator, 'onLine', { value: false });
   dir.forget();
+  // A stale offline signal must not suppress a working directory.
+  assert.deepEqual(await lookup(), { host: 'test' });
+  dir.forget();
+  answer = undefined;
   await assert.rejects(lookup, { code: 'network_unavailable' });
 });

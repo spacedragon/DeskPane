@@ -48,7 +48,7 @@ export function setupVisits({ viewer, name, show }) {
         const time = new Date(entry.created).toLocaleTimeString(language());
         return [i + 1, entry.name, time].filter(Boolean).join(' · ');
       });
-      if (field.length !== labels.length || labels.some((text, i) => field.options[i].text !== text)) {
+      if (field.length !== labels.length || labels.some((text, i) => field.options[i].textContent !== text)) {
         field.replaceChildren(...labels.map((text, index) => new Option(text, index)));
       }
       field.selectedIndex = entries.indexOf(current);
@@ -65,12 +65,12 @@ export function setupVisits({ viewer, name, show }) {
       const remaining = Math.max(0, Math.ceil((entry.until - Date.now()) / 1000));
       const time = Math.floor(remaining / 60) + ':' + String(remaining % 60).padStart(2, '0');
       $('reason').textContent = t(entry.reason || 'disconnected', { name: entry.name });
-      $('remaining').textContent = t('remaining', { time });
+      $('remaining').textContent = t(['busy', 'taken_over'].includes(entry.reason) ? 'remaining' : 'reconnect_time', { time });
     }
     $('pending').hidden = !visits.pending || !!retry;
     $('fresh').hidden = !retry;
     $('number').hidden = document.querySelector('label[for="number"]').hidden = !!retry;
-    $('submit').textContent = t(busy ? 'connecting' : retry ? 'recover' : 'connect');
+    $('submit').textContent = t(busy || (retry ? 'recover' : 'connect'));
     $('code-hint').textContent = t(retry ? 'retry_hint' : 'code_hint');
     $('problem').textContent = problem ? t(known('e_' + problem) ? 'e_' + problem : 'e_connection_lost') : '';
     for (const node of document.querySelectorAll('#home button, #home input, #visit-choice, #attempt-choice')) node.disabled = busy;
@@ -79,13 +79,14 @@ export function setupVisits({ viewer, name, show }) {
   function stop(error, end = false) {
     const entry = active;
     active = null;
+    if (end && entry) visits.remove(entry);
     const notified = viewer.leave(end || !entry);
     if (!entry) return;
-    if (end && !notified) return endVisit(entry);
-    if (end || error?.code === 'expired'
+    if (end) return notified ? render() : notifyEnd(entry);
+    if (error?.code === 'expired'
         || ['deskpane:invalid_token', 'deskpane:revoked'].includes(error?.message)) {
       visits.remove(entry);
-      if (!end) problem = error?.code === 'expired' ? 'expired' : 'ended';
+      problem = error?.code === 'expired' ? 'expired' : 'ended';
     } else {
       const reason = error?.message === 'taken_over' ? 'taken_over'
         : error?.code === 'session_busy' ? 'busy' : 'disconnected';
@@ -162,7 +163,7 @@ export function setupVisits({ viewer, name, show }) {
       return;
     }
     $('code').value = problem = '';
-    busy = true;
+    busy = 'connecting';
     render();
     try {
       const route = previous ?? await directory.lookup(number);
@@ -206,21 +207,23 @@ export function setupVisits({ viewer, name, show }) {
     $('code').value = problem = '';
     render();
   };
-  async function endVisit(entry) {
-    visits.disconnected(entry, 'disconnected');
-    busy = true;
+  async function notifyEnd(entry) {
+    busy = 'ending';
     problem = '';
     render();
     try { await client(entry).end_visit(); }
     catch { problem = 'end_offline'; }
     finally {
-      visits.remove(entry);
       busy = false;
       render();
     }
   }
   $('resume').onclick = () => open(selected);
-  $('end').onclick = () => endVisit(selected);
+  $('end').onclick = () => {
+    const entry = selected;
+    visits.remove(entry);
+    notifyEnd(entry);
+  };
   $('end-live').onclick = () => { stop(null, true); show('home'); };
   window.addEventListener('pagehide', () => {
     if (active) visits.disconnected(active, active.reason);

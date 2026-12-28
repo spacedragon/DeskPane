@@ -97,8 +97,9 @@ export class Viewer {
     run.wait = null;
     const now = performance.now();
     if (run.busy && now - run.busy.since >= BUSY_MS) return this.#stopRetry(run, run.busy.error);
-    if (run.tries && now - run.since >= GAP_MS[run.transport.access]) {
-      return this.#stopRetry(run, { kind: 'client', code: run.transport.access === 'guest' ? 'expired' : 'key_spent' });
+    // VisitTransport checks the tab's own deadline, including after a reload.
+    if (run.transport.access === 'legacy' && run.tries && now - run.since >= GAP_MS.legacy) {
+      return this.#stopRetry(run, { kind: 'client', code: 'key_spent' });
     }
     const attempt = run.attempt = { automatic: !!run.transport.automatic || run.tries > 0 };
     let link;
@@ -119,6 +120,8 @@ export class Viewer {
     }
     clearTimeout(run.busy?.timer);
     run.busy = null;
+    // A hidden desktop can receive Welcome without ever displaying a frame.
+    run.tries = 0;
     this.#link = link;
     const desktop = new Desktop(link, {
       picture: this.picture,
@@ -177,7 +180,10 @@ export class Viewer {
     // A hidden page cannot show anything. It continues when it is back.
     run.wait = setTimeout(() => {
       run.wait = null;
-      if (!document.hidden && run === this.#run) this.#attempt(run);
+      if (run !== this.#run) return;
+      if (!document.hidden) return this.#attempt(run);
+      clearTimeout(run.busy?.timer);
+      run.busy = null;
     }, delay);
   }
 
@@ -190,7 +196,7 @@ export class Viewer {
   /** The page or the network is back, so waiting longer makes no sense. */
   #hurry() {
     const run = this.#run;
-    if (!run || run.stopped || this.#desktop || !run.tries || run.busy) return;
+    if (!run || run.stopped || this.#desktop || !run.tries) return;
     run.transport.abort();
     this.#attempt(run);
   }
@@ -263,10 +269,7 @@ export class Viewer {
       this.view.layout();
     }
     this.canvas.classList.add('live');
-    if (this.#run) {
-      this.#run.resuming = true;
-      this.#run.tries = 0;
-    }
+    if (this.#run) this.#run.resuming = true;
     this.#desktop?.shown(frame);
   }
 

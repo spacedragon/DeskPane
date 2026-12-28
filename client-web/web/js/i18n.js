@@ -29,6 +29,8 @@ const TEXT = {
     'When the desktop is free, reconnect within {time}. After that you need a new code.',
     '桌面空闲后，可在 {time} 内重新连接，之后需要新的码。',
     '桌面空閒後，可在 {time} 內重新連線，之後需要新的碼。'],
+  reconnect_time: ['Reconnect within {time}. After that you need a new code.', '可在 {time} 内重新连接，之后需要新的码。', '可在 {time} 內重新連線，之後需要新的碼。'],
+  ending: ['Ending visit…', '正在结束访问…', '正在結束存取…'],
   end_visit: ['End visit', '结束访问', '結束存取'],
   resume: ['Reconnect', '重新连接', '重新連線'],
   e_link: ['This link is incomplete or invalid. Copy it again from the Host.', '网址不完整或有误，请在主机上重新复制。', '網址不完整或有誤，請在主機上重新複製。'],
@@ -59,7 +61,7 @@ const TEXT = {
   e_duplicate: ['This visit is open in another tab. Return to that tab to continue.', '此访问已在其他标签页打开，请返回原标签页继续。', '此存取已在其他分頁開啟，請返回原分頁繼續。'],
   e_expired: ['The reconnect time has passed. Request a new code from the Host.', '重新连接的时间已过，请向主机要一个新的码。', '重新連線的時間已過，請向主機取得新碼。'],
   e_ended: ['The Host no longer allows this visit. Request a new code.', '主机已结束此次访问，请获取新码。', '主機已結束此次存取，請取得新碼。'],
-  e_end_offline: ['This tab forgot the visit. The Host may keep it for five minutes after disconnection. End it there to stop access immediately.', '此标签页已清除访问凭据。主机可能在断开后保留访问 5 分钟，如需立即停止访问，请在主机上结束。', '此分頁已清除存取憑證。主機可能在中斷後保留存取 5 分鐘，如需立即停止存取，請在主機上結束。'],
+  e_end_offline: ['This tab forgot the visit but could not notify the Host. The Host may keep it for five minutes after disconnection. End it there to stop access immediately.', '此标签页已清除访问凭据，但未能通知主机。主机可能在断开后保留访问 5 分钟，如需立即停止访问，请在主机上结束。', '此分頁已清除存取憑證，但未能通知主機。主機可能在中斷後保留存取 5 分鐘，如需立即停止存取，請在主機上結束。'],
 
   key: ['Session key', '临时连接码', '臨時連線碼'],
   key_hint: [
