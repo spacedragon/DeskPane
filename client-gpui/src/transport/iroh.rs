@@ -231,9 +231,12 @@ impl IrohTransport {
             ),
             None => (builder, discover),
         };
-        let endpoint = builder
-            .bind()
+        // Reading the network interfaces blocks for more than a second on some
+        // Windows computers. Other sessions need the network workers meanwhile.
+        let runtime = tokio::runtime::Handle::current();
+        let endpoint = tokio::task::spawn_blocking(move || runtime.block_on(builder.bind()))
             .await
+            .map_err(|_| tr::network_error())?
             .map_err(|_| tr::network_error())?;
         #[cfg(test)]
         if let Some(ip) = test_address() {
