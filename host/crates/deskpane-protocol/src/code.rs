@@ -75,8 +75,8 @@ pub enum Message {
         version: u16,
         #[serde(skip_serializing_if = "Option::is_none")]
         entry: Option<Entry>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        retry: Option<Bytes<32>>,
+        attempt: Bytes<16>,
+        retry: bool,
         ke1: Bytes<96>,
     },
     CodeReply {
@@ -111,13 +111,16 @@ impl<'de> Deserialize<'de> for Shape {
 impl<'de> serde::de::Visitor<'de> for Shape {
     type Value = Self;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("object, string or unsigned integer")
+        f.write_str("object, string, boolean or unsigned integer")
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
         while map.next_entry::<serde::de::IgnoredAny, Shape>()?.is_some() {}
         Ok(self)
     }
     fn visit_str<E: Error>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_bool<E: Error>(self, _: bool) -> Result<Self, E> {
         Ok(self)
     }
     fn visit_u64<E: Error>(self, _: u64) -> Result<Self, E> {

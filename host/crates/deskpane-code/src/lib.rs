@@ -5,7 +5,7 @@ use deskpane_protocol::code::{Bytes, Device, Entry, Kind, Message};
 pub use input::{Code, Number};
 use iroh_base::{EndpointId, SecretKey, Signature};
 use opaque_ke::*;
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,8 +48,14 @@ impl Connection {
             server: Some(self.host.as_bytes()),
         }
     }
-    fn context(&self, purpose: Purpose, number: Option<Number>) -> Zeroizing<Vec<u8>> {
-        let mut context = Zeroizing::new(Vec::with_capacity(160));
+    fn context(
+        &self,
+        purpose: Purpose,
+        number: Option<Number>,
+        attempt: Attempt,
+        retry: bool,
+    ) -> Zeroizing<Vec<u8>> {
+        let mut context = Zeroizing::new(Vec::with_capacity(192));
         let role: &[u8] = match purpose {
             Purpose::Temporary => b"temporary",
             Purpose::LongTerm => b"long-term",
@@ -61,6 +67,8 @@ impl Connection {
             self.client.as_bytes(),
             number.as_ref().map_or("", Number::digits).as_bytes(),
             &self.exporter.0,
+            &attempt,
+            &[u8::from(retry)],
         ] {
             context.extend((field.len() as u16).to_be_bytes());
             context.extend(field);
@@ -76,7 +84,11 @@ fn number(entry: &Option<Entry>) -> Result<Option<Number>, Invalid> {
     }
 }
 
+/// Public record selector. Authentication also requires a matching QUIC key and code.
+pub type Attempt = [u8; 16];
+
 pub struct Client {
+    attempt: Attempt,
     state: ClientLogin<Suite>,
     code: Code,
     connection: Connection,
@@ -90,23 +102,27 @@ impl Client {
         code: Code,
         entry: Option<Entry>,
     ) -> Result<(Self, Message), Invalid> {
-        Self::begin(connection, code, entry, None)
+        let mut attempt = [0; 16];
+        OsRng.fill_bytes(&mut attempt);
+        Self::begin(connection, code, entry, None, attempt)
     }
     pub fn retry(
         connection: Connection,
         code: Code,
         stored: Purpose,
+        attempt: Attempt,
     ) -> Result<(Self, Message), Invalid> {
-        Self::begin(connection, code, None, Some(stored))
+        Self::begin(connection, code, None, Some(stored), attempt)
     }
     fn begin(
         connection: Connection,
         code: Code,
         entry: Option<Entry>,
         expected: Option<Purpose>,
+        attempt: Attempt,
     ) -> Result<(Self, Message), Invalid> {
         let number = number(&entry)?;
-        let retry = expected.map(|_| Bytes(*connection.client.as_bytes()));
+        let retry = expected.is_some();
         let r = ClientLogin::<Suite>::start(&mut OsRng, &code.0).map_err(|_| Invalid)?;
         Ok((
             Self {
@@ -115,10 +131,12 @@ impl Client {
                 code,
                 number,
                 expected,
+                attempt,
             },
             Message::CodeStart {
                 version: 1,
                 entry,
+                attempt: Bytes(attempt),
                 retry,
                 ke1: Bytes(r.message.serialize()[..].try_into().map_err(|_| Invalid)?),
             },
@@ -133,7 +151,12 @@ impl Client {
             if self.expected.is_some_and(|p| p != purpose) {
                 continue;
             }
-            let context = self.connection.context(purpose, self.number);
+            let context = self.connection.context(
+                purpose,
+                self.number,
+                self.attempt,
+                self.expected.is_some(),
+            );
             let params =
                 ClientLoginFinishParameters::new(Some(&context), self.connection.ids(), None);
             if let Ok(mut result) =
@@ -144,6 +167,7 @@ impl Client {
                 result.session_key.zeroize();
                 result.export_key.zeroize();
                 return Ok(Verified {
+                    attempt: self.attempt,
                     retry: self.expected.is_some(),
                     client: self.connection.client,
                     purpose,
@@ -162,6 +186,7 @@ impl Client {
 
 /// Store the chosen identity for this purpose before sending the finish.
 pub struct Verified {
+    attempt: Attempt,
     retry: bool,
     client: EndpointId,
     purpose: Purpose,
@@ -169,6 +194,9 @@ pub struct Verified {
     ke3: Bytes<64>,
 }
 impl Verified {
+    pub fn attempt(&self) -> Attempt {
+        self.attempt
+    }
     pub fn purpose(&self) -> Purpose {
         self.purpose
     }
@@ -198,6 +226,7 @@ impl Verified {
 
 /// Validate the start before selecting a record or charging an attempt.
 pub struct Request {
+    attempt: Attempt,
     connection: Connection,
     number: Option<Number>,
     entry: Option<Entry>,
@@ -209,26 +238,25 @@ impl Request {
         let Message::CodeStart {
             version: 1,
             entry,
+            attempt,
             retry,
             ke1,
         } = start
         else {
             return Err(Invalid);
         };
-        if retry
-            .as_ref()
-            .is_some_and(|id| &id.0 != connection.client.as_bytes())
-        {
-            return Err(Invalid);
-        }
-        let entry = if retry.is_some() { None } else { entry };
+        let entry = if retry { None } else { entry };
         Ok(Self {
             connection,
             number: number(&entry)?,
             entry,
-            retry: retry.is_some(),
+            attempt: attempt.0,
+            retry,
             ke1,
         })
+    }
+    pub fn attempt(&self) -> Attempt {
+        self.attempt
     }
     pub fn entry(&self) -> Option<&Entry> {
         self.entry.as_ref()
@@ -236,12 +264,38 @@ impl Request {
     pub fn retry_key(&self) -> Option<EndpointId> {
         self.retry.then_some(self.connection.client)
     }
-    /// A retry needs its own kept record. None for a fresh attempt runs
-    /// opaque-ke's unknown-user path with the same response format.
+    /// Fresh attempts only. None uses opaque-ke's unknown-user path.
     pub fn answer(self, record: Option<(&Code, Purpose)>) -> Result<(Host, Message), Invalid> {
-        if self.retry && record.is_none() {
+        if self.retry {
             return Err(Invalid);
         }
+        self.respond(record, None)
+    }
+
+    /// Supply only the current, unexpired record with remaining attempts.
+    /// A missing or mismatched selector never falls back to the unused code.
+    pub fn answer_retry(
+        self,
+        kept: Option<&Kept>,
+    ) -> Result<(Host, Message), deskpane_protocol::code::Reason> {
+        use deskpane_protocol::code::Reason;
+        if !self.retry {
+            return Err(Reason::Refused);
+        }
+        let kept = kept
+            .filter(|k| k.matches(&self))
+            .ok_or(Reason::RetryUnknown)?;
+        self.respond(
+            Some((&kept.code, kept.original.purpose)),
+            Some(kept.original.clone()),
+        )
+        .map_err(|_| Reason::Refused)
+    }
+    fn respond(
+        self,
+        record: Option<(&Code, Purpose)>,
+        original: Option<Admission>,
+    ) -> Result<(Host, Message), Invalid> {
         let request = CredentialRequest::deserialize(&self.ke1.0).map_err(|_| Invalid)?;
         let setup = ServerSetup::<Suite>::new(&mut OsRng);
         let ids = self.connection.ids();
@@ -266,7 +320,9 @@ impl Request {
         } else {
             (None, Purpose::Temporary)
         };
-        let context = self.connection.context(purpose, self.number);
+        let context = self
+            .connection
+            .context(purpose, self.number, self.attempt, self.retry);
         let params = ServerLoginParameters {
             context: Some(&context),
             identifiers: ids,
@@ -275,7 +331,8 @@ impl Request {
             .map_err(|_| Invalid)?;
         Ok((
             Host {
-                retry: self.retry,
+                original,
+                attempt: self.attempt,
                 connection: self.connection,
                 state: result.state,
                 context,
@@ -293,7 +350,8 @@ impl Request {
 }
 
 pub struct Host {
-    retry: bool,
+    original: Option<Admission>,
+    attempt: Attempt,
     connection: Connection,
     state: ServerLogin<Suite>,
     context: Zeroizing<Vec<u8>>,
@@ -306,12 +364,44 @@ fn needs_device(purpose: Purpose, kind: Kind, retry: bool) -> bool {
     !retry && purpose == Purpose::LongTerm && kind == Kind::App
 }
 
+/// One active result. Replace this value only after a successful save for
+/// the same device. Dropping the old record clears its code.
+pub struct Kept {
+    original: Admission,
+    code: Code,
+}
+impl Kept {
+    pub fn matches(&self, request: &Request) -> bool {
+        let a = &self.original;
+        request.retry
+            && a.attempt == request.attempt
+            && a.host == request.connection.host
+            && (a.transport == request.connection.client || a.identity == request.connection.client)
+    }
+    pub fn attempt(&self) -> Attempt {
+        self.original.attempt
+    }
+}
+
+#[derive(Clone)]
 pub struct Admission {
+    host: EndpointId,
+    transport: EndpointId,
+    pub attempt: Attempt,
     pub purpose: Purpose,
     pub identity: EndpointId,
     pub kind: Kind,
     pub name: String,
 }
+impl Admission {
+    pub fn keep(self, code: Code) -> Kept {
+        Kept {
+            original: self,
+            code,
+        }
+    }
+}
+
 impl Host {
     pub fn verify(self, finish: Message) -> Result<Admission, Invalid> {
         let Message::CodeFinish {
@@ -334,8 +424,14 @@ impl Host {
             .session_key
             .zeroize();
         let purpose = self.purpose.ok_or(Invalid)?;
-        if device.is_some() != needs_device(purpose, kind, self.retry) {
+        if device.is_some() != needs_device(purpose, kind, self.original.is_some()) {
             return Err(Invalid);
+        }
+        if let Some(original) = self.original {
+            if kind != original.kind {
+                return Err(Invalid);
+            }
+            return Ok(original);
         }
         let identity = if let Some(device) = device {
             let id = EndpointId::from_bytes(&device.key.0).map_err(|_| Invalid)?;
@@ -349,6 +445,9 @@ impl Host {
             self.connection.client
         };
         Ok(Admission {
+            attempt: self.attempt,
+            host: self.connection.host,
+            transport: self.connection.client,
             purpose,
             identity,
             kind,

@@ -355,13 +355,16 @@ characters, measured in UTF-8 bytes. Omit absent optional fields.
 
 | Member | Fields |
 | --- | --- |
-| `code_start` | `version` integer 1, optional `entry`, optional `retry` (32), `ke1` (96) |
+| `code_start` | `version` integer 1, optional `entry`, `attempt` (16), `retry` (Boolean), `ke1` (96) |
 | `code_reply` | `ke2` (320) |
 | `code_finish` | `ke3` (64), `name` (text up to 128), `kind` (`browser` or `app`), optional `device` |
 | `code_result` | `host_id` and `host_name` (text up to 128 each), `token` (text up to 512) |
 | `code_error` | `reason` of `refused`, `busy`, `code_used` or `retry_unknown` |
 
-For a fresh key, `entry` is an object with one member, either `number`
+Draw a fresh key and a cryptographically random 16-byte `attempt` for
+every newly entered code. Set `retry` to false. Refuse an already kept
+identifier or an already admitted client key before KE2. For a fresh key,
+`entry` is an object with one member, either `number`
 (the current nine-digit string with a valid Damm digit) or `pass` (32 random
 bytes from manual location). Only LAN admission allows omission. Check
 admission and charge an attempt before replying. A missing code uses the
@@ -386,11 +389,13 @@ Concatenate the following fields in order, each prefixed by its unsigned
 5. Canonical ASCII number for a number entry, otherwise the empty string
 6. 32 bytes exported from this connection using label
    `EXPORTER-deskpane-code-1` and empty exporter context
+7. The 16 raw bytes of `attempt`
+8. One byte for `retry` (0 for false, 1 for true)
 
 Use this byte string as the OPAQUE context. The client checks KE2 first
 with temporary, then long-term using a copy of its state. Stop before KE3
-if neither matches or the purpose is unsupported. Store the identity for
-the authenticated purpose before sending KE3. A fresh long-term app pairing requires
+if neither matches or the purpose is unsupported. Store the identity, attempt, transport and
+authenticated purpose before sending KE3. A fresh long-term app pairing requires
 `device`, an object with `key` (32-byte Ed25519 public key) and
 `signature` (64-byte Ed25519 signature of the same context by that key).
 Require a key distinct from the fresh transport identity. Verify KE3 and
@@ -400,14 +405,22 @@ authenticated client EndpointId.
 
 ### QUIC retry
 
-A retry supplies the earlier key as `retry`. After a restart a long-term app
-uses the proven persistent device key. The authenticated retry key selects
-the kept result and cannot replace the identity saved by the first attempt. Require equality with the
-authenticated client EndpointId before KE2. Ignore entry and use the empty
-number field, even after a number change. Use only the kept record for
-that key and only the purpose stored by the client. A missing or exhausted
-record returns `retry_unknown` before KE2. Each kept record has five
-attempts independent of the unused code. A successful retry returns the
-original result. Never start a fresh attempt automatically. A user-initiated
-new attempt always uses a fresh key and normal entry checks. Record lookup,
-counters, persistence and atomic claims belong to the Host integration phase.
+Set `retry` to true and reuse the stored `attempt`. Ignore entry and use
+the empty number field, even after a number change. The identifier is
+public. Require a current QUIC record matching **both** the attempt and
+the authenticated key before KE2. Accept the original transport key or
+the persistent device key proven in that long-term app attempt. A restarted
+app uses the latter. Use only the stored purpose and the earlier code.
+
+A missing, superseded, exhausted, wrong-transport or wrong-key record returns
+`retry_unknown` before KE2 without charging any record. Each kept record
+has five attempts independent of the unused code. Never fall back to another
+record for the same device or automatically start a fresh attempt. The
+client removes only the failed attempt's pending entry on `retry_unknown`.
+
+Return the original result for a successful retry. Under the same lock that
+commits a new pairing for a device, replace its previous kept record. An old
+attempt then gets `retry_unknown`. A lost finish or failed save leaves the
+previous record valid. Removal or pairing by approval also invalidates the
+old record. Before returning a token recheck that the result is current.
+Storage, locking, counters and token issuance belong to Host integration.

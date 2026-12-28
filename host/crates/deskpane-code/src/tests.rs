@@ -154,19 +154,26 @@ fn connection_fields() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn retry_and_purpose() {
     for p in [Temporary, LongTerm] {
-        let (client, mut start) = Client::retry(conn(), code(), Temporary).unwrap();
+        let (h, v) = exchange(p);
+        let kept = h.verify(finish(v)).unwrap().keep(code());
+        let (client, mut start) = Client::retry(conn(), code(), Temporary, kept.attempt()).unwrap();
         if let Message::CodeStart { entry: e, .. } = &mut start {
             *e = entry()
         }
         let r = Request::parse(conn(), wire(start)).unwrap();
         assert!(r.entry().is_none() && r.retry_key() == Some(conn().client));
-        let (_, reply) = r.answer(Some((&code(), p))).unwrap();
+        let (_, reply) = r.answer_retry(Some(&kept)).ok().unwrap();
         assert_eq!(client.check(reply).is_ok(), p == Temporary);
     }
-    let (_, start) = Client::retry(conn(), code(), LongTerm).unwrap();
+    let (h, v) = exchange(LongTerm);
+    let kept = h.verify(finish(v)).unwrap().keep(code());
+    let (_, start) = Client::retry(conn(), code(), LongTerm, kept.attempt()).unwrap();
     let mut c = conn();
     c.client = key(6).public();
-    assert!(Request::parse(c, start).is_err());
+    assert!(matches!(
+        Request::parse(c, start).unwrap().answer_retry(Some(&kept)),
+        Err(Reason::RetryUnknown)
+    ));
     wire(Message::CodeError {
         reason: Reason::RetryUnknown,
     });
@@ -186,13 +193,14 @@ fn device_proof() {
             4 => num = Number::canonical("100000006").unwrap(),
             _ => (),
         }
+        let attempt = v.attempt();
         let mut m = finish(v);
         if let Message::CodeFinish { device, .. } = &mut m {
             *device = Some(Device {
                 key: Bytes(*key(4).public().as_bytes()),
                 signature: Bytes(
                     key(if field == 5 { 5 } else { 4 })
-                        .sign(&c.context(p, Some(num)))
+                        .sign(&c.context(p, Some(num), attempt, false))
                         .to_bytes(),
                 ),
             })
@@ -268,7 +276,7 @@ fn identifiers_and_domain() {
     assert!(c.ids().server == Some(c.host.as_bytes().as_slice()));
     assert!(c.ids().client == Some(c.client.as_bytes().as_slice()));
     assert!(c
-        .context(Temporary, None)
+        .context(Temporary, None, [0; 16], false)
         .starts_with(b"\0\x0fdeskpane/code/1"));
 }
 
@@ -297,21 +305,21 @@ fn app_requires_persistent_identity() {
     }
     assert!(h.verify(wire(stripped)).is_err());
 
-    let saved = {
+    let kept = {
         let (h, v) = exchange(LongTerm);
-        h.verify(finish(v)).unwrap().identity
+        h.verify(finish(v)).unwrap().keep(code())
     };
     // A restarted app has only its durable device key. Use a new exporter.
     let reconnect = || Connection::new(key(1).public(), key(4).public(), Bytes([9; 32]));
-    let (client, start) = Client::retry(reconnect(), code(), LongTerm).unwrap();
+    let (client, start) = Client::retry(reconnect(), code(), LongTerm, kept.attempt()).unwrap();
     let r = Request::parse(reconnect(), wire(start)).unwrap();
-    assert!(r.retry_key() == Some(saved));
-    let (h, reply) = r.answer(Some((&code(), LongTerm))).unwrap();
+    assert!(r.retry_key() == Some(key(4).public()));
+    let (h, reply) = r.answer_retry(Some(&kept)).ok().unwrap();
     let v = client.check(wire(reply)).unwrap();
     let a = h
         .verify(wire(v.finish("App".into(), Kind::App, None).unwrap()))
         .unwrap();
-    assert!(a.identity == saved);
+    assert!(a.identity == key(4).public());
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -323,19 +331,27 @@ fn object_frames_omit_absent_fields() {
         Message::decode(&frame)
     }
     let ke1 = "A".repeat(128);
+    let id = "A".repeat(22);
     let ke3 = "A".repeat(86);
     let key = "A".repeat(43);
     assert!(decode(&format!(
-        r#"{{"code_start":{{"version":1,"ke1":"{ke1}"}}}}"#
+        r#"{{"code_start":{{"version":1,"attempt":"{id}","retry":false,"ke1":"{ke1}"}}}}"#
     ))
     .is_ok());
     assert!(decode(&format!(
         r#"{{"code_finish":{{"ke3":"{ke3}","name":"[null]","kind":"app"}}}}"#
     ))
     .is_ok());
-    for field in ["entry", "retry"] {
+    for fields in [
+        format!(r#""attempt":"{id}","retry":false,"entry":null"#),
+        format!(r#""attempt":"{id}","retry":null"#),
+        format!(r#""attempt":"{id}","retry":"{key}""#),
+        format!(r#""attempt":"{id}""#),
+        r#""retry":false"#.into(),
+        r#""attempt":"AA","retry":false"#.into(),
+    ] {
         assert!(decode(&format!(
-            r#"{{"code_start":{{"version":1,"ke1":"{ke1}","{field}":null}}}}"#
+            r#"{{"code_start":{{"version":1,"ke1":"{ke1}",{fields}}}}}"#
         ))
         .is_err());
     }
@@ -346,4 +362,67 @@ fn object_frames_omit_absent_fields() {
     assert!(decode(&format!(r#"{{"code_finish":{{"ke3":"{ke3}","name":"App","kind":"app","device":["{key}","{ke3}"]}}}}"#)).is_err());
     assert!(decode(r#"{"code_error":["busy"]}"#).is_err());
     assert!(decode(r#"{"code_result":["id","host","token"]}"#).is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn same_device_distinct_attempts() {
+    let (h, v) = exchange(LongTerm);
+    let first = v.attempt();
+    let mut kept = h.verify(finish(v)).unwrap().keep(code());
+    let fresh = || Connection::new(key(1).public(), key(7).public(), Bytes([8; 32]));
+    let (client, start) = Client::start(fresh(), code(), entry()).unwrap();
+    let r = Request::parse(fresh(), wire(start)).unwrap();
+    let second = r.attempt();
+    assert_ne!(first, second);
+    let (host, reply) = r.answer(Some((&code(), LongTerm))).unwrap();
+    let v = client.check(reply).unwrap();
+    assert_eq!(v.attempt(), second);
+    let retry = |id| {
+        let device = || Connection::new(key(1).public(), key(4).public(), Bytes([9; 32]));
+        let (_, m) = Client::retry(device(), code(), LongTerm, id).unwrap();
+        Request::parse(device(), wire(m)).unwrap()
+    };
+    // A lost second finish leaves the first record live.
+    assert!(matches!(
+        retry(second).answer_retry(Some(&kept)),
+        Err(Reason::RetryUnknown)
+    ));
+    assert!(retry(first).answer_retry(Some(&kept)).is_ok());
+    assert!(retry(first).answer(Some((&code(), LongTerm))).is_err());
+    // Replace the record only after successful pairing for the same device.
+    kept = host.verify(finish(v)).unwrap().keep(code());
+    assert!(matches!(
+        retry(first).answer_retry(Some(&kept)),
+        Err(Reason::RetryUnknown)
+    ));
+    assert!(retry(second).answer_retry(Some(&kept)).is_ok());
+    assert!(matches!(
+        retry(second).answer_retry(None),
+        Err(Reason::RetryUnknown)
+    ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn attempt_binding() {
+    let (client, mut start) = begin();
+    if let Message::CodeStart { attempt, .. } = &mut start {
+        attempt.0[0] ^= 1
+    }
+    let (_, reply) = Request::parse(conn(), start)
+        .unwrap()
+        .answer(Some((&code(), Temporary)))
+        .unwrap();
+    assert!(client.check(reply).is_err());
+
+    let (client, mut start) = Client::retry(conn(), code(), Temporary, [7; 16]).unwrap();
+    if let Message::CodeStart { retry, .. } = &mut start {
+        *retry = false
+    }
+    let (_, reply) = Request::parse(conn(), start)
+        .unwrap()
+        .answer(Some((&code(), Temporary)))
+        .unwrap();
+    assert!(client.check(reply).is_err());
 }
