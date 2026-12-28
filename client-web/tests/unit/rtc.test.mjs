@@ -403,3 +403,63 @@ test('duplicate answers, late answers, and event-loop stalls past deadline remai
   await delayedGrace.advanceTo(7500);
   assert.deepEqual(delayedGrace.failures, [{ at: 7500, reason: 'timeout' }]);
 });
+
+test('answer arriving before 5500ms reserves bounded window before setRemoteDescription awaits', async (t) => {
+  // Reproduces synth07 timing: answer arrives at start+5156ms (344ms before 5500ms),
+  // setRemoteDescription spans 385ms (18ms scheduling + 367ms await, finishing at +5541ms).
+  // Old 5500ms timer must not fire mid-await; trickle proceeds and late ready succeeds.
+  const cross = await negotiation(t, { internet: true, answerApplyDelay: 385 });
+  await cross.started;
+  cross.emitLocal('candidate:1 1 udp 100 8.8.8.8 4000 typ srflx raddr 0.0.0.0 rport 0');
+  await cross.advanceTo(5156);
+  const applying = cross.lan.answer(
+    'a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n'
+    + 'a=candidate:3 1 udp 100 2606:4700:4700::1111 4001 typ host\r\n',
+  );
+  // Duplicate answer while the first setRemoteDescription is awaiting across 5500ms.
+  await cross.advanceTo(5300);
+  await cross.lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  assert.equal(cross.remoteDescCalls(), 1);
+  // Crossing 5500ms mid-await must not fail.
+  await cross.advanceTo(5500);
+  assert.deepEqual(cross.failures, []);
+  await cross.advanceTo(5541);
+  await applying;
+  await cross.advanceTo(5791);
+  assert.equal(cross.submitted.length, 1);
+  assert.equal(cross.submitted[0].at, 5791);
+  assert.equal(cross.added.length, 1);
+  await cross.advanceTo(6800);
+  cross.ready();
+  assert.equal(cross.lan.active, true);
+  assert.deepEqual(cross.failures, []);
+
+  // If setRemoteDescription hangs past the 7500ms cap, fallback fires at 7500ms
+  // and later resolution cannot revive the closed peer or trickle candidates.
+  const hung = await negotiation(t, { internet: true, answerApplyDelay: 4000 });
+  await hung.started;
+  hung.emitLocal('candidate:1 1 udp 100 8.8.8.8 4000 typ srflx raddr 0.0.0.0 rport 0');
+  await hung.advanceTo(5156);
+  const hungApply = hung.lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  await hung.advanceTo(7499);
+  assert.deepEqual(hung.failures, []);
+  await hung.advanceTo(7500);
+  assert.deepEqual(hung.failures, [{ at: 7500, reason: 'timeout' }]);
+  await hung.advanceTo(9500);
+  await hungApply;
+  hung.ready();
+  assert.equal(hung.lan.active, false);
+  assert.equal(hung.submitted.length, 0);
+  assert.equal(hung.failures.length, 1);
+
+  // Local LAN (3500ms) never extends even when answer arrives before 3500ms.
+  const lanLate = await negotiation(t, { internet: false, answerApplyDelay: 400 });
+  await lanLate.started;
+  await lanLate.advanceTo(3200);
+  const lanApply = lanLate.lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  await lanLate.advanceTo(3500);
+  assert.deepEqual(lanLate.failures, [{ at: 3500, reason: 'timeout' }]);
+  await lanLate.advanceTo(3700);
+  await lanApply;
+  assert.equal(lanLate.lan.active, false);
+});

@@ -152,6 +152,11 @@ export class LanPath {
     if (this.#closed || this.#answered || !this.#pc) return;
     if (this.#expired()) return this.#fail('timeout');
     this.#answered = true;
+    if (this.#internet) {
+      // Reserve the bounded public checking window before awaiting SDP apply
+      // so a slow setRemoteDescription cannot trip the initial 5500ms timer.
+      this.#ensureWindow(LAN_GRACE + PUBLIC_CHECK_WINDOW);
+    }
     try {
       // Start with private Host addresses. Defer public host and reflexive
       // addresses in both directions until the LAN has had a head start.
