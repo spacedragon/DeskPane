@@ -334,13 +334,12 @@ jobs:
           npx playwright install chrome
           WEB_BROWSER=chrome npm run browser
 
-      - name: Links, code exchange and pairing (Firefox and WebKit)
+      - name: Visit and recovery tests (Firefox and WebKit)
         working-directory: client-web/tests
         run: |
           npx playwright install --with-deps firefox webkit
           for engine in firefox webkit; do
-            WEB_BROWSER="$engine" node --test --test-timeout=60000 \
-              --test-name-pattern='empty cache|check digits|retry after a lost result|paired browser|new code from' browser/visits.test.mjs
+            WEB_BROWSER="$engine" node --test --test-timeout=90000 browser/visits.test.mjs
           done
 
   windows:

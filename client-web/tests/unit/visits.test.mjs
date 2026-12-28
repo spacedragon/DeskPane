@@ -8,6 +8,11 @@ const route = { host: 'test', relay: 'test' };
 function setup(t, end = () => {}) {
   t.mock.timers.enable({ apis: ['Date'], now: 1 });
   const store = new Map();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem(key) { return this[key] ?? null; },
+    setItem(key, value) { this[key] = value; },
+    removeItem(key) { delete this[key]; },
+  } });
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
     getItem: (key) => store.get(key),
     setItem: (key, value) => store.set(key, value),
@@ -106,4 +111,44 @@ test('only a saved replacement retires a previous guest and notification failure
   assert.deepEqual(ended, [first.id]);
   assert.ok(visits.pending === pending);
   assert.deepEqual(visits.available.map((v) => v.id), [next.id, other.id]);
+});
+
+test('only random IDs and recovery state are shared, and stale metadata is pruned', async (t) => {
+  const visits = setup(t);
+  const entry = await visits.admit(route, '', 'success');
+  const name = 'deskpane.recovery.v1.' + entry.visit;
+  const read = () => JSON.parse(localStorage.getItem(name));
+  assert.match(entry.visit, /^[a-f0-9-]{36}$/);
+  const first = read().round;
+  visits.update(entry, { until: null, reason: null, busySince: null });
+  assert.notEqual(read().round, first);
+  visits.disconnected(entry, 'busy', Date.now());
+  assert.deepEqual(read(), { round: entry.round, busySince: 1, stopped: false, expires: entry.until });
+  assert.equal(visits.automatic, entry);
+  visits.disconnected(entry, 'busy');
+  assert.equal(read().stopped, true);
+  assert.equal(visits.automatic, null);
+  visits.remove(entry);
+  assert.equal(read(), null);
+  localStorage.setItem(name, JSON.stringify({ expires: 0 }));
+  localStorage.setItem('unrelated', 'keep');
+  await visits.restore();
+  assert.equal(read(), null);
+  assert.equal(localStorage.getItem('unrelated'), 'keep');
+});
+
+test('missing, unreadable and mismatched recovery records require a manual click', async (t) => {
+  const visits = setup(t);
+  for (const invalid of ['missing', 'broken', 'stale']) {
+    const entry = await visits.admit(route, '', 'success');
+    const key = 'deskpane.recovery.v1.' + entry.visit;
+    const state = JSON.parse(localStorage.getItem(key));
+    if (invalid === 'missing') localStorage.removeItem(key);
+    if (invalid === 'broken') localStorage.setItem(key, '{');
+    if (invalid === 'stale') localStorage.setItem(key, JSON.stringify({ ...state, round: 'old' }));
+    await visits.restore();
+    assert.equal(visits.automatic, null);
+    assert.ok(visits.confirmed);
+    visits.remove(visits.confirmed);
+  }
 });
