@@ -1598,3 +1598,107 @@ async fn browser_scope_and_host_diagnostics() {
         assert!(!text.contains(&secret));
     }
 }
+
+#[tokio::test]
+async fn console_ends_only_named_guest() {
+    let f = Fixture::new().await;
+    let first = endpoint().await;
+    let second = endpoint().await;
+    for guest in [&first, &second] {
+        let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+        let _visitor = token(f.exchange(guest, &code, None, Some(f.pass())).await.1);
+    }
+    let one = deskpane_iroh::device_id(first.id());
+    let two = deskpane_iroh::device_id(second.id());
+    let command = format!("guest-end {}", serde_json::to_string(&one).unwrap());
+    f.rt.end_session(Some(&crate::cli::revoke_id(&command).unwrap()))
+        .await;
+    assert!(f.rt.codes().host.guest(*first.id().as_bytes()).is_none());
+    assert!(f.rt.codes().host.guest(*second.id().as_bytes()).is_some());
+    let command = format!("guest-end {two}");
+    f.rt.end_session(Some(&crate::cli::revoke_id(&command).unwrap()))
+        .await;
+    assert!(f.rt.state.lock().await.temporary.is_empty());
+}
+
+#[tokio::test]
+async fn quic_racing_devices_and_guest_reconnect() {
+    timeout(Duration::from_secs(25), async {
+        let f = Fixture::new().await;
+        let a = endpoint().await;
+        let b = endpoint().await;
+        let g = endpoint().await;
+        let grant = async |ep: &Endpoint, purpose| {
+            let code = f.rt.create_code(purpose, false).await.unwrap();
+            token(f.exchange(ep, &code, None, Some(f.pass())).await.1)
+        };
+        let ta = grant(&a, Purpose::LongTerm).await;
+        let tb = grant(&b, Purpose::LongTerm).await;
+        let tg = grant(&g, Purpose::Temporary).await;
+        let wait_idle = async || {
+            while f.rt.active_session_client_id.lock().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (visit, response) = f.desktop(&g, &tg, false, false).await;
+        assert!(matches!(response, MessageBody::Welcome(_)));
+        let (release, wait) = tokio::sync::oneshot::channel();
+        f.rt.codes().cleanup = Some(wait);
+        let competing = async {
+            while f.rt.codes().reservation.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(matches!(
+                f.desktop(&g, &tg, false, false).await.1,
+                MessageBody::Error(_)
+            ));
+            release.send(()).unwrap();
+        };
+        let ((ca, ra), (cb, rb), ()) = tokio::join!(
+            f.desktop(&a, &ta, true, false),
+            f.desktop(&b, &tb, true, false),
+            competing
+        );
+        let (holder, other, credential) = match (ra, rb) {
+            (MessageBody::Welcome(_), MessageBody::Error(_)) => (ca, &b, &tb),
+            (MessageBody::Error(_), MessageBody::Welcome(_)) => (cb, &a, &ta),
+            _ => panic!("expected a single owner"),
+        };
+        drop(visit);
+        for _ in 0..3 {
+            assert!(matches!(
+                f.desktop(&g, &tg, false, false).await.1,
+                MessageBody::Error(_)
+            ));
+        }
+        assert!(matches!(
+            f.desktop(other, credential, true, false).await.1,
+            MessageBody::Error(_)
+        ));
+        holder.close(0u32.into(), b"");
+        wait_idle().await;
+        let (visit, response) = f.desktop(&g, &tg, false, false).await;
+        assert!(matches!(response, MessageBody::Welcome(_)));
+        assert!(matches!(
+            f.desktop(other, credential, true, true).await.1,
+            MessageBody::Error(_)
+        ));
+        visit.close(0u32.into(), b"");
+        wait_idle().await;
+        let (opened, response) = f.desktop(other, credential, true, false).await;
+        assert!(matches!(response, MessageBody::Welcome(_)));
+        opened.close(0u32.into(), b"");
+        wait_idle().await;
+        let ((_guest, r1), (_owner, r2)) = tokio::join!(
+            f.desktop(&g, &tg, false, false),
+            f.desktop(&a, &ta, false, false)
+        );
+        assert!(matches!(
+            (r1, r2),
+            (MessageBody::Error(_), MessageBody::Welcome(_))
+                | (MessageBody::Welcome(_), MessageBody::Error(_))
+        ));
+    })
+    .await
+    .unwrap();
+}

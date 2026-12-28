@@ -140,7 +140,7 @@ fn default_command() -> Commands {
     Cli::parse_from(["deskpane-host", "serve"]).command.unwrap()
 }
 
-fn revoke_id(line: &str) -> Option<String> {
+pub(crate) fn revoke_id(line: &str) -> Option<String> {
     let line = line.trim();
     let id = line.strip_prefix("revoke").or_else(|| line.strip_prefix("guest-end"))?.trim_start();
     if id.starts_with('"') {
