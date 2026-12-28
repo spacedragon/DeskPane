@@ -32,6 +32,8 @@ pub(crate) struct PairingCodes {
     #[cfg(test)]
     pub tracked: usize,
     #[cfg(test)]
+    pub before_input: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
     pub cleanup: Option<oneshot::Receiver<()>>,
     pub reservation: Option<deskpane_host_core::Id>,
     pub live: Option<(

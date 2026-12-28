@@ -2204,16 +2204,19 @@ async fn handle_control_session<S>(
         active_video: Option<ActiveVideoStream>,
         active_audio: Option<ActiveAudioStream>,
     }
+    impl SessionSlotGuard {
+        fn begin_cleanup(&self) {
+            let mut codes = self.runtime.codes();
+            codes.cleanup_started.get_or_insert_with(Instant::now);
+            if let Some(id) = self.lease {
+                codes.host.disconnected(crate::directory::now(), id);
+            }
+        }
+    }
     impl Drop for SessionSlotGuard {
         fn drop(&mut self) {
             let lease = self.lease;
-            {
-                let mut codes = self.runtime.codes();
-                codes.cleanup_started.get_or_insert_with(Instant::now);
-                if let Some(id) = lease {
-                    codes.host.disconnected(crate::directory::now(), id);
-                }
-            }
+            self.begin_cleanup();
             if let Some(video) = self.active_video.take() {
                 video.stop();
             }
@@ -3420,6 +3423,11 @@ async fn handle_control_session<S>(
                                                 slot_guard.release_input();
                                                 continue;
                                             };
+                                        #[cfg(test)]
+                                        {
+                                            let before = runtime.codes().before_input.take();
+                                            if let Some(before) = before { before(); }
+                                        }
                                         if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id)) { continue; }
                                         if host_scene { detector.input(&ev.event); }
                                         slot_guard.held.apply_event(
@@ -4275,6 +4283,9 @@ async fn handle_control_session<S>(
         }
     }
 
+    // EOF and heartbeat expiry take this path. Stopping the producer can
+    // block synchronously, so start both clocks before touching the driver.
+    slot_guard.begin_cleanup();
     if let Some(video) = slot_guard.active_video.take() {
         video.stop();
     }

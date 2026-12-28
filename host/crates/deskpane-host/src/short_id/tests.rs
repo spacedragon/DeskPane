@@ -184,6 +184,36 @@ fn token(msg: Message) -> String {
     token.0.clone()
 }
 #[tokio::test]
+async fn guest_end_during_directory_wait() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let visit = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+    let (_conn, reply) = f.desktop(&ep, &visit, false, false).await;
+    assert!(matches!(reply, MessageBody::Welcome(_)));
+    let (release, wait) = tokio::sync::oneshot::channel::<String>();
+    let mut pending: Option<crate::directory::ChangeReply> =
+        Some(Box::pin(async { wait.await.unwrap() }));
+    let input = format!("guest-end {}\n", deskpane_iroh::device_id(ep.id()));
+    let mut lines = BufReader::new(input.as_bytes()).lines();
+    let line = timeout(
+        Duration::from_secs(1),
+        crate::cli::next_command(&mut lines, true, &mut pending),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    f.rt.end_session(Some(&crate::cli::revoke_id(&line).unwrap()))
+        .await;
+    assert!(f.rt.state.lock().await.temporary.is_empty());
+    assert!(pending.is_some());
+    release.send("Number unchanged.".into()).unwrap();
+    assert_eq!(pending.unwrap().await, "Number unchanged.");
+}
+
+#[tokio::test]
 async fn cancel_legacy_window_preserves_guest_reconnect() {
     let f = Fixture::new().await;
     let ep = endpoint().await;
@@ -759,14 +789,15 @@ use deskpane_protocol::{
 };
 
 #[derive(Default)]
-struct Picture(Arc<std::sync::Mutex<Option<Exit>>>);
+struct Picture(Arc<std::sync::Mutex<Option<Exit>>>, StopHook);
+type StopHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 struct Exit(std::sync::mpsc::Receiver<()>);
 impl Drop for Exit {
     fn drop(&mut self) {
         tokio::task::block_in_place(|| self.0.recv_timeout(Duration::from_secs(3))).unwrap();
     }
 }
-struct Capture(VideoSink, Arc<std::sync::Mutex<Option<Exit>>>);
+struct Capture(VideoSink, Arc<std::sync::Mutex<Option<Exit>>>, StopHook);
 impl VideoStreamProducerHandle for Capture {
     fn sender_lifetime(&self) -> Option<Box<dyn Send>> {
         self.1.lock().unwrap().take().map(|l| Box::new(l) as _)
@@ -774,7 +805,11 @@ impl VideoStreamProducerHandle for Capture {
     fn request_idr(&self) {
         self.frame();
     }
-    fn stop(&self) {}
+    fn stop(&self) {
+        if let Some(stop) = self.2.lock().unwrap().take() {
+            stop();
+        }
+    }
 }
 impl Capture {
     fn frame(&self) {
@@ -816,7 +851,7 @@ impl VideoStreamProvider for Picture {
             target_bps: 6_000_000,
             rate: (true, Some(0)),
         });
-        let capture = Capture(sink, self.0.clone());
+        let capture = Capture(sink, self.0.clone(), self.1.clone());
         capture.frame();
         Ok(Box::new(capture))
     }
@@ -923,12 +958,21 @@ impl DataChannel {
     }
 }
 
-async fn input_takeover(direct: bool) {
+#[derive(PartialEq)]
+enum Ending {
+    Takeover,
+    Eof,
+    Queued,
+}
+
+async fn input_takeover(direct: bool, ending: Ending) {
     use crate::desktop::mock::RecordedInput;
     use deskpane_protocol::{CaptureTarget, StartStream, StreamCursorMode};
     let f = Fixture::new().await;
     let (release, wait) = std::sync::mpsc::channel();
-    *f.picture.0.lock().unwrap() = Some(Exit(wait));
+    if ending == Ending::Takeover {
+        *f.picture.0.lock().unwrap() = Some(Exit(wait));
+    }
     let guest = endpoint().await;
     let owner = endpoint().await;
     let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
@@ -1010,6 +1054,51 @@ async fn input_takeover(direct: bool) {
             h.video_epoch().unwrap(),
         )
     };
+    if ending == Ending::Eof {
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let (resume, pause) = std::sync::mpsc::channel();
+        *f.picture.1.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            tokio::task::block_in_place(|| {
+                let _ = pause.recv_timeout(Duration::from_secs(25));
+            });
+        }));
+        tx.finish().unwrap();
+        blocked.await.unwrap();
+        let started =
+            f.rt.codes()
+                .host
+                .guest(*guest.id().as_bytes())
+                .unwrap()
+                .disconnected_since();
+        assert!(
+            started.is_some(),
+            "reconnect deadline must start before producer shutdown"
+        );
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert!(f.rt.status().await.desktop_restart_required);
+        assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
+        resume.send(()).unwrap();
+        while f.rt.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!f.rt.status().await.desktop_restart_required);
+        assert_eq!(
+            f.rt.codes()
+                .host
+                .guest(*guest.id().as_bytes())
+                .unwrap()
+                .disconnected_since()
+                .unwrap()
+                .mono_ms,
+            started.unwrap().mono_ms
+        );
+        assert!(matches!(
+            f.desktop(&owner, &saved, false, false).await.1,
+            MessageBody::Welcome(_)
+        ));
+        return;
+    }
     let (checked, result) = tokio::sync::oneshot::channel();
     let rt = f.rt.clone();
     *f.desktop.on_key.lock().unwrap() = Some(Box::new(move || {
@@ -1042,6 +1131,45 @@ async fn input_takeover(direct: bool) {
     }
     while f.desktop.recorded_inputs().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if ending == Ending::Queued {
+        // The guest policy lock is already held here. Advance core ownership
+        // synchronously just before the lease check, without closing transport.
+        let (arrived, seen) = tokio::sync::oneshot::channel();
+        let rt = f.rt.clone();
+        let paired = *owner.id().as_bytes();
+        f.rt.codes().before_input = Some(Box::new(move || {
+            let mut codes = rt.codes();
+            let Open::StopGuest { old, reservation } =
+                codes.host.open_paired(now(), paired, false, true)
+            else {
+                panic!()
+            };
+            assert!(!codes.host.accepts_input(old));
+            codes.host.closed(now(), reservation);
+            let _ = arrived.send(());
+        }));
+        if let Some(dc) = rtc.as_mut() {
+            dc.send(&key(2));
+            dc.pump(false).await;
+        } else {
+            write_message(&mut tx, &WireMessage::v1(key(2)))
+                .await
+                .unwrap();
+        }
+        seen.await.unwrap();
+        tx.finish().unwrap();
+        while f.rt.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(
+            f.desktop.recorded_inputs()[..],
+            [
+                RecordedInput::Key { pressed: true, .. },
+                RecordedInput::Key { pressed: false, .. }
+            ]
+        ));
+        return;
     }
     for _ in 0..16 {
         write_message(
@@ -1082,18 +1210,43 @@ async fn input_takeover(direct: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quic_input_takeover() {
-    timeout(Duration::from_secs(15), input_takeover(false))
+async fn clean_eof_starts_cleanup_before_producer_stop() {
+    timeout(Duration::from_secs(35), input_takeover(false, Ending::Eof))
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_input_takeover() {
+    timeout(
+        Duration::from_secs(15),
+        input_takeover(false, Ending::Queued),
+    )
+    .await
+    .unwrap();
+    timeout(
+        Duration::from_secs(15),
+        input_takeover(false, Ending::Takeover),
+    )
+    .await
+    .unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires DESKPANE_LOOPBACK_ONLY=1 for isolated ICE"]
 async fn rtc_input_takeover() {
     assert!(deskpane_iroh::loopback_only());
-    timeout(Duration::from_secs(15), input_takeover(true))
-        .await
-        .unwrap();
+    timeout(
+        Duration::from_secs(15),
+        input_takeover(true, Ending::Queued),
+    )
+    .await
+    .unwrap();
+    timeout(
+        Duration::from_secs(15),
+        input_takeover(true, Ending::Takeover),
+    )
+    .await
+    .unwrap();
 }
 
 #[derive(Default)]
