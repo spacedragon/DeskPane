@@ -662,6 +662,7 @@ impl HostRuntime {
                     codes.host.set_access(next.control_enabled)
                 };
                 codes.stop(stop);
+                if !next.control_enabled { codes.guests.clear(); }
             }
             for old in &current.paired_clients {
                 if !next.paired_clients.iter().any(|c| c.client_id == old.client_id) {

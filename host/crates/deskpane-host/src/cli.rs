@@ -141,7 +141,8 @@ fn default_command() -> Commands {
 }
 
 fn revoke_id(line: &str) -> Option<String> {
-    let id = line.trim().strip_prefix("revoke")?.trim_start();
+    let line = line.trim();
+    let id = line.strip_prefix("revoke").or_else(|| line.strip_prefix("guest-end"))?.trim_start();
     if id.starts_with('"') {
         // Accept the exact JSON string from "devices", including escaped whitespace.
         serde_json::from_str(id).ok()
@@ -563,7 +564,13 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             Revocation::Pending|Revocation::CheckDisk=>println!("Withdrawal pending. Check devices after the save."),
                                         }
                                     }
-                                    "guest-end" if parts.len()==2 => runtime.end_session(Some(parts[1])).await,
+                                    "guest-end" => {
+                                        if let Some(id) = revoke_id(&line) {
+                                            runtime.end_session(Some(&id)).await;
+                                        } else {
+                                            println!("Use the client_id JSON string from guests.");
+                                        }
+                                    }
                                     "number" => {
                                         let codes = runtime.pairing_codes.lock().unwrap();
                                         println!("{}", codes.number.as_ref().map_or("Number unavailable.", |n| n.digits()));
@@ -764,6 +771,8 @@ mod tests {
         assert_eq!(revoke_id("revoke abc def").as_deref(), Some("abc def"));
         for id in ["abc", "abc def", " abc ", "a\nb", "", "\"quoted\""] {
             let line = format!("revoke {}", serde_json::to_string(id).unwrap());
+            assert_eq!(revoke_id(&line).as_deref(), Some(id));
+            let line = format!("guest-end {}", serde_json::to_string(id).unwrap());
             assert_eq!(revoke_id(&line).as_deref(), Some(id));
         }
     }
