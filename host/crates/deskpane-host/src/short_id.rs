@@ -460,7 +460,7 @@ pub async fn acquire(
                 {
                     return Err(Refusal::Busy);
                 }
-                codes.active = None;
+                if codes.active.take().is_some() { codes.legacy_status = Some(crate::local::OfferStatus::GuestJoined); }
                 if codes.long_term {
                     codes.host.replace_unused();
                 }
@@ -503,8 +503,8 @@ pub async fn acquire(
                 Some(Open::Live(id)) => {
                     waiting.1 = None;
                     codes.reservation = None;
-                    if visitor {
-                        codes.active = None
+                    if visitor && codes.active.take().is_some() {
+                        codes.legacy_status = Some(crate::local::OfferStatus::GuestJoined);
                     }
                     *active = Some(hello.client_id.clone());
                     codes.live = Some((id, stop, hello.client_id.clone()));
@@ -584,6 +584,7 @@ impl HostRuntime {
         let (id, code) = codes.host.create(now(), purpose, audio).map_err(|_| "Remote access is off.")?;
         let display = code.grouped();
         codes.active = None;
+        codes.legacy_status = None;
         codes.current = Some(id);
         codes.long_term = purpose == Purpose::LongTerm;
         codes.created = true;
@@ -594,7 +595,7 @@ impl HostRuntime {
         let mut next = state.clone();
         let result = {
             let mut codes = self.codes();
-            codes.active = None;
+            if codes.active.take().is_some() { codes.legacy_status = Some(crate::local::OfferStatus::Withdrawn); }
             let Some(id) = codes.current else {
                 return deskpane_host_core::Revocation::Done;
             };

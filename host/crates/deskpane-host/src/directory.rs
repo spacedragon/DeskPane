@@ -87,9 +87,13 @@ pub(crate) fn snapshot_name(endpoint: deskpane_iroh::EndpointId, url: &reqwest::
 
 pub(crate) const DISABLED: &str = "directory-relay-disabled";
 
-fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update) {
+fn finish_change(pending: &mut Option<oneshot::Sender<Update>>, update: Update) {
     let Some(tx) = pending.take() else { return };
-    let message = match update {
+    let _ = tx.send(update);
+}
+
+fn change_message(update: Update) -> String {
+    match update {
         Update::ChangeLimited { retry_ms } => format!(
             "Change limited. Retry in {} seconds.",
             retry_ms.div_ceil(1000)
@@ -97,19 +101,18 @@ fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update) 
         Update::Changed(number) => format!("New number {}", number.digits()),
         Update::ChangeFailed => "Number unchanged. Please wait a moment and try again.".into(),
         Update::None => "Change unconfirmed. Check the current number.".into(),
-    };
-    let _ = tx.send(message);
+    }
 }
 
 pub(crate) type ChangeReply = std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>;
-type Click = (tokio::time::Instant, oneshot::Sender<String>);
+type Click = (tokio::time::Instant, oneshot::Sender<Update>);
 type ChangeSlot = Arc<std::sync::Mutex<Option<oneshot::Sender<Click>>>>;
 
 // Snapshot writes run to completion. Check the click again at the last
 // boundary before polling HTTP. Ordinary PUTs have no interactive deadline.
 async fn send_after_save(
     save: impl std::future::Future<Output = bool>,
-    click: Option<(tokio::time::Instant, &oneshot::Sender<String>)>,
+    click: Option<(tokio::time::Instant, &oneshot::Sender<Update>)>,
     send: impl std::future::Future<Output = Result<Reply, reqwest::Error>>,
 ) -> Reply {
     let saved = save.await;
@@ -129,7 +132,7 @@ async fn send_after_save(
 pub(crate) async fn run_report<F: std::future::Future<Output = bool>>(
     reporter: &mut Reporter,
     report: Report,
-    click: Option<(tokio::time::Instant, &oneshot::Sender<String>)>,
+    click: Option<(tokio::time::Instant, &oneshot::Sender<Update>)>,
     persist: impl Fn(Vec<u8>) -> F,
     send: impl std::future::Future<Output = Result<Reply, reqwest::Error>>,
     rt: &HostRuntime,
@@ -169,6 +172,10 @@ impl Drop for Directory {
 }
 impl Directory {
     pub fn change(&self) -> ChangeReply {
+        let reply = self.change_update();
+        Box::pin(async move { change_message(reply.await) })
+    }
+    pub fn change_update(&self) -> impl std::future::Future<Output = Update> + Send + 'static {
         let (tx, rx) = oneshot::channel();
         let until = tokio::time::Instant::now() + Duration::from_secs(45);
         let idle = self.change.lock().unwrap().take();
@@ -179,7 +186,7 @@ impl Directory {
                     return answer;
                 }
             }
-            "Number change unavailable. Check the current number.".into()
+            Update::None
         })
     }
     pub fn start(
@@ -261,7 +268,7 @@ impl Directory {
                         || tokio::time::Instant::now() >= until
                         || !reporter.change(time)
                     {
-                        let _ = tx.send("Cannot change number now.".into());
+                        let _ = tx.send(Update::ChangeFailed);
                         continue;
                     }
                     pending = Some(tx);
@@ -398,7 +405,7 @@ mod tests {
             assert!(r.change(t(1)));
             let report = r.poll(t(1), &key, false, false).unwrap();
             finish_change(&mut pending, r.complete(t(1), report, reply));
-            assert_eq!(rx.try_recv().unwrap(), expected);
+            assert_eq!(change_message(rx.try_recv().unwrap()), expected);
             assert!(pending.is_none());
             assert!(r.poll(t(1001), &key, false, false).is_none());
         }
@@ -419,7 +426,7 @@ mod tests {
     #[tokio::test]
     async fn slow_snapshot_cancels_unsent_click_but_not_put() {
         for mode in ["deadline", "closed", "put"] {
-            let (tx, rx) = oneshot::channel::<String>();
+            let (tx, rx) = oneshot::channel::<Update>();
             let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
             let (release, wait) = oneshot::channel();
             let sent = std::cell::Cell::new(false);

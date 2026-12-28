@@ -71,6 +71,8 @@ pub(crate) struct PairingCodes {
     pub guests: std::collections::HashSet<[u8; 32]>,
     pub number: Option<deskpane_code::Number>,
     pub number_stale: bool,
+    pub change: crate::local::NumberChange,
+    pub legacy_status: Option<crate::local::OfferStatus>,
     pub created: bool,
     pub legacy_guest: bool,
     pub cleanup_started: Option<Instant>,
@@ -134,6 +136,7 @@ impl PairingCodes {
         self.host.replace_unused();
         self.current = None;
         self.long_term = false;
+        self.legacy_status = Some(crate::local::OfferStatus::Open);
         self.last = Some(window.code.clone());
         self.active = Some(window);
         self.last.clone()
@@ -151,6 +154,7 @@ impl PairingCodes {
                 self.active = Some(window);
                 return Err("pairing_device_limit");
             }
+            self.legacy_status = Some(crate::local::OfferStatus::Used(String::new()));
             return Ok(());
         }
         if window.remaining_secs() > 0 {
@@ -161,6 +165,9 @@ impl PairingCodes {
             if window.attempts_left > 0 && self.failures.len() < 10 {
                 self.active = Some(window);
             }
+        }
+        if self.active.is_none() {
+            self.legacy_status = Some(crate::local::OfferStatus::Exhausted);
         }
         Err(INVALID)
     }

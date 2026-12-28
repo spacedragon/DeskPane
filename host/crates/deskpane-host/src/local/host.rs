@@ -230,6 +230,9 @@ impl LocalHost {
             rt.terminals.close_all();
             rt.end_session(None).await;
         }
+        let access = matches!(req, Request::AccessStatus {} | Request::PrivateStatus {}
+            | Request::CreateCode { .. } | Request::VoidCode {} | Request::ChangeNumber {} | Request::EndVisit { .. });
+        let private = !pipe || matches!(req, Request::PrivateStatus {} | Request::CreateCode { .. });
         let mut pending = self.pending.lock().await;
         expire(&mut pending, Instant::now());
         #[cfg(target_os = "linux")]
@@ -249,7 +252,7 @@ impl LocalHost {
                 | Request::EndSession {}
         );
         let mut session_key = None;
-        let panel = matches!(
+        let panel = access || matches!(
             req,
             Request::PanelStatus {} | Request::CodeStatus {} | Request::SessionStatus {}
         );
@@ -288,6 +291,33 @@ impl LocalHost {
                 }).await.map_err(io::Error::other)??;
                 drop(request);
             }
+            Request::AccessStatus {} | Request::PrivateStatus {} => (),
+            Request::CreateCode { purpose, audio } if *gate.borrow() && purpose != Use::Legacy => {
+                if audio && (pipe || !cfg!(target_os = "linux") || purpose != Use::Temporary) {
+                    return Err(denied());
+                }
+                let purpose = match purpose {
+                    Use::Pair => deskpane_code::Purpose::LongTerm,
+                    _ => deskpane_code::Purpose::Temporary,
+                };
+                rt.try_create_code(purpose, audio).await.map_err(io::Error::other)?;
+            }
+            Request::VoidCode {} => { rt.revoke_code().await; }
+            Request::EndVisit { ref id } if valid_device_id(id) => rt.end_session(Some(id)).await,
+            Request::ChangeNumber {} if *gate.borrow() => {
+                let directory = self.live_quic().and_then(IrohServer::directory).ok_or_else(denied)?;
+                let mut codes = rt.codes();
+                if codes.change == NumberChange::Waiting || codes.number.is_none() {
+                    return Err(denied());
+                }
+                let reply = directory.change_update();
+                codes.change = NumberChange::Waiting;
+                let rt = rt.clone();
+                tokio::spawn(async move {
+                    let result = reply.await;
+                    rt.codes().change = result.into();
+                });
+            }
             Request::Generate {} if *gate.borrow() => {
                 if !rt
                     .start_pairing_window(None, crate::pairing::CODE_TTL)
@@ -304,7 +334,8 @@ impl LocalHost {
                 }
             }
             Request::CancelCode {} => {
-                rt.codes().active = None;
+                let mut codes = rt.codes();
+                if codes.active.take().is_some() { codes.legacy_status = Some(OfferStatus::Withdrawn); }
             }
             Request::OfferSession {} if *gate.borrow() => {
                 let unreachable = || io::Error::other(deskpane_i18n::session_needs_relay());
@@ -378,12 +409,18 @@ impl LocalHost {
             });
             (active.clone(), elapsed, viewing, desktop)
         };
-        let (host, controller, devices, visitor) = {
+        let (addresses, iroh) = self.current_addresses();
+        let (host, controller, devices, visitor, details) = {
             let st = rt.state.lock().await;
             let visitor = st.temporary.iter()
                 .find(|c| active.as_ref() == Some(&c.client_id))
                 .or_else(|| st.temporary.first())
                 .map(|c| crate::short_id::display_name(c, &st.temporary));
+            let details = access.then(|| AccessPanel::read(
+                &mut rt.codes(), &st, active.as_deref(), elapsed,
+                self.iroh.as_ref().is_none_or(|q| q.directory().is_none()),
+                addresses.lan.is_none() && iroh.as_ref().is_none_or(|q| q.relay_url.is_none()), private,
+            ));
             let controller = active.map(|id| {
                 st.paired_clients
                     .iter()
@@ -393,15 +430,19 @@ impl LocalHost {
                     .unwrap_or_default()
             });
             let devices = devices_from_state(&st, pipe);
-            (label(&st.host_name), controller, devices, visitor)
+            (label(&st.host_name), controller, devices, visitor, details)
         };
         let pairing = rt.codes();
         let win = pairing
             .active
             .as_ref()
             .filter(|w| (panel || show_code) && w.remaining_secs() > 0);
-        let (addresses, iroh) = self.current_addresses();
+        let (access, code, seconds) = match details {
+            Some((access, text, seconds)) => (Some(access), text, seconds),
+            None => (None, win.filter(|_| show_code).map(|w| w.code.clone()), win.map_or(0, |w| w.remaining_secs())),
+        };
         Ok(Snapshot {
+            access,
             foreground: None,
             elapsed,
             desktop,
@@ -410,9 +451,9 @@ impl LocalHost {
             // Preserve the strict legacy pipe schema. Only Generate returns
             // its refusal in this slot, decoded by the requesting UI.
             input_error: if let Some(reason) = generation_error {
-                Some(reason.into())
+                Some(deskpane_i18n::peer_message(reason).into())
             } else if pairing.restart_required() {
-                Some("deskpane:desktop_cleanup_stalled".into())
+                Some(deskpane_i18n::desktop_cleanup_stalled().into())
             } else { (self.input_error)() },
             host,
             controller,
@@ -427,9 +468,9 @@ impl LocalHost {
                 .as_ref()
                 .filter(|(at, _)| panel && at.elapsed() < Duration::from_secs(5))
                 .map(|(_, name)| name.clone()),
-            code: win.filter(|_| show_code).map(|w| w.code.clone()),
+            code,
             retry_seconds: (panel || show_code).then(|| pairing.retry_seconds()).filter(|n| *n > 0),
-            seconds: win.map_or(0, |w| w.remaining_secs()),
+            seconds,
             approval_seconds: pending.as_ref().map_or(0, |p| {
                 p.until
                     .saturating_duration_since(Instant::now())
@@ -534,6 +575,48 @@ mod tests {
             || true,
         ));
         LocalHost::new(Arc::new(rt), String::new(), None, || None)
+    }
+
+    #[tokio::test]
+    async fn code_is_private_and_replacement_respects_legacy_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        host.runtime.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
+            deskpane_iroh::SecretKey::generate().public(), &["127.0.0.1:32123".parse().unwrap()]);
+        let create = |purpose| host.apply(Request::CreateCode { purpose, audio: false });
+        let first = create(Use::Temporary).await.unwrap();
+        let code = first.code.unwrap();
+        assert!(is_pairing_info(&code));
+        assert_eq!(first.access.unwrap().status, OfferStatus::Open);
+        for req in [Request::AccessStatus {}, Request::Status {}, Request::PanelStatus {},
+                    Request::TrayStatus {}, Request::SessionStatus {}] {
+            let new = matches!(req, Request::AccessStatus {});
+            let snap = host.apply(req).await.unwrap();
+            assert!(snap.code.is_none());
+            let json = serde_json::to_string(&snap).unwrap();
+            assert!(!json.contains(&code));
+            assert_eq!(json.contains("\"access\""), new);
+        }
+        let mut private = host.apply(Request::PrivateStatus {}).await.unwrap();
+        assert!(private.code.as_deref() == Some(&code));
+        let access = private.access.as_mut().unwrap();
+        access.reach = Reach::Ready;
+        access.number = Some("100 000 006".to_owned());
+        assert!(is_pairing_info(&private.invitation(true).unwrap()));
+        assert!(is_pairing_info(&private.invitation(false).unwrap()));
+        let pair = create(Use::Pair).await.unwrap();
+        assert!(pair.code.is_some_and(|c| c != code));
+        assert_eq!(pair.access.unwrap().purpose, Use::Pair);
+        let legacy = host.apply(Request::Generate {}).await.unwrap();
+        assert!(legacy.code.is_some());
+        assert!(host.runtime.codes().host.attempts().is_none());
+        let pair = create(Use::Pair).await.unwrap();
+        assert!(pair.invitation(true).is_none());
+        assert!(host.apply(Request::CodeStatus {}).await.unwrap().code.is_none());
+        host.apply(Request::VoidCode {}).await.unwrap();
+        let status = host.apply(Request::PrivateStatus {}).await.unwrap();
+        assert!(status.code.is_none());
+        assert_eq!(status.access.unwrap().status, OfferStatus::Withdrawn);
     }
 
     #[tokio::test]

@@ -1909,6 +1909,10 @@ async fn managed_guest_blocks_pipe_and_console() {
         .is_none());
     let reply = panel.apply(Request::Generate {}).await.unwrap();
     assert!(reply.code.is_none());
+    assert!(panel.apply(Request::CreateCode { purpose: crate::local::Use::Pair, audio: false }).await.is_err());
+    let view = panel.apply(Request::AccessStatus {}).await.unwrap().access.unwrap();
+    assert_eq!(view.blocked, Some(crate::local::Block::Guest));
+    assert!(view.visitors.iter().any(|v| v.connected));
     assert_eq!(
         reply.generation_error(),
         Some(deskpane_i18n::pair_guest_active())

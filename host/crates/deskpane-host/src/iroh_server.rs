@@ -217,7 +217,7 @@ impl IrohServer {
             Err(err) if target_port != 0 && port_unavailable(err.kind()) => {
                 let ep = bind_endpoint(secret.clone(), mode, &name, 0, approvals)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|fallback| format!("UDP port {target_port} failed ({err}), automatic port failed ({fallback})"))?;
                 (ep, Some(err))
             }
             Err(err) => return Err(err.to_string()),
@@ -357,6 +357,10 @@ impl IrohServer {
             secret,
         };
         key.to_text()
+    }
+
+    pub(crate) fn directory(&self) -> Option<&crate::directory::Directory> {
+        self.directory.as_ref()
     }
 
     pub(crate) fn change_number(&self) -> crate::directory::ChangeReply {

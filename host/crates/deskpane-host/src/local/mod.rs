@@ -4,6 +4,8 @@
 //! authenticated pipes, the Windows tray, and the DeskPane application, which
 //! either talks to that agent or runs its own unprivileged Host.
 
+mod access;
+pub use access::{AccessPanel, Block, NumberChange, OfferStatus, Reach, Use, Visitor};
 mod foreground;
 mod host;
 #[cfg(windows)]
@@ -32,6 +34,8 @@ pub struct ForegroundBinding {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessPanel>,
     #[serde(skip)]
     pub foreground: Option<ForegroundBinding>,
     pub elapsed: u64,
@@ -196,7 +200,10 @@ pub enum DisconnectTarget {
 /// Also guard plain text on systems without a private clipboard format or
 /// when a clipboard manager strips the marker and normalizes line endings.
 pub fn is_pairing_info(text: &str) -> bool {
-    if deskpane_protocol::session_key::is_session_key(text) {
+    let last = text.trim().lines().last().unwrap_or_default().trim();
+    if text.contains("deskpane.app/#id=") && text.contains("&key=")
+        || (last.len() == 7 && last.as_bytes()[3] == b'-' && deskpane_code::Code::parse(last).is_ok())
+        || deskpane_protocol::session_key::is_session_key(text) {
         return true;
     }
     let mut lines = text.lines();
@@ -212,6 +219,9 @@ impl Snapshot {
         match self.input_error.as_deref()? {
             id @ ("deskpane:pair_guest_active" | "deskpane:desktop_cleaning" | "deskpane:desktop_cleanup_stalled") =>
                 Some(deskpane_i18n::peer_message(id)),
+            text if text == deskpane_i18n::pair_guest_active() => Some(deskpane_i18n::pair_guest_active()),
+            text if text == deskpane_i18n::desktop_cleaning() => Some(deskpane_i18n::desktop_cleaning()),
+            text if text == deskpane_i18n::desktop_cleanup_stalled() => Some(deskpane_i18n::desktop_cleanup_stalled()),
             _ => None,
         }
     }
@@ -328,6 +338,12 @@ pub enum Request {
     DisconnectDesktop {
         id: String,
     },
+    AccessStatus {},
+    PrivateStatus {},
+    CreateCode { purpose: Use, audio: bool },
+    VoidCode {},
+    ChangeNumber {},
+    EndVisit { id: String },
     TrayStatus {},
     PanelStatus {},
     Status {},
@@ -371,10 +387,10 @@ impl Request {
         match self {
             Self::Clipboard {} => Channel::Clipboard,
             Self::ClipboardImage {} => Channel::ClipboardImage,
-            Self::Status {} | Self::TrayStatus {} | Self::PanelStatus {} | Self::SessionStatus {} => {
+            Self::AccessStatus {} | Self::Status {} | Self::TrayStatus {} | Self::PanelStatus {} | Self::SessionStatus {} => {
                 Channel::Status
             }
-            Self::Disconnect {}
+            Self::VoidCode {} | Self::EndVisit { .. } | Self::Disconnect {}
             | Self::DisconnectDesktop { .. }
             | Self::Review { .. }
             | Self::CancelCode {}
@@ -386,7 +402,7 @@ impl Request {
             #[cfg(target_os = "linux")]
             Self::OfferSessionWithAudio {} => Channel::Admin,
             // Whatever opens this computer to others.
-            Self::Generate {}
+            Self::PrivateStatus {} | Self::CreateCode { .. } | Self::ChangeNumber {} | Self::Generate {}
             | Self::OfferSession {}
             | Self::CodeStatus {}
             | Self::Approve { .. }
@@ -417,6 +433,20 @@ pub fn authorize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_rejects_every_unprivileged_code_read_and_creation() {
+        for request in [Request::PrivateStatus {}, Request::ChangeNumber {},
+            Request::CreateCode { purpose: Use::Temporary, audio: false },
+            Request::CreateCode { purpose: Use::Pair, audio: false },
+            Request::CreateCode { purpose: Use::Legacy, audio: false }] {
+            let data = serde_json::to_vec(&request).unwrap();
+            for channel in [Channel::Admin, Channel::Operator, Channel::Status] {
+                assert!(authorize(&data, channel, Some(1), 1, false).is_none());
+            }
+            assert_eq!(authorize(&data, Channel::Admin, Some(1), 1, true), Some(request));
+        }
+    }
 
     #[test]
     fn pairing_copy_reports_a_busy_clipboard_and_never_retries_as_plain_text() {
