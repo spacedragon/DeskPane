@@ -98,7 +98,27 @@ fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update) 
     let _ = tx.send(message);
 }
 
-type ChangeSlot = Arc<std::sync::Mutex<Option<oneshot::Sender<oneshot::Sender<String>>>>>;
+pub(crate) type ChangeReply = std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>;
+type Click = (tokio::time::Instant, oneshot::Sender<String>);
+type ChangeSlot = Arc<std::sync::Mutex<Option<oneshot::Sender<Click>>>>;
+
+// Snapshot writes run to completion. Check the click again at the last
+// boundary before polling HTTP. Ordinary PUTs have no interactive deadline.
+async fn send_after_save(
+    save: impl std::future::Future<Output = bool>,
+    click: Option<(tokio::time::Instant, &oneshot::Sender<String>)>,
+    send: impl std::future::Future<Output = Result<Reply, reqwest::Error>>,
+) -> Reply {
+    if !save.await {
+        return Reply::Unavailable(0);
+    }
+    if click.is_some_and(|(until, tx)| tokio::time::Instant::now() >= until || tx.is_closed()) {
+        // The change was definitely never sent. Complete as a definitive
+        // refusal to clear recovery, even if the caller has disappeared.
+        return Reply::BadRequest;
+    }
+    send.await.unwrap_or(Reply::Unavailable(0))
+}
 
 pub(crate) struct Directory {
     change: ChangeSlot,
@@ -112,15 +132,19 @@ impl Drop for Directory {
     }
 }
 impl Directory {
-    pub async fn change(&self) -> String {
+    pub fn change(&self) -> ChangeReply {
         let (tx, rx) = oneshot::channel();
+        let until = tokio::time::Instant::now() + Duration::from_secs(45);
         let idle = self.change.lock().unwrap().take();
-        if idle.is_some_and(|slot| slot.send(tx).is_ok()) {
-            if let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(45), rx).await {
-                return answer;
+        let started = idle.is_some_and(|slot| slot.send((until, tx)).is_ok());
+        Box::pin(async move {
+            if started {
+                if let Ok(Ok(answer)) = tokio::time::timeout_at(until, rx).await {
+                    return answer;
+                }
             }
-        }
-        "Number change unavailable. Check the current number.".into()
+            "Number change unavailable. Check the current number.".into()
+        })
     }
     pub fn start(
         runtime: Arc<HostRuntime>,
@@ -191,8 +215,12 @@ impl Directory {
                     )
                 };
                 let time = now();
-                if let Some(tx) = request {
-                    if tx.is_closed() || !reporter.change(time) {
+                let deadline = request.as_ref().map(|(until, _)| *until);
+                if let Some((until, tx)) = request {
+                    if tx.is_closed()
+                        || tokio::time::Instant::now() >= until
+                        || !reporter.change(time)
+                    {
                         let _ = tx.send("Cannot change number now.".into());
                         continue;
                     }
@@ -206,13 +234,12 @@ impl Directory {
                     codes.number = reporter.usable_number();
                     codes.number_stale = reporter.stale();
                 }
-                let reply = if save(&path, &reporter).await {
-                    put(&client, &url, std::mem::take(&mut report.body))
-                        .await
-                        .unwrap_or(Reply::Unavailable(0))
-                } else {
-                    Reply::Unavailable(0)
-                };
+                let reply = send_after_save(
+                    save(&path, &reporter),
+                    deadline.zip(pending.as_ref()).filter(|_| report.change),
+                    put(&client, &url, std::mem::take(&mut report.body)),
+                )
+                .await;
                 let accepted = !report.change && matches!(reply, Reply::Accepted(_));
                 let update = reporter.complete(now(), report, reply);
                 if !save(&path, &reporter).await {
@@ -351,5 +378,33 @@ mod tests {
         let mut restored = Reporter::restore(&r.snapshot()).unwrap();
         restored.observe(t(3), Some(RELAY), true);
         assert!(restored.poll(t(3), &key, false, false).is_some());
+    }
+    #[tokio::test]
+    async fn slow_snapshot_cancels_unsent_click_but_not_put() {
+        for mode in ["deadline", "closed", "put"] {
+            let (tx, rx) = oneshot::channel::<String>();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+            let (release, wait) = oneshot::channel();
+            let sent = std::cell::Cell::new(false);
+            let attempt = send_after_save(
+                async { wait.await.is_ok() },
+                (mode != "put").then_some((deadline, &tx)),
+                async {
+                    sent.set(true);
+                    Ok(Reply::Unavailable(0))
+                },
+            );
+            let stall = async {
+                if mode == "closed" {
+                    drop(rx);
+                } else {
+                    tokio::time::sleep_until(deadline).await;
+                }
+                release.send(()).unwrap();
+            };
+            let (reply, _) = tokio::join!(attempt, stall);
+            assert_eq!(sent.get(), mode == "put");
+            assert_eq!(reply == Reply::BadRequest, mode != "put");
+        }
     }
 }
