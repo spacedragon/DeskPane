@@ -15,6 +15,8 @@ pub(super) struct Socket {
     pub checks: AtomicU64,
     pub on_link: AtomicU64,
     pub responses: AtomicU64,
+    #[cfg(test)]
+    pub recoverable_errors: AtomicU64,
 }
 
 // Count STUN Binding datagrams, not arbitrary UDP or authenticated peers.

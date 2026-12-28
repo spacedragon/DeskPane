@@ -233,6 +233,8 @@ async fn read_socket(
                 packet
             }
             Err(err) if recoverable_recv_error(&err) => {
+                #[cfg(test)]
+                counter.recoverable_errors.fetch_add(1, Relaxed);
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 if consecutive_errors > IMMEDIATE_RECV_RETRIES {
                     let shift = (consecutive_errors - IMMEDIATE_RECV_RETRIES - 1).min(6);
@@ -266,6 +268,21 @@ async fn read_socket(
     }
 }
 
+#[derive(Clone, Copy)]
+struct IceMode {
+    full: bool,
+    isolated: bool,
+}
+
+impl IceMode {
+    fn normal(full: bool) -> Self {
+        Self {
+            full,
+            isolated: deskpane_iroh::loopback_only(),
+        }
+    }
+}
+
 type NetworkEntry = (
     std::net::IpAddr,
     Box<dyn Fn(std::net::IpAddr) -> bool + Send + 'static>,
@@ -278,7 +295,8 @@ async fn negotiate(
     revoked: impl std::future::Future<Output = ()> + Send + 'static,
     full: bool,
 ) -> Option<(Peer, String)> {
-    let networks: Vec<NetworkEntry> = deskpane_iroh::rtc_networks(full)
+    let mode = IceMode::normal(full);
+    let networks: Vec<NetworkEntry> = deskpane_iroh::rtc_networks(mode.full)
         .into_iter()
         .take(8)
         .map(|(net, kind)| {
@@ -288,15 +306,14 @@ async fn negotiate(
             (addr, on_link, kind)
         })
         .collect();
-    negotiate_on(sdp, session, revoked, full, deskpane_iroh::loopback_only(), networks).await
+    negotiate_on(sdp, session, revoked, mode, networks).await
 }
 
 async fn negotiate_on(
     sdp: &str,
     session: &str,
     revoked: impl std::future::Future<Output = ()> + Send + 'static,
-    full: bool,
-    isolated: bool,
+    mode: IceMode,
     networks: Vec<NetworkEntry>,
 ) -> Option<(Peer, String)> {
     // All remote candidates must pass the bounded trickle filter.
@@ -306,7 +323,7 @@ async fn negotiate_on(
     let offer = SdpOffer::from_sdp_string(sdp).ok()?;
     let mut rtc = Rtc::builder()
         .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
-        .set_ice_lite(!full)
+        .set_ice_lite(!mode.full)
         .set_stats_interval(Some(Duration::from_secs(1)))
         .clear_codecs()
         .enable_h264(true)
@@ -337,13 +354,13 @@ async fn negotiate_on(
         });
         counters.push(counter.clone());
         let tx = packets.clone();
-        readers.spawn(read_socket(socket, on_link, local, full, counter, tx));
+        readers.spawn(read_socket(socket, on_link, local, mode.full, counter, tx));
     }
     if sockets.is_empty() {
         return None;
     }
     let mut answer = rtc.sdp_api().accept_offer(offer).ok()?.to_sdp_string();
-    if full {
+    if mode.full {
         answer = answer.replace("a=end-of-candidates\r\n", "");
     }
     let (media, samples) = mpsc::channel(24);
@@ -362,7 +379,7 @@ async fn negotiate_on(
                     progress.counts.lock().unwrap().ended = Some("authority_closed");
                     None
                 },
-                outcome = pump(rtc, sockets, rx, samples, commands, &progress, full, isolated) => outcome,
+                outcome = pump(rtc, sockets, rx, samples, commands, &progress, mode) => outcome,
             }
         }
         .with_subscriber(tracing::Dispatch::none()),
@@ -423,10 +440,9 @@ async fn pump(
     mut media: mpsc::Receiver<Sample>,
     commands: mpsc::Sender<WireMessage>,
     stats: &Stats,
-    full: bool,
-    isolated: bool,
+    mode: IceMode,
 ) -> Option<()> {
-    let mut resolving = full && !isolated && sockets.iter().any(|(a, _)| a.is_ipv4());
+    let mut resolving = mode.full && !mode.isolated && sockets.iter().any(|(a, _)| a.is_ipv4());
     let service = ice::server();
     tokio::pin!(service);
     let mut probes = Vec::new();
@@ -578,8 +594,8 @@ async fn pump(
             }
             sample = media.recv() => match sample? {
                 Sample::Candidate(line) => {
-                    if full && channel.is_none() {
-                        if let Some(candidate) = ice::remote(&line, isolated) {
+                    if mode.full && channel.is_none() {
+                        if let Some(candidate) = ice::remote(&line, mode.isolated) {
                             rtc.add_remote_candidate(candidate);
                             // Before the first inbound datagram the ICE agent has
                             // no clock. Start checks even behind two closed NATs.
@@ -873,7 +889,61 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn reader_resets_backoff_budget_after_successful_receive() {
+        use std::io::{Error, ErrorKind::ConnectionReset};
+        let local: SocketAddr = "127.0.0.1:41015".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:41016".parse().unwrap();
+        let packet = binding_request_packet();
+        let mut steps = std::collections::VecDeque::new();
+        for _ in 0..(IMMEDIATE_RECV_RETRIES + 2) {
+            steps.push_back(Err(Error::from(ConnectionReset)));
+        }
+        steps.push_back(Ok((packet.clone(), peer)));
+        for _ in 0..IMMEDIATE_RECV_RETRIES {
+            steps.push_back(Err(Error::from(ConnectionReset)));
+        }
+        steps.push_back(Ok((packet.clone(), peer)));
+        for _ in 0..(IMMEDIATE_RECV_RETRIES + 1) {
+            steps.push_back(Err(Error::from(ConnectionReset)));
+        }
+        steps.push_back(Ok((packet.clone(), peer)));
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::new(stats::Socket::default());
+        let (tx, mut rx) = mpsc::channel(4);
+        let start = tokio::time::Instant::now();
+        let task = tokio::spawn(read_socket(
+            ScriptedRecv { steps, calls },
+            move |ip| ip == local.ip(),
+            local,
+            true,
+            counter.clone(),
+            tx,
+        ));
+
+        assert!(rx.recv().await.is_some());
+        let after_first = tokio::time::Instant::now();
+        assert_eq!(after_first - start, Duration::from_millis(3));
+
+        assert!(rx.recv().await.is_some());
+        let after_second = tokio::time::Instant::now();
+        assert_eq!(after_second - after_first, Duration::ZERO);
+
+        assert!(rx.recv().await.is_some());
+        let after_third = tokio::time::Instant::now();
+        assert_eq!(after_third - after_second, Duration::from_millis(1));
+
+        assert_eq!(
+            counter.recoverable_errors.load(Relaxed),
+            u64::from(IMMEDIATE_RECV_RETRIES * 3 + 3)
+        );
+        assert_eq!(counter.checks.load(Relaxed), 3);
+        drop(rx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn reader_backs_off_on_persistent_recoverable_errors_and_exits_on_close() {
         struct AlwaysReset(Arc<std::sync::atomic::AtomicUsize>);
         impl PacketRecv for AlwaysReset {
@@ -894,17 +964,16 @@ mod tests {
             counter,
             tx,
         ));
+        // 8 immediate errors at t=0, then backoff sleeps of 1+2+4+8+16+32+50 = 113 ms,
+        // leaving the 16th error actively parked inside a 50 ms backoff at t=120 ms.
         tokio::time::sleep(Duration::from_millis(120)).await;
         let observed = calls.load(Relaxed);
-        assert!(
-            observed > IMMEDIATE_RECV_RETRIES as usize && observed < 40,
-            "expected capped backoff without busy spin, got {observed} calls in 120ms"
-        );
+        assert_eq!(observed, IMMEDIATE_RECV_RETRIES as usize + 8);
+        let closed_at = tokio::time::Instant::now();
         drop(rx);
-        tokio::time::timeout(Duration::from_millis(200), task)
-            .await
-            .unwrap()
-            .unwrap();
+        task.await.unwrap();
+        assert_eq!(tokio::time::Instant::now(), closed_at);
+        assert_eq!(calls.load(Relaxed), observed);
     }
 
     #[tokio::test]
@@ -941,8 +1010,10 @@ mod tests {
             &offer_sdp,
             "closed-candidate-test",
             std::future::pending(),
-            true,
-            true,
+            IceMode {
+                full: true,
+                isolated: true,
+            },
             vec![(loopback, Box::new(move |ip| ip == loopback) as _, "loopback")],
         )
         .await
@@ -954,7 +1025,8 @@ mod tests {
             .unwrap();
 
         // Force the Host to probe a closed loopback port first. On Windows this
-        // delivers WSAECONNRESET to the Host socket's recv_from.
+        // delivers WSAECONNRESET to the Host socket's recv_from; wait until that
+        // receive error is actually observed before trickling the live candidate.
         peer.candidate(format!(
             "candidate:closed 1 udp 2113929215 127.0.0.1 {closed_port} typ host"
         ));
@@ -965,7 +1037,14 @@ mod tests {
         })
         .await
         .expect("host should send check to closed candidate");
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        #[cfg(windows)]
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while peer.stats.sockets[0].recoverable_errors.load(Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("host reader should observe recoverable receive error before live candidate");
 
         // Now trickle the live peer candidate and run the real str0m handshake.
         peer.candidate(format!(
