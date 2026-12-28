@@ -150,7 +150,7 @@ A code only decides **who** gets in. Its purpose decides **what** the Host grant
 - **The change to CLAIMING happens under the state lock of the Host**, like today's redemption, for all ways to connect. If two clients submit the right code together, one wins, even if one uses the LAN and the other the internet. The other waits for the outcome and gets `code_used`: 「此码已被使用」. If saving failed and the code was not voided meanwhile, it is active again and the other client may take it. If it was voided, the other client gets the general answer.
 - **`code_used` goes only to a client that proved the code.** Everyone else gets one answer for wrong, expired, revoked and missing codes, so a stranger cannot learn whether a code exists. This precise answer is available until the Host creates the next code or the 10 minutes end. After that, the old code is a wrong code for everybody except the client that used it: it gets the general answer and counts as an attempt on the new code.
 - **A full device list does not use up the code**, as today ([`pairing.rs:62`](../../host/crates/deskpane-host/src/pairing.rs#L62)). Neither does a client that cannot use the purpose (section 7.3). The client learns the reason after the proof.
-- **Lost confirmation.** If the client that used the code explicitly retries with the same key and code (`retry`, section 6.2), the Host repeats the same result with the same token. It uses only the kept record of that key, even if there is a newer code by then. For a pairing this lasts until the 10 minutes end, but at least 5 minutes after success. For a guest it lasts as long as the guest may reconnect. The client must therefore keep its key before it sends the final proof. If the Host restarts at exactly this moment, a new code is needed.
+- **Lost confirmation.** If the client that used the code explicitly retries the same attempt with its code (`retry`, section 6.2), the Host repeats the same result with the same token. It uses only the kept record of that attempt, even if there is a newer code by then. For a pairing this lasts until the 10 minutes end, but at least 5 minutes after success. For a guest it lasts as long as the guest may reconnect. The client must therefore keep its key before it sends the final proof. If the Host restarts at exactly this moment, a new code is needed.
 - A pairing whose confirmation never arrives appears in the device list of the Host and can be removed there.
 
 ### 4.3 A guest and the 5 minutes
@@ -303,14 +303,14 @@ A new ALPN `deskpane/code/1` on the existing QUIC endpoint, with one bidirection
 ```text
 Client                                                          Host
   │ knows the public key: from the number, discovery or the address (section 7)
-  │ picks a fresh key for this attempt                            │
+  │ picks a fresh key and identifier for this attempt             │
   │══ QUIC to that public key, both keys proven ═════════════════►│
-  │── code_start { version, entry, retry?, KE1 } ────────────────►│ takes one attempt,
+  │── code_start { version, entry, attempt, retry, KE1 } ────────►│ takes one attempt,
   │                                                               │ uses the one record or a dummy
   │◄───────────────────────────────── code_reply { KE2 } ─────────│
   │ checks KE2: Host proven, purpose known                        │
   │   wrong code: stop, nothing more is sent                      │
-  │ stores its key in the place that fits the purpose, then       │
+  │ stores both in the place that fits the purpose, then          │
   │── code_finish { KE3, name, "browser" or "app", device } ─────►│ verifies, returns the attempt,
   │                                                               │ claims the code atomically,
   │                                                               │ saves or admits by its record
@@ -340,30 +340,37 @@ Both checks happen on the client and use one answer of the Host. They do not giv
 
 The Host accepts `device` only for the long-term purpose.
 
-**New attempt or retry.** The optional field `retry` in `code_start` contains the public key of the earlier attempt. It makes the difference explicit, so neither side has to guess from the Host or from the code:
+**New attempt or retry.** Every attempt has an identifier, `attempt`: 16 random bytes that the client draws for each newly entered code. The client stores it before KE3, and the Host keeps it with the result. `retry` is a Boolean. With `retry: true`, `attempt` is the identifier of the earlier attempt. So neither side has to guess from the Host, the code or the key which request is meant:
 
-| | New attempt, without `retry` | Retry |
+| | New attempt, `retry: false` | Retry, `retry: true` |
 | --- | --- | --- |
 | Client key | Always fresh, never the device key of the app | The key of the earlier attempt. Only an app that was restarted during a long-term pairing uses its device key |
-| The Host checks against | The one unused code, or the used one for `code_used` | **Only the kept record of that key**, never another code. If it is still being saved, the Host waits for the outcome |
+| The Host checks against | The one unused code, or the used one for `code_used` | **Only the kept record with this `attempt` and this key**, never another record of the same key and never another code. If it is still being saved, the Host waits for the outcome |
 | Result | A new guest or a new pairing | The same result with the same token. Nothing new is created and no purpose changes |
-| What allows it to start | `entry` by the rules of section 7.5: the current number, a `pass`, or nothing in the LAN | Over QUIC, from anywhere: the proven key has a kept record. **The number does not matter**, so a retry also works after **Change number** |
+| What allows it to start | `entry` by the rules of section 7.5: the current number, a `pass`, or nothing in the LAN | Over QUIC, from anywhere: there is a kept record with this `attempt`, and the proven key belongs to it. **The number does not matter**, so a retry also works after **Change number** |
 | What allows the result | The code, proven by KE3 | The same key **and** the code of the earlier attempt, proven by KE3 |
 | Attempts | Taken from the unused code (section 7.5) | **Never taken from the unused code.** Each kept record has 5 attempts of its own |
-| Otherwise | A key that is already a guest or paired is refused before KE2 | No kept record, or its 5 attempts are used up: `retry_unknown` before KE2. No counter of any code changes |
+| Otherwise | A key that is already a guest or paired, or an `attempt` that is already kept, is refused before KE2 | No such record, another key, a superseded record or 5 used up attempts: `retry_unknown` before KE2. No counter of any code or of any other record changes |
 
-- Over QUIC, `retry` must be the proven key of the connection, otherwise the Host refuses it before KE2. A retry with an `entry` is treated like one without. The limits for exchanges at the same time and per minute in section 7.5 apply to retries too.
-- Over TLS (section 7.3) the key is proven only by the `device` signature that comes with KE3. A retry there therefore needs `entry` like a new attempt, and returns nothing before the signature is checked.
+- `attempt` selects the record and is no secret. **It proves nothing by itself.** The key must be the one of this attempt or, for a long-term pairing of the app, the device key that `device` proved in it. A retry with an `entry` is treated like one without. The limits for exchanges at the same time and per minute in section 7.5 apply to retries too.
+- Over TLS (section 7.3) the key is proven only by the `device` signature that comes with KE3. A retry there therefore needs `entry` like a new attempt, and the Host returns nothing before it has checked that the signature belongs to the key in the record.
 - In a retry the client accepts only the purpose that it stored for the attempt. Any other stops before KE3.
 - `retry_unknown` means that the Host never accepted the earlier attempt or no longer keeps it. The client cleans up as described below and shows the normal form. **It never turns a retry into a new attempt by itself.** The user submits number or address and code again, with a fresh key and under the rules for new attempts. From outside this needs the current number.
+
+**Two attempts with the same device key.** The app uses one device key for all its pairings, so a second pairing with the same Host has the same key as the first. Only `attempt` tells them apart:
+
+- **The Host accepted the second one.** Its token replaces the first. In the same locked step the kept record of the first becomes superseded, and a retry of the first gets `retry_unknown`. It never returns a token that is no longer valid. If saving the second fails, the first and its record stay as they were.
+- **The second `code_finish` never arrived.** A retry of the second gets `retry_unknown`, although the Host still keeps the first result. The client deletes only the second pending entry. The first pairing keeps working, and if its own result was lost too, it can still be retried with its own `attempt` and code.
+- Any other new pairing of the same device, for example by approval, and removing the device also end its kept records.
+- After a restart the app offers the newest pending entry of a Host first, and an earlier one only when the newer one is gone.
 
 **What an attempt owns.** Cleaning up after `retry_unknown`, a refusal or the end of the 15 minutes deletes only this:
 
 | Client, purpose | Belongs to the attempt | After a restart or reload |
 | --- | --- | --- |
-| Browser, both | Its own unconfirmed record with the key made for this attempt (section 8.3) | Retry with that key |
+| Browser, both | Its own unconfirmed record with `attempt` and the key made for it (section 8.3) | Retry with that `attempt` and key |
 | App, temporary | Key and values in memory | Nothing is left, so no retry. The user needs a new code |
-| App, long-term | The fresh key in memory, and a pending entry on disk: public key, relay or address of the Host, purpose and time. No code, private key or token | Retry with the device key. The Host finds the kept record, because `device` proved that key in the first attempt. The result completes the entry |
+| App, long-term | The fresh key in memory, and a pending entry on disk: `attempt`, public key, relay or address of the Host, purpose and time. No code, private key or token | Retry with that `attempt` and the device key. The Host accepts the key, because `device` proved it in this attempt. The result completes the entry |
 
 **Never deleted by an attempt:** `client_iroh.key`, which is the identity of the app for all Hosts ([`iroh.rs:144`](../../client-gpui/src/transport/iroh.rs#L144)), saved pairings with this or any other Host, and the records of other attempts. The app writes the pending entry before KE3, does not list it as a paired Host, and drops it after 15 minutes. An older pairing with the same Host stays until the new one is confirmed. If the Host had already replaced its token, that pairing gets `deskpane:invalid_token`, and the user pairs again.
 
@@ -508,7 +515,7 @@ A report that arrives later completes the display without changing the code. A H
 
 ### 8.1 Temporary visit
 
-The key, public key and relay go to `sessionStorage` when KE2 has shown the temporary purpose, before the page sends KE3. Token and Host name follow with `code_result`. Until then the record is unconfirmed (section 8.3). After a reload with a confirmed record the page reconnects by itself, but not after a takeover. Sound waits for a click. The page stops after 5 minutes instead of 2 (`GIVE_UP_MS`). The desktop app keeps the same values in memory only.
+The key, `attempt`, public key and relay go to `sessionStorage` when KE2 has shown the temporary purpose, before the page sends KE3. Token and Host name follow with `code_result`. Until then the record is unconfirmed (section 8.3). After a reload with a confirmed record the page reconnects by itself, but not after a takeover. Sound waits for a click. The page stops after 5 minutes instead of 2 (`GIVE_UP_MS`). The desktop app keeps the same values in memory only.
 
 | Risk | Handling |
 | --- | --- |
@@ -540,15 +547,15 @@ A paired browser gets the desktop only: no terminal, files, clipboard, gamepad o
 
 ### 8.3 Unconfirmed records
 
-For both purposes the page writes the record after KE2 and before KE3. At this point it has neither a token nor a Host name, because both arrive only with `code_result`. The record is marked as unconfirmed, contains the purpose, and **the name is absent, not guessed**: a name from elsewhere would not be verified.
+For both purposes the page writes the record after KE2 and before KE3. At this point it has neither a token nor a Host name, because both arrive only with `code_result`. The record is marked as unconfirmed, contains `attempt` and the purpose, and **the name is absent, not guessed**: a name from elsewhere would not be verified.
 
 - `code_result` adds token and Host name and removes the mark in one write.
 - An unconfirmed record is not listed as a paired Host, and the page never connects with it by itself.
 - Every attempt has its own record. An unconfirmed one stands next to earlier records of the same Host and replaces them only when it is confirmed. A failed attempt therefore damages neither a working pairing nor an earlier attempt that can still be retried.
 - **After a reload** the page shows the normal form and above it 「上次连接未完成」 with two choices:
-  - **重试上次连接** asks for the code of that connection, because the page does not store codes. It sends `retry` with the stored key to the stored public key and relay. If the code is wrong, the page says 「请输入上次使用的码，或用新码重新连接」 and keeps the record. On `retry_unknown` it says 「上次连接已无法恢复，请重新输入短号和码」.
+  - **重试上次连接** asks for the code of that connection, because the page does not store codes. It sends `retry: true` with the stored `attempt` and key to the stored public key and relay. If the code is wrong, the page says 「请输入上次使用的码，或用新码重新连接」 and keeps the record. On `retry_unknown` it says 「上次连接已无法恢复，请重新输入短号和码」.
   - **The normal form** always starts a new attempt with a fresh key, also for the same Host. It never reads the unconfirmed record. If the answer is `code_used`, the page points to **重试上次连接**.
-- While the page is open and still has the code in memory, it may retry by itself after a lost connection, also only with `retry`.
+- While the page is open and still has the code in memory, it may retry by itself after a lost connection, also only with `retry: true` and the same `attempt`.
 - Only the record of this attempt is deleted: after 15 minutes, on `retry_unknown`, when the Host refuses the client after KE3, or when another attempt for the same Host is confirmed. A lost connection does not delete it. If it outlives a temporary visit, it is useless: the Host has forgotten the guest and answers `retry_unknown`.
 
 ## 9. Directory
@@ -870,12 +877,12 @@ With a controlled clock, unless noted.
 Codes and purposes:
 
 - Two clients with the right code at the same moment, repeated, also one over QUIC in the LAN and one through the relay: exactly one succeeds, the other gets `code_used`.
-- The answer to `code_finish` is dropped: a retry with the same key and code gets the same token, before and after a newer code is created. Another key with the used code gets `code_used` before that, and afterwards the general answer for wrong codes.
+- The answer to `code_finish` is dropped: a retry with the same `attempt`, key and code gets the same token, before and after a newer code is created. Another key with the used code gets `code_used` before that, and afterwards the general answer for wrong codes.
 - For a temporary code, a client that claims the long-term purpose, sends `device`, changes KE2 or repeats messages from another exchange never appears in the saved list. A changed purpose in the context makes the check of KE2 fail.
 - The key is in its final place before KE3 leaves the client, for all four rows in 6.2. The app writes nothing to disk for a temporary code.
 - Reload after KE3 and before `code_result`, for `sessionStorage` and IndexedDB, with a client that never knew a Host name: the record is read without error, has no name and no token, is not listed and does not connect by itself. **重试上次连接** with the same code keeps the key and gives the same token if the Host had accepted, and then the record has the verified name. If the Host had not accepted, the answer is `retry_unknown`, nothing starts by itself, and the next attempt has a fresh key.
-- **A new code while a record is unconfirmed**, for the same Host, once from temporary to long-term and once from long-term to temporary, with the first attempt accepted and not accepted by the Host: the new attempt has a fresh key and no `retry`, and gets only the purpose of the new code. The old key never appears in the new role on either side. The same with two codes of the same purpose.
-- A retry with the new code instead of the old one fails and does not use up the new code. A changed client that sends `retry` with a foreign key, or starts a new attempt with the key of a guest or a paired device, is refused.
+- **A new code while a record is unconfirmed**, for the same Host, once from temporary to long-term and once from long-term to temporary, with the first attempt accepted and not accepted by the Host: the new attempt has a fresh key, a new `attempt` and `retry: false`, and gets only the purpose of the new code. The old key never appears in the new role on either side. The same with two codes of the same purpose.
+- A retry with the new code instead of the old one fails and does not use up the new code. A changed client that retries a foreign `attempt` with its own key, uses a kept `attempt` for a new request, or starts a new attempt with the key of a guest or a paired device, is refused.
 - Answers for "no code", "wrong code" and both purposes are equal in form and length.
 - A new code of either purpose voids the unused one and leaves clients connected.
 - Saving fails: the code works again. Hanging up after KE2 counts.
@@ -890,6 +897,9 @@ Ways to connect:
 - From outside, a **new attempt** with an empty `entry`, an old number and a used or expired `pass` are refused before KE2, and **the number of attempts does not change**. After **Change number**, a client with the old number uses up nothing.
 - **Retry through the relay after Change number**, without `entry` and with an old one, while a new unused code exists: with a kept record, the right old code returns the same token. A wrong code takes one of the 5 attempts of the record, and after the fifth the answer is `retry_unknown`. Without a kept record it is `retry_unknown` before KE2. In all these cases the attempts of the new code, inside and outside, do not change. After `retry_unknown`, a new attempt with the old number is refused and one with the current number succeeds.
 - **The app is restarted between KE3 and `code_result` of a long-term pairing with Host B, while Host A is paired.** Once B had accepted: the retry with the device key returns the token, and the pending entry becomes the pairing. Once B had not: `retry_unknown` deletes only the pending entry. In both cases `client_iroh.key` is unchanged byte for byte, and Host A reconnects without a code. The same if B refuses, if the entry expires, and if B was already paired before.
+- **Two pairings in a row of the same app with the same Host**, then a restart of the app, as two separate cases. In both, no counter of the unused code or of the other record changes, and `client_iroh.key` stays the same:
+  - *The second `code_finish` never arrives.* The retry of the second gets `retry_unknown` and deletes only its own entry. The pairing from the first attempt still connects. If the first result was lost as well, a retry of the first with its own code returns its token.
+  - *The second `code_finish` is accepted and the reply is lost.* The retry of the second returns the second token, and it connects. A retry of the first gets `retry_unknown`. If saving the second failed instead, the first token stays valid.
 - With the outside places full, a LAN client is served at once.
 - Directory and relay unreachable, and relay turned off: the code appears, discovery and manual IP work with both purposes. No request leaves the LAN with the relay turned off.
 - A false Host in the LAN with its own key and certificate, for discovery and `location`: the client fails and sends neither KE3 nor the code.
@@ -927,8 +937,8 @@ A phase is done when its own cases pass. It does not wait for clients that are b
 | --- | --- |
 | 1 | Expiry and return of numbers |
 | 2 | Generated codes, equal answers, changed purpose and messages from another exchange, on the level of the library |
-| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `retry` also through the relay after a changed number, a new code after an unconfirmed attempt, `code_used`, all state changes including failed saves, a guest connecting and the user revoking during a save with both outcomes, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, restart of the Host, logs and state files |
-| 4 | App: place of the key for both purposes, restart during a long-term pairing with the device key and other pairings untouched, false Host in the LAN, old Hosts, a click for takeover, short loss of network, terminal and file transfer during a takeover, restart of a paired app, nothing left of a temporary visit |
+| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `retry` also through the relay after a changed number, two attempts with the same device key, a new code after an unconfirmed attempt, `code_used`, all state changes including failed saves, a guest connecting and the user revoking during a save with both outcomes, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, restart of the Host, logs and state files |
+| 4 | App: place of the key for both purposes, restart during a long-term pairing with the device key and other pairings untouched, also with two attempts at the same Host, false Host in the LAN, old Hosts, a click for takeover, short loss of network, terminal and file transfer during a takeover, restart of a paired app, nothing left of a temporary visit |
 | 5 | Browser: place of the temporary key, reload and retry of an unconfirmed record in `sessionStorage`, a new code of the same purpose next to it, link with an empty cache, takeover from a guest with WebRTC, no automatic return after it, address and requests |
 | 6 | Browser: place of the long-term key, reload and retry of an unconfirmed record in IndexedDB, a new code with a change of purpose in both directions, takeover by a paired browser, restart of a paired browser |
 | 7 | Interface and tray: every state, no long-term and no old code while a guest has the desktop, message for a changed number |
