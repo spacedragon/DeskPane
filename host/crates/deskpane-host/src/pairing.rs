@@ -95,6 +95,11 @@ pub(crate) struct PairingCodes {
 }
 
 impl PairingCodes {
+    pub fn withdrawing(&self) -> bool {
+        self.current.is_some_and(|id| self.host.revoking(id)
+            || self.removing.iter().any(|(code, _)| *code == id))
+    }
+
     pub fn pairing_blocker(&self) -> Option<&'static str> {
         if self.restart_required() {
             Some("deskpane:desktop_cleanup_stalled")
@@ -125,7 +130,7 @@ impl PairingCodes {
     }
 
     pub fn open(&mut self, code: Option<String>, ttl: Duration) -> Option<String> {
-        if self.pairing_blocker().is_some() {
+        if self.withdrawing() || self.pairing_blocker().is_some() {
             return None;
         }
         self.prune_failures(Instant::now());

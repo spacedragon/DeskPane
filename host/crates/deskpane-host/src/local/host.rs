@@ -476,8 +476,9 @@ impl LocalHost {
             Some((access, text, seconds)) => (Some(access), text, seconds),
             None => (None, win.filter(|_| show_code).map(|w| w.code.clone()), win.map_or(0, |w| w.remaining_secs())),
         };
+        let diagnostics = access.is_some();
         Ok(Snapshot {
-            access: access.clone(),
+            access,
             foreground: None,
             elapsed,
             desktop,
@@ -485,9 +486,9 @@ impl LocalHost {
             clipboard_active: clipboard.generation() != 0,
             // Earlier readers require the fixed English fallback.
             input_error: if let Some(reason) = generation_error {
-                Some(deskpane_i18n::session_diagnostic(reason, access.is_some()).into())
+                Some(deskpane_i18n::session_diagnostic(reason, diagnostics).into())
             } else if pairing.restart_required() {
-                Some(deskpane_i18n::session_diagnostic("deskpane:desktop_cleanup_stalled", access.is_some()).into())
+                Some(deskpane_i18n::session_diagnostic("deskpane:desktop_cleanup_stalled", diagnostics).into())
             } else { (self.input_error)() },
             host,
             controller,
@@ -694,11 +695,14 @@ mod tests {
         };
         let admin = service_panel(Request::PrivateStatus {}, old).unwrap();
         assert!(admin.code.as_ref() == Some(&issued));
+        assert!(admin.invitation(false).is_some_and(|text| text.lines().next() == Some(issued.as_str())));
+        assert!(admin.invitation(true).is_none());
         let user = service_panel(Request::AccessStatus {}, |request| {
             assert_ne!(request.channel(), Channel::Admin);
             old(request)
         }).unwrap();
         assert!(user.code.is_none());
+        assert!(user.invitation(false).is_none());
     }
 
     #[tokio::test]

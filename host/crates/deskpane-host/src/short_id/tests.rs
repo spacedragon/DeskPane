@@ -2769,7 +2769,14 @@ async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write(
     let ((_, result), _) = tokio::join!(save, revoke);
     assert!(matches!(result, Message::CodeError { .. }));
     let failed = panel.apply(Request::AccessStatus {}).await.unwrap();
-    assert_eq!(failed.access.unwrap().status, OfferStatus::RemovalFailed);
+    assert_eq!(failed.access.as_ref().unwrap().status, OfferStatus::RemovalFailed);
+    for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+        assert!(!failed.allows_code(purpose));
+        let _ = panel.apply(purpose.request(false)).await;
+        let retained = panel.apply(Request::AccessStatus {}).await.unwrap().access.unwrap();
+        assert_eq!(retained.status, OfferStatus::RemovalFailed);
+        assert_eq!(retained.generation, generation);
+    }
     assert_eq!(f.rt.store.load_state().unwrap().paired_clients.len(), 1);
     assert!(f.rt.state.lock().await.paired_clients.is_empty());
     assert_eq!(cancel().await.unwrap().access.unwrap().status, OfferStatus::Withdrawn);

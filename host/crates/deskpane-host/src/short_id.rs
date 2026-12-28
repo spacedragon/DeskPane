@@ -586,6 +586,13 @@ impl HostRuntime {
         }
         let mut codes = self.codes();
         codes.endpoint.ok_or_else(deskpane_i18n::number_local)?;
+        if codes.withdrawing() {
+            return Err(if codes.current == codes.removal_failed {
+                deskpane_i18n::offer_retry()
+            } else {
+                deskpane_i18n::offer_saving()
+            });
+        }
         if purpose == Purpose::LongTerm {
             if let Some(reason) = codes.pairing_blocker() {
                 return Err(reason);

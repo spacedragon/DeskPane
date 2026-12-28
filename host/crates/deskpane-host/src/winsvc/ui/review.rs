@@ -399,7 +399,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 Some(id) => current(s, id),
                 None => s.enabled && s.code == displayed,
             };
-            match call(request) {
+            let reply = match request {
+                Request::PrivateStatus {} => service_panel(request, call),
+                _ => call(request),
+            };
+            match reply {
                 Ok(s) if live(&s) => {
                     let ready = CURRENT.with_borrow_mut(|v| {
                         let v = v.as_mut().unwrap();
@@ -451,7 +455,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 if allow && admin {
                     let code = CURRENT.with_borrow(|v| v.as_ref().unwrap().snapshot.code.clone());
                     if let Some(code) = code {
-                        if let Ok(s) = call(Request::PrivateStatus {}) {
+                        if let Ok(s) = service_panel(Request::PrivateStatus {}, call) {
                             if s.code.as_ref() == Some(&code) {
                                 let mut link = false;
                                 if s.access.as_ref().is_some_and(|a| a.link_available()) {

@@ -264,6 +264,10 @@ impl AccessPanel {
 
 impl Snapshot {
     pub fn allows_code(&self, purpose: Use) -> bool {
+        if self.access.as_ref().is_some_and(|a| matches!(a.status,
+            OfferStatus::Withdrawing | OfferStatus::RemovalFailed)) {
+            return false;
+        }
         self.enabled && match purpose {
             Use::Legacy => self.retry_seconds.is_none() && self.access.as_ref().is_none_or(|a| a.blocked.is_none()),
             _ => self.access.as_ref().is_some_and(|a| a.reach != Reach::LocalOnly
@@ -290,11 +294,11 @@ impl Snapshot {
     }
 
     pub fn invitation(&self, link: bool) -> Option<String> {
-        let panel = self.access.as_ref()?;
         let code = self.code.as_ref()?;
-        if panel.purpose == Use::Legacy {
+        let Some(panel) = self.access.as_ref().filter(|a| a.purpose != Use::Legacy) else {
+            // An older service only supplies the original pairing block.
             return (!link).then(|| self.pairing_info());
-        }
+        };
         if link {
             if !panel.link_available() {
                 return None;
