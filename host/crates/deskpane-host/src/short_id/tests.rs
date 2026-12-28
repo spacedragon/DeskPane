@@ -184,6 +184,36 @@ fn token(msg: Message) -> String {
     token.0.clone()
 }
 #[tokio::test]
+async fn guest_end_during_directory_wait() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let visit = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+    let (_conn, reply) = f.desktop(&ep, &visit, false, false).await;
+    assert!(matches!(reply, MessageBody::Welcome(_)));
+    let (release, wait) = tokio::sync::oneshot::channel::<String>();
+    let mut pending: Option<crate::directory::ChangeReply> =
+        Some(Box::pin(async { wait.await.unwrap() }));
+    let input = format!("guest-end {}\n", deskpane_iroh::device_id(ep.id()));
+    let mut lines = BufReader::new(input.as_bytes()).lines();
+    let line = timeout(
+        Duration::from_secs(1),
+        crate::cli::next_command(&mut lines, true, &mut pending),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    f.rt.end_session(Some(&crate::cli::revoke_id(&line).unwrap()))
+        .await;
+    assert!(f.rt.state.lock().await.temporary.is_empty());
+    assert!(pending.is_some());
+    release.send("Number unchanged.".into()).unwrap();
+    assert_eq!(pending.unwrap().await, "Number unchanged.");
+}
+
+#[tokio::test]
 async fn cancel_legacy_window_preserves_guest_reconnect() {
     let f = Fixture::new().await;
     let ep = endpoint().await;
