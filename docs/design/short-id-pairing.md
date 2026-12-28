@@ -138,7 +138,14 @@ A code only decides **who** gets in. Its purpose decides **what** the Host grant
 
 - The purpose, and on Linux the choice about sound, are fixed at creation and part of the record. No message can change them.
 - An unused long-term code also becomes VOID when a guest connects (section 4.5).
-- **VOID is final and takes precedence over a failed save.** Everything that voids a code also marks one that is in CLAIMING: a guest connects (long-term codes only), it is revoked or replaced, its time is over, access is turned off. If saving then fails, the code becomes VOID and never ACTIVE again. The mark and the return to ACTIVE are decided under the state lock.
+- **VOID is final and takes precedence over a failed save.** Everything that voids an unused code also affects one that is in CLAIMING, in one of two ways, decided under the state lock:
+
+  | During CLAIMING | Saving succeeds | Saving fails |
+  | --- | --- | --- |
+  | **The user withdraws it:** revokes the code or turns off access | The pairing is withdrawn and removed from disk again. The code is VOID | The code is VOID |
+  | **It can only no longer be reused:** a guest connects (long-term codes only), another code replaces it, its time is over, the attempts are used up | The pairing is valid and the code USED, because the client proved the code in time | The code is VOID |
+
+  In no case does the code become ACTIVE again. A withdrawn client gets a refusal and no token. The Host reports the revocation as done only when no pairing is left on disk. Until then the device is locked out, and the Host retries like after a failed removal (section 5.1).
 - **Only a verified and admitted client uses up a code.** Opening the link, a preview, looking up the number and a wrong code do not. A wrong code counts as a failed attempt.
 - **The change to CLAIMING happens under the state lock of the Host**, like today's redemption, for all ways to connect. If two clients submit the right code together, one wins, even if one uses the LAN and the other the internet. The other waits for the outcome and gets `code_used`: 「此码已被使用」. If saving failed and the code was not voided meanwhile, it is active again and the other client may take it. If it was voided, the other client gets the general answer.
 - **`code_used` goes only to a client that proved the code.** Everyone else gets one answer for wrong, expired, revoked and missing codes, so a stranger cannot learn whether a code exists. This precise answer is available until the Host creates the next code or the 10 minutes end. After that, the old code is a wrong code for everybody except the client that used it: it gets the general answer and counts as an attempt on the new code.
@@ -195,7 +202,7 @@ Measures without a limit: the Host shows every guest with its name, state, durat
 
 - **While a guest has the desktop open, the Host creates no long-term codes**, neither in the interface nor in the console nor through the service pipe. This includes old six-digit codes, which always pair for the long term. The user has to disconnect the guest first.
 - **When a guest connects, also when it reconnects, an unused long-term code becomes invalid.** Both rules are checked under the state lock, in the same step that gives the guest the desktop. So either the code comes first and is voided, or the guest comes first and the code is refused. No picture is sent before.
-- A pairing whose client has already proven the code (CLAIMING) is completed. **If saving it fails, the code is void** and does not become active again while the guest watches the screen (section 4.2).
+- A pairing whose client has already proven the code (CLAIMING) is completed, unless the user revokes it. **If saving it fails, the code is void** and does not become active again while the guest watches the screen (section 4.2).
 - Temporary codes can still be created. Someone who reads one gets no more than the guest already has.
 
 This is a barrier against a careless moment, not against a guest who controls the computer and installs something else.
@@ -207,13 +214,13 @@ This is a barrier against a careless moment, not against a guest who controls th
 | Action | Effect | Session in progress |
 | --- | --- | --- |
 | Revoke the unused code | Invalid at once, for all ways to connect. A client that is still being verified is refused | None |
-| Revoke while a pairing is being saved | The pending pairing is withdrawn. The existing withdrawal mechanism already covers this race | None |
+| Revoke while a pairing is being saved | The pending pairing is withdrawn, whether saving succeeds or fails (section 4.2). The existing withdrawal mechanism is reused | None |
 | Create another code, whatever its purpose | The unused code becomes invalid | Not affected |
 | Remove a paired device or browser | Token removed from memory at once and then from disk | All its desktops, terminals and transfers end at once |
 | Host disconnects a guest, or revokes its used code | The guest loses its right to reconnect at once | Ends at once |
 | A paired device takes over from a guest | The guest keeps its right to reconnect for 5 minutes | The guest's desktop connection ends |
 | A guest connects or reconnects | An unused long-term code becomes invalid | Not affected |
-| Turn off remote access | The code and all guests end. Pairings stay but cannot connect | All end |
+| Turn off remote access | The code and all guests end. Completed pairings stay but cannot connect. One that is still being saved is withdrawn | All end |
 | Restart the Host | The code and all guests end. Pairings stay | All end, paired devices can return |
 
 - If saving a removal fails, the device stays locked out and the Host retries, as today.
@@ -322,7 +329,7 @@ Both sides put the following into the OPAQUE context as fields with a length in 
 
 Both checks happen on the client and use one answer of the Host. They do not give anybody a second guess. A client that does not support the purpose stops before KE3. That costs one attempt, but the code stays valid.
 
-**Which key.** The client cannot know the purpose when it connects, so every attempt with a new code uses a fresh key.
+**Which key.** The client cannot know the purpose when it connects, so every attempt with a new code uses a fresh key. The exception is a browser that still has an unconfirmed key for this Host (section 8.3).
 
 | Client, purpose | After KE2 |
 | --- | --- |
@@ -425,6 +432,8 @@ The Windows service already opens UDP in the firewall ([`installer.rs:843`](../.
 The link is `https://deskpane.app/#id=482913057&key=K7Q2MX`. The part after `#` is not sent to the server. With `?id=…&key=…`, number and code would be in every page request, in possible Cloudflare logs and in requests from preview robots, so the operator of the page and the directory could see the code. **The Host creates links only for the temporary purpose.** The page cannot see the purpose before connecting. If someone builds a link with a long-term code by hand, the page treats it like the same code typed in.
 
 1. A small classic script `link.js` is the first script in `<head>`. It reads `location.hash`, immediately calls `history.replaceState(null, '', location.pathname)` and keeps the values in memory. It does not wait for modules or WebAssembly. The content security policy allows it, because it is a file of the same origin.
+   - **Allowed before the fragment is removed:** the page itself and its static files from the same origin, which the browser requests on its own: `link.js`, and what it loads ahead, such as style sheet, icons, manifest and modules. With an empty cache these requests cannot be avoided. They contain neither the fragment nor, because of `no-referrer`, the address of the page.
+   - **Must wait:** every request that the code of the page starts: WebAssembly, directory, relay and WebRTC. The modules run after `link.js` and start only if it has run. If it could not be loaded, the main module removes the fragment itself, starts nothing else and asks the user to open the link again.
 2. The same function handles `hashchange`, if someone opens a second link in the same tab.
 3. The page fills in number and code and shows **Connect**. **It never connects by itself.** Preview robots and scanners that run JavaScript therefore do not use up the code. The click is also needed to allow sound.
 4. Malformed values are dropped without repeating them. The page reports nothing to anyone, and `Referrer-Policy: no-referrer` stays.
@@ -472,7 +481,7 @@ A report that arrives later completes the display without changing the code. A H
 
 ### 8.1 Temporary visit
 
-The key, public key, relay and Host name go to `sessionStorage` when KE2 has shown the temporary purpose, before the page sends KE3. The token follows as soon as it arrives. After a reload the page reconnects by itself, but not after a takeover. Sound waits for a click. The page stops after 5 minutes instead of 2 (`GIVE_UP_MS`). The desktop app keeps the same values in memory only.
+The key, public key and relay go to `sessionStorage` when KE2 has shown the temporary purpose, before the page sends KE3. Token and Host name follow with `code_result`. Until then the record is unconfirmed (section 8.3). After a reload with a confirmed record the page reconnects by itself, but not after a takeover. Sound waits for a click. The page stops after 5 minutes instead of 2 (`GIVE_UP_MS`). The desktop app keeps the same values in memory only.
 
 | Risk | Handling |
 | --- | --- |
@@ -487,7 +496,7 @@ Today the page promises to store nothing, and a browser test checks it (`session
 
 **The device key cannot be a non-exportable WebCrypto key.** iroh 1.7 holds the raw Ed25519 key in `SecretKey` and signs in a synchronous rustls call (`iroh/src/tls/resolver.rs`), while WebCrypto only signs asynchronously and does not give the key out **[source]**. The proposal is:
 
-- IndexedDB holds one record per Host: public key, relay, Host name, token and the device key, encrypted with a non-exportable AES-GCM key that is stored in the same database.
+- IndexedDB holds one record per Host: public key, relay, Host name, token and the device key. Host name and token are missing until the pairing is confirmed (section 8.3). The record is encrypted with a non-exportable AES-GCM key that is stored in the same database.
 - This keeps the raw key out of simple dumps. **It does not protect against a script of the same origin or against someone with access to the browser profile.** The document for users must say so.
 - Each Host gets its own key, so Hosts cannot recognize the same browser, and two tabs can use two Hosts.
 - Possible later: a second, non-exportable signing key that the Host checks at every connection. A stolen record would then be useless elsewhere. This needs a protocol extension and is not planned for the first version.
@@ -500,9 +509,16 @@ Today the page promises to store nothing, and a browser test checks it (`session
 | Several tabs | One tab per Host, by Web Lock. The second one offers 「在此标签页中打开」 and asks the first through `BroadcastChannel` to close its session |
 | Unpair in the browser | The page asks the Host to remove its own token, then deletes the record. If the Host is unreachable, it deletes only the record and says that the Host still lists this browser |
 
-The page writes the record as soon as KE2 has shown the long-term purpose, before KE3, and marks it as unconfirmed until the token arrives. An unconfirmed record is not listed. It is deleted after 15 minutes.
-
 A paired browser gets the desktop only: no terminal, files, clipboard, gamepad or Host updates. It can take over from a guest like the app. The page offers none of these, and a browser profile is easier to steal than the key of the app. `PairedClient` gets a `kind`, and its existing flags stay off. `Snapshot::withholds` must not report such a device as restricted by an old Host. The kind is a statement of the client. Whoever holds a long-term code could claim to be the app, which is what the code permits.
+
+### 8.3 Unconfirmed records
+
+For both purposes the page writes the record after KE2 and before KE3. At this point it has neither a token nor a Host name, because both arrive only with `code_result`. The record is marked as unconfirmed, and **the name is absent, not guessed**: a name from elsewhere would not be verified.
+
+- `code_result` adds token and Host name and removes the mark in one write.
+- An unconfirmed record is not listed as a paired Host, and the page never connects with it by itself.
+- **After a reload** the page shows the normal form with 「上次连接未完成，请再次输入短号和码」. The code is not stored, so the user enters it again. If the number leads to the public key of the record, the page uses the stored key instead of a fresh one. If the Host had already accepted the client, it repeats the result (section 4.2). Otherwise this is a normal attempt.
+- The record is deleted after 15 minutes or when the Host refuses the client after KE3. A lost connection does not delete it.
 
 ## 9. Directory
 
@@ -825,7 +841,7 @@ Each phase is one pull request that can be merged alone. No phase shows a featur
 | 2 | **Codes and key exchange.** Number, code, OPAQUE wrapper with purpose in the context, `device` signature, messages, documentation of the protocol | New crate `deskpane-code`, `deskpane-protocol`, `protocol/schema.md` | Tests for wrong code, wrong key, wrong connection, changed purpose and swapped messages. Builds for all platforms and WebAssembly in CI, size recorded |
 | 3 | **Host.** One code record, new ALPN, `locate`, divided attempts, guests, takeover, no long-term codes while a guest has the desktop, code and approval side by side, reports, console commands. No new interface | `iroh_server.rs`, `server.rs`, `session.rs`, `temporary.rs`, `pairing.rs`, `policy.rs`, `config.rs`, `cli.rs`, `README.md` | The cases for phase 3 in 12.2 pass with a test client, against a local directory, and those for the LAN without any directory |
 | 4 | **App.** Three tabs with one code, both purposes, temporary key in memory, takeover, lookup for paired Hosts with a new relay | `main_window.rs`, `main_window/pairing.rs`, `transport/`, `controller.rs`, catalog | Every way works with a console Host for both purposes. Nothing of a temporary visit remains on disk. No lookup from `presence.rs`. The cases for phase 4 in 12.2 |
-| 5 | **Browser, temporary.** Link, both fields, `sessionStorage`, tab lock, session keys still accepted. Stops before KE3 for long-term codes | `client-web/`, `package-web.sh`, `docs/web-client.md` | Reload continues the visit, a duplicated tab does not. The link leaves the address before any other request. A page that only loads uses up nothing. The cases for phase 5 in 12.2 |
+| 5 | **Browser, temporary.** Link, both fields, `sessionStorage`, tab lock, session keys still accepted. Stops before KE3 for long-term codes | `client-web/`, `package-web.sh`, `docs/web-client.md` | Reload continues the visit, a duplicated tab does not. The link leaves the address before the page's code starts any request, also with an empty cache (section 7.4). A page that only loads uses up nothing. The cases for phase 5 in 12.2 |
 | 6 | **Browser, long-term.** IndexedDB, list, unpairing, access kind instead of `guest`, takeover | `client-web/`, `session.rs`, `policy.rs`, `local/` | WebRTC works for paired browsers. Terminal, files and updates are refused. Removing it on the Host ends the session at once. The cases for phase 6 in 12.2 |
 | 7 | **Host interface.** One code area, purpose, countdown, link, guests, devices, old code, tray, elevation | `local_host.rs`, `local/`, `winsvc/`, catalog, `docs/pairing.md` | All states of 7.6 and 10.2 on Windows, Linux and macOS in three languages. Old trays work with the new service. The cases for phase 7 in 12.2 |
 | 8 | **Only TCP.** The exchange over TLS for long-term pairing | `server.rs`, `session.rs`, `transport/tls.rs`, `deskpane-code` | **New** pairings of two updated sides work with UDP blocked and, as a separate test, with QUIC turned off on the Host. The certificate is saved. Reconnecting an existing pair is tested separately. Temporary codes are refused and stay valid |
@@ -845,10 +861,12 @@ Codes and purposes:
 - The answer to `code_finish` is dropped: the same key gets the same token, before and after a newer code is created. Another key with the used code gets `code_used` before that, and afterwards the general answer for wrong codes.
 - For a temporary code, a client that claims the long-term purpose, sends `device`, changes KE2 or repeats messages from another exchange never appears in the saved list. A changed purpose in the context makes the check of KE2 fail.
 - The key is in its final place before KE3 leaves the client, for all four rows in 6.2. The app writes nothing to disk for a temporary code.
+- Reload after KE3 and before `code_result`, for `sessionStorage` and IndexedDB, with a client that never knew a Host name: the record is read without error, has no name and no token, is not listed and does not connect by itself. Entering the code again gives the same token if the Host had accepted, and then the record has the verified name.
 - Answers for "no code", "wrong code" and both purposes are equal in form and length.
 - A new code of either purpose voids the unused one and leaves clients connected.
 - Saving fails: the code works again. Hanging up after KE2 counts.
-- Saving fails after a guest connected during CLAIMING: the long-term code is VOID, a second client with the right code is refused, and no order of events makes it active again. The same for revoking, replacing, expiry and turning off access during CLAIMING. A temporary code in CLAIMING is not affected by a connecting guest. If saving succeeds, the pairing is valid.
+- **A guest connects while a long-term pairing is being saved**, with the write held up. If the write fails, the code is VOID, a second client with the right code is refused, and no order of events makes it active again. If it succeeds, the pairing is valid, also after a restart. The same for replacing, expiry and used up attempts. A temporary code in CLAIMING is not affected by a connecting guest.
+- **The user revokes the code while the pairing is being saved**, with the write held up, once with a successful and once with a failed write. In both cases the client gets no token, the code is VOID, and after the revocation is reported as done and the Host restarted there is no usable pairing. If the removal itself fails at first, the device is locked out and the revocation is not reported as done until a retry succeeds. The same for turning off access, then restarting and turning it on again.
 - A million generated codes: each has a letter, none has I, L, O or U.
 
 Ways to connect:
@@ -862,6 +880,7 @@ Ways to connect:
 - A Host returns after 179, 181, 364 and 366 days without a report, with its old number free and taken: number and lookup as in section 3 (phase 1 with a controlled clock, the message in phase 7).
 - Nearby approval succeeds while a code is unused, and the code is still valid afterwards.
 - Only TCP: a new long-term pairing with UDP blocked and another with QUIC turned off, then reconnecting an existing pair in both situations. Port 39450 taken by another program: the reported port is used.
+- Opening a temporary link with an empty cache and a delayed `link.js`: until the fragment is removed, only the page and static files of the same origin are requested, and no request contains number, code or referrer. WebAssembly, directory, relay and WebRTC come later. If `link.js` cannot be loaded, the fragment is removed and none of them is requested.
 - Mixed versions as in section 11. A new client never sends a code with a letter to an old or pretended old Host.
 
 Guests and control:
@@ -892,10 +911,10 @@ A phase is done when its own cases pass. It does not wait for clients that are b
 | --- | --- |
 | 1 | Expiry and return of numbers |
 | 2 | Generated codes, equal answers, changed purpose and messages from another exchange, on the level of the library |
-| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `code_used`, all state changes including failed saves, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, restart of the Host, logs and state files |
+| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `code_used`, all state changes including failed saves, a guest connecting and the user revoking during a save with both outcomes, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, restart of the Host, logs and state files |
 | 4 | App: place of the key for both purposes, false Host in the LAN, old Hosts, a click for takeover, short loss of network, terminal and file transfer during a takeover, restart of a paired app, nothing left of a temporary visit |
-| 5 | Browser: place of the temporary key, takeover from a guest with WebRTC, no automatic return after it, address and requests |
-| 6 | Browser: place of the long-term key, takeover by a paired browser, restart of a paired browser |
+| 5 | Browser: place of the temporary key, reload of an unconfirmed record in `sessionStorage`, link with an empty cache, takeover from a guest with WebRTC, no automatic return after it, address and requests |
+| 6 | Browser: place of the long-term key, reload of an unconfirmed record in IndexedDB, takeover by a paired browser, restart of a paired browser |
 | 7 | Interface and tray: every state, no long-term and no old code while a guest has the desktop, message for a changed number |
 | 8 | Only TCP, new pairing and reconnecting |
 | First release | All cases together, mixed versions and the real devices |
