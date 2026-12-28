@@ -39,6 +39,12 @@ function publicCandidate(line) {
     && ['host', 'srflx'].includes(kind) && Number(port) >= 1024 && scope(address).startsWith('public');
 }
 
+const LOCAL_DEADLINE = 3500;
+const INTERNET_DEADLINE = 5500;
+const LAN_GRACE = 250;
+const PUBLIC_CHECK_WINDOW = 3000;
+const MAX_INTERNET_DEADLINE = 7500;
+
 export class LanPath {
   #internet = false;
   #local = new Set();
@@ -53,6 +59,9 @@ export class LanPath {
   #pending = null;
   #flush = null;
   #timer;
+  #started = 0;
+  #deadline = 0;
+  #answered = false;
   #closed = false;
   #pong = 0;
   #firstFrame;
@@ -72,7 +81,10 @@ export class LanPath {
 
   async start(audio, internet = false) {
     this.#internet = internet;
-    this.#timer = setTimeout(() => this.#fail('timeout'), internet ? 5500 : 3500);
+    this.#started = performance.now();
+    const budget = internet ? INTERNET_DEADLINE : LOCAL_DEADLINE;
+    this.#deadline = this.#started + budget;
+    this.#timer = setTimeout(() => this.#fail('timeout'), budget);
     try {
       const iceServers = internet ? [{ urls: 'stun:stun.cloudflare.com:3478' }] : [];
       const pc = this.#pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
@@ -121,7 +133,30 @@ export class LanPath {
     this.#pc.addIceCandidate({ candidate, sdpMLineIndex: 0 }).catch(() => {});
   }
 
+  #expired() {
+    return !this.active && performance.now() >= this.#deadline;
+  }
+
+  #ensureWindow(minRemaining) {
+    if (!this.#internet || this.#closed || this.active) return;
+    const now = performance.now();
+    if (now >= this.#deadline) return;
+    const target = Math.min(this.#started + MAX_INTERNET_DEADLINE, now + minRemaining);
+    if (target <= this.#deadline) return;
+    this.#deadline = target;
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => this.#fail('timeout'), Math.max(0, target - now));
+  }
+
   async answer(sdp) {
+    if (this.#closed || this.#answered || !this.#pc) return;
+    if (this.#expired()) return this.#fail('timeout');
+    this.#answered = true;
+    if (this.#internet) {
+      // Reserve the bounded public checking window before awaiting SDP apply
+      // so a slow setRemoteDescription cannot trip the initial 5500ms timer.
+      this.#ensureWindow(LAN_GRACE + PUBLIC_CHECK_WINDOW);
+    }
     try {
       // Start with private Host addresses. Defer public host and reflexive
       // addresses in both directions until the LAN has had a head start.
@@ -131,12 +166,22 @@ export class LanPath {
         return '';
       });
       await this.#pc.setRemoteDescription({ type: 'answer', sdp });
-      if (this.#internet && !this.#closed) this.#grace = setTimeout(() => {
-        if (this.#closed || this.active) return;
-        this.#trickle = true;
-        for (const line of this.#local) this.#on.candidate(line);
-        for (const line of this.#remote) this.#add(line);
-      }, 250);
+      if (this.#closed || this.active) return;
+      if (this.#expired()) return this.#fail('timeout');
+      if (this.#internet && !this.#trickle) {
+        // Slow signalling must not starve public ICE checks after the answer
+        // arrives, while keeping total negotiation bounded on silence.
+        this.#ensureWindow(LAN_GRACE + PUBLIC_CHECK_WINDOW);
+        clearTimeout(this.#grace);
+        this.#grace = setTimeout(() => {
+          if (this.#closed || this.active) return;
+          if (this.#expired()) return this.#fail('timeout');
+          this.#ensureWindow(PUBLIC_CHECK_WINDOW);
+          this.#trickle = true;
+          for (const line of this.#local) this.#on.candidate(line);
+          for (const line of this.#remote) this.#add(line);
+        }, LAN_GRACE);
+      }
     } catch {
       this.#fail('answer');
     }
@@ -145,6 +190,7 @@ export class LanPath {
   #message(data) {
     if (this.#closed) return;
     if (data === 'ready' && !this.active) {
+      if (this.#expired()) return this.#fail('timeout');
       clearTimeout(this.#timer);
       this.active = true;
       this.#pong = performance.now();

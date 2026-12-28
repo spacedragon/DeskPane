@@ -3,12 +3,47 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::atomic::Ordering::Relaxed,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use str0m::Candidate;
 use tokio::{net::UdpSocket, time::timeout};
 
 use super::stats::Stats;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum StunLookupOutcome {
+    #[default]
+    Pending,
+    Resolved,
+    Timeout,
+    DnsError,
+    Empty,
+    NoAcceptable,
+}
+
+impl StunLookupOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Resolved => "resolved",
+            Self::Timeout => "timeout",
+            Self::DnsError => "dns_error",
+            Self::Empty => "empty",
+            Self::NoAcceptable => "no_acceptable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StunDiscovery {
+    pub outcome: StunLookupOutcome,
+    pub elapsed_ms: Option<u64>,
+    pub v4_total: u64,
+    pub v6_total: u64,
+    pub v4_public: u64,
+    pub v4_bench: u64,
+    pub v4_other: u64,
+}
 
 pub(super) fn public(ip: IpAddr) -> bool {
     match ip {
@@ -72,18 +107,64 @@ pub(super) fn remote(line: &str, isolated: bool) -> Option<Candidate> {
     (c.addr().ip() == ip && c.addr().port() >= 1024).then_some(c)
 }
 
-pub(super) async fn server() -> Option<SocketAddr> {
+fn classify_server_lookup<I: IntoIterator<Item = SocketAddr>>(
+    result: Result<std::io::Result<I>, ()>,
+    elapsed_ms: u64,
+) -> (Option<SocketAddr>, StunDiscovery) {
+    let mut discovery = StunDiscovery {
+        elapsed_ms: Some(elapsed_ms),
+        ..Default::default()
+    };
+    let addrs = match result {
+        Err(()) => {
+            discovery.outcome = StunLookupOutcome::Timeout;
+            return (None, discovery);
+        }
+        Ok(Err(_)) => {
+            discovery.outcome = StunLookupOutcome::DnsError;
+            return (None, discovery);
+        }
+        Ok(Ok(addrs)) => addrs,
+    };
+    let mut selected = None;
+    for sa in addrs {
+        match sa.ip() {
+            IpAddr::V6(_) => discovery.v6_total += 1,
+            IpAddr::V4(ip) => {
+                discovery.v4_total += 1;
+                if public(IpAddr::V4(ip)) {
+                    discovery.v4_public += 1;
+                    selected.get_or_insert(sa);
+                } else if matches!(ip.octets(), [198, 18 | 19, ..]) {
+                    discovery.v4_bench += 1;
+                } else {
+                    discovery.v4_other += 1;
+                }
+            }
+        }
+    }
+    discovery.outcome = if selected.is_some() {
+        StunLookupOutcome::Resolved
+    } else if discovery.v4_total == 0 && discovery.v6_total == 0 {
+        StunLookupOutcome::Empty
+    } else {
+        StunLookupOutcome::NoAcceptable
+    };
+    (selected, discovery)
+}
+
+pub(super) async fn server() -> (Option<SocketAddr>, StunDiscovery) {
     // Give authenticated on-link checks a head start. The caller cancels
     // this future on LAN success or session shutdown.
     tokio::time::sleep(Duration::from_millis(250)).await;
-    timeout(
+    let started = Instant::now();
+    let result = timeout(
         Duration::from_secs(2),
         tokio::net::lookup_host(("stun.cloudflare.com", 3478)),
     )
     .await
-    .ok()?
-    .ok()?
-    .find(|s| s.is_ipv4() && public(s.ip()))
+    .map_err(|_| ());
+    classify_server_lookup(result, started.elapsed().as_millis() as u64)
 }
 
 const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
@@ -235,5 +316,50 @@ mod tests {
             Some("8.8.8.8:34567".parse().unwrap())
         );
         assert!(probe.mapped(from, &buf[..n]).is_none());
+    }
+
+    #[test]
+    fn stun_lookup_classification_separates_error_empty_unacceptable_and_timeout() {
+        let (addr, d) = classify_server_lookup::<Vec<SocketAddr>>(Err(()), 2000);
+        assert_eq!(addr, None);
+        assert_eq!(d.outcome, StunLookupOutcome::Timeout);
+        assert_eq!(d.elapsed_ms, Some(2000));
+
+        let (addr, d) = classify_server_lookup::<Vec<SocketAddr>>(
+            Ok(Err(std::io::Error::other("dns failure"))),
+            14,
+        );
+        assert_eq!(addr, None);
+        assert_eq!(d.outcome, StunLookupOutcome::DnsError);
+
+        let (addr, d) = classify_server_lookup(Ok(Ok(Vec::<SocketAddr>::new())), 22);
+        assert_eq!(addr, None);
+        assert_eq!(d.outcome, StunLookupOutcome::Empty);
+
+        let bench_and_v6: Vec<SocketAddr> = vec![
+            "198.18.0.15:3478".parse().unwrap(),
+            "192.168.1.1:3478".parse().unwrap(),
+            "[2606:4700:4700::1111]:3478".parse().unwrap(),
+        ];
+        let (addr, d) = classify_server_lookup(Ok(Ok(bench_and_v6)), 543);
+        assert_eq!(addr, None);
+        assert_eq!(d.outcome, StunLookupOutcome::NoAcceptable);
+        assert_eq!(
+            (d.v4_total, d.v6_total, d.v4_public, d.v4_bench, d.v4_other),
+            (2, 1, 0, 1, 1)
+        );
+
+        let mixed: Vec<SocketAddr> = vec![
+            "198.18.0.15:3478".parse().unwrap(),
+            "[2606:4700:4700::1111]:3478".parse().unwrap(),
+            "8.8.8.8:3478".parse().unwrap(),
+        ];
+        let (addr, d) = classify_server_lookup(Ok(Ok(mixed)), 37);
+        assert_eq!(addr, Some("8.8.8.8:3478".parse().unwrap()));
+        assert_eq!(d.outcome, StunLookupOutcome::Resolved);
+        assert_eq!(
+            (d.v4_total, d.v6_total, d.v4_public, d.v4_bench, d.v4_other),
+            (2, 1, 1, 1, 0)
+        );
     }
 }

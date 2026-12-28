@@ -6,17 +6,75 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RouteSlot {
+    #[default]
+    Empty,
+    Pending,
+    Ready(deskpane_iroh::UdpRouteCheck),
+    Unavailable,
+}
+
+impl RouteSlot {
+    pub fn ready(self) -> Option<deskpane_iroh::UdpRouteCheck> {
+        match self {
+            Self::Ready(check) => Some(check),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SocketRoutes {
+    pub stun: RouteSlot,
+    pub remote: RouteSlot,
+}
+
+impl SocketRoutes {
+    pub fn reserve(&mut self, is_stun: bool) -> bool {
+        let slot = if is_stun {
+            &mut self.stun
+        } else {
+            &mut self.remote
+        };
+        if matches!(slot, RouteSlot::Empty) {
+            *slot = RouteSlot::Pending;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn publish(&mut self, is_stun: bool, result: Option<deskpane_iroh::UdpRouteCheck>) {
+        let slot = if is_stun {
+            &mut self.stun
+        } else {
+            &mut self.remote
+        };
+        *slot = match result {
+            Some(check) => RouteSlot::Ready(check),
+            None => RouteSlot::Unavailable,
+        };
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Socket {
     pub kind: &'static str,
+    pub family: &'static str,
     pub probes: AtomicU64,
     pub mapped: AtomicU64,
     pub outbound: AtomicU64,
+    pub outbound_fail: AtomicU64,
     pub checks: AtomicU64,
     pub on_link: AtomicU64,
+    pub inbound_responses: AtomicU64,
+    pub inbound_other: AtomicU64,
+    pub dropped_source: AtomicU64,
+    pub forwarded: AtomicU64,
     pub responses: AtomicU64,
-    #[cfg(test)]
     pub recoverable_errors: AtomicU64,
+    pub routes: Mutex<SocketRoutes>,
 }
 
 // Count STUN Binding datagrams, not arbitrary UDP or authenticated peers.
@@ -38,6 +96,7 @@ struct SelectedPair {
 pub(super) struct Counts {
     ice: Option<str0m::IceConnectionState>,
     pair: Option<SelectedPair>,
+    pub stun: super::ice::StunDiscovery,
     pub remote_candidates: u64,
     pub ready_ms: Option<u64>,
     pub rtp_bytes: u64,
@@ -119,12 +178,31 @@ impl Stats {
             remote_candidates=c.remote_candidates, selected_replies=pair.replies, socket=?pair.socket, ready_ms=?c.ready_ms, rtp_bytes=c.rtp_bytes,
             h264_frames=c.video, opus_packets=c.audio, dc_messages=c.dc_messages, dc_bytes=c.dc_bytes,
             input_received=c.input_received, input_applied=c.input_applied, presentation_reports=c.presentation_reports,
+            stun_outcome=c.stun.outcome.as_str(), stun_ms=?c.stun.elapsed_ms, stun_v4=c.stun.v4_total, stun_v6=c.stun.v6_total,
+            stun_v4_public=c.stun.v4_public, stun_v4_bench=c.stun.v4_bench, stun_v4_other=c.stun.v4_other,
             "WebRTC session");
         for (index, socket) in self.sockets.iter().enumerate() {
-            tracing::info!(target: "deskpane_host::webrtc", session, socket=index, interface=socket.kind,
+            tracing::info!(target: "deskpane_host::webrtc", session, socket=index, interface=socket.kind, family=socket.family,
                 stun_probes=socket.probes.load(Relaxed), stun_mapped=socket.mapped.load(Relaxed),
-                outbound_checks=socket.outbound.load(Relaxed), checks=socket.checks.load(Relaxed), same_subnet=socket.on_link.load(Relaxed),
-                replies=socket.responses.load(Relaxed), "WebRTC ICE");
+                outbound_checks=socket.outbound.load(Relaxed), outbound_fail=socket.outbound_fail.load(Relaxed),
+                checks=socket.checks.load(Relaxed), same_subnet=socket.on_link.load(Relaxed),
+                inbound_responses=socket.inbound_responses.load(Relaxed), inbound_other=socket.inbound_other.load(Relaxed),
+                dropped_source=socket.dropped_source.load(Relaxed), forwarded=socket.forwarded.load(Relaxed),
+                replies=socket.responses.load(Relaxed), recv_errors=socket.recoverable_errors.load(Relaxed), "WebRTC ICE");
+            let (stun_route, remote_route) = {
+                let routes = socket.routes.lock().unwrap();
+                (routes.stun.ready(), routes.remote.ready())
+            };
+            for (target_kind, check) in [("stun", stun_route), ("remote", remote_route)] {
+                let Some(r) = check else { continue };
+                tracing::info!(target: "deskpane_host::webrtc", session, socket=index, interface=socket.kind, family=socket.family,
+                    target_kind, sys_ok=r.sys_ok, sys_if_kind=r.sys_if_kind, sys_same_if=r.sys_same_if,
+                    sys_same_src=r.sys_same_src, sys_on_link=r.sys_on_link, src_ok=r.src_ok, src_if_kind=r.src_if_kind,
+                    src_same_if=r.src_same_if, src_matches_sys_if=r.src_matches_sys_if,
+                    unbound_connect_ok=r.unbound_connect_ok, unbound_connect_same_src=r.unbound_connect_same_src,
+                    bound_connect_ok=r.bound_connect_ok, weak_host_send=?r.weak_host_send, weak_host_recv=?r.weak_host_recv,
+                    "WebRTC route");
+            }
         }
     }
 }
