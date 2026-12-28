@@ -1164,6 +1164,10 @@ message!(cancel_code,
     "Invalidate code",
     "作废配对码",
     "作廢配對碼");
+message!(desktop_cleaning,
+    "Wait for the previous desktop session to finish closing before creating a pairing code.",
+    "请等上一个桌面会话关闭后再生成配对码。",
+    "請等上一個桌面工作階段關閉後再產生配對碼。");
 message!(pair_guest_active,
     "A guest is using the desktop. Disconnect the guest before creating a pairing code.",
     "访客正在使用桌面，请先断开访客再生成配对码。",

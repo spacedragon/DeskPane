@@ -210,7 +210,7 @@ impl Snapshot {
     #[cfg(any(windows, test))]
     pub(crate) fn generation_error(&self) -> Option<&str> {
         match self.input_error.as_deref()? {
-            id @ ("deskpane:pair_guest_active" | "deskpane:desktop_cleanup_stalled") =>
+            id @ ("deskpane:pair_guest_active" | "deskpane:desktop_cleaning" | "deskpane:desktop_cleanup_stalled") =>
                 Some(deskpane_i18n::peer_message(id)),
             _ => None,
         }

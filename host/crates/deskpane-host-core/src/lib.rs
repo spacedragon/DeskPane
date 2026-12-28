@@ -337,7 +337,7 @@ impl Host {
         audio: bool,
     ) -> Result<(Id, &Code), Error> {
         self.tick(now);
-        if self.disabled || (purpose == Purpose::LongTerm && self.guest_open()) {
+        if self.disabled || (purpose == Purpose::LongTerm && (self.guest_open() || self.cleaning())) {
             return Err(Error::Refused);
         }
         let id = self.id();

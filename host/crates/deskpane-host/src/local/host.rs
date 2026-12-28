@@ -286,13 +286,7 @@ impl LocalHost {
                     clear(&mut pending, Decision::Cancelled);
                 } else {
                     let codes = rt.codes();
-                    generation_error = if codes.restart_required() {
-                        Some("deskpane:desktop_cleanup_stalled")
-                    } else if codes.legacy_guest || codes.host.guest_open() {
-                        Some("deskpane:pair_guest_active")
-                    } else {
-                        None
-                    };
+                    generation_error = codes.pairing_blocker();
                     if let Some(reason) = generation_error.filter(|_| !pipe) {
                         return Err(io::Error::other(deskpane_i18n::peer_message(reason)));
                     }

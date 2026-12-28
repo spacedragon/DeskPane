@@ -39,9 +39,12 @@ fn grant(r: Result<Outcome, Error>) -> Token {
     token
 }
 fn guest(h: &mut Host, n: u8) -> Token {
-    h.create(t(0), Temporary, true).unwrap();
-    let x = h.begin(t(0), start(n), None).unwrap();
-    grant(h.resolve(t(0), x, proof(n), false))
+    guest_at(h, n, t(0))
+}
+fn guest_at(h: &mut Host, n: u8, admitted: Time) -> Token {
+    h.create(admitted, Temporary, true).unwrap();
+    let x = h.begin(admitted, start(n), None).unwrap();
+    grant(h.resolve(admitted, x, proof(n), false))
 }
 fn pair(h: &mut Host, n: u8, now: u64) -> SaveGuard {
     h.create(t(0), LongTerm, false).unwrap();
@@ -882,5 +885,58 @@ fn review_resume_after_disconnect() {
     let id = live(h.open_guest(t(0), [1; 32], &g.0, false));
     h.disconnected(t(LIFE), id);
     h.resumed(t(1000), t(LIFE));
+    assert!(h.guest([1; 32]).is_none());
+}
+
+#[test]
+fn resume_never_backdates_a_guest_before_admission() {
+    // On platforms where the monotonic clock stops, admission can share
+    // the last tick's monotonic millisecond even after a long sleep.
+    let last = t(1000);
+    for admitted in [
+        Time {
+            mono_ms: 1000,
+            unix_ms: 3000,
+        },
+        Time {
+            mono_ms: 1000,
+            unix_ms: LIFE,
+        },
+        t(LIFE),
+    ] {
+        for opened in [false, true] {
+            let mut h = Host::default();
+            let token = guest_at(&mut h, 1, admitted);
+            let key = [1; 32];
+            if opened {
+                live(h.open_guest(admitted, key, &token.0, false));
+            }
+            let after = |ms| Time {
+                mono_ms: admitted.mono_ms + ms,
+                unix_ms: admitted.unix_ms + ms,
+            };
+            if let Some(id) = h.resumed(last, after(100)) {
+                h.closed(after(100), id);
+            }
+            h.tick(after(GAP));
+            assert!(h.guest(key).is_some());
+            h.tick(after(GAP + 1));
+            assert!(h.guest(key).is_none());
+        }
+    }
+}
+
+#[test]
+fn admission_between_tick_and_sleep_still_counts_sleep() {
+    let mut h = Host::default();
+    let admitted = t(100);
+    let token = guest_at(&mut h, 1, admitted);
+    let id = live(h.open_guest(admitted, [1; 32], &token.0, false));
+    let wake = Time {
+        mono_ms: 101,
+        unix_ms: 100 + GAP + 1,
+    };
+    h.disconnected(wake, id);
+    h.resumed(t(0), wake);
     assert!(h.guest([1; 32]).is_none());
 }
