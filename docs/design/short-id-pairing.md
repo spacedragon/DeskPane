@@ -86,7 +86,8 @@ All rows **[source]**.
 | When | The first time the user creates a code, in the background. The code does not wait for it. Until then the Host contacts no directory. Updating DeskPane registers nobody |
 | Fixed | Yes, bound to the public key in `host_iroh.key`. Registering again returns the same number |
 | Replace | **Change number** (更换短号), at most 3 times a day. An unused code stays valid, and the Host accepts it through the relay only with the new number (section 7.1). Paired devices are not affected, because they know the public key |
-| Expiry | Not resolvable after 180 days without renewal. The same key gets the same number back for another 185 days. After 365 days the number may be assigned again |
+| Expiry | Counted from the last accepted report. Until day 180 the number can be resolved. From day 180 to 365 it cannot, but is reserved for the same key. After day 365 it may be assigned to another Host |
+| Return after a pause | Before day 365 the next report brings back the same number, and it can be resolved at once. Later the Host asks for its saved number and gets it if it is still free, otherwise a new one. The Host then says 「短号已更换为 …」 |
 | Changed or removed numbers | Blocked for 365 days |
 | Reinstallation | Kept if the state directory is kept, as in an update. **Uninstall service** deletes the service state ([windows-host.md](../windows-host.md)), so the number changes and all devices must pair again, as today. The app and the Windows service have separate state and therefore separate numbers |
 | Running out | The API treats the number as text. Ten digits can be added later |
@@ -128,7 +129,7 @@ A code only decides **who** gets in. Its purpose decides **what** the Host grant
              create                       verified, may enter
   (none) ───────────► ACTIVE ───────────────────────────────► CLAIMING(key)
                        │  ▲                                     │       │
-       10 minutes      │  │ saving failed, still in time        │       │ saved or
+       10 minutes      │  │ saving failed, not voided meanwhile │       │ saved or
        revoked         │  └─────────────────────────────────────┘       │ admitted
        10 failures     ▼                                                ▼
        replaced      VOID                                          USED(key, result)
@@ -137,9 +138,10 @@ A code only decides **who** gets in. Its purpose decides **what** the Host grant
 
 - The purpose, and on Linux the choice about sound, are fixed at creation and part of the record. No message can change them.
 - An unused long-term code also becomes VOID when a guest connects (section 4.5).
+- **VOID is final and takes precedence over a failed save.** Everything that voids a code also marks one that is in CLAIMING: a guest connects (long-term codes only), it is revoked or replaced, its time is over, access is turned off. If saving then fails, the code becomes VOID and never ACTIVE again. The mark and the return to ACTIVE are decided under the state lock.
 - **Only a verified and admitted client uses up a code.** Opening the link, a preview, looking up the number and a wrong code do not. A wrong code counts as a failed attempt.
-- **The change to CLAIMING happens under the state lock of the Host**, like today's redemption, for all ways to connect. If two clients submit the right code together, one wins, even if one uses the LAN and the other the internet. The other waits for the outcome and gets `code_used`: 「此码已被使用」. If saving failed, the code is active again and the other client may take it.
-- **`code_used` goes only to a client that proved the code.** Everyone else gets one answer for wrong, expired, revoked and missing codes, so a stranger cannot learn whether a code exists. This precise answer is available until the Host creates the next code or the 10 minutes end.
+- **The change to CLAIMING happens under the state lock of the Host**, like today's redemption, for all ways to connect. If two clients submit the right code together, one wins, even if one uses the LAN and the other the internet. The other waits for the outcome and gets `code_used`: 「此码已被使用」. If saving failed and the code was not voided meanwhile, it is active again and the other client may take it. If it was voided, the other client gets the general answer.
+- **`code_used` goes only to a client that proved the code.** Everyone else gets one answer for wrong, expired, revoked and missing codes, so a stranger cannot learn whether a code exists. This precise answer is available until the Host creates the next code or the 10 minutes end. After that, the old code is a wrong code for everybody except the client that used it: it gets the general answer and counts as an attempt on the new code.
 - **A full device list does not use up the code**, as today ([`pairing.rs:62`](../../host/crates/deskpane-host/src/pairing.rs#L62)). Neither does a client that cannot use the purpose (section 7.3). The client learns the reason after the proof.
 - **Lost confirmation.** If the client that used the code runs the exchange again, the Host repeats the same result with the same token. It recognizes the client by its proven key and uses the kept record, even if there is a newer code by then. For a pairing this lasts until the 10 minutes end, but at least 5 minutes after success. For a guest it lasts as long as the guest may reconnect. The client must therefore keep its key before it sends the final proof. If the Host restarts at exactly this moment, a new code is needed.
 - A pairing whose confirmation never arrives appears in the device list of the Host and can be removed there.
@@ -193,7 +195,7 @@ Measures without a limit: the Host shows every guest with its name, state, durat
 
 - **While a guest has the desktop open, the Host creates no long-term codes**, neither in the interface nor in the console nor through the service pipe. This includes old six-digit codes, which always pair for the long term. The user has to disconnect the guest first.
 - **When a guest connects, also when it reconnects, an unused long-term code becomes invalid.** Both rules are checked under the state lock, in the same step that gives the guest the desktop. So either the code comes first and is voided, or the guest comes first and the code is refused. No picture is sent before.
-- A pairing whose client has already proven the code (CLAIMING) is completed. The code is of no use to the guest then.
+- A pairing whose client has already proven the code (CLAIMING) is completed. **If saving it fails, the code is void** and does not become active again while the guest watches the screen (section 4.2).
 - Temporary codes can still be created. Someone who reads one gets no more than the guest already has.
 
 This is a barrier against a careless moment, not against a guest who controls the computer and installs something else.
@@ -445,7 +447,7 @@ All ways share the code, the claim and the attempts. Nobody gets more guesses by
 | Exchanges started per minute | 20 and 20, counted separately. More are refused as "busy" without using an attempt |
 
 - **LAN** means that the selected path is direct, and that address, network card and route belong to the same physical network. The check exists ([`interfaces.rs:193`](../../host/crates/deskpane-iroh/src/interfaces.rs#L193)) and is used for nearby approval. Everything else is outside: relay, VPN, forwarded ports, IPv6 and a path that is still undecided. The Host decides at every attempt.
-- `entry` must fit: the current number, a valid `pass`, or nothing in the LAN. Otherwise the Host refuses without counting.
+- `entry` must fit: the current number, a valid `pass`, or nothing, which is allowed only in the LAN. Otherwise the Host refuses before KE2 without counting.
 - **A limit per address or key would not help** against strangers. Keys are free, and behind a relay the Host does not see the address.
 - The Host shows 「外网尝试过多，此码现在只能在局域网内使用」 and offers a new code. Outside, the client gets the general answer for wrong codes.
 - A new code starts with new attempts. Creating codes is never blocked, because every new code requires a click on the Host.
@@ -552,6 +554,7 @@ There is no name, IP address, code, device list or online state. The record cont
 
 - When the first code is created, unless the relay is turned off. If it fails, again after 10 seconds, then with doubled waits up to 10 minutes while a code is active.
 - When the connected home relay has been a different one for 30 seconds, at most once a minute and 24 times a day.
+- At once when the user turns the relay on again, if the Host has a number.
 - Every 7 days plus a random part of a day. A Host that was off reports after it starts, if it is due.
 - When a new code is created, if the saved report is not current. **The code is shown at once and does not wait for the answer.** Only number and link depend on it (section 7.6).
 
@@ -799,17 +802,17 @@ The new code and the old six digits have the same length. These measures prevent
 **The old six-digit code** exists only for mixed versions:
 
 - **A new Host offers it** only after **连接旧版客户端 → 生成旧版码**. It lasts 5 minutes, allows 5 attempts and always pairs for the long term, as today. It takes the place of the one unused code: creating one kind voids the other. It works over TLS and, for pasted old pairing info, over QUIC, but only while it is active. At all other times the Host refuses six digits.
-- Until phase 7 replaces the interface, the present **Create pairing code** counts as this choice, so nothing breaks in between.
+- **Until phases 7 and 8 are both in**, the present **Create pairing code** counts as this choice, and a new client accepts six digits for a new Host too, over TLS and QUIC as today. So every version in between can pair, also with TCP only. The last of the two phases to land removes this exception. The rules below apply from then on.
 - **A new client uses it** only for a Host that does not know the new messages, and only if the user typed six digits. The client first tries the new way. It never sends a code with a letter in the old way, even if someone in the network pretends to be an old Host. Only for old Hosts does manual IP show the optional fingerprint field, because there the old weakness remains.
 - With an old Host found by discovery, the client does not accept six digits, because the announced key would be unverified. Nearby approval compares digits and is safe.
-- **Removal:** two more stable releases and at least 90 days after the new Host interface of phase 7. Phase 9 then removes the six digits, Tickets in the dialog, old pairing info and session keys at both ends. An app that is older then can still use saved pairings and nearby approval, and has to be updated for a new pairing with a code.
+- **Removal:** two more stable releases and at least 90 days after the first release that contains phases 1 to 8. Phase 9 then removes the six digits, Tickets in the dialog, old pairing info and session keys at both ends. An app that is older then can still use saved pairings and nearby approval, and has to be updated for a new pairing with a code.
 
 Other points:
 
 - A Host rolled back to 0.2.3-rc.5 or earlier forgets which devices are browsers, and a later update then grants them terminal and files (`trust_pairings`, [`config.rs:93`](../../host/crates/deskpane-host/src/config.rs#L93)). Remove paired browsers before such a rollback.
 - The service pipe rejects unknown fields, so new data goes only into answers to new requests, as `temporary` does today. Old requests stay for old trays.
-- **Relay turned off** (`relay_url: "off"`): no number, no report, no link. An existing number stays reserved. Codes work in the LAN. **Own relay:** codes work in the app, but the published page cannot contact that relay.
-- **QUIC turned off** (`enabled: false` in `iroh.json`): only the TLS fallback of section 7.3 is left, for long-term pairing.
+- **Relay turned off** (`relay_url: "off"`): no report, no link, and the number is shown as unavailable. Without reports the periods in section 3 run on: an existing number is reserved for 365 days after the last report, **not without limit**. For up to 180 days others can still look it up, but the Host does not answer. When the relay is turned on again, the Host reports at once and section 3 decides whether it keeps the number. Codes work in the LAN all the time. **Own relay:** codes work in the app, but the published page cannot contact that relay.
+- **QUIC turned off** (`enabled: false` in `iroh.json`): `location` contains no key, and the client uses the TLS fallback of section 7.3 at once, without waiting for QUIC. Only long-term pairing is possible.
 - The Swift client in `client-macos/` has its own dialog with Ticket and six digits. It is not changed. It needs an old code from the Host and loses new pairings with phase 9.
 
 ## 12. Phases
@@ -820,15 +823,17 @@ Each phase is one pull request that can be merged alone. No phase shows a featur
 | --- | --- | --- | --- |
 | 1 | **Directory.** Worker, object, signature check, limits, deployment guide | `deploy/directory/`, new workflow, `docs/` | Local tests cover collisions, replay, clock errors, expiry, change, limits and CORS. CPU stays under 10 ms. The owner makes the first deployment |
 | 2 | **Codes and key exchange.** Number, code, OPAQUE wrapper with purpose in the context, `device` signature, messages, documentation of the protocol | New crate `deskpane-code`, `deskpane-protocol`, `protocol/schema.md` | Tests for wrong code, wrong key, wrong connection, changed purpose and swapped messages. Builds for all platforms and WebAssembly in CI, size recorded |
-| 3 | **Host.** One code record, new ALPN, `locate`, divided attempts, guests, takeover, no long-term codes while a guest has the desktop, code and approval side by side, reports, console commands. No new interface | `iroh_server.rs`, `server.rs`, `session.rs`, `temporary.rs`, `pairing.rs`, `policy.rs`, `config.rs`, `cli.rs`, `README.md` | The tests of 12.1 pass against a local directory, and those for the LAN without any directory |
-| 4 | **App.** Three tabs with one code, both purposes, temporary key in memory, takeover, lookup for paired Hosts with a new relay | `main_window.rs`, `main_window/pairing.rs`, `transport/`, `controller.rs`, catalog | Every way works with a console Host for both purposes. Nothing of a temporary visit remains on disk. No lookup from `presence.rs` |
-| 5 | **Browser, temporary.** Link, both fields, `sessionStorage`, tab lock, session keys still accepted. Stops before KE3 for long-term codes | `client-web/`, `package-web.sh`, `docs/web-client.md` | Reload continues the visit, a duplicated tab does not. The link leaves the address before any other request. A page that only loads uses up nothing |
-| 6 | **Browser, long-term.** IndexedDB, list, unpairing, access kind instead of `guest`, takeover | `client-web/`, `session.rs`, `policy.rs`, `local/` | WebRTC works for paired browsers. Terminal, files and updates are refused. Removing it on the Host ends the session at once |
-| 7 | **Host interface.** One code area, purpose, countdown, link, guests, devices, old code, tray, elevation | `local_host.rs`, `local/`, `winsvc/`, catalog, `docs/pairing.md` | All states of 7.6 and 10.2 on Windows, Linux and macOS in three languages. Old trays work with the new service |
-| 8 | **Only TCP.** The exchange over TLS for long-term pairing | `server.rs`, `session.rs`, `transport/tls.rs`, `deskpane-code` | With UDP blocked, pairing works and the certificate is saved. Temporary codes are refused and stay valid |
+| 3 | **Host.** One code record, new ALPN, `locate`, divided attempts, guests, takeover, no long-term codes while a guest has the desktop, code and approval side by side, reports, console commands. No new interface | `iroh_server.rs`, `server.rs`, `session.rs`, `temporary.rs`, `pairing.rs`, `policy.rs`, `config.rs`, `cli.rs`, `README.md` | The cases for phase 3 in 12.2 pass with a test client, against a local directory, and those for the LAN without any directory |
+| 4 | **App.** Three tabs with one code, both purposes, temporary key in memory, takeover, lookup for paired Hosts with a new relay | `main_window.rs`, `main_window/pairing.rs`, `transport/`, `controller.rs`, catalog | Every way works with a console Host for both purposes. Nothing of a temporary visit remains on disk. No lookup from `presence.rs`. The cases for phase 4 in 12.2 |
+| 5 | **Browser, temporary.** Link, both fields, `sessionStorage`, tab lock, session keys still accepted. Stops before KE3 for long-term codes | `client-web/`, `package-web.sh`, `docs/web-client.md` | Reload continues the visit, a duplicated tab does not. The link leaves the address before any other request. A page that only loads uses up nothing. The cases for phase 5 in 12.2 |
+| 6 | **Browser, long-term.** IndexedDB, list, unpairing, access kind instead of `guest`, takeover | `client-web/`, `session.rs`, `policy.rs`, `local/` | WebRTC works for paired browsers. Terminal, files and updates are refused. Removing it on the Host ends the session at once. The cases for phase 6 in 12.2 |
+| 7 | **Host interface.** One code area, purpose, countdown, link, guests, devices, old code, tray, elevation | `local_host.rs`, `local/`, `winsvc/`, catalog, `docs/pairing.md` | All states of 7.6 and 10.2 on Windows, Linux and macOS in three languages. Old trays work with the new service. The cases for phase 7 in 12.2 |
+| 8 | **Only TCP.** The exchange over TLS for long-term pairing | `server.rs`, `session.rs`, `transport/tls.rs`, `deskpane-code` | **New** pairings of two updated sides work with UDP blocked and, as a separate test, with QUIC turned off on the Host. The certificate is saved. Reconnecting an existing pair is tested separately. Temporary codes are refused and stay valid |
 | 9 | **Removal** of the six digits, Tickets in the interface and session keys | As above | No earlier than section 11 says, and after phase 8 |
 
-1 and 2 are independent. 3 needs both, and #80 and #81. 4 and 5 need 3 and can run in parallel. 6 needs 5. 7 needs 4 to 6. **The first release of short numbers is complete with phase 7.** 8 needs 4. 9 needs 8.
+1 and 2 are independent. 3 needs both, and #80 and #81. 4 and 5 need 3 and can run in parallel. 6 needs 5. 7 needs 4 to 6. 8 needs 4 and can run in parallel with 5 to 7. 9 needs 7 and 8.
+
+**The first release of short numbers needs phases 1 to 8.** Without phase 8, two updated sides could not pair on a network that allows only TCP, or with QUIC turned off. Today the six digits make this possible.
 
 ### 12.1 Tests that decide
 
@@ -837,23 +842,26 @@ With a controlled clock, unless noted.
 Codes and purposes:
 
 - Two clients with the right code at the same moment, repeated, also one over QUIC in the LAN and one through the relay: exactly one succeeds, the other gets `code_used`.
-- The answer to `code_finish` is dropped: the same key gets the same token, also after a newer code was created. Another key gets `code_used`.
+- The answer to `code_finish` is dropped: the same key gets the same token, before and after a newer code is created. Another key with the used code gets `code_used` before that, and afterwards the general answer for wrong codes.
 - For a temporary code, a client that claims the long-term purpose, sends `device`, changes KE2 or repeats messages from another exchange never appears in the saved list. A changed purpose in the context makes the check of KE2 fail.
 - The key is in its final place before KE3 leaves the client, for all four rows in 6.2. The app writes nothing to disk for a temporary code.
 - Answers for "no code", "wrong code" and both purposes are equal in form and length.
 - A new code of either purpose voids the unused one and leaves clients connected.
 - Saving fails: the code works again. Hanging up after KE2 counts.
+- Saving fails after a guest connected during CLAIMING: the long-term code is VOID, a second client with the right code is refused, and no order of events makes it active again. The same for revoking, replacing, expiry and turning off access during CLAIMING. A temporary code in CLAIMING is not affected by a connecting guest. If saving succeeds, the pairing is valid.
 - A million generated codes: each has a letter, none has I, L, O or U.
 
 Ways to connect:
 
 - Attempts over all ways add up: 10 end the code. After 5 from outside, the sixth from outside is refused and the LAN succeeds.
-- An old number, a used `pass` or a missing `entry` is refused and does not count. After **Change number**, a client with the old number uses up nothing.
+- Discovery in the LAN without internet and with an **empty** `entry` succeeds with the right code. A wrong code there counts as a LAN attempt.
+- From outside, an empty `entry`, an old number and a used or expired `pass` are refused before KE2, and **the number of attempts does not change**. After **Change number**, a client with the old number uses up nothing.
 - With the outside places full, a LAN client is served at once.
 - Directory and relay unreachable, and relay turned off: the code appears, discovery and manual IP work with both purposes. No request leaves the LAN with the relay turned off.
 - A false Host in the LAN with its own key and certificate, for discovery and `location`: the client fails and sends neither KE3 nor the code.
+- A Host returns after 179, 181, 364 and 366 days without a report, with its old number free and taken: number and lookup as in section 3 (phase 1 with a controlled clock, the message in phase 7).
 - Nearby approval succeeds while a code is unused, and the code is still valid afterwards.
-- UDP blocked: phase 8. Port 39450 taken by another program: the reported port is used.
+- Only TCP: a new long-term pairing with UDP blocked and another with QUIC turned off, then reconnecting an existing pair in both situations. Port 39450 taken by another program: the reported port is used.
 - Mixed versions as in section 11. A new client never sends a code with a letter to an old or pretended old Host.
 
 Guests and control:
@@ -871,8 +879,26 @@ Guests and control:
 
 General:
 
-- A search of logs, state files, page addresses and requests finds no code, token or key.
+- **Never anywhere:** codes, KE messages and `pass` do not appear in logs, state files, browser storage, page addresses after loading, or requests to the directory. Tokens and private keys do not appear in logs, addresses or those requests.
+- **Temporary material is not saved:** after a visit, and after a restart of either side during a visit, the state files of the Host and the files of the app contain no key, token or entry of the guest. The browser has them only in the `sessionStorage` of the tab, and nothing in IndexedDB.
+- **Pairings are saved and work:** a paired app and a paired browser reconnect without a code after both sides were restarted. Their tokens and keys are only in the intended places: state file of the Host, pairing file and `client_iroh.key` of the app, IndexedDB of the browser.
 - On real devices: Windows Host with app and Chrome in different networks, Safari on iPhone with a tab in the background, directory switched off, a network without internet.
+
+### 12.2 Which phase runs which test
+
+A phase is done when its own cases pass. It does not wait for clients that are built later. Later phases repeat the cases with the real client.
+
+| Phase | Cases of 12.1 that it must pass |
+| --- | --- |
+| 1 | Expiry and return of numbers |
+| 2 | Generated codes, equal answers, changed purpose and messages from another exchange, on the level of the library |
+| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `code_used`, all state changes including failed saves, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, restart of the Host, logs and state files |
+| 4 | App: place of the key for both purposes, false Host in the LAN, old Hosts, a click for takeover, short loss of network, terminal and file transfer during a takeover, restart of a paired app, nothing left of a temporary visit |
+| 5 | Browser: place of the temporary key, takeover from a guest with WebRTC, no automatic return after it, address and requests |
+| 6 | Browser: place of the long-term key, takeover by a paired browser, restart of a paired browser |
+| 7 | Interface and tray: every state, no long-term and no old code while a guest has the desktop, message for a changed number |
+| 8 | Only TCP, new pairing and reconnecting |
+| First release | All cases together, mixed versions and the real devices |
 
 ## 13. Remaining risks
 
@@ -885,7 +911,7 @@ General:
 | Someone in the LAN uses up all attempts | Approval by one click, or a new code. A console Host has only the latter |
 | 30 bits are less than the 35 of the first draft | Enough, because guessing is only possible online and ends after 10 attempts |
 | Hosts become reachable for strangers who know the number | They reach the key exchange and the existing refusal of unknown devices. Both need limits and tests, because this code used to be reachable only with a Ticket |
-| `opaque-ke` was not audited in its present version | Small, separate wrapper, fixed version, dependency alerts. A review before phase 7 is advisable. It should include the purpose in the context |
+| `opaque-ke` was not audited in its present version | Small, separate wrapper, fixed version, dependency alerts. A review before the first release is advisable. It should include the purpose in the context |
 | Whoever controls `deskpane.app` can read codes and browser keys | True today as well, but a stored pairing makes it worse. The desktop app does not have this risk |
 | Malicious browser extensions, a copied browser profile | Desktop access until removed on the Host |
 | Cloudflare sees IP addresses with numbers and keys | Not stored by us. Described in the user documentation |
