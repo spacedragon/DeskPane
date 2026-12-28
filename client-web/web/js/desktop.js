@@ -3,6 +3,7 @@
 
 /** The first sound stream. Each further one counts down. */
 const AUDIO_STREAM = 65535;
+import { LanPath } from './rtc.js';
 
 export class Desktop {
   #link;
@@ -26,6 +27,8 @@ export class Desktop {
   #listening;
   #audioStream = AUDIO_STREAM + 1;
   #ended = false;
+  #lan = null;
+  fallback = null;
   #error = null;
 
   /**
@@ -68,12 +71,48 @@ export class Desktop {
     });
     this.#timer = setInterval(() => this.tick(), 100);
     this.#announce(false);
+    if (visible && this.hostControl && this.target && this.capabilities.webrtc_lan && this.codecs.includes('h264')
+        && globalThis.RTCPeerConnection && globalThis.HTMLVideoElement?.prototype.requestVideoFrameCallback) {
+      this.#lan = new LanPath(this.#picture, this.#sound, {
+        offer: (sdp) => this.#send('rtc_offer', { sdp }),
+        ready: () => this.#startMedia(),
+        fallback: (reason) => this.#relay(reason),
+      });
+      this.#lan.start(!!this.#audible);
+    } else this.#startMedia();
+  }
+
+  #startMedia() {
     this.#watch();
     if (this.#listening) this.#startSound();
   }
 
+  #relay(reason) {
+    if (!this.#lan || this.#ended) return;
+    this.#lan.close();
+    this.#lan = null;
+    this.fallback = reason;
+    // This ordered iroh barrier tears down the old sender and releases every
+    // held input before a new stream can acquire a fresh input epoch.
+    this.#send('rtc_stop', { reason });
+    this.#input.allow(null, 'signal_lost');
+    this.#ready = false;
+    this.#shown = this.#acked = this.#health = null;
+    this.#announce(false);
+    this.#startMedia();
+    this.#on.change();
+  }
+
+  input(type, payload) {
+    this.#send(type, payload);
+  }
+
   #send(type, payload) {
-    if (!this.#ended) this.#link.send(type, payload);
+    if (this.#ended) return;
+    if (this.#lan?.active && (['input_event', 'release_all_input', 'video_presented'].includes(type)
+        || (type === 'control_state' && payload.active))) {
+      this.#lan.send(type, payload);
+    } else this.#link.send(type, payload);
   }
 
   // Control ------------------------------------------------------------------
@@ -88,6 +127,7 @@ export class Desktop {
     this.#wanted = wanted;
     if (!wanted) this.#input.allow(null, 'control_paused');
     this.#ready = false;
+    if (!wanted && this.#lan) return this.#relay('paused');
     if (!wanted || !this.#confirmed()) this.#announce(false);
     this.#gate();
     this.#on.change();
@@ -146,7 +186,7 @@ export class Desktop {
       ...(this.capabilities.video_policy && { policy: this.policy }),
       stream_id: 0,
       target: { kind: 'display', display_id: target.id },
-      codec_prefs: this.codecs,
+      codec_prefs: this.#lan ? ['h264'] : this.codecs,
       max_width: 3840,
       max_height: 2160,
       scale_factor: 1,
@@ -171,6 +211,7 @@ export class Desktop {
       this.#watch();
     } else {
       this.#input.allow(null, 'window_blur');
+      this.#relay('hidden');
       this.#announce(false);
       this.#send('stop_stream', { stream_id: 0 });
       this.#streaming = null;
@@ -228,6 +269,10 @@ export class Desktop {
   #receive({ type, payload }) {
     this.#heard = this.#now();
     switch (type) {
+      case 'rtc_answer':
+        return this.#lan?.answer(payload.sdp);
+      case 'rtc_stop':
+        return this.#relay(payload.reason);
       case 'ping':
         return this.#send('pong', payload);
       case 'video_health':
@@ -253,12 +298,14 @@ export class Desktop {
           if (payload.active && !this.hostControl) this.#ready = false;
           this.hostControl = payload.active;
         }
+        if (!payload.active && this.#lan) return this.#relay('paused');
         this.#gate('host_paused');
         return this.#on.change();
       case 'display_state': {
         this.displays = payload.displays;
         this.display = payload.selected_display_id ?? this.display;
         // The same display can come back with another size or place.
+        if (this.#lan) return this.#relay('display');
         if (this.target) this.#watch();
         else this.#streaming = null;
         this.#gate('display_changed');
@@ -310,11 +357,17 @@ export class Desktop {
   }
 
   get rtt() {
-    return this.#link.rtt();
+    return this.#lan ? this.#lan.stats.rtt : this.#link.rtt();
   }
 
   get route() {
-    return this.#link.route;
+    const stats = this.lanStats;
+    if (!stats) return this.#link.route;
+    return stats.pair && stats.frames && stats.video ? 'lan' : 'checking';
+  }
+
+  get lanStats() {
+    return this.#lan?.stats;
   }
 
   // End ----------------------------------------------------------------------
@@ -332,6 +385,8 @@ export class Desktop {
     this.#input.allow(null, 'disconnect');
     this.#ended = true;
     clearInterval(this.#timer);
+    this.#lan?.close();
+    this.#lan = null;
     this.#link.close({ end });
     this.#picture.stop();
     this.#sound?.reset();

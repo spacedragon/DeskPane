@@ -25,6 +25,18 @@ export class Sound {
   #time = 0;
   #errors = 0;
   #muted = false;
+  #player = null;
+
+  // A remote Opus track needs an actual playout sink in Chrome.
+  track(track, failed) {
+    if (this.#player) this.#player.srcObject = null;
+    this.#player = null;
+    if (!track) return;
+    const player = this.#player = new Audio();
+    player.muted = this.#muted;
+    player.srcObject = new MediaStream([track]);
+    player.play().catch(() => { if (this.#player === player) failed(); });
+  }
 
   constructor(format) {
     this.format = format;
@@ -78,6 +90,7 @@ export class Sound {
 
   set muted(muted) {
     this.#muted = muted;
+    if (this.#player) this.#player.muted = muted;
     // The Host counts from the start again.
     this.#last = null;
     this.#node?.port.postMessage(null);
@@ -123,6 +136,7 @@ export class Sound {
 
   /** Between two connections. The permission to play stays. */
   reset() {
+    this.track(null);
     if (this.#decoder?.state === 'configured') this.#decoder.close();
     this.#decoder = null;
     this.#last = null;

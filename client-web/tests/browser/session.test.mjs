@@ -9,13 +9,20 @@ after(() => browser.close());
 await (await startHost()).stop();
 
 /** One test Host, one page and a fresh browser profile. */
-async function setup(t, { host: options, context: contextOptions, from = browser } = {}) {
+async function setup(t, { host: options, context: contextOptions, from = browser, lan = false } = {}) {
   const host = await startHost(options);
   const site = await serve(host.relay);
   const context = await from.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US', ...contextOptions });
   const page = await context.newPage();
   page.setDefaultTimeout(12_000);
   const seen = watch(page);
+  // Keep the original relay and WebCodecs coverage independent of LAN support.
+  await context.addInitScript((lan) => {
+    if (!lan) window.RTCPeerConnection = undefined;
+    else window.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(...args) { super(...args); window.peer = this; }
+    };
+  }, lan);
   t.after(async () => {
     await context.close();
     site.stop();
@@ -69,6 +76,29 @@ const cover = (page) => page.locator('#cover').innerText();
 
 // Every test has its own Host, relay and browser profile.
 describe(BROWSER, { concurrency: 4 }, () => {
+  it('WebRTC carries H.264, Opus and input, then releases on fallback', async (t) => {
+    const { host, page } = await connected(t, { lan: true });
+    await page.click('#more');
+    const details = () => page.locator('#stats').innerText();
+    await until('direct media', async () => /WebRTC · LAN/.test(await details()));
+    await until('native sound', async () => /RTP Opus\s+[1-9]\d* B/.test(await details()));
+    await until('Opus playback', () => page.evaluate(async () => [...(await window.peer.getStats()).values()]
+      .some((r) => r.type === 'inbound-rtp' && r.kind === 'audio' && r.totalSamplesReceived > 0 && r.totalAudioEnergy > 0)));
+    assert.match(await details(), /Frames shown\s+[1-9]/);
+    await moves(page);
+    await page.click('#more');
+    await page.locator('#stage').focus();
+    await holdW(page, host);
+    await page.evaluate(() => window.peer.close());
+    await until('held key released', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+    await page.keyboard.up('KeyW');
+    await until('control over relay', () => page.locator('#stage.controlling').count());
+    await page.click('#more');
+    await until('relay', async () => /Encrypted relay/.test(await details()));
+    await moves(page);
+    assert.equal((await host('sessions')).length, 1);
+  });
+
   it('one pasted key shows the picture and is kept nowhere', async (t) => {
     const { host, page, seen, site } = await setup(t);
     const key = await host('key');
@@ -546,6 +576,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const page = await context.newPage();
     await page.goto(site.url);
     await acknowledge(page);
+    await page.evaluate(() => { window.RTCPeerConnection = undefined; });
     await enter(page, await host('key', line.port));
     await page.locator('#picture.live').waitFor({ timeout: 20_000 });
     await until('control', () => page.locator('#stage.controlling').count());

@@ -92,6 +92,11 @@ impl HostRuntime {
         if !self.accepts_sessions(state.control_enabled) {
             return Err(INVALID);
         }
+        // A temporary identity must never share device-scoped grants or
+        // preferences with an already paired client.
+        if state.paired_clients.iter().any(|c| c.client_id == client_id) {
+            return Err(INVALID);
+        }
         let response = |token: &str| PairResponse {
             approved: true,
             host_id: state.host_id.clone(),

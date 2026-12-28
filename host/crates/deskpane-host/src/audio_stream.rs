@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use deskpane_iroh::{
-    send_media_datagram, Connection, DatagramMediaSendOutcome, DatagramMediaSendStats,
+    send_media_datagram, DatagramMediaSendOutcome, DatagramMediaSendStats,
 };
 use deskpane_media_win::{AudioCaptureConfig, AudioPipelineEvent};
 use deskpane_protocol::{
@@ -165,7 +165,7 @@ impl ActiveAudioStream {
     pub fn start(
         provider: &dyn AudioStreamProvider,
         req: &StartAudioStream,
-        conn: Connection,
+        path: impl Into<crate::video_stream::MediaPath>,
         status_tx: mpsc::UnboundedSender<AudioStreamStatus>,
         approved: Option<SocketAddr>,
         route: tokio::sync::watch::Receiver<Option<SocketAddr>>,
@@ -177,6 +177,7 @@ impl ActiveAudioStream {
             ));
         }
 
+        let crate::video_stream::MediaPath { conn, direct } = path.into();
         let stream_id = req.stream_id;
         let sample_rate = if req.sample_rate == 0 {
             48_000
@@ -246,6 +247,13 @@ impl ActiveAudioStream {
                         });
                     }
                     AudioPipelineEvent::Frame(frame) => {
+                        if let Some(tx) = &direct {
+                            if pcm || tx.send(crate::webrtc::Sample::Audio {
+                                samples: u64::from(frame.frame_samples_per_channel),
+                                data: frame.payload,
+                            }).await.is_err() { break; }
+                            continue;
+                        }
                         frame_seq = frame_seq.wrapping_add(1);
                         if pcm
                             && !pcm_allowed(
