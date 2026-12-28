@@ -93,6 +93,7 @@ struct Confirm {
 }
 
 pub enum LocalHostEvent {
+    Manage,
     /// A visitor just took control of this computer.
     Controlled(String),
 }
@@ -268,6 +269,7 @@ impl LocalHostPanel {
             .and_then(|s| s.controller.as_deref())
             .unwrap_or_default();
         TrayState {
+            access: self.tray_access(),
             visible: self.status.owner == HostOwner::Application(true)
                 && !crate::ui::chrome::hidden(),
             look: IconLook {
@@ -321,11 +323,18 @@ impl LocalHostPanel {
                 }
             },
             disconnect: snapshot.and_then(Snapshot::disconnect_target),
-            labels: MenuLabels::current(),
+            labels: MenuLabels { access: self.tray_access(), ..MenuLabels::current() },
         }
     }
 
     /// The page for a controlled computer covers the client.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn manage(&mut self, cx: &mut Context<Self>) {
+        self.router.dismiss();
+        cx.emit(LocalHostEvent::Manage);
+        cx.notify();
+    }
+
     pub fn covers_client(&self) -> bool {
         self.router.shows_host()
     }

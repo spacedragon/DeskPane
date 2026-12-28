@@ -206,10 +206,14 @@ fn main() {
             #[cfg(windows)]
             if let Some(events) = tray_events {
                 use deskpane_gpui::platform::tray::TrayEvent;
-                let (controller, control) = (controller.clone(), local_control.clone());
+                let (controller, control, panel) = (controller.clone(), local_control.clone(), local_host.clone());
                 cx.spawn(async move |cx| {
                     while let Ok(event) = events.recv().await {
                         match event {
+                            TrayEvent::Access => {
+                                controller.update(cx, |c, cx| c.focus_main_window(cx));
+                                panel.update(cx, |panel, cx| panel.manage(cx));
+                            }
                             TrayEvent::Open => {
                                 controller.update(cx, |c, cx| c.focus_main_window(cx));
                             }
@@ -246,8 +250,9 @@ fn main() {
                 );
                 cx.spawn(async move |cx| {
                     while let Ok(event) = events.recv().await {
+                        let manage = matches!(event, TrayEvent::Access(_));
                         match event {
-                            TrayEvent::Open(token) => {
+                            TrayEvent::Open(token) | TrayEvent::Access(token) => {
                                 let (ctrl, host, control, tray_ref, window_state) = (
                                     controller.clone(),
                                     local_host.clone(),
@@ -266,6 +271,9 @@ fn main() {
                                         token,
                                         cx,
                                     );
+                                    if manage {
+                                        local_host.update(cx, |panel, cx| panel.manage(cx));
+                                    }
                                 });
                             }
                             TrayEvent::Disconnect(target) => {

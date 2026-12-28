@@ -7,6 +7,23 @@ fn actions() -> Div {
 }
 
 impl LocalHostPanel {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn tray_access(&self) -> String {
+        let mut parts = vec![tr::remote_access().to_owned()];
+        if let Some(s) = &self.status.snapshot
+            && let Some(a) = &s.access
+        {
+            parts.extend(a.number.clone());
+            if s.seconds > 0 {
+                parts.push(a.purpose.title().into());
+                parts.push(tr::expires_in(s.seconds / 60, s.seconds % 60));
+            }
+            parts.extend(a.blocker().map(String::from).or_else(|| a.result()).or_else(|| a.receipt())
+                .or_else(|| a.availability().map(String::from)));
+        }
+        parts.join(" · ")
+    }
+
     fn copy_access(&mut self, link: bool, cx: &mut Context<Self>) {
         let s = self.snapshot();
         let copied = s

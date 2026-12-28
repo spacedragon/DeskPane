@@ -251,7 +251,7 @@ fn private_dbus_watcher_lifecycle_and_menu_actions() {
         assert_eq!(menu_path.as_str(), "/MenuBar");
 
         let menu_items = read_menu_items(&client_conn, &service, menu_path.as_str()).await;
-        assert_eq!(menu_items.len(), 5);
+        assert_eq!(menu_items.len(), 6);
         assert_eq!(
             prop_str(&menu_items[0].1, "label").as_deref(),
             Some("DeskPane · Idle")
@@ -259,11 +259,14 @@ fn private_dbus_watcher_lifecycle_and_menu_actions() {
         assert_eq!(prop_bool(&menu_items[0].1, "enabled"), Some(false));
         assert_eq!(prop_bool(&menu_items[1].1, "enabled"), Some(true));
         assert_eq!(prop_bool(&menu_items[2].1, "enabled"), Some(false));
-        assert_eq!(prop_bool(&menu_items[4].1, "enabled"), Some(true));
+        assert_eq!(prop_bool(&menu_items[5].1, "enabled"), Some(true));
 
         let open_id = menu_items[1].0;
         let disconnect_id = menu_items[2].0;
-        let quit_id = menu_items[4].0;
+        let quit_id = menu_items[5].0;
+
+        click_menu_item(&client_conn, &service, menu_path.as_str(), menu_items[3].0).await;
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), TrayEvent::Access(None));
 
         // Clicking disabled Disconnect produces no event.
         click_menu_item(&client_conn, &service, menu_path.as_str(), disconnect_id).await;

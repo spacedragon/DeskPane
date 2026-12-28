@@ -319,7 +319,13 @@ impl MainWindowView {
         let host_sub = cx.subscribe_in(
             &local_host,
             window,
-            |this, _, LocalHostEvent::Controlled(name), window, cx| {
+            |this, _, event, window, cx| {
+                let LocalHostEvent::Controlled(name) = event else {
+                    this.nav = SidebarNav::LocalHost;
+                    this.popover = OpenPopover::None;
+                    cx.notify();
+                    return;
+                };
                 let outgoing = this.controller.update(cx, |ctrl, cx| {
                     ctrl.push_session_toast(NoticeLevel::Warning, tr::control_started(name));
                     cx.notify();
