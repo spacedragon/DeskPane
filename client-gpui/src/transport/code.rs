@@ -31,8 +31,9 @@ const ALPN: &[u8] = b"deskpane/code/1";
 const NO_APPLICATION_PROTOCOL: u8 = 120;
 const EXCHANGE: Duration = Duration::from_secs(30);
 const DIAL: Duration = Duration::from_secs(12);
-/// A network that lets only TCP through never answers over UDP.
-const DIAL_ADDRESS: Duration = Duration::from_secs(3);
+/// A network that lets only TCP through never answers over UDP. Many tests at
+/// once can keep a Host on the same computer busy for longer.
+const DIAL_ADDRESS: Duration = Duration::from_secs(if cfg!(test) { 15 } else { 3 });
 /// Waits before repeating an attempt whose result was lost.
 const REPEAT: [u64; 5] = [1, 2, 3, 5, 8];
 

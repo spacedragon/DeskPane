@@ -240,6 +240,8 @@ fn an_unfinished_connection_can_be_repeated_with_its_code() {
         let store = crate::model::pending::PendingStore::new(path);
         store.add(crate::model::pending::Pending::new([7; 16], address)).unwrap();
         dialog(control, |view, cx| {
+            // The list is read without holding up the window.
+            draw(cx);
             let lost = view.read_with(cx, |view, cx| {
                 let [lost] = view.controller.read(cx).unfinished() else { panic!() };
                 lost.clone()
@@ -353,7 +355,7 @@ fn form(view: &View, cx: &mut VisualTestContext) -> String {
 /// The answer of a request that began long ago, or of an older one.
 fn answer(view: &View, id: u64, result: Result<Granted, Failure>, cx: &mut VisualTestContext) {
     view.update(cx, |view, cx| {
-        view.controller.update(cx, |ctrl, cx| ctrl.code_finished(id, result, cx));
+        view.controller.update(cx, |ctrl, cx| ctrl.code_finished(id, result, None, cx));
     });
     draw(cx);
 }
@@ -499,20 +501,129 @@ fn every_failure_is_shown_next_to_its_field() {
         (Failure::DirectoryUnavailable, Number, tr::directory_silent()),
         (Failure::NoAnswer, General, tr::host_silent()),
         (Failure::AddressUnreachable, Address, tr::address_silent()),
-        (Failure::OnlyTcp, Address, tr::only_tcp()),
+        (Failure::NoEndpoint, Address, tr::host_without_endpoint()),
         (Failure::WrongCode, Code, tr::code_wrong()),
         (Failure::WrongRetryCode, Code, tr::retry_code_wrong()),
         (Failure::CodeUsed, Code, tr::code_used()),
         (Failure::Busy, General, tr::host_busy()),
         (Failure::RetryUnknown, General, tr::retry_unknown()),
-        (Failure::OldHost, Code, tr::host_outdated()),
+        (Failure::Full, General, tr::host_full()),
+        (Failure::NotCompleted, General, tr::pairing_not_completed()),
         (Failure::OldCode, Code, tr::code_for_old_clients()),
     ];
     for (failure, field, text) in cases {
-        assert_eq!(explain(&failure, Method::Number, false), (field, text.into()));
+        assert_eq!(explain(&failure, Some(Method::Number), false), (field, text.into()));
     }
-    let used = explain(&Failure::CodeUsed, Method::Number, true);
+    let used = explain(&Failure::CodeUsed, Some(Method::Number), true);
     assert_eq!(used, (Code, tr::code_used_retry().into()));
-    let old = explain(&Failure::OldHost, Method::Nearby, false);
-    assert_eq!(old, (Code, tr::host_outdated_nearby().into()));
+    let silent = explain(&Failure::UdpSilent(41000), Some(Method::Address), false);
+    assert_eq!(silent, (Address, tr::udp_silent(41000)));
+    assert!(silent.1.contains("41000") && !silent.1.contains("39450"));
+    // What to do next depends on how the Host was found.
+    for (method, refused, old) in [
+        (
+            Some(Method::Nearby),
+            (General, tr::not_admitted_nearby()),
+            (Code, tr::host_outdated_nearby()),
+        ),
+        (Some(Method::Number), (Number, tr::not_admitted_number()), (Number, tr::host_outdated())),
+        (
+            Some(Method::Address),
+            (Address, tr::not_admitted_address()),
+            (Code, tr::host_outdated_address()),
+        ),
+        (None, (General, tr::not_admitted_retry()), (General, tr::host_outdated())),
+    ] {
+        let shown = |failure| explain(&failure, method, false);
+        assert_eq!(shown(Failure::NotAdmitted), (refused.0, refused.1.into()));
+        assert_eq!(shown(Failure::OldHost), (old.0, old.1.into()));
+    }
+}
+
+#[test]
+fn an_address_that_seems_older_needs_its_fingerprint() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            tab(&view, Method::Address, cx);
+            enter(&view, Field::Address, "127.0.0.1", cx);
+            enter(&view, Field::Code, CODE, cx);
+            assert!(sends(&view, cx, |cx| submit(&view, false, cx)));
+            answer(&view, requests(&view, cx), Err(Failure::OldHost), cx);
+            assert_eq!(problem(&view, cx), at(Field::Code, tr::host_outdated_address()));
+
+            // Whoever answered there may only want the six digits.
+            enter(&view, Field::Code, "482 913", cx);
+            let pin = |view: &View, text: &str, cx: &mut VisualTestContext| {
+                cx.update(|window, cx| {
+                    view.update(cx, |view, cx| {
+                        let input = view.pairing.fingerprint.clone();
+                        input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+                    });
+                });
+                draw(cx);
+            };
+            for short in ["", "abcd"] {
+                pin(&view, short, cx);
+                assert!(!sends(&view, cx, |cx| submit(&view, false, cx)));
+                assert_eq!(problem(&view, cx), at(Field::Fingerprint, tr::fingerprint_needed()));
+            }
+            let whole = "AB:".repeat(32);
+            pin(&view, &whole, cx);
+            view.read_with(cx, |view, cx| {
+                let form = view.pairing_form(false, "482913", cx);
+                assert!(matches!(form, Ok(Submission::Old { pin: Some(pin), .. }) if pin == whole));
+            });
+            // Another address was not judged, and approval never needs digits.
+            pin(&view, "", cx);
+            enter(&view, Field::Address, "127.0.0.2", cx);
+            view.read_with(cx, |view, cx| {
+                let form = view.pairing_form(false, "482913", cx);
+                assert!(matches!(form, Ok(Submission::Old { pin: None, .. })));
+            });
+        });
+    });
+}
+
+#[test]
+fn closing_the_window_cancels_like_closing_the_dialog() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            // It takes the connection and never says anything.
+            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = "127.0.0.1".to_owned();
+            let port = silent.local_addr().unwrap().port();
+            let ctrl = view.read_with(cx, |view, _| view.controller.clone());
+            drop(view);
+            let request = ctrl.update(cx, |ctrl, _| {
+                ctrl.start_pairing(address, port, None, None);
+                ctrl.pair_generation
+            });
+            cx.update(|window, cx| {
+                let handle = window.window_handle();
+                ctrl.update(cx, |ctrl, _| ctrl.main_window = Some(handle));
+                window.remove_window();
+            });
+            cx.run_until_parked();
+            ctrl.update(cx, |ctrl, cx| {
+                assert!(ctrl.main_window.is_none(), "the window has gone");
+                assert!(!ctrl.pairing_in_progress);
+                // The approval arrives afterwards.
+                let id = SecretKey::generate().public();
+                let addr = EndpointAddr::new(id).with_ip_addr("127.0.0.1:1".parse().unwrap());
+                let record = PairedHostRecord {
+                    host_id: deskpane_iroh::device_id(id),
+                    host_name: "Office".into(),
+                    address: format!("{}{}", deskpane_iroh::PREFIX, EndpointTicket::new(addr)),
+                    port: 0,
+                    cert_fingerprint: id.to_string(),
+                    auth_token: "token".into(),
+                    clipboard_enabled: false,
+                    selected_display_id: None,
+                };
+                let granted = Granted { attempt: [7; 16], record, visit: None };
+                ctrl.code_finished(request, Ok(granted), None, cx);
+                assert!(ctrl.store_data.hosts.is_empty() && !ctrl.is_session_open());
+            });
+        });
+    });
 }

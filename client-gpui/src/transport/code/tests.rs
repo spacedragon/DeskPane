@@ -673,7 +673,7 @@ async fn desktop(answer: Option<&'static str>) -> (Endpoint, PairedHostRecord) {
     let id = endpoint.id();
     let addr = EndpointAddr::new(id).with_ip_addr(endpoint.bound_sockets()[0]);
     let record = PairedHostRecord {
-        host_id: format!("{VISIT}{id}"),
+        host_id: format!("{VISIT}{id}-00"),
         host_name: "Office".into(),
         address: format!("{PREFIX}{}", EndpointTicket::new(addr)),
         port: 0,

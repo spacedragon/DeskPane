@@ -464,9 +464,9 @@ message!(display_number_name(number: Display, clean_name: Display),
     "显示器 {number} ({clean_name})",
     "顯示器 {number}（{clean_name}）");
 message!(ticket_missing,
-    "The connection code (Ticket) is missing",
-    "缺少连接码（Ticket）",
-    "缺少連線碼（Ticket）");
+    "The address of the Host is missing",
+    "缺少主机的连接地址",
+    "缺少主機的連線位址");
 message!(reselect_discovered,
     "Choose the discovered device again",
     "请重新选择已发现的设备",
@@ -608,9 +608,9 @@ message!(no_shared_desktop_reconnect,
     "主机未共享桌面。请在主机上开启共享后重新连接",
     "主機未分享桌面。請在主機上開啟分享後重新連線");
 message!(no_shared_desktop_pair,
-    "The Host is not sharing a desktop. Pair with a connection code (Ticket) and turn on sharing on the Host",
-    "主机未共享桌面。请用连接码（Ticket）配对，并在主机上开启共享",
-    "主機未分享桌面。請用連線碼（Ticket）配對，並在主機上開啟分享");
+    "The Host is not sharing a desktop. Pair again with its short number and a code, and turn on sharing on the Host",
+    "主机未共享桌面。请用主机的短号和码重新配对，并在主机上开启共享",
+    "主機未分享桌面。請用主機的短號和碼重新配對，並在主機上開啟分享");
 message!(net_audio_starting_main,
     "Network audio 48 kHz · Starting…",
     "网络音频 48 kHz · 正在启动…",
@@ -1193,9 +1193,9 @@ message!(copy_pairing_info,
     "复制配对信息",
     "複製配對資訊");
 message!(copy_ticket,
-    "Copy connection code",
-    "复制连接码",
-    "複製連線碼");
+    "Copy connection address",
+    "复制连接地址",
+    "複製連線位址");
 message!(lan_address,
     "LAN address",
     "局域网地址",
@@ -1485,9 +1485,9 @@ message!(control_started(name: Display),
     "「{name}」开始控制本机",
     "「{name}」開始控制本機");
 message!(invalid_ticket,
-    "Invalid connection code. Copy it from the Host again",
-    "无法识别连接码，请从主机重新复制",
-    "無法辨識連線碼，請從主機重新複製");
+    "Invalid Host address. Pair again",
+    "无法识别主机的连接地址，请重新配对",
+    "無法辨識主機的連線位址，請重新配對");
 message!(invalid_address,
     "Enter a valid Host address and port",
     "请填写有效的主机地址与端口",
@@ -2000,6 +2000,10 @@ message!(optional_fingerprint,
     "TLS 1.3 certificate SHA-256 fingerprint (optional)",
     "TLS 1.3 证书 SHA-256 指纹（可选校验）",
     "TLS 1.3 憑證 SHA-256 指紋（選擇性驗證）");
+message!(required_fingerprint,
+    "TLS 1.3 certificate SHA-256 fingerprint, as shown on the Host",
+    "主机上显示的 TLS 1.3 证书 SHA-256 指纹",
+    "主機上顯示的 TLS 1.3 憑證 SHA-256 指紋");
 message!(cancel_request,
     "Cancel request",
     "取消申请",
@@ -2084,14 +2088,50 @@ message!(directory_silent,
     "Short numbers cannot be looked up now. On the same local network, use discovery or a manual IP with the same code",
     "暂时无法查询短号。在同一局域网内可用自动发现或手动 IP，码不变",
     "暫時無法查詢短號。在同一區域網路內可用自動探索或手動 IP，碼不變");
-message!(only_tcp,
-    "This network allows only TCP, so no picture can be shown. Use the short number, or allow UDP 39450. The code is still valid",
-    "此网络只允许 TCP 连接，无法显示画面。请改用短号，或允许 UDP 39450。此码仍有效",
-    "此網路只允許 TCP 連線，無法顯示畫面。請改用短號，或允許 UDP 39450。此碼仍有效");
+message!(udp_silent(port: Display),
+    "The Host answers at this address, but not on UDP port {port}. The network or a firewall may block it. Allow UDP {port}, or use the short number",
+    "此地址的主机有响应，但 UDP 端口 {port} 没有响应，可能被网络或防火墙阻止。请允许 UDP {port}，或改用短号",
+    "此位址的主機有回應，但 UDP 連接埠 {port} 沒有回應，可能被網路或防火牆阻擋。請允許 UDP {port}，或改用短號");
+message!(host_without_endpoint,
+    "The Host cannot accept codes at the moment. Restart DeskPane there, then try again",
+    "主机目前无法接受码。请在主机上重新启动 DeskPane 后重试",
+    "主機目前無法接受碼。請在主機上重新啟動 DeskPane 後重試");
+message!(not_admitted_nearby,
+    "The Host refused before it checked the code. Check that both devices are on the same local network and that “Remote access” is on there, then try again, or use the short number",
+    "主机在核对码之前就拒绝了连接。请确认两台设备在同一局域网，且主机已开启“本机被控”，然后重试，或改用短号",
+    "主機在核對碼之前就拒絕了連線。請確認兩台裝置在同一區域網路，且主機已開啟「本機受控」，然後重試，或改用短號");
+message!(not_admitted_number,
+    "The Host refused before it checked the code. Its short number may have changed. Check the number and that “Remote access” is on there, then try again",
+    "主机在核对码之前就拒绝了连接，短号可能已更换。请在主机上确认短号，并确认已开启“本机被控”，然后重试",
+    "主機在核對碼之前就拒絕了連線，短號可能已更換。請在主機上確認短號，並確認已開啟「本機受控」，然後重試");
+message!(not_admitted_address,
+    "The Host refused before it checked the code. Check that “Remote access” is on there, then try again, or use the short number",
+    "主机在核对码之前就拒绝了连接。请确认主机已开启“本机被控”，然后重试，或改用短号",
+    "主機在核對碼之前就拒絕了連線。請確認主機已開啟「本機受控」，然後重試，或改用短號");
+message!(not_admitted_retry,
+    "The Host refused before it checked the code. Check that “Remote access” is on there, then try again",
+    "主机在核对码之前就拒绝了连接。请确认主机已开启“本机被控”，然后重试",
+    "主機在核對碼之前就拒絕了連線。請確認主機已開啟「本機受控」，然後重試");
+message!(host_full,
+    "The code is correct, but the Host has no room for another device or visitor. Remove one on the Host, then try again",
+    "码正确，但主机的设备或访客已满。请在主机上移除一个，然后重试",
+    "碼正確，但主機的裝置或訪客已滿。請在主機上移除一個，然後重試");
+message!(pairing_not_completed,
+    "The code is correct, but the Host did not complete the connection. Check that “Remote access” is on there, then try again with a new code",
+    "码正确，但主机没有完成配对。请确认主机已开启“本机被控”，然后用新码重试",
+    "碼正確，但主機沒有完成配對。請確認主機已開啟「本機受控」，然後用新碼重試");
+message!(host_outdated_address,
+    "This Host is older. Update it first. Or enter the 6-digit code and the fingerprint that it shows, or use “Request approval” under “Discover”",
+    "此主机版本较旧，请先更新主机。也可以输入主机上显示的 6 位数字码和指纹，或在“自动发现”中使用“请求批准”",
+    "此主機版本較舊，請先更新主機。也可以輸入主機上顯示的 6 位數字碼和指紋，或在「自動探索」中使用「要求核准」");
 message!(host_outdated,
-    "This Host is older. Update it first, or enter the 6-digit code that it shows",
-    "此主机版本较旧，请先更新主机，或输入主机上显示的 6 位数字码",
-    "此主機版本較舊，請先更新主機，或輸入主機上顯示的 6 位數字碼");
+    "This Host is older. Update DeskPane on it, then try again",
+    "此主机版本较旧，请先更新主机上的 DeskPane，然后重试",
+    "此主機版本較舊，請先更新主機上的 DeskPane，然後重試");
+message!(fingerprint_needed,
+    "Compare the SHA-256 fingerprint on the Host and enter it here. Or use “Request approval” under “Discover”",
+    "请核对主机上显示的 SHA-256 指纹并填写在这里，或在“自动发现”中使用“请求批准”",
+    "請核對主機上顯示的 SHA-256 指紋並填寫在這裡，或在「自動探索」中使用「要求核准」");
 message!(host_outdated_nearby,
     "This Host is older. Update it first, or use “Request approval”",
     "此主机版本较旧，请先更新主机，或使用“请求批准”",
@@ -2164,10 +2204,10 @@ message!(desktop_in_use_time(time: Display),
     "Another device is using this Host. You can try again within {time}",
     "其他设备正在使用此主机。{time} 内可以再试",
     "其他裝置正在使用此主機。{time} 內可以再試");
-message!(guest_has_desktop(name: Display),
-    "The temporary visitor “{name}” is using this Host.",
-    "临时访客“{name}”正在使用此主机。",
-    "臨時訪客「{name}」正在使用此主機。");
+message!(guest_has_desktop(name: Display, host: Display),
+    "The temporary visitor “{name}” is using “{host}”.",
+    "临时访客“{name}”正在使用“{host}”。",
+    "臨時訪客「{name}」正在使用「{host}」。");
 message!(take_over_effect,
     "Taking over disconnects them.",
     "接管后，对方会断开。",
@@ -2317,9 +2357,9 @@ message!(copied,
     "已复制选中内容",
     "已複製選取的內容");
 message!(pairing_no_address,
-    "No address or connection code is available. Check the Host network and try copying again.",
-    "没有可用的地址或连接码，请检查主机网络后重新复制。",
-    "沒有可用的位址或連線碼，請檢查主機網路後重新複製。");
+    "No address is available. Check the Host network and try copying again.",
+    "没有可用的地址，请检查主机网络后重新复制。",
+    "沒有可用的位址，請檢查主機網路後重新複製。");
 message!(session_title,
     "Open in a browser",
     "在浏览器中打开",
@@ -2565,9 +2605,9 @@ message!(service_waiting,
     "服务运行中 · 等待连接",
     "服務執行中 · 等待連線");
 message!(copy_ticket_tray,
-    "Copy code",
-    "复制 Ticket",
-    "複製 Ticket");
+    "Copy address",
+    "复制连接地址",
+    "複製連線位址");
 message!(disconnect_pause,
     "Turn off remote access",
     "关闭本机被控",
@@ -3449,9 +3489,9 @@ message!(sharing_terminals_work,
     "终端和文件传输仍可使用。",
     "終端機和檔案傳輸仍可使用。");
 message!(desktop_needs_connection_code,
-    "Pair again with a connection code to share the desktop",
-    "用连接码重新配对后才能共享桌面",
-    "使用連線碼重新配對後才能分享桌面");
+    "Pair again with the short number and a code to share the desktop",
+    "用短号和码重新配对后才能共享桌面",
+    "使用短號和碼重新配對後才能分享桌面");
 message!(another_host_runs,
     "Another DeskPane Host is already running on this computer. Quit it first.",
     "本机已有另一个 DeskPane 主机在运行，请先退出它。",
@@ -3498,8 +3538,8 @@ message!(system_sharing_unsupported,
     "這台 Linux 電腦的目前桌面不支援分享，需要 KDE Plasma 的 Wayland 工作階段。終端機和檔案仍可使用");
 message!(system_sharing_connection_code,
     "This device was paired by address, which cannot show a Linux desktop. Unpair it and pair again with a connection code",
-    "这台设备是用地址配对的，不能查看 Linux 桌面。请取消配对，再用连接码重新配对",
-    "這台裝置是用位址配對的，無法檢視 Linux 桌面。請取消配對，再用連線碼重新配對");
+    "这台设备是用地址配对的，不能查看 Linux 桌面。请取消配对，再用短号和码重新配对",
+    "這台裝置是用位址配對的，無法檢視 Linux 桌面。請取消配對，再用短號和碼重新配對");
 message!(close_ends_sessions,
     "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
     "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",
@@ -3606,13 +3646,13 @@ message!(fingerprint_short,
     "憑證指紋");
 
 message!(network_video_required,
-    "Pair again with a connection code to use network video",
-    "请用连接码重新配对以使用网络视频",
-    "請使用連線碼重新配對以使用網路視訊");
+    "Pair again with the short number and a code to use network video",
+    "请用短号和码重新配对以使用网络视频",
+    "請使用短號和碼重新配對以使用網路視訊");
 message!(network_audio_required,
-    "Pair again with a connection code to use network audio",
-    "请用连接码重新配对以使用网络音频",
-    "請使用連線碼重新配對以使用網路音訊");
+    "Pair again with the short number and a code to use network audio",
+    "请用短号和码重新配对以使用网络音频",
+    "請使用短號和碼重新配對以使用網路音訊");
 message!(portal_video,
     "Allow screen sharing for this device on the KDE desktop",
     "请在 KDE 桌面允许向此设备共享屏幕",

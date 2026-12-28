@@ -147,7 +147,7 @@ impl Directory {
     }
 
     /// Only the Host itself can confirm a route, by answering with its key.
-    pub(super) fn answered(&self, id: EndpointId, relay: RelayUrl) {
+    pub(crate) fn answered(&self, id: EndpointId, relay: RelayUrl) {
         let mut state = self.state.lock();
         if state.routes.insert(id, relay.clone()).as_ref() != Some(&relay)
             && let Some(learned) = &state.learned
