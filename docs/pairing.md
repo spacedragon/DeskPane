@@ -12,13 +12,13 @@ Open **Remote access** on the Host. Give the other person the short number and a
 | **Long-term pairing** | One app or browser can return without a code until removed. A guest using the desktop must disconnect first. **Disconnect guest** ends that guest’s access, including reconnects. |
 | **Older apps** | Creates a separate six-digit code for an older app. Use the address and legacy code or copy the pairing information. This grants long-term access. |
 
-Select **Create code**. A new code invalidates the previous unused code, including one issued for another purpose. A new-format code lasts up to ten minutes. Check the countdown, the purpose and the name shown after use. Select **Invalidate** to stop an unwanted attempt. A guest connecting also cancels an unused long-term code.
+Select **Create code**. A new code invalidates the previous unused code, including one issued for another purpose. A new-format code lasts up to ten minutes. Check the countdown, the purpose and the name shown after use. Select **Invalidate** to stop an unwanted attempt. If pairing is being saved, wait for confirmation. If removal fails, check free disk space and select **Retry removal** before restarting. A guest connecting also cancels an unused long-term code.
 
-The app can use the code on the same network while the number service is unavailable or the relay is off. If a saved number may be out of date, its link might also fail. The Host keeps trying in the background. If the computer is offline, reconnect both devices to the same network first.
+The app can use the code on the same network while the number service is unavailable or the relay is off. If a saved number may be out of date, its link might also fail. On a new installation, create a code to request a number. While a code is active the Host retries failed requests. A custom relay requires the app for short numbers and codes. The public web link is unavailable. If the computer is offline, reconnect both devices to the same network first.
 
 **Change number** asks for confirmation. The old number stops working immediately on success. Share the new number or link. Existing pairings keep working. If the change is limited, wait for the displayed interval. If the result is uncertain, check the number before asking for another change.
 
-**Temporary visits** lists active guests and those who may still reconnect. **Paired devices** identifies apps and browsers separately. Use the device’s **…** menu to remove it. Removal ends its connections and requires a new pairing. Names come from clients and can repeat. Check the distinguishing suffix before removing one. If cleanup stalls, wait for the Windows service to recover or restart the Host program when prompted.
+**Temporary visits** lists active guests and those who may still reconnect. **Paired devices** identifies apps and browsers separately. Use the device’s **…** menu to remove it. Removal ends its connections and requires a new pairing. Names come from clients and can repeat. Check the distinguishing suffix before removing one. If cleanup stalls, the Windows service can restart its desktop agent after pending changes are saved. An open terminal or ongoing file transfer postpones recovery. Close it or restart the Host program when prompted.
 
 ### Console
 
@@ -79,3 +79,7 @@ Earlier versions had separate switches for the clipboard and, for each device, f
 - An older version retains app pairings and treats their switches as allowed. It ignores the separate browser list and may discard it when saving settings. Older Windows trays only list apps. Use the updated tray or application to manage browsers.
 - The commands `terminal`, `files` and `gamepad` with `allow ID` still work but have nothing to do. With `deny ID` they fail and point to `revoke ID`, because a single feature can no longer be withheld.
 - Devices and Hosts of different versions keep working together. A Host that has not been updated can still withhold a feature. The client then says that the Host does not allow it.
+
+## Clipboard protection
+
+Windows marks copies made by the Host to exclude them from clipboard sharing and history. On all platforms DeskPane also recognizes its exact displayed code format, two-line number and code, and invitation URL. An isolated uppercase word in the exact code format may be excluded as a precaution. Ordinary paragraphs ending in similar text still sync.

@@ -244,6 +244,7 @@ impl IrohServer {
                 "fixed QUIC UDP port {target_port} unavailable, using {ports}"
             );
         }
+        runtime.codes().custom_relay = config.relay_url.is_some() && !relay_off;
         runtime.codes().endpoint =
             crate::pairing::CodeEndpoint::from_sockets(endpoint.id(), &bound_sockets);
         tracing::info!(

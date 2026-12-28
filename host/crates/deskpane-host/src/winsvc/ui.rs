@@ -235,7 +235,7 @@ unsafe fn refresh(hwnd: HWND) {
         return;
     }
     let snapshot = if matches!(status, Ok(Some(true))) {
-        call(panel_request()).or_else(|_| call(Request::PanelStatus {})).ok()
+        service_panel(panel_request(), call).ok()
     } else {
         None
     };

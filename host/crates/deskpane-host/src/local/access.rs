@@ -40,6 +40,7 @@ pub enum NumberChange {
     Waiting,
     Changed,
     Limited(u64),
+    Daily(u64),
     Failed,
     Unknown,
 }
@@ -49,6 +50,7 @@ impl From<Update> for NumberChange {
         match update {
             Update::Changed(_) => Self::Changed,
             Update::ChangeLimited { retry_ms } => Self::Limited(retry_ms.div_ceil(1000)),
+            Update::DailyLimit { retry_ms } => Self::Daily(retry_ms.div_ceil(1000)),
             Update::ChangeFailed => Self::Failed,
             Update::None => Self::Unknown,
         }
@@ -58,6 +60,8 @@ impl From<Update> for NumberChange {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reach {
     #[default]
+    NotRequested,
+    Fetching,
     Waiting,
     Ready,
     Stale,
@@ -90,6 +94,7 @@ pub struct AccessPanel {
     pub purpose: Use,
     pub generation: u64,
     pub audio: bool,
+    pub custom_relay: bool,
     pub status: OfferStatus,
     pub blocked: Option<Block>,
     pub visitors: Vec<Visitor>,
@@ -98,9 +103,10 @@ pub struct AccessPanel {
 impl PairingCodes {
     pub(crate) fn number_change(&self) -> NumberChange {
         match (self.change, self.change_at) {
-            (NumberChange::Limited(seconds), Some(at)) => {
+            (NumberChange::Limited(seconds) | NumberChange::Daily(seconds), Some(at)) => {
                 match seconds.saturating_sub(at.elapsed().as_secs()) {
                     0 => NumberChange::Idle,
+                    left if matches!(self.change, NumberChange::Daily(_)) => NumberChange::Daily(left),
                     left => NumberChange::Limited(left),
                 }
             }
@@ -111,13 +117,13 @@ impl PairingCodes {
 
 impl NumberChange {
     pub fn blocked(self) -> bool {
-        matches!(self, Self::Waiting | Self::Limited(_))
+        matches!(self, Self::Waiting | Self::Limited(_) | Self::Daily(_))
     }
 }
 
 impl AccessPanel {
     pub fn link_available(&self) -> bool {
-        self.number.is_some()
+        !self.custom_relay && self.number.is_some()
             && matches!(self.reach, Reach::Ready | Reach::Stale)
             && self.purpose == Use::Temporary
             && self.status == OfferStatus::Open
@@ -146,7 +152,13 @@ impl AccessPanel {
             } else if offline {
                 Reach::Offline
             } else if codes.number.is_none() {
-                Reach::Waiting
+                if codes.number_fetching || codes.created {
+                    Reach::Fetching
+                } else if codes.number_failed {
+                    Reach::Waiting
+                } else {
+                    Reach::NotRequested
+                }
             } else if codes.number_stale {
                 Reach::Stale
             } else {
@@ -155,6 +167,7 @@ impl AccessPanel {
             change: codes.number_change(),
             generation: codes.offer_generation,
             audio: codes.offer_audio,
+            custom_relay: codes.custom_relay,
             blocked: match codes.pairing_blocker() {
                 Some("deskpane:desktop_cleanup_stalled") => Some(Block::Stalled),
                 Some("deskpane:desktop_cleaning") => Some(Block::Cleaning),
@@ -315,6 +328,9 @@ impl Use {
 impl AccessPanel {
     pub fn availability(&self) -> Option<&'static str> {
         Some(match self.reach {
+            Reach::NotRequested => tr::number_idle(),
+            Reach::Fetching => tr::number_fetching(),
+            Reach::Ready | Reach::Stale if self.custom_relay => tr::custom_relay_hint(),
             Reach::Waiting => tr::number_wait(),
             Reach::Stale => tr::number_stale(),
             Reach::RelayOff => tr::number_off(),
@@ -330,6 +346,7 @@ impl AccessPanel {
             NumberChange::Waiting => tr::number_working().into(),
             NumberChange::Changed => tr::number_done(self.number.as_deref()?),
             NumberChange::Limited(seconds) => tr::number_limited(seconds),
+            NumberChange::Daily(seconds) => tr::number_daily(seconds),
             NumberChange::Failed => tr::number_failed().into(),
             NumberChange::Unknown => tr::number_unsure().into(),
         })
@@ -407,7 +424,12 @@ mod tests {
         );
         let (mut panel, secret, seconds) = read(&mut codes, false, false);
         assert!(secret.is_none() && seconds > 0);
-        assert_eq!(panel.reach, Reach::Waiting);
+        assert_eq!(panel.reach, Reach::NotRequested);
+        codes.number_fetching = true;
+        assert_eq!(read(&mut codes, false, false).0.reach, Reach::Fetching);
+        codes.number_fetching = false;
+        codes.number_failed = true;
+        assert_eq!(read(&mut codes, false, false).0.reach, Reach::Waiting);
         assert!(!panel.link_available());
         codes.number = Some(Number::parse("482913053").unwrap());
         for (off, offline, stale, expected) in [
@@ -427,6 +449,10 @@ mod tests {
                 matches!(expected, Reach::Ready | Reach::Stale)
             );
         }
+        codes.custom_relay = true;
+        let custom = read(&mut codes, false, false).0;
+        assert!(!custom.link_available());
+        assert_eq!(custom.availability(), Some(tr::custom_relay_hint()));
         let mut late = now();
         late.mono_ms += 600_000;
         codes.host.tick(late);

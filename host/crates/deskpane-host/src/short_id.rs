@@ -574,6 +574,12 @@ impl HostRuntime {
         purpose: Purpose,
         audio: bool,
     ) -> Result<Zeroizing<String>, &'static str> {
+        self.create_offer(purpose, audio).await.map_err(deskpane_i18n::peer_message)
+    }
+
+    pub(crate) async fn create_offer(
+        &self, purpose: Purpose, audio: bool,
+    ) -> Result<Zeroizing<String>, &'static str> {
         let state = self.state.lock().await;
         if !state.control_enabled || self.service_gate.as_ref().is_some_and(|g| !*g.borrow()) {
             return Err("Remote access is off.");
@@ -582,7 +588,7 @@ impl HostRuntime {
         codes.endpoint.ok_or_else(deskpane_i18n::number_local)?;
         if purpose == Purpose::LongTerm {
             if let Some(reason) = codes.pairing_blocker() {
-                return Err(deskpane_i18n::peer_message(reason));
+                return Err(reason);
             }
         }
         let (id, code) = codes.host.create(now(), purpose, audio).map_err(|_| "Remote access is off.")?;

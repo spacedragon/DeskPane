@@ -200,10 +200,20 @@ pub enum DisconnectTarget {
 /// Also guard plain text on systems without a private clipboard format or
 /// when a clipboard manager strips the marker and normalizes line endings.
 pub fn is_pairing_info(text: &str) -> bool {
-    let last = text.trim().lines().last().unwrap_or_default().trim();
-    if text.contains("deskpane.app/#id=") && text.contains("&key=")
-        || (last.len() == 7 && last.as_bytes()[3] == b'-' && deskpane_code::Code::parse(last).is_ok())
-        || deskpane_protocol::session_key::is_session_key(text) {
+    let text = text.trim();
+    // The Windows clipboard marker is checked upstream. Across platforms
+    // recognize only the exact grouped form copied by the Host.
+    let code = |s: &str| s.len() == 7 && deskpane_code::Code::parse(s)
+        .is_ok_and(|c| c.grouped().as_str() == s);
+    let mut lines = text.lines();
+    let number_code = matches!((lines.next(), lines.next(), lines.next()),
+        (Some(n), Some(c), None) if code(c) && deskpane_code::Number::parse(n).is_ok_and(|id| id.grouped() == n));
+    let invitation = text.strip_prefix("https://deskpane.app/#id=")
+        .and_then(|s| s.split_once("&key=")).is_some_and(|(n, c)| {
+            deskpane_code::Number::canonical(n).is_ok() && c.len() == 6
+                && deskpane_code::Code::parse(c).is_ok()
+        });
+    if invitation || number_code || code(text) || deskpane_protocol::session_key::is_session_key(text) {
         return true;
     }
     let mut lines = text.lines();
@@ -213,17 +223,29 @@ pub fn is_pairing_info(text: &str) -> bool {
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Query an earlier service with the same privilege as the original request.
+/// A public panel must never probe the administrator pipe.
+pub fn service_panel<E>(query: Request, mut call: impl FnMut(Request) -> Result<Snapshot, E>) -> Result<Snapshot, E> {
+    let private = matches!(query, Request::PrivateStatus {});
+    call(query).or_else(|_| {
+        if private {
+            if let Ok(snapshot) = call(Request::CodeStatus {}) {
+                return Ok(snapshot);
+            }
+        }
+        call(Request::PanelStatus {})
+    })
+}
+
 impl Snapshot {
     #[cfg(any(windows, test))]
     pub(crate) fn generation_error(&self) -> Option<&str> {
-        match self.input_error.as_deref()? {
-            id @ ("deskpane:pair_guest_active" | "deskpane:desktop_cleaning" | "deskpane:desktop_cleanup_stalled") =>
-                Some(deskpane_i18n::peer_message(id)),
-            text if text == deskpane_i18n::pair_guest_active() => Some(deskpane_i18n::pair_guest_active()),
-            text if text == deskpane_i18n::desktop_cleaning() => Some(deskpane_i18n::desktop_cleaning()),
-            text if text == deskpane_i18n::desktop_cleanup_stalled() => Some(deskpane_i18n::desktop_cleanup_stalled()),
-            _ => None,
-        }
+        let text = self.input_error.as_deref()?;
+        ["deskpane:pair_guest_active", "deskpane:desktop_cleaning", "deskpane:desktop_cleanup_stalled"]
+            .into_iter()
+            .find(|id| text == *id || text == deskpane_i18n::session_diagnostic(id, false)
+                || text == deskpane_i18n::peer_message(id))
+            .map(deskpane_i18n::peer_message)
     }
 
     /// The client accepts this block in one paste. Preserve the ticket and
@@ -433,6 +455,17 @@ pub fn authorize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_invitations_are_excluded_from_clipboard_sync() {
+        for text in ["ABC-123", "482 913 053\r\nABC-123", "https://deskpane.app/#id=482913053&key=ABC123"] {
+            assert!(is_pairing_info(text));
+        }
+        for text in ["add-ons", "pre-set", "notes\nadd-ons", "notes\npre-set", "notes\nABC-123",
+            "notes\n482 913 053\nABC-123", "unrelated deskpane.app/#id=foo&key=bar"] {
+            assert!(!is_pairing_info(text));
+        }
+    }
 
     #[test]
     fn service_rejects_every_unprivileged_code_read_and_creation() {

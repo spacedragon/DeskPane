@@ -328,7 +328,12 @@ impl LocalHost {
                     Use::Pair => deskpane_code::Purpose::LongTerm,
                     _ => deskpane_code::Purpose::Temporary,
                 };
-                rt.try_create_code(purpose, audio).await.map_err(io::Error::other)?;
+                if let Err(reason) = rt.create_offer(purpose, audio).await {
+                    if !pipe || !reason.starts_with("deskpane:") {
+                        return Err(io::Error::other(deskpane_i18n::peer_message(reason)));
+                    }
+                    generation_error = Some(reason);
+                }
             }
             Request::VoidCode { generation } => { rt.revoke_offer(Some(generation)).await; }
             Request::EndVisit { ref id } if valid_device_id(id) => rt.end_session(Some(id)).await,
@@ -472,18 +477,17 @@ impl LocalHost {
             None => (None, win.filter(|_| show_code).map(|w| w.code.clone()), win.map_or(0, |w| w.remaining_secs())),
         };
         Ok(Snapshot {
-            access,
+            access: access.clone(),
             foreground: None,
             elapsed,
             desktop,
             clipboard_allowed: clipboard.allowed(),
             clipboard_active: clipboard.generation() != 0,
-            // Preserve the strict legacy pipe schema. Only Generate returns
-            // its refusal in this slot, decoded by the requesting UI.
+            // Earlier readers require the fixed English fallback.
             input_error: if let Some(reason) = generation_error {
-                Some(deskpane_i18n::peer_message(reason).into())
+                Some(deskpane_i18n::session_diagnostic(reason, access.is_some()).into())
             } else if pairing.restart_required() {
-                Some(deskpane_i18n::desktop_cleanup_stalled().into())
+                Some(deskpane_i18n::session_diagnostic("deskpane:desktop_cleanup_stalled", access.is_some()).into())
             } else { (self.input_error)() },
             host,
             controller,
@@ -651,6 +655,27 @@ mod tests {
         assert_eq!(device.id, id);
         assert_eq!(device.description(), (deskpane_i18n::browser_kind(), "Example"));
         assert!(!device.terminal && !device.gamepad && !device.file_transfer);
+    }
+
+    #[tokio::test]
+    async fn older_service_returns_legacy_digits_only_to_the_private_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let issued = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        let public = host.apply(Request::PanelStatus {}).await.unwrap();
+        let private = host.apply(Request::CodeStatus {}).await.unwrap();
+        let old = |request| match request {
+            Request::PanelStatus {} => Ok(public.clone()),
+            Request::CodeStatus {} => Ok(private.clone()),
+            _ => Err(()),
+        };
+        let admin = service_panel(Request::PrivateStatus {}, old).unwrap();
+        assert!(admin.code.as_ref() == Some(&issued));
+        let user = service_panel(Request::AccessStatus {}, |request| {
+            assert_ne!(request.channel(), Channel::Admin);
+            old(request)
+        }).unwrap();
+        assert!(user.code.is_none());
     }
 
     #[tokio::test]

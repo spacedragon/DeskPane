@@ -178,12 +178,12 @@ impl LocalHostControl {
             } else {
                 query
             };
-            self.direct(owner, query).ok().or_else(|| {
-                if matches!(owner, HostOwner::Service(_)) {
-                    if let Ok(legacy) = self.direct(owner, Request::PanelStatus {}) {
-                        return Some(legacy);
-                    }
-                }
+            let reply = if matches!(owner, HostOwner::Service(_)) {
+                deskpane_host::local::service_panel(query, |request| self.direct(owner, request))
+            } else {
+                self.direct(owner, query)
+            };
+            reply.ok().or_else(|| {
                 upgrade
                     .then(|| self.direct(owner, Request::Status {}).ok())
                     .flatten()

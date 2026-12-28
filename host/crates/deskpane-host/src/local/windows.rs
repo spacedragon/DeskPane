@@ -329,7 +329,7 @@ pub(crate) async fn call_async(request: Request, expected_server: Option<u32>) -
         pipe.read_exact(&mut bytes).await?;
         let _ = pipe.write_u8(1).await;
         let reply: Snapshot = serde_json::from_slice(&bytes)?;
-        if matches!(request, Request::Generate {}) {
+        if matches!(request, Request::Generate {} | Request::CreateCode { .. }) {
             if let Some(reason) = reply.generation_error() {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, reason.to_owned()));
             }

@@ -167,10 +167,12 @@ async fn console_access(runtime: &HostRuntime, server: Option<&IrohServer>) -> (
     let active = runtime.active_session_client_id.lock().await.clone();
     let elapsed = runtime.desktop_session.lock().unwrap().as_ref()
         .map_or(0, |s| s.started.elapsed().as_secs());
+    let offline = crate::local::lan_route(1).is_none()
+        && server.is_none_or(|s| s.status().relay_url.is_none());
     let state = runtime.state.lock().await;
     let (panel, _, seconds) = crate::local::AccessPanel::read(
         &mut runtime.codes(), &state, active.as_deref(), elapsed,
-        server.is_some_and(|s| s.relay_off), false, false,
+        server.is_some_and(|s| s.relay_off), offline, false,
     );
     (panel, seconds)
 }

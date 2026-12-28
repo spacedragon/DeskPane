@@ -4722,3 +4722,23 @@ message!(retry_offer,
     "Retry removal",
     "重试移除",
     "重試移除");
+
+message!(number_idle,
+    "No short number yet. Create a code to request one.",
+    "尚未取得短号，生成码后会自动获取。",
+    "尚未取得短號，產生碼後會自動取得。");
+
+message!(number_fetching,
+    "Getting a short number… You can use the app on the same network.",
+    "正在获取短号… 同一局域网内可用客户端连接。",
+    "正在取得短號… 同一區域網路內可用用戶端連線。");
+
+message!(custom_relay_hint,
+    "Use the app with the short number and code. The public website cannot reach this relay.",
+    "请在客户端输入短号和码。官方网页无法连接此自建中继。",
+    "請在用戶端輸入短號和碼。官方網頁無法連線至此自建中繼。");
+
+message!(number_daily(seconds: Display),
+    "Daily number change limit reached. Try again in {seconds} seconds.",
+    "今天更换短号的次数已达上限，请在 {seconds} 秒后重试。",
+    "今天更換短號的次數已達上限，請在 {seconds} 秒後重試。");

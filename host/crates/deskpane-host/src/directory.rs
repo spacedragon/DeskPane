@@ -94,6 +94,7 @@ fn finish_change(pending: &mut Option<oneshot::Sender<Update>>, update: Update) 
 
 fn change_message(update: Update) -> String {
     match update {
+        Update::DailyLimit { retry_ms } => deskpane_i18n::number_daily(retry_ms.div_ceil(1000)),
         Update::ChangeLimited { retry_ms } => format!(
             "Change limited. Retry in {} seconds.",
             retry_ms.div_ceil(1000)
@@ -150,6 +151,7 @@ pub(crate) async fn run_report<F: std::future::Future<Output = bool>>(
 ) -> (Update, bool) {
     // The durable snapshot must anticipate a crash after dispatch. The live
     // number only becomes uncertain once the HTTP request can actually run.
+    rt.codes().number_fetching = true;
     let reply = send_after_save(persist(reporter.snapshot()), click, async {
         publish_number(&mut rt.codes(), reporter, &Update::None);
         send.await
@@ -157,7 +159,12 @@ pub(crate) async fn run_report<F: std::future::Future<Output = bool>>(
     .await;
     let accepted = !report.change && matches!(reply, Reply::Accepted(_));
     let update = reporter.complete(now(), report, reply);
-    publish_number(&mut rt.codes(), reporter, &update);
+    {
+        let mut codes = rt.codes();
+        codes.number_fetching = false;
+        codes.number_failed = !accepted;
+        publish_number(&mut codes, reporter, &update);
+    }
     let saved = persist(reporter.snapshot()).await;
     if !saved {
         tracing::warn!("Could not save directory status");
@@ -269,6 +276,10 @@ impl Directory {
                 let time = now();
                 let deadline = request.as_ref().map(|(until, _)| *until);
                 if let Some((until, tx)) = request {
+                    if let Some(limit) = reporter.daily_limit(time) {
+                        let _ = tx.send(limit);
+                        continue;
+                    }
                     if tx.is_closed()
                         || tokio::time::Instant::now() >= until
                         || !reporter.change(time)

@@ -72,6 +72,9 @@ pub(crate) struct PairingCodes {
     pub guests: std::collections::HashSet<[u8; 32]>,
     pub number: Option<deskpane_code::Number>,
     pub number_stale: bool,
+    pub number_fetching: bool,
+    pub number_failed: bool,
+    pub custom_relay: bool,
     pub change: crate::local::NumberChange,
     pub change_at: Option<Instant>,
     pub legacy_status: Option<crate::local::OfferStatus>,
@@ -307,4 +310,13 @@ impl crate::session::HostRuntime {
         codes.drain_checks();
         codes
     }
+}
+
+#[test]
+fn expired_digits_do_not_spend_the_attempt_budget() {
+    let mut codes = PairingCodes::default();
+    let digits = codes.open(None, Duration::ZERO).unwrap();
+    assert!(codes.redeem(&digits, false).is_err());
+    assert_eq!(codes.legacy_status, Some(crate::local::OfferStatus::Expired));
+    assert!(codes.failures.is_empty());
 }
