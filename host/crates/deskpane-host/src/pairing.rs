@@ -66,8 +66,10 @@ impl PairingCodes {
                 }
             },
         };
-        if self.host.attempts().is_some() {
-            if let Some(id) = self.current.take() { self.host.revoke(id); }
+        // Cancellation now targets the new window, even if the previous
+        // code has already established a reconnectable visit.
+        if let Some(id) = self.current.take() {
+            if self.host.attempts().is_some() { self.host.revoke(id); }
         }
         self.last = Some(window.code.clone());
         self.active = Some(window);
