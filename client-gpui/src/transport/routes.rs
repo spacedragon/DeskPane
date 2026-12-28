@@ -27,13 +27,14 @@ impl std::fmt::Debug for RouteRefresh {
 impl RouteRefresh {
     #[cfg(all(test, deskpane_isolated_tests, target_os = "macos"))]
     pub(crate) fn changed_loopback_route(record: &PairedHostRecord, port: u16) -> Self {
-        Self::merge(record, Some(([127, 0, 0, 1], port).into()), None).unwrap()
+        Self::merge(record, Some(([127, 0, 0, 1], port).into()), None, None).unwrap()
     }
 
     pub(super) fn after_welcome(
         record: &PairedHostRecord,
         conn: &Connection,
         ticket: Option<&str>,
+        relay: Option<deskpane_iroh::RelayUrl>,
     ) -> Option<Self> {
         if record.host_id != device_id(conn.remote_id()) {
             return None;
@@ -45,13 +46,14 @@ impl RouteRefresh {
                 TransportAddr::Ip(sa) if p.is_selected() => Some(*sa),
                 _ => None,
             });
-        Self::merge(record, direct, ticket)
+        Self::merge(record, direct, ticket, relay)
     }
 
     fn merge(
         record: &PairedHostRecord,
         direct: Option<SocketAddr>,
         ticket: Option<&str>,
+        relay: Option<deskpane_iroh::RelayUrl>,
     ) -> Option<Self> {
         let old = parse_ticket(record.address.strip_prefix(PREFIX)?).ok()?;
         if record.host_id != device_id(old.id) || record.cert_fingerprint != old.id.to_string() {
@@ -65,6 +67,8 @@ impl RouteRefresh {
             .filter(|a| a.id == old.id)
             .map(public_routes)
             .unwrap_or_else(|| deskpane_iroh::EndpointAddr::new(old.id));
+        // The directory named it, and the pinned Host has answered through it.
+        next.addrs.extend(relay.map(TransportAddr::Relay));
         if let Some(sa) = direct {
             // Interface indices are local to a machine and can change on wake.
             if !matches!(sa, SocketAddr::V6(v) if v.ip().is_unicast_link_local()) {
@@ -171,19 +175,25 @@ mod tests {
             .to_string()
         };
         assert!(
-            RouteRefresh::merge(&paired, None, Some(&fresh(SecretKey::generate().public())))
+            RouteRefresh::merge(&paired, None, Some(&fresh(SecretKey::generate().public())), None)
                 .is_none()
         );
         let update = RouteRefresh::merge(
             &paired,
             Some("192.168.1.2:39450".parse().unwrap()),
             Some(&fresh(id)),
+            None,
         )
         .unwrap();
         let addr = parse_ticket(update.address.strip_prefix(PREFIX).unwrap()).unwrap();
         assert_eq!(addr.relay_urls().count(), 2);
         assert_eq!(addr.ip_addrs().count(), 2);
         assert!(addr.ip_addrs().all(|a| a.port() == 39450));
+        // A relay from the directory is kept even if the Host sends no ticket.
+        let named: deskpane_iroh::RelayUrl = "https://named.example.org".parse().unwrap();
+        let named_only = RouteRefresh::merge(&paired, None, None, Some(named.clone())).unwrap();
+        let addr = parse_ticket(named_only.address.strip_prefix(PREFIX).unwrap()).unwrap();
+        assert!(addr.relay_urls().any(|url| *url == named));
         let dir = tempfile::tempdir().unwrap();
         let pairs = PairingStore::new(dir.path().join("pairs.json"));
         let mut changed = paired.clone();

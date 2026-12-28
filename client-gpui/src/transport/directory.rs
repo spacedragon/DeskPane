@@ -1,0 +1,413 @@
+//! Lookups in the directory of short numbers, see `protocol/directory.md`.
+//! It only yields a route. The code exchange, or the saved key of a paired
+//! Host, decides who answers there.
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use deskpane_code::Number;
+use deskpane_iroh::{EndpointAddr, EndpointId, RelayUrl, iroh::Signature};
+use parking_lot::Mutex;
+
+const PUBLIC: &str = "https://id.deskpane.app";
+/// Another address for a test or a private directory, or `off`.
+pub const DIRECTORY_VAR: &str = "DESKPANE_DIRECTORY_URL";
+const PREFIX: &[u8] = b"deskpane-directory-v1\0";
+const HEAD: usize = PREFIX.len() + 1 + 32 + 8 + 2;
+const SIGNATURE: usize = 64;
+const MAX_RECORD: usize = HEAD + 255 + SIGNATURE;
+const MAX_ANSWER: usize = 4096;
+const TIMEOUT: Duration = Duration::from_secs(8);
+/// A paired Host that does not answer is looked up at most this often.
+const PER_HOST: Duration = Duration::from_secs(5 * 60);
+const FIRST_WAIT: Duration = Duration::from_secs(15);
+const LONGEST_WAIT: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Found(EndpointAddr),
+    NotFound,
+    /// The directory limits this address. Try again after the wait.
+    Limited(Duration),
+    Unavailable,
+}
+
+#[derive(Default)]
+struct State {
+    /// Nothing is asked before this moment.
+    wait: Option<Instant>,
+    failures: u32,
+    asked: HashMap<EndpointId, Instant>,
+    /// The last number that was found. A wrong code does not ask again.
+    found: Option<(String, EndpointAddr)>,
+}
+
+pub struct Directory {
+    base: Option<String>,
+    state: Mutex<State>,
+}
+
+impl Directory {
+    pub fn open_default() -> Self {
+        let base = std::env::var(DIRECTORY_VAR).ok();
+        // Tests of this crate never reach the public directory by accident.
+        #[cfg(test)]
+        let base = base.or(Some("off".into()));
+        Self::new(base.as_deref().unwrap_or(PUBLIC))
+    }
+
+    pub fn new(base: &str) -> Self {
+        let local = |url: &reqwest::Url| matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
+        let base = reqwest::Url::parse(base).ok().filter(|url| {
+            (url.scheme() == "https" && !deskpane_iroh::loopback_only())
+                || (url.scheme() == "http" && local(url))
+        });
+        Self {
+            base: base.map(|url| url.as_str().trim_end_matches('/').to_owned()),
+            state: Mutex::default(),
+        }
+    }
+
+    pub async fn number(&self, number: &Number) -> Lookup {
+        let digits = number.digits();
+        if let Some((known, addr)) = &self.state.lock().found
+            && known == digits
+        {
+            return Lookup::Found(addr.clone());
+        }
+        let result = self.ask(&format!("numbers/{digits}"), None).await;
+        if let Lookup::Found(addr) = &result {
+            self.state.lock().found = Some((digits.to_owned(), addr.clone()));
+        }
+        result
+    }
+
+    /// The Host behind the last number did not answer, or refused the number.
+    pub fn forget_number(&self) {
+        self.state.lock().found = None;
+    }
+
+    /// The present relay of a paired Host, for a connection that the user
+    /// wants and that failed. Never call it to check who is reachable.
+    pub async fn paired(&self, id: EndpointId) -> Option<RelayUrl> {
+        {
+            let mut state = self.state.lock();
+            let now = Instant::now();
+            state.asked.retain(|_, at| now.duration_since(*at) < PER_HOST);
+            if self.base.is_none() || state.asked.contains_key(&id) || waiting(&state, now) {
+                return None;
+            }
+            state.asked.insert(id, now);
+        }
+        match self.ask(&format!("keys/{id}"), Some(id)).await {
+            Lookup::Found(addr) => addr.relay_urls().next().cloned(),
+            _ => None,
+        }
+    }
+
+    async fn ask(&self, path: &str, expected: Option<EndpointId>) -> Lookup {
+        let Some(base) = &self.base else {
+            return Lookup::Unavailable;
+        };
+        {
+            let state = self.state.lock();
+            let now = Instant::now();
+            if waiting(&state, now) {
+                // Only a limit of the directory itself has a time to name.
+                return match state.failures {
+                    0 => Lookup::Limited(state.wait.unwrap() - now),
+                    _ => Lookup::Unavailable,
+                };
+            }
+        }
+        let answer = fetch(&format!("{base}/v1/{path}")).await;
+        let (result, retry) = match &answer {
+            Some((status, retry, body)) => (parse(*status, *retry, body, expected), *retry),
+            None => (Lookup::Unavailable, None),
+        };
+        let mut state = self.state.lock();
+        match &result {
+            Lookup::Limited(wait) => {
+                state.failures = 0;
+                state.wait = Some(Instant::now() + *wait);
+            }
+            Lookup::Unavailable => {
+                let wait = FIRST_WAIT.saturating_mul(1 << state.failures.min(8)).min(LONGEST_WAIT);
+                // A user can press the button again at once after a lost
+                // network. Only an answer that was not ours asks for a pause.
+                state.wait = answer.is_some().then(|| {
+                    Instant::now() + retry.map_or(wait, |s| Duration::from_secs(s).max(wait))
+                });
+                state.failures = if answer.is_some() { state.failures.saturating_add(1) } else { 0 };
+            }
+            Lookup::Found(_) | Lookup::NotFound => {
+                state.failures = 0;
+                state.wait = None;
+            }
+        }
+        result
+    }
+}
+
+fn waiting(state: &State, now: Instant) -> bool {
+    state.wait.is_some_and(|until| now < until)
+}
+
+async fn fetch(url: &str) -> Option<(u16, Option<u64>, Vec<u8>)> {
+    let request = async {
+        // As in the updater: ring, without changing the process default.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls = rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut response = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .ok()?
+            .get(url)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .ok()?;
+        let status = response.status().as_u16();
+        let retry = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()?.parse().ok());
+        let mut body = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_ANSWER => {
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                // Not an answer of the directory, but its pause still counts.
+                _ => return Some((status, retry, Vec::new())),
+            }
+        }
+        Some((status, retry, body))
+    };
+    tokio::time::timeout(TIMEOUT, request).await.ok()?
+}
+
+/// Others can answer in place of the directory, also with JSON. Only its own
+/// format counts, together with the status that belongs to it.
+fn parse(status: u16, retry: Option<u64>, body: &[u8], expected: Option<EndpointId>) -> Lookup {
+    let json: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    match (status, json["error"].as_str(), json["record"].as_str()) {
+        (200, None, Some(record)) => match verify(record) {
+            Some(addr) if expected.is_none_or(|id| id == addr.id) => Lookup::Found(addr),
+            _ => Lookup::Unavailable,
+        },
+        (404, Some("not_found"), _) => Lookup::NotFound,
+        (429, Some("limited"), _) => {
+            Lookup::Limited(Duration::from_secs(retry.unwrap_or(60)).min(LONGEST_WAIT))
+        }
+        _ => Lookup::Unavailable,
+    }
+}
+
+fn verify(record: &str) -> Option<EndpointAddr> {
+    let bytes = URL_SAFE_NO_PAD.decode(record).ok()?;
+    if !(HEAD + SIGNATURE..=MAX_RECORD).contains(&bytes.len()) || !bytes.starts_with(PREFIX) {
+        return None;
+    }
+    let (message, signature) = bytes.split_at(bytes.len() - SIGNATURE);
+    let field = &message[PREFIX.len()..];
+    // Put and change. A removed Host has no route.
+    if !matches!(field[0], 1 | 2) {
+        return None;
+    }
+    let id = EndpointId::from_bytes(field[1..33].try_into().ok()?).ok()?;
+    let (length, relay) = message[HEAD - 2..].split_at(2);
+    if relay.len() != u16::from_be_bytes(length.try_into().ok()?) as usize {
+        return None;
+    }
+    id.verify(message, &Signature::from_bytes(signature.try_into().ok()?)).ok()?;
+    let relay = std::str::from_utf8(relay).ok()?;
+    let url = reqwest::Url::parse(relay).ok()?;
+    if url.scheme() != "https"
+        || url.as_str() != relay
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    // The relay of an isolated test speaks HTTP, but a record needs HTTPS.
+    #[cfg(test)]
+    let relay = &relay.replacen("https://127.0.0.1:", "http://127.0.0.1:", 1);
+    Some(EndpointAddr::new(id).with_relay_url(relay.parse().ok()?))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use deskpane_iroh::SecretKey;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    pub(crate) fn record(key: &SecretKey, operation: u8, relay: &str) -> String {
+        let mut bytes = PREFIX.to_vec();
+        bytes.push(operation);
+        bytes.extend(key.public().as_bytes());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        bytes.extend((now.as_millis() as u64).to_be_bytes());
+        bytes.extend((relay.len() as u16).to_be_bytes());
+        bytes.extend(relay.as_bytes());
+        bytes.extend(key.sign(&bytes).to_bytes());
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    /// Answers every request with the same response and counts them.
+    pub(crate) async fn serve(response: String) -> (String, Arc<AtomicUsize>) {
+        let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = socket.accept().await {
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request).await;
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, count)
+    }
+
+    pub(crate) fn http(status: u16, headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}", body.len())
+    }
+
+    #[test]
+    fn published_vectors_and_forged_records() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../protocol/test-vectors/directory-v1.json"
+        ))
+        .unwrap();
+        for vector in vectors["records"].as_array().unwrap() {
+            let addr = verify(vector["record"].as_str().unwrap());
+            if vector["operation"] == 3 {
+                assert!(addr.is_none());
+                continue;
+            }
+            let addr = addr.unwrap();
+            let relay: RelayUrl = vector["relay"].as_str().unwrap().parse().unwrap();
+            assert_eq!(addr.relay_urls().collect::<Vec<_>>(), [&relay]);
+        }
+        let key = SecretKey::generate();
+        let good = record(&key, 1, "https://relay.example.org/");
+        assert_eq!(verify(&good).unwrap().id, key.public());
+        let mut bytes = URL_SAFE_NO_PAD.decode(&good).unwrap();
+        bytes[PREFIX.len()] = 2;
+        assert!(verify(&URL_SAFE_NO_PAD.encode(&bytes)).is_none());
+        for (operation, relay) in [
+            (3, "https://relay.example.org/"),
+            (1, "http://relay.example.org/"),
+            (1, "https://relay.example.org"),
+            (1, "https://user@relay.example.org/"),
+            (1, "https://relay.example.org/?q"),
+            (1, ""),
+        ] {
+            assert!(verify(&record(&key, operation, relay)).is_none(), "{relay}");
+        }
+    }
+
+    #[test]
+    fn only_the_format_of_the_directory_counts() {
+        let key = SecretKey::generate();
+        let body = format!(r#"{{"record":"{}"}}"#, record(&key, 1, "https://relay.example.org/"));
+        assert!(matches!(parse(200, None, body.as_bytes(), Some(key.public())), Lookup::Found(_)));
+        // Another key than the one that was asked for.
+        let other = SecretKey::generate().public();
+        assert_eq!(parse(200, None, body.as_bytes(), Some(other)), Lookup::Unavailable);
+        assert_eq!(parse(404, None, br#"{"error":"not_found"}"#, None), Lookup::NotFound);
+        assert_eq!(
+            parse(429, Some(7), br#"{"error":"limited"}"#, None),
+            Lookup::Limited(Duration::from_secs(7))
+        );
+        for (status, body) in [
+            (429, "error code: 1015"),
+            (429, r#"{"error_code":1015,"status":429}"#),
+            (503, r#"{"error":"limited"}"#),
+            (404, "<html>"),
+            (200, r#"{"error":"not_found"}"#),
+            (404, r#"{"error_code":1000,"status":404}"#),
+            (503, r#"{"error":"unavailable"}"#),
+        ] {
+            assert_eq!(parse(status, Some(7), body.as_bytes(), None), Lookup::Unavailable, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn waits_after_a_limit_and_doubles_after_foreign_answers() {
+        let number = Number::parse("482 913 053").unwrap();
+        let (url, count) = serve(http(429, "Retry-After: 40\r\n", r#"{"error":"limited"}"#)).await;
+        let directory = Directory::new(&url);
+        assert_eq!(directory.number(&number).await, Lookup::Limited(Duration::from_secs(40)));
+        assert!(matches!(directory.number(&number).await,
+            Lookup::Limited(wait) if wait > Duration::from_secs(30)));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // 1015 of the edge in front of the directory, without and with a pause.
+        for (header, first) in [("", 15), ("Retry-After: 7\r\n", 15), ("Retry-After: 90\r\n", 90)] {
+            let (url, count) = serve(http(429, header, "error code: 1015")).await;
+            let directory = Directory::new(&url);
+            let left = || {
+                let wait = directory.state.lock().wait.unwrap();
+                wait.saturating_duration_since(Instant::now()).as_secs_f32().round() as u64
+            };
+            assert_eq!(directory.number(&number).await, Lookup::Unavailable);
+            assert_eq!(left(), first);
+            assert_eq!(directory.number(&number).await, Lookup::Unavailable);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            directory.state.lock().wait = None;
+            assert_eq!(directory.number(&number).await, Lookup::Unavailable);
+            assert_eq!(left(), first.max(30));
+        }
+    }
+
+    #[tokio::test]
+    async fn asks_once_per_number_and_paired_host() {
+        let key = SecretKey::generate();
+        let body = format!(r#"{{"record":"{}"}}"#, record(&key, 1, "https://relay.example.org/"));
+        let (url, count) = serve(http(200, "", &body)).await;
+        let directory = Directory::new(&url);
+        let number = Number::parse("482913053").unwrap();
+        for _ in 0..3 {
+            assert!(matches!(directory.number(&number).await, Lookup::Found(_)));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        directory.forget_number();
+        directory.number(&number).await;
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        assert_eq!(directory.paired(key.public()).await.unwrap().as_str(), "https://relay.example.org/");
+        assert!(directory.paired(key.public()).await.is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        // Another Host has its own five minutes, but this answer is not its.
+        assert!(directory.paired(SecretKey::generate().public()).await.is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn an_isolated_run_never_reaches_a_public_directory() {
+        assert!(Directory::open_default().base.is_none());
+        assert!(Directory::new("off").base.is_none());
+        assert!(Directory::new("http://id.deskpane.app").base.is_none());
+        if deskpane_iroh::loopback_only() {
+            assert!(Directory::new(PUBLIC).base.is_none());
+        }
+    }
+}

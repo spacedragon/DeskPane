@@ -6,7 +6,7 @@ use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signat
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::model::state::TransportKind;
 use crate::model::store::{constant_time_fingerprint_eq, normalize_fingerprint, sha256_hex};
@@ -90,6 +90,70 @@ impl ServerCertVerifier for PinnedCertVerifier {
 #[derive(Debug, Default, Clone)]
 pub struct TlsTcpTransport;
 
+impl TlsTcpTransport {
+    /// The stream and the fingerprint of the certificate that the peer showed.
+    pub(super) async fn open(
+        target: &TransportTarget,
+    ) -> Result<(TlsStream<TcpStream>, String), TransportError> {
+        let endpoint = format!("{}:{}", target.address.trim(), target.port);
+        let timeout = target.connect_timeout;
+
+        let tcp_stream = tokio::time::timeout(timeout, TcpStream::connect(&endpoint))
+            .await
+            .map_err(|_| TransportError::Timeout {
+                endpoint: endpoint.clone(),
+                timeout_secs: timeout.as_secs().max(1),
+            })?
+            .map_err(|source| TransportError::Connect {
+                endpoint: endpoint.clone(),
+                source,
+            })?;
+
+        let _ = tcp_stream.set_nodelay(true);
+
+        let provider = crypto_provider();
+        let observed = Arc::new(Mutex::new(None));
+        let mismatch = Arc::new(Mutex::new(None));
+
+        let verifier = Arc::new(PinnedCertVerifier {
+            expected_fingerprint: target.expected_fingerprint.clone(),
+            observed_fingerprint: observed.clone(),
+            mismatch: mismatch.clone(),
+            provider: provider.clone(),
+        });
+
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| TransportError::Config(e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+
+        // rustls requires a ServerName (SNI/IP); pinned self-signed certs verify by SHA-256.
+        let server_name = ServerName::try_from(target.address.trim().to_string())
+            .or_else(|_| ServerName::try_from("deskpane-host.local".to_string()))
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+
+        let connector = TlsConnector::from(Arc::new(config));
+        let tls_stream = tokio::time::timeout(timeout, connector.connect(server_name, tcp_stream))
+            .await
+            .map_err(|_| TransportError::Timeout {
+                endpoint: endpoint.clone(),
+                timeout_secs: timeout.as_secs().max(1),
+            })?
+            .map_err(|e| {
+                if let Some((expected, actual)) = mismatch.lock().take() {
+                    TransportError::FingerprintMismatch { expected, actual }
+                } else {
+                    TransportError::TlsHandshake(e.to_string())
+                }
+            })?;
+
+        let fingerprint = observed.lock().clone().unwrap_or_default();
+        Ok((tls_stream, fingerprint))
+    }
+}
+
 impl HostTransport for TlsTcpTransport {
     fn name(&self) -> &'static str {
         "TLS 1.3 / TCP"
@@ -100,64 +164,7 @@ impl HostTransport for TlsTcpTransport {
         target: &'a TransportTarget,
     ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
         Box::pin(async move {
-            let endpoint = format!("{}:{}", target.address.trim(), target.port);
-            let timeout = target.connect_timeout;
-
-            let tcp_stream = tokio::time::timeout(timeout, TcpStream::connect(&endpoint))
-                .await
-                .map_err(|_| TransportError::Timeout {
-                    endpoint: endpoint.clone(),
-                    timeout_secs: timeout.as_secs().max(1),
-                })?
-                .map_err(|source| TransportError::Connect {
-                    endpoint: endpoint.clone(),
-                    source,
-                })?;
-
-            let _ = tcp_stream.set_nodelay(true);
-
-            let provider = crypto_provider();
-            let observed = Arc::new(Mutex::new(None));
-            let mismatch = Arc::new(Mutex::new(None));
-
-            let verifier = Arc::new(PinnedCertVerifier {
-                expected_fingerprint: target.expected_fingerprint.clone(),
-                observed_fingerprint: observed.clone(),
-                mismatch: mismatch.clone(),
-                provider: provider.clone(),
-            });
-
-            let config = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| TransportError::Config(e.to_string()))?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
-
-            // rustls requires a ServerName (SNI/IP); pinned self-signed certs verify by SHA-256.
-            let server_name = ServerName::try_from(target.address.trim().to_string())
-                .or_else(|_| ServerName::try_from("deskpane-host.local".to_string()))
-                .map_err(|e| TransportError::Config(e.to_string()))?;
-
-            let connector = TlsConnector::from(Arc::new(config));
-            let tls_stream = tokio::time::timeout(timeout, connector.connect(server_name, tcp_stream))
-                .await
-                .map_err(|_| TransportError::Timeout {
-                    endpoint: endpoint.clone(),
-                    timeout_secs: timeout.as_secs().max(1),
-                })?
-                .map_err(|e| {
-                    if let Some((expected, actual)) = mismatch.lock().take() {
-                        TransportError::FingerprintMismatch { expected, actual }
-                    } else {
-                        TransportError::TlsHandshake(e.to_string())
-                    }
-                })?;
-
-            let peer_fingerprint = observed
-                .lock()
-                .clone()
-                .unwrap_or_default();
+            let (tls_stream, peer_fingerprint) = Self::open(target).await?;
             let transport_kind = TransportKind::infer_from_address(&target.address);
 
             Ok(ConnectedTransport {

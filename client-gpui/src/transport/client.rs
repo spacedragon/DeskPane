@@ -38,13 +38,16 @@ pub use images::{ImageAccess, ImageGrant, ImageJob, ImageProblem, ReadyImage};
 
 // A QUIC desktop can also be reopening an authorized Linux portal. Bound both
 // the silence between messages and the entire exchange.
+//
+// `guest` gets the name of the visitor who has the desktop, if that is why.
 async fn desktop_reply(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     over_iroh: bool,
+    guest: &mut Option<String>,
 ) -> Result<Result<Option<WireMessage>, deskpane_protocol::FrameError>, tokio::time::error::Elapsed> {
     tokio::time::timeout(Duration::from_secs(95), async {
         loop {
-            let reply = tokio::time::timeout(Duration::from_secs(6), read_message(reader)).await?;
+            let reply = tokio::time::timeout(Duration::from_secs(6), read_reply(reader, guest)).await?;
             if over_iroh
                 && let Ok(Some(msg)) = &reply
                 && matches!(msg.body, MessageBody::Ping(Ping { seq: 0, sent_at_ms: 0 }))
@@ -55,6 +58,35 @@ async fn desktop_reply(
         }
     })
     .await?
+}
+
+/// Like `read_message`, but keeps the optional fields of a refusal.
+async fn read_reply(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    guest: &mut Option<String>,
+) -> Result<Option<WireMessage>, deskpane_protocol::FrameError> {
+    use tokio::io::AsyncReadExt;
+    let mut frame = vec![0; 4];
+    match reader.read_exact(&mut frame).await {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        read => read?,
+    };
+    let length = u32::from_be_bytes(frame[..].try_into().unwrap()) as usize;
+    // Leave refusing a wrong length to the usual reader below.
+    if (1..=deskpane_protocol::MAX_FRAME_BYTES).contains(&length) {
+        frame.resize(4 + length, 0);
+        reader.read_exact(&mut frame[4..]).await?;
+    }
+    let msg = read_message(&mut frame.as_slice()).await?;
+    if let Some(WireMessage { body: MessageBody::Error(err), .. }) = &msg
+        && err.code == deskpane_protocol::ErrorCode::SessionBusy
+        && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&frame[4..])
+        && raw["payload"]["holder"] == "guest"
+    {
+        let name = raw["payload"]["name"].as_str().unwrap_or_default();
+        *guest = Some(deskpane_protocol::code::clean_name(name));
+    }
+    Ok(msg)
 }
 
 pub(crate) fn shared_runtime() -> &'static Runtime {
@@ -166,6 +198,8 @@ pub enum HostClientEvent {
         stream_id: u16,
         metrics: NetworkVideoMetrics,
     },
+    /// `Disconnected` of the same session follows.
+    Refused { session_id: u64, why: Refusal },
     /// If fatal, `Disconnected` of the same session follows.
     HostError {
         session_id: u64,
@@ -180,6 +214,43 @@ pub enum HostClientEvent {
     PairWaiting(u64, String),
     PairApprovalNeeded(u64),
     PairFinished(u64, Result<PairOutcome, String>),
+    CodeFinished(u64, Result<super::code::Granted, super::code::Failure>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// A visitor with this name has the desktop. A paired device may take over.
+    Guest(String),
+    /// A paired device has it, or somebody this Host does not name.
+    InUse,
+    /// A paired device took over from this visit.
+    TakenOver,
+    /// The Host no longer knows this visit.
+    VisitOver,
+}
+
+/// How to open a desktop, apart from who connects to whom.
+pub(crate) struct Opening {
+    /// The user asked for it. Otherwise it is an automatic reconnect.
+    pub explicit: bool,
+    /// The user has just agreed to disconnect a visitor. Never kept.
+    pub take_over: bool,
+    pub frosted_preview: bool,
+    pub expected_update_host: Option<String>,
+    /// A temporary visit has its own key and thus its own transport.
+    pub transport: Option<Arc<dyn HostTransport>>,
+}
+
+impl Default for Opening {
+    fn default() -> Self {
+        Self {
+            explicit: true,
+            take_over: false,
+            frosted_preview: true,
+            expected_update_host: None,
+            transport: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -692,6 +763,8 @@ struct ActiveSessionHandle {
     outbound: Arc<Mutex<DesktopOutbound>>,
     outbound_notify: Arc<Notify>,
     cancel_tx: mpsc::UnboundedSender<Vec<WireMessage>>,
+    /// Ends the right to come back as well.
+    ending: Arc<AtomicBool>,
 }
 
 /// A writer can be awake already. Fence dequeue itself until the UI has
@@ -715,6 +788,34 @@ impl Drop for RevokeOnDrop {
     fn drop(&mut self) {
         self.0.lock().close();
     }
+}
+
+const TAKEN_OVER: &str = "taken_over";
+
+/// The shared messages do not know these optional fields yet. See "One-time
+/// code exchange" in `protocol/schema.md`.
+async fn write_hello(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    hello: &WireMessage,
+    explicit: bool,
+    take_over: bool,
+) -> Result<(), deskpane_protocol::FrameError> {
+    use tokio::io::AsyncWriteExt;
+    hello.validate().map_err(deskpane_protocol::FrameError::Validation)?;
+    let mut json = serde_json::to_value(hello)?;
+    let payload = &mut json["payload"];
+    payload["capabilities"]["guest_takeover"] = true.into();
+    if !explicit {
+        payload["automatic"] = true.into();
+    }
+    if explicit && take_over {
+        payload["take_over"] = true.into();
+    }
+    let body = serde_json::to_vec(&json)?;
+    writer.write_u32(body.len() as u32).await?;
+    writer.write_all(&body).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 const FINISH_FRAME: Duration = Duration::from_millis(250);
@@ -792,10 +893,12 @@ impl HostSessionClient {
     }
 
     pub fn connect(&self, record: PairedHostRecord, client_id: String, client_name: String) {
-        self.connect_desktop(record, client_id, client_name, true, true, None);
+        self.connect_desktop(record, client_id, client_name, Opening::default());
     }
 
-    pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, explicit: bool, frosted_preview: bool, expected_update_host: Option<String>) -> u64 {
+    pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, opening: Opening) -> u64 {
+        let Opening { explicit, take_over, frosted_preview, expected_update_host, transport } = opening;
+        let transport = transport.unwrap_or_else(|| self.transport.clone());
         self.disconnect();
         let previous = self.wait_for_closing(Some(&record.host_id));
         let connecting = Instant::now();
@@ -809,9 +912,11 @@ impl HostSessionClient {
         let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
 
         let input_times = Arc::new(Mutex::new(InputTimes::default()));
+        let ending = Arc::new(AtomicBool::new(false));
         *self.active.lock() = Some(ActiveSessionHandle {
+            ending: ending.clone(),
             dial: Arc::new(Dial {
-                transport: self.transport.clone(),
+                transport: transport.clone(),
                 record: record.clone(),
                 client_id: client_id.clone(),
                 client_name: client_name.clone(),
@@ -822,7 +927,6 @@ impl HostSessionClient {
             cancel_tx,
         });
 
-        let transport = self.transport.clone();
         let event_tx = self.event_tx.clone();
         let active_session_id = self.active_session_id.clone();
         let media_bridge = self.media_bridge.lock().clone();
@@ -851,13 +955,14 @@ impl HostSessionClient {
             })
             .await;
 
-            let target = TransportTarget::new(
+            let mut target = TransportTarget::new(
                 record.address.clone(),
                 record.port,
                 Some(record.cert_fingerprint.clone()),
             );
+            target.wanted = true;
 
-            let connected = tokio::select! {
+            let mut connected = tokio::select! {
                 _ = cancel_rx.recv() => return,
                 // The Host has only one desktop slot. Other Hosts can dial immediately.
                 res = async {
@@ -889,6 +994,11 @@ impl HostSessionClient {
                 })
                 .await;
                 return;
+            }
+            let mut relay = None;
+            if let Some(guard) = &mut connected.endpoint {
+                guard.ending = ending.clone();
+                relay = guard.relay.clone();
             }
             let iroh_conn = connected.iroh_connection.clone();
             let (mut reader, mut writer) = tokio::io::split(connected.stream);
@@ -940,7 +1050,7 @@ impl HostSessionClient {
 
             let write_res = tokio::select! {
                 _ = cancel_rx.recv() => return,
-                res = write_message(&mut writer, &hello) => res,
+                res = write_hello(&mut writer, &hello, explicit, take_over) => res,
             };
             if let Err(e) = write_res {
                 emit(HostClientEvent::Disconnected {
@@ -951,18 +1061,27 @@ impl HostSessionClient {
                 return;
             }
 
+            let mut guest = None;
             let welcome_res = tokio::select! {
                 _ = cancel_rx.recv() => return,
-                res = desktop_reply(&mut reader, transport_kind == TransportKind::Iroh) => res,
+                res = desktop_reply(&mut reader, transport_kind == TransportKind::Iroh, &mut guest) => res,
             };
             let welcome = match welcome_res {
                 Ok(Ok(Some(msg))) => match msg.body {
                     MessageBody::Welcome(w) => w,
                     MessageBody::Error(err) => {
-                        emit(HostClientEvent::HostError {
-                            session_id,
-                            message: tr::peer_message(&err.message).to_owned(),
-                            fatal: err.fatal,
+                        let message = tr::peer_message(&err.message).to_owned();
+                        use deskpane_protocol::ErrorCode::{SessionBusy, Unauthorized};
+                        let why = match (err.code, guest) {
+                            (SessionBusy, Some(name)) => Some(Refusal::Guest(name)),
+                            (SessionBusy, None) if err.message == TAKEN_OVER => Some(Refusal::TakenOver),
+                            (SessionBusy, None) => Some(Refusal::InUse),
+                            (Unauthorized, _) if crate::model::store::is_visit(&record.host_id) => Some(Refusal::VisitOver),
+                            _ => None,
+                        };
+                        emit(match why {
+                            Some(why) => HostClientEvent::Refused { session_id, why },
+                            None => HostClientEvent::HostError { session_id, message, fatal: err.fatal },
                         })
                         .await;
                         emit(HostClientEvent::Disconnected {
@@ -1033,7 +1152,7 @@ impl HostSessionClient {
                 Duration::from_millis(welcome.heartbeat_timeout_ms.max(2000) as u64);
 
             let routes = iroh_conn.as_ref().and_then(|conn| {
-                super::RouteRefresh::after_welcome(&record, conn, welcome.route_ticket.as_deref())
+                super::RouteRefresh::after_welcome(&record, conn, welcome.route_ticket.as_deref(), relay)
             });
             let file_state = welcome.capabilities.file_clipboard_state
                 && welcome.capabilities.file_clipboard
@@ -1388,6 +1507,9 @@ impl HostSessionClient {
                 }
             }));
             match shutdown {
+                // Close before the streams end. The Host reads the code of the
+                // close only while it still waits for a message.
+                Ok(_) if ending.load(Ordering::SeqCst) => drop(connected.endpoint.take()),
                 Ok(Some(cleanup)) => {
                     // A flush only submits bytes locally. Keep EndpointGuard alive
                     // until the Host ends its reply stream, even if it sends more
@@ -1408,7 +1530,15 @@ impl HostSessionClient {
                     }).await;
                 }
                 Ok(None) => {}
-                Err(reason) => emit(HostClientEvent::Disconnected { session_id, reason }).await,
+                Err(reason) => {
+                    if let Some(deskpane_iroh::iroh::endpoint::ConnectionError::ApplicationClosed(close)) =
+                        connected.iroh_connection.as_ref().and_then(|c| c.close_reason())
+                        && close.reason == TAKEN_OVER.as_bytes()
+                    {
+                        emit(HostClientEvent::Refused { session_id, why: Refusal::TakenOver }).await;
+                    }
+                    emit(HostClientEvent::Disconnected { session_id, reason }).await;
+                }
             }
         });
         session_id
@@ -1705,6 +1835,36 @@ impl HostSessionClient {
         self.shutdown(Some(msg));
     }
 
+    /// The next disconnect of this session also gives up the right to return.
+    pub fn end_visit_on_disconnect(&self) {
+        if let Some(handle) = self.active.lock().as_ref() {
+            handle.ending.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Tells the Host that a visit without a connection will not return. It
+    /// only shortens the time that the Host would wait, so nobody waits for it.
+    pub fn end_absent_visit(record: PairedHostRecord, transport: Arc<dyn HostTransport>) {
+        shared_runtime().spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let target = TransportTarget::new(
+                record.address.clone(),
+                record.port,
+                Some(record.cert_fingerprint.clone()),
+            );
+            let Ok(mut connected) = transport.connect(&target).await else { return };
+            // The Host reads the reason of a close only while it waits for a
+            // message, so begin one and never finish it.
+            let _ = connected.stream.write_all(&[0, 0]).await;
+            let _ = connected.stream.flush().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Close before the stream ends, for the same reason.
+            if let Some(guard) = connected.endpoint.take() {
+                guard.ending.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
     fn shutdown(&self, final_msg: Option<WireMessage>) {
         if let Some(handle) = self.active.lock().take() {
             let mut out = handle.outbound.lock();
@@ -1760,6 +1920,22 @@ impl HostSessionClient {
             let _ = event_tx
                 .send(HostClientEvent::PairFinished(generation, res))
                 .await;
+        });
+        *self.pair_task.lock() = Some(task.abort_handle());
+    }
+
+    /// Runs one exchange of a code and emits `HostClientEvent::CodeFinished`.
+    pub fn exchange(
+        &self,
+        codes: super::code::Codes,
+        request: super::code::Request,
+        generation: u64,
+    ) {
+        self.cancel_pairing();
+        let event_tx = self.event_tx.clone();
+        let task = shared_runtime().spawn(async move {
+            let result = codes.run(request).await;
+            let _ = event_tx.send(HostClientEvent::CodeFinished(generation, result)).await;
         });
         *self.pair_task.lock() = Some(task.abort_handle());
     }
@@ -2161,7 +2337,7 @@ async fn only_quic_desktops_wait_for_portal_heartbeats() {
         write_message(&mut bytes, msg).await.unwrap();
     }
     for (over_iroh, expected) in [(true, denied), (false, pending)] {
-        let received = desktop_reply(&mut bytes.as_slice(), over_iroh).await.unwrap().unwrap();
+        let received = desktop_reply(&mut bytes.as_slice(), over_iroh, &mut None).await.unwrap().unwrap();
         assert_eq!(received, Some(expected));
     }
 }
