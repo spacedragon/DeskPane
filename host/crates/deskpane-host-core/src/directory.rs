@@ -223,25 +223,25 @@ impl Reporter {
         let due = known
             && (now.unix_ms >= self.saved.due
                 || self.saved.due.saturating_sub(now.unix_ms) > 8 * DAY);
-        let moved = known && relay != &self.saved.relay;
+        let move_due = known
+            && relay != &self.saved.relay
+            && self.saved.moves < 24
+            && self
+                .saved
+                .last_move
+                .is_none_or(|t| now.unix_ms.saturating_sub(t) >= MINUTE)
+            && (created || now.mono_ms.saturating_sub(*since) >= 30_000);
+        let ordinary = !known || self.saved.force || due || move_due;
         let change = std::mem::take(&mut self.change);
         let recovery_due = self
             .saved
             .recover
             .as_ref()
             .is_some_and(|wait| now.mono_ms >= wait.end);
-        let urgent = change || recovery_due || self.saved.force;
-        if !urgent && known && !due {
-            if !moved
-                || self.saved.moves >= 24
-                || self
-                    .saved
-                    .last_move
-                    .is_some_and(|t| now.unix_ms.saturating_sub(t) < MINUTE)
-                || (!created && now.mono_ms.saturating_sub(*since) < 30_000)
-            {
-                return None;
-            }
+        if !change && !ordinary && !recovery_due {
+            return None;
+        }
+        if !change && move_due {
             self.saved.last_move = Some(now.unix_ms);
         }
         let time = self.suggestion.map_or(now.unix_ms, |(t, base)| {
@@ -260,7 +260,7 @@ impl Reporter {
         } else {
             // Only a recovery PUT inherits the edge delay. An ordinary PUT
             // can recover the number earlier using its own retry schedule.
-            if recovery_due && !self.saved.force && !due && !moved && self.backoff == 0 {
+            if recovery_due && !ordinary && self.backoff == 0 {
                 if let Some(wait) = &self.saved.recover {
                     self.backoff = (wait.end - wait.start).min(10 * MINUTE);
                 }
@@ -374,7 +374,10 @@ impl Reporter {
                 self.saved.force = true;
             }
             Reply::BadRequest => {
-                self.blocked = true;
+                self.blocked = self
+                    .relay
+                    .as_ref()
+                    .is_some_and(|(current, _)| *current == relay);
                 if self.saved.recover.take().is_some() {
                     return Update::ChangeFailed;
                 }
@@ -1002,6 +1005,32 @@ mod tests {
             let data = bytes(r.poll(t(1000), &key(), false, false).unwrap());
             assert_eq!(data[22], 1);
             assert_eq!(u64::from_be_bytes(data[55..63].try_into().unwrap()), 10000);
+        }
+    }
+    #[test]
+    fn late_bad_request_does_not_block_current_relay() {
+        let mut r = ready();
+        r.observe(t(0), Some(RELAY), true);
+        let first = r.poll(t(0), &key(), false, false).unwrap();
+        r.observe(t(1), Some(OTHER), true);
+        r.complete(t(2), first, Reply::BadRequest);
+        let data = bytes(r.poll(t(3), &key(), false, false).unwrap());
+        assert_eq!(&data[65..data.len() - 64], OTHER.as_bytes());
+    }
+    #[test]
+    fn recovery_on_unstable_relay_keeps_edge_backoff() {
+        let mut r = ready();
+        r.observe(t(0), Some(OTHER), false);
+        assert!(r.change(t(0)));
+        assert_eq!(bytes(r.poll(t(0), &key(), false, false).unwrap())[22], 2);
+        for at in [0, 15000] {
+            r.respond(t(at), Reply::parse(429, b"error code: 1015", None));
+            let deadline = if at == 0 { 15000 } else { 45000 };
+            assert!(r.poll(t(deadline - 1), &key(), false, false).is_none());
+            assert_eq!(
+                bytes(r.poll(t(deadline), &key(), false, false).unwrap())[22],
+                1
+            );
         }
     }
 }
