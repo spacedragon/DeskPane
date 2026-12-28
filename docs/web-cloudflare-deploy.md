@@ -33,15 +33,16 @@ Configuration lives in [`deploy/cloudflare/cloudflare.config.ts`](../deploy/clou
   - `Content-Security-Policy: frame-ancestors 'none'` (complements the `<meta>` CSP in `index.html` without overriding its `connect-src` relay list)
   - `Referrer-Policy: no-referrer`
   - `Permissions-Policy: camera=(), geolocation=(), microphone=()`
-- **Zone TLS and clean HTML delivery**: `always_use_https: on`, `min_tls_version: 1.2`, `email_obfuscation: off`, and Cloudflare Web Analytics (RUM) disabled on `deskpane.app` so Cloudflare serves `index.html` byte-for-byte without injecting third-party scripts that would violate DeskPane's CSP.
+- **Zone TLS and clean HTML delivery**: `always_use_https: on`, `min_tls_version: 1.2`, `automatic_https_rewrites: off`, `email_obfuscation: off`, and Cloudflare Web Analytics (RUM) disabled on `deskpane.app` so Cloudflare serves `index.html` byte-for-byte without injecting third-party scripts that would violate DeskPane's CSP.
 
 ## Automated CI/CD
 
 [`.github/workflows/deploy-web.yml`](../.github/workflows/deploy-web.yml) runs with minimal permissions (`permissions: {}` at workflow scope, `contents: read` on jobs) and never uses `pull_request_target`:
 
-1. **Pull requests** touching web client, shared protocol/i18n crates, brand assets, or deployment files run the `build-and-verify` job only: Rust clippy, Rust tests, JS unit tests, production packaging, Chrome browser tests, staging validation, and `npx cf workers versions create ../../dist/deskpane-web-site --dry-run`. Pull requests never receive deployment credentials.
-2. **Pushes to `main`** (including future merges such as WebRTC updates) run the same `build-and-verify` job first. Only after every check passes does the `deploy` job run inside the `deskpane-web-production` GitHub Environment (restricted to `main`). It uploads a new static-assets Worker version (`cf workers versions create`) and shifts 100% traffic to it (`cf workers deployments create`) without touching zone/domain bindings, then runs `scripts/verify-web-deploy.sh` against `https://deskpane.app/`.
-3. **Manual runs** (`workflow_dispatch`) can trigger a dry run on any branch or a production deploy from `main`.
+1. **Pull requests** touching web client, shared protocol/i18n crates, brand assets, or deployment files run the `build-and-verify` job only: Rust clippy, Rust tests, JS unit tests, production packaging, Chrome browser tests, deployment script self-tests, staging validation, and `npx cf workers versions create ../../dist/deskpane-web-site --dry-run`. Pull requests never receive deployment credentials.
+2. **Pushes to `main`** (including future merges such as WebRTC updates) run `build-and-verify` on that exact commit SHA first. Only after `build-and-verify` succeeds (`needs: [build-and-verify]`) does the `deploy` job run inside the `deskpane-web-production` GitHub Environment (restricted to `main`), uploading the exact artifact built by `build-and-verify` (`cf workers versions create`), shifting 100% traffic to it (`cf workers deployments create`) without touching zone/domain bindings, and verifying the live site with `scripts/verify-web-deploy.sh --expected-version`.
+   - Note on workflow boundaries: `deploy-web.yml` is independent of `.github/workflows/ci.yml`. Before deploying a commit on `main`, `deploy-web.yml` guarantees that the browser client's own Rust, JS unit, packaging, Playwright Chrome, staging, and dry-run checks passed for that exact `github.sha`, while desktop/Host jobs in `ci.yml` run separately and do not block or trigger `deploy-web.yml`.
+3. **Manual runs** (`workflow_dispatch`) can trigger a dry run on any branch (in a separate `dry-run` concurrency group so it can never replace a queued `main` production deployment) or a production deploy from `main`.
 
 ### One-time GitHub Environment credential setup
 
@@ -78,20 +79,24 @@ scripts/verify-web-deploy.sh https://deskpane.app dist/deskpane-web-site/SHA256S
 
 Only initial bootstrap or changes to `domains` / triggers in `cloudflare.config.ts` require `npx cf deploy ../../dist/deskpane-web-site` (which also requires zone `Workers Routes: Write`).
 
-`scripts/verify-web-deploy.sh` checks HTTP-to-HTTPS redirection, security headers, `Cache-Control` rules, `application/wasm` MIME type, SHA-256 checksums for every published file, and `404` responses for excluded paths.
+`scripts/verify-web-deploy.sh` requires an independent local `SHA256SUMS` manifest (never trusting the live site's own `/SHA256SUMS` as ground truth) and verifies HTTP-to-HTTPS redirection, security headers, `Cache-Control` rules on root/manifest/checksums and versioned assets, `application/wasm` MIME type, exact root `/` bytes and SHA-256 checksums for every published file, active Cloudflare deployment version ID (when `--expected-version` is given), and `404` responses for excluded paths.
+
+Run `scripts/test-web-deploy-scripts.sh` to execute the reproducible positive and counterexample self-tests for staging, verification, rollback mismatch detection, and workflow concurrency isolation.
 
 ## Rollback
 
 Cloudflare keeps previous Worker versions, so rollback does not require rebuilding:
 
-1. List deployed versions and find the previous known-good `version_id`:
+1. List deployed versions and identify the previous known-good `version_id` and its Git commit SHA (recorded in the version's tag/message):
 
    ```bash
    (cd deploy/cloudflare && npx cf workers versions list --worker deskpane-web)
    (cd deploy/cloudflare && npx cf workers deployments list --worker deskpane-web)
    ```
 
-2. Shift 100% of traffic back to that version immediately:
+2. Obtain the independent expected `SHA256SUMS` manifest for that target commit — either by downloading the `deskpane-web-manifest-<COMMIT_SHA>` artifact from the target commit's GitHub Actions run, or by checking out that target commit and running `scripts/package-web.sh && scripts/stage-web-cloudflare.sh` (builds are reproducible). Never verify a rollback against the live site's own `/SHA256SUMS`.
+
+3. Shift 100% of traffic back to that target version immediately:
 
    ```bash
    (cd deploy/cloudflare && npx cf workers deployments create \
@@ -100,10 +105,13 @@ Cloudflare keeps previous Worker versions, so rollback does not require rebuildi
      --versions '[{"version_id":"<PREVIOUS_VERSION_ID>","percentage":100}]')
    ```
 
-3. Confirm the rolled-back site serves cleanly:
+4. Confirm the rolled-back deployment routes 100% to `<PREVIOUS_VERSION_ID>` and serves exact bytes matching the independent target manifest:
 
    ```bash
-   scripts/verify-web-deploy.sh https://deskpane.app
+   scripts/verify-web-deploy.sh \
+     https://deskpane.app \
+     /path/to/target-commit/SHA256SUMS \
+     --expected-version "<PREVIOUS_VERSION_ID>"
    ```
 
-4. To keep Git and Cloudflare in sync, revert the offending commit on `main` (which triggers a clean forward deployment through CI).
+5. To keep Git and Cloudflare in sync, revert the offending commit on `main` (which triggers a clean forward deployment through CI).

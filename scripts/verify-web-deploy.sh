@@ -1,34 +1,85 @@
 #!/bin/bash
-# Verifies the live Cloudflare static deployment of the DeskPane browser client.
+# Verifies the live Cloudflare static deployment of the DeskPane browser client
+# against an independently supplied expected SHA256SUMS manifest (and optionally
+# the expected active Cloudflare Worker version ID).
 #
-#   scripts/verify-web-deploy.sh [base-url] [expected-sha256sums]
+#   scripts/verify-web-deploy.sh <base-url> <expected-sha256sums> \
+#     [--expected-version <version-id>] [--worker <name>] [--cf-dir <dir>] [--ca-bundle <pem>]
 #
-# Defaults:
-#   base-url: https://deskpane.app
+# Both <base-url> and <expected-sha256sums> are required so verification never
+# trusts the live site's own /SHA256SUMS as ground truth.
 set -euo pipefail
 
-base_url="${1:-https://deskpane.app}"
-expected_sums="${2:-}"
+if [ $# -lt 2 ]; then
+  echo "Usage: $0 <base-url> <expected-sha256sums> [--expected-version <uuid>] [--worker <name>] [--cf-dir <dir>] [--ca-bundle <pem>]" >&2
+  echo "Refusing to verify without an independent expected SHA256SUMS manifest." >&2
+  exit 2
+fi
 
-python3 - "$base_url" "$expected_sums" <<'PY'
+base_url="$1"
+expected_sums="$2"
+shift 2
+
+expected_version=""
+worker_name="deskpane-web"
+cf_dir="deploy/cloudflare"
+ca_bundle=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --expected-version)
+      expected_version="${2:?Missing value for --expected-version}"
+      shift 2
+      ;;
+    --worker)
+      worker_name="${2:?Missing value for --worker}"
+      shift 2
+      ;;
+    --cf-dir)
+      cf_dir="${2:?Missing value for --cf-dir}"
+      shift 2
+      ;;
+    --ca-bundle)
+      ca_bundle="${2:?Missing value for --ca-bundle}"
+      shift 2
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+python3 - "$base_url" "$expected_sums" "$expected_version" "$worker_name" "$cf_dir" "$ca_bundle" <<'PY'
 import hashlib
 import http.client
+import json
+import os
 import pathlib
 import ssl
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
 base_url = sys.argv[1].rstrip("/")
-expected_sums_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+expected_sums_path = pathlib.Path(sys.argv[2])
+expected_version = sys.argv[3]
+worker_name = sys.argv[4]
+cf_dir = pathlib.Path(sys.argv[5])
+ca_bundle = sys.argv[6]
+
+if not expected_sums_path.is_file():
+    raise SystemExit(f"VERIFY FAILED: expected SHA256SUMS file not found: {expected_sums_path}")
 
 parsed = urllib.parse.urlparse(base_url)
 if parsed.scheme != "https" or not parsed.hostname:
-    raise SystemExit(f"base-url must use https://, got: {base_url}")
+    raise SystemExit(f"VERIFY FAILED: base-url must use https://, got: {base_url}")
 
 host = parsed.hostname
-port = parsed.port or 443
+
+ssl_ctx = ssl.create_default_context(cafile=ca_bundle if ca_bundle else None)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -36,11 +87,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-no_redirect_opener = urllib.request.build_opener(NoRedirect)
-ssl_ctx = ssl.create_default_context()
+no_redirect_opener = urllib.request.build_opener(
+    urllib.request.HTTPSHandler(context=ssl_ctx),
+    NoRedirect(),
+)
 
 
-def fetch(url: str, *, follow_redirects: bool = False):
+def fetch(url: str):
     req = urllib.request.Request(
         url,
         headers={
@@ -49,12 +102,8 @@ def fetch(url: str, *, follow_redirects: bool = False):
         },
     )
     try:
-        if follow_redirects:
-            with urllib.request.urlopen(req, context=ssl_ctx, timeout=20) as resp:
-                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
-        else:
-            with no_redirect_opener.open(req, timeout=20) as resp:
-                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        with no_redirect_opener.open(req, timeout=20) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
     except urllib.error.HTTPError as err:
         return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
 
@@ -63,7 +112,70 @@ def fail(msg: str):
     raise SystemExit(f"VERIFY FAILED: {msg}")
 
 
-# 1. Verify HTTP -> HTTPS redirect on the root domain.
+def check_security_headers(hdrs: dict, label: str):
+    for name, expected in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "deny"),
+        ("referrer-policy", "no-referrer"),
+        ("content-security-policy", "frame-ancestors 'none'"),
+    ]:
+        actual = hdrs.get(name, "")
+        if expected not in actual.lower():
+            fail(f"Header {name} on {label} missing {expected!r}, got: {actual!r}")
+
+
+def check_unversioned_cache(hdrs: dict, label: str):
+    cc = hdrs.get("cache-control", "").lower()
+    if "no-cache" not in cc or "immutable" in cc or "max-age=31536000" in cc:
+        fail(f"Unexpected Cache-Control for unversioned resource {label}: {cc!r}")
+
+
+# 0. Optionally verify active Cloudflare deployment version ID (100% traffic).
+if expected_version:
+    env = dict(os.environ, CF_SEND_TELEMETRY="false", NO_COLOR="1")
+    proc = subprocess.run(
+        ["npx", "cf", "workers", "deployments", "list", "--worker", worker_name],
+        cwd=str(cf_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        fail(f"cf workers deployments list failed (exit {proc.returncode}): {proc.stderr.strip()}")
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        fail(f"Could not parse cf workers deployments list JSON: {exc}")
+    deployments = data.get("deployments") if isinstance(data, dict) else None
+    if not deployments:
+        fail(f"No deployments returned for worker {worker_name}")
+    active = deployments[0]
+    versions = active.get("versions") or []
+    if len(versions) != 1 or versions[0].get("version_id") != expected_version or versions[0].get("percentage") != 100:
+        fail(f"Active deployment versions mismatch: expected 100% on {expected_version}, got {versions!r}")
+    print(f"[ok] Active Cloudflare deployment routes 100% to expected version {expected_version}")
+
+# Parse independent expected SHA256SUMS manifest as the sole source of truth.
+expected_bytes = expected_sums_path.read_bytes()
+entries = []
+for line in expected_bytes.decode("utf-8").splitlines():
+    if not line.strip():
+        continue
+    try:
+        digest, rel = line.split("  ", 1)
+    except ValueError:
+        fail(f"Malformed SHA256SUMS line in {expected_sums_path}: {line!r}")
+    entries.append((digest, rel))
+
+if not entries:
+    fail(f"Expected SHA256SUMS is empty: {expected_sums_path}")
+
+expected_map = {rel: digest for digest, rel in entries}
+if "index.html" not in expected_map:
+    fail(f"Expected SHA256SUMS missing index.html entry: {expected_sums_path}")
+
+# 1. Verify HTTP -> HTTPS redirect on the root domain (standard port 443 only).
 if parsed.port is None:
     conn = http.client.HTTPConnection(host, 80, timeout=15)
     try:
@@ -76,7 +188,7 @@ if parsed.port is None:
     finally:
         conn.close()
 
-# 2. Verify root page HTTPS response, headers, and CSP.
+# 2. Verify root page (/) HTTPS response, headers, cache policy, and EXACT bytes.
 status_root, headers_root, root_body = fetch(f"{base_url}/")
 if status_root != 200:
     fail(f"GET {base_url}/ returned HTTP {status_root}")
@@ -85,46 +197,32 @@ ct = headers_root.get("content-type", "")
 if "text/html" not in ct.lower():
     fail(f"Unexpected Content-Type for /: {ct!r}")
 
-cc = headers_root.get("cache-control", "")
-if "no-cache" not in cc.lower():
-    fail(f"Expected Cache-Control to include no-cache on /, got: {cc!r}")
+check_unversioned_cache(headers_root, "/")
+check_security_headers(headers_root, "/")
 
-for name, expected in [
-    ("x-content-type-options", "nosniff"),
-    ("x-frame-options", "deny"),
-    ("referrer-policy", "no-referrer"),
-    ("content-security-policy", "frame-ancestors 'none'"),
-]:
-    actual = headers_root.get(name, "")
-    if expected not in actual.lower():
-        fail(f"Header {name} on / missing {expected!r}, got: {actual!r}")
+root_digest = hashlib.sha256(root_body).hexdigest()
+if root_digest != expected_map["index.html"]:
+    fail(
+        f"Root page / SHA-256 mismatch against expected index.html: "
+        f"expected {expected_map['index.html']}, got {root_digest}"
+    )
 
 root_text = root_body.decode("utf-8")
 if "RELAYS" in root_text or "Content-Security-Policy" not in root_text:
-    fail("index.html content check failed")
-print(f"[ok] HTTPS root page: 200, headers verified (Cache-Control: {cc})")
+    fail("Root page / content check failed")
+print(f"[ok] HTTPS root page /: 200, exact bytes + headers + cache policy verified ({headers_root.get('cache-control')})")
 
-# 3. Verify SHA256SUMS and every published static asset.
-status, sums_headers, sums_body = fetch(f"{base_url}/SHA256SUMS")
-if status != 200:
-    fail(f"GET {base_url}/SHA256SUMS returned HTTP {status}")
+# 3. Verify /SHA256SUMS matches independent manifest AND has no-cache + security headers.
+status_sums, headers_sums, sums_body = fetch(f"{base_url}/SHA256SUMS")
+if status_sums != 200:
+    fail(f"GET {base_url}/SHA256SUMS returned HTTP {status_sums}")
+check_unversioned_cache(headers_sums, "/SHA256SUMS")
+check_security_headers(headers_sums, "/SHA256SUMS")
+if sums_body != expected_bytes:
+    fail(f"Live /SHA256SUMS does not match independent manifest {expected_sums_path}")
+print(f"[ok] Live /SHA256SUMS matches {expected_sums_path} (Cache-Control: {headers_sums.get('cache-control')})")
 
-if expected_sums_path is not None:
-    expected_bytes = expected_sums_path.read_bytes()
-    if sums_body != expected_bytes:
-        fail(f"Live /SHA256SUMS does not match {expected_sums_path}")
-    print(f"[ok] Live /SHA256SUMS matches local staged build ({expected_sums_path})")
-
-entries = []
-for line in sums_body.decode("utf-8").splitlines():
-    if not line.strip():
-        continue
-    digest, rel = line.split("  ", 1)
-    entries.append((digest, rel))
-
-if not entries:
-    fail("SHA256SUMS is empty")
-
+# 4. Verify every file listed in the independent expected manifest.
 expected_mimes = {
     ".html": "text/html",
     ".js": "javascript",
@@ -132,7 +230,7 @@ expected_mimes = {
     ".wasm": "application/wasm",
     ".svg": "image/svg+xml",
     ".png": "image/png",
-    ".webmanifest": "json",
+    ".webmanifest": "manifest+json",
 }
 
 wasm_checked = 0
@@ -140,20 +238,24 @@ immutable_checked = 0
 for expected_digest, rel in entries:
     if rel == "index.html":
         # With Cloudflare htmlHandling="auto-trailing-slash", /index.html
-        # canonicalizes to / (307). Verify both the redirect and root bytes.
+        # canonicalizes to / (307). Verify its redirect/cache policy too (root
+        # bytes were already verified above).
         st_idx, hdrs_idx, body_idx = fetch(f"{base_url}/index.html")
         if st_idx in (301, 302, 307, 308):
             loc = hdrs_idx.get("location", "")
             if loc not in ("/", f"{base_url}/"):
                 fail(f"Unexpected redirect target for /index.html: {loc!r}")
-            st, hdrs, body = status_root, headers_root, root_body
-        else:
-            st, hdrs, body = st_idx, hdrs_idx, body_idx
+            check_unversioned_cache(hdrs_idx, "/index.html")
+            check_security_headers(hdrs_idx, "/index.html")
+            continue
+        if st_idx != 200:
+            fail(f"GET {base_url}/index.html returned HTTP {st_idx}")
+        st, hdrs, body = st_idx, hdrs_idx, body_idx
     else:
-        url = f"{base_url}/{rel}"
-        st, hdrs, body = fetch(url)
-    if st != 200:
-        fail(f"GET {base_url}/{rel} returned HTTP {st}")
+        st, hdrs, body = fetch(f"{base_url}/{rel}")
+        if st != 200:
+            fail(f"GET {base_url}/{rel} returned HTTP {st}")
+
     actual_digest = hashlib.sha256(body).hexdigest()
     if actual_digest != expected_digest:
         fail(f"SHA-256 mismatch for {rel}: expected {expected_digest}, got {actual_digest}")
@@ -166,26 +268,25 @@ for expected_digest, rel in entries:
         if suffix == ".wasm":
             wasm_checked += 1
 
-    asset_cc = hdrs.get("cache-control", "").lower()
     if rel.startswith("assets-"):
+        asset_cc = hdrs.get("cache-control", "").lower()
         if "immutable" not in asset_cc or "max-age=31536000" not in asset_cc or "no-cache" in asset_cc:
             fail(f"Unexpected Cache-Control for versioned asset {rel}: {asset_cc!r}")
         immutable_checked += 1
     else:
-        if "no-cache" not in asset_cc:
-            fail(f"Unexpected Cache-Control for unversioned file {rel}: {asset_cc!r}")
+        check_unversioned_cache(hdrs, f"/{rel}")
 
     if hdrs.get("x-content-type-options", "").lower() != "nosniff":
         fail(f"Missing X-Content-Type-Options: nosniff on {rel}")
 
 if wasm_checked == 0:
-    fail("No .wasm file verified in SHA256SUMS")
+    fail("No .wasm file verified in expected SHA256SUMS")
 if immutable_checked == 0:
-    fail("No versioned /assets-* files verified in SHA256SUMS")
+    fail("No versioned /assets-* files verified in expected SHA256SUMS")
 
 print(f"[ok] Verified {len(entries)} files (SHA-256 + MIME + Cache-Control; {wasm_checked} wasm, {immutable_checked} immutable assets)")
 
-# 4. Verify excluded / non-public paths return 404.
+# 5. Verify excluded / non-public paths return 404.
 for blocked in ("/serve.py", "/README.txt", "/test-pattern.html", "/test-pattern.js", "/_headers"):
     st, _, _ = fetch(f"{base_url}{blocked}")
     if st != 404:
