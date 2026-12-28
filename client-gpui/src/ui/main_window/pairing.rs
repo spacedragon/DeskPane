@@ -145,6 +145,7 @@ impl Pairing {
             .collect();
         subscriptions.push(cx.subscribe_in(controller, window, MainWindowView::code_answered));
         subscriptions.push(cx.subscribe_in(controller, window, MainWindowView::dialog_over));
+        subscriptions.push(cx.subscribe_in(controller, window, MainWindowView::unpaired));
         Self {
             open: false,
             method: Method::Nearby,

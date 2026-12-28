@@ -2194,15 +2194,26 @@ impl MainWindowView {
             },
             |view, target, cx| {
                 let current = target.matches(&view.controller.read(cx).store_data.hosts);
-                UnpairDialog::finish(&mut view.unpair, target, current, || {
-                    view.controller.update(cx, |ctrl, cx| ctrl.remove_host(&target.host_id, cx))
-                });
-                if let Some(dialog) = &mut view.unpair {
-                    dialog.refresh(&view.controller.read(cx).store_data.hosts);
+                if UnpairDialog::confirm(&mut view.unpair, target, current) {
+                    view.controller.update(cx, |ctrl, cx| ctrl.remove_host(&target.host_id, cx));
                 }
                 cx.notify();
             },
         ))
+    }
+
+    fn unpaired(
+        &mut self,
+        _: &Entity<AppController>,
+        event: &crate::ui::controller::Unpaired,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        UnpairDialog::finish(&mut self.unpair, &event.host_id, event.saved);
+        if let Some(dialog) = &mut self.unpair {
+            dialog.refresh(&self.controller.read(cx).store_data.hosts);
+        }
+        cx.notify();
     }
 }
 
