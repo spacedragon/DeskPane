@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     model::store::normalize_fingerprint,
     transport::code::{Failure, Plan, Unconfirmed, Way, is_old_code},
-    ui::{controller::visits::CodeAnswered, visit_card},
+    ui::{controller::visits::{CodeAnswered, DialogOver}, visit_card},
 };
 use std::collections::HashSet;
 
@@ -144,6 +144,7 @@ impl Pairing {
             .map(|input| cx.subscribe_in(input, window, MainWindowView::pairing_input))
             .collect();
         subscriptions.push(cx.subscribe_in(controller, window, MainWindowView::code_answered));
+        subscriptions.push(cx.subscribe_in(controller, window, MainWindowView::dialog_over));
         Self {
             open: false,
             method: Method::Nearby,
@@ -429,21 +430,41 @@ impl MainWindowView {
             self.pairing.outdated.insert(address);
         }
         // The attempt may be gone, or may have become a new one.
-        if let Some(lost) = &self.pairing.retry
-            && !self
-                .controller
-                .read(cx)
-                .unfinished()
-                .iter()
-                .any(|entry| entry.attempt == lost.attempt)
-        {
+        if self.retry_is_over(cx) {
             self.pairing.retry = None;
         }
+        // The pairing could not be saved here. The same code repeats it.
+        let unsaved = matches!(self.controller.read(cx).pairing_status, Some(Err(_)));
         match self.pairing_problem(cx) {
             Some((field, _)) => self.focus_field(field, window, cx),
+            None if unsaved => {}
             None => {
                 self.pairing.code.update(cx, |code, cx| code.set_value("", window, cx));
             }
+        }
+        cx.notify();
+    }
+
+    fn retry_is_over(&self, cx: &App) -> bool {
+        let list = self.controller.read(cx).unfinished();
+        let is_offered = |lost: &Unconfirmed| list.iter().any(|entry| entry.attempt == lost.attempt);
+        self.pairing.retry.as_ref().is_some_and(|lost| !is_offered(lost))
+    }
+
+    fn dialog_over(
+        &mut self,
+        _: &Entity<AppController>,
+        event: &DialogOver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            DialogOver::WindowHidden => self.close_pair_modal(window, cx),
+            DialogOver::AttemptExpired if self.retry_is_over(cx) => {
+                self.pairing.retry = None;
+                self.pairing.problem = Some((Field::General, tr::retry_unknown().into()));
+            }
+            DialogOver::AttemptExpired => {}
         }
         cx.notify();
     }

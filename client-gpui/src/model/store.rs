@@ -132,18 +132,34 @@ pub struct PairingStore {
     /// still says on until some later save, so no reload may believe it.
     /// Only the pairing that the user saw is changed in the file.
     unsaved_off: Mutex<HashMap<String, Grant>>,
+    /// Between this thread and those that save routes. The lock file is only
+    /// for other processes and never waits.
+    turn: Mutex<()>,
     #[cfg(test)]
     before_replace: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 // Never unlink this sidecar. Replacing the JSON changes its inode and would
 // allow a second process to lock a different file during the same transaction.
-pub(crate) struct PairingLock(fs::File);
+pub(crate) struct PairingLock<'a>(fs::File, #[allow(dead_code)] parking_lot::MutexGuard<'a, ()>);
 
-impl Drop for PairingLock {
+impl Drop for PairingLock<'_> {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
+}
+
+/// New routes to a paired Host are saved at any time, and the user never sees
+/// them. They are no reason to refuse a change.
+fn same_list(shown: &ClientStoreData, saved: &ClientStoreData) -> bool {
+    let mut saved = saved.clone();
+    for host in &mut saved.hosts {
+        let pairing = Grant::of(host);
+        if let Some(shown) = shown.hosts.iter().find(|shown| Grant::of(shown) == pairing) {
+            host.address.clone_from(&shown.address);
+        }
+    }
+    shown == &saved
 }
 
 impl PairingStore {
@@ -151,6 +167,7 @@ impl PairingStore {
         Self {
             file_path,
             unsaved_off: Mutex::default(),
+            turn: Mutex::default(),
             #[cfg(test)]
             before_replace: None,
         }
@@ -168,7 +185,10 @@ impl PairingStore {
         &self.file_path
     }
 
-    pub(crate) fn lock(&self) -> std::io::Result<PairingLock> {
+    pub(crate) fn lock(&self) -> std::io::Result<PairingLock<'_>> {
+        // The other one only replaces a small file.
+        let turn = self.turn.try_lock_for(std::time::Duration::from_secs(1));
+        let turn = turn.ok_or(std::io::ErrorKind::WouldBlock)?;
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -180,7 +200,7 @@ impl PairingStore {
         // These mutations run on the UI thread. Report contention instead of
         // freezing the app if another writer stalls.
         file.try_lock()?;
-        Ok(PairingLock(file))
+        Ok(PairingLock(file, turn))
     }
 
     fn parse(&self, bytes: &[u8]) -> std::io::Result<ClientStoreData> {
@@ -342,7 +362,7 @@ impl PairingStore {
         }
         let bytes = fs::read(&self.file_path)?;
         let saved = self.parse(&bytes)?;
-        if current.is_some_and(|current| current != &saved) {
+        if current.is_some_and(|current| !same_list(current, &saved)) {
             return Err(std::io::Error::other("Saved pairings changed"));
         }
 

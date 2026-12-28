@@ -236,8 +236,7 @@ fn an_unfinished_connection_can_be_repeated_with_its_code() {
         let id = SecretKey::generate().public();
         let addr = EndpointAddr::new(id).with_ip_addr("127.0.0.1:1".parse().unwrap());
         let address = format!("{}{}", deskpane_iroh::PREFIX, EndpointTicket::new(addr));
-        let path = crate::platform::profile_dir().join("client_pending.json");
-        let store = crate::model::pending::PendingStore::new(path);
+        let store = pending();
         store.add(crate::model::pending::Pending::new([7; 16], address)).unwrap();
         dialog(control, |view, cx| {
             // The list is read without holding up the window.
@@ -594,6 +593,132 @@ fn an_address_that_seems_older_needs_its_fingerprint() {
     });
 }
 
+fn pending() -> crate::model::pending::PendingStore {
+    let path = crate::platform::profile_dir().join("client_pending.json");
+    crate::model::pending::PendingStore::new(path)
+}
+
+/// The record of a pairing that the Host has accepted.
+fn office() -> PairedHostRecord {
+    let id = SecretKey::generate().public();
+    let addr = EndpointAddr::new(id).with_ip_addr("127.0.0.1:1".parse().unwrap());
+    PairedHostRecord {
+        host_id: deskpane_iroh::device_id(id),
+        host_name: "Office".into(),
+        address: format!("{}{}", deskpane_iroh::PREFIX, EndpointTicket::new(addr)),
+        port: 0,
+        cert_fingerprint: id.to_string(),
+        auth_token: "token".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+    }
+}
+
+/// With a tray icon or a desktop window, closing the main window only hides it.
+#[test]
+fn hiding_the_window_cancels_like_closing_it() {
+    use crate::{
+        model::pending::Pending,
+        transport::client::{HostClientEvent, PairOutcome},
+    };
+
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = silent.local_addr().unwrap().port();
+            let ctrl = view.read_with(cx, |view, _| view.controller.clone());
+            #[cfg(windows)]
+            cx.update(|window, cx| {
+                let panel = view.read(cx).local_host.clone();
+                let session = window.window_handle();
+                ctrl.update(cx, |ctrl, _| ctrl.session_window = Some(session));
+                crate::platform::tray::bind_main_window(window, cx, panel, ctrl.clone(), None);
+            });
+            enter(&view, Field::Code, CODE, cx);
+            for approval in [true, false] {
+                let record = office();
+                let lost = Pending::new([9; 16], record.address.clone());
+                let request = ctrl.update(cx, |ctrl, _| {
+                    // The Host has the code already, and its result is on the way.
+                    pending().add(lost.clone()).unwrap();
+                    ctrl.start_pairing("127.0.0.1".into(), port, None, None);
+                    ctrl.pairing_status = Some(Ok("waiting".into()));
+                    ctrl.pair_generation
+                });
+                #[cfg(windows)]
+                assert!(!cx.simulate_close(), "hidden only");
+                #[cfg(not(windows))]
+                ctrl.update(cx, |ctrl, cx| ctrl.main_window_hidden(cx));
+                draw(cx);
+                assert!(view.read_with(cx, |view, _| !view.pairing.open));
+                assert_eq!(text(&view, Field::Code, cx), "");
+                ctrl.update(cx, |ctrl, cx| {
+                    assert!(!ctrl.pairing_in_progress && ctrl.pairing_status.is_none());
+                    let event = if approval {
+                        let outcome = PairOutcome {
+                            approved: true,
+                            reason: None,
+                            host_id: record.host_id.clone(),
+                            host_name: record.host_name.clone(),
+                            auth_token: Some(record.auth_token.clone()),
+                            cert_fingerprint: record.cert_fingerprint.clone(),
+                        };
+                        HostClientEvent::PairFinished(request, Ok(outcome))
+                    } else {
+                        let granted = Granted { attempt: lost.attempt, record, visit: None };
+                        HostClientEvent::CodeFinished(request, Ok(granted), None)
+                    };
+                    ctrl.handle_host_event(event, cx);
+                    assert!(ctrl.store_data.hosts.is_empty());
+                    assert_eq!(*ctrl.host_link(), HostLink::Disconnected);
+                    assert!(ctrl.pairing_store.load().hosts.is_empty());
+                });
+                // What the Host has accepted can still be finished.
+                cx.update(|window, cx| {
+                    view.update(cx, |view, cx| view.open_pair_modal(window, cx));
+                });
+                draw(cx);
+                ctrl.update(cx, |ctrl, _| {
+                    assert_eq!(ctrl.unfinished()[0].attempt, lost.attempt);
+                    pending().remove(&lost.attempt).unwrap();
+                });
+            }
+            ctrl.update(cx, |ctrl, _| ctrl.session_window = None);
+        });
+    });
+}
+
+#[test]
+fn an_open_dialog_drops_an_attempt_that_the_host_has_forgotten() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            let ctrl = view.read_with(cx, |view, _| view.controller.clone());
+            let mut lost = crate::model::pending::Pending::new([9; 16], office().address);
+            lost.at_unix -= 15 * 60 - 3;
+            ctrl.update(cx, |ctrl, cx| {
+                pending().add(lost).unwrap();
+                ctrl.refresh_unfinished(cx);
+            });
+            draw(cx);
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    let lost = view.controller.read(cx).unfinished()[0].clone();
+                    view.retry_pairing(lost, window, cx);
+                    assert!(view.pairing.retry.is_some());
+                });
+            });
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            cx.executor().advance_clock(std::time::Duration::from_secs(1));
+            draw(cx);
+            view.read_with(cx, |view, cx| {
+                assert!(view.pairing.retry.is_none());
+                assert!(view.controller.read(cx).unfinished().is_empty());
+            });
+            assert_eq!(problem(&view, cx), at(Field::General, tr::retry_unknown()));
+        });
+    });
+}
+
 #[test]
 fn closing_the_window_cancels_like_closing_the_dialog() {
     without_host(|control| {
@@ -618,19 +743,7 @@ fn closing_the_window_cancels_like_closing_the_dialog() {
                 assert!(ctrl.main_window.is_none(), "the window has gone");
                 assert!(!ctrl.pairing_in_progress);
                 // The approval arrives afterwards.
-                let id = SecretKey::generate().public();
-                let addr = EndpointAddr::new(id).with_ip_addr("127.0.0.1:1".parse().unwrap());
-                let record = PairedHostRecord {
-                    host_id: deskpane_iroh::device_id(id),
-                    host_name: "Office".into(),
-                    address: format!("{}{}", deskpane_iroh::PREFIX, EndpointTicket::new(addr)),
-                    port: 0,
-                    cert_fingerprint: id.to_string(),
-                    auth_token: "token".into(),
-                    clipboard_enabled: false,
-                    selected_display_id: None,
-                };
-                let granted = Granted { attempt: [7; 16], record, visit: None };
+                let granted = Granted { attempt: [7; 16], record: office(), visit: None };
                 ctrl.code_finished(request, Ok(granted), None, cx);
                 assert!(ctrl.store_data.hosts.is_empty() && !ctrl.is_session_open());
             });

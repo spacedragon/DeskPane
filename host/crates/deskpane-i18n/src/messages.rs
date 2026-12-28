@@ -3332,6 +3332,18 @@ message!(switch_settings,
     "Change video source in Controls or device settings",
     "可在控制中心或设备设置切换视频源",
     "可在控制中心或裝置設定切換視訊來源");
+message!(desktop_in_use_retrying,
+    "The desktop is in use, perhaps still by your own last connection. DeskPane keeps trying for a few seconds",
+    "桌面正在使用，也可能是你上次的连接还没有结束。几秒内会继续重试",
+    "桌面正在使用，也可能是你上次的連線還沒有結束。幾秒內會繼續重試");
+message!(visit_retrying,
+    "DeskPane keeps trying for a few seconds",
+    "几秒内会继续重试",
+    "幾秒內會繼續重試");
+message!(stop_retrying,
+    "Stop",
+    "停止",
+    "停止");
 message!(connecting_name(host_name: Display),
     "Connecting to {host_name}…",
     "正在连接 {host_name}…",
@@ -3537,7 +3549,7 @@ message!(system_sharing_unsupported,
     "这台 Linux 电脑的当前桌面不支持共享，需要 KDE Plasma 的 Wayland 会话。终端和文件仍可使用",
     "這台 Linux 電腦的目前桌面不支援分享，需要 KDE Plasma 的 Wayland 工作階段。終端機和檔案仍可使用");
 message!(system_sharing_connection_code,
-    "This device was paired by address, which cannot show a Linux desktop. Unpair it and pair again with a connection code",
+    "This device was paired by address, which cannot show a Linux desktop. Unpair it and pair again with the short number and a code",
     "这台设备是用地址配对的，不能查看 Linux 桌面。请取消配对，再用短号和码重新配对",
     "這台裝置是用位址配對的，無法檢視 Linux 桌面。請取消配對，再用短號和碼重新配對");
 message!(close_ends_sessions,

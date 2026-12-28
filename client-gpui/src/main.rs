@@ -398,6 +398,7 @@ fn main() {
                     window,
                     cx,
                     local_host.clone(),
+                    ctrl_main.clone(),
                     panel_control,
                     tray,
                     linux_window_state,
@@ -464,10 +465,12 @@ fn main_window_options_with_focus(cx: &App, focus: bool) -> WindowOptions {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn bind_linux_main_window(
     window: &mut Window,
     cx: &mut App,
     local_host: Entity<LocalHostPanel>,
+    controller: Entity<AppController>,
     panel_control: std::sync::Arc<LocalHostControl>,
     tray: Option<std::rc::Rc<deskpane_gpui::platform::tray::Tray>>,
     window_state: deskpane_gpui::platform::tray::MainWindowTrayState,
@@ -480,7 +483,9 @@ fn bind_linux_main_window(
         }
     })
     .detach();
-    deskpane_gpui::platform::tray::bind_main_window(window, cx, local_host, tray, window_state);
+    deskpane_gpui::platform::tray::bind_main_window(
+        window, cx, local_host, controller, tray, window_state,
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -528,6 +533,7 @@ fn show_or_reopen_linux_main_window(
             window,
             cx,
             local_host.clone(),
+            controller.clone(),
             panel_control,
             tray,
             reopen_state,

@@ -131,7 +131,7 @@ fn offline(run: impl FnOnce(&mut AppController, &mut Cx<AppController>, &Net)) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("pairs")).unwrap();
         c.prefs_store = ClientPrefsStore::new(dir.path().join("prefs"));
-        c.pairing_store = PairingStore::new(dir.path().join("pairs").join("hosts"));
+        c.pairing_store = PairingStore::new(dir.path().join("pairs").join("hosts")).into();
         std::fs::write(c.pairing_store.path(), serde_json::to_vec(&ClientStoreData {
             client_id: "client".into(),
             client_name: "client".into(),

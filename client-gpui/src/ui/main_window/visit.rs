@@ -3,7 +3,10 @@
 use super::*;
 use crate::{
     model::store::is_visit,
-    ui::visit_card::{self, Actions, button},
+    ui::{
+        controller::visits::Panel,
+        visit_card::{self, Actions, button},
+    },
 };
 
 impl MainWindowView {
@@ -13,6 +16,12 @@ impl MainWindowView {
             view.controller.update(cx, |ctrl, cx| ctrl.take_over(request, cx));
         },
         end: |view, cx| view.with_visit(cx, |ctrl, id, cx| ctrl.end_visit(id, cx)),
+        stop: |view, cx| {
+            view.controller.update(cx, |ctrl, cx| {
+                ctrl.stop_waiting();
+                cx.notify();
+            });
+        },
         reconnect: |view, cx| view.with_visit(cx, |ctrl, id, cx| ctrl.reconnect_visit(id, cx)),
     };
 
@@ -39,7 +48,10 @@ impl MainWindowView {
         let host = ctrl.selected_host()?;
         let id = &host.host_id;
         let connected = ctrl.is_host_connected_for(id);
-        let content = if connected || ctrl.is_host_connecting_for(id) {
+        let panel = ctrl.visit_panel(id)?;
+        // Dials of a second are no reason to change what is shown.
+        let waiting = matches!(panel, Panel::Visit { waiting: true, .. });
+        let content = if connected || (ctrl.is_host_connecting_for(id) && !waiting) {
             div()
                 .flex()
                 .flex_col()
@@ -74,7 +86,7 @@ impl MainWindowView {
                 )
                 .into_any_element()
         } else {
-            visit_card::card(&ctrl.visit_panel(id)?, Self::VISIT, cx).into_any_element()
+            visit_card::card(&panel, Self::VISIT, cx).into_any_element()
         };
         Some(
             div()
