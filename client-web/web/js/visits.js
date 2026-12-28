@@ -1,6 +1,7 @@
 // One tab owns each browser identity. Never open its relay endpoint before
 // acquiring the lock, even for a pending retry or an explicit End visit.
 import { GAP_MS } from './reconnect.js';
+import * as recovery from './visit-recovery.js';
 
 export const VISITS = 'deskpane.visits.v1';
 const PENDING = 15 * 60_000;
@@ -50,6 +51,9 @@ export class Visits {
       try { sessionStorage.removeItem(VISITS); } catch { /* Storage was disabled. */ }
       this.#warn?.('storage');
     }
+    for (const entry of this.#entries) {
+      if (entry.visit && this.#locks.has(entry.id) && !entries.some((next) => next.visit === entry.visit)) recovery.forget(entry);
+    }
     this.#entries = entries;
     for (const [id, release] of this.#locks) {
       if (entries.some((entry) => entry.id === id)) continue;
@@ -59,6 +63,7 @@ export class Visits {
   }
 
   async restore() {
+    recovery.sweep();
     let entries;
     try {
       entries = JSON.parse(sessionStorage.getItem(VISITS) ?? '[]');
@@ -77,6 +82,19 @@ export class Visits {
         if (this.expired(entry)) throw error(entry.pending ? 'retry_unknown' : 'expired');
         const release = await lock(entry.id);
         this.#locks.set(entry.id, release);
+        if (!entry.pending) {
+          // Read only after the previous owner has released the lock.
+          const state = recovery.read(entry);
+          if (state) entry.until = state.expires;
+          if (state && !state.stopped) {
+            entry.busySince = state.busySince;
+            entry.reason = state.busySince == null ? null : 'busy';
+          } else {
+            entry.reason ||= 'disconnected';
+            entry.busySince = null;
+            entry.until ??= Date.now() + GAP;
+          }
+        }
         return entry;
       } catch (e) {
         problem = e.code ?? 'storage';
@@ -96,7 +114,13 @@ export class Visits {
   get automatic() {
     const entry = this.#entries[0];
     if (!entry || entry.pending || !this.#locks.has(entry.id)) return null;
-    return !entry.reason || (entry.reason === 'busy' && Number.isFinite(entry.busySince)) ? entry : null;
+    if (entry.reason && !(entry.reason === 'busy' && Number.isFinite(entry.busySince))) return null;
+    return this.canRetry(entry) ? entry : null;
+  }
+
+  canRetry(entry) {
+    const state = recovery.read(entry);
+    return !!state && !state.stopped && state.expires >= Date.now();
   }
 
   expired(entry) {
@@ -109,6 +133,9 @@ export class Visits {
   }
 
   prune() {
+    for (const entry of this.available) {
+      if (entry.until == null) recovery.renew(entry);
+    }
     const live = this.#entries.filter((entry) => !this.expired(entry));
     if (live.length !== this.#entries.length) this.#save(live, { cleanup: true });
   }
@@ -116,6 +143,7 @@ export class Visits {
   update(entry, changes) {
     if (!this.#entries.includes(entry)) return;
     Object.assign(entry, changes);
+    recovery.publish(entry, changes.until === null);
     const entries = changes.until === null ? [entry, ...this.#entries.filter((other) => other !== entry)] : this.#entries;
     this.#save(entries, { cleanup: changes.until != null });
   }
@@ -155,7 +183,13 @@ export class Visits {
       // Replace the old grant in the same successful storage write. A
       // different attempt or Host is never part of this replacement.
       const replaced = this.available.filter((entry) => entry.host === confirmed.host);
-      this.#save([confirmed, ...this.#entries.filter((entry) => entry !== pending && !replaced.includes(entry))]);
+      recovery.publish(confirmed, true);
+      try {
+        this.#save([confirmed, ...this.#entries.filter((entry) => entry !== pending && !replaced.includes(entry))]);
+      } catch (e) {
+        recovery.forget(confirmed);
+        throw e;
+      }
       for (const entry of replaced) {
         Promise.resolve().then(() => this.#client(entry).end_visit()).catch(() => {});
       }

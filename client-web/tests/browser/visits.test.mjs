@@ -668,21 +668,14 @@ test('ending clears access before a stalled notification and a restored tab cann
   assert.equal((await records(page)).length, 0);
 });
 
-async function busyReload(t) {
+async function busyReload(t, beforeBusy) {
   const { page, host } = await setup(t, { paired: true });
   await enter(page, await host('code'));
   await live(page);
-  await page.click('#leave');
-  await until('free desktop', async () => !await host('active'));
-  assert.equal(await host('take'), true);
-  // Model an unannounced disconnect just before a background reload.
-  const start = await page.evaluate((key) => {
-    const entries = JSON.parse(sessionStorage.getItem(key));
-    entries[0].reason = null;
-    sessionStorage.setItem(key, JSON.stringify(entries));
+  const start = await page.evaluate(() => {
     sessionStorage.wall = Date.now();
     return +sessionStorage.wall;
-  }, storage);
+  });
   await page.route('**/js/main.js', async (route) => {
     const response = await route.fetch();
     const body = `
@@ -710,6 +703,9 @@ async function busyReload(t) {
   await page.reload();
   await page.locator('#session').waitFor();
   assert.deepEqual(await page.evaluate(() => window.dials), []);
+  await until('free desktop', async () => !await host('active'));
+  assert.equal(await host('take'), true);
+  await beforeBusy?.(page);
   await page.evaluate(() => window.hide(false));
   await page.waitForFunction(() => !!window.retry);
   const [entry] = await records(page);
@@ -770,4 +766,102 @@ test('a successful recovery allows a new twelve-second window on the next discon
   await page.waitForFunction(() => !!window.retry);
   assert.equal((await records(page))[0].busySince, start + 10_000);
   assert.equal(await page.evaluate(() => window.deadline), 12_000);
+});
+
+
+// The popup already has a copy of sessionStorage, but has not started
+// DeskPane yet. Hold its navigation until after the owner releases the lock.
+async function delayedTab(page) {
+  const popup = page.waitForEvent('popup');
+  await page.evaluate(() => { window.open('about:blank'); });
+  const copy = await popup;
+  const original = (await records(page))[0];
+  assert.ok((await records(copy))[0]?.id === original.id);
+  await page.bringToFront();
+  const url = page.url();
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  await copy.route('**/js/main.js', async (route) => {
+    const response = await route.fetch();
+    started.resolve();
+    const now = await gate.promise;
+    const body = `
+      Date.now = () => ${now};
+      window.sockets = 0;
+      window.WebSocket = class extends WebSocket {
+        constructor(...args) { super(...args); window.sockets++; }
+      };
+    ` + await response.text();
+    await route.fulfill({ response, body });
+  });
+  await copy.goto(url, { waitUntil: 'commit' });
+  await started.promise;
+  return async (wall) => {
+    gate.resolve(wall);
+    await copy.bringToFront();
+    return copy;
+  };
+}
+
+for (const when of ['before busy', 'after busy', 'during a later busy round', 'during a previous busy round']) {
+  test('a delayed tab copied ' + when + ' checks the last owner before dialing', async (t) => {
+    let startCopy;
+    const { page, host, start } = await busyReload(t, async (owner) => {
+      if (when === 'before busy') startCopy = await delayedTab(owner);
+    });
+    if (when === 'after busy' || when === 'during a previous busy round') startCopy = await delayedTab(page);
+    const later = when.includes('round');
+    if (later) {
+      await host('release');
+      await until('holder left', async () => !await host('active'));
+      await page.evaluate(() => {
+        sessionStorage.wall = +sessionStorage.wall + 10_000;
+        window.retry();
+      });
+      await live(page);
+      await page.reload();
+      await page.locator('#session').waitFor();
+      await until('free desktop', async () => !await host('active'));
+      assert.equal(await host('take'), true);
+      await page.evaluate(() => window.hide(false));
+      await page.waitForFunction(() => !!window.retry);
+      if (!startCopy) startCopy = await delayedTab(page);
+    }
+    const stopped = when === 'before busy' || when === 'during a later busy round';
+    if (stopped) {
+      await page.evaluate(() => {
+        sessionStorage.wall = +sessionStorage.wall + 12_000;
+        window.retry();
+      });
+      await page.locator('#resume').waitFor();
+    }
+    await page.close();
+    await host('release');
+    await until('holder left', async () => !await host('active'));
+    // The copy from the preceding round has a different version even
+    // though the new recovery window has only just begun.
+    const copy = await startCopy(start + (later ? 10_000 : 0) + (when === 'during a previous busy round' ? 1000 : 13_000));
+    await copy.locator('#resume:visible, #picture.live').waitFor();
+    assert.equal(await copy.evaluate(() => window.sockets), 0);
+    assert.ok(await copy.locator('#resume').isVisible());
+    await copy.click('#resume');
+    await live(copy);
+  });
+}
+
+test('unavailable shared storage leaves manual reconnect usable after a refresh', async (t) => {
+  const { page, host } = await setup(t);
+  await enter(page, await host('code'));
+  await live(page);
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'localStorage', { get() { throw new Error(); } });
+  });
+  const sockets = [];
+  page.on('websocket', () => sockets.push(true));
+  await page.reload();
+  await page.locator('#resume').waitFor();
+  await until('old desktop released', async () => !await host('active'));
+  assert.equal(sockets.length, 0);
+  await page.click('#resume');
+  await live(page);
 });
