@@ -68,7 +68,7 @@ The following cases failed on the earlier implementation. The input tests exerci
 | Regression | Check |
 | --- | --- |
 | The heartbeat ends a visit before the resume observer runs | Core `review_resume_after_disconnect` anchors the gap at the last tick. |
-| A standalone viewer reconnects with input paused | `review_pause_allows_paired_viewers` requires Welcome with control disabled. Managed shutdown retains its separate access gate. |
+| A standalone viewer reconnects with input paused | `review_pause_allows_paired_viewers` checks disabled control in Welcome. `control_on_restores_input_for_a_paired_viewer` checks suppressed input while paused and restored input on the same connection after `control on`. Managed shutdown retains its separate access gate. |
 | Route selection is incomplete | Up to eight discoveries can wait four seconds for selection and neighbor verification. `non_lan_discovery_returns_without_charging` checks immediate rejection of a selected loopback route without spending an attempt. |
 | An unknown Hello queues behind storage | `review_unknown_hello_skips_disk` stalls a real write and requires rejection before releasing it. External additions become visible through the policy watcher. |
 | A failed legacy request discloses the Host | `review_rejection_hides_host` checks both identity fields on six-digit and session-key rejection. |
