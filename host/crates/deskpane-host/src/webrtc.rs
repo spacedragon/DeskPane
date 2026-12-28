@@ -51,6 +51,10 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
+    pub(crate) fn completion(&self) -> tokio::task::AbortHandle {
+        self.task.abort_handle()
+    }
+
     pub fn candidate(&mut self, line: String) {
         if self.candidates < 8 {
             self.candidates += 1;

@@ -132,6 +132,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             let room = !rt.slots_reserved(&state, "");
             let mut codes = rt.pairing_codes.lock().unwrap();
             if !state.control_enabled
+                || codes
+                    .removing
+                    .iter()
+                    .any(|(_, id)| key(id) == *peer.as_bytes())
                 || codes.writing == Some(*peer.as_bytes())
                 || state.temporary.iter().any(|c| {
                     key(&c.client_id) == *peer.as_bytes() && !codes.guests.contains(peer.as_bytes())
@@ -361,7 +365,9 @@ pub async fn acquire(
         {
             let mut active = rt.active_session_client_id.lock().await;
             let mut state = rt.state.lock().await;
-            if crate::session::paired(&mut state, hello).is_none() {
+            if rt.service_gate.as_ref().is_some_and(|gate| !*gate.borrow())
+                || crate::session::paired(&mut state, hello).is_none()
+            {
                 return Err(Refusal::Denied);
             }
             let temporary = state
@@ -369,6 +375,9 @@ pub async fn acquire(
                 .iter()
                 .any(|c| c.client_id == hello.client_id);
             let mut codes = rt.pairing_codes.lock().unwrap();
+            if codes.removing.iter().any(|(_, id)| id == &hello.client_id) {
+                return Err(Refusal::Denied);
+            }
             let visitor = codes.guests.contains(&k);
             if temporary && !visitor {
                 // Legacy session keys use their own reconnect policy.
@@ -469,6 +478,9 @@ impl HostRuntime {
             let Some(id) = codes.current else {
                 return deskpane_host_core::Revocation::Done;
             };
+            if codes.removing.iter().any(|(code, _)| *code == id) {
+                return deskpane_host_core::Revocation::Pending;
+            }
             let (status, stop) = codes.host.revoke(id);
             codes.stop(stop);
             next.temporary.retain(|c| {
@@ -555,7 +567,9 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
             while let Some(check) = codes.host.take_disk_check() {
                 codes.stop(check.stop);
                 if let Ok(id) = EndpointId::from_bytes(&check.key) {
-                    checks.push(deskpane_iroh::device_id(id));
+                    let device = deskpane_iroh::device_id(id);
+                    codes.removing.push((check.code, device.clone()));
+                    checks.push(device);
                 }
             }
             next.temporary.retain(|c| {
@@ -581,7 +595,7 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
                 cleanup = None
             }
         }
-        if state.temporary.len() != next.temporary.len() {
+        if !checks.is_empty() || state.temporary.len() != next.temporary.len() {
             rt.adopt(&mut state, next)
         }
         drop(state);
@@ -591,6 +605,12 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
                 while runtime.revoke_client(&id).await.is_err() {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
+                runtime
+                    .pairing_codes
+                    .lock()
+                    .unwrap()
+                    .removing
+                    .retain(|(_, client)| client != &id);
             });
         }
     }

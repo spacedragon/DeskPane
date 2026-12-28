@@ -13,6 +13,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_relay(None).await
+    }
+    async fn with_relay(relay: Option<deskpane_iroh::RelayUrl>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = HostStore::new(dir.path()).unwrap();
         let mut state = store.load_state().unwrap();
@@ -25,12 +28,30 @@ impl Fixture {
             true,
             None,
         ));
-        let server = IrohServer::start_with_options(rt.clone(), 0, true)
+        if let Some(url) = &relay {
+            std::fs::write(
+                dir.path().join("iroh.json"),
+                serde_json::json!({"relay_url":url.to_string(),"directory_url":"off"}).to_string(),
+            )
+            .unwrap();
+        }
+        let server = IrohServer::start_with_options(rt.clone(), 0, relay.is_none())
             .await
             .unwrap()
             .unwrap();
         let (id, port) = rt.pairing_codes.lock().unwrap().endpoint.unwrap();
-        let addr = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], port).into());
+        let addr = if let Some(url) = relay {
+            timeout(Duration::from_secs(8), async {
+                while server.status().relay_url.is_none() {
+                    tokio::time::sleep(Duration::from_millis(25)).await
+                }
+            })
+            .await
+            .unwrap();
+            EndpointAddr::new(id).with_relay_url(url)
+        } else {
+            EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], port).into())
+        };
         Self {
             _dir: dir,
             _server: server,
@@ -166,7 +187,27 @@ async fn quic_retry_and_takeover() {
             .is_empty());
         let (_, response) = f.desktop(&paired, &saved, true, true).await;
         assert!(matches!(response, MessageBody::Error(_)));
-        let (_second, response) = f.desktop(&paired, &saved, true, false).await;
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let old = {
+            let mut c = f.rt.pairing_codes.lock().unwrap();
+            c.cleanup = Some(wait);
+            c.live.as_ref().unwrap().0
+        };
+        let takeover = f.desktop(&paired, &saved, true, false);
+        tokio::pin!(takeover);
+        assert!(timeout(Duration::from_millis(200), &mut takeover)
+            .await
+            .is_err());
+        {
+            let c = f.rt.pairing_codes.lock().unwrap();
+            assert!(!c.host.accepts_input(old));
+            assert!(c.reservation.is_some());
+            assert!(!c.host.accepts_input(c.reservation.unwrap()));
+        }
+        let (_, competing) = f.desktop(&paired, &saved, true, false).await;
+        assert!(matches!(competing, MessageBody::Error(_)));
+        release.send(()).unwrap();
+        let (_second, response) = takeover.await;
         assert!(matches!(response, MessageBody::Welcome(_)));
         let (_, response) = f.desktop(&guest, &ephemeral, false, true).await;
         assert!(matches!(response,MessageBody::Error(e) if e.message=="taken_over"));
@@ -220,13 +261,28 @@ async fn local_directory_and_number_retry() {
         .parse()
         .unwrap();
     let url = format!("http://127.0.0.1:{port}/v1/host");
-    let f = Fixture::new().await;
+    let relay = std::env::var("DESKPANE_RELAY_TEST_PORT").ok().map(|p| {
+        format!("http://127.0.0.1:{}/", p.parse::<u16>().unwrap())
+            .parse::<deskpane_iroh::RelayUrl>()
+            .unwrap()
+    });
+    let f = Fixture::with_relay(relay.clone()).await;
     let secret = deskpane_iroh::load_secret(&f.rt.store.dir().join("host_iroh.key")).unwrap();
     let path = f.rt.store.dir().join("snapshot.json");
     let client = crate::directory::client().unwrap();
     let mut reporter = Reporter::default();
     reporter.observe(now(), Some("https://relay.example.org/"), false);
-    let ep = endpoint().await;
+    let ep = if let Some(url) = relay {
+        // No client UDP transport: even a retry cannot migrate off relay.
+        Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .relay_mode(RelayMode::custom([url]))
+            .bind()
+            .await
+            .unwrap()
+    } else {
+        endpoint().await
+    };
     let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
     let mut original = None;
     let mut first = None;
@@ -318,4 +374,100 @@ async fn locate_exhaustion_and_frame_limit() {
         );
         assert!(v["payload"].get("pass").is_none());
     }
+}
+
+#[tokio::test]
+async fn quic_two_clients_and_code_replacement() {
+    let f = Fixture::new().await;
+    let a = endpoint().await;
+    let b = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let (one, two) = tokio::join!(
+        f.exchange(&a, &code, None, Some(f.pass())),
+        f.exchange(&b, &code, None, Some(f.pass()))
+    );
+    let (winner, loser, ep) = if matches!(one.1, Message::CodeResult { .. }) {
+        (one, two, &a)
+    } else {
+        (two, one, &b)
+    };
+    assert!(matches!(
+        loser.1,
+        Message::CodeError {
+            reason: Reason::CodeUsed
+        }
+    ));
+    let saved = token(winner.1);
+    let _new = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let (_, retry) = f
+        .exchange(ep, &code, Some((winner.0, Purpose::Temporary)), None)
+        .await;
+    assert!(token(retry) == saved);
+    assert_eq!(
+        f.rt.pairing_codes.lock().unwrap().host.attempts(),
+        Some((0, 0))
+    );
+    assert!(!f
+        .rt
+        .start_pairing_window(None, Duration::from_secs(60))
+        .await
+        .is_empty());
+    assert_eq!(f.rt.pairing_codes.lock().unwrap().host.attempts(), None);
+    f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    assert!(f.rt.pairing_codes.lock().unwrap().active.is_none());
+}
+
+#[tokio::test]
+async fn quic_guest_arrives_during_save() {
+    timeout(Duration::from_secs(25), async {
+        let f = Fixture::new().await;
+        let guest = endpoint().await;
+        let device = endpoint().await;
+        let temporary = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+        let (_, response) = f.exchange(&guest, &temporary, None, Some(f.pass())).await;
+        let visitor = token(response);
+        let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+        let started = f.rt.store.stall_next_save();
+        let save = f.exchange(&device, &code, None, Some(f.pass()));
+        let arrive = async {
+            let release = started.await.unwrap();
+            let (connection, response) = timeout(
+                Duration::from_secs(5),
+                f.desktop(&guest, &visitor, false, false),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(response, MessageBody::Welcome(_)));
+            assert_eq!(f.rt.pairing_codes.lock().unwrap().host.attempts(), None);
+            release.send(()).unwrap();
+            connection
+        };
+        let ((_, result), _connection) = tokio::join!(save, arrive);
+        let saved = token(result);
+        let reopened = f.rt.store.load_state().unwrap();
+        assert_eq!(reopened.paired_clients.len(), 1);
+        assert!(reopened.paired_clients[0].auth_token == saved);
+        assert!(reopened.temporary.is_empty());
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn resume_stops_input_and_expires_disconnected_visits() {
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let (_, reply) = f.exchange(&ep, &code, None, Some(f.pass())).await;
+    let (_connection, response) = f.desktop(&ep, &token(reply), false, false).await;
+    assert!(matches!(response, MessageBody::Welcome(_)));
+    let mut c = f.rt.pairing_codes.lock().unwrap();
+    let last = now();
+    let mut after = last;
+    after.unix_ms += 301_000;
+    let old = c.host.resumed(last, after).unwrap();
+    c.stop(Some(old));
+    assert!(!c.host.accepts_input(old));
+    assert!(c.host.guest(*ep.id().as_bytes()).is_none());
+    assert!(c.host.guest_open());
 }

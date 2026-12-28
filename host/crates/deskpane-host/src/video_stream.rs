@@ -1926,6 +1926,10 @@ impl From<Connection> for MediaPath {
 }
 
 impl ActiveVideoStream {
+    pub(crate) fn completion(&self) -> tokio::task::AbortHandle {
+        self.sender_task.abort_handle()
+    }
+
     pub fn start(
         provider: &dyn VideoStreamProvider,
         req: &StartStream,

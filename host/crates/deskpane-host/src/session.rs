@@ -1442,12 +1442,19 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
+            let transport = iroh_conn.clone();
             // Drop the whole session future, even during a blocked write. The
             // slot guard releases held input and stops both media streams.
             tokio::select! {
                 biased;
-                _ = stop.changed(), if !independent_session => (),
-                _ = handle_control_session(&mut stream, runtime, hello, iroh_conn, route_ticket, disconnect, intent) => (),
+                _ = stop.changed(), if !independent_session => {
+                    if let Some(c) = transport {
+                        let taken = runtime.pairing_codes.lock().unwrap().host
+                            .guest(*c.remote_id().as_bytes()).is_some_and(|g| g.taken_over());
+                        if taken { c.close(0u32.into(), b"taken_over"); }
+                    }
+                },
+                _ = handle_control_session(&mut stream, runtime.clone(), hello, iroh_conn, route_ticket, disconnect, intent) => (),
             }
         }
         _ => {
@@ -1983,7 +1990,11 @@ async fn handle_control_session<S>(
     // another process may have changed. Subscribe under the same lock: every
     // later revocation is seen, and none that led to this pairing.
     let verified = {
-        let refreshed = runtime.refresh_state().await;
+        // A guest is never on disk. A pending device write must not
+        // postpone a guest reconnect until that write completes.
+        let visitor = runtime.state.lock().await.temporary.iter().any(|c|
+            c.client_id == hello.client_id && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes()));
+        let refreshed = if visitor { Ok(()) } else { runtime.refresh_state().await };
         let mut st = runtime.state.lock().await;
         let client_flags =
             paired(&mut st, &hello).and_then(|c| {
@@ -2158,6 +2169,7 @@ async fn handle_control_session<S>(
     // Guard to always clear active session slot and stop video/audio streaming on exit.
     struct SessionSlotGuard {
         lease: Option<deskpane_host_core::Id>,
+        senders: Vec<tokio::task::AbortHandle>,
         runtime: Arc<HostRuntime>,
         desktop: Arc<dyn DesktopBackend>,
         held: InputStateTracker,
@@ -2193,12 +2205,25 @@ async fn handle_control_session<S>(
             #[cfg(target_os = "linux")]
             self.runtime.end_linux_share(None);
             let rt = self.runtime.clone();
+            let mut senders = std::mem::take(&mut self.senders);
             tokio::spawn(async move {
+                // abort() requests cancellation. The old pump must have
+                // actually exited before the desktop changes hands.
+                while senders.iter().any(|task| !task.is_finished()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    senders.retain(|task| !task.is_finished());
+                }
+                #[cfg(test)]
+                {
+                    let cleanup = rt.pairing_codes.lock().unwrap().cleanup.take();
+                    if let Some(wait) = cleanup { let _ = wait.await; }
+                }
                 let mut active = rt.active_session_client_id.lock().await;
+                let mut codes = rt.pairing_codes.lock().unwrap();
+                if codes.live.as_ref().map(|(id,..)| *id) != lease {return}
                 *rt.desktop_session.lock().unwrap() = None;
                 *active = None;
                 if let Some(id) = lease {
-                    let mut codes = rt.pairing_codes.lock().unwrap();
                     codes.live = None;
                     if let Some(next) = codes.host.closed(crate::directory::now(), id) {
                         if codes.reservation != Some(next) {
@@ -2210,6 +2235,11 @@ async fn handle_control_session<S>(
         }
     }
     impl SessionSlotGuard {
+        fn track(&mut self, task: tokio::task::AbortHandle) {
+            self.senders.retain(|sender| !sender.is_finished());
+            self.senders.push(task);
+        }
+
         /// Accepts a token. Nothing held under an earlier one carries over.
         fn hold(&mut self, epoch: Option<u32>) {
             if self.input_epoch != epoch {
@@ -2243,6 +2273,7 @@ async fn handle_control_session<S>(
     }
     let mut slot_guard = SessionSlotGuard {
         lease,
+        senders: Vec::new(),
         runtime: runtime.clone(),
         desktop: runtime.desktop.clone(),
         held: InputStateTracker::default(),
@@ -3109,6 +3140,7 @@ async fn handle_control_session<S>(
                                     &sdp, &hello.client_id, &session_id, &runtime, conn.clone(), full_ice,
                                 ).await {
                                     Some((peer, sdp)) => {
+                                        slot_guard.track(peer.completion());
                                         rtc = Some(peer);
                                         MessageBody::RtcAnswer { sdp }
                                     }
@@ -3307,6 +3339,8 @@ async fn handle_control_session<S>(
                                 let next = report.state.zip(permit).map(|(state, permit)| {
                                     crate::gamepad::Snapshot { state, received: last_activity, permit }
                                 });
+                                let codes = runtime.pairing_codes.lock().unwrap();
+                                if lease.is_some_and(|id| !codes.host.accepts_input(id)) {continue}
                                 runtime.gamepad.lock().unwrap().update(claim, next);
                             }
                             MessageBody::InputEvent(ev) => {
@@ -3581,6 +3615,7 @@ async fn handle_control_session<S>(
                                                     }));
                                                 }
                                             }
+                                            slot_guard.track(active.completion());
                                             slot_guard.active_video = Some(active);
                                         }
                                         Err(reason) => {
@@ -3648,6 +3683,7 @@ async fn handle_control_session<S>(
                                         active.stop();
                                         slot_guard.release_input();
                                     } else {
+                                        slot_guard.track(active.completion());
                                         slot_guard.active_video = Some(active);
                                     }
                                 }
@@ -3752,6 +3788,7 @@ async fn handle_control_session<S>(
                                             if let Some(video) = &slot_guard.active_video {
                                                 video.set_pcm(active.pcm);
                                             }
+                                            slot_guard.track(active.completion());
                                             slot_guard.active_audio = Some(active);
                                         }
                                         Err(reason) => {
@@ -3808,6 +3845,7 @@ async fn handle_control_session<S>(
                                             video.set_pcm(false);
                                         }
                                     } else {
+                                        slot_guard.track(active.completion());
                                         slot_guard.active_audio = Some(active);
                                     }
                                 }

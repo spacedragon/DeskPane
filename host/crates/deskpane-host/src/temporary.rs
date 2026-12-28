@@ -44,7 +44,8 @@ impl Temporary {
     ) -> bool {
         // Called after authentication under the state lock. A paired identity
         // with the same name, or an older token after a new offer, is not enough.
-        self.system_audio && state.temporary.iter().any(|c| {
+        self.system_audio && self.spent.as_ref().is_some_and(|(_, id)| id == &hello.client_id)
+            && state.temporary.iter().any(|c| {
             c.client_id == hello.client_id && c.auth_token == hello.auth_token
         })
     }
@@ -94,7 +95,12 @@ impl HostRuntime {
         }
         // A temporary identity must never share device-scoped grants or
         // preferences with an already paired client.
-        if state.paired_clients.iter().any(|c| c.client_id == client_id) {
+        let key = crate::short_id::key(client_id);
+        let reserved = {
+            let codes = self.pairing_codes.lock().unwrap();
+            codes.guests.contains(&key) || codes.writing == Some(key)
+        };
+        if reserved || state.paired_clients.iter().any(|c| c.client_id == client_id) {
             return Err(INVALID);
         }
         let response = |token: &str| PairResponse {
@@ -124,8 +130,9 @@ impl HostRuntime {
         let token = generate_auth_token();
         let answer = response(&token);
         let mut next = state.clone();
-        next.temporary = vec![PairedClient {
-            kind: Default::default(),
+        next.temporary.retain(|c| self.pairing_codes.lock().unwrap().guests.contains(&crate::short_id::key(&c.client_id)));
+        next.temporary.push(PairedClient {
+            kind: deskpane_protocol::code::Kind::Browser,
             client_id: client_id.into(),
             client_name: client_name.into(),
             auth_token: token.clone(),
@@ -135,7 +142,7 @@ impl HostRuntime {
             terminal_enabled: false,
             file_transfer_enabled: false,
             paired_at_unix: 0,
-        }];
+        });
         self.adopt(&mut state, next);
         drop(state);
         self.end_when_gone(client_id.into(), token);

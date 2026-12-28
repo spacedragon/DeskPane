@@ -25,12 +25,15 @@ pub(crate) struct PairingCodes {
     pub locates: std::collections::HashMap<std::net::IpAddr, VecDeque<Instant>>,
     pub endpoint: Option<(deskpane_iroh::EndpointId, u16)>,
     pub writing: Option<[u8;32]>,
+    #[cfg(test)]
+    pub cleanup: Option<oneshot::Receiver<()>>,
     pub reservation: Option<deskpane_host_core::Id>,
     pub live: Option<(deskpane_host_core::Id, tokio::sync::watch::Sender<()>, String)>,
     pub guests: std::collections::HashSet<[u8;32]>,
     pub number: Option<deskpane_code::Number>,
     pub created: bool,
     pub current: Option<deskpane_host_core::Id>,
+    pub removing: Vec<(deskpane_host_core::Id, String)>,
     pub active: Option<ActivePairingWindow>,
     last: Option<String>,
     failures: VecDeque<Instant>,
@@ -65,9 +68,7 @@ impl PairingCodes {
                 }
             },
         };
-        if self.host.attempts().is_some() {
-            if let Some(id) = self.current.take() { self.host.revoke(id); }
-        }
+        self.host.replace_unused();
         self.last = Some(window.code.clone());
         self.active = Some(window);
         self.last.clone()

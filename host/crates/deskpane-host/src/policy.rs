@@ -379,6 +379,9 @@ impl HostRuntime {
             Ok::<_, String>((turn, latest))
         }).await??;
         self.publish(latest, Some(&withdrawal)).await;
+        if let Withdrawal::Pairing(c) = withdrawal.as_ref() {
+            self.pairing_codes.lock().unwrap().removing.retain(|(_, id)| id != &c.client_id);
+        }
         Ok(())
     }
 
@@ -485,7 +488,7 @@ impl HostRuntime {
         }
         {
             let mut codes = self.pairing_codes.lock().unwrap();
-            if codes.host.check_pairing(key).is_err() {
+            if codes.host.check_pairing(key).is_err() || codes.removing.iter().any(|(_,id)| id==&client.client_id) {
                 return Ok(PairOutcome::Failed);
             }
             codes.writing = Some(key);
@@ -544,7 +547,11 @@ impl HostRuntime {
             let lock = None;
             let failure = if changed.get() { PairOutcome::RouteChanged } else { PairOutcome::Failed };
             Ok::<_, String>((turn, lock, latest, saved.ok_or(failure)))
-        }).await??;
+        }).await.inspect_err(|_| {
+            // The blocking worker vanished. Core schedules a disk check
+            // instead of assuming the atomic rename never happened.
+            drop(pending.take());
+        })??;
         if let Err(failure) = saved {
             self.publish(latest, None).await;
             return Ok(failure);
@@ -553,9 +560,13 @@ impl HostRuntime {
             use deskpane_host_core::Outcome;
             let mut codes = self.pairing_codes.lock().unwrap();
             if let Some((guard, token)) = pending.take() {
+                let code = codes.host.pending_code();
                 match codes.host.saved(crate::directory::now(), guard, Some(token)) {
                     Ok(Outcome::Granted { .. }) => true,
                     Ok(Outcome::Withdraw { stop, .. }) => {
+                        if let Some(id) = code {
+                            codes.removing.push((id, candidate.client_id.clone()));
+                        }
                         codes.stop(stop);
                         false
                     }
@@ -655,6 +666,7 @@ impl HostRuntime {
         {
             use crate::short_id::key;
             let mut codes = self.pairing_codes.lock().unwrap();
+            next.paired_clients.retain(|c| !codes.removing.iter().any(|(_,id)|id==&c.client_id));
             if current.control_enabled != next.control_enabled {
                 let stop = if self.service_gate.is_none() && !next.control_enabled {
                     codes.host.pause_input()

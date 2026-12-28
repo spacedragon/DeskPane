@@ -312,8 +312,10 @@ impl Sharing {
         let audio = {
             let mut state = runtime.state.lock().await;
             may(&mut state)?;
-            hello.capabilities.audio_stream
-                && runtime.temporary.lock().unwrap().allows_audio(&state, hello)
+            let guest_audio = runtime.pairing_codes.lock().unwrap().host
+                .guest(crate::short_id::key(&hello.client_id)).map(|guest| guest.audio);
+            hello.capabilities.audio_stream && guest_audio.unwrap_or_else(||
+                runtime.temporary.lock().unwrap().allows_audio(&state, hello))
         };
         let opened = async {
             let turn = self.turn.lock().await;
