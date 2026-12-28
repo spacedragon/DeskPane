@@ -22,6 +22,8 @@ const SIGNATURE: usize = 64;
 const MAX_RECORD: usize = HEAD + 255 + SIGNATURE;
 const MAX_ANSWER: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 8 });
+/// Shorter, so that a lost network is told apart from a lost answer.
+const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 6 });
 /// A paired Host that does not answer is looked up at most this often.
 const PER_HOST: Duration = Duration::from_secs(5 * 60);
 /// A number can move to another Host, so its route is not kept for longer.
@@ -88,7 +90,7 @@ impl Directory {
         {
             return Lookup::Found(addr.clone());
         }
-        let result = self.ask(&format!("numbers/{digits}"), None).await;
+        let (result, _) = self.ask(&format!("numbers/{digits}"), None).await;
         if let Lookup::Found(addr) = &result {
             self.state.lock().found = Some((digits.to_owned(), addr.clone(), Instant::now()));
         }
@@ -121,16 +123,16 @@ impl Directory {
                 let this = self.clone();
                 // Whoever asked first may give up before the answer arrives.
                 tokio::spawn(async move {
-                    let result = this.ask(&format!("keys/{id}"), Some(id)).await;
+                    let (result, sent) = this.ask(&format!("keys/{id}"), Some(id)).await;
                     let relay = match &result {
                         Lookup::Found(addr) => addr.relay_urls().next().cloned(),
                         _ => None,
                     };
                     let mut state = this.state.lock();
                     state.asking.remove(&id);
-                    // Without an answer of the directory, only its pauses count.
-                    if matches!(result, Lookup::Found(_) | Lookup::NotFound) {
-                        state.asked.insert(id, (relay.clone(), Instant::now()));
+                    // A lost or foreign answer is no reason to ask again soon.
+                    if sent {
+                        state.asked.insert(id, (relay.clone(), now));
                     }
                     drop(state);
                     tx.send_replace(Some(relay));
@@ -163,25 +165,27 @@ impl Directory {
         rx
     }
 
-    async fn ask(&self, path: &str, expected: Option<EndpointId>) -> Lookup {
+    /// Also tells whether the directory can have received the question.
+    async fn ask(&self, path: &str, expected: Option<EndpointId>) -> (Lookup, bool) {
         let Some(base) = &self.base else {
-            return Lookup::Unavailable;
+            return (Lookup::Unavailable, false);
         };
         {
             let state = self.state.lock();
             let now = Instant::now();
             if waiting(&state, now) {
                 // Only a limit of the directory itself has a time to name.
-                return match state.failures {
+                let result = match state.failures {
                     0 => Lookup::Limited(state.wait.unwrap() - now),
                     _ => Lookup::Unavailable,
                 };
+                return (result, false);
             }
         }
         let answer = fetch(&format!("{base}/v1/{path}")).await;
         let (result, retry) = match &answer {
-            Some((status, retry, body)) => (parse(*status, *retry, body, expected), *retry),
-            None => (Lookup::Unavailable, None),
+            Ok((status, retry, body)) => (parse(*status, *retry, body, expected), *retry),
+            Err(_) => (Lookup::Unavailable, None),
         };
         let mut state = self.state.lock();
         let now = Instant::now();
@@ -193,7 +197,7 @@ impl Directory {
                 state.failures = 0;
                 state.wait = paused.max(Some(now + *wait));
             }
-            _ if answer.is_none() || !matches!(result, Lookup::Unavailable) => {
+            _ if answer.is_err() || !matches!(result, Lookup::Unavailable) => {
                 // A user can press the button again at once after a lost
                 // network. Only an answer that was not ours asks for a pause.
                 if paused.is_none() {
@@ -210,7 +214,7 @@ impl Directory {
                 state.failures = state.failures.saturating_add(1);
             }
         }
-        result
+        (result, !matches!(answer, Err(NoAnswer { sent: false })))
     }
 }
 
@@ -218,9 +222,14 @@ fn waiting(state: &State, now: Instant) -> bool {
     state.wait.is_some_and(|until| now < until)
 }
 
-async fn fetch(url: &str) -> Option<(u16, Option<u64>, Vec<u8>)> {
+struct NoAnswer {
+    /// False only if no connection was made.
+    sent: bool,
+}
+
+async fn fetch(url: &str) -> Result<(u16, Option<u64>, Vec<u8>), NoAnswer> {
     let end = tokio::time::Instant::now() + TIMEOUT;
-    let request = async {
+    let client = || {
         // As in the updater: ring, without changing the process default.
         #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
@@ -235,15 +244,17 @@ async fn fetch(url: &str) -> Option<(u16, Option<u64>, Vec<u8>)> {
             .tls_backend_preconfigured(tls)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .connect_timeout(CONNECT)
             .build()
-            .ok()?
-            .get(url)
-            .header("accept", "application/json")
-            .send()
-            .await
             .ok()
     };
-    let mut response = tokio::time::timeout_at(end, request).await.ok()??;
+    let request = client().ok_or(NoAnswer { sent: false })?.get(url);
+    let request = request.header("accept", "application/json").send();
+    let mut response = match tokio::time::timeout_at(end, request).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => return Err(NoAnswer { sent: !err.is_connect() }),
+        Err(_) => return Err(NoAnswer { sent: true }),
+    };
     let status = response.status().as_u16();
     let retry = response
         .headers()
@@ -255,9 +266,9 @@ async fn fetch(url: &str) -> Option<(u16, Option<u64>, Vec<u8>)> {
             Ok(Ok(Some(chunk))) if body.len() + chunk.len() <= MAX_ANSWER => {
                 body.extend_from_slice(&chunk);
             }
-            Ok(Ok(None)) => return Some((status, retry, body)),
+            Ok(Ok(None)) => return Ok((status, retry, body)),
             // Not an answer of the directory, but its pause still counts.
-            _ => return Some((status, retry, Vec::new())),
+            _ => return Ok((status, retry, Vec::new())),
         }
     }
 }
@@ -559,7 +570,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_question_for_a_paired_host_outlives_who_asked_and_a_lost_network() {
+    async fn a_paired_host_is_asked_for_once_in_five_minutes_whatever_the_answer() {
+        let (id, other) = (SecretKey::generate().public(), SecretKey::generate().public());
+        // Nobody listens yet, so the directory was not asked.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let nowhere = Arc::new(Directory::new(&format!("http://127.0.0.1:{port}")));
+        assert!(nowhere.paired(id).await.is_none());
+        assert!(nowhere.state.lock().asked.is_empty());
+
+        let back = |directory: &Directory, id, time| {
+            let mut state = directory.state.lock();
+            let (_, at) = state.asked.get_mut(&id).unwrap();
+            *at = at.checked_sub(time).unwrap();
+            // Only the time of this Host is tested here.
+            state.wait = None;
+        };
+        // It reads the question and says nothing, or something foreign.
+        for answer in [String::new(), http(503, "", "")] {
+            let (url, count) = serve(answer).await;
+            let directory = Arc::new(Directory::new(&url));
+            let asked = || count.load(Ordering::SeqCst);
+            assert!(directory.paired(id).await.is_none());
+            back(&directory, id, PER_HOST - Duration::from_secs(60));
+            assert!(directory.paired(id).await.is_none());
+            assert_eq!(asked(), 1);
+            assert!(directory.paired(other).await.is_none());
+            assert_eq!(asked(), 2);
+            back(&directory, id, Duration::from_secs(60));
+            assert!(directory.paired(id).await.is_none());
+            assert_eq!(asked(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_for_a_paired_host_outlives_who_asked() {
         let key = SecretKey::generate();
         let id = key.public();
         let body = format!(r#"{{"record":"{}"}}"#, record(&key, 1, "https://relay.example.org/"));
@@ -569,11 +613,6 @@ pub(crate) mod tests {
             let directory = directory.clone();
             tokio::spawn(async move { directory.paired(id).await })
         };
-        let lost = ask(&directory);
-        drop(socket.accept().await.unwrap());
-        assert!(lost.await.unwrap().is_none());
-
-        // No answer came, so the next connection may ask again.
         let first = ask(&directory);
         let (mut stream, _) = socket.accept().await.unwrap();
         first.abort();
