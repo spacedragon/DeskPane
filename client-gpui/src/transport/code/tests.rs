@@ -26,13 +26,21 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) async fn start(name: &str) -> Self {
-        let mut host = Self::without_quic(name).await;
+        Self::start_with(name, |_| {}).await
+    }
+
+    pub(crate) async fn start_with(name: &str, set: impl FnOnce(&mut HostRuntime)) -> Self {
+        let mut host = Self::prepare(name, set).await;
         let quic = IrohServer::start_with_options(host.rt.clone(), 0, true).await;
         host.quic = Some(quic.unwrap().unwrap());
         host
     }
 
     async fn without_quic(name: &str) -> Self {
+        Self::prepare(name, |_| {}).await
+    }
+
+    async fn prepare(name: &str, set: impl FnOnce(&mut HostRuntime)) -> Self {
         assert!(deskpane_iroh::loopback_only());
         let dir = tempfile::tempdir().unwrap();
         let store = HostStore::new(dir.path()).unwrap();
@@ -50,6 +58,7 @@ impl Host {
         let files = dir.path().canonicalize().unwrap().join("files");
         std::fs::create_dir(&files).unwrap();
         rt.file_transfer_root = Some(files);
+        set(&mut rt);
         let rt = Arc::new(rt);
         let tls = deskpane_host::server::start_tls_server("127.0.0.1:0", &identity, rt.clone());
         let tls = tls.await.unwrap();

@@ -907,6 +907,18 @@ fn lose_desktop(app_notices: bool) {
     let app = test.owner();
     lose(&mut test);
     test.restore();
+    if !app_notices {
+        // Its own old connection does not refuse the first dial, or the next
+        // one would come only 8 seconds later.
+        test.app.until("the first dial", |ctrl| {
+            assert!(ctrl.lifecycle.automatic_attempts < 2);
+            ctrl.host_link().is_connecting()
+        });
+        test.app.until("its desktop", |ctrl| {
+            assert!(ctrl.lifecycle.automatic_attempts < 2);
+            ctrl.host_link().is_connected()
+        });
+    }
     test.returned();
     assert_eq!(test.owner(), app);
     test.app.act(|ctrl, _| assert!(!ctrl.took_over));
@@ -952,24 +964,100 @@ fn a_paired_app_returns_after_it_dialled_without_network() {
     lose_desktop(true);
 }
 
+/// A visitor with the desktop, behind a cable.
+struct Away {
+    host: Host,
+    app: App,
+    cable: Cable,
+    visit: crate::transport::IrohTransport,
+}
+
+impl Away {
+    fn new(host: Host) -> Self {
+        let (cable, mut app) = (Cable::new(host.quic()), App::new());
+        let code = code(&host, Purpose::Temporary);
+        let granted = crate::transport::code::tests::enter(host.way(), &code);
+        let granted = shared_runtime().block_on(granted).unwrap();
+        let visit = granted.visit.unwrap().only_v6();
+        app.act(|ctrl, cx| {
+            let record = PairedHostRecord { address: host.behind(cable.near), ..granted.record };
+            let id = record.host_id.clone();
+            ctrl.add_visit(record, Arc::new(visit.clone()));
+            ctrl.reconnect_visit(&id, cx);
+        });
+        app.connected();
+        Self { host, app, cable, visit }
+    }
+
+    /// Cuts the cable. The app notices it at once and the Host does not. From
+    /// now on the time of reconnects moves only with `pass`.
+    fn lose(&mut self) {
+        self.cable.set(true);
+        self.app.act(|ctrl, _| {
+            ctrl.disconnect_host();
+            ctrl.manual_disconnect = false;
+            ctrl.visit_left();
+            ctrl.lifecycle.host_link = HostLink::Error("lost".into());
+            ctrl.advance_retry(Duration::ZERO);
+            ctrl.last_disconnect_at = Some(ctrl.retry_clock.now());
+        });
+        assert!(owner(&self.host.rt).is_some());
+    }
+
+    fn freed(&mut self) {
+        let rt = self.host.rt.clone();
+        self.app.until("the free desktop", |_| owner(&rt).is_none());
+    }
+}
+
+#[test]
+fn a_visitor_returns_from_another_network_after_3_seconds() {
+    // Slower than usual, so that the visitor surely meets its old connection.
+    let host = Host::start_with("Guest room", |rt| rt.heartbeat_timeout = Duration::from_secs(15));
+    let mut test = Away::new(crate::transport::client::host_runtime().block_on(host));
+    test.lose();
+    test.app.pass(Duration::from_secs(3));
+    test.app.act(|ctrl, _| assert!(matches!(ctrl.host_link(), HostLink::Error(_))));
+
+    // The old way never works again, so nothing tells the Host.
+    let other = Cable::new(test.host.quic());
+    let address = test.host.behind(other.near);
+    let transport = Arc::new(test.visit.clone().only_v6());
+    test.app.act(|ctrl, _| {
+        ctrl.visits[0].record.address = address;
+        ctrl.visits[0].transport = Some(transport);
+    });
+    test.app.pass(Duration::from_secs(1));
+    test.app.until("its old connection", |ctrl| ctrl.visit_waits());
+    assert!(owner(&test.host.rt).is_some());
+    test.freed();
+    test.app.act(|ctrl, _| assert!(ctrl.visit_waits()));
+    test.app.pass(Duration::from_secs(1));
+    test.app.connected();
+    // The usual time of the Host fits well into the time of the retries.
+    let usual = Duration::from_millis(deskpane_protocol::DEFAULT_HEARTBEAT_TIMEOUT_MS.into());
+    assert!(usual + Duration::from_secs(4) < OWN_CONNECTION);
+}
+
+#[test]
+fn a_visitor_returns_after_8_seconds_without_network() {
+    let mut test = Away::new(host("Guest room"));
+    test.lose();
+    test.freed();
+    test.app.pass(Duration::from_secs(4));
+    test.app.until("a dial without an answer", |ctrl| ctrl.host_link().is_connecting());
+    test.app.pass(Duration::from_secs(4));
+    test.cable.set(false);
+    test.app.connected();
+}
+
 #[test]
 fn a_visitor_returns_after_a_short_loss_of_the_network() {
-    let (host, mut app) = (host("Guest room"), App::new());
-    let cable = Cable::new(host.quic());
-    let code = code(&host, Purpose::Temporary);
-    let granted = crate::transport::code::tests::enter(host.way(), &code);
-    let granted = shared_runtime().block_on(granted).unwrap();
-    app.act(|ctrl, cx| {
-        let record = PairedHostRecord { address: host.behind(cable.near), ..granted.record };
-        let id = record.host_id.clone();
-        ctrl.add_visit(record, Arc::new(granted.visit.unwrap().only_v6()));
-        ctrl.reconnect_visit(&id, cx);
-    });
-    app.connected();
-    cable.set(true);
-    app.until("the end", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
-    let panel = app.panel();
+    let mut test = Away::new(host("Guest room"));
+    test.cable.set(true);
+    test.app.until("the end", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
+    let panel = test.app.panel();
     assert!(matches!(&panel, Panel::Visit { over: false, problem: None, .. }), "{panel:?}");
-    cable.set(false);
-    app.connected();
+    test.cable.set(false);
+    test.app.connected();
 }
