@@ -2282,3 +2282,74 @@ async fn mixed_guests_show_active_visit_and_end_all() {
     assert!(f.rt.state.lock().await.temporary.is_empty());
     assert!(f.rt.codes().guests.is_empty());
 }
+
+#[tokio::test]
+async fn live_number_tracks_dispatch_instead_of_disk_latency() {
+    use deskpane_code::Number;
+    use deskpane_host_core::directory::{Reply, Reporter};
+    use std::cell::Cell;
+    let old = Number::canonical("482913053").unwrap();
+    let new = Number::canonical("100000006").unwrap();
+    for (reply, expected, timeout) in [
+        (Reply::BadRequest, Some(old), false),
+        (Reply::Accepted(new), Some(new), false),
+        (Reply::Unavailable(0), None, false),
+        (Reply::Accepted(new), Some(old), true),
+    ] {
+        let f = Fixture::new().await;
+        let key = deskpane_iroh::SecretKey::generate();
+        let mut r = Reporter::default();
+        r.observe(now(), Some("https://relay.example.org/"), false);
+        let initial = r.poll(now(), &key, true, true).unwrap();
+        r.complete(now(), initial, Reply::Accepted(old));
+        f.rt.codes().number = Some(old);
+        assert!(r.change(now()));
+        let report = r.poll(now(), &key, false, false).unwrap();
+        let writes = &Cell::new(0);
+        let sent = Cell::new(false);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let until = tokio::time::Instant::now()
+            + if timeout {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_secs(45)
+            };
+        let f = &f;
+        crate::directory::run_report(
+            &mut r,
+            report,
+            Some((until, &tx)),
+            |data| async move {
+                // Hold each save open until a new QUIC client tries the live number.
+                let first = writes.get() == 0;
+                if first && timeout {
+                    tokio::time::sleep_until(until).await;
+                }
+                let live = if first { Some(old) } else { expected };
+                let current = f.rt.codes().number;
+                assert_eq!(current, live);
+                assert_eq!(
+                    Reporter::restore(&data).unwrap().usable_number(),
+                    if first { None } else { expected }
+                );
+                let ep = endpoint().await;
+                let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+                let entry = Entry::Number(live.unwrap_or(old).digits().into());
+                let result = f.exchange(&ep, &code, None, Some(entry)).await.1;
+                assert_eq!(matches!(result, Message::CodeResult { .. }), live.is_some());
+                writes.set(writes.get() + 1);
+                true
+            },
+            async {
+                let current = f.rt.codes().number;
+                assert_eq!(current, None);
+                sent.set(true);
+                Ok(reply)
+            },
+            &f.rt,
+        )
+        .await;
+        assert_eq!(sent.get(), !timeout);
+        assert_eq!(writes.get(), 2);
+    }
+}
