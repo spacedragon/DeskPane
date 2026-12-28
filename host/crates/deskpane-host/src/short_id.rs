@@ -343,6 +343,7 @@ impl Drop for Reservation<'_> {
 }
 
 pub enum Refusal {
+    Paused,
     Busy,
     Guest(String),
     Taken,
@@ -368,6 +369,11 @@ pub async fn acquire(
                 .temporary
                 .iter()
                 .any(|c| c.client_id == hello.client_id);
+            if rt.service_gate.as_ref().is_some_and(|gate| !*gate.borrow())
+                || (!state.control_enabled && (rt.service_gate.is_some() || temporary))
+            {
+                return Err(Refusal::Paused);
+            }
             let mut codes = rt.pairing_codes.lock().unwrap();
             let visitor = codes.guests.contains(&k);
             if temporary && !visitor {
@@ -377,9 +383,6 @@ pub async fn acquire(
                 }
                 *active = Some(hello.client_id.clone());
                 return Ok(None);
-            }
-            if !state.control_enabled {
-                return Err(Refusal::Denied);
             }
             if active.is_some() && codes.live.is_none() {
                 return Err(Refusal::Busy);
@@ -392,6 +395,8 @@ pub async fn acquire(
                 } else {
                     return Err(Refusal::Busy);
                 }
+            } else if !state.control_enabled {
+                Some(codes.host.open_viewer(k))
             } else if visitor {
                 let token: Key = BASE64
                     .decode(&hello.auth_token)
