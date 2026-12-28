@@ -17,6 +17,7 @@ use crate::{
         client::Refusal,
         code::{Failure, Granted, Plan, Request, Unconfirmed},
     },
+    model::pending::Pending,
 };
 
 /// How long the Host lets a visitor return.
@@ -71,6 +72,8 @@ impl Visit {
 
 /// A visitor who has the desktop that the user wanted to open.
 pub(super) struct Guest {
+    /// The connection that the Host refused. A click answers only this one.
+    request: u64,
     host_id: String,
     name: String,
     control: ControlState,
@@ -87,7 +90,8 @@ pub(super) enum Refused {
 /// Stands in place of a desktop that somebody else has, or that was left.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ui) enum Panel {
-    TakeOver { name: String },
+    /// Names the Host too, because the window may show another one by now.
+    TakeOver { host: String, name: String, request: u64 },
     Visit { title: String, text: String, problem: Option<String>, over: bool },
 }
 
@@ -100,19 +104,22 @@ fn clock(left: Duration) -> String {
 pub(super) struct Unfinished {
     /// Temporary attempts exist only here.
     memory: Vec<(SystemTime, Unconfirmed)>,
+    /// What was last read from the disk.
+    saved: Vec<Pending>,
     list: Vec<Unconfirmed>,
 }
 
 impl Unfinished {
     fn drop_attempt(&mut self, attempt: &Attempt) {
         self.memory.retain(|(_, lost)| lost.attempt != *attempt);
+        self.saved.retain(|entry| entry.attempt != *attempt);
     }
 
-    fn refresh(&mut self, saved: Vec<crate::model::pending::Pending>) {
+    fn refresh(&mut self) {
         self.memory.retain(|(at, _)| at.elapsed().is_ok_and(|age| age < RESULT));
         let mut all = self.memory.clone();
-        all.extend(saved.into_iter().map(|entry| {
-            (UNIX_EPOCH + Duration::from_secs(entry.at_unix), Unconfirmed::from(entry))
+        all.extend(self.saved.iter().filter(|entry| !entry.superseded).map(|entry| {
+            (UNIX_EPOCH + Duration::from_secs(entry.at_unix), Unconfirmed::from(entry.clone()))
         }));
         all.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
         let mut hosts = HashSet::new();
@@ -152,20 +159,65 @@ impl AppController {
         &self.unfinished.list
     }
 
-    pub(in crate::ui) fn refresh_unfinished(&mut self) {
-        self.unfinished.refresh(self.codes.pending.list());
+    pub(in crate::ui) fn refresh_unfinished(&mut self, cx: &mut Context<Self>) {
+        self.update_pending(|_| {}, cx);
+    }
+
+    /// Reads the file, and changes it first, without holding up the window.
+    fn update_pending(
+        &mut self,
+        change: impl FnOnce(&crate::model::pending::PendingStore) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.codes.pending.clone();
+        let read = cx.background_spawn(async move {
+            change(&store);
+            store.list()
+        });
+        cx.spawn(async move |this, cx| {
+            let saved = read.await;
+            let _ = this.update(cx, |ctrl, cx| {
+                ctrl.unfinished.saved = saved;
+                ctrl.unfinished.refresh();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A long-term pairing is saved. Earlier attempts at this Host are over.
+    pub(super) fn long_term_paired(
+        &mut self,
+        host_id: &str,
+        attempt: Option<Attempt>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = host_id.strip_prefix(deskpane_iroh::PREFIX).and_then(|key| key.parse().ok());
+        let Some(key) = key else { return };
+        self.update_pending(
+            move |store| {
+                if let Err(err) = store.paired(key, attempt.as_ref()) {
+                    tracing::warn!(kind = ?err.kind(), "could not finish a pairing attempt");
+                }
+            },
+            cx,
+        );
     }
 
     pub(in crate::ui) fn code_finished(
         &mut self,
         generation: u64,
         result: Result<Granted, Failure>,
+        saved: Option<Vec<Pending>>,
         cx: &mut Context<Self>,
     ) {
         if generation != self.pair_generation || !self.pairing_in_progress {
             return;
         }
         self.pairing_in_progress = false;
+        if let Some(saved) = saved {
+            self.unfinished.saved = saved;
+        }
         if let Some(attempt) = self.retried.take()
             && matches!(result, Ok(_) | Err(Failure::RetryUnknown))
         {
@@ -185,7 +237,7 @@ impl AppController {
                 false
             }
         };
-        self.refresh_unfinished();
+        self.unfinished.refresh();
         cx.emit(CodeAnswered { opening });
         cx.notify();
     }
@@ -195,11 +247,12 @@ impl AppController {
         let Granted { attempt, mut record, visit } = granted;
         let request = self.pending_pair_target.take();
         let host_id = record.host_id.clone();
+        let paired = tr::paired_open_desktop(&record.host_name);
         let mut window = None;
-        let text = if let Some(transport) = visit {
+        let text: String = if let Some(transport) = visit {
             self.add_visit(record, Arc::new(transport));
             window = self.replace_visits(&host_id, cx);
-            tr::visit_not_saved()
+            tr::visit_not_saved().into()
         } else {
             if request.is_none_or(|request| request.target_for(&host_id).is_none()) {
                 self.pairing_status = Some(Err(tr::pairing_request_stale().into()));
@@ -212,14 +265,17 @@ impl AppController {
                 // The attempt stays on disk and can be repeated.
                 return false;
             }
-            if let Err(err) = self.codes.pending.remove(&attempt) {
-                tracing::warn!(kind = ?err.kind(), "could not delete a pairing attempt");
+            self.long_term_paired(&host_id, Some(attempt), cx);
+            if self.is_session_open() {
+                // Nothing connects while another desktop is open.
+                paired
+            } else {
+                tr::connected_and_saved().into()
             }
-            tr::connected_and_saved()
         };
-        self.push_notice(NoticeLevel::Success, text.into());
+        self.push_notice(NoticeLevel::Success, text.clone());
         if self.is_session_open() {
-            self.pairing_status = Some(Ok(text.into()));
+            self.pairing_status = Some(Ok(text));
             return false;
         }
         self.select_host(host_id);
@@ -351,6 +407,8 @@ impl AppController {
             if let Some(visit) = self.visit_mut(&id) {
                 visit.close();
             }
+            // The session window may stay open and show that the visit is over.
+            self.host_client.release(&id);
             if self.session_host_id() == Some(&id) {
                 self.lifecycle.on_host_error(true);
             }
@@ -414,23 +472,32 @@ impl AppController {
         let asked = self.lifecycle.asked_by_user();
         let control = self.lifecycle.desired_control_state;
         let took_over = self.took_over;
-        // An automatic reconnect tries again while somebody else is connected,
-        // but it never answers a question that is for the user.
+        // The user may be looking at another Host by now.
+        let here = self.session_window.is_some()
+            || self.selected_host_id.as_deref() == Some(host_id.as_str());
+        // A paired device tries again while somebody else is connected, but it
+        // never answers a question that is for the user. A visit waits for the
+        // user in any case, who has a button for it as long as there is time.
         let mut stop = true;
         let refused = match (why, self.visit_mut(&host_id)) {
+            (Refusal::Guest(_), None) if !here => Refused::Text(tr::desktop_in_use_later()),
             (Refusal::Guest(name), None) => {
-                self.guest = Some(Guest { host_id, name, control });
+                self.guest = Some(Guest { request: session, host_id, name, control });
                 Refused::Shown
             }
             (Refusal::Guest(_) | Refusal::InUse, Some(visit)) => {
                 visit.stopped = Stopped::InUse;
                 visit.problem = None;
-                stop = asked;
                 Refused::Shown
             }
             (Refusal::TakenOver, Some(visit)) => {
                 visit.stopped = Stopped::TakenOver;
                 visit.problem = None;
+                Refused::Shown
+            }
+            (Refusal::NotShared(reason), Some(visit)) => {
+                visit.stopped = Stopped::Left;
+                visit.problem = Some(reason);
                 Refused::Shown
             }
             (Refusal::VisitOver, Some(visit)) => {
@@ -441,7 +508,7 @@ impl AppController {
                 stop = asked;
                 if took_over { Refused::Text(tr::desktop_in_use_later()) } else { Refused::AsSent }
             }
-            (Refusal::TakenOver | Refusal::VisitOver, None) => Refused::AsSent,
+            (Refusal::TakenOver | Refusal::VisitOver | Refusal::NotShared(_), None) => Refused::AsSent,
         };
         if stop {
             self.lifecycle.on_host_error(true);
@@ -466,18 +533,31 @@ impl AppController {
         false
     }
 
-    /// One click is one connection that may disconnect the visitor.
-    pub(in crate::ui) fn take_over(&mut self, cx: &mut Context<Self>) {
-        let Some(guest) = self.guest.take() else { return };
+    /// The question belongs to the Host that the window is about.
+    fn asks_about(&self, guest: &Guest) -> bool {
+        let id = Some(guest.host_id.as_str());
+        if self.is_session_open() {
+            self.session_window.is_some() && self.session_host_id() == id
+        } else {
+            self.selected_host_id.as_deref() == id
+        }
+    }
+
+    /// One click is one connection that may disconnect the visitor. It counts
+    /// only for the question that the user saw.
+    pub(in crate::ui) fn take_over(&mut self, request: u64, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(guest) = self.guest.take_if(|guest| guest.request == request) else { return };
+        if !self.asks_about(&guest) {
+            return;
+        }
         self.take_over = true;
-        if self.session_window.is_some() && self.session_host_id() == Some(&guest.host_id) {
+        if self.session_window.is_some() {
             self.retry_desktop(true);
         } else {
-            self.select_host(guest.host_id);
             self.open_or_focus_session_window(guest.control, cx);
         }
         self.take_over = false;
-        cx.notify();
     }
 
     pub(in crate::ui) fn leave_guest(&mut self, cx: &mut Context<Self>) {
@@ -488,7 +568,15 @@ impl AppController {
     /// The question about a visitor, as long as no session window can ask it.
     pub(in crate::ui) fn guest_question(&self) -> Option<Panel> {
         let guest = self.guest.as_ref().filter(|_| !self.is_session_open())?;
-        Some(Panel::TakeOver { name: guest.name.clone() })
+        self.asks_about(guest).then(|| self.question(guest))
+    }
+
+    fn question(&self, guest: &Guest) -> Panel {
+        Panel::TakeOver {
+            host: self.host(&guest.host_id).map(|host| host.host_name.clone()).unwrap_or_default(),
+            name: guest.name.clone(),
+            request: guest.request,
+        }
     }
 
     pub(in crate::ui) fn session_panel(&self) -> Option<Panel> {
@@ -497,7 +585,7 @@ impl AppController {
             return None;
         }
         match self.guest.as_ref().filter(|guest| guest.host_id == id) {
-            Some(guest) => Some(Panel::TakeOver { name: guest.name.clone() }),
+            Some(guest) => Some(self.question(guest)),
             None => self.visit_panel(id),
         }
     }

@@ -19,17 +19,16 @@ use crate::{
 };
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
-/// Every endpoint on the two network threads of this process reads the network
-/// interfaces now and then, which blocks one of them on Windows. Several apps
-/// at once would add up to seconds that no single app sees.
-static TURN: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 struct App {
-    _turn: parking_lot::MutexGuard<'static, ()>,
     app: TestAppContext,
     ctrl: Entity<AppController>,
     profile: tempfile::TempDir,
+    _turn: tokio::sync::SemaphorePermit<'static>,
 }
+
+/// Each app opens several endpoints. Reading the network interfaces for one
+/// takes a second on some Windows computers, and they wait for each other.
+static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
 fn start(app: &mut TestAppContext, profile: &Path) -> Entity<AppController> {
     TEST_PROFILE.set(Some(profile.to_path_buf()));
@@ -41,7 +40,7 @@ fn start(app: &mut TestAppContext, profile: &Path) -> Entity<AppController> {
 
 impl App {
     fn new() -> Self {
-        let turn = TURN.lock();
+        let turn = shared_runtime().block_on(TURNS.acquire()).unwrap();
         let profile = tempfile::tempdir().unwrap();
         let prefs = ClientPrefsData { skip_update_check: true, ..Default::default() };
         let text = serde_json::to_vec(&prefs).unwrap();
@@ -49,7 +48,7 @@ impl App {
         let mut app = TestAppContext::single();
         app.update(gpui_kit::init);
         let ctrl = start(&mut app, profile.path());
-        Self { _turn: turn, app, ctrl, profile }
+        Self { app, ctrl, profile, _turn: turn }
     }
 
     fn restart(&mut self) {
@@ -78,7 +77,11 @@ impl App {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let link = self.act(|ctrl, _| format!("{:?} {:?}", ctrl.host_link(), ctrl.code_failure));
+        let link = self.act(|ctrl, _| {
+            let error = ctrl.last_connect_error.as_ref().map(|(_, reason)| reason);
+            let visits: Vec<_> = ctrl.visits.iter().map(|visit| &visit.problem).collect();
+            format!("{:?} {:?} {error:?} {visits:?}", ctrl.host_link(), ctrl.code_failure)
+        });
         panic!("timed out: {what}: {link}");
     }
 
@@ -108,6 +111,15 @@ impl App {
         // The order of a directory is not defined.
         files.sort();
         files
+    }
+
+    /// Clicks the button of the question that is shown.
+    fn take_over(&mut self) {
+        self.act(|ctrl, cx| {
+            let question = ctrl.guest_question().or_else(|| ctrl.session_panel());
+            let Some(Panel::TakeOver { request, .. }) = question else { panic!("{question:?}") };
+            ctrl.take_over(request, cx);
+        });
     }
 
     fn panel(&mut self) -> Panel {
@@ -317,7 +329,7 @@ fn a_long_term_code_saves_the_host_and_a_restarted_app_needs_no_code() {
     // Another desktop is open, so this one waits.
     app.enter(host.way(), &code(&host, Purpose::LongTerm));
     app.act(|ctrl, _| {
-        assert_eq!(ctrl.pairing_status, Some(Ok(tr::connected_and_saved().into())));
+        assert_eq!(ctrl.pairing_status, Some(Ok(tr::paired_open_desktop("Office"))));
         assert_eq!(ctrl.session_host().unwrap().host_name, "Other");
         assert_eq!(ctrl.pairing_store.load().hosts.len(), 2);
         assert!(ctrl.codes.pending.list().is_empty() && ctrl.unfinished().is_empty());
@@ -361,7 +373,7 @@ fn only_a_click_takes_the_desktop_from_a_visitor() {
     });
     app.act(view);
     app.until("the question", |ctrl| ctrl.guest_question().is_some());
-    app.act(|ctrl, cx| ctrl.take_over(cx));
+    app.take_over();
     app.connected();
     app.act(|ctrl, _| {
         assert!(ctrl.guest_question().is_none() && !ctrl.take_over);
@@ -388,8 +400,200 @@ fn only_a_click_takes_the_desktop_from_a_visitor() {
         assert!(ctrl.lifecycle.reconnect_delay(true, false).is_none(), "nothing without a click");
         assert!(!ctrl.took_over && ctrl.session_toast.is_none());
     });
-    app.act(|ctrl, cx| ctrl.take_over(cx));
+    app.take_over();
     app.connected();
+}
+
+#[test]
+fn a_late_question_never_reaches_another_host() {
+    let (office, home) = (host("Office"), host("Home"));
+    let mut app = App::new();
+    for host in [&home, &office] {
+        app.enter(host.way(), &code(host, Purpose::LongTerm));
+        app.connected();
+        app.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
+    }
+    let id = |app: &mut App, name: &str| {
+        let hosts = app.act(|ctrl, _| ctrl.store_data.hosts.clone());
+        hosts.into_iter().find(|host| host.host_name == name).unwrap().host_id
+    };
+    let (at_office, at_home) = (id(&mut app, "Office"), id(&mut app, "Home"));
+    let (guest, record) = visitor(&office);
+    let rt = shared_runtime();
+    rt.block_on(office.free());
+    let seen = rt.block_on(guest.open(&record, Opening::default()));
+    assert_eq!(seen, Seen::Connected("Office".into()));
+    let open = |ctrl: &mut AppController, cx: &mut Context<_>| {
+        ctrl.open_or_focus_session_window(ControlState::Controlling, cx);
+    };
+
+    // The user looks at the other Host before the answer arrives.
+    app.act(|ctrl, cx| {
+        open(ctrl, cx);
+        ctrl.select_host(at_home.clone());
+    });
+    app.until("the refusal", |ctrl| !ctrl.awaiting_desktop && !ctrl.is_session_open());
+    app.act(|ctrl, _| {
+        assert!(ctrl.guest.is_none() && ctrl.guest_question().is_none());
+        assert_eq!(ctrl.last_connect_error.as_ref().unwrap().0, at_office);
+        ctrl.select_host(at_office.clone());
+    });
+
+    // The question names its Host and ends when another one is selected.
+    app.act(open);
+    app.until("the question", |ctrl| ctrl.guest_question().is_some());
+    let old = app.act(|ctrl, _| {
+        let Some(Panel::TakeOver { host, request, .. }) = ctrl.guest_question() else { panic!() };
+        assert_eq!(host, "Office");
+        ctrl.select_host(at_home.clone());
+        assert!(ctrl.guest_question().is_none());
+        request
+    });
+    let ignored = |ctrl: &mut AppController, cx: &mut Context<_>| {
+        ctrl.take_over(old, cx);
+        assert!(!ctrl.awaiting_desktop && !ctrl.host_link().is_connecting());
+    };
+    app.act(ignored);
+    app.act(|ctrl, cx| {
+        ctrl.select_host(at_office.clone());
+        assert!(ctrl.guest_question().is_none());
+        open(ctrl, cx);
+    });
+    app.until("the question", |ctrl| ctrl.guest_question().is_some());
+    // A click on the earlier card does not answer the present question.
+    app.act(ignored);
+    assert!(app.act(|ctrl, _| ctrl.guest_question().is_some()));
+    assert_eq!(guests(&office), 1);
+    app.take_over();
+    app.connected();
+    assert_eq!(app.act(|ctrl, _| ctrl.session_host_id().map(str::to_owned)), Some(at_office));
+    assert_eq!(rt.block_on(guest.next()), Seen::Refused(Refusal::TakenOver));
+}
+
+#[test]
+fn an_expired_visit_is_released_while_its_window_stays_open() {
+    let (host, mut app) = (host("Office"), App::new());
+    let rt = shared_runtime();
+    let (paired, owner, _files) = rt.block_on(async {
+        let code = host.code(Purpose::LongTerm).await;
+        crate::transport::code::tests::pair(host.way(), &code).await
+    });
+    app.enter(host.way(), &code(&host, Purpose::Temporary));
+    app.connected();
+    let take = Opening { take_over: true, ..Default::default() };
+    assert_eq!(rt.block_on(owner.open(&paired, take)), Seen::Connected("Office".into()));
+    app.until("the takeover", |ctrl| ctrl.session_panel().is_some());
+    let held = app.act(|ctrl, _| {
+        let id = ctrl.visits[0].record.host_id.clone();
+        let held = Arc::downgrade(ctrl.visits[0].transport.as_ref().unwrap());
+        ctrl.expire_visits();
+        assert!(held.upgrade().is_some());
+        ctrl.age_visit(&id, LIFE);
+        ctrl.expire_visits();
+        held
+    });
+    app.until("nothing holds the key and the endpoint", |_| held.upgrade().is_none());
+    app.act(|ctrl, _| assert!(ctrl.session_window.is_some()));
+    assert!(matches!(app.panel(), Panel::Visit { over: true, .. }));
+}
+
+#[test]
+fn a_visit_that_reconnects_by_itself_stops_when_the_desktop_is_in_use() {
+    let (host, mut app) = (host("Office"), App::new());
+    let rt = shared_runtime();
+    let (paired, owner, _files) = rt.block_on(async {
+        let code = host.code(Purpose::LongTerm).await;
+        crate::transport::code::tests::pair(host.way(), &code).await
+    });
+    app.enter(host.way(), &code(&host, Purpose::Temporary));
+    app.connected();
+    app.act(|ctrl, _| {
+        ctrl.auto_reconnect = true;
+        ctrl.disconnect_host();
+        ctrl.manual_disconnect = false;
+    });
+    rt.block_on(host.free());
+    assert_eq!(rt.block_on(owner.open(&paired, Opening::default())), Seen::Connected("Office".into()));
+    app.act(|ctrl, _| ctrl.retry_desktop(false));
+    app.until("the refusal", |ctrl| ctrl.session_panel().is_some());
+    app.act(|ctrl, _| assert!(ctrl.lifecycle.reconnect_delay(true, false).is_none()));
+    let panel = app.panel();
+    let Panel::Visit { over: false, problem: None, .. } = &panel else { panic!("{panel:?}") };
+    // The button works as long as there is time.
+    owner.client.disconnect();
+    rt.block_on(host.free());
+    app.act(|ctrl, cx| {
+        let id = ctrl.visits[0].record.host_id.clone();
+        ctrl.reconnect_visit(&id, cx);
+    });
+    app.connected();
+}
+
+#[test]
+fn a_host_that_does_not_share_keeps_the_visit() {
+    let (host, mut app) = (host("Office"), App::new());
+    app.enter(host.way(), &code(&host, Purpose::Temporary));
+    app.connected();
+    app.act(|ctrl, _| {
+        let id = ctrl.visits[0].record.host_id.clone();
+        ctrl.disconnect_host();
+        ctrl.manual_disconnect = false;
+        ctrl.retry_desktop(true);
+        let session = (0..).find(|id| ctrl.host_client.is_current_session(*id)).unwrap();
+        ctrl.refused(session, Refusal::NotShared("turn on sharing".into()));
+        assert!(!ctrl.explain_end(&mut "closed".into()));
+        assert!(ctrl.own_transport(&id).is_ok_and(|transport| transport.is_some()));
+        let Some(Panel::Visit { problem, over: false, .. }) = ctrl.visit_panel(&id) else { panic!() };
+        assert_eq!(problem.as_deref(), Some("turn on sharing"));
+    });
+}
+
+#[test]
+fn a_relay_that_any_connection_found_is_saved() {
+    let (host, mut app) = (host("Office"), App::new());
+    app.enter(host.way(), &code(&host, Purpose::LongTerm));
+    app.connected();
+    let relays = |ctrl: &AppController, host: &PairedHostRecord| {
+        assert_eq!(ctrl.store_data.hosts.len(), 1);
+        let ticket = host.address.strip_prefix(deskpane_iroh::PREFIX).unwrap();
+        deskpane_iroh::parse_ticket(ticket).unwrap().relay_urls().cloned().collect::<Vec<_>>()
+    };
+    let relay: deskpane_iroh::RelayUrl = "https://relay.example.org".parse().unwrap();
+    app.act(|ctrl, _| {
+        assert!(relays(ctrl, &ctrl.store_data.hosts[0]).is_empty());
+        let id = ctrl.store_data.hosts[0].cert_fingerprint.parse().unwrap();
+        // Another program holds the file at first.
+        let held = ctrl.pairing_store.lock().unwrap();
+        ctrl.codes.directory.answered(id, relay.clone());
+        held
+    });
+    app.until("the saved relay", |ctrl| {
+        let saved = ctrl.pairing_store.load().hosts;
+        relays(ctrl, &saved[0]) == [relay.clone()]
+            && relays(ctrl, &ctrl.store_data.hosts[0]) == [relay.clone()]
+    });
+}
+
+#[test]
+fn a_newer_pairing_hides_only_earlier_long_term_attempts() {
+    let (host, mut app) = (host("Office"), App::new());
+    let (_, record) = visitor(&host);
+    let lost = |attempt| crate::model::pending::Pending::new([attempt; 16], record.address.clone());
+    app.act(|ctrl, cx| {
+        ctrl.codes.pending.add(lost(1)).unwrap();
+        ctrl.refresh_unfinished(cx);
+    });
+    app.until("the earlier attempt", |ctrl| ctrl.unfinished().len() == 1);
+    app.enter(host.way(), &code(&host, Purpose::LongTerm));
+    app.until("it is not offered", |ctrl| ctrl.unfinished().is_empty());
+    // It ends by itself, and a later one is offered again.
+    app.act(|ctrl, cx| {
+        assert_eq!(ctrl.codes.pending.list().len(), 1);
+        ctrl.codes.pending.add(lost(2)).unwrap();
+        ctrl.refresh_unfinished(cx);
+    });
+    app.until("the later attempt", |ctrl| ctrl.unfinished().len() == 1);
+    app.act(|ctrl, _| assert_eq!(ctrl.unfinished()[0].attempt, [2; 16]));
 }
 
 #[test]
@@ -483,27 +687,9 @@ impl Cable {
     fn set(&self, cut: bool) {
         self.cut.store(cut, Ordering::SeqCst);
     }
-
-    /// Cuts now and restores after this time, whatever the test does meanwhile.
-    /// Returns how long it was cut.
-    fn lose(&self, time: Duration) -> std::thread::JoinHandle<Duration> {
-        let (start, cut) = (Instant::now(), self.cut.clone());
-        self.set(true);
-        std::thread::spawn(move || {
-            std::thread::sleep(time);
-            cut.store(false, Ordering::SeqCst);
-            start.elapsed()
-        })
-    }
 }
 
 impl App {
-    /// Lets the controller run while the network is away.
-    fn wait(&mut self, time: Duration) {
-        let start = Instant::now();
-        self.until("the time", |_| start.elapsed() >= time);
-    }
-
     /// Lets the controller run until this work is done.
     fn join<T>(&mut self, what: &str, work: tokio::task::JoinHandle<T>) -> T {
         self.until(what, |_| work.is_finished());
@@ -541,101 +727,105 @@ impl Loss {
         Self { host, app, cable, id, guest: Arc::new(guest), record }
     }
 
-    /// The visitor asks for the desktop after this time.
-    fn visitor_after(&self, delay: Duration, wait_for_it: bool) -> tokio::task::JoinHandle<Seen> {
+    /// The visitor asks for the desktop, also while the app has no network.
+    fn visitor_asks(&mut self) -> Seen {
         let (guest, record) = (self.guest.clone(), self.record.clone());
-        shared_runtime().spawn(async move {
-            tokio::time::sleep(delay).await;
-            loop {
-                let seen = guest.open(&record, Opening::default()).await;
-                if !wait_for_it || seen != Seen::Refused(Refusal::InUse) {
-                    return seen;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
+        let asking = shared_runtime()
+            .spawn(async move { guest.open(&record, Opening::default()).await });
+        self.app.join("the visitor", asking)
     }
 
     fn owner(&self) -> Option<String> {
-        shared_runtime()
-            .block_on(async { self.host.rt.active_session_client_id.lock().await.clone() })
+        owner(&self.host.rt)
     }
 
-    /// The end of an outage that had to last this long.
-    fn restored(&mut self, outage: std::thread::JoinHandle<Duration>, time: Duration) {
-        self.app.until("the network", |_| outage.is_finished());
-        let lasted = outage.join().unwrap();
-        assert!(lasted >= time && lasted < time + Duration::from_secs(1), "{lasted:?}");
+    /// The Host notices the loss and gives the desktop free.
+    fn freed(&mut self) {
+        let rt = self.host.rt.clone();
+        self.app.until("the free desktop", |_| owner(&rt).is_none());
     }
 
-    /// After a short loss the first resend can come later than the limit of
-    /// the heartbeat. The app then connects once more, so it has to last.
+    /// The app notices the loss too and dials without an answer.
+    fn dialling(&mut self) {
+        self.app.until("a new dial", |ctrl| matches!(ctrl.host_link(), HostLink::Connecting));
+    }
+
+    fn restore(&mut self) {
+        // Nothing measured before counts as an answer after the loss.
+        self.app.act(|ctrl, _| {
+            if let HostLink::Connected { quality, .. } = &mut ctrl.lifecycle.host_link {
+                *quality = Default::default();
+            }
+        });
+        self.cable.set(false);
+    }
+
+    /// The app has the desktop, and the Host answered its heartbeat. After a
+    /// loss, a link that only looks connected gets no such answer.
     fn returned(&mut self) {
-        let mut since = None;
         let (rt, id) = (self.host.rt.clone(), self.id.clone());
-        self.app.until("the desktop for 3 seconds", |ctrl| {
-            let there = ctrl.is_host_connected_for(&id)
-                && shared_runtime()
-                    .block_on(async { rt.active_session_client_id.lock().await.is_some() });
-            since = there.then(|| since.unwrap_or_else(Instant::now));
-            since.is_some_and(|since| since.elapsed() >= Duration::from_secs(3))
+        self.app.until("an answer in the desktop", |ctrl| {
+            let answered = matches!(ctrl.host_link(),
+                HostLink::Connected { quality, .. } if quality.rtt_ms.is_some());
+            answered && ctrl.is_host_connected_for(&id) && owner(&rt).is_some()
         });
     }
 }
 
-#[test]
-fn a_paired_app_returns_after_3_seconds_without_network() {
-    let mut test = Loss::new();
-    let time = Duration::from_secs(3);
-    // The Host notices nothing, so the visitor does not get the desktop.
-    let outage = test.cable.lose(time);
-    let asking = test.visitor_after(Duration::from_secs(1), false);
-    test.restored(outage, time);
-    assert_eq!(test.app.join("the visitor", asking), Seen::Refused(Refusal::InUse));
-    test.returned();
-    test.app.act(|ctrl, _| assert!(!ctrl.took_over));
+fn owner(rt: &deskpane_host::session::HostRuntime) -> Option<String> {
+    shared_runtime().block_on(async { rt.active_session_client_id.lock().await.clone() })
+}
 
-    // A visitor who takes longer than the outage does not make it longer.
-    let outage = test.cable.lose(time);
-    let late = test.visitor_after(time * 3, false);
-    test.restored(outage, time);
-    assert!(!late.is_finished());
-    late.abort();
+#[test]
+fn a_paired_app_keeps_its_desktop_when_the_host_notices_no_loss() {
+    let mut test = Loss::new();
+    test.cable.set(true);
+    assert_eq!(test.visitor_asks(), Seen::Refused(Refusal::InUse));
+    test.restore();
     test.returned();
     test.app.act(|ctrl, _| assert!(!ctrl.took_over));
 }
 
-/// Longer than the 6 seconds after which the Host frees the desktop.
-fn lose_network(seconds: u64) {
+/// The Host gives the desktop free during the loss. The app notices the loss
+/// too, or only hears of it afterwards.
+fn lose_desktop(app_notices: bool) {
     let mut test = Loss::new();
-    let time = Duration::from_secs(seconds);
-    let outage = test.cable.lose(time);
-    if seconds > 12 {
-        test.app.until("the end of the link", |ctrl| !ctrl.host_link().is_connected());
-        assert!(!outage.is_finished());
-    }
-    test.restored(outage, time);
+    let lose = |test: &mut Loss| {
+        test.cable.set(true);
+        test.freed();
+        if app_notices {
+            test.dialling();
+        }
+    };
+    let app = test.owner();
+    lose(&mut test);
+    test.restore();
     test.returned();
+    assert_eq!(test.owner(), app);
     test.app.act(|ctrl, _| assert!(!ctrl.took_over));
 
-    let app = test.owner();
-    let outage = test.cable.lose(time);
-    let asking = test.visitor_after(Duration::from_secs(5), true);
-    test.restored(outage, time);
-    assert_eq!(test.app.join("the visitor", asking), Seen::Connected("Office".into()));
+    lose(&mut test);
+    assert_eq!(test.visitor_asks(), Seen::Connected("Office".into()));
     let visitor = test.owner();
     assert!(visitor.is_some() && visitor != app);
-    test.app.until("the question", |ctrl| {
+    test.restore();
+    let question = |ctrl: &AppController| {
         matches!(ctrl.session_panel(), Some(Panel::TakeOver { .. }))
+            && matches!(ctrl.host_link(), HostLink::Error(_))
+    };
+    test.app.until("the question", question);
+    // It stays with the visitor until somebody clicks, however long it takes.
+    test.app.act(|ctrl, _| {
+        assert!(ctrl.lifecycle.reconnect_delay(true, false).is_none());
+        ctrl.last_disconnect_at = Some(Instant::now() - Duration::from_secs(60));
     });
-    // It stays with the visitor until somebody clicks.
-    test.app.wait(Duration::from_secs(5));
+    for _ in 0..60 {
+        test.app.app.executor().advance_clock(Duration::from_secs(1));
+        test.app.app.run_until_parked();
+        test.app.act(|ctrl, _| assert!(question(ctrl) && !ctrl.took_over));
+    }
     assert_eq!(test.owner(), visitor);
-    test.app.act(|ctrl, cx| {
-        assert!(matches!(ctrl.session_panel(), Some(Panel::TakeOver { .. })));
-        assert!(!ctrl.took_over);
-        ctrl.take_over(cx);
-    });
+    test.app.take_over();
     let guest = test.guest.clone();
     let ended = shared_runtime().spawn(async move { guest.next().await });
     let ended = test.app.join("the end of the visit", ended);
@@ -646,13 +836,13 @@ fn lose_network(seconds: u64) {
 }
 
 #[test]
-fn a_paired_app_returns_after_8_seconds_without_network() {
-    lose_network(8);
+fn a_paired_app_returns_after_the_host_gave_its_desktop_free() {
+    lose_desktop(false);
 }
 
 #[test]
-fn a_paired_app_returns_after_20_seconds_without_network() {
-    lose_network(20);
+fn a_paired_app_returns_after_it_dialled_without_network() {
+    lose_desktop(true);
 }
 
 #[test]

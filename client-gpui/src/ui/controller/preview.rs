@@ -91,6 +91,13 @@ impl AppController {
     pub(in crate::ui) fn release_main_window(&mut self, handle: gpui_kit::AnyWindowHandle) {
         if self.main_window == Some(handle) {
             self.main_window = None;
+            // The dialog went with the window. As after "Cancel", a late answer
+            // must not open a desktop while only the tray is left.
+            self.cancel_pairing();
+            self.pairing_status = None;
+            if !self.is_session_open() {
+                self.guest = None;
+            }
         }
     }
 

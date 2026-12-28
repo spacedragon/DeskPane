@@ -14,7 +14,8 @@ pub(super) type Action<V> = fn(&mut V, &mut Context<V>);
 
 pub(super) struct Actions<V> {
     pub cancel: Action<V>,
-    pub take_over: Action<V>,
+    /// With the connection that the question is about.
+    pub take_over: fn(&mut V, u64, &mut Context<V>),
     pub end: Action<V>,
     pub reconnect: Action<V>,
 }
@@ -37,13 +38,22 @@ fn line(text: impl Into<SharedString>) -> Div {
 
 pub(super) fn card<V: 'static>(panel: &Panel, actions: Actions<V>, cx: &Context<V>) -> Stateful<Div> {
     let (title, text, problem) = match panel {
-        Panel::TakeOver { name } => (tr::guest_has_desktop(name), tr::take_over_effect().into(), None),
+        Panel::TakeOver { host, name, .. } => {
+            (tr::guest_has_desktop(name, host), tr::take_over_effect().into(), None)
+        }
         Panel::Visit { title, text, problem, .. } => (title.clone(), text.clone(), problem.clone()),
     };
     let buttons = match panel {
-        Panel::TakeOver { .. } => vec![
+        Panel::TakeOver { request, .. } => vec![
             button("leave-guest", tr::cancel(), actions.cancel, cx).outline(),
-            button("take-over", tr::take_over(), actions.take_over, cx).primary(),
+            Button::new("take-over")
+                .label(tr::take_over())
+                .small()
+                .primary()
+                .on_click(cx.listener({
+                    let (take_over, request) = (actions.take_over, *request);
+                    move |view, _, _, cx| take_over(view, request, cx)
+                })),
         ],
         Panel::Visit { over: true, .. } => {
             vec![button("close-visit", tr::close(), actions.end, cx).outline()]

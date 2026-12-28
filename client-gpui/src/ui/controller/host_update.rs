@@ -199,6 +199,41 @@ impl AppController {
         }
     }
 
+    /// A desktop, terminal or file transfer has reached a Host over a relay
+    /// that its pairing did not contain.
+    pub(super) fn spawn_learned_routes(
+        learned: async_channel::Receiver<(deskpane_iroh::EndpointId, deskpane_iroh::RelayUrl)>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Ok((id, relay)) = learned.recv().await {
+                // Another DeskPane may be writing the file at this moment.
+                for _ in 0..5 {
+                    match this.update(cx, |ctrl, _| ctrl.save_relay(id, relay.clone())) {
+                        Ok(true) => break,
+                        Ok(false) => cx.background_executor().timer(Duration::from_secs(1)).await,
+                        Err(_) => return,
+                    }
+                }
+            }
+        })
+    }
+
+    /// False if it should be tried again.
+    fn save_relay(&mut self, id: deskpane_iroh::EndpointId, relay: deskpane_iroh::RelayUrl) -> bool {
+        let id = deskpane_iroh::device_id(id);
+        let host = self.store_data.hosts.iter_mut().find(|host| host.host_id == id);
+        let Some(host) = host else { return true };
+        let Some(route) = RouteRefresh::over_relay(host, relay) else { return true };
+        match route.apply(&self.pairing_store, host) {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(kind = ?err.kind(), "Could not save the relay of a Host");
+                false
+            }
+        }
+    }
+
     pub(super) fn report_host_update(&mut self, status: Status) {
         self.host_update.report(status);
         if matches!(self.host_update.result, Some(ResultState::Verified)) {

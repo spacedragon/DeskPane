@@ -501,11 +501,21 @@ fn try_lock(file: &Path, extension: &str) -> Attempt {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has waited for a lock.
+    static WAITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn lock(file: &Path, extension: &str) -> Attempt {
     let began = Instant::now();
     loop {
         match try_lock(file, extension) {
-            Attempt::Busy if began.elapsed() < LOCK_LIMIT => std::thread::sleep(Duration::from_millis(1)),
+            Attempt::Busy if began.elapsed() < LOCK_LIMIT => {
+                #[cfg(test)]
+                WAITS.set(WAITS.get() + 1);
+                std::thread::sleep(Duration::from_millis(1));
+            }
             result => return result,
         }
     }
@@ -972,12 +982,12 @@ mod tests {
             look(&mut b, true, "b", true);
         }
         b.on_input();
-        let start = Instant::now();
+        let waits = WAITS.get();
         for _ in 0..100 {
             assert_eq!(look(&mut b, true, "b", true), "theirs");
         }
-        let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_millis(10), "100 checks took {elapsed:?}");
+        // Not a matter of time: a busy computer is slow without any lock.
+        assert_eq!(WAITS.get(), waits);
         drop(busy);
         let start = Instant::now();
         while !can_send(&b) {

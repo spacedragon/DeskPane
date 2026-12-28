@@ -3,6 +3,7 @@
 //! Host, decides who answers there.
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -10,6 +11,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use deskpane_code::Number;
 use deskpane_iroh::{EndpointAddr, EndpointId, RelayUrl, iroh::Signature};
 use parking_lot::Mutex;
+use tokio::sync::watch;
 
 const PUBLIC: &str = "https://id.deskpane.app";
 /// Another address for a test or a private directory, or `off`.
@@ -41,7 +43,13 @@ struct State {
     /// Nothing is asked before this moment.
     wait: Option<Instant>,
     failures: u32,
-    asked: HashMap<EndpointId, Instant>,
+    /// What the directory said about a paired Host, and when.
+    asked: HashMap<EndpointId, (Option<RelayUrl>, Instant)>,
+    /// Questions on their way. Every connection to the Host gets the answer.
+    asking: HashMap<EndpointId, watch::Receiver<Option<Option<RelayUrl>>>>,
+    /// Relays over which a paired Host itself has answered since the start.
+    routes: HashMap<EndpointId, RelayUrl>,
+    learned: Option<async_channel::Sender<(EndpointId, RelayUrl)>>,
     /// The last number that was found. A wrong code does not ask again.
     found: Option<(String, EndpointAddr, Instant)>,
 }
@@ -92,22 +100,67 @@ impl Directory {
         self.state.lock().found = None;
     }
 
-    /// The present relay of a paired Host, for a connection that the user
-    /// wants and that failed. Never call it to check who is reachable.
-    pub async fn paired(&self, id: EndpointId) -> Option<RelayUrl> {
-        {
+    /// The relay that the directory names for a paired Host, for a connection
+    /// that the user wants and that failed. Never call it to check who is
+    /// reachable. All connections to one Host share the question and its answer.
+    pub async fn paired(self: &Arc<Self>, id: EndpointId) -> Option<RelayUrl> {
+        let mut answer = {
             let mut state = self.state.lock();
             let now = Instant::now();
-            state.asked.retain(|_, at| now.duration_since(*at) < PER_HOST);
-            if self.base.is_none() || state.asked.contains_key(&id) || waiting(&state, now) {
-                return None;
+            state.asked.retain(|_, (_, at)| now.duration_since(*at) < PER_HOST);
+            if let Some((relay, _)) = state.asked.get(&id) {
+                return relay.clone();
             }
-            state.asked.insert(id, now);
+            if let Some(answer) = state.asking.get(&id) {
+                answer.clone()
+            } else if self.base.is_none() || waiting(&state, now) {
+                return None;
+            } else {
+                let (tx, rx) = watch::channel(None);
+                state.asking.insert(id, rx.clone());
+                let this = self.clone();
+                // Whoever asked first may give up before the answer arrives.
+                tokio::spawn(async move {
+                    let result = this.ask(&format!("keys/{id}"), Some(id)).await;
+                    let relay = match &result {
+                        Lookup::Found(addr) => addr.relay_urls().next().cloned(),
+                        _ => None,
+                    };
+                    let mut state = this.state.lock();
+                    state.asking.remove(&id);
+                    // Without an answer of the directory, only its pauses count.
+                    if matches!(result, Lookup::Found(_) | Lookup::NotFound) {
+                        state.asked.insert(id, (relay.clone(), Instant::now()));
+                    }
+                    drop(state);
+                    tx.send_replace(Some(relay));
+                });
+                rx
+            }
+        };
+        answer.wait_for(Option::is_some).await.ok()?.clone().flatten()
+    }
+
+    /// The relay over which this paired Host has answered.
+    pub fn route(&self, id: EndpointId) -> Option<RelayUrl> {
+        self.state.lock().routes.get(&id).cloned()
+    }
+
+    /// Only the Host itself can confirm a route, by answering with its key.
+    pub(crate) fn answered(&self, id: EndpointId, relay: RelayUrl) {
+        let mut state = self.state.lock();
+        if state.routes.insert(id, relay.clone()).as_ref() != Some(&relay)
+            && let Some(learned) = &state.learned
+        {
+            let _ = learned.try_send((id, relay));
         }
-        match self.ask(&format!("keys/{id}"), Some(id)).await {
-            Lookup::Found(addr) => addr.relay_urls().next().cloned(),
-            _ => None,
-        }
+    }
+
+    /// Every newly confirmed route, from any kind of connection, to be saved.
+    pub fn learned(&self) -> async_channel::Receiver<(EndpointId, RelayUrl)> {
+        let (tx, rx) = async_channel::unbounded();
+        self.state.lock().learned = Some(tx);
+        rx
     }
 
     async fn ask(&self, path: &str, expected: Option<EndpointId>) -> Lookup {
@@ -264,7 +317,7 @@ fn verify(record: &str) -> Option<EndpointAddr> {
 pub(crate) mod tests {
     use super::*;
     use deskpane_iroh::SecretKey;
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     pub(crate) fn record(key: &SecretKey, operation: u8, relay: &str) -> String {
@@ -477,7 +530,7 @@ pub(crate) mod tests {
         let key = SecretKey::generate();
         let body = format!(r#"{{"record":"{}"}}"#, record(&key, 1, "https://relay.example.org/"));
         let (url, count) = serve(http(200, "", &body)).await;
-        let directory = Directory::new(&url);
+        let directory = Arc::new(Directory::new(&url));
         let number = Number::parse("482913053").unwrap();
         for _ in 0..3 {
             assert!(matches!(directory.number(&number).await, Lookup::Found(_)));
@@ -493,12 +546,51 @@ pub(crate) mod tests {
         directory.number(&number).await;
         assert_eq!(count.load(Ordering::SeqCst), 3);
 
-        assert_eq!(directory.paired(key.public()).await.unwrap().as_str(), "https://relay.example.org/");
-        assert!(directory.paired(key.public()).await.is_none());
+        // Everyone who asks within five minutes gets the same answer.
+        let relay: RelayUrl = "https://relay.example.org/".parse().unwrap();
+        let (one, two) = tokio::join!(directory.paired(key.public()), directory.paired(key.public()));
+        assert_eq!([one, two, directory.paired(key.public()).await], [Some(relay.clone()), Some(relay.clone()), Some(relay)]);
         assert_eq!(count.load(Ordering::SeqCst), 4);
+        // The answer alone is not a route of the Host.
+        assert!(directory.route(key.public()).is_none());
         // Another Host has its own five minutes, but this answer is not its.
         assert!(directory.paired(SecretKey::generate().public()).await.is_none());
         assert_eq!(count.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_question_for_a_paired_host_outlives_who_asked_and_a_lost_network() {
+        let key = SecretKey::generate();
+        let id = key.public();
+        let body = format!(r#"{{"record":"{}"}}"#, record(&key, 1, "https://relay.example.org/"));
+        let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let directory = Arc::new(Directory::new(&format!("http://{}", socket.local_addr().unwrap())));
+        let ask = |directory: &Arc<Directory>| {
+            let directory = directory.clone();
+            tokio::spawn(async move { directory.paired(id).await })
+        };
+        let lost = ask(&directory);
+        drop(socket.accept().await.unwrap());
+        assert!(lost.await.unwrap().is_none());
+
+        // No answer came, so the next connection may ask again.
+        let first = ask(&directory);
+        let (mut stream, _) = socket.accept().await.unwrap();
+        first.abort();
+        let _ = first.await;
+        let second = ask(&directory);
+        let _ = stream.read(&mut [0; 2048]).await;
+        stream.write_all(http(200, "", &body).as_bytes()).await.unwrap();
+        assert_eq!(second.await.unwrap().unwrap().as_str(), "https://relay.example.org/");
+        assert!(tokio::time::timeout(Duration::from_millis(100), socket.accept()).await.is_err());
+
+        let learned = directory.learned();
+        for relay in ["https://one.example.org", "https://one.example.org", "https://two.example.org"] {
+            directory.answered(id, relay.parse().unwrap());
+        }
+        let urls: Vec<RelayUrl> = std::iter::from_fn(|| learned.try_recv().ok()).map(|(_, url)| url).collect();
+        assert_eq!(urls, ["https://one.example.org", "https://two.example.org"].map(|u| u.parse().unwrap()));
+        assert_eq!(directory.route(id), urls.last().cloned());
     }
 
     #[tokio::test]

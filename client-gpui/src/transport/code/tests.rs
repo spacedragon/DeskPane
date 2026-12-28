@@ -212,8 +212,19 @@ struct Peer {
     finished: Arc<AtomicUsize>,
 }
 
+fn copy(reason: &Reason) -> Reason {
+    match reason {
+        Reason::Refused => Reason::Refused,
+        Reason::Busy => Reason::Busy,
+        Reason::CodeUsed => Reason::CodeUsed,
+        Reason::RetryUnknown => Reason::RetryUnknown,
+    }
+}
+
 enum Reply {
     Accept,
+    /// Before the Host looks at the code.
+    RefuseEarly(Reason),
     Refuse(Reason),
     Silence,
 }
@@ -227,43 +238,45 @@ impl Peer {
             .alpns(vec![alpn.to_vec()]);
         let endpoint = deskpane_iroh::confine(builder, mode, 0).unwrap().bind().await.unwrap();
         let finished = Arc::new(AtomicUsize::new(0));
-        let (host, count) = (endpoint.clone(), finished.clone());
+        let (host, count, reply) = (endpoint.clone(), finished.clone(), Arc::new(reply));
         tokio::spawn(async move {
             while let Some(incoming) = host.accept().await {
-                let Ok(connection) = incoming.await else { continue };
-                let Ok((mut send, mut recv)) = connection.accept_bi().await else { continue };
-                let mut exporter = Bytes([0; 32]);
-                connection.export_keying_material(&mut exporter.0, EXPORTER_LABEL, b"").unwrap();
-                let bound = Bound::new(host.id(), connection.remote_id(), exporter);
-                let Some(start) = read(&mut recv).await else { continue };
-                let asked = Asked::parse(bound, start).unwrap();
-                let code = Code::parse(code).unwrap();
-                let Ok((proof, answer)) = asked.answer(Some((&code, purpose))) else { continue };
-                write(&mut send, &answer).await.unwrap();
-                let Some(finish) = read(&mut recv).await else { continue };
-                count.fetch_add(1, Ordering::SeqCst);
-                proof.verify(finish).unwrap();
-                let message = match &reply {
-                    Reply::Accept => Message::CodeResult {
-                        host_id: "peer".into(),
-                        host_name: "Peer".into(),
-                        token: deskpane_protocol::code::Token("token".into()),
-                    },
-                    Reply::Refuse(reason) => Message::CodeError {
-                        reason: match reason {
-                            Reason::Refused => Reason::Refused,
-                            Reason::Busy => Reason::Busy,
-                            Reason::CodeUsed => Reason::CodeUsed,
-                            Reason::RetryUnknown => Reason::RetryUnknown,
-                        },
-                    },
-                    Reply::Silence => {
-                        connection.close(0u32.into(), b"");
-                        continue;
+                let (host, count, reply) = (host.clone(), count.clone(), reply.clone());
+                tokio::spawn(async move {
+                    let Ok(connection) = incoming.await else { return };
+                    let Ok((mut send, mut recv)) = connection.accept_bi().await else { return };
+                    let mut exporter = Bytes([0; 32]);
+                    connection.export_keying_material(&mut exporter.0, EXPORTER_LABEL, b"").unwrap();
+                    let bound = Bound::new(host.id(), connection.remote_id(), exporter);
+                    let Some(start) = read(&mut recv).await else { return };
+                    if let Reply::RefuseEarly(reason) = &*reply {
+                        write(&mut send, &Message::CodeError { reason: copy(reason) }).await.unwrap();
+                        connection.closed().await;
+                        return;
                     }
-                };
-                write(&mut send, &message).await.unwrap();
-                connection.closed().await;
+                    let asked = Asked::parse(bound, start).unwrap();
+                    let code = Code::parse(code).unwrap();
+                    let Ok((proof, answer)) = asked.answer(Some((&code, purpose))) else { return };
+                    write(&mut send, &answer).await.unwrap();
+                    let Some(finish) = read(&mut recv).await else { return };
+                    count.fetch_add(1, Ordering::SeqCst);
+                    proof.verify(finish).unwrap();
+                    let message = match &*reply {
+                        Reply::Accept => Message::CodeResult {
+                            host_id: "peer".into(),
+                            host_name: "Peer".into(),
+                            token: deskpane_protocol::code::Token("token".into()),
+                        },
+                        Reply::Refuse(reason) => Message::CodeError { reason: copy(reason) },
+                        Reply::RefuseEarly(_) => unreachable!(),
+                        Reply::Silence => {
+                            connection.close(0u32.into(), b"");
+                            return;
+                        }
+                    };
+                    write(&mut send, &message).await.unwrap();
+                    connection.closed().await;
+                });
             }
         });
         Self { endpoint, key, finished }
@@ -444,7 +457,7 @@ async fn a_refusal_after_the_proof_deletes_the_entry_and_a_lost_answer_keeps_it(
     let host = |reply| Peer::start(ALPN, None, "K7Q-2MX", Purpose::LongTerm, reply);
     let refusing = host(Reply::Refuse(Reason::Refused)).await;
     let refused = app.enter(refusing.nearby(), "K7Q2MX").await;
-    assert!(matches!(refused, Err(Failure::WrongCode)), "{refused:?}");
+    assert!(matches!(refused, Err(Failure::NotCompleted)), "{refused:?}");
     assert_eq!((refusing.finished(), app.codes.pending.list().len()), (1, 0));
 
     let silent = host(Reply::Silence).await;
@@ -494,11 +507,87 @@ async fn a_host_in_the_lan_is_reached_only_over_ipv4() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_busy_host_does_not_call_the_code_wrong() {
+async fn only_a_failed_proof_calls_the_code_wrong() {
     let app = App::new();
-    let host = Peer::start(ALPN, None, "K7Q-2MX", Purpose::LongTerm, Reply::Refuse(Reason::Busy)).await;
-    let result = app.enter(host.nearby(), "K7Q2MX").await;
+    // Before KE2 the Host has not looked at the code. After the proof, it
+    // knows that the code is right.
+    for (reply, code, expected, finished) in [
+        (Reply::RefuseEarly(Reason::Refused), "K7Q2MX", "NotAdmitted", 0),
+        (Reply::RefuseEarly(Reason::Busy), "K7Q2MX", "Busy", 0),
+        (Reply::Accept, "K7Q2MY", "WrongCode", 0),
+        (Reply::Refuse(Reason::Busy), "K7Q2MX", "Full", 1),
+        (Reply::Refuse(Reason::Refused), "K7Q2MX", "NotCompleted", 1),
+        (Reply::Refuse(Reason::CodeUsed), "K7Q2MX", "CodeUsed", 1),
+    ] {
+        let host = Peer::start(ALPN, None, "K7Q-2MX", Purpose::LongTerm, reply).await;
+        let failure = app.enter(host.nearby(), code).await.unwrap_err();
+        assert_eq!((format!("{failure:?}").as_str(), host.finished()), (expected, finished));
+        assert_eq!(app.codes.pending.list(), []);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_number_is_looked_up_again_after_the_host_did_not_admit_it() {
+    let (_relay, url) = relay().await;
+    let reply = Reply::RefuseEarly(Reason::Refused);
+    let host = Peer::start(ALPN, Some(url.clone()), "K7Q2MX", Purpose::LongTerm, reply).await;
+    host.endpoint.online().await;
+    let named = url.to_string().replacen("http:", "https:", 1);
+    let body = format!(r#"{{"record":"{}"}}"#, record(&host.key, 1, &named));
+    let (base, asked) = serve(http(200, "", &body)).await;
+    let mut app = App::new();
+    app.codes.directory = Arc::new(Directory::new(&base));
+    for count in [1, 2] {
+        let way = Way::Number(Number::parse("482 913 053").unwrap());
+        let refused = app.enter(way, "K7Q2MX").await;
+        assert!(matches!(refused, Err(Failure::NotAdmitted)), "{refused:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), count);
+    }
+}
+
+/// Answers the question for the key of a Host once, as a Host with TLS does.
+async fn location(ip: &str, answer: String) -> (u16, tokio::task::JoinHandle<()>) {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = HostStore::new(dir.path()).unwrap().load_or_generate_tls("Host").unwrap();
+    let acceptor = deskpane_host::server::build_tls_acceptor(&identity).unwrap();
+    let socket = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let mut stream = acceptor.accept(socket.accept().await.unwrap().0).await.unwrap();
+        let mut frame = vec![0; stream.read_u32().await.unwrap() as usize];
+        stream.read_exact(&mut frame).await.unwrap();
+        stream.write_u32(answer.len() as u32).await.unwrap();
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    });
+    (port, task)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_udp_port_is_named_and_not_explained() {
+    // Taken, but nobody answers there.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = silent.local_addr().unwrap().port();
+    let key = SecretKey::generate().public();
+    let answer = format!(r#"{{"version":1,"type":"location","payload":{{"key":"{key}","port":{udp}}}}}"#);
+    let (port, _task) = location("127.0.0.1", answer).await;
+    let way = Way::Address { host: "127.0.0.1".into(), port };
+    let result = App::new().enter(way, "K7Q2MX").await;
+    assert!(matches!(result, Err(Failure::UdpSilent(port)) if port == udp), "{result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_outside_the_lan_needs_a_pass() {
+    // The test counts only 127.0.0.1 as the LAN.
+    let host = Peer::start(ALPN, None, "K7Q-2MX", Purpose::LongTerm, Reply::Accept).await;
+    let key = host.endpoint.id();
+    let port = host.endpoint.bound_sockets()[0].port();
+    let answer = format!(r#"{{"version":1,"type":"location","payload":{{"key":"{key}","port":{port}}}}}"#);
+    let (port, _task) = location("::1", answer).await;
+    let way = Way::Address { host: "::1".into(), port };
+    let result = App::new().enter(way, "K7Q2MX").await;
     assert!(matches!(result, Err(Failure::Busy)), "{result:?}");
+    assert_eq!(host.finished(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -559,13 +648,122 @@ async fn old_hosts_are_recognized_without_sending_them_the_code() {
 async fn an_address_without_quic_or_without_a_host_is_told_apart() {
     let app = App::new();
     let host = Host::without_quic("Office").await;
-    assert!(matches!(app.enter(host.way(), "K7Q2MX").await, Err(Failure::OnlyTcp)));
+    assert!(matches!(app.enter(host.way(), "K7Q2MX").await, Err(Failure::NoEndpoint)));
     // Access is off, so the Host closes without an answer.
     host.rt.set_control_enabled(false).await.unwrap();
     assert!(matches!(app.enter(host.way(), "K7Q2MX").await, Err(Failure::NoAnswer)));
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let way = Way::Address { host: "127.0.0.1".into(), port: free };
     assert!(matches!(app.enter(way, "K7Q2MX").await, Err(Failure::AddressUnreachable)));
+}
+
+/// A Host that answers every Hello for its desktop in the same way: with this
+/// message, or by giving the desktop to a paired device in the middle. It also
+/// tells what the Hello said.
+async fn desktop(
+    answer: Option<&'static str>,
+) -> (Endpoint, PairedHostRecord, async_channel::Receiver<serde_json::Value>) {
+    use deskpane_protocol::framing::write_message;
+    use deskpane_protocol::{ErrorCode, ErrorMessage, MessageBody, WireMessage};
+    let builder = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .alpns(vec![deskpane_iroh::ALPN_V2.to_vec()]);
+    let endpoint = deskpane_iroh::confine(builder, RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
+    let host = endpoint.clone();
+    let (said, hellos) = async_channel::unbounded();
+    tokio::spawn(async move {
+        while let Some(incoming) = host.accept().await {
+            let connection = incoming.await.unwrap();
+            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+            let mut hello = vec![0; recv.read_u32().await.unwrap() as usize];
+            recv.read_exact(&mut hello).await.unwrap();
+            let _ = said.try_send(serde_json::from_slice(&hello).unwrap());
+            let Some(message) = answer else {
+                connection.close(0u32.into(), b"taken_over");
+                continue;
+            };
+            let error = MessageBody::Error(ErrorMessage {
+                code: ErrorCode::Unauthorized,
+                message: message.into(),
+                fatal: true,
+            });
+            write_message(&mut send, &WireMessage::v1(error)).await.unwrap();
+            connection.closed().await;
+        }
+    });
+    let id = endpoint.id();
+    let addr = EndpointAddr::new(id).with_ip_addr(endpoint.bound_sockets()[0]);
+    let record = PairedHostRecord {
+        host_id: format!("{VISIT}{id}-00"),
+        host_name: "Office".into(),
+        address: format!("{PREFIX}{}", EndpointTicket::new(addr)),
+        port: 0,
+        cert_fingerprint: id.to_string(),
+        auth_token: "token".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+    };
+    (endpoint, record, hellos)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_visit_ends_only_when_the_host_no_longer_knows_it() {
+    let refused = tr::peer_message("deskpane:system_sharing_required").to_owned();
+    for (answer, why) in [
+        (None, Refusal::TakenOver),
+        (Some("deskpane:invalid_token"), Refusal::VisitOver),
+        (Some("deskpane:system_sharing_required"), Refusal::NotShared(refused)),
+        (Some("something new"), Refusal::NotShared("something new".into())),
+    ] {
+        let (_host, record, _) = desktop(answer).await;
+        let desk = Desk::new(IrohTransport::visit(SecretKey::generate()));
+        assert_eq!(desk.open(&record, Opening::default()).await, Seen::Refused(why));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_click_asks_the_host_for_a_takeover() {
+    let (_host, record, hellos) = desktop(None).await;
+    let desk = Desk::new(IrohTransport::visit(SecretKey::generate()));
+    let take = Opening { take_over: true, ..Default::default() };
+    let automatic_take = Opening { take_over: true, ..automatic() };
+    let yes = Some(serde_json::Value::Bool(true));
+    for (opening, by_itself, takes) in [
+        (Opening::default(), None, None),
+        (automatic(), yes.clone(), None),
+        (automatic_take, yes.clone(), None),
+        (take, None, yes.clone()),
+    ] {
+        assert_eq!(desk.open(&record, opening).await, Seen::Refused(Refusal::TakenOver));
+        let hello = hellos.try_recv().unwrap();
+        assert_eq!(hello["type"], "hello");
+        let payload = &hello["payload"];
+        assert_eq!(payload.get("automatic").cloned(), by_itself, "{payload}");
+        assert_eq!(payload.get("take_over").cloned(), takes, "{payload}");
+        assert_eq!(payload["capabilities"].get("guest_takeover").cloned(), yes);
+        assert!(hellos.try_recv().is_err(), "one Hello for each opening");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_session_keeps_its_endpoint_only_until_it_is_released() {
+    let (_host, record, _) = desktop(None).await;
+    let visit: Arc<dyn HostTransport> = Arc::new(IrohTransport::visit(SecretKey::generate()));
+    let held = Arc::downgrade(&visit);
+    let desk = Desk::new(IrohTransport::visit(SecretKey::generate()));
+    let opening = Opening { transport: Some(visit), ..Default::default() };
+    assert_eq!(desk.open(&record, opening).await, Seen::Refused(Refusal::TakenOver));
+    assert_eq!(desk.next().await, Seen::Ended);
+    desk.client.release("visit:another");
+    assert!(held.upgrade().is_some());
+    desk.client.release(&record.host_id);
+    timeout(Duration::from_secs(5), async {
+        while held.upgrade().is_some() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("nothing holds the endpoint of the visit");
 }
 
 pub(crate) async fn relay() -> (iroh_relay::server::Server, RelayUrl) {
@@ -655,15 +853,19 @@ async fn a_local_directory_leads_to_hosts_by_number_and_by_key() {
     let paired = Peer::start(v2, Some(url.clone()), "K7Q2MX", Purpose::LongTerm, Reply::Accept).await;
     paired.endpoint.online().await;
     report(port, &paired.key, 1, &named).await;
-    let device = app.codes.device.clone().with_directory(directory());
+    let known = directory();
+    let device = app.codes.device.clone().with_directory(known.clone());
     let id = paired.endpoint.id();
     let old = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 1).into());
     let address = format!("{PREFIX}{}", EndpointTicket::new(old));
     let mut target = TransportTarget::new(address, 0, Some(id.to_string()));
     assert!(device.connect(&target).await.is_err());
     target.wanted = true;
-    let connected = device.connect(&target).await.unwrap();
-    assert_eq!(connected.endpoint.as_ref().unwrap().relay, Some(url));
+    let learned = known.learned();
+    let _connected = device.connect(&target).await.unwrap();
+    let confirmed = timeout(Duration::from_secs(10), learned.recv()).await;
+    assert_eq!(confirmed.unwrap().unwrap(), (id, url.clone()));
+    assert_eq!(known.route(id), Some(url));
 
     // Without a report nobody finds it, by number or by key.
     report(port, &host.key, 3, "").await;
@@ -716,49 +918,56 @@ async fn only_a_click_takes_over_from_a_visitor() {
     assert_eq!(guest.open(&visit.record, Opening::default()).await, connected);
 }
 
+/// A visitor who has the desktop of this Host.
+async fn visiting(host: &Host) -> Desk {
+    let guest = enter(host.way(), &host.code(Purpose::Temporary).await).await.unwrap();
+    let visitor = Desk::new(guest.visit.unwrap());
+    let seen = visitor.open(&guest.record, Opening::default()).await;
+    assert_eq!(seen, Seen::Connected("Office".into()));
+    visitor
+}
+
+/// Takes the desktop from this visitor.
+async fn take_over(app: &App, paired: &PairedHostRecord, visitor: &Desk) -> Desk {
+    let desk = Desk::new(app.codes.device.clone());
+    let take = Opening { take_over: true, ..Default::default() };
+    assert_eq!(desk.open(paired, take).await, Seen::Connected("Office".into()));
+    assert_eq!(visitor.next().await, Seen::Refused(Refusal::TakenOver));
+    desk
+}
+
 /// Terminals and file transfers have their own connections.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_takeover_disturbs_no_terminal_and_no_transfer() {
-    use crate::transport::{
-        file_transfer::{
-            FileTransferClientEvent as File, FileTransferCommand, FileTransferConnection,
-        },
-        terminal::{TerminalClientEvent as Term, TerminalConnection},
-    };
-    use deskpane_protocol::{ConflictPolicy, ErrorCode};
+#[cfg_attr(windows, ignore = "requires an ordinary user at the console, or the Host offers no terminal")]
+async fn a_takeover_disturbs_no_terminal() {
+    use crate::transport::terminal::{TerminalClientEvent as Term, TerminalConnection};
 
     let (host, app) = (Host::start("Office").await, App::new());
-    let received = host.rt.file_transfer_root.clone().unwrap();
     let code = host.code(Purpose::LongTerm).await;
     let paired = app.enter(host.way(), &code).await.unwrap().record;
     let transport: Arc<dyn HostTransport> = Arc::new(app.codes.device.clone());
-    let names = || ("legacy".to_owned(), "Client".to_owned());
-
-    // A runner without an interactive console offers no terminal at all.
-    let ((id, name), device) = (names(), transport.clone());
-    let (terminal, output) = TerminalConnection::new(paired.clone(), id, name, device);
+    let (terminal, output) =
+        TerminalConnection::new(paired.clone(), "legacy".into(), "Client".into(), transport);
     terminal.connect((80, 24), None);
-    let opened = timeout(Duration::from_secs(20), async {
+    timeout(Duration::from_secs(20), async {
         loop {
             match output.recv().await.unwrap().event {
-                Term::Ready(_) => return true,
-                Term::Disconnected { code: Some(ErrorCode::TerminalUnavailable), .. }
-                    if cfg!(windows) => return false,
+                Term::Ready(_) => break,
                 Term::Disconnected { reason, .. } => panic!("{reason}"),
                 _ => {}
             }
         }
     })
     .await
-    .unwrap();
+    .expect("a terminal");
     let echo = async |word: &str| {
-        if !opened {
-            return;
-        }
         // The shell puts the word together, so the typed line does not match.
         let (a, b) = word.split_at(3);
-        let line = if cfg!(windows) { format!("echo {a}^{b}\r") } else { format!("echo {a}''{b}\r") };
-        let line = if cfg!(windows) { format!("cmd /c \"{}\"\r", line.trim_end()) } else { line };
+        let line = if cfg!(windows) {
+            format!("cmd /c \"echo {a}^{b}\"\r")
+        } else {
+            format!("echo {a}''{b}\r")
+        };
         terminal.send_input(line.as_bytes()).unwrap();
         let mut text = String::new();
         timeout(Duration::from_secs(20), async {
@@ -774,13 +983,39 @@ async fn a_takeover_disturbs_no_terminal_and_no_transfer() {
         .unwrap_or_else(|_| panic!("no {word} in {text}"));
     };
     echo("before").await;
+    let visitor = visiting(&host).await;
+    let _desk = take_over(&app, &paired, &visitor).await;
+    // The same shell on the same connection.
+    echo("after_it").await;
+    terminal.close();
+}
 
-    let (id, name) = names();
-    let (files, events) =
-        FileTransferConnection::new(paired.clone(), id, name, transport, Default::default());
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_disturbs_no_transfer() {
+    use crate::transport::file_transfer::{
+        FileTransferClientEvent as File, FileTransferCommand, FileTransferConnection,
+    };
+    use deskpane_protocol::{ConflictDecision, ConflictPolicy};
+
+    let (host, app) = (Host::start("Office").await, App::new());
+    let received = host.rt.file_transfer_root.clone().unwrap();
+    let code = host.code(Purpose::LongTerm).await;
+    let paired = app.enter(host.way(), &code).await.unwrap().record;
+    let transport: Arc<dyn HostTransport> = Arc::new(app.codes.device.clone());
+    let (files, events) = FileTransferConnection::new(
+        paired.clone(),
+        "legacy".into(),
+        "Client".into(),
+        transport,
+        Default::default(),
+    );
     files.connect(None);
     let next = async || {
-        timeout(Duration::from_secs(60), events.recv()).await.unwrap().unwrap().event
+        let event = timeout(Duration::from_secs(60), events.recv()).await.unwrap().unwrap().event;
+        if let File::Disconnected { reason, .. } = &event {
+            panic!("{reason}");
+        }
+        event
     };
     let folder = loop {
         match next().await {
@@ -788,47 +1023,60 @@ async fn a_takeover_disturbs_no_terminal_and_no_transfer() {
                 files.send(FileTransferCommand::ListDir { request_id: "list".into(), path: None });
             }
             File::DirListing(list) => break list.path,
-            File::Disconnected { reason, .. } => panic!("{reason}"),
             _ => {}
         }
     };
     let local = tempfile::tempdir().unwrap();
-    let source = local.path().join("large.bin");
-    let data: Vec<u8> = (0..96 * 1024 * 1024u32).map(|i| (i / 7) as u8).collect();
-    std::fs::write(&source, &data).unwrap();
+    let data = |seed: u32| (0..4 * 1024 * 1024u32).map(|i| (i / 7 + seed) as u8).collect::<Vec<_>>();
+    let (first, second) = (data(0), data(5));
+    std::fs::write(local.path().join("a.bin"), &first).unwrap();
+    std::fs::write(local.path().join("b.bin"), &second).unwrap();
+    std::fs::write(received.join("b.bin"), "older").unwrap();
 
-    let guest = enter(host.way(), &host.code(Purpose::Temporary).await).await.unwrap();
-    let visitor = Desk::new(guest.visit.unwrap());
-    let connected = Seen::Connected("Office".into());
-    assert_eq!(visitor.open(&guest.record, Opening::default()).await, connected);
+    let visitor = visiting(&host).await;
     files.send(FileTransferCommand::Upload {
         transfer_id: "upload".into(),
-        local_sources: vec![source],
+        local_sources: vec![local.path().join("a.bin"), local.path().join("b.bin")],
         remote_dest_dir: folder,
         conflict_policy: ConflictPolicy::Ask,
         resume_token: None,
     });
-    while !matches!(next().await, File::TransferProgress { bytes_transferred, .. } if bytes_transferred > 0) {}
-    let desk = Desk::new(app.codes.device.clone());
-    let take = Opening { take_over: true, ..Default::default() };
-    assert_eq!(desk.open(&paired, take).await, connected);
-    assert_eq!(visitor.next().await, Seen::Refused(Refusal::TakenOver));
-    let mut running = false;
-    loop {
+    // The question about the second file holds the transfer in the middle.
+    let entry_id = loop {
         match next().await {
-            File::TransferProgress { .. } => running = true,
-            File::TransferCompleted { success, error_message, .. } => {
-                assert!(success, "{error_message:?}");
-                break;
-            }
-            File::Disconnected { reason, .. } => panic!("{reason}"),
+            File::ConflictRequired { entry_id, .. } => break entry_id,
+            File::TransferCompleted { error_message, .. } => panic!("{error_message:?}"),
             _ => {}
         }
+    };
+    let content = |name: &str| std::fs::read(received.join(name)).unwrap_or_default();
+    timeout(Duration::from_secs(60), async {
+        while content("a.bin") != first {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first file");
+
+    let _desk = take_over(&app, &paired, &visitor).await;
+    while let Ok(event) = events.try_recv() {
+        let over = matches!(event.event, File::TransferCompleted { .. } | File::Disconnected { .. });
+        assert!(!over, "{event:?}");
     }
-    assert!(running, "the transfer was over before the takeover");
-    assert!(std::fs::read(received.join("large.bin")).unwrap() == data);
-    echo("after_it").await;
-    terminal.close();
+    assert_eq!(content("b.bin"), b"older");
+    files.send(FileTransferCommand::ResolveConflict {
+        transfer_id: "upload".into(),
+        entry_id,
+        decision: ConflictDecision::Overwrite,
+        apply_to_all: false,
+    });
+    loop {
+        if let File::TransferCompleted { success, error_message, transferred_files, .. } = next().await {
+            assert!(success && transferred_files == 2, "{transferred_files} {error_message:?}");
+            break;
+        }
+    }
+    assert!(content("a.bin") == first && content("b.bin") == second);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -841,14 +1089,50 @@ async fn a_paired_host_on_another_relay_is_looked_up_only_when_wanted() {
     let body = format!(r#"{{"record":"{}"}}"#, record(&host.key, 1, &named));
     let (base, asked) = serve(http(200, "", &body)).await;
     let app = App::new();
-    let device = app.codes.device.clone().with_directory(Arc::new(Directory::new(&base)));
+    let directory = Arc::new(Directory::new(&base));
+    let learned = directory.learned();
+    let device = app.codes.device.clone().with_directory(directory.clone());
     let gone = EndpointAddr::new(host.endpoint.id()).with_ip_addr(([127, 0, 0, 1], 1).into());
     let address = format!("{PREFIX}{}", EndpointTicket::new(gone));
     let mut target = TransportTarget::new(address, 0, Some(host.endpoint.id().to_string()));
     assert!(device.connect(&target).await.is_err());
     assert_eq!(asked.load(Ordering::SeqCst), 0);
     target.wanted = true;
-    let connected = device.connect(&target).await.unwrap();
+    // A desktop and a terminal that open together share the question.
+    let (desktop, terminal) = tokio::join!(device.connect(&target), device.connect(&target));
+    assert!(desktop.is_ok() && terminal.is_ok());
     assert_eq!(asked.load(Ordering::SeqCst), 1);
-    assert_eq!(connected.endpoint.as_ref().unwrap().relay, Some(url));
+    let confirmed = tokio::time::timeout(Duration::from_secs(10), learned.recv()).await;
+    assert_eq!(confirmed.unwrap().unwrap(), (host.endpoint.id(), url.clone()));
+    assert_eq!(directory.route(host.endpoint.id()), Some(url));
+    drop((desktop, terminal));
+
+    // The Host was busy, for example. The next dial with the same record goes
+    // there at once. Only the first try of a dial that never asks can do that.
+    for wanted in [false, true] {
+        target.wanted = wanted;
+        assert!(device.connect(&target).await.is_ok(), "{wanted}");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert!(learned.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_relay_over_which_the_host_answers_is_a_route() {
+    let ((_one, here), (_two, elsewhere)) = (relay().await, relay().await);
+    let v2 = deskpane_iroh::ALPN_V2;
+    let host = Peer::start(v2, Some(here.clone()), "K7Q2MX", Purpose::LongTerm, Reply::Accept).await;
+    host.endpoint.online().await;
+    let named = elsewhere.to_string().replacen("http:", "https:", 1);
+    let body = format!(r#"{{"record":"{}"}}"#, record(&host.key, 1, &named));
+    let (base, asked) = serve(http(200, "", &body)).await;
+    let directory = Arc::new(Directory::new(&base));
+    let device = App::new().codes.device.clone().with_directory(directory.clone());
+    let gone = EndpointAddr::new(host.endpoint.id()).with_ip_addr(([127, 0, 0, 1], 1).into());
+    let address = format!("{PREFIX}{}", EndpointTicket::new(gone));
+    let mut target = TransportTarget::new(address, 0, Some(host.endpoint.id().to_string()));
+    target.wanted = true;
+    assert!(device.connect(&target).await.is_err());
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert!(directory.route(host.endpoint.id()).is_none());
 }

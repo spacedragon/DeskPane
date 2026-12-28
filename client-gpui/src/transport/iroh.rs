@@ -198,11 +198,13 @@ impl IrohTransport {
         let guard = EndpointGuard {
             endpoint,
             connection: conn.clone(),
-            relay,
             ending: Default::default(),
         };
         if conn.remote_id() != host_id {
             return Err(tr::host_identity_unverified().into());
+        }
+        if let (Some(directory), Some(relay)) = (&self.directory, relay) {
+            confirm(directory.clone(), conn.clone(), relay);
         }
         let (send, recv) = conn.open_bi().await.map_err(|_| tr::network_error())?;
         let priority = target
@@ -304,6 +306,28 @@ impl IrohTransport {
     }
 }
 
+/// The Host may answer over another route first. Its relay counts only once
+/// this connection, which the Host's key protects, runs over it as well.
+fn confirm(directory: Arc<Directory>, connection: Connection, relay: RelayUrl) {
+    use deskpane_iroh::iroh::{TransportAddr, endpoint::Path};
+    let id = connection.remote_id();
+    if directory.route(id).as_ref() == Some(&relay) {
+        return;
+    }
+    let over = |path: &Path<'_>, relay: &RelayUrl| {
+        matches!(path.remote_addr(), TransportAddr::Relay(url) if url == relay)
+    };
+    if connection.paths().iter().any(|path| over(&path, &relay)) {
+        return directory.answered(id, relay);
+    }
+    tokio::spawn(async move {
+        // Ends with the connection.
+        if connection.paths_stream().wait_any(|path| over(path, &relay)).await.is_some() {
+            directory.answered(id, relay);
+        }
+    });
+}
+
 fn bind_lan(builder: Builder, addr: &mut EndpointAddr) -> Option<Builder> {
     // Tests have only this computer, and `confine` bound its IPv4 address.
     #[cfg(test)]
@@ -370,18 +394,23 @@ impl HostTransport for IrohTransport {
                         DialError::Other(reason) => (false, TransportError::Iroh(reason)),
                     })
             };
-            let error = match dial(None).await {
+            // The Host may have moved to another relay since it was saved. The
+            // first connection that found it there tells all later ones.
+            let known = target.address.strip_prefix(PREFIX).and_then(|t| parse_ticket(t).ok());
+            let known = known.as_ref();
+            let is_new = |relay: &RelayUrl| known.is_some_and(|k| k.relay_urls().all(|url| url != relay));
+            let directory = self.directory.as_ref();
+            let route = known.and_then(|k| directory?.route(k.id)).filter(is_new);
+            let error = match dial(route.clone()).await {
                 Ok(connected) => return Ok(connected),
                 Err((true, error)) if target.wanted => error,
                 Err((_, error)) => return Err(error),
             };
-            // The Host may have moved to another relay since it was saved.
-            let known = target.address.strip_prefix(PREFIX).and_then(|t| parse_ticket(t).ok());
-            let (Some(directory), Some(known)) = (&self.directory, known) else {
+            let (Some(directory), Some(known)) = (directory, known) else {
                 return Err(error);
             };
             match directory.paired(known.id).await {
-                Some(relay) if !known.relay_urls().any(|url| *url == relay) => {
+                Some(relay) if is_new(&relay) && route.as_ref() != Some(&relay) => {
                     dial(Some(relay)).await.map_err(|(_, error)| error)
                 }
                 _ => Err(error),
@@ -413,8 +442,6 @@ impl HostTransport for DeskPaneTransport {
 pub struct EndpointGuard {
     endpoint: Arc<SharedEndpoint>,
     connection: Connection,
-    /// The directory named this relay. It is saved only after a Welcome.
-    pub(super) relay: Option<RelayUrl>,
     /// Set when the user gives up a visit, not only its connection.
     pub(super) ending: Arc<AtomicBool>,
 }

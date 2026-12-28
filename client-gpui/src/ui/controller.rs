@@ -336,7 +336,7 @@ pub struct AppController {
     took_over: bool,
     refusal: Option<visits::Refused>,
     /// Shown in the session window as soon as the desktop is there.
-    arrival: Option<&'static str>,
+    arrival: Option<String>,
 
     // Notifications log
     pub notices: Vec<AppNotice>,
@@ -356,6 +356,7 @@ pub struct AppController {
     /// The Host of this session takes a gamepad from this device.
     pub(super) host_gamepad: bool,
     _tick_task: Task<()>,
+    _route_task: Task<()>,
 }
 
 #[derive(Default)]
@@ -545,6 +546,7 @@ impl AppController {
         let pairing_store = PairingStore::open_default();
         let key = pairing_store.path().with_file_name("client_iroh.key");
         let directory = Arc::new(crate::transport::directory::Directory::open_default());
+        let learned = directory.learned();
         let device = crate::transport::IrohTransport::new(key).with_directory(directory.clone());
         let pending = pairing_store.path().with_file_name("client_pending.json");
         let codes = crate::transport::code::Codes::new(
@@ -595,6 +597,7 @@ impl AppController {
         let bridge_task = Self::spawn_bridge_events(bridge_event_rx, cx);
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
+        let route_task = Self::spawn_learned_routes(learned, cx);
 
         let mut controller = Self {
             bridge,
@@ -724,6 +727,7 @@ impl AppController {
             gamepad_task: None,
             host_gamepad: false,
             _tick_task: tick_task,
+            _route_task: route_task,
         };
         controller.reconcile_standby_preview_for_selected_host();
         controller
@@ -2740,7 +2744,7 @@ impl AppController {
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
             }
             HostClientEvent::Refused { session_id, why } => self.refused(session_id, why),
-            HostClientEvent::CodeFinished(id, result) => self.code_finished(id, result, cx),
+            HostClientEvent::CodeFinished(id, result, saved) => self.code_finished(id, result, saved, cx),
             HostClientEvent::Disconnected { mut reason, .. } => {
                 let explain = self.explain_end(&mut reason);
                 self.host_update.disconnected();
@@ -2911,6 +2915,7 @@ impl AppController {
         };
 
         if self.save_pairing(record.clone(), cx) {
+            self.long_term_paired(&record.host_id, None, cx);
             self.pairing_status = Some(Ok(tr::paired_open_desktop(&record.host_name)));
             self.push_notice(NoticeLevel::Success, tr::paired_new_device(&record.host_name));
         }
@@ -2960,6 +2965,10 @@ impl AppController {
             || self.host(&host_id).is_none()
         {
             return;
+        }
+        if !self.is_session_open() {
+            // The main window asked about the Host that it showed before.
+            self.guest = None;
         }
         self.selected_host_id = Some(host_id);
         self.sync_selected_host_standby_prefs();

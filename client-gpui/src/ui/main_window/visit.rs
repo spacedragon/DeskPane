@@ -9,7 +9,9 @@ use crate::{
 impl MainWindowView {
     pub(super) const VISIT: Actions<Self> = Actions {
         cancel: |view, cx| view.controller.update(cx, |ctrl, cx| ctrl.leave_guest(cx)),
-        take_over: |view, cx| view.controller.update(cx, |ctrl, cx| ctrl.take_over(cx)),
+        take_over: |view, request, cx| {
+            view.controller.update(cx, |ctrl, cx| ctrl.take_over(request, cx));
+        },
         end: |view, cx| view.with_visit(cx, |ctrl, id, cx| ctrl.end_visit(id, cx)),
         reconnect: |view, cx| view.with_visit(cx, |ctrl, id, cx| ctrl.reconnect_visit(id, cx)),
     };

@@ -5,9 +5,12 @@ mod tests;
 
 use super::*;
 use crate::{
+    model::store::normalize_fingerprint,
     transport::code::{Failure, Plan, Unconfirmed, Way, is_old_code},
     ui::{controller::visits::CodeAnswered, visit_card},
 };
+use std::collections::HashSet;
+
 use deskpane_code::{Code, Number};
 use deskpane_iroh::EndpointId;
 use paste::{pasted_codes, pasted_pairing};
@@ -27,6 +30,7 @@ enum Field {
     Number,
     Address,
     Code,
+    Fingerprint,
     General,
 }
 
@@ -45,6 +49,9 @@ pub(super) struct Pairing {
     retry: Option<Unconfirmed>,
     /// Found here, before anything was sent.
     problem: Option<Problem>,
+    /// Addresses that answered like an older Host. Whoever answers there may
+    /// only want the six digits, so they need the fingerprint as well.
+    outdated: HashSet<(String, u16)>,
     /// The form that the last error belongs to.
     submitted: Zeroizing<String>,
     _subscriptions: Vec<Subscription>,
@@ -64,22 +71,38 @@ fn short_key(key: &str) -> String {
     }
 }
 
-fn explain(failure: &Failure, method: Method, unfinished: bool) -> Problem {
+/// `method` is `None` when an earlier attempt was repeated.
+fn explain(failure: &Failure, method: Option<Method>, unfinished: bool) -> Problem {
     let (field, text) = match failure {
         Failure::NumberUnknown => (Field::Number, tr::number_unknown()),
         Failure::DirectoryUnavailable => (Field::Number, tr::directory_silent()),
         Failure::NoAnswer | Failure::Unfinished(_) => (Field::General, tr::host_silent()),
         Failure::AddressUnreachable => (Field::Address, tr::address_silent()),
-        Failure::OnlyTcp => (Field::Address, tr::only_tcp()),
+        Failure::UdpSilent(port) => return (Field::Address, tr::udp_silent(port)),
+        Failure::NoEndpoint => (Field::Address, tr::host_without_endpoint()),
+        // Nobody has looked at the code yet.
+        Failure::NotAdmitted => match method {
+            Some(Method::Nearby) => (Field::General, tr::not_admitted_nearby()),
+            Some(Method::Number) => (Field::Number, tr::not_admitted_number()),
+            Some(Method::Address) => (Field::Address, tr::not_admitted_address()),
+            None => (Field::General, tr::not_admitted_retry()),
+        },
         Failure::WrongCode => (Field::Code, tr::code_wrong()),
         Failure::WrongRetryCode => (Field::Code, tr::retry_code_wrong()),
         Failure::CodeUsed if unfinished => (Field::Code, tr::code_used_retry()),
         Failure::CodeUsed => (Field::Code, tr::code_used()),
         Failure::Busy => (Field::General, tr::host_busy()),
+        Failure::Full => (Field::General, tr::host_full()),
+        Failure::NotCompleted => (Field::General, tr::pairing_not_completed()),
         Failure::RetryUnknown => (Field::General, tr::retry_unknown()),
         // Six digits are not accepted for an announced key, which nobody checked.
-        Failure::OldHost if method == Method::Nearby => (Field::Code, tr::host_outdated_nearby()),
-        Failure::OldHost => (Field::Code, tr::host_outdated()),
+        Failure::OldHost => match method {
+            Some(Method::Nearby) => (Field::Code, tr::host_outdated_nearby()),
+            Some(Method::Address) => (Field::Code, tr::host_outdated_address()),
+            // No six digits work with a short number.
+            Some(Method::Number) => (Field::Number, tr::host_outdated()),
+            None => (Field::General, tr::host_outdated()),
+        },
         Failure::OldCode => (Field::Code, tr::code_for_old_clients()),
         Failure::Other(text) => return (Field::General, text.clone()),
     };
@@ -132,6 +155,7 @@ impl Pairing {
             fingerprint,
             retry: None,
             problem: None,
+            outdated: Default::default(),
             submitted: Default::default(),
             _subscriptions: subscriptions,
         }
@@ -150,7 +174,7 @@ impl MainWindowView {
         self.popover = OpenPopover::None;
         self.pairing.open = true;
         self.pairing.nearby = None;
-        self.controller.update(cx, |ctrl, _| ctrl.refresh_unfinished());
+        self.controller.update(cx, |ctrl, cx| ctrl.refresh_unfinished(cx));
         self.pairing_method(Method::Nearby, window, cx);
     }
 
@@ -193,6 +217,7 @@ impl MainWindowView {
             Field::Number => &self.pairing.number,
             Field::Address => &self.pairing.address,
             Field::Code => &self.pairing.code,
+            Field::Fingerprint => &self.pairing.fingerprint,
             Field::Nearby | Field::General => return,
         };
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -200,6 +225,16 @@ impl MainWindowView {
 
     fn typed(&self, input: &Entity<InputState>, cx: &App) -> String {
         input.read(cx).value().trim().to_string()
+    }
+
+    fn typed_address(&self, cx: &App) -> (String, u16) {
+        let port = self.typed(&self.pairing.port, cx).parse().unwrap_or(0);
+        (self.typed(&self.pairing.address, cx).to_lowercase(), port)
+    }
+
+    /// Whether the address in the form has just answered like an older Host.
+    fn is_outdated(&self, cx: &App) -> bool {
+        self.pairing.outdated.contains(&self.typed_address(cx))
     }
 
     fn form_text(&self, cx: &App) -> Zeroizing<String> {
@@ -327,13 +362,16 @@ impl MainWindowView {
                 Way::Number(number)
             }
             Method::Address => {
-                let host = self.typed(&form.address, cx);
-                let port = self.typed(&form.port, cx).parse::<u16>().unwrap_or(0);
+                let (host, port) = self.typed_address(cx);
                 if port == 0 || host.is_empty() || host.starts_with(deskpane_iroh::PREFIX) {
                     return Err(wrong(Field::Address, tr::invalid_address()));
                 }
                 if old {
                     let pin = Some(self.typed(&form.fingerprint, cx)).filter(|pin| !pin.is_empty());
+                    let whole = pin.as_ref().is_some_and(|pin| normalize_fingerprint(pin).len() == 64);
+                    if !whole && self.is_outdated(cx) {
+                        return Err(wrong(Field::Fingerprint, tr::fingerprint_needed()));
+                    }
                     return Ok(Submission::Old { address: host, port, code: Some(digits()), pin });
                 }
                 Way::Address { host, port }
@@ -384,6 +422,12 @@ impl MainWindowView {
             self.close_pair_modal(window, cx);
             return;
         }
+        let old = matches!(self.controller.read(cx).code_failure, Some(Failure::OldHost));
+        if old && self.pairing.retry.is_none() && self.pairing.method == Method::Address {
+            // The form is locked during a request, so it still shows the address.
+            let address = self.typed_address(cx);
+            self.pairing.outdated.insert(address);
+        }
         // The attempt may be gone, or may have become a new one.
         if let Some(lost) = &self.pairing.retry
             && !self
@@ -408,7 +452,8 @@ impl MainWindowView {
         let ctrl = self.controller.read(cx);
         self.pairing.problem.clone().or_else(|| {
             let failure = ctrl.code_failure.as_ref()?;
-            Some(explain(failure, self.pairing.method, !ctrl.unfinished().is_empty()))
+            let method = self.pairing.retry.is_none().then_some(self.pairing.method);
+            Some(explain(failure, method, !ctrl.unfinished().is_empty()))
         })
     }
 
@@ -585,6 +630,7 @@ impl MainWindowView {
         };
         let retry = form.retry.as_ref();
         let method = retry.is_none().then_some(form.method);
+        let outdated = method == Some(Method::Address) && self.is_outdated(cx);
         let old = method == Some(Method::Address) && is_old_code(&self.typed(&form.code, cx));
 
         let tabs = [
@@ -685,9 +731,11 @@ impl MainWindowView {
                     .children(under(Field::Code))
                     .when(retry.is_none(), |field| field.child(hint(tr::code_from_host()))),
             )
-            .when(old, |form| {
+            .when(old || outdated, |form| {
+                let label = if outdated { tr::required_fingerprint() } else { tr::optional_fingerprint() };
                 form.child(
-                    self.pairing_field(tr::optional_fingerprint(), &self.pairing.fingerprint, cx),
+                    self.pairing_field(label, &self.pairing.fingerprint, cx)
+                        .children(under(Field::Fingerprint)),
                 )
             })
             .children(problem.map(|(_, text)| alert(text)))

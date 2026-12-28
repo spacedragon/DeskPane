@@ -251,7 +251,9 @@ impl SessionWindowView {
                 ctrl.leave_guest(cx);
             });
         },
-        take_over: |view, cx| view.controller.update(cx, |ctrl, cx| ctrl.take_over(cx)),
+        take_over: |view, request, cx| {
+            view.controller.update(cx, |ctrl, cx| ctrl.take_over(request, cx));
+        },
         end: |view, cx| {
             view.controller.update(cx, |ctrl, cx| {
                 if let Some(id) = ctrl.session_host_id().map(str::to_owned) {

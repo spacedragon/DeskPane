@@ -21,6 +21,8 @@ pub struct Pending {
     /// `iroh:` and the routes that were used, with the public key of the Host.
     pub address: String,
     pub at_unix: u64,
+    /// A newer pairing with the Host was saved, so this one is not offered.
+    pub superseded: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +35,8 @@ struct Saved {
     transport: String,
     purpose: String,
     at_unix: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    superseded: bool,
 }
 
 pub struct PendingStore {
@@ -51,7 +55,7 @@ fn alive(at: u64, now: u64) -> bool {
 
 impl Pending {
     pub fn new(attempt: Attempt, address: String) -> Self {
-        Self { attempt, address, at_unix: now() }
+        Self { attempt, address, at_unix: now(), superseded: false }
     }
 
     pub fn host(&self) -> Option<deskpane_iroh::EndpointId> {
@@ -67,6 +71,7 @@ impl Pending {
             transport: "quic".into(),
             purpose: "long_term".into(),
             at_unix: self.at_unix,
+            superseded: self.superseded,
         })
     }
 
@@ -75,6 +80,7 @@ impl Pending {
             attempt: saved.attempt.0,
             address: saved.address,
             at_unix: saved.at_unix,
+            superseded: saved.superseded,
         };
         (saved.transport == "quic"
             && saved.purpose == "long_term"
@@ -118,6 +124,27 @@ impl PendingStore {
             self.write(&list)?;
         }
         Ok(())
+    }
+
+    /// A long-term pairing with `host` was saved, by this attempt or without a
+    /// code. It deletes only its own entry. Earlier ones of the same Host could
+    /// only return an older token, so they are kept but no longer offered.
+    pub fn paired(&self, host: deskpane_iroh::EndpointId, attempt: Option<&Attempt>) -> io::Result<()> {
+        let _turn = self.turn.lock();
+        let (mut list, mut changed) = self.read()?;
+        let own = list.iter().position(|entry| Some(&entry.attempt) == attempt);
+        if let Some(own) = own {
+            list.remove(own);
+            changed = true;
+        }
+        // The newest is the first.
+        for entry in list.iter_mut().skip(own.unwrap_or(0)) {
+            if !entry.superseded && entry.host() == Some(host) {
+                entry.superseded = true;
+                changed = true;
+            }
+        }
+        if changed { self.write(&list) } else { Ok(()) }
     }
 
     /// An unreadable file is an error, or the next entry would replace others.
@@ -197,6 +224,28 @@ mod tests {
         assert_eq!(store.list(), [first.clone()]);
         store.remove(&first.attempt).unwrap();
         assert!(!store.path.exists());
+    }
+
+    #[test]
+    fn a_saved_pairing_hides_only_earlier_entries_of_its_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PendingStore::new(dir.path().join("client_pending.json"));
+        let other = entry(9, 0);
+        let host = entry(1, 0);
+        let at = |byte: u8| Pending { attempt: [byte; 16], ..host.clone() };
+        for entry in [at(1), other.clone(), at(2), at(3)] {
+            store.add(entry).unwrap();
+        }
+        let state = || -> Vec<_> {
+            PendingStore::new(store.path.clone()).list().iter().map(|e| (e.attempt[0], e.superseded)).collect()
+        };
+        store.paired(host.host().unwrap(), Some(&[2; 16])).unwrap();
+        assert_eq!(state(), [(3, false), (9, false), (1, true)]);
+        // Paired again without a code.
+        store.paired(host.host().unwrap(), None).unwrap();
+        assert_eq!(state(), [(3, true), (9, false), (1, true)]);
+        store.paired(entry(4, 0).host().unwrap(), Some(&[4; 16])).unwrap();
+        assert_eq!(state().len(), 3);
     }
 
     #[test]
