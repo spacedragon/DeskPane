@@ -38,7 +38,15 @@ export function validRelay(text) {
   } catch {
     return false;
   }
-  return url.protocol === "https:" && url.href === text && !/[@?#]/.test(text);
+  // An empty user, as in "https://@host/", is not in `href`. An empty query or
+  // fragment is, but not in `search` and `hash`.
+  return (
+    url.protocol === "https:" &&
+    url.href === text &&
+    !url.username &&
+    !url.password &&
+    !/[?#]/.test(text)
+  );
 }
 
 /** Reads the fields without checking the signature. Null if anything is off. */

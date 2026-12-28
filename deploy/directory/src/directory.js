@@ -20,7 +20,9 @@ const LOOKUPS_PER_MINUTE = 30;
 const NEW_NUMBERS_PER_ADDRESS = 10;
 const DRAWS = 32;
 
-// Only ever add to this. The previous version must keep working after a rollback.
+// Only ever add to this, and only columns that may be null or have a default.
+// The previous version must keep working after a rollback, so every INSERT names
+// its columns.
 const SCHEMA = `
   -- time_ms is the signed time and stops replays. reported_ms is our own clock
   -- and decides about expiry. changes counts on the UTC day change_day.
@@ -118,13 +120,22 @@ export class Directory extends DurableObject {
     if (known && time <= known.time_ms) return { error: "conflict", time: next };
 
     const today = dayOf(now);
-    const changes = known?.change_day === today ? known.changes : 0;
+    // By the recorded day, because the cleanup may run late.
+    const knownToday = known?.change_day === today;
+    const changes = knownToday ? known.changes : 0;
 
     if (operation === REMOVE) {
       if (host) {
         this.#retire(host.number, today);
         this.#run("DELETE FROM host WHERE key = ?", key);
-        this.#run("INSERT OR REPLACE INTO removed VALUES (?, ?, ?, ?)", key, time, today, changes);
+        this.#run(
+          `INSERT OR REPLACE INTO removed (key, time_ms, change_day, changes)
+             VALUES (?, ?, ?, ?)`,
+          key,
+          time,
+          today,
+          changes,
+        );
       }
       return {};
     }
@@ -142,12 +153,12 @@ export class Directory extends DurableObject {
       return { number: String(host.number) };
     }
 
-    // Everything below hands out a number. For a known key that is a change,
-    // also if it was removed in between.
+    // Everything below hands out a number. That is a change if the key has one
+    // or had one until it was removed earlier today.
     const assigned = count(this.#assigned, today, tag);
     const registered = this.#first("SELECT new_numbers FROM daily WHERE day = ?", today);
     if (
-      (known && changes >= CHANGES_PER_DAY) ||
+      changes >= CHANGES_PER_DAY ||
       assigned >= NEW_NUMBERS_PER_ADDRESS ||
       (!host && (registered?.new_numbers ?? 0) >= Number(this.env.NEW_NUMBERS_PER_DAY))
     ) {
@@ -175,18 +186,19 @@ export class Directory extends DurableObject {
       // Rows that are past their year but not cleaned up yet.
       this.#run("DELETE FROM host WHERE key = ? OR number = ?", key, number);
       this.#run(
-        "INSERT INTO host VALUES (?, ?, ?, ?, ?, ?, ?)",
+        `INSERT INTO host (key, number, record, time_ms, reported_ms, change_day, changes)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
         key,
         number,
         bytes,
         time,
         now,
         today,
-        known ? changes + 1 : 0,
+        knownToday ? changes + 1 : 0,
       );
       if (known) this.#run("DELETE FROM removed WHERE key = ?", key);
       this.#run(
-        `INSERT INTO daily VALUES (?, 1)
+        `INSERT INTO daily (day, new_numbers) VALUES (?, 1)
            ON CONFLICT (day) DO UPDATE SET new_numbers = new_numbers + 1`,
         today,
       );
@@ -219,7 +231,11 @@ export class Directory extends DurableObject {
   }
 
   #retire(number, today) {
-    this.#run("INSERT OR REPLACE INTO retired VALUES (?, ?)", number, today + BLOCKED_DAYS);
+    this.#run(
+      "INSERT OR REPLACE INTO retired (number, until_day) VALUES (?, ?)",
+      number,
+      today + BLOCKED_DAYS,
+    );
   }
 
   async alarm() {

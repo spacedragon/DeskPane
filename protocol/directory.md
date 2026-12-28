@@ -48,7 +48,7 @@ Errors are `{ "error": "…" }`:
 | `limited` | 429 | Too many requests. `Retry-After` says for how many seconds |
 | `unavailable` | 503 | Read-only mode or an internal error |
 
-- `time` is the smallest time in milliseconds that the next record may contain. It is normally the time of the server. Sign again with it.
+- `time` is a suggestion for the next record, in milliseconds: the time of the server, or one millisecond after the last record if that is later. **Wait one second, then sign with it.** The wait matters if the last record was almost 10 minutes ahead of the server. The suggested time can then be just outside the 10 minutes, and an immediate request would get `clock`. Later records add the time that has passed since.
 - **If the answer to a change is lost, send a put.** It returns the current number. Repeating the change would replace the number again.
 - The number is never part of an error. Records are public, so whoever repeats the record of a Host must not learn its number.
 - An answer that is not JSON comes from Cloudflare, for example its rate limit or the used up daily limit. Treat it as `unavailable`. A web page only sees a failed request, because such answers have no CORS header.
@@ -57,10 +57,10 @@ Errors are `{ "error": "…" }`:
 
 | | |
 | --- | --- |
-| Not found any more | 180 days after the last accepted report |
-| Number kept for the same key | Until 365 days after the last accepted report |
-| Changed or removed numbers | Blocked for 365 days, then free |
-| Reports for one key | One put a minute, three changes a day. Registering again after a remove counts as a change |
+| Not found any more | Exactly 180 days after the last accepted report, by the clock of the server |
+| Number kept for the same key | Until exactly 365 days after the last accepted report. Then it is free |
+| Changed or removed numbers | Blocked for 365 days and then until the next 00:00 UTC, so between 365 and 366 days |
+| Reports for one key | One put a minute, three changes a day. Registering again on the same UTC day as a remove counts as a change |
 | Per IPv4 address or IPv6 /64 | 30 lookups a minute and 10 assigned numbers a day |
 | All together | 2,000 newly registered Hosts a day |
 

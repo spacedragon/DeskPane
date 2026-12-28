@@ -109,6 +109,7 @@ export function vectors() {
         RELAY,
         "https://relay.example.org./",
         "https://relay.example.org:8443/path",
+        "https://relay.example.org/@path",
         "https://192.0.2.1/",
         "https://[2001:db8::1]/",
         "https://xn--bcher-kva.example/",

@@ -116,7 +116,7 @@ npx cf workers deployments create \
 node scripts/smoke.mjs https://id.deskpane.app --expected-version <PREVIOUS_VERSION_ID> --wait-seconds 60
 ```
 
-Then revert the commit on `main`, otherwise the next deployment brings the mistake back. A rollback changes the code, not the data. For that reason a new version may add tables and columns, but never rename or remove them.
+Then revert the commit on `main`, otherwise the next deployment brings the mistake back. A rollback changes the code, not the data. For that reason a new version may add tables, and columns that may be null or have a default, but never rename or remove them.
 
 **Stop reports without stopping lookups:** set `MODE` to `readonly` in `cloudflare.config.ts` and deploy. The daily cleanup pauses as well, so the data stays as it is. `smoke.mjs` then prints `mode: read-only`.
 
@@ -154,7 +154,7 @@ If the directory is down, saved devices, discovery and manual IP keep working. O
 
 | Assumption of the design | Result |
 | --- | --- |
-| A request needs less than 10 ms of CPU | **[measured]** At most about 1 ms for a whole request in local workerd on an Apple computer, including HTTP and the object. **[not verified]** on Cloudflare |
+| A request needs less than 10 ms of CPU | **[measured]** At most about 1.0 ms on an Apple computer and 1.3 ms on a GitHub runner, for a whole request in local workerd with HTTP and the object. **[not verified]** on Cloudflare |
 | The rate limit stops requests before they count | **[docs]** "Requests blocked by WAF or other security features do not count" as [invocations](https://developers.cloudflare.com/workers/observability/metrics-and-analytics/). That the daily free limit counts the same way follows from this, but is **[not verified]**. The limit reacts with a delay of up to a few seconds and counts for each data center, so it reduces a flood and does not end it |
 | The rule can match the hostname | **[docs]** Wrong for the free plan, which only offers the [path](https://developers.cloudflare.com/waf/rate-limiting-rules/) |
 | About 2 rows written for a report | **[measured]** with the counter that the [documentation](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) names for billing: 1 for a repeated report, 3 for a new number, 3 for a change, 3 for a remove, 0 for lookups. The daily cleanup writes one row for the next alarm **[docs]** and one or two for each row it deletes. The bill itself is **[not verified]** |

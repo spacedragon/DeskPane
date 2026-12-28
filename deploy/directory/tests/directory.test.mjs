@@ -139,6 +139,19 @@ test("a wrong clock is refused with a time that works", async (t) => {
   assert.equal((await directory.register(host, { time: refused.time })).status, 200);
 });
 
+test("a suggested time just outside the window works a moment later", async (t) => {
+  const directory = await directoryFor(t);
+  const host = newHost();
+  await directory.register(host, { time: START + 10 * MINUTE });
+  const time = START + 10 * MINUTE + 1;
+  const refused = await directory.change(host);
+  assert.deepEqual([refused.error, refused.time], ["conflict", time]);
+  const early = await directory.change(host, { time });
+  assert.deepEqual([early.error, early.time], ["clock", time]);
+  await directory.pass(1);
+  assert.equal((await directory.change(host, { time })).status, 200);
+});
+
 test("a number expires after 180 days and is kept for its Host until day 365", async (t) => {
   const directory = await directoryFor(t);
   const host = newHost();
@@ -198,10 +211,11 @@ test("a changed number is replaced at once and blocked for 365 days", async (t) 
   assert.equal((await directory.number(FIRST)).status, 404);
   assert.deepEqual((await directory.number(SECOND)).body, { record: changed.sent });
 
-  await directory.at(START + 365 * DAY);
+  // Free at the first 00:00 UTC after 365 days.
+  await directory.at(Math.ceil((START + 365 * DAY) / DAY) * DAY - 1);
   await directory.control({ alarm: true });
   assert.notEqual((await directory.register(newHost(), { wanted: FIRST })).number, FIRST);
-  await directory.pass(DAY);
+  await directory.pass(1);
   await directory.control({ alarm: true });
   assert.equal((await directory.sql("SELECT * FROM retired")).length, 0);
   assert.equal((await directory.register(newHost(), { wanted: FIRST })).number, FIRST);
@@ -236,6 +250,44 @@ test("a Host can change its number three times a day, also by removing itself", 
   await directory.at(Math.ceil(START / DAY) * DAY);
   assert.equal((await directory.register(host)).status, 200);
   assert.equal((await directory.change(host, { time: directory.time + 1 })).status, 200);
+});
+
+for (const cleaned of [true, false]) {
+  test(`the day after a removal has three changes, cleanup ${cleaned ? "done" : "late"}`, async (t) => {
+    const directory = await directoryFor(t);
+    const host = newHost();
+    await directory.register(host);
+    await directory.pass(1000);
+    await directory.remove(host);
+    // The first moment of the next day.
+    await directory.at(Math.ceil(START / DAY) * DAY);
+    if (cleaned) await directory.control({ alarm: true });
+    assert.equal((await directory.register(host)).status, 200);
+    for (const status of [200, 200, 200, 429]) {
+      await directory.pass(1000);
+      assert.equal((await directory.change(host)).status, status);
+    }
+  });
+}
+
+test("this version still works with columns that a later one has added", async (t) => {
+  const directory = await directoryFor(t);
+  for (const table of ["host", "retired", "removed", "daily"]) {
+    await directory.sql(`ALTER TABLE ${table} ADD COLUMN later TEXT`);
+  }
+  const host = newHost();
+  for (const operation of [1, 2, 3, 1]) {
+    assert.equal((await directory.report(host, operation)).status, 200);
+    await directory.pass(MINUTE);
+  }
+  assert.equal((await directory.register(host)).status, 200);
+  assert.equal((await directory.key(host)).status, 200);
+  await directory.control({ alarm: true });
+  // Every table was written.
+  for (const table of ["host", "retired", "removed", "daily"]) {
+    if (table === "removed") await directory.remove(host, { time: directory.time + 1 });
+    assert.notEqual((await directory.sql(`SELECT * FROM ${table}`)).length, 0, table);
+  }
 });
 
 test("changing without a number gives one, removing without a number does nothing", async (t) => {
