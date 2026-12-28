@@ -449,7 +449,8 @@ fn lose_network(seconds: u64) {
                 ctrl.take_over(cx);
             });
         }
-        // An old connection can seem alive for a moment, so it has to last.
+        // After a short loss the first resend can come later than the limit of
+        // the heartbeat. The app then connects once more, so it has to last.
         let mut since = None;
         app.until("the desktop for 3 seconds", |ctrl| {
             let there = ctrl.is_host_connected_for(&id)

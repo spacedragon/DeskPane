@@ -567,6 +567,85 @@ async fn a_number_leads_through_the_directory_and_its_relay() {
     assert!(matches!(offline, Err(Failure::DirectoryUnavailable)));
 }
 
+/// Signs a record as the Host does and sends it to the Worker.
+async fn report(port: u16, key: &SecretKey, operation: u8, relay: &str) -> serde_json::Value {
+    let body = format!(r#"{{"record":"{}"}}"#, record(key, operation, relay));
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let head = format!(
+        "PUT /v1/host HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all((head + &body).as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let json = &answer[answer.find('{').unwrap()..=answer.rfind('}').unwrap()];
+    serde_json::from_str(json).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires deploy/directory in local Miniflare, see its client-loopback.mjs"]
+async fn a_local_directory_leads_to_hosts_by_number_and_by_key() {
+    let port: u16 = std::env::var("DESKPANE_DIRECTORY_TEST_PORT").unwrap().parse().unwrap();
+    let directory = || Arc::new(Directory::new(&format!("http://127.0.0.1:{port}")));
+    let (_relay, url) = relay().await;
+    let named = url.to_string().replacen("http:", "https:", 1);
+    let host = Peer::start(ALPN, Some(url.clone()), "K7Q2MX", Purpose::LongTerm, Reply::Accept).await;
+    host.endpoint.online().await;
+    let number = |answer: serde_json::Value| Number::parse(answer["number"].as_str().unwrap()).unwrap();
+    let first = number(report(port, &host.key, 1, &named).await);
+    let mut app = App::new();
+    app.codes.directory = directory();
+    let wrong = app.enter(Way::Number(first), "K7Q2MY").await;
+    assert!(matches!(wrong, Err(Failure::WrongCode)), "{wrong:?}");
+    let granted = app.enter(Way::Number(first), "K7Q-2MX").await.unwrap();
+    assert_eq!(granted.record.cert_fingerprint, host.endpoint.id().to_string());
+
+    // The Host changes its number. The old one leads nowhere.
+    let second = number(report(port, &host.key, 2, &named).await);
+    assert_ne!(first.digits(), second.digits());
+    app.codes.directory = directory();
+    let gone = app.enter(Way::Number(first), "K7Q2MX").await;
+    assert!(matches!(gone, Err(Failure::NumberUnknown)), "{gone:?}");
+    app.enter(Way::Number(second), "K7Q2MX").await.unwrap();
+
+    // A paired Host whose saved address no longer works.
+    let v2 = deskpane_iroh::ALPN_V2;
+    let paired = Peer::start(v2, Some(url.clone()), "K7Q2MX", Purpose::LongTerm, Reply::Accept).await;
+    paired.endpoint.online().await;
+    report(port, &paired.key, 1, &named).await;
+    let device = app.codes.device.clone().with_directory(directory());
+    let id = paired.endpoint.id();
+    let old = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 1).into());
+    let address = format!("{PREFIX}{}", EndpointTicket::new(old));
+    let mut target = TransportTarget::new(address, 0, Some(id.to_string()));
+    assert!(device.connect(&target).await.is_err());
+    target.wanted = true;
+    let connected = device.connect(&target).await.unwrap();
+    assert_eq!(connected.endpoint.as_ref().unwrap().relay, Some(url));
+
+    // Without a report nobody finds it, by number or by key.
+    report(port, &host.key, 3, "").await;
+    app.codes.directory = directory();
+    let gone = app.enter(Way::Number(second), "K7Q2MX").await;
+    assert!(matches!(gone, Err(Failure::NumberUnknown)), "{gone:?}");
+    assert!(directory().paired(host.endpoint.id()).await.is_none());
+
+    // Its own limit, which names a time.
+    for asked in 0.. {
+        assert!(asked < 40, "the directory limits lookups");
+        match directory().number(&second).await {
+            Lookup::NotFound => {}
+            Lookup::Limited(wait) => {
+                assert!(wait <= Duration::from_secs(60), "{wait:?}");
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_click_takes_over_from_a_visitor() {
     let (host, visitor, owner) = (Host::start("Office").await, App::new(), App::new());
