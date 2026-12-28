@@ -638,6 +638,11 @@ fn regression_reclaim_save() {
     let check = h.take_disk_check().unwrap();
     assert!(check.key == [9; 32] && !check.withdrawn);
     assert!(h.take_disk_check().is_none());
+    assert_eq!(
+        h.finish_disk_check(&check, DiskResult::Restored),
+        Err(Error::Refused)
+    );
+    h.finish_disk_check(&check, DiskResult::Removed).unwrap();
     h.create(t(MINUTE), LongTerm, false).unwrap();
     let x = h.begin(t(MINUTE), start(2), None).unwrap();
     assert!(matches!(
@@ -808,4 +813,64 @@ fn abandoned_writer_preserves_replacement_and_reports_withdrawal() {
     let check = h.take_disk_check().unwrap();
     assert!(check.key == [9; 32] && check.withdrawn && check.code == old);
     assert_eq!(h.current.as_ref().unwrap().record.id, replacement);
+}
+#[test]
+fn revoke_sees_a_check_in_progress() {
+    let mut h = Host::default();
+    drop(pair(&mut h, 1, 0));
+    let id = h.current.as_ref().unwrap().record.id;
+    let _check = h.take_disk_check().unwrap();
+    assert_eq!(h.revoke(id).0, Revocation::CheckDisk);
+}
+#[test]
+fn a_device_under_check_cannot_pair() {
+    let mut h = Host::default();
+    drop(pair(&mut h, 1, 0));
+    let _check = h.take_disk_check().unwrap();
+    assert!(h.check_pairing([9; 32]).is_err());
+    h.create(t(0), LongTerm, false).unwrap();
+    let x = h.begin(t(0), start(2), None).unwrap();
+    assert!(!matches!(
+        h.resolve(t(0), x, proof(9), true),
+        Ok(Outcome::Save { .. })
+    ));
+}
+#[test]
+fn disk_restoration_rechecks_locked_state() {
+    for action in 0..4 {
+        let mut h = Host::default();
+        let key = [9; 32];
+        h.pairing_changed(key, true).unwrap();
+        drop(pair(&mut h, 1, 0));
+        let check = h.take_disk_check().unwrap();
+        assert!(h.pairing_changed(key, true).is_err());
+        assert_eq!(h.open_paired(t(1), key, false, false), Open::Denied);
+        match action {
+            0 => {}
+            1 => {
+                h.pairing_changed(key, false).unwrap();
+            }
+            2 => {
+                h.set_access(false);
+                h.set_access(true);
+            }
+            _ => assert_eq!(h.revoke(check.code).0, Revocation::CheckDisk),
+        }
+        let result = h.finish_disk_check(&check, DiskResult::Restored);
+        if action == 0 {
+            result.unwrap();
+            live(h.open_paired(t(2), key, false, false));
+        } else {
+            assert_eq!(result, Err(Error::Refused));
+            assert!(h.check_pairing(key).is_err());
+            drop(check);
+            let check = h.take_disk_check().unwrap();
+            assert!(check.withdrawn);
+            h.finish_disk_check(&check, DiskResult::Removed).unwrap();
+            assert_eq!(h.revoke(check.code).0, Revocation::Done);
+            assert!(h.finish_disk_check(&check, DiskResult::Restored).is_err());
+            assert_eq!(h.open_paired(t(2), key, false, false), Open::Denied);
+        }
+        assert!(h.check_pairing(key).is_ok());
+    }
 }

@@ -122,10 +122,24 @@ pub enum Revocation {
 /// The writer disappeared without reporting whether the pairing committed.
 /// Keep the device locked out until the serial writer has checked the disk.
 pub struct DiskCheck {
+    lease: Arc<()>,
     pub code: Id,
     pub key: Key,
     pub stop: Option<Id>,
     pub withdrawn: bool,
+}
+pub enum DiskResult {
+    Removed,
+    /// The serial writer verified the exact record from before this save.
+    Restored,
+}
+struct Checking {
+    lease: Weak<()>,
+    code: Id,
+    key: Key,
+    stop: Option<Id>,
+    withdrawn: bool,
+    previously_paired: bool,
 }
 struct Pending {
     writer: Weak<()>,
@@ -204,7 +218,7 @@ pub struct Host {
     disabled: bool,
     current: Option<Current>,
     pending: Option<Pending>,
-    disk_checks: VecDeque<DiskCheck>,
+    disk_checks: VecDeque<Checking>,
     // Tracks fresh exchanges through verification and any wait for another writer.
     originals: HashMap<Attempt, Weak<()>>,
     kept: HashMap<Attempt, Kept>,
@@ -226,21 +240,61 @@ impl Host {
         let code = p.claim.record.id;
         self.current.take_if(|c| c.record.id == code);
         let key = p.claim.device;
+        let previously_paired = self.paired.contains(&key);
         let stop = self
             .pairing_changed(key, false)
             .expect("removal is unconditional");
-        self.disk_checks.push_back(DiskCheck {
+        self.disk_checks.push_back(Checking {
+            lease: Weak::new(),
+            previously_paired,
             code,
             key,
             stop,
             withdrawn: p.withdrawn,
         });
     }
-    /// Drain under the state lock after tick or a CheckDisk result. The caller
-    /// owns the reconciliation until durable removal or verified restoration.
+    /// Drain after each state transition. Dropping the handle before completion
+    /// makes it available again. The device remains locked throughout.
     pub fn take_disk_check(&mut self) -> Option<DiskCheck> {
         self.reap_writer();
-        self.disk_checks.pop_front()
+        let check = self
+            .disk_checks
+            .iter_mut()
+            .find(|c| c.lease.strong_count() == 0)?;
+        let lease = Arc::new(());
+        check.lease = Arc::downgrade(&lease);
+        Some(DiskCheck {
+            lease,
+            code: check.code,
+            key: check.key,
+            stop: check.stop,
+            withdrawn: check.withdrawn,
+        })
+    }
+    /// Call under the state lock after serialized disk IO. If restoration is
+    /// refused, delete the record durably and then submit Removed.
+    pub fn finish_disk_check(
+        &mut self,
+        check: &DiskCheck,
+        result: DiskResult,
+    ) -> Result<(), Error> {
+        let i = self
+            .disk_checks
+            .iter()
+            .position(|c| c.lease.ptr_eq(&Arc::downgrade(&check.lease)))
+            .ok_or(Error::Refused)?;
+        let current = &self.disk_checks[i];
+        if matches!(result, DiskResult::Restored) {
+            if current.withdrawn || !current.previously_paired || self.disabled {
+                return Err(Error::Refused);
+            }
+            self.paired.insert(current.key);
+        }
+        self.disk_checks.remove(i);
+        Ok(())
+    }
+    fn checking(&self, key: Key) -> bool {
+        self.disk_checks.iter().any(|c| c.key == key)
     }
     fn is_original(&self, attempt: Attempt, original: &Arc<()>) -> bool {
         self.originals
@@ -338,6 +392,7 @@ impl Host {
         if self.disabled {
             return Err(Error::Refused);
         }
+        let checking = self.checking(s.peer);
         let gate = &mut self.gates[s.outside as usize];
         gate.starts
             .retain(|t| now.mono_ms.saturating_sub(*t) < MINUTE);
@@ -363,7 +418,8 @@ impl Host {
             retry = k.claim.credential.clone();
             Some(k.claim.record.clone())
         } else {
-            if self.paired.contains(&s.peer)
+            if checking
+                || self.paired.contains(&s.peer)
                 || self.guests.contains_key(&s.peer)
                 || self.originals.contains_key(&s.attempt)
                 || self.kept.contains_key(&s.attempt)
@@ -516,7 +572,9 @@ impl Host {
         if self.pending.is_some() {
             return Ok(Outcome::Wait(v));
         }
-        if self.kept.contains_key(&a.attempt)
+        if self.checking(a.device)
+            || self.checking(a.peer)
+            || self.kept.contains_key(&a.attempt)
             || self.guests.contains_key(&a.device)
             || self.guests.contains_key(&a.peer)
             || self.paired.contains(&a.peer)

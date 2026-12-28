@@ -58,7 +58,7 @@ impl Host {
     /// Check under the host lock before beginning an external write.
     /// Serialize approvals and saves through the same writer.
     pub fn check_pairing(&self, key: Key) -> Result<(), Error> {
-        if self.guests.contains_key(&key) {
+        if self.checking(key) || self.guests.contains_key(&key) {
             return Err(Error::Refused);
         }
         Ok(())
@@ -70,6 +70,9 @@ impl Host {
             self.check_pairing(key)?;
             self.paired.insert(key);
         } else {
+            if let Some(c) = self.disk_checks.iter_mut().find(|c| c.key == key) {
+                c.withdrawn = true;
+            }
             self.paired.remove(&key);
             self.guests.remove(&key);
             stop = self.cancel(Some(key));
