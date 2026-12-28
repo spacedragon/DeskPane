@@ -1,5 +1,6 @@
 pub mod bitrate;
 pub mod clipboard_image;
+pub mod code;
 pub mod file_transfer;
 pub mod framing;
 pub mod input;

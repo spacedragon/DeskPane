@@ -1,0 +1,428 @@
+use super::*;
+use deskpane_protocol::code::{Reason, Token, MAX_PAYLOAD};
+use Purpose::*;
+
+fn code() -> Code {
+    Code::parse("K7Q-2MX").unwrap()
+}
+fn key(n: u8) -> SecretKey {
+    SecretKey::from_bytes(&[n; 32])
+}
+fn conn() -> Connection {
+    Connection::new(key(1).public(), key(2).public(), Bytes([3; 32]))
+}
+fn entry() -> Option<Entry> {
+    Some(Entry::Number("482913053".into()))
+}
+fn wire(m: Message) -> Message {
+    Message::decode(&m.frame().unwrap()).unwrap()
+}
+fn begin() -> (Client, Message) {
+    Client::start(conn(), code(), entry()).unwrap()
+}
+fn exchange(p: Purpose) -> (Host, Verified) {
+    let (client, start) = begin();
+    let (host, reply) = Request::parse(conn(), wire(start))
+        .unwrap()
+        .answer(Some((&code(), p)))
+        .unwrap();
+    let verified = client.check(wire(reply)).unwrap();
+    assert_eq!(verified.purpose(), p);
+    (host, verified)
+}
+fn finish(v: Verified) -> Message {
+    let device = key(4);
+    let proof = (v.purpose() == LongTerm).then_some(&device);
+    wire(v.finish("App".into(), Kind::App, proof).unwrap())
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn numbers() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/test-vectors/directory-v1.json"
+    ))
+    .unwrap();
+    for group in ["valid", "invalid"] {
+        for value in vectors["numbers"][group].as_array().unwrap() {
+            assert_eq!(
+                Number::canonical(value.as_str().unwrap()).is_ok(),
+                group == "valid"
+            );
+        }
+    }
+    let n = Number::parse("482 913-053").unwrap();
+    assert_eq!(n.grouped(), "482 913 053");
+    assert_eq!(n.digits(), "482913053");
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn inputs() {
+    assert_eq!(*Code::parse("oI-l aB3").unwrap().grouped(), "011-AB3");
+    for bad in [
+        "123456",
+        "o01234",
+        "ABCDEF0",
+        "ABCD",
+        "ABCDEU",
+        "ABC\tDEF",
+        "ＡBCDEF",
+        &"x".repeat(65),
+    ] {
+        assert!(Code::parse(bad).is_err())
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn million_codes() {
+    for _ in 0..1_000_000 {
+        let c = Code::generate();
+        assert!(c.0.iter().any(u8::is_ascii_uppercase));
+        assert!(c
+            .0
+            .iter()
+            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(b)));
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn both_purposes() {
+    for p in [Temporary, LongTerm] {
+        let (h, v) = exchange(p);
+        let a = h
+            .verify(wire(
+                v.finish("Browser".into(), Kind::Browser, None).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(a.purpose, p);
+        assert!(a.identity == conn().client);
+    }
+    let (h, v) = exchange(LongTerm);
+    let device = key(4);
+    let a = h
+        .verify(wire(
+            v.finish("App".into(), Kind::App, Some(&device)).unwrap(),
+        ))
+        .unwrap();
+    assert!(a.identity == device.public());
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn wrong_and_dummy_replies() {
+    let mut lengths = Vec::new();
+    let wrong = Code::parse("K7Q2MY").unwrap();
+    for record in [
+        None,
+        Some((&wrong, Temporary)),
+        Some((&wrong, LongTerm)),
+        Some((&code(), LongTerm)),
+    ] {
+        let (client, start) = begin();
+        let (_, reply) = Request::parse(conn(), start)
+            .unwrap()
+            .answer(record)
+            .unwrap();
+        lengths.push(reply.frame().unwrap().len());
+        assert_eq!(client.check(reply).is_ok(), lengths.len() == 4);
+    }
+    assert!(lengths.iter().all(|n| *n == lengths[0]));
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn connection_fields() {
+    for field in 0..4 {
+        let (client, mut start) = begin();
+        let mut c = conn();
+        match field {
+            0 => c.host = key(5).public(),
+            1 => c.client = key(5).public(),
+            2 => c.exporter.0[0] ^= 1,
+            _ => {
+                if let Message::CodeStart { entry, .. } = &mut start {
+                    *entry = Some(Entry::Number("100000006".into()))
+                }
+            }
+        }
+        let (_, reply) = Request::parse(c, start)
+            .unwrap()
+            .answer(Some((&code(), Temporary)))
+            .unwrap();
+        assert!(client.check(reply).is_err());
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn retry_and_purpose() {
+    for p in [Temporary, LongTerm] {
+        let (h, v) = exchange(p);
+        let kept = h.verify(finish(v)).unwrap().keep(code());
+        let (client, mut start) = Client::retry(conn(), code(), Temporary, kept.attempt()).unwrap();
+        if let Message::CodeStart { entry: e, .. } = &mut start {
+            *e = entry()
+        }
+        let r = Request::parse(conn(), wire(start)).unwrap();
+        assert!(r.entry().is_none() && r.retry_key() == Some(conn().client));
+        let (_, reply) = r.answer_retry(Some(&kept)).ok().unwrap();
+        assert_eq!(client.check(reply).is_ok(), p == Temporary);
+    }
+    let (h, v) = exchange(LongTerm);
+    let kept = h.verify(finish(v)).unwrap().keep(code());
+    let (_, start) = Client::retry(conn(), code(), LongTerm, kept.attempt()).unwrap();
+    let mut c = conn();
+    c.client = key(6).public();
+    assert!(matches!(
+        Request::parse(c, start).unwrap().answer_retry(Some(&kept)),
+        Err(Reason::RetryUnknown)
+    ));
+    wire(Message::CodeError {
+        reason: Reason::RetryUnknown,
+    });
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn device_proof() {
+    for field in 0..6 {
+        let p = if field == 0 { Temporary } else { LongTerm };
+        let (h, v) = exchange(p);
+        let mut c = conn();
+        let mut num = Number::canonical("482913053").unwrap();
+        match field {
+            1 => c.host = key(6).public(),
+            2 => c.client = key(6).public(),
+            3 => c.exporter.0[1] ^= 1,
+            4 => num = Number::canonical("100000006").unwrap(),
+            _ => (),
+        }
+        let attempt = v.attempt();
+        let mut m = finish(v);
+        if let Message::CodeFinish { device, .. } = &mut m {
+            *device = Some(Device {
+                key: Bytes(*key(4).public().as_bytes()),
+                signature: Bytes(
+                    key(if field == 5 { 5 } else { 4 })
+                        .sign(&c.context(p, Some(num), attempt, false))
+                        .to_bytes(),
+                ),
+            })
+        }
+        assert!(h.verify(m).is_err());
+    }
+    let (_, v) = exchange(Temporary);
+    assert!(v.finish("App".into(), Kind::App, Some(&key(4))).is_err());
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn mixed_messages() {
+    let (client, _) = begin();
+    let (_, start) = begin();
+    let (_, reply) = Request::parse(conn(), start)
+        .unwrap()
+        .answer(Some((&code(), Temporary)))
+        .unwrap();
+    assert!(client.check(reply).is_err());
+    let (h, _) = exchange(Temporary);
+    let (_, v) = exchange(Temporary);
+    assert!(h.verify(finish(v)).is_err());
+    let (client, start) = begin();
+    assert!(client.check(start).is_err());
+    let (client, start) = begin();
+    let (_, mut reply) = Request::parse(conn(), start)
+        .unwrap()
+        .answer(Some((&code(), Temporary)))
+        .unwrap();
+    if let Message::CodeReply { ke2 } = &mut reply {
+        ke2.0[319] ^= 1
+    }
+    assert!(client.check(reply).is_err());
+    let (_, mut start) = begin();
+    if let Message::CodeStart { ke1, .. } = &mut start {
+        ke1.0.fill(255)
+    }
+    assert!(Request::parse(conn(), start).unwrap().answer(None).is_err());
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn bounds() {
+    let (_, start) = begin();
+    let mut frame = start.frame().unwrap();
+    for i in 0..frame.len() {
+        assert!(Message::decode(&frame[..i]).is_err())
+    }
+    frame.push(0);
+    assert!(Message::decode(&frame).is_err());
+    for payload in [
+        r#"{"code_reply":{"ke2":"!"}}"#,
+        r#"{"code_reply":{"ke2":"AA"}}"#,
+        &"x".repeat(MAX_PAYLOAD + 1),
+        &format!(r#"{{"code_reply":{{"ke2":"{}"}}}}"#, "A".repeat(428)),
+    ] {
+        let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(payload.as_bytes());
+        assert!(Message::decode(&bytes).is_err());
+    }
+    let result = |n| Message::CodeResult {
+        host_id: "host".into(),
+        host_name: "name".into(),
+        token: Token("a".repeat(n)),
+    };
+    wire(result(512));
+    assert!(result(513).frame().is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn identifiers_and_domain() {
+    let c = conn();
+    assert!(c.ids().server == Some(c.host.as_bytes().as_slice()));
+    assert!(c.ids().client == Some(c.client.as_bytes().as_slice()));
+    assert!(c
+        .context(Temporary, None, [0; 16], false)
+        .starts_with(b"\0\x0fdeskpane/code/1"));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn reject_modified_finish() {
+    let (h, v) = exchange(LongTerm);
+    let mut m = finish(v);
+    if let Message::CodeFinish { ke3, .. } = &mut m {
+        ke3.0[0] ^= 1
+    }
+    assert!(h.verify(m).is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn app_requires_persistent_identity() {
+    let (_, v) = exchange(LongTerm);
+    assert!(v.finish("App".into(), Kind::App, None).is_err());
+    let (_, v) = exchange(LongTerm);
+    assert!(v.finish("App".into(), Kind::App, Some(&key(2))).is_err());
+    let (h, v) = exchange(LongTerm);
+    let mut stripped = finish(v);
+    if let Message::CodeFinish { device, .. } = &mut stripped {
+        *device = None
+    }
+    assert!(h.verify(wire(stripped)).is_err());
+
+    let kept = {
+        let (h, v) = exchange(LongTerm);
+        h.verify(finish(v)).unwrap().keep(code())
+    };
+    // A restarted app has only its durable device key. Use a new exporter.
+    let reconnect = || Connection::new(key(1).public(), key(4).public(), Bytes([9; 32]));
+    let (client, start) = Client::retry(reconnect(), code(), LongTerm, kept.attempt()).unwrap();
+    let r = Request::parse(reconnect(), wire(start)).unwrap();
+    assert!(r.retry_key() == Some(key(4).public()));
+    let (h, reply) = r.answer_retry(Some(&kept)).ok().unwrap();
+    let v = client.check(wire(reply)).unwrap();
+    let a = h
+        .verify(wire(v.finish("App".into(), Kind::App, None).unwrap()))
+        .unwrap();
+    assert!(a.identity == key(4).public());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn object_frames_omit_absent_fields() {
+    fn decode(json: &str) -> Result<Message, deskpane_protocol::code::Invalid> {
+        let mut frame = (json.len() as u32).to_be_bytes().to_vec();
+        frame.extend(json.as_bytes());
+        Message::decode(&frame)
+    }
+    let ke1 = "A".repeat(128);
+    let id = "A".repeat(22);
+    let ke3 = "A".repeat(86);
+    let key = "A".repeat(43);
+    assert!(decode(&format!(
+        r#"{{"code_start":{{"version":1,"attempt":"{id}","retry":false,"ke1":"{ke1}"}}}}"#
+    ))
+    .is_ok());
+    assert!(decode(&format!(
+        r#"{{"code_finish":{{"ke3":"{ke3}","name":"[null]","kind":"app"}}}}"#
+    ))
+    .is_ok());
+    for fields in [
+        format!(r#""attempt":"{id}","retry":false,"entry":null"#),
+        format!(r#""attempt":"{id}","retry":null"#),
+        format!(r#""attempt":"{id}","retry":"{key}""#),
+        format!(r#""attempt":"{id}""#),
+        r#""retry":false"#.into(),
+        r#""attempt":"AA","retry":false"#.into(),
+    ] {
+        assert!(decode(&format!(
+            r#"{{"code_start":{{"version":1,"ke1":"{ke1}",{fields}}}}}"#
+        ))
+        .is_err());
+    }
+    assert!(decode(&format!(
+        r#"{{"code_finish":{{"ke3":"{ke3}","name":"App","kind":"app","device":null}}}}"#
+    ))
+    .is_err());
+    assert!(decode(&format!(r#"{{"code_finish":{{"ke3":"{ke3}","name":"App","kind":"app","device":["{key}","{ke3}"]}}}}"#)).is_err());
+    assert!(decode(r#"{"code_error":["busy"]}"#).is_err());
+    assert!(decode(r#"{"code_result":["id","host","token"]}"#).is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn same_device_distinct_attempts() {
+    let (h, v) = exchange(LongTerm);
+    let first = v.attempt();
+    let mut kept = h.verify(finish(v)).unwrap().keep(code());
+    let fresh = || Connection::new(key(1).public(), key(7).public(), Bytes([8; 32]));
+    let (client, start) = Client::start(fresh(), code(), entry()).unwrap();
+    let r = Request::parse(fresh(), wire(start)).unwrap();
+    let second = r.attempt();
+    assert_ne!(first, second);
+    let (host, reply) = r.answer(Some((&code(), LongTerm))).unwrap();
+    let v = client.check(reply).unwrap();
+    assert_eq!(v.attempt(), second);
+    let retry = |id| {
+        let device = || Connection::new(key(1).public(), key(4).public(), Bytes([9; 32]));
+        let (_, m) = Client::retry(device(), code(), LongTerm, id).unwrap();
+        Request::parse(device(), wire(m)).unwrap()
+    };
+    // A lost second finish leaves the first record live.
+    assert!(matches!(
+        retry(second).answer_retry(Some(&kept)),
+        Err(Reason::RetryUnknown)
+    ));
+    assert!(retry(first).answer_retry(Some(&kept)).is_ok());
+    assert!(retry(first).answer(Some((&code(), LongTerm))).is_err());
+    // Replace the record only after successful pairing for the same device.
+    kept = host.verify(finish(v)).unwrap().keep(code());
+    assert!(matches!(
+        retry(first).answer_retry(Some(&kept)),
+        Err(Reason::RetryUnknown)
+    ));
+    assert!(retry(second).answer_retry(Some(&kept)).is_ok());
+    assert!(matches!(
+        retry(second).answer_retry(None),
+        Err(Reason::RetryUnknown)
+    ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn attempt_binding() {
+    let (client, mut start) = begin();
+    if let Message::CodeStart { attempt, .. } = &mut start {
+        attempt.0[0] ^= 1
+    }
+    let (_, reply) = Request::parse(conn(), start)
+        .unwrap()
+        .answer(Some((&code(), Temporary)))
+        .unwrap();
+    assert!(client.check(reply).is_err());
+
+    let (client, mut start) = Client::retry(conn(), code(), Temporary, [7; 16]).unwrap();
+    if let Message::CodeStart { retry, .. } = &mut start {
+        *retry = false
+    }
+    let (_, reply) = Request::parse(conn(), start)
+        .unwrap()
+        .answer(Some((&code(), Temporary)))
+        .unwrap();
+    assert!(client.check(reply).is_err());
+}
