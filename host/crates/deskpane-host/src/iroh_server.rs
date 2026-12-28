@@ -186,6 +186,10 @@ impl IrohServer {
             load_secret(&runtime.store.dir().join("host_iroh.key")).map_err(|e| e.to_string())?;
         let mode = relay_mode(config.relay_url.as_deref())?;
         let use_relay = !matches!(mode, RelayMode::Disabled) && !deskpane_iroh::loopback_only();
+        if matches!(mode, RelayMode::Disabled) {
+            let marker = runtime.store.dir().join(crate::directory::DISABLED);
+            let _ = tokio::fs::write(marker, b"off").await;
+        }
         let name = runtime.state.lock().await.host_name.clone();
         let approvals = runtime.service_gate.is_some()
             && runtime.approval_tx.is_some()

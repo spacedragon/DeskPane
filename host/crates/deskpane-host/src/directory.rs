@@ -30,7 +30,11 @@ pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
-pub(crate) async fn put(client: &reqwest::Client, url: &str, body: Vec<u8>) -> Result<Reply, reqwest::Error> {
+pub(crate) async fn put(
+    client: &reqwest::Client,
+    url: &str,
+    body: Vec<u8>,
+) -> Result<Reply, reqwest::Error> {
     let mut response = client
         .put(url)
         .header("content-type", "application/json")
@@ -41,11 +45,11 @@ pub(crate) async fn put(client: &reqwest::Client, url: &str, body: Vec<u8>) -> R
         .headers()
         .get("retry-after")
         .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse().ok());
+        .and_then(|s| s.parse::<u64>().ok());
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         if chunk.len() > 4096 - data.len() {
-            return Ok(Reply::Unavailable(0));
+            return Ok(Reply::Unavailable(retry.unwrap_or(0).saturating_mul(1000)));
         }
         data.extend_from_slice(&chunk);
     }
@@ -67,6 +71,25 @@ pub(crate) async fn save(path: &Path, reporter: &Reporter) -> bool {
     .is_ok_and(|r| r.is_ok())
 }
 
+pub(crate) const DISABLED: &str = "directory-relay-disabled";
+
+fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update, correcting: bool) {
+    if correcting && update == Update::None {
+        return;
+    }
+    let Some(tx) = pending.take() else { return };
+    let message = match update {
+        Update::ChangeLimited { retry_ms } => format!(
+            "Change limited. Retry in {} seconds.",
+            retry_ms.div_ceil(1000)
+        ),
+        Update::Changed(number) => format!("New number {}", number.digits()),
+        Update::ChangeFailed => "Number unchanged.".into(),
+        Update::None => "Change unconfirmed. Check the current number.".into(),
+    };
+    let _ = tx.send(message);
+}
+
 pub(crate) struct Directory {
     change: mpsc::Sender<oneshot::Sender<String>>,
     task: tokio::task::JoinHandle<()>,
@@ -82,7 +105,7 @@ impl Directory {
     pub async fn change(&self) -> String {
         let (tx, rx) = oneshot::channel();
         if self.change.try_send(tx).is_ok() {
-            if let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(25), rx).await {
+            if let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(45), rx).await {
                 return answer;
             }
         }
@@ -115,6 +138,9 @@ impl Directory {
                 .ok()
                 .and_then(|data| Reporter::restore(&data))
                 .unwrap_or_default();
+            let marker = rt.store.dir().join(DISABLED);
+            let mut reenabled = tokio::fs::try_exists(&marker).await.unwrap_or(false);
+            let mut pending = None;
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -123,7 +149,11 @@ impl Directory {
                     Some(tx) = rx.recv() => Some(tx),
                 };
                 let relay = endpoint.addr().relay_urls().next().map(ToString::to_string);
-                reporter.observe(now(), relay.as_deref(), false);
+                let observed = reporter.observe(now(), relay.as_deref(), reenabled);
+                if observed == Update::ChangeFailed {
+                    finish_change(&mut pending, observed, false);
+                    let _ = save(&path, &reporter).await;
+                }
                 let (active, created) = {
                     let mut codes = rt.pairing_codes.lock().unwrap();
                     codes.host.tick(now());
@@ -133,13 +163,13 @@ impl Directory {
                         std::mem::take(&mut codes.created),
                     )
                 };
-                let old = reporter.number();
                 let time = now();
-                if let Some(tx) = &request {
+                if let Some(tx) = request {
                     if tx.is_closed() || !reporter.change(time) {
-                        let _ = request.unwrap().send("Cannot change number now.".into());
+                        let _ = tx.send("Cannot change number now.".into());
                         continue;
                     }
+                    pending = Some(tx);
                 }
                 let Some(mut report) = reporter.poll(time, &key, active, created) else {
                     continue;
@@ -154,27 +184,18 @@ impl Directory {
                 } else {
                     Reply::Unavailable(0)
                 };
+                let correcting = matches!(reply, Reply::Clock(_) | Reply::Conflict(_));
+                let accepted = matches!(reply, Reply::Accepted(_));
                 let update = reporter.complete(now(), report, reply);
                 if !save(&path, &reporter).await {
                     tracing::warn!("Could not save directory status");
+                } else if reenabled && accepted {
+                    let _ = tokio::fs::remove_file(&marker).await;
+                    reenabled = false;
                 }
                 let number = (!reporter.stale()).then(|| reporter.number()).flatten();
-                if let Some(tx) = request {
-                    let message = match update {
-                        Update::ChangeLimited { retry_ms } => format!(
-                            "Change limited. Retry in {} seconds.",
-                            retry_ms.div_ceil(1000)
-                        ),
-                        _ if number.is_some() && number != old => {
-                            format!("New number {}", number.as_ref().unwrap().digits())
-                        }
-                        _ => "Change unconfirmed. Check the current number.".into(),
-                    };
-                    rt.pairing_codes.lock().unwrap().number = number;
-                    let _ = tx.send(message);
-                } else {
-                    rt.pairing_codes.lock().unwrap().number = number;
-                }
+                rt.pairing_codes.lock().unwrap().number = number;
+                finish_change(&mut pending, update, correcting);
             }
         });
         Some(Self {
@@ -182,5 +203,104 @@ impl Directory {
             task,
             runtime,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskpane_code::Number;
+    const RELAY: &str = "https://relay.example.org/";
+    fn t(ms: u64) -> Time {
+        Time {
+            mono_ms: ms,
+            unix_ms: ms,
+        }
+    }
+    fn ready(key: &SecretKey) -> Reporter {
+        let mut r = Reporter::default();
+        r.observe(t(0), Some(RELAY), false);
+        let report = r.poll(t(0), key, true, true).unwrap();
+        r.complete(
+            t(0),
+            report,
+            Reply::Accepted(Number::canonical("482913053").unwrap()),
+        );
+        r
+    }
+    #[tokio::test]
+    async fn oversized_reply_preserves_delay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/v1/host", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut s, _) = socket.accept().await.unwrap();
+            let mut data = [0; 1024];
+            let _ = s.read(&mut data).await.unwrap();
+            s.write_all(
+                b"HTTP/1.1 429 Limited\r\nContent-Length: 4097\r\nRetry-After: 120\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s.write_all(&[b' '; 4097]).await.unwrap();
+        });
+        let key = SecretKey::generate();
+        let mut r = Reporter::default();
+        r.observe(t(0), Some(RELAY), false);
+        let mut report = r.poll(t(0), &key, true, true).unwrap();
+        let reply = put(&client().unwrap(), &url, std::mem::take(&mut report.body))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(reply, Reply::Unavailable(120_000));
+        r.complete(t(0), report, reply);
+        assert!(r.poll(t(119_999), &key, true, true).is_none());
+        assert!(r.poll(t(120_000), &key, true, true).is_some());
+    }
+    #[test]
+    fn correction_delivers_one_final_answer() {
+        for (first, last, expected) in [
+            (
+                Reply::Clock(100),
+                Reply::Limited(120_000),
+                "Change limited. Retry in 120 seconds.",
+            ),
+            (
+                Reply::Conflict(100),
+                Reply::Accepted(Number::canonical("100000006").unwrap()),
+                "New number 100000006",
+            ),
+        ] {
+            let key = SecretKey::generate();
+            let mut r = ready(&key);
+            let (tx, mut rx) = oneshot::channel();
+            let mut pending = Some(tx);
+            assert!(r.change(t(1)));
+            let a = r.poll(t(1), &key, false, false).unwrap();
+            finish_change(&mut pending, r.complete(t(1), a, first), true);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            let b = r.poll(t(1001), &key, false, false).unwrap();
+            finish_change(&mut pending, r.complete(t(1001), b, last), false);
+            assert_eq!(rx.try_recv().unwrap(), expected);
+            assert!(pending.is_none());
+        }
+    }
+    #[test]
+    fn only_explicit_reenable_reports_again() {
+        let key = SecretKey::generate();
+        let snapshot = ready(&key).snapshot();
+        let mut r = Reporter::restore(&snapshot).unwrap();
+        r.observe(t(1), Some(RELAY), false);
+        assert!(r.poll(t(1), &key, false, false).is_none());
+        r.observe(t(2), None, false);
+        assert!(r.poll(t(2), &key, true, true).is_none());
+        let mut restored = Reporter::restore(&r.snapshot()).unwrap();
+        restored.observe(t(3), Some(RELAY), true);
+        assert!(restored.poll(t(3), &key, false, false).is_some());
     }
 }
