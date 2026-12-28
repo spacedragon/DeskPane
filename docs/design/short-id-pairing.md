@@ -454,7 +454,7 @@ Client                                                          Host
   │── code_start { entry: pass, KE1 } … as in 6.2 ───────────────►│
 ```
 
-- The client uses the IP address that it reached over TCP, never one from the answer. The port is reported because the Host can fall back to another one ([`iroh_server.rs:194`](../../host/crates/deskpane-host/src/iroh_server.rs#L194)). If it does not answer, the client also tries the port that the user entered.
+- The client uses the IP address that it reached over TCP, never one from the answer. The port is reported because the Host can fall back to another one ([`iroh_server.rs:201`](../../host/crates/deskpane-host/src/iroh_server.rs#L201)). If it does not answer, the client also tries the port that the user entered.
 - **The key from `location` is verified by the exchange**, because it is part of the context. Someone who answers with their own key gets one guess and learns nothing else. The optional fingerprint field is no longer needed.
 - `pass` is random, valid once and for one minute. It proves that the client reached the TCP port of the Host, for networks that are not recognized as LAN, for example a VPN.
 - `location` contains nothing secret. The LAN announcement already publishes key and port. The Host answers whenever remote access is on, so the answer says nothing about codes.
