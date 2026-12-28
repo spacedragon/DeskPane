@@ -14,6 +14,8 @@ pub(crate) struct Disk {
     /// How many writes may go on, or `None` if all of them.
     permits: Mutex<Option<usize>>,
     freed: Condvar,
+    /// How many writes have asked, and how many of them went on.
+    asked: AtomicUsize,
     writes: AtomicUsize,
 }
 
@@ -38,6 +40,7 @@ impl Disk {
 
     pub(super) fn turn(&self) {
         let mut permits = self.permits.lock();
+        self.asked.fetch_add(1, SeqCst);
         while *permits == Some(0) {
             self.freed.wait(&mut permits);
         }
@@ -136,8 +139,7 @@ fn changes_during_a_slow_write_are_merged_into_the_next_one() {
     pairings.disk.hold();
     pairings.set_display("a", "first".into());
     // The first write is on its way with nothing but that.
-    pairings.wait("the first write", |state| state.writing);
-    std::thread::sleep(Duration::from_millis(50));
+    pairings.wait("the first write", |_| pairings.disk.asked.load(SeqCst) == 1);
     for enabled in [false, true, false] {
         pairings.set_clipboard("a", enabled);
         assert_eq!(pairings.shown().hosts[0].clipboard_enabled, enabled, "counts at once");
