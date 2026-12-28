@@ -358,6 +358,7 @@ const CHECKED: u32 = WM_APP + 30;
 const COPIED: u32 = WM_APP + 31;
 thread_local! {
     static CHECK: RefCell<TrayPoll<Result<Snapshot>>> = const { RefCell::new(TrayPoll::new()) };
+    static CLOSE_AFTER_COPY: Cell<bool> = const { Cell::new(false) };
     static COPYING: Cell<bool> = const { Cell::new(false) };
     static ATTENTION: Cell<bool> = const { Cell::new(false) };
 }
@@ -443,6 +444,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         COPIED => {
             COPYING.set(false);
+            if CLOSE_AFTER_COPY.take() {
+                DestroyWindow(hwnd);
+                return 0;
+            }
             if w != 0 { error(if w == 2 { tr::menu_changed() } else { tr::copy_failed() }); }
             check(hwnd);
         }
@@ -476,7 +481,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         WM_CLOSE | WM_COMMAND => {
-            if COPYING.get() { return 0; }
             let action = w & 0xffff;
             if msg == WM_COMMAND
                 && (w >> 16 != BN_CLICKED as usize
@@ -484,6 +488,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     || l == 0
                     || l as HWND != GetDlgItem(hwnd, action as _))
             {
+                return 0;
+            }
+            if COPYING.get() {
+                if msg == WM_CLOSE || action == DENY { CLOSE_AFTER_COPY.set(true); }
                 return 0;
             }
             let (id, admin, ready) = CURRENT.with_borrow(|v| {
@@ -762,6 +770,40 @@ mod tests {
                 );
             }
             DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn closing_during_copy_waits_for_success_or_timeout_without_a_second_click() {
+        for status in [0, 1] {
+            CURRENT.set(Some(Review {
+                id: None,
+                purpose: Use::Temporary,
+                expected: None,
+                snapshot: Snapshot::default(),
+                admin: true,
+                started: Instant::now(),
+                attention: None,
+                scale: 96,
+                elevate: false,
+            }));
+            unsafe {
+                let hwnd = create().unwrap();
+                COPYING.set(true);
+                let close = GetDlgItem(hwnd, DENY as _);
+                SendMessageW(hwnd, WM_COMMAND, DENY, 0);
+                assert!(!CLOSE_AFTER_COPY.get());
+                if status == 0 {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                } else {
+                    SendMessageW(hwnd, WM_COMMAND, DENY, close as _);
+                }
+                assert_ne!(IsWindow(hwnd), 0);
+                assert!(CLOSE_AFTER_COPY.get());
+                SendMessageW(hwnd, COPIED, status, 0);
+                assert_eq!(IsWindow(hwnd), 0);
+                assert!(!COPYING.get() && !CLOSE_AFTER_COPY.get());
+            }
         }
     }
 

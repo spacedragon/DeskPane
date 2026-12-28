@@ -4782,3 +4782,8 @@ message!(number_network,
     "Waiting for the network. The short number will appear automatically once connected.",
     "正在等待网络。连接后会自动取得短号。",
     "正在等待網路。連線後會自動取得短號。");
+
+message!(tray_exit_unknown,
+    "DeskPane couldn't check whether anyone is still connected. Connections may stay open. Quit the tray anyway?",
+    "无法确认是否还有人在连接。退出后连接可能仍会保持。仍要退出托盘吗？",
+    "無法確認是否還有人連線。結束後連線可能仍會保持。仍要結束系統匣嗎？");

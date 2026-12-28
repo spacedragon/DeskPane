@@ -17,12 +17,30 @@ const TRAY: u32 = WM_APP + 7;
 const DONE: u32 = WM_APP + 8;
 const POLLED: u32 = WM_APP + 9;
 const ACTION_DONE: u32 = WM_APP + 10;
+// Capture the pipe client on the UI thread so tests can supply a private
+// agent per window while exercising the real queue, workers and messages.
+#[cfg(not(test))]
+fn action_client() -> impl Fn(Request) -> Result<Snapshot> + Send {
+    call
+}
+#[cfg(not(test))]
+use super::{confirm as confirm_exit, service_running as action_running};
+#[cfg(test)]
+use tests::{action_client, action_running, confirm_exit};
+
+#[derive(Clone, Copy)]
+enum Closing {
+    Waiting(std::time::Instant),
+    Checking(std::time::Instant),
+    Asking,
+}
+
 type Operation = Box<dyn FnOnce() -> Result<()> + Send>;
 #[derive(Default)]
 struct Operations {
     queue: std::collections::VecDeque<(usize, Operation)>,
     running: Option<usize>,
-    closing: Option<std::time::Instant>,
+    closing: Option<Closing>,
 }
 
 impl Operations {
@@ -35,12 +53,15 @@ impl Operations {
         true
     }
 
-    fn overdue(&mut self, now: std::time::Instant) -> bool {
-        if self.closing.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(5)) {
-            self.closing = None;
-            return true;
-        }
-        false
+    fn overdue(&mut self, now: std::time::Instant) -> Option<&'static str> {
+        let (at, warning) = match self.closing? {
+            Closing::Waiting(at) => (at, tr::tray_exit_pending()),
+            Closing::Checking(at) => (at, tr::tray_exit_unknown()),
+            Closing::Asking => return None,
+        };
+        if now.duration_since(at) < Duration::from_secs(5) { return None; }
+        self.closing = Some(Closing::Asking);
+        Some(warning)
     }
 
     fn busy(&self) -> bool {
@@ -458,12 +479,15 @@ fn background(hwnd: HWND, id: usize, action: impl FnOnce() -> Result<()> + Send 
 fn pump(hwnd: HWND) {
     if POLL.with_borrow(TrayPoll::pending) { return; }
     let work = OPERATIONS.with_borrow_mut(|ops| {
-        if ops.running.is_some() { return None; }
+        if ops.running.is_some() || matches!(ops.closing, Some(Closing::Asking)) { return None; }
         let (id, action) = if let Some(job) = ops.queue.pop_front() {
             job
-        } else if ops.closing.is_some() && !view().busy {
-            let close: Operation = Box::new(|| {
-                if service_running()? == Some(true) { disconnect_on_exit(call)?; }
+        } else if let Some(Closing::Waiting(at)) = ops.closing {
+            if view().busy { return None; }
+            ops.closing = Some(Closing::Checking(at));
+            let send = action_client();
+            let close: Operation = Box::new(move || {
+                if action_running()? == Some(true) { disconnect_on_exit(send)?; }
                 Ok(())
             });
             (EXIT, close)
@@ -495,16 +519,18 @@ fn disconnect_on_exit(mut send: impl FnMut(Request) -> Result<Snapshot>) -> Resu
 }
 
 fn send_action(hwnd: HWND, id: usize, request: Request) {
-    background(hwnd, id, move || call(request).map(drop));
+    let send = action_client();
+    background(hwnd, id, move || send(request).map(drop));
 }
 
 fn dispatch_disconnect(hwnd: HWND, target: DisconnectTarget) -> Result<()> {
     if target.request(view().snapshot.as_ref()).is_none() {
         return Ok(());
     }
+    let send = action_client();
     background(hwnd, DISCONNECT_DESKTOP, move || {
-        let latest = call(Request::TrayStatus {})?;
-        if let Some(request) = target.request(Some(&latest)) { call(request)?; }
+        let latest = send(Request::TrayStatus {})?;
+        if let Some(request) = target.request(Some(&latest)) { send(request)?; }
         Ok(())
     });
     Ok(())
@@ -673,8 +699,19 @@ unsafe fn offer_action(hwnd: HWND, id: usize, original: Option<&Snapshot>) -> Re
 
 fn request_exit(hwnd: HWND, ask: impl FnOnce() -> bool) {
     if OPERATIONS.with_borrow(|ops| ops.closing.is_none()) && ask() {
-        OPERATIONS.with_borrow_mut(|ops| ops.closing = Some(std::time::Instant::now()));
+        OPERATIONS.with_borrow_mut(|ops| ops.closing = Some(Closing::Waiting(std::time::Instant::now())));
         POLL.with_borrow_mut(TrayPoll::invalidate);
+        pump(hwnd);
+    }
+}
+
+// MessageBox dispatches timer and completion messages. Keep the queue
+// paused while the user decides, without holding a RefCell borrow.
+unsafe fn quit_anyway(hwnd: HWND, warning: &str) {
+    if confirm_exit(warning) {
+        DestroyWindow(hwnd);
+    } else {
+        OPERATIONS.with_borrow_mut(|ops| ops.closing = None);
         pump(hwnd);
     }
 }
@@ -1162,27 +1199,36 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     match msg {
         WM_TIMER => {
             let overdue = OPERATIONS.with_borrow_mut(|ops| ops.overdue(std::time::Instant::now()));
-            if overdue && confirm(tr::tray_exit_pending()) {
-                DestroyWindow(hwnd);
-                return 0;
+            if let Some(warning) = overdue {
+                quit_anyway(hwnd, warning);
+            } else {
+                refresh(hwnd);
             }
-            refresh(hwnd);
         }
         POLLED => match POLL.with_borrow_mut(TrayPoll::take) {
             Some(reply) => apply_poll(hwnd, reply),
             None => refresh(hwnd),
         },
         ACTION_DONE => {
-            let exit = OPERATIONS.with_borrow_mut(|ops| {
-                let exit = ops.running.take() == Some(EXIT) && ops.closing.is_some();
-                if w != 0 { ops.closing = None; }
-                exit
-            });
-            if w != 0 {
-                error(if w == 2 { tr::menu_changed() } else { tr::query_failed() });
-            } else if exit {
-                DestroyWindow(hwnd);
+            let action = OPERATIONS.with_borrow_mut(|ops| ops.running.take());
+            if action == Some(EXIT) {
+                // A late reply cannot undo a decision to stay or satisfy
+                // a new exit request made after the previous check timed out.
+                if !OPERATIONS.with_borrow(|ops| matches!(ops.closing, Some(Closing::Checking(_)))) {
+                    pump(hwnd);
+                } else if w == 0 {
+                    DestroyWindow(hwnd);
+                } else {
+                    OPERATIONS.with_borrow_mut(|ops| ops.closing = Some(Closing::Asking));
+                    quit_anyway(hwnd, tr::tray_exit_unknown());
+                }
                 return 0;
+            }
+            if w != 0 {
+                OPERATIONS.with_borrow_mut(|ops| {
+                    if matches!(ops.closing, Some(Closing::Waiting(_))) { ops.closing = None; }
+                });
+                error(if w == 2 { tr::menu_changed() } else { tr::query_failed() });
             }
             refresh(hwnd);
         }
@@ -1349,6 +1395,7 @@ pub fn run(show: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::local::DesktopVisit;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn an_open_menu_cannot_target_a_replacement_or_a_missing_service_reply() {
@@ -1386,40 +1433,200 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Agent {
+        requests: Vec<Request>,
+        replies: std::collections::VecDeque<Result<Snapshot>>,
+    }
+
+    thread_local! {
+        static AGENT: Arc<Mutex<Agent>> = Arc::default();
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static QUIT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn action_running() -> Result<Option<bool>> {
+        Ok(Some(true))
+    }
+
+    pub(super) fn action_client() -> impl Fn(Request) -> Result<Snapshot> + Send {
+        let agent = AGENT.with(Arc::clone);
+        move |request| {
+            let mut agent = agent.lock().unwrap();
+            agent.requests.push(request);
+            agent.replies.pop_front().expect("unexpected agent request")
+        }
+    }
+
+    pub(super) fn confirm_exit(message: &str) -> bool {
+        WARNINGS.with_borrow_mut(|list| list.push(message.to_owned()));
+        QUIT.take()
+    }
+
+    fn tray(replies: impl IntoIterator<Item = Result<Snapshot>>) -> HWND {
+        AGENT.with(|agent| agent.lock().unwrap().replies.extend(replies));
+        unsafe {
+            // A private message destination. DestroyWindow is real, but the
+            // window never publishes an icon, opens a dialog or calls a service.
+            let hwnd = CreateWindowExW(
+                0, wide("STATIC").as_ptr(), null(), WS_POPUP, 0, 0, 0, 0,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null(),
+            );
+            assert!(!hwnd.is_null());
+            assert_ne!(SetTimer(hwnd, 1, 10_000, None), 0);
+            hwnd
+        }
+    }
+
+    fn completed_action(hwnd: HWND, expected: usize, failed: bool) {
+        unsafe {
+            let mut msg = zeroed();
+            // The timer bounds a missing worker reply. It never drives the test.
+            loop {
+                assert!(GetMessageW(&mut msg, hwnd, WM_TIMER, ACTION_DONE) > 0);
+                assert_ne!(msg.message, WM_TIMER, "missing action completion");
+                if msg.message == ACTION_DONE { break; }
+            }
+            assert_eq!(msg.wParam != 0, failed);
+            assert_eq!(OPERATIONS.with_borrow(|ops| ops.running), Some(expected));
+            proc(hwnd, msg.message, msg.wParam, msg.lParam);
+        }
+    }
+
+    fn failed_exit(hwnd: HWND, quit: bool) {
+        QUIT.set(quit);
+        request_exit(hwnd, || true);
+        completed_action(hwnd, EXIT, true);
+        assert_eq!(WARNINGS.take(), [tr::tray_exit_unknown()]);
+        assert_eq!(unsafe { IsWindow(hwnd) } == 0, quit);
+        if !quit {
+            assert!(!OPERATIONS.with_borrow(Operations::busy));
+        }
+    }
+
+    #[test]
+    fn running_service_without_an_agent_allows_exit() {
+        let hwnd = tray([Err(io::ErrorKind::NotFound.into())]);
+        failed_exit(hwnd, true);
+    }
+
+    #[test]
+    fn repeated_timeouts_offer_exit_after_staying_in_the_tray() {
+        let hwnd = tray((0..3).map(|_| Err(io::ErrorKind::TimedOut.into())));
+        failed_exit(hwnd, false);
+        failed_exit(hwnd, false);
+        failed_exit(hwnd, true);
+        AGENT.with(|agent| assert_eq!(agent.lock().unwrap().requests.len(), 3));
+    }
+
+    #[test]
+    fn refusing_exit_after_a_failed_disconnect_allows_a_fresh_check() {
+        let hwnd = tray([
+            Ok(visit("first")), Err(io::ErrorKind::BrokenPipe.into()),
+            Ok(visit("second")), Ok(Snapshot::default()),
+        ]);
+        failed_exit(hwnd, false);
+        request_exit(hwnd, || true);
+        completed_action(hwnd, EXIT, false);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        assert!(WARNINGS.take().is_empty());
+        AGENT.with(|agent| assert_eq!(agent.lock().unwrap().requests, [
+            Request::TrayStatus {}, Request::Disconnect {},
+            Request::TrayStatus {}, Request::Disconnect {},
+        ]));
+    }
+
+    #[test]
+    fn recovering_agent_disconnects_a_session_after_a_failed_check() {
+        let hwnd = tray([
+            Err(io::ErrorKind::NotFound.into()),
+            Ok(visit("recovered")), Ok(Snapshot::default()),
+        ]);
+        failed_exit(hwnd, false);
+        request_exit(hwnd, || true);
+        completed_action(hwnd, EXIT, false);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        assert!(WARNINGS.take().is_empty());
+        AGENT.with(|agent| assert_eq!(agent.lock().unwrap().requests, [
+            Request::TrayStatus {}, Request::TrayStatus {}, Request::Disconnect {},
+        ]));
+    }
+
     #[test]
     fn exit_waits_for_clicks_behind_a_slow_poll_and_rechecks_after_confirmation() {
         let (release, delay) = std::sync::mpsc::channel();
         let (done, completed) = std::sync::mpsc::channel();
         let shown = visit("one");
+        let hwnd = tray([
+            Ok(shown.clone()), Ok(shown.clone()), Ok(Snapshot::default()),
+            Ok(visit("joined during confirmation")), Ok(Snapshot::default()),
+        ]);
         VIEW.with_borrow_mut(|view| view.snapshot = Some(shown.clone()));
         POLL.with_borrow_mut(|poll| poll.start(move || {
             delay.recv().unwrap();
             (Ok(Some(true)), Some(visit("one")))
         }, move || done.send(()).unwrap()));
         for _ in 0..2 {
-            unsafe { offer_action(null_mut(), CANCEL_CODE, Some(&shown)).unwrap(); }
-            dispatch_disconnect(null_mut(), shown.disconnect_target().unwrap()).unwrap();
+            unsafe { offer_action(hwnd, CANCEL_CODE, Some(&shown)).unwrap(); }
+            dispatch_disconnect(hwnd, shown.disconnect_target().unwrap()).unwrap();
         }
-        request_exit(null_mut(), || true);
-        request_exit(null_mut(), || panic!("duplicate prompt"));
-        // The poll still owns the pipe slot. Inspect and discard these
-        // commands before releasing it so this test cannot call a service.
-        let mut ops = OPERATIONS.take();
-        assert!(ops.running.is_none());
-        assert_eq!(ops.queue.iter().map(|r| r.0).collect::<Vec<_>>(), [CANCEL_CODE, DISCONNECT_DESKTOP]);
-        let at = ops.closing.unwrap();
-        assert!(!ops.overdue(at + Duration::from_secs(4)));
-        assert!(ops.overdue(at + Duration::from_secs(5)));
+        request_exit(hwnd, || true);
+        request_exit(hwnd, || panic!("duplicate prompt"));
+        OPERATIONS.with_borrow(|ops| {
+            assert!(ops.running.is_none());
+            assert_eq!(ops.queue.len(), 2);
+        });
         release.send(()).unwrap();
         completed.recv().unwrap();
-        assert!(POLL.with_borrow_mut(TrayPoll::take).is_none());
+        unsafe { proc(hwnd, POLLED, 0, 0); }
+        for id in [CANCEL_CODE, DISCONNECT_DESKTOP, EXIT] {
+            completed_action(hwnd, id, false);
+        }
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        AGENT.with(|agent| assert_eq!(agent.lock().unwrap().requests, [
+            Request::CancelCode {}, Request::TrayStatus {},
+            Request::DisconnectDesktop { id: "one".into() },
+            Request::TrayStatus {}, Request::Disconnect {},
+        ]));
+    }
 
-        let mut requests = Vec::new();
-        disconnect_on_exit(|request| {
-            requests.push(request);
-            Ok(visit("joined during confirmation"))
-        }).unwrap();
-        assert_eq!(requests, [Request::TrayStatus {}, Request::Disconnect {}]);
+    #[test]
+    fn pending_action_keeps_its_own_timeout_warning_and_runs_once() {
+        let hwnd = tray([Ok(Snapshot::default()), Ok(Snapshot::default())]);
+        send_action(hwnd, CANCEL_CODE, Request::CancelCode {});
+        request_exit(hwnd, || true);
+        OPERATIONS.with_borrow_mut(|ops| {
+            ops.closing = Some(Closing::Waiting(std::time::Instant::now() - Duration::from_secs(5)));
+        });
+        unsafe { proc(hwnd, WM_TIMER, 0, 0); }
+        assert_eq!(WARNINGS.take(), [tr::tray_exit_pending()]);
+        assert_ne!(unsafe { IsWindow(hwnd) }, 0);
+        request_exit(hwnd, || true);
+        completed_action(hwnd, CANCEL_CODE, false);
+        completed_action(hwnd, EXIT, false);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        AGENT.with(|agent| assert_eq!(agent.lock().unwrap().requests, [
+            Request::CancelCode {}, Request::TrayStatus {},
+        ]));
+    }
+
+    #[test]
+    fn late_failure_after_the_exit_deadline_does_not_prompt_twice() {
+        let hwnd = tray([Err(io::ErrorKind::TimedOut.into()), Ok(Snapshot::default())]);
+        request_exit(hwnd, || true);
+        OPERATIONS.with_borrow_mut(|ops| {
+            let now = std::time::Instant::now();
+            ops.closing = Some(Closing::Checking(now - Duration::from_secs(5)));
+            assert!(ops.overdue(now - Duration::from_secs(1)).is_none());
+        });
+        unsafe { proc(hwnd, WM_TIMER, 0, 0); }
+        assert_eq!(WARNINGS.take(), [tr::tray_exit_unknown()]);
+        request_exit(hwnd, || true);
+        completed_action(hwnd, EXIT, true);
+        assert!(WARNINGS.take().is_empty());
+        assert_ne!(unsafe { IsWindow(hwnd) }, 0);
+        completed_action(hwnd, EXIT, false);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
     }
 
     #[test]
