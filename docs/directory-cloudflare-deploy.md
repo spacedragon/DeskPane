@@ -72,15 +72,26 @@ Needs an account login with the right to create Workers and to change `deskpane.
    | Requests | 20 in 10 seconds |
    | Then | Block for 10 seconds |
 
-   **On the free plan a rule can match the path, but not the hostname [docs].** So this rule also covers `deskpane.app/v1/`, which does not exist. Check it with two bursts, because the rule reacts with a delay: some requests, mostly in the second burst, must get HTTP 429 without JSON.
+   **On the free plan a rule can match the path, but not the hostname [docs].** So this rule also covers `deskpane.app/v1/`, which does not exist. Check it with two bursts, because the rule reacts with a delay: some requests, mostly in the second burst, must get HTTP 429.
 
    ```bash
    for burst in 60 20; do
      for i in $(seq $burst); do
-       curl -s -o /dev/null -w '%{http_code}\n' https://id.deskpane.app/v1/numbers/1 &
+       curl -s -o /dev/null -H 'Origin: https://deskpane.app' -H 'Accept: application/json' \
+         -w '%{http_code} | %{content_type} | CORS: %header{access-control-allow-origin} | Retry-After: %header{retry-after}\n' \
+         https://id.deskpane.app/v1/numbers/1 &
      done | sort | uniq -c
    done
    ```
+
+   This needs curl 7.84 or later. The number `1` is wrong on purpose. The Worker refuses it with 400 before any limit of its own, so every 429 here comes from the rule. The two kinds of lines look like this:
+
+   ```text
+   400 | application/json | CORS: https://deskpane.app | Retry-After:
+   429 | text/plain | CORS: | Retry-After: 7
+   ```
+
+   The second line is what was seen on 2026-12-28 **[live]**, not a promise: the format of Cloudflare's own errors can change, and can also be [JSON](https://developers.cloudflare.com/fundamentals/reference/error-responses/) **[docs]**. If it does, compare it with [the protocol](../protocol/directory.md#answers-that-do-not-come-from-the-directory).
 
    **[live]** Of 60 requests at the same time, about 4 got 429. Of 20 requests right after them, 10 did. About 13 seconds later, requests were answered again. So the rule slows down a flood, but lets a large part of a short burst through.
 

@@ -54,18 +54,21 @@ Errors are `{ "error": "…" }`:
 
 ### Answers that do not come from the directory
 
-Cloudflare answers some requests itself, before they reach the directory: when an address sends too many requests in a short time (429), when the free daily limit is used up, or when something is wrong. **These answers are not JSON and have no CORS header.** So there are two kinds of 429:
+Cloudflare answers some requests itself, before they reach the directory: when an address sends too many requests in a short time (429, error 1015), when the free daily limit is used up (error 1027), or when something is wrong. Their format is not fixed. [Cloudflare documents](https://developers.cloudflare.com/fundamentals/reference/error-responses/) HTML, Markdown and **also JSON**, depending on the `Accept` header and the settings of the zone. **Therefore decide by the content, not by the status or the content type:**
 
-| | From the directory | From Cloudflare |
+- An answer comes from the directory only if its body is a JSON object in the format above: `record`, `number` or `{}` with 200, or an `error` from the table with the status next to it.
+- **Only a 429 with `"error": "limited"` is a limit of the directory.** Treat every other 429 as `unavailable`.
+- Treat everything else that is not in this format as `unavailable` too, and never as `not_found`. The JSON of Cloudflare has fields such as `error_code` and `status`, but no `error`.
+
+| | Limit of the directory | Any other 429 |
 | --- | --- | --- |
-| Reason | A limit in the table below | More than about 20 requests in 10 seconds from one address |
-| Body | `{ "error": "limited" }` | Not JSON |
-| App or Host | Wait for `Retry-After` | Wait at least 15 seconds |
-| Web page | Can read status, body and `Retry-After` | `fetch` fails with a `TypeError`, as without a network |
+| Reason | A limit in the table below | Normally more than about 20 requests in 10 seconds from one address |
+| App or Host | Wait for `Retry-After` | Treat as `unavailable`: wait for `Retry-After` if there is one, otherwise 15 seconds, and double the wait with each further failure |
+| Web page | Can read status, body and `Retry-After` | Can read nothing if the CORS header is missing. `fetch` then fails with a `TypeError`, as without a network. Wait 15 seconds and double as well |
 
-- Check the content type before parsing. Treat every answer that is not JSON as `unavailable`, whatever its status is, and never as `not_found`.
-- Wait at least 15 seconds before the next try, and double the wait each time. Do not rely on `Retry-After` in such an answer.
-- A page cannot tell this 429 from a missing connection. It should say that the directory cannot be reached, not that the number is wrong.
+A page often cannot tell such a 429 from a missing connection. It should say that the directory cannot be reached, not that the number is wrong.
+
+Seen on `id.deskpane.app` on 2026-12-28, with `Accept: application/json` and an allowed `Origin`: a 429 with `text/plain`, the body `error code: 1015`, `Retry-After: 7` and no CORS header. This is an example, not a promise. Cloudflare can change it at any time.
 
 ## Lifetime and limits
 
