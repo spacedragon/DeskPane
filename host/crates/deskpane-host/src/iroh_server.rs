@@ -1,3 +1,6 @@
+#[cfg(any(windows, test))]
+mod relay_dns;
+
 use std::{
     fs,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -106,6 +109,10 @@ async fn bind_endpoint(
             .expect("valid IPv4 wildcard socket address")
             .bind_addr_with_opts(v6, BindOpts::default().set_is_required(false))
             .expect("valid IPv6 wildcard socket address");
+    }
+    #[cfg(windows)]
+    if let Some(dns) = relay_dns::resolver(&mode, deskpane_iroh::loopback_only()) {
+        builder = builder.dns_resolver(dns);
     }
     deskpane_iroh::confine(builder, mode, port)?
         .bind()
