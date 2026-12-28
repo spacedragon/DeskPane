@@ -95,7 +95,7 @@ impl App {
     }
 
     fn files(&self) -> Vec<(String, String)> {
-        std::fs::read_dir(self.profile.path())
+        let mut files: Vec<_> = std::fs::read_dir(self.profile.path())
             .unwrap()
             .map(|file| file.unwrap())
             .filter(|file| file.file_type().unwrap().is_file())
@@ -104,7 +104,10 @@ impl App {
                 let name = file.file_name().into_string().unwrap();
                 (name, String::from_utf8_lossy(&text).into_owned())
             })
-            .collect()
+            .collect();
+        // The order of a directory is not defined.
+        files.sort();
+        files
     }
 
     fn panel(&mut self) -> Panel {

@@ -319,7 +319,7 @@ pub struct AppController {
     // Pairing state
     pub pairing_in_progress: bool,
     pub pairing_status: Option<Result<String, String>>,
-    pair_generation: u64,
+    pub(super) pair_generation: u64,
     pending_pair_target: Option<PendingPair>,
     codes: crate::transport::code::Codes,
     /// Why the last exchange with a code failed.
