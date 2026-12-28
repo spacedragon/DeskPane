@@ -95,7 +95,7 @@ fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update) 
             retry_ms.div_ceil(1000)
         ),
         Update::Changed(number) => format!("New number {}", number.digits()),
-        Update::ChangeFailed => "Number unchanged.".into(),
+        Update::ChangeFailed => "Number unchanged. Please wait a moment and try again.".into(),
         Update::None => "Change unconfirmed. Check the current number.".into(),
     };
     let _ = tx.send(message);
@@ -370,8 +370,14 @@ mod tests {
     #[test]
     fn one_click_gets_one_answer_even_on_clock_or_conflict() {
         for (reply, expected) in [
-            (Reply::Clock(100), "Number unchanged."),
-            (Reply::Conflict(100), "Number unchanged."),
+            (
+                Reply::Clock(100),
+                "Number unchanged. Please wait a moment and try again.",
+            ),
+            (
+                Reply::Conflict(100),
+                "Number unchanged. Please wait a moment and try again.",
+            ),
             (
                 Reply::Limited(120_000),
                 "Change limited. Retry in 120 seconds.",
