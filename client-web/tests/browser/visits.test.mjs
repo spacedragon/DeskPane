@@ -347,12 +347,15 @@ test('a real occupied desktop stops automatic recovery after twelve seconds and 
   await page.evaluate(async () => {
     const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
     const { open } = RelayTransport.prototype;
+    const { retryClock } = await import(new URL('./reconnect.js', document.querySelector('script[src$="main.js"]').src));
     const resume = new Promise((go) => { window.resumeNetwork = go; });
     window.retries = [];
     RelayTransport.prototype.open = async function (options) {
       if (window.cutNetwork) {
         await resume;
         window.retries.push({ automatic: options.automatic, at: performance.now() });
+        if (window.retries.length === 2) throw { kind: 'client', code: 'connection_lost' };
+        if (window.retries.length === 4) return new Promise(() => {});
       }
       try {
         const link = await open.call(this, options);
@@ -363,7 +366,18 @@ test('a real occupied desktop stops automatic recovery after twelve seconds and 
         };
         return link;
       } catch (error) {
-        if (error.code === 'session_busy') window.firstBusy ??= performance.now();
+        if (error.code === 'session_busy' && !window.firstBusy) {
+          window.firstBusy = performance.now();
+          window.now = window.firstBusy;
+          retryClock.now = () => window.now;
+          retryClock.cancel = (id) => { if (id) window[id] = null; };
+          retryClock.schedule = (fn, ms) => {
+            const id = ms === 12_000 ? 'deadline' : 'retry';
+            if (id === 'deadline') window.due = window.now + ms;
+            window[id] = fn;
+            return id;
+          };
+        }
         throw error;
       }
     };
@@ -374,13 +388,40 @@ test('a real occupied desktop stops automatic recovery after twelve seconds and 
   await until('guest disconnected', async () => !await host('active'));
   assert.equal(await host('take'), true);
   await page.evaluate(() => window.resumeNetwork());
-  await page.waitForFunction(() => window.firstBusy);
+  await page.waitForFunction(() => window.deadline && window.retry);
+  await page.evaluate(async () => {
+    window.hide = (hidden) => {
+      Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('online'));
+    };
+    window.now += 1000;
+    window.retry();
+    await Promise.resolve();
+    await Promise.resolve();
+    window.hide(true);
+    window.now += 6000;
+    window.retry();
+  });
+  assert.equal(await page.evaluate(() => window.retries.length), 2);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: false });
+    window.retry = null;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForFunction(() => !!window.retry);
+  await page.evaluate(() => {
+    window.now += 1000;
+    window.retry();
+  });
+  await page.waitForFunction(() => window.retries.length === 4);
+  await page.evaluate(() => { window.now = window.due; window.deadline(); });
   await page.locator('#reason').filter({ hasText: /Another device/ }).waitFor();
   const { elapsed, attempts } = await page.evaluate(() => ({
-    elapsed: performance.now() - window.firstBusy, attempts: window.retries,
+    elapsed: window.now - window.firstBusy, attempts: window.retries,
   }));
-  assert.ok(elapsed >= 12_000);
-  assert.ok(attempts.length > 1 && attempts.length <= 12);
+  assert.equal(elapsed, 12_000);
+  assert.equal(attempts.length, 4);
   assert.ok(attempts.every((attempt) => attempt.automatic));
   await host('release');
   await until('paired device disconnected', async () => !await host('active'));
@@ -588,9 +629,9 @@ test('a hidden tab resumes after skipping a busy retry and gets a new gap after 
   await page.locator('#cover').waitFor({ state: 'hidden' });
 
   // The next successful Hello is in the background and has no first frame.
-  await page.evaluate(() => { window.hide(true); window.cut(); });
+  await page.evaluate(() => { window.cut(); });
   await until('first background loss', async () => !await host('active'));
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.evaluate(() => { window.dispatchEvent(new Event('online')); window.hide(true); });
   await page.waitForFunction(() => window.welcomes === 3);
   await page.evaluate(() => {
     const now = performance.now.bind(performance);

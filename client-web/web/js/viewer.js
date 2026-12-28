@@ -3,7 +3,7 @@ import { audioFormat, Sound } from './audio.js';
 import { Desktop } from './desktop.js';
 import { Input, keyName, Wheel } from './input.js';
 import { known, label, t } from './i18n.js';
-import { BUSY_MS, GAP_MS, retryDelay } from './reconnect.js';
+import { BUSY_MS, GAP_MS, retryClock, retryDelay } from './reconnect.js';
 import { Touch } from './touch.js';
 import { Picture, videoCodecs } from './video.js';
 import { View } from './view.js';
@@ -93,9 +93,9 @@ export class Viewer {
   }
 
   async #attempt(run) {
-    clearTimeout(run.wait);
+    retryClock.cancel(run.wait);
     run.wait = null;
-    const now = performance.now();
+    const now = retryClock.now();
     if (run.busy && now - run.busy.since >= BUSY_MS) return this.#stopRetry(run, run.busy.error);
     // VisitTransport checks the tab's own deadline, including after a reload.
     if (run.transport.access === 'legacy' && run.tries && now - run.since >= GAP_MS.legacy) {
@@ -112,13 +112,18 @@ export class Viewer {
     }
     // Someone left while the Host was still answering.
     if (run !== this.#run || run.attempt !== attempt) return link.close({ end: run.transport.access === 'legacy' && run !== this.#run });
+    // A delayed timer cannot extend consent when the page wakes up.
+    if (run.busy && retryClock.now() - run.busy.since >= BUSY_MS) {
+      link.close();
+      return this.#stopRetry(run, run.busy.error);
+    }
     try {
       run.transport.connected?.();
     } catch (error) {
       link.close();
       return this.#exit(error);
     }
-    clearTimeout(run.busy?.timer);
+    retryClock.cancel(run.busy?.timer);
     run.busy = null;
     // A hidden desktop can receive Welcome without ever displaying a frame.
     run.tries = 0;
@@ -153,21 +158,21 @@ export class Viewer {
   }
 
   #failed(run, error) {
-    const now = performance.now();
+    const now = retryClock.now();
     if (!run.tries++) run.since = now;
+    if (run.busy && now - run.busy.since >= BUSY_MS && error.message !== 'taken_over') {
+      return this.#stopRetry(run, run.busy.error);
+    }
     run.transport.lost?.();
     if (error.code === 'session_busy' && !run.busy) {
       // Bound the whole busy period, including a stalled follow-up Hello.
-      const timer = setTimeout(() => {
+      const timer = retryClock.schedule(() => {
         if (run !== this.#run) return;
         run.attempt = null;
         run.transport.abort();
         this.#stopRetry(run, error);
       }, BUSY_MS);
       run.busy = { since: now, error, timer };
-    } else if (error.code !== 'session_busy') {
-      clearTimeout(run.busy?.timer);
-      run.busy = null;
     }
     const delay = retryDelay(error, {
       access: run.transport.access, attempt: run.tries, elapsed: now - run.since,
@@ -178,25 +183,23 @@ export class Viewer {
     this.#cover(run.resuming || run.busy ? { title: t('reconnecting'), busy: true }
       : { title: t('connecting'), text: this.explain(error), busy: true });
     // A hidden page cannot show anything. It continues when it is back.
-    run.wait = setTimeout(() => {
+    run.wait = retryClock.schedule(() => {
       run.wait = null;
       if (run !== this.#run) return;
-      if (!document.hidden) return this.#attempt(run);
-      clearTimeout(run.busy?.timer);
-      run.busy = null;
+      if (!document.hidden) this.#attempt(run);
     }, delay);
   }
 
   #stopRetry(run, error) {
-    clearTimeout(run.wait);
-    clearTimeout(run.busy?.timer);
+    retryClock.cancel(run.wait);
+    retryClock.cancel(run.busy?.timer);
     return run.transport.access === 'legacy' ? this.#stopped(error) : this.#exit(error);
   }
 
   /** The page or the network is back, so waiting longer makes no sense. */
   #hurry() {
     const run = this.#run;
-    if (!run || run.stopped || this.#desktop || !run.tries) return;
+    if (document.hidden || !run || run.stopped || this.#desktop || !run.tries) return;
     run.transport.abort();
     this.#attempt(run);
   }
@@ -230,8 +233,8 @@ export class Viewer {
     const run = this.#run;
     if (!run) return;
     this.#run = null;
-    clearTimeout(run.wait);
-    clearTimeout(run.busy?.timer);
+    retryClock.cancel(run.wait);
+    retryClock.cancel(run.busy?.timer);
     const notified = end && !!this.#desktop;
     this.#desktop?.stop({ end });
     run.transport.abort();

@@ -1,6 +1,11 @@
 // Session keys expire sooner than guests. The Host enforces both deadlines.
 export const GAP_MS = { legacy: 180_000, guest: 300_000 };
 export const BUSY_MS = 12_000;
+export const retryClock = {
+  now: () => performance.now(),
+  schedule: (fn, ms) => setTimeout(fn, ms),
+  cancel: (timer) => clearTimeout(timer),
+};
 const TRANSIENT = new Set([
   'relay_unreachable', 'host_unreachable', 'connection_lost', 'network_unavailable', 'host_timeout',
 ]);
