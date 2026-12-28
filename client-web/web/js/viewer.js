@@ -206,7 +206,7 @@ export class Viewer {
     run.wait = retryClock.schedule(() => {
       run.wait = null;
       if (run !== this.#run) return;
-      if (!document.hidden) this.#attempt(run);
+      this.#attempt(run);
     }, delay);
   }
 
@@ -220,9 +220,13 @@ export class Viewer {
   #hurry() {
     const run = this.#run;
     if (document.hidden || !run || run.stopped || this.#desktop) return;
-    if (!run.tries && !run.deferred && this.#busyElapsed(run) < BUSY_MS) return;
-    run.transport.abort();
-    this.#attempt(run);
+    if (this.#busyElapsed(run) >= BUSY_MS) {
+      run.attempt = null;
+      run.transport.abort();
+      return this.#stopRetry(run, run.busy.error);
+    }
+    // Wake queued work only. An in-flight Hello may still own a lookup.
+    if (run.wait != null || run.deferred) this.#attempt(run);
   }
 
   #stopped(error) {
