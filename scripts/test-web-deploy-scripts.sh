@@ -14,6 +14,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -975,12 +976,66 @@ wait
                 raise SystemExit("FAIL [pg-overlap] mock launcher/child did not start before command timeout")
             assert_pids_dead([("launcher", overlap_lpid), ("child", overlap_cpid)], overlap_ticks, "pg-overlap")
 
-            # 11e (r5071456035): Startup boundary — tiny remaining budget right as
-            # post-pass cf process starts must never leak the spawned process group
-            # or allow a late success.
-            overlap_lpid.unlink(missing_ok=True)
-            overlap_cpid.unlink(missing_ok=True)
-            overlap_ticks.unlink(missing_ok=True)
+            # 11e & 11f (r5071513575): Deterministic slow second Popen launch tests
+            # using a test-only PYTHONPATH sitecustomize wrapper (zero production
+            # hooks) so HTTP never expires early and we strictly assert:
+            #   - 2nd launch actually occurred & wrote BOTH launcher and child PIDs
+            #   - Complete budget exhaustion during 2nd Popen skips communicate()
+            #     and triggers immediate process-group cleanup
+            #   - Partial budget exhaustion during 2nd Popen caps communicate()
+            #     by the updated post-Popen remainder (not pre-launch budget)
+            #   - Both launcher & TERM-ignoring child are dead with zero post-exit ticks
+            slow_inj = tmp / "slow-inj"
+            slow_inj.mkdir()
+            slow_trace = tmp / "slow_trace.jsonl"
+            (slow_inj / "sitecustomize.py").write_text(
+                f"""import json, os, pathlib, subprocess, time
+_orig_popen = subprocess.Popen
+_trace_path = pathlib.Path({str(slow_trace)!r})
+_orig_killpg = os.killpg
+_kill_events = []
+
+def _tracked_killpg(pgid, sig):
+    _kill_events.append({{"event": "killpg", "pgid": pgid, "sig": int(sig), "t": time.monotonic()}})
+    with _trace_path.open("a") as f:
+        f.write(json.dumps(_kill_events[-1]) + "\\n")
+    return _orig_killpg(pgid, sig)
+
+os.killpg = _tracked_killpg
+
+class _SlowSecondPopen(_orig_popen):
+    _n = 0
+    def __init__(self, *args, **kwargs):
+        _SlowSecondPopen._n += 1
+        self._idx = _SlowSecondPopen._n
+        t_start = time.monotonic()
+        super().__init__(*args, **kwargs)
+        delay = float(os.environ.get("TEST_SLOW_SECOND_DELAY", "0"))
+        if self._idx == 2 and delay > 0:
+            time.sleep(delay)
+        with _trace_path.open("a") as f:
+            f.write(json.dumps({{
+                "event": "popen_done",
+                "idx": self._idx,
+                "pid": self.pid,
+                "spawn_elapsed": time.monotonic() - t_start,
+            }}) + "\\n")
+
+    def communicate(self, input=None, timeout=None):
+        with _trace_path.open("a") as f:
+            f.write(json.dumps({{
+                "event": "communicate",
+                "idx": self._idx,
+                "pid": self.pid,
+                "timeout": timeout,
+            }}) + "\\n")
+        return super().communicate(input=input, timeout=timeout)
+
+subprocess.Popen = _SlowSecondPopen
+""",
+                encoding="utf-8",
+            )
+
             boundary_bin = tmp / "boundary-bin"
             boundary_bin.mkdir()
             boundary_call = tmp / "boundary_call.txt"
@@ -999,7 +1054,7 @@ import os, pathlib, signal, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 pathlib.Path({str(overlap_cpid)!r}).write_text(str(os.getpid()))
 ticks = pathlib.Path({str(overlap_ticks)!r})
-for i in range(100):
+for i in range(200):
     with ticks.open('a') as f: f.write(f'{{i}}\\n'); f.flush()
     time.sleep(0.05)
 " &
@@ -1008,23 +1063,90 @@ wait
                 encoding="utf-8",
             )
             boundary_npx.chmod(0o755)
-            boundary_env = dict(os.environ, PATH=f"{boundary_bin}:{os.environ['PATH']}")
-            state["root_delay"] = 0.35
+
+            # 11e: Complete exhaustion during slow 2nd Popen — communicate() MUST NOT
+            # be called on call #2; immediate SIGKILL cleanup must run and reap both PIDs.
+            boundary_call.unlink(missing_ok=True)
+            overlap_lpid.unlink(missing_ok=True)
+            overlap_cpid.unlink(missing_ok=True)
+            overlap_ticks.unlink(missing_ok=True)
+            slow_trace.unlink(missing_ok=True)
+            env_11e = dict(
+                os.environ,
+                PATH=f"{boundary_bin}:{os.environ['PATH']}",
+                PYTHONPATH=str(slow_inj),
+                TEST_SLOW_SECOND_DELAY="0.85",
+            )
             assert_fail(
                 run(
                     [
                         "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
                         "--expected-version", "11111111-1111-4111-8111-111111111111",
-                        "--wait-seconds", "0.45", "--retry-interval", "0.2", "--cf-timeout", "30",
+                        "--wait-seconds", "0.7", "--retry-interval", "0.2", "--cf-timeout", "30",
                         "--ca-bundle", str(cert_pem),
                     ],
-                    env=boundary_env,
+                    env=env_11e,
                 ),
-                "wait budget",
-                "startup-boundary timeout during post-pass cf spawn leaks no processes",
+                "expired during cf process launch",
+                "11e complete exhaustion during slow 2nd Popen skips communicate and cleans up",
             )
-            state["root_delay"] = 0.0
-            assert_pids_dead([("launcher", overlap_lpid), ("child", overlap_cpid)], overlap_ticks, "pg-startup-boundary")
+            events_11e = [json.loads(line) for line in slow_trace.read_text().splitlines() if line.strip()]
+            popen2 = [e for e in events_11e if e["event"] == "popen_done" and e["idx"] == 2]
+            comm2 = [e for e in events_11e if e["event"] == "communicate" and e["idx"] == 2]
+            kills2 = [e for e in events_11e if e["event"] == "killpg" and popen2 and e["pgid"] == popen2[0]["pid"]]
+            if len(popen2) != 1:
+                raise SystemExit(f"FAIL [11e] expected 2nd Popen launch to occur, got events={events_11e}")
+            if comm2:
+                raise SystemExit(f"FAIL [11e] communicate() must NOT run when budget expired during Popen: {comm2}")
+            if not any(k["sig"] == int(signal.SIGKILL) for k in kills2):
+                raise SystemExit(f"FAIL [11e] expected SIGKILL cleanup for 2nd launch pgid {popen2[0]['pid']}, got {kills2}")
+            if not overlap_lpid.exists() or not overlap_cpid.exists():
+                raise SystemExit("FAIL [11e] both launcher and child PID files must exist to prove 2nd launch actually spawned")
+            assert_pids_dead([("launcher", overlap_lpid), ("child", overlap_cpid)], overlap_ticks, "11e-complete-exhaust")
+            print(f"[ok] 11e trace verified: 2nd launch pid={popen2[0]['pid']}, comm_called=False, SIGKILL cleanup recorded")
+
+            # 11f: Partial exhaustion during slow 2nd Popen — communicate() runs with
+            # strictly updated remainder (min(cmd_rem, total_rem) << pre-launch cf_timeout),
+            # then cleans up both launcher and TERM-ignoring child.
+            boundary_call.unlink(missing_ok=True)
+            overlap_lpid.unlink(missing_ok=True)
+            overlap_cpid.unlink(missing_ok=True)
+            overlap_ticks.unlink(missing_ok=True)
+            slow_trace.unlink(missing_ok=True)
+            env_11f = dict(
+                os.environ,
+                PATH=f"{boundary_bin}:{os.environ['PATH']}",
+                PYTHONPATH=str(slow_inj),
+                TEST_SLOW_SECOND_DELAY="0.45",
+            )
+            assert_fail(
+                run(
+                    [
+                        "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                        "--expected-version", "11111111-1111-4111-8111-111111111111",
+                        "--wait-seconds", "2.0", "--retry-interval", "0.5", "--cf-timeout", "0.75",
+                        "--ca-bundle", str(cert_pem),
+                    ],
+                    env=env_11f,
+                ),
+                "timed out after 0.75s",
+                "11f partial exhaustion during slow 2nd Popen caps communicate by updated remainder",
+            )
+            events_11f = [json.loads(line) for line in slow_trace.read_text().splitlines() if line.strip()]
+            popen2_f = [e for e in events_11f if e["event"] == "popen_done" and e["idx"] == 2]
+            comm2_f = [e for e in events_11f if e["event"] == "communicate" and e["idx"] == 2]
+            kills2_f = [e for e in events_11f if e["event"] == "killpg" and popen2_f and e["pgid"] == popen2_f[0]["pid"]]
+            if len(popen2_f) != 1 or len(comm2_f) != 1:
+                raise SystemExit(f"FAIL [11f] expected 2nd Popen + 1 communicate call, got {events_11f}")
+            used_timeout = comm2_f[0]["timeout"]
+            if used_timeout is None or used_timeout > 0.35 or used_timeout <= 0:
+                raise SystemExit(f"FAIL [11f] expected updated post-Popen timeout <= 0.35s (not pre-launch 0.75s), got {used_timeout}")
+            if not any(k["sig"] == int(signal.SIGKILL) for k in kills2_f):
+                raise SystemExit(f"FAIL [11f] expected SIGKILL cleanup for 2nd launch pgid {popen2_f[0]['pid']}, got {kills2_f}")
+            if not overlap_lpid.exists() or not overlap_cpid.exists():
+                raise SystemExit("FAIL [11f] both launcher and child PID files must exist to prove 2nd launch actually spawned")
+            assert_pids_dead([("launcher", overlap_lpid), ("child", overlap_cpid)], overlap_ticks, "11f-partial-exhaust")
+            print(f"[ok] 11f trace verified: 2nd launch pid={popen2_f[0]['pid']}, updated comm_timeout={used_timeout:.3f}s (<=0.35s vs 0.75s pre-launch), SIGKILL cleanup recorded")
 
             if sibling.poll() is not None:
                 raise SystemExit("FAIL [pg-isolation] unrelated sibling process was affected by cleanup")

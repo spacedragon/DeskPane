@@ -263,7 +263,9 @@ def check_expected_version():
         return
     env = dict(os.environ, CF_SEND_TELEMETRY="false", NO_COLOR="1")
     with suspend_watchdog():
-        timeout = require_budget("cf workers deployments list", cf_timeout)
+        # Fail fast before spawning if the total monotonic budget already expired.
+        require_budget("cf workers deployments list", cf_timeout)
+        cmd_deadline = time.monotonic() + cf_timeout
         proc = subprocess.Popen(
             ["npx", "cf", "workers", "deployments", "list", "--worker", worker_name],
             cwd=str(cf_dir),
@@ -274,7 +276,20 @@ def check_expected_version():
             start_new_session=True,
         )
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
+            # Recompute both total and single-command remaining monotonic budgets
+            # after Popen returns so a slow launch never grants extra wait time.
+            total_rem = remaining_budget()
+            if total_rem is not None and total_rem <= 0:
+                raise DeadlineExceeded(
+                    f"total wait budget ({wait_seconds:g}s) expired during cf process launch"
+                )
+            cmd_rem = cmd_deadline - time.monotonic()
+            if cmd_rem <= 0:
+                raise VerifyError(
+                    f"cf workers deployments list timed out after {cf_timeout:g}s during launch"
+                )
+            comm_timeout = cmd_rem if total_rem is None else min(cmd_rem, total_rem)
+            stdout, stderr = proc.communicate(timeout=comm_timeout)
         except subprocess.TimeoutExpired as exc:
             terminate_process_group(proc)
             if deadline is not None and (remaining_budget() or 0.0) <= 0:
@@ -283,7 +298,7 @@ def check_expected_version():
                 ) from exc
             if deadline is not None:
                 raise VerifyError(
-                    f"cf workers deployments list timed out after {timeout:g}s"
+                    f"cf workers deployments list timed out after {cf_timeout:g}s"
                 ) from exc
             fail(f"cf workers deployments list timed out after {cf_timeout:g}s")
         except BaseException:
