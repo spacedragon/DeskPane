@@ -573,14 +573,16 @@ fn a_relay_that_any_connection_found_is_saved() {
 fn a_newer_pairing_hides_only_earlier_long_term_attempts() {
     let (host, mut app) = (host("Office"), App::new());
     let (_, record) = visitor(&host);
-    let lost = |attempt| crate::model::pending::Pending::new([attempt; 16], record.address.clone());
+    let lost = |attempt| Pending::new([attempt; 16], record.address.clone());
     app.act(|ctrl, cx| {
         ctrl.codes.pending.add(lost(1)).unwrap();
         ctrl.refresh_unfinished(cx);
     });
     app.until("the earlier attempt", |ctrl| ctrl.unfinished().len() == 1);
     app.enter(host.way(), &code(&host, Purpose::LongTerm));
-    app.until("it is not offered", |ctrl| ctrl.unfinished().is_empty());
+    // At once, before the disk follows.
+    app.act(|ctrl, _| assert!(ctrl.unfinished().is_empty()));
+    app.until("the disk", |ctrl| ctrl.codes.pending.list().iter().all(|entry| entry.superseded));
     // It ends by itself, and a later one is offered again.
     app.act(|ctrl, cx| {
         assert_eq!(ctrl.codes.pending.list().len(), 1);
@@ -589,6 +591,45 @@ fn a_newer_pairing_hides_only_earlier_long_term_attempts() {
     });
     app.until("the later attempt", |ctrl| ctrl.unfinished().len() == 1);
     app.act(|ctrl, _| assert_eq!(ctrl.unfinished()[0].attempt, [2; 16]));
+}
+
+#[test]
+fn what_was_read_before_a_pairing_brings_no_attempt_back() {
+    let addr = |key| deskpane_iroh::EndpointAddr::new(key).with_ip_addr("192.0.2.20:39450".parse().unwrap());
+    let host = deskpane_iroh::SecretKey::generate().public();
+    let address = format!("{}{}", deskpane_iroh::PREFIX, deskpane_iroh::EndpointTicket::new(addr(host)));
+    let lost = |attempt| Pending::new([attempt; 16], address.clone());
+    let offered = |list: &Unfinished| list.list.iter().map(|lost| lost.attempt[0]).collect::<Vec<_>>();
+    let mut list = Unfinished::default();
+    let first = list.next_revision();
+    list.read(first, vec![lost(1)]);
+    assert_eq!(offered(&list), [1]);
+
+    // Two reads begin before attempt 2 pairs the Host, the second one ends
+    // while the disk is still unchanged.
+    let early = list.next_revision();
+    let answer = list.next_revision();
+    list.read(answer, vec![lost(2), lost(1)]);
+    list.paired(host, Some(&[2; 16]));
+    assert!(offered(&list).is_empty());
+    let cleanup = list.next_revision();
+    list.read(early, vec![lost(1)]);
+    assert!(offered(&list).is_empty());
+
+    // Attempt 3 fails before the older cleanup answers.
+    let failed = list.next_revision();
+    list.read(failed, vec![lost(3), lost(2), lost(1)]);
+    assert_eq!(offered(&list), [3]);
+    list.read(cleanup, vec![Pending { superseded: true, ..lost(1) }]);
+    list.read(early, vec![lost(1)]);
+    assert_eq!(offered(&list), [3]);
+
+    // Repeating an older attempt leaves a newer one alone.
+    let next = list.next_revision();
+    list.read(next, vec![lost(5), lost(4)]);
+    list.drop_attempt(&[4; 16]);
+    list.paired(host, Some(&[4; 16]));
+    assert_eq!(offered(&list), [5]);
 }
 
 #[test]
