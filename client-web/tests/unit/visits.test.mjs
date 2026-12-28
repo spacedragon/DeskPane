@@ -5,7 +5,7 @@ import { Visits, VISITS } from '../../web/js/visits.js';
 const minute = 60_000;
 const route = { host: 'test', relay: 'test' };
 
-function setup(t) {
+function setup(t, end = () => {}) {
   t.mock.timers.enable({ apis: ['Date'], now: 1 });
   const store = new Map();
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
@@ -21,6 +21,7 @@ function setup(t) {
     const id = entry.id ?? String(++serial);
     return {
       public_key: () => id,
+      end_visit: () => end(entry),
       async exchange(number, action, attempt, save) {
         await save(attempt ?? id, 'test', 'temporary');
         const pending = JSON.parse(store.get(VISITS)).find((item) => item.id === id);
@@ -83,4 +84,26 @@ test('lost storage cannot leave an automatic reconnect or prevent ending the vis
   assert.equal(visits.confirmed.reason, 'taken_over');
   visits.remove(entry);
   assert.ok(!visits.confirmed);
+});
+
+
+test('only a saved replacement retires a previous guest and notification failure is harmless', async (t) => {
+  const ended = [];
+  const visits = setup(t, (entry) => { ended.push(entry.id); throw Error(); });
+  const first = await visits.admit(route, '', 'success');
+  const other = await visits.admit({ ...route, host: 'other' }, '', 'success');
+  const save = sessionStorage.setItem;
+  sessionStorage.setItem = (key, value) => {
+    if (JSON.parse(value)[0].token) throw Error();
+    save(key, value);
+  };
+  await assert.rejects(visits.admit(route, '', 'success'), { code: 'storage' });
+  const pending = visits.pending;
+  assert.ok(pending && visits.available.includes(first));
+  assert.deepEqual(ended, []);
+  sessionStorage.setItem = save;
+  const next = await visits.admit(route, '', 'success');
+  assert.deepEqual(ended, [first.id]);
+  assert.ok(visits.pending === pending);
+  assert.deepEqual(visits.available.map((v) => v.id), [next.id, other.id]);
 });

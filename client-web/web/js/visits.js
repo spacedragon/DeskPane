@@ -151,7 +151,13 @@ export class Visits {
       if (!this.#entries.includes(pending)) throw error('retry_unknown');
       const confirmed = { ...pending, ...JSON.parse(result), until: Date.now() + GAP };
       delete confirmed.pending;
-      this.#save([confirmed, ...this.#entries.filter((entry) => entry !== pending)]);
+      // Replace the old grant in the same successful storage write. A
+      // different attempt or Host is never part of this replacement.
+      const replaced = this.available.filter((entry) => entry.host === confirmed.host);
+      this.#save([confirmed, ...this.#entries.filter((entry) => entry !== pending && !replaced.includes(entry))]);
+      for (const entry of replaced) {
+        Promise.resolve().then(() => this.#client(entry).end_visit()).catch(() => {});
+      }
       return confirmed;
     } catch (e) {
       if (pending && ['retry_unknown', 'finish_refused', 'finish_busy', 'code_used'].includes(e.code)) {

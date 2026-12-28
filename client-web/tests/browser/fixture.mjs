@@ -90,7 +90,7 @@ const TYPES = {
 };
 
 /** Serves the package. Only the port of the relay changes in its policy. */
-export async function serve(relay, lookup) {
+export async function serve(relay, lookup, extra = []) {
   const requests = [];
   /** Ends of addresses to refuse once each. */
   const refuse = [];
@@ -105,7 +105,9 @@ export async function serve(relay, lookup) {
     const file = path.join(PAGE, path.normalize(new URL(request.url, 'http://x').pathname).replace(/\/$/, '/index.html'));
     try {
       let data = await readFile(file);
-      if (file.endsWith('index.html')) data = data.toString().replaceAll(PACKAGED, relay)
+      if (file.endsWith('index.html')) data = data.toString()
+        .replaceAll('http://' + PACKAGED, [relay, ...extra].map((address) => 'http://' + address).join(' '))
+        .replaceAll('ws://' + PACKAGED, [relay, ...extra].map((address) => 'ws://' + address).join(' '))
         .replaceAll(/https:\/\/id[.]deskpane[.]app|http:\/\/127[.]0[.]0[.]1:3341/g, `http://127.0.0.1:${server.address().port}`);
       response.writeHead(200, { 'content-type': TYPES[path.extname(file)] ?? 'text/plain' }).end(data);
     } catch {
