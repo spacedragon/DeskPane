@@ -527,7 +527,8 @@ fn duplication_error(operation: &str, error: windows::core::Error) -> CaptureErr
     match error.code() {
         DXGI_ERROR_ACCESS_LOST => CaptureError::AccessLost("DXGI_ERROR_ACCESS_LOST".into()),
         E_ACCESSDENIED => CaptureError::SecureDesktopProtected(format!("{operation} E_ACCESSDENIED")),
-        _ => CaptureError::Backend(format!("{operation} failed: {error}")),
+        // Localized descriptions can span multiple lines and hide the HRESULT.
+        _ => CaptureError::Backend(format!("{operation} failed: 0x{:08X}", error.code().0 as u32)),
     }
 }
 
@@ -907,6 +908,9 @@ mod cursor_tests {
             assert!(matches!(error, CaptureError::AccessLost(reason) if reason == "DXGI_ERROR_ACCESS_LOST"));
             assert!(matches!(duplication_error(operation, E_ACCESSDENIED.into()),
                 CaptureError::SecureDesktopProtected(_)));
+            let invalid = windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL;
+            assert!(matches!(duplication_error(operation, invalid.into()),
+                CaptureError::Backend(reason) if reason == format!("{operation} failed: 0x887A0001")));
         }
     }
 

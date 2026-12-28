@@ -890,7 +890,7 @@ impl MftHardwareEncoder {
                 }
                 Err(e) => {
                     return Err(EncodeError::Backend(format!(
-                        "MFT ProcessOutput failed: {e}"
+                        "MFT ProcessOutput failed: 0x{:08X}", e.code().0 as u32
                     )));
                 }
             }
