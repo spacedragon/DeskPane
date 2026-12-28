@@ -1,26 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Directory } from '../../web/js/directory.js';
 import { PairedTransport } from '../../web/js/paired-transport.js';
 
-test('paired lookups coalesce by Host and reject a record for another public key', async (t) => {
-  globalThis.document = { querySelector: () => ({ content: 'http://localhost' }) };
-  const host = 'a'.repeat(64);
-  let calls = 0, checks = 0, expected = host;
-  const directory = new Directory(() => ({ host: expected }));
-  t.mock.method(globalThis, 'fetch', async (url) => {
-    assert.equal(url.pathname, '/v1/keys/' + host);
-    calls++;
-    return Response.json({ record: 'signed' });
+test('a failed directory lookup keeps the transport failure eligible for recovery', async () => {
+  const lost = { kind: 'client', code: 'connection_lost' };
+  const transport = new PairedTransport({ id: 'offline', relay: 'old' }, {
+    directory: { async lookupHost() { throw { code: 'unavailable' }; } },
+    make: () => ({ async open() { throw lost; } }),
   });
-  const lookup = () => directory.lookupHost(host, () => { checks++; return true; });
-  const results = await Promise.all([lookup(), lookup(), lookup()]);
-  assert.ok(results.every((route) => route.host === host));
-  assert.deepEqual([checks, calls], [1, 1]);
-  expected = 'b'.repeat(64);
-  assert.equal(await lookup(), undefined);
-  assert.equal(await directory.lookupHost(host, () => false), undefined);
-  assert.equal(calls, 2);
+  await assert.rejects(transport.open({ automatic: true }), lost);
 });
 
 test('a busy new route survives until the next click and is saved only after Welcome', async () => {

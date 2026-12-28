@@ -1,14 +1,15 @@
 DeskPane for browsers
 
-Preview. Open a Host in a browser, without installing or pairing anything.
+Preview. Open a Host in a browser, without installing an app.
 
 1. Unpack the ZIP. Opening index.html directly does not work.
 2. Run in this folder:  python3 serve.py
    On Windows:          py serve.py
 3. Open http://127.0.0.1:8788/ in Chrome, Edge, Safari or Firefox.
-4. Enter the Host's short number and six-character temporary code, or
+4. Enter the Host's short number and six-character code, or
    open a temporary link. Select "Connect". The Host console commands
-   are "number" and "code". Browser pairing is not yet available.
+   are "number" and "code" for a temporary visit or "code long-term"
+   for pairing. Never enter a pairing code on a shared device.
 
 A link fills in the form without using the code. Keep it private. The lookup
 service receives the short number. The tab keeps visit credentials in session
@@ -16,6 +17,18 @@ storage. Reloading can resume the visit. After disconnecting you have up to
 5 minutes to reconnect. A copied tab cannot share the original visit. If a
 paired device takes over, reconnect manually when the desktop is free.
 On shared computers, select "End visit" before you leave.
+
+For a paired Host, choose "Connect" under "My Hosts" next time. Select
+"Take over" only if you want to disconnect the current guest. To stop
+access, choose "Unpair". If the Host does not confirm, remove this browser
+from the Host's device list. For an interrupted pairing, choose "Retry last
+connection" within 15 minutes and enter the same code.
+
+The browser encrypts saved pairings in IndexedDB with a non-exportable
+AES-GCM key in the same database. Scripts from the same origin and people
+with access to your browser profile can still use them. Clearing site data
+or closing a private window can erase pairings. On iPhone, add the page to
+your Home Screen before pairing.
 
 For older Hosts, choose "Create and copy session key" under "Open in a
 browser". Expand "Use an older session key" on the page, paste it and connect.

@@ -957,3 +957,57 @@ test('paired browser refreshes a stale relay through the local directory once pe
   await page.clock.setFixedTime(new Date(lookupAfter));
   assert.equal((await Promise.all([reserve(), reserve()])).filter(Boolean).length, 1);
 });
+
+test('paired browser preserves a working pairing through a failed confirmation write', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  const [original] = await vault(page);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    let writes = 0;
+    IDBObjectStore.prototype.put = function (...args) {
+      if (++writes === 2) throw Error();
+      return put.apply(this, args);
+    };
+  });
+  const next = await host('code', 'long');
+  await enter(page, next);
+  await problem(page, /Browser pairing storage/);
+  const [pending, confirmed] = await vault(page);
+  assert.ok(pending.pending && pending.id !== original.id && !('token' in pending));
+  assert.ok(confirmed.id === original.id && confirmed.token === original.token);
+  await page.reload();
+  await page.click(savedConnect);
+  await live(page);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  await page.click('#recover');
+  await page.fill('#code', next);
+  await page.click('#submit');
+  await live(page);
+  const after = await vault(page);
+  assert.ok(after.length === 1 && !after[0].pending && after[0].id === pending.id);
+});
+
+test('paired browser can use two Hosts in different tabs with separate identities', async (t) => {
+  const second = await startHost();
+  t.after(() => second.stop());
+  await second('fixture');
+  const { page, host, context, site, route } = await setup(t, { second });
+  await pair(page, host);
+  await page.click('#leave');
+  await until('first desktop free', async () => !await host('active'));
+  route(await second('record'));
+  await page.reload();
+  await home(page);
+  await pair(page, second);
+  const [latest, first] = await vault(page);
+  assert.ok(first.host !== latest.host && first.secret !== latest.secret && first.id !== latest.id);
+  const other = await context.newPage();
+  await other.goto(site.url);
+  await other.locator(savedConnect).nth(1).click();
+  await live(other);
+  assert.ok(await host('active') && await second('active'));
+});
