@@ -579,7 +579,7 @@ impl HostRuntime {
             return Err("Remote access is off.");
         }
         let mut codes = self.codes();
-        codes.endpoint.ok_or("The QUIC endpoint is unavailable.")?;
+        codes.endpoint.ok_or_else(deskpane_i18n::number_local)?;
         if purpose == Purpose::LongTerm {
             if let Some(reason) = codes.pairing_blocker() {
                 return Err(deskpane_i18n::peer_message(reason));

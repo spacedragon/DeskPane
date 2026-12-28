@@ -431,7 +431,15 @@ unsafe fn menu(hwnd: HWND) {
             item(LEGACY, tr::make_digits(), flags);
         }
         for (index, guest) in a.visitors.iter().enumerate() {
-            item(FIRST_GUEST + index, &format!("{} · {}", tr::end_guest(), guest.name.replace('&', "&&")), 0);
+            let seconds = guest.seconds;
+            let state = if guest.connected {
+                tr::guest_in_use(format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60))
+            } else if seconds != 0 {
+                tr::guest_gap(format!("{}:{:02}", seconds / 60, seconds % 60))
+            } else {
+                tr::guest_idle().to_owned()
+            };
+            item(FIRST_GUEST + index, &format!("{} · {} · {state}", tr::end_guest(), guest.name.replace('&', "&&")), 0);
         }
     } else if let Some(iroh) = v.snapshot.as_ref().and_then(|s| s.iroh.as_ref()) {
         item(
@@ -446,7 +454,8 @@ unsafe fn menu(hwnd: HWND) {
     }
     item(OPEN, tr::open_app(), 0);
     SetMenuDefaultItem(menu, OPEN as _, 0);
-    if v.snapshot.as_ref().is_some_and(|s| s.code.is_some()) {
+    if v.snapshot.as_ref().is_some_and(|s| s.code.is_some()
+        && s.access.as_ref().is_none_or(|a| a.purpose != Use::Legacy)) {
         item(COPY_CODE, tr::copy_code(), 0);
     }
     for (id, name, _, enabled) in v.buttons() {

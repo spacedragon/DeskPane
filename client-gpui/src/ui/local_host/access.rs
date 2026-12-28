@@ -47,13 +47,11 @@ impl LocalHostPanel {
         })
     }
 
-    fn end_button(
-        &self,
-        id: impl Into<ElementId>,
-        guest: &Visitor,
-        cx: &mut Context<Self>,
-    ) -> Button {
+    fn end_button(&self, id: &str, guest: &Visitor, cx: &mut Context<Self>) -> Button {
         let visitor = guest.id.clone();
+        // Keep a pending pointer press attached to this visitor even when
+        // the list changes between pointer down and pointer up.
+        let id = SharedString::from(format!("{id}:{visitor}"));
         self.button(id, tr::end_guest(), cx, move |this, cx| {
             this.run(
                 Action::Request(|id| Request::EndVisit { id }, visitor.clone()),
@@ -71,7 +69,7 @@ impl LocalHostPanel {
             return None;
         }
         Some(
-            card(tr::host_visits()).children(panel.visitors.iter().enumerate().map(|(i, v)| {
+            card(tr::host_visits()).children(panel.visitors.iter().map(|v| {
                 let state = if v.connected {
                     tr::guest_in_use(format_duration_hms(v.seconds))
                 } else if v.seconds > 0 {
@@ -82,7 +80,7 @@ impl LocalHostPanel {
                 actions()
                     .child(div().flex_1().min_w_0().truncate().child(v.name.clone()))
                     .child(muted(state))
-                    .child(self.end_button(("end-visit", i), v, cx))
+                    .child(self.end_button("end-visit", v, cx))
             })),
         )
     }

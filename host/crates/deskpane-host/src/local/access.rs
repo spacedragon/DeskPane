@@ -131,7 +131,10 @@ impl AccessPanel {
         let time = now();
         codes.host.tick(time);
         let mut panel = Self {
-            number: codes.number.map(|n| n.grouped()),
+            number: codes
+                .number
+                .filter(|_| codes.endpoint.is_some() && !relay_off && !offline)
+                .map(|n| n.grouped()),
             reach: if codes.endpoint.is_none() {
                 Reach::LocalOnly
             } else if relay_off {
@@ -398,6 +401,7 @@ mod tests {
             codes.number_stale = stale;
             panel = read(&mut codes, off, offline).0;
             assert_eq!(panel.reach, expected);
+            assert_eq!(panel.number.is_some(), !off && !offline);
             assert_eq!(panel.status, OfferStatus::Open);
             assert_eq!(panel.availability().is_none(), expected == Reach::Ready);
             assert_eq!(

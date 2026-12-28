@@ -92,6 +92,10 @@ fn port_unavailable(kind: std::io::ErrorKind) -> bool {
     matches!(kind, std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)
 }
 
+fn bind_failure(port: u16, first: impl std::fmt::Display, fallback: impl std::fmt::Display) -> String {
+    format!("UDP port {port} failed ({first}), automatic port failed ({fallback})")
+}
+
 async fn bind_endpoint(
     secret: SecretKey,
     mode: RelayMode,
@@ -219,7 +223,7 @@ impl IrohServer {
             Err(err) if target_port != 0 && port_unavailable(err.kind()) => {
                 let ep = bind_endpoint(secret.clone(), mode, &name, 0, approvals)
                     .await
-                    .map_err(|fallback| format!("UDP port {target_port} failed ({err}), automatic port failed ({fallback})"))?;
+                    .map_err(|fallback| bind_failure(target_port, err, fallback))?;
                 (ep, Some(err))
             }
             Err(err) => return Err(err.to_string()),
@@ -389,6 +393,13 @@ impl Drop for IrohServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_fallback_keeps_the_requested_port_and_both_causes() {
+        let message = bind_failure(12345, "already in use", "unavailable");
+        assert!(message.contains("12345") && message.contains("already in use"));
+        assert!(message.contains("unavailable"));
+    }
 
     #[test]
     fn no_relay_overrides_missing_and_replaced_configuration() {
