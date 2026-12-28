@@ -160,9 +160,10 @@ On Windows, **User Interface Privilege Isolation (UIPI)** prevents standard (Med
   .\deskpane-host.exe serve --listen 0.0.0.0:39450 --no-elevate
   ```
   When running non-elevated, DeskPane Host logs rate-limited `WARN` diagnostics if the foreground window belongs to an elevated/protected process blocked by UIPI.
-- **Foreground mode only**. To manually open TCP `39450` for this executable on Private networks, run in an Administrator PowerShell in its folder. The service installer manages its own program-specific Private rule.
+- **Foreground mode only**. To manually open TCP and UDP `39450` for this executable on Private networks, run in an Administrator PowerShell in its folder. The service installer manages its own program-specific Private rule.
   ```powershell
   New-NetFirewallRule -DisplayName "DeskPane Foreground (TCP 39450)" -Program (Resolve-Path .\deskpane-host.exe).Path -Direction Inbound -Protocol TCP -LocalPort 39450 -Action Allow -Profile Private
+  New-NetFirewallRule -DisplayName "DeskPane Foreground (UDP 39450)" -Program (Resolve-Path .\deskpane-host.exe).Path -Direction Inbound -Protocol UDP -LocalPort 39450 -Action Allow -Profile Private
   ```
 
 ### 2. Build & Test the macOS Client

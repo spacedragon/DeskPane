@@ -12,7 +12,7 @@ Paths below are relative to `host/crates/deskpane-host/src`. Integration test na
 | 2 | `exchange` requires a selected, verified private IPv4 neighbor through `approval::verified`. Everything else uses the outside budget. | `tls_locate_to_quic_and_outside_budget`, `local_directory_and_number_retry`, core `entry_and_budgets`. Physical routing still needs a LAN test. |
 | 3 | `exchange` parses and checks admission before either answer, then verifies and finishes. Pending retries wait before begin. | `quic_retry_before_finish_and_during_disk_commit`, core `browser_save_and_request_binding` |
 | 4 | `serve` bounds the entire exchange to 30 seconds. Cancellation drops the local exchange. The disk writer has its own lifetime. | `tls_locate_to_quic_and_outside_budget`, core `regression_reclaim_exchange` |
-| 5 | `exchange` passes the confirmed number. The shared library builds dummy responses. Only a valid proof can reach the used-code result. | `quic_two_clients_and_code_replacement`, protocol `wrong_and_dummy_replies` |
+| 5 | `exchange` passes the last usable number. The shared library builds dummy responses. Only a valid proof can reach the used-code result. | `quic_two_clients_and_code_replacement`, protocol `wrong_and_dummy_replies` |
 | 6 | `waiting_for_save` defers retry. `Outcome::Wait` re-enters admission until the original deadline. Unknown retry invalidates the old attempt in core. | `quic_retry_before_finish_and_during_disk_commit`, `quic_device_key_survives_unconfirmed_second_pairing`, core `retry_ends_waiting_proof` |
 | 7 | `pairing::CodeGuard` serializes core transitions. Host policy uses the state lock before the core lock. Proof work, media shutdown, HTTP and storage run outside the core lock. `maintain` ticks every 500 ms. | `quic_guest_arrives_during_save`, `quic_failed_save_and_pending_revoke`, core `concurrency_and_rolling_minute` |
 | 8 | `HostRuntime::new` registers loaded pairings before listeners start. | `quic_restart_forgets_visits` |
@@ -29,9 +29,9 @@ Paths below are relative to `host/crates/deskpane-host/src`. Integration test na
 | 19 | `short_id::sleep_ms` compares uptime including and excluding suspend. `maintain` passes the previous tick to resumed. Wall time alone cannot signal wake. | `resume_stops_input_and_expires_disconnected_visits`, core `sleep_jump_and_each_gap`. Actual suspend detection needs hardware. |
 | 20 | Code and transport diagnostics omit secret payloads and attempts. `HostState::temporary` is excluded from persistence. The console displays a requested code once. | `browser_scope_and_host_diagnostics` captures Host tracing and checks sensitive values and message labels. `quic_restart_forgets_visits` checks serialized state. |
 | 21 | `directory::client` disables retries and redirects, with a 20-second timeout. `put` caps bodies at 4096 bytes and preserves the edge delay after truncation. | `oversized_reply_preserves_delay` covers missing and supplied delays plus interrupted bodies. |
-| 22 | `Directory::start` restores or defaults, persists before sending and after completion, and treats uncertain results as unavailable. | `local_directory_and_number_retry`, core `ambiguous_change_recovers_by_put_even_after_restart` |
-| 23 | An idle-only request slot prevents queued clicks. `finish_change` reports failure, limit or success. The number cache refreshes before notification. | `one_click_gets_one_answer_even_on_clock_or_conflict`, `local_directory_and_number_retry`, core `randomized_clicks_are_single_use_and_puts_survive` |
-| 24 | Relay-off prevents reporter startup and writes a disabled marker. Missing routes pass None. A restored marker signals re-enable once. | `only_explicit_reenable_reports_again`, `background_directory` inside the local relay test, core `reenable_put_survives_restart` |
+| 22 | `Directory::start` restores or defaults, scopes snapshots by normalized URL and endpoint, persists after re-enable, before sending and after completion, and treats uncertain results as unavailable. | `local_directory_and_number_retry`, core `ambiguous_change_recovers_by_put_even_after_restart` |
+| 23 | An idle-only request slot prevents queued clicks. `finish_change` reports failure, limit or success. The number cache refreshes before notification. Only an ambiguous rotation suspends the last number. Staleness is a warning. | `one_click_gets_one_answer_even_on_clock_or_conflict`, `local_directory_and_number_retry`, core `randomized_clicks_are_single_use_and_puts_survive` |
+| 24 | Relay-off prevents reporter startup and writes a disabled marker. Missing routes pass None. A restored marker signals re-enable once. Only a durably acknowledged ordinary PUT clears it. | `only_explicit_reenable_reports_again`, `background_directory` inside the local relay test, core `reenable_put_survives_restart` |
 | 25 | `server.rs` passes the canonical source IP. `short_id::initial` caps requests per source and retains key and bound port on pass exhaustion. | `locate_exhaustion_and_frame_limit`, `tls_locate_to_quic_and_outside_budget` |
 | 26 | Deferred to phase 8. Only QUIC can run the new code exchange. TLS carries locate and legacy requests. | `tls_locate_to_quic_and_outside_budget` |
 | 27 | The client finish and Host result both use protocol name cleanup. | `quic_retry_and_takeover`, protocol `sanitize_before_client_finish`, `cleaned_host_names_fit_the_result_frame` |
@@ -43,11 +43,11 @@ Run Rust commands from `host` with `CARGO_BUILD_JOBS=4` or less and `DESKPANE_LO
 
 The background test starts with reporting disabled, restarts against the local Worker, reads and verifies the signed lookup record, connects through the relay, changes the number, checks that the old lookup fails and retries the original grant. The loopback relay speaks HTTP. Test code translates just its scheme to HTTPS for directory records and back for transport. A second fixture deliberately resets the local quota counter to exercise the server limit. No public directory was contacted.
 
-The standalone control switch retains an existing paired viewer while disabling input, matching the existing pause behavior. Managed remote access shutdown ends the desktop. Old session keys retain their previous reconnect and replacement policy. The new five-minute rule and explicit takeover use code guests. A rollback that discards client kind requires removing paired browsers first.
+The standalone control switch allows existing and reconnecting paired viewers while disabling input, matching the existing pause behavior. Managed remote access shutdown ends the desktop. Old session keys retain their previous reconnect and replacement policy. The new five-minute rule and explicit takeover use code guests. A rollback that discards client kind requires removing paired browsers first.
 
 Real QUIC covers client competition, interrupted handoffs and all four cancellation outcomes. The shared core exercises the remaining orderings in design section 5.4 with a controlled clock. The two media tests exercise late input on both transports. They do not replay every ordering twice. Nearby approval uses a simulated valid route. The service test invokes the request handler in process. Real LAN discovery and neighbor classification, VPN and forwarding behavior, OS suspend and resume, native audio and display teardown, Windows service pipe and elevated desktop behavior, and macOS permissions need separate hardware acceptance. CI compilation does not establish these behaviors.
 
-## Linux validation results
+## Initial Linux validation results
 
 | Run | Result |
 | --- | --- |
@@ -60,3 +60,26 @@ Real QUIC covers client competition, interrupted handoffs and all four cancellat
 | Client dependency checks | GPUI test compilation and browser all-target Clippy passed with locked dependencies |
 
 The 37-test focused Host run overlaps the 153-test selection. Counts exclude CI. Local runs used at most four compilation jobs. The directory smoke failure on an earlier revision came from the shared lookup quota. The isolated suite passed after merging the upstream fix.
+
+## Review regressions
+
+The following cases failed on the earlier implementation. The input tests exercise both transport paths with a synthetic desktop. The local directory test uses two independent Worker instances, a fixed directory clock and a live loopback relay.
+
+| Regression | Check |
+| --- | --- |
+| The heartbeat ends a visit before the resume observer runs | Core `review_resume_after_disconnect` anchors the gap at the last tick. |
+| A standalone viewer reconnects with input paused | `review_pause_allows_paired_viewers` requires Welcome with control disabled. Managed shutdown retains its separate access gate. |
+| Route selection is incomplete | `review_wait_for_neighbor_before_charging` waits for the same four-second neighbor check as nearby approval. Loopback remains outside and does not spend an attempt without entry evidence. |
+| An unknown Hello queues behind storage | `review_unknown_hello_skips_disk` stalls a real write and requires rejection before releasing it. External additions become visible through the policy watcher. |
+| A failed legacy request discloses the Host | `review_rejection_hides_host` checks both identity fields on six-digit and session-key rejection. |
+| A duplicate withdrawal replaces the pending operation | Policy `review_repeated_withdrawal_waits_for_disk` verifies the stored value. `stale_removal_after_watcher_and_repair` independently protects replacement credentials. |
+| A failed handoff leaves a core pairing | `review_undelivered_approval_leaves_no_pairing` drops the receiver and checks the core index. |
+| Input holds the pairing lock | `quic_input_takeover` and `rtc_input_takeover` probe the mutex inside key injection, stall the sender, submit late input and verify exactly one press and release. The gamepad branch uses the same short check. |
+| Cleanup stalls | `review_stalled_cleanup_is_visible` waits 17 seconds, checks `desktop_restart_required` and long-term blocking, then verifies recovery after cleanup. |
+| Generate appears to succeed during a visit | `managed_guest_blocks_pipe_and_console` checks both the foreground error and the translated diagnostic in a service reply. `mixed_guests_show_active_visit_and_end_all` checks the active visitor and the scope of the panel action. |
+| Ordinary renewal loses a usable mapping | Core `review_renewal_keeps_last_number` and Host `local_directory_and_number_retry` check directory selection across restarts, live lookup and fresh QUIC grants during a 503 and after recovery. |
+| A bad request blocks all future renewals or an extreme retry header blocks the process | Core `review_bad_request_expires_at_renewal` and `review_retry_after_is_bounded` cover the next weekly opportunity and the one-day cap. |
+
+Linux CI runs the two opt-in tests through `host-loopback.mjs`. Each child must report exactly one successful test by name. `host-runner.test.mjs` covers zero matches, a different test, normal output, early exit, EOF and missing startup output.
+
+The local pipe still has strict legacy readers. A future versioned panel request should carry client kind explicitly so the panel can distinguish browser restrictions from an older service and localize type labels without parsing display names. The current labels retain the key prefix. Exhausted location budgets close the request without a new wire response. A failed disk verification during access shutdown still requires pairing again. Hardware acceptance includes slow Windows input hooks and prompt removal of a virtual display during a busy disconnect.

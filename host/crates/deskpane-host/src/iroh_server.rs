@@ -186,6 +186,9 @@ impl IrohServer {
             load_secret(&runtime.store.dir().join("host_iroh.key")).map_err(|e| e.to_string())?;
         let mode = relay_mode(config.relay_url.as_deref())?;
         let use_relay = !matches!(mode, RelayMode::Disabled) && !deskpane_iroh::loopback_only();
+        #[cfg(test)]
+        let use_relay = use_relay || (!matches!(mode, RelayMode::Disabled)
+            && deskpane_iroh::loopback_only() && config.directory_url.starts_with("http://127.0.0.1:"));
         if matches!(mode, RelayMode::Disabled) {
             let marker = runtime.store.dir().join(crate::directory::DISABLED);
             let _ = tokio::fs::write(marker, b"off").await;
@@ -240,8 +243,6 @@ impl IrohServer {
                 false
             }
         };
-        #[cfg(test)]
-        let use_relay = use_relay || (deskpane_iroh::loopback_only() && config.directory_url.starts_with("http://127.0.0.1:"));
         let directory = use_relay.then(|| crate::directory::Directory::start(
             runtime.clone(), endpoint.clone(), secret, config.directory_url,
         )).flatten();

@@ -184,6 +184,43 @@ fn token(msg: Message) -> String {
     token.0.clone()
 }
 #[tokio::test]
+async fn cancel_legacy_window_preserves_guest_reconnect() {
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let visit = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+    let (conn, result) = f.desktop(&ep, &visit, false, false).await;
+    assert!(matches!(result, MessageBody::Welcome(_)));
+    conn.close(0u32.into(), b"");
+    timeout(Duration::from_secs(5), async {
+        while f.rt.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let legacy =
+        f.rt.start_pairing_window(None, crate::pairing::CODE_TTL)
+            .await;
+    assert_eq!(legacy.len(), 6);
+    assert_eq!(
+        f.rt.revoke_code().await,
+        deskpane_host_core::Revocation::Done
+    );
+    assert!(f
+        .rt
+        .pairing_codes
+        .lock()
+        .unwrap()
+        .redeem(&legacy, false)
+        .is_err());
+    assert!(matches!(
+        f.desktop(&ep, &visit, false, false).await.1,
+        MessageBody::Welcome(_)
+    ));
+}
+
+#[tokio::test]
 async fn pause_forgets_guest_before_same_endpoint_returns() {
     for legacy in [false, true] {
         let f = Fixture::new().await;
@@ -373,8 +410,8 @@ async fn local_directory_and_number_retry() {
         let update = reporter.complete(now(), report, reply);
         assert!(crate::directory::save(&path, &reporter).await);
         let number = reporter.number().unwrap();
-        f.rt.codes().number = (!reporter.stale()).then_some(number);
-        assert_eq!(f.rt.codes().number.is_none(), turn == 4);
+        f.rt.codes().number = reporter.usable_number();
+        assert_eq!(f.rt.codes().number, Some(number));
         match turn {
             0 => {
                 first = Some(number);
@@ -973,6 +1010,11 @@ async fn input_takeover(direct: bool) {
             h.video_epoch().unwrap(),
         )
     };
+    let (checked, result) = tokio::sync::oneshot::channel();
+    let rt = f.rt.clone();
+    *f.desktop.on_key.lock().unwrap() = Some(Box::new(move || {
+        let _ = checked.send(rt.pairing_codes.try_lock().is_ok());
+    }));
     let key = |seq| {
         let mut e = InputEventMessage::display(
             seq,
@@ -1013,6 +1055,7 @@ async fn input_takeover(direct: bool) {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(f.rt.codes().tracked, 1 + usize::from(direct));
+    let unlocked = result.await.unwrap();
     let takeover = f.desktop(&owner, &saved, true, false);
     tokio::pin!(takeover);
     assert!(timeout(Duration::from_millis(250), &mut takeover)
@@ -1027,6 +1070,7 @@ async fn input_takeover(direct: bool) {
     }
     release.send(()).unwrap();
     let (_live, result) = takeover.await;
+    assert!(unlocked, "input held the global pairing lock");
     assert!(matches!(result, MessageBody::Welcome(_)));
     assert!(matches!(
         f.desktop.recorded_inputs()[..],
@@ -1277,9 +1321,142 @@ async fn background_directory(port: u16, relay: deskpane_iroh::RelayUrl) {
         ) == saved
     );
 
+    let path = f.rt.store.dir().join(crate::directory::snapshot_name(
+        id,
+        &format!("{base}/v1/host").parse().unwrap(),
+    ));
+    let original = f.rt.codes().number.unwrap();
+    let second_port: u16 = std::env::var("DESKPANE_SECOND_DIRECTORY_TEST_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let second = format!("http://127.0.0.1:{second_port}");
+    let switch = |base: &str| {
+        std::fs::write(
+            f.rt.store.dir().join("iroh.json"),
+            serde_json::json!({
+                "relay_url":url, "directory_url": base
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    drop(f._server);
+    switch(&second);
+    f._server = IrohServer::start_with_options(f.rt.clone(), 0, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.rt.codes().number.is_none());
+    let _code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let other = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(n) = f.rt.codes().number {
+                break n;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(client
+        .get(format!("{second}/v1/numbers/{}", other.digits()))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert_ne!(other, original);
+    drop(f._server);
+    switch(&base);
+
+    // Force a weekly renewal in A. Reads still succeed while reports get 503.
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    snapshot["due"] = 0.into();
+    std::fs::write(&path, snapshot.to_string()).unwrap();
+    let control = |data: serde_json::Value| {
+        client
+            .post(format!("{base}/control"))
+            .body(data.to_string())
+            .send()
+    };
+    control(serde_json::json!({"readOnly":true}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    f._server = IrohServer::start_with_options(f.rt.clone(), 0, false)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let response = control(serde_json::json!({"refusals":true}))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            if serde_json::from_slice::<serde_json::Value>(&response).unwrap()["count"]
+                .as_u64()
+                .unwrap_or_default()
+                > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for readonly in [true, false] {
+        if !readonly {
+            control(serde_json::json!({"readOnly":false,"now":now().unix_ms+120000}))
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            timeout(Duration::from_secs(20), async {
+                while f.rt.codes().number_stale {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(f.rt.codes().number, Some(original));
+        assert_eq!(f.rt.codes().number_stale, readonly);
+        assert!(client
+            .get(format!("{base}/v1/numbers/{}", original.digits()))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        let fresh = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .relay_mode(RelayMode::custom([url.parse().unwrap()]))
+            .bind()
+            .await
+            .unwrap();
+        let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+        let _ = token(
+            f.exchange(
+                &fresh,
+                &code,
+                None,
+                Some(Entry::Number(original.digits().into())),
+            )
+            .await
+            .1,
+        );
+        fresh.close().await;
+    }
+
     // Restart with the same saved mapping. The local Worker holds its clock
     // fixed, so the immediate PUT on re-enable gets a one-minute limit.
-    let path = f.rt.store.dir().join(format!("directory-{id}.json"));
+
     let confirmed = std::fs::read(&path).unwrap();
     drop(f._server);
     f._server = IrohServer::start_with_options(f.rt.clone(), 0, true)
@@ -1309,7 +1486,8 @@ async fn background_directory(port: u16, relay: deskpane_iroh::RelayUrl) {
     .await
     .unwrap();
     assert!(marker.exists());
-    assert!(f.rt.codes().number.is_none());
+    assert_eq!(f.rt.codes().number, Some(original));
+    assert!(f.rt.codes().number_stale);
 }
 
 #[tokio::test]
@@ -1412,12 +1590,18 @@ async fn managed_guest_blocks_pipe_and_console() {
         .unwrap()
         .code
         .is_none());
-    assert!(panel
-        .apply(Request::Generate {})
+    let reply = panel.apply(Request::Generate {}).await.unwrap();
+    assert!(reply.code.is_none());
+    assert_eq!(
+        reply.generation_error(),
+        Some(deskpane_i18n::pair_guest_active())
+    );
+    let reason = panel
+        .apply_request(Request::Generate {}, false)
         .await
-        .unwrap()
-        .code
-        .is_none());
+        .err()
+        .unwrap();
+    assert_eq!(reason.to_string(), deskpane_i18n::pair_guest_active());
     assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
     f.rt.end_session(Some(&deskpane_iroh::device_id(guest.id())))
         .await;
@@ -1736,4 +1920,172 @@ async fn quic_racing_devices_and_guest_reconnect() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn review_pause_allows_paired_viewers() {
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let saved = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+    f.rt.set_control_enabled(false).await.unwrap();
+    let (_conn, reply) = f.desktop(&ep, &saved, false, false).await;
+    assert!(matches!(reply, MessageBody::Welcome(w) if !w.control_enabled));
+}
+
+#[tokio::test]
+async fn review_wait_for_neighbor_before_charging() {
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let before = f.rt.codes().host.attempts();
+    let start = std::time::Instant::now();
+    let (_, result) = timeout(Duration::from_secs(7), f.exchange(&ep, &code, None, None))
+        .await
+        .unwrap();
+    assert!(matches!(result, Message::CodeError { .. }));
+    assert_eq!(before, f.rt.codes().host.attempts());
+    assert!(start.elapsed() >= Duration::from_secs(4));
+}
+
+#[tokio::test]
+async fn review_unknown_hello_skips_disk() {
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let stall = f.rt.store.stall_next_save();
+    let rt = f.rt.clone();
+    let writer = tokio::spawn(async move { rt.select_display("DISPLAY2").await });
+    let release = stall.await.unwrap();
+    let result = timeout(
+        Duration::from_secs(2),
+        f.desktop(&ep, "unknown", false, false),
+    )
+    .await;
+    release.send(()).unwrap();
+    writer.await.unwrap().unwrap();
+    assert!(matches!(result, Ok((_, MessageBody::Error(_)))));
+}
+
+#[tokio::test]
+async fn review_rejection_hides_host() {
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    for pairing_code in [
+        "123456".to_owned(),
+        deskpane_protocol::session_key::Secret::new([7; 16]).redeem_code(),
+    ] {
+        let conn = ep
+            .connect(f.addr.clone(), deskpane_iroh::ALPN)
+            .await
+            .unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        let req = deskpane_protocol::PairRequest {
+            client_id: deskpane_iroh::device_id(ep.id()),
+            client_name: "Peer".into(),
+            pairing_code,
+        };
+        deskpane_protocol::write_message(&mut tx, &WireMessage::v1(MessageBody::PairRequest(req)))
+            .await
+            .unwrap();
+        let MessageBody::PairResponse(r) = deskpane_protocol::read_message(&mut rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .body
+        else {
+            panic!()
+        };
+        assert!(!r.approved && r.host_id.is_empty() && r.host_name.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn review_undelivered_approval_leaves_no_pairing() {
+    let f = Fixture::new().await;
+    let id = deskpane_iroh::device_id(deskpane_iroh::SecretKey::generate().public());
+    let c = client(
+        id.clone(),
+        "Peer".into(),
+        &Token(Zeroizing::new([7; 32])),
+        Kind::App,
+    );
+    let grant = f.rt.saves.register(
+        Withdrawal::Pairing(Credential {
+            client_id: id.clone(),
+            auth_token: c.auth_token.clone(),
+        }),
+        None,
+    );
+    let (ready, handoff) = tokio::sync::oneshot::channel();
+    drop(handoff);
+    let _ =
+        f.rt.pair(
+            c,
+            Some(crate::policy::Nearby {
+                check: Arc::new(|| true),
+                ready,
+            }),
+            grant,
+        )
+        .await;
+    assert!(!f.rt.codes().host.is_paired(key(&id)));
+}
+
+#[tokio::test]
+async fn review_stalled_cleanup_is_visible() {
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let visit = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+    let (_conn, reply) = f.desktop(&ep, &visit, false, false).await;
+    assert!(matches!(reply, MessageBody::Welcome(_)));
+    let (release, wait) = tokio::sync::oneshot::channel();
+    f.rt.codes().cleanup = Some(wait);
+    f.rt.end_session(Some(&deskpane_iroh::device_id(ep.id())))
+        .await;
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    let status = serde_json::to_value(f.rt.status().await).unwrap();
+    assert_eq!(status["desktop_restart_required"], true);
+    assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
+    release.send(()).unwrap();
+    timeout(Duration::from_secs(3), async {
+        while f.rt.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let status = serde_json::to_value(f.rt.status().await).unwrap();
+    assert_eq!(status["desktop_restart_required"], false);
+}
+
+#[tokio::test]
+async fn mixed_guests_show_active_visit_and_end_all() {
+    use crate::local::{LocalHost, Request};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    let first = endpoint().await;
+    let second = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let _visit = token(f.exchange(&first, &code, None, Some(f.pass())).await.1);
+    let secret = f.rt.offer_session().await.unwrap();
+    let active =
+        f.rt.redeem_session(&deskpane_iroh::device_id(second.id()), "Active", &secret)
+            .await
+            .unwrap()
+            .auth_token
+            .unwrap();
+    let (_conn, reply) = f.desktop(&second, &active, false, false).await;
+    assert!(matches!(reply, MessageBody::Welcome(_)));
+    let status = panel.apply(Request::SessionStatus {}).await.unwrap();
+    assert!(status
+        .temporary
+        .unwrap()
+        .visitor
+        .unwrap()
+        .ends_with("Active"));
+    assert_eq!(f.rt.state.lock().await.temporary.len(), 2);
+    panel.apply(Request::EndSession {}).await.unwrap();
+    assert!(f.rt.state.lock().await.temporary.is_empty());
+    assert!(f.rt.codes().guests.is_empty());
 }

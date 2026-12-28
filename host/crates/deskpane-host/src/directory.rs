@@ -74,6 +74,14 @@ pub(crate) async fn save(path: &Path, reporter: &Reporter) -> bool {
     .is_ok_and(|r| r.is_ok())
 }
 
+pub(crate) fn snapshot_name(endpoint: deskpane_iroh::EndpointId, url: &reqwest::Url) -> String {
+    use sha2::{Digest, Sha256};
+    // The normalized request URL includes any path prefix and custom port.
+    // Do not expose server names or credentials in file names.
+    let scope = Sha256::digest(url.as_str().as_bytes());
+    format!("directory-{endpoint}-{scope:x}.json")
+}
+
 pub(crate) const DISABLED: &str = "directory-relay-disabled";
 
 fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update) {
@@ -121,7 +129,8 @@ impl Directory {
         base: String,
     ) -> Option<Self> {
         let url = format!("{}/v1/host", base.trim_end_matches('/'));
-        let parsed = reqwest::Url::parse(&url).ok()?;
+        let mut parsed = reqwest::Url::parse(&url).ok()?;
+        parsed.set_fragment(None);
         if parsed.scheme() != "https"
             && !(parsed.scheme() == "http"
                 && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")))
@@ -132,7 +141,7 @@ impl Directory {
         let path = runtime
             .store
             .dir()
-            .join(format!("directory-{}.json", endpoint.id()));
+            .join(snapshot_name(endpoint.id(), &parsed));
         let change = ChangeSlot::default();
         let idle = change.clone();
         let rt = runtime.clone();
@@ -165,16 +174,21 @@ impl Directory {
                 // accepts HTTPS records. Keep the actual port and key.
                 #[cfg(test)]
                 let relay = relay.map(|r| r.replacen("http://127.0.0.1:", "https://127.0.0.1:", 1));
-                let observed =
-                    reporter.observe(now(), relay.as_deref(), std::mem::take(&mut reenabled));
-                if observed == Update::ChangeFailed {
-                    finish_change(&mut pending, observed);
-                    let _ = save(&path, &reporter).await;
+                let resumed = std::mem::take(&mut reenabled);
+                let observed = reporter.observe(now(), relay.as_deref(), resumed);
+                if resumed || observed != Update::None {
+                    if !save(&path, &reporter).await {
+                        tracing::warn!("Could not save directory status");
+                    }
+                    if observed != Update::None {
+                        finish_change(&mut pending, observed);
+                    }
                 }
                 let (active, created) = {
                     let mut codes = rt.codes();
                     codes.host.tick(now());
-                    codes.number = (!reporter.stale()).then(|| reporter.number()).flatten();
+                    codes.number = reporter.usable_number();
+                    codes.number_stale = reporter.stale();
                     (
                         codes.host.attempts().is_some(),
                         std::mem::take(&mut codes.created),
@@ -191,8 +205,10 @@ impl Directory {
                 let Some(mut report) = reporter.poll(time, &key, active, created) else {
                     continue;
                 };
-                if reporter.stale() {
-                    rt.codes().number = None;
+                {
+                    let mut codes = rt.codes();
+                    codes.number = reporter.usable_number();
+                    codes.number_stale = reporter.stale();
                 }
                 let reply = if save(&path, &reporter).await {
                     put(&client, &url, std::mem::take(&mut report.body))
@@ -201,7 +217,7 @@ impl Directory {
                 } else {
                     Reply::Unavailable(0)
                 };
-                let accepted = matches!(reply, Reply::Accepted(_));
+                let accepted = !report.change && matches!(reply, Reply::Accepted(_));
                 let update = reporter.complete(now(), report, reply);
                 if !save(&path, &reporter).await {
                     tracing::warn!("Could not save directory status");
@@ -209,8 +225,11 @@ impl Directory {
                     let _ = tokio::fs::remove_file(&marker).await;
                     marker_present = false;
                 }
-                let number = (!reporter.stale()).then(|| reporter.number()).flatten();
-                rt.codes().number = number;
+                {
+                    let mut codes = rt.codes();
+                    codes.number = reporter.usable_number();
+                    codes.number_stale = reporter.stale();
+                }
                 finish_change(&mut pending, update);
             }
         });
@@ -232,6 +251,22 @@ mod tests {
             mono_ms: ms,
             unix_ms: ms,
         }
+    }
+    #[test]
+    fn snapshot_scope_uses_normalized_request_url_and_endpoint() {
+        let id = SecretKey::generate().public();
+        let name = |url: &str| snapshot_name(id, &url.parse().unwrap());
+        let a = name("https://example.org/v1/host");
+        assert_eq!(a, name("https://EXAMPLE.org:443/v1/host"));
+        assert_ne!(a, name("https://example.org/b/v1/host"));
+        assert_ne!(a, name("https://example.org:444/v1/host"));
+        assert_ne!(
+            a,
+            snapshot_name(
+                SecretKey::generate().public(),
+                &"https://example.org/v1/host".parse().unwrap()
+            )
+        );
     }
     fn ready(key: &SecretKey) -> Reporter {
         let mut r = Reporter::default();

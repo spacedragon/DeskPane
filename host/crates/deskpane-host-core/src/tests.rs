@@ -874,3 +874,13 @@ fn disk_restoration_rechecks_locked_state() {
         assert!(h.check_pairing(key).is_ok());
     }
 }
+
+#[test]
+fn review_resume_after_disconnect() {
+    let mut h = Host::default();
+    let g = guest(&mut h, 1);
+    let id = live(h.open_guest(t(0), [1; 32], &g.0, false));
+    h.disconnected(t(LIFE), id);
+    h.resumed(t(1000), t(LIFE));
+    assert!(h.guest([1; 32]).is_none());
+}

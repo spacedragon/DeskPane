@@ -41,8 +41,10 @@ pub(crate) struct PairingCodes {
     )>,
     pub guests: std::collections::HashSet<[u8; 32]>,
     pub number: Option<deskpane_code::Number>,
+    pub number_stale: bool,
     pub created: bool,
     pub legacy_guest: bool,
+    pub cleanup_started: Option<Instant>,
     pub long_term: bool,
     pub current: Option<deskpane_host_core::Id>,
     pub removing: Vec<(deskpane_host_core::Id, String)>,
@@ -52,6 +54,10 @@ pub(crate) struct PairingCodes {
 }
 
 impl PairingCodes {
+    pub fn restart_required(&self) -> bool {
+        self.cleanup_started.is_some_and(|at| at.elapsed() >= Duration::from_secs(15))
+    }
+
     fn prune_failures(&mut self, now: Instant) {
         self.failures
             .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
@@ -82,7 +88,11 @@ impl PairingCodes {
                 }
             },
         };
+        // Cancellation targets the new window. Keep established visits
+        // and in-flight durable claims independent of its lifetime.
         self.host.replace_unused();
+        self.current = None;
+        self.long_term = false;
         self.last = Some(window.code.clone());
         self.active = Some(window);
         self.last.clone()

@@ -64,6 +64,7 @@ impl HostCapabilities {
 pub struct HostStatus {
     pub capabilities: HostCapabilities,
     pub control_enabled: bool,
+    pub desktop_restart_required: bool,
     pub control_client_id: Option<String>,
     #[cfg(target_os = "linux")]
     pub portal_video_active: bool,
@@ -105,6 +106,7 @@ impl crate::session::HostRuntime {
             capabilities,
             control_enabled,
             control_client_id,
+            desktop_restart_required: self.codes().restart_required(),
             #[cfg(target_os = "linux")]
             portal_video_active,
             #[cfg(target_os = "linux")]

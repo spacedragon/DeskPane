@@ -160,21 +160,31 @@ impl Host {
         };
         Open::Live(id)
     }
+    /// The standalone console can pause input while retaining paired viewing.
+    /// No takeover or guest access is available through this path.
+    pub fn open_viewer(&mut self, key: Key) -> Open {
+        if !self.paired.contains(&key) {
+            return Open::Denied;
+        }
+        if !matches!(self.desktop, Desktop::Free) {
+            return Open::Busy;
+        }
+        let id = self.id();
+        self.desktop = Desktop::Live {
+            id,
+            key,
+            guest: false,
+        };
+        Open::Live(id)
+    }
+
     /// The transport has already authenticated this paired token.
     pub fn open_paired(&mut self, now: Time, key: Key, automatic: bool, take_over: bool) -> Open {
         if self.disabled || !self.paired.contains(&key) {
             return Open::Denied;
         }
         match self.desktop {
-            Desktop::Free => {
-                let id = self.id();
-                self.desktop = Desktop::Live {
-                    id,
-                    key,
-                    guest: false,
-                };
-                Open::Live(id)
-            }
+            Desktop::Free => self.open_viewer(key),
             Desktop::Live {
                 id: old,
                 key: guest,
@@ -235,6 +245,16 @@ impl Host {
     pub fn resumed(&mut self, last_tick: Time, now: Time) -> Option<Id> {
         if let Desktop::Live { id, .. } = self.desktop {
             self.disconnected(last_tick, id);
+        }
+        // A heartbeat can run before the wake observer. Count the sleep
+        // against that reconnect window too, without extending older gaps.
+        for guest in self.guests.values_mut() {
+            if guest.disconnected.is_some_and(|t| {
+                t.mono_ms > last_tick.mono_ms
+                    || (t.mono_ms == last_tick.mono_ms && t.unix_ms > last_tick.unix_ms)
+            }) {
+                guest.disconnected = Some(last_tick);
+            }
         }
         let stop = self.cancel(None);
         self.tick(now);

@@ -1164,6 +1164,14 @@ message!(cancel_code,
     "Invalidate code",
     "作废配对码",
     "作廢配對碼");
+message!(pair_guest_active,
+    "A guest is using the desktop. Disconnect the guest before creating a pairing code.",
+    "访客正在使用桌面，请先断开访客再生成配对码。",
+    "訪客正在使用桌面，請先中斷訪客連線再產生配對碼。");
+message!(desktop_cleanup_stalled,
+    "Desktop cleanup did not finish. Restart the Host.",
+    "桌面清理未完成，请重启主机程序。",
+    "桌面清理未完成，請重新啟動主機程式。");
 message!(pair_hint,
     "Create a one-time pairing code, or choose this computer in the LAN list of the other device and approve it here.",
     "生成一次性配对码，或在另一台设备的局域网列表中选择本机后在此批准。",
@@ -2217,9 +2225,9 @@ message!(session_revoke_key,
     "撤销连接码",
     "撤銷連線碼");
 message!(session_end,
-    "End browser session",
-    "结束浏览器会话",
-    "結束瀏覽器工作階段");
+    "End all guest sessions",
+    "结束所有访客会话",
+    "結束所有訪客工作階段");
 message!(session_needs_relay,
     "A browser can only connect through a relay, and none is connected. Check the network and the relay setting of this Host.",
     "浏览器只能经中继连接，但目前没有可用的中继。请检查网络和本机的中继设置。",

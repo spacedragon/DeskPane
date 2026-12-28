@@ -326,6 +326,13 @@ impl HostRuntime {
         self.saves.invalidate(&withdrawal);
         let mut next = current.clone();
         withdrawal.apply(&mut next);
+        // A failed credential handoff can be present in core before its
+        // publication in HostState. Do not retire a replacement credential.
+        if let Withdrawal::Pairing(c) = &withdrawal {
+            if Credential::of(&next, &c.client_id).is_none() {
+                self.codes().change(crate::short_id::key(&c.client_id), false);
+            }
+        }
         let withdrawal = Arc::new(withdrawal);
         {
             let mut pending = self.unsaved.lock().unwrap();
@@ -356,9 +363,12 @@ impl HostRuntime {
         turn: tokio::sync::OwnedMutexGuard<()>,
         pairing_lock: Option<crate::config::FileLock>,
     ) -> Result<(), String> {
-        if !self.unsaved.lock().unwrap().iter().any(|w| Arc::ptr_eq(w, &withdrawal)) {
+        // A duplicate withdrawal can supersede the original while it
+        // waits. Persist the current identical operation (including token).
+        let Some(withdrawal) = self.unsaved.lock().unwrap().iter()
+            .find(|w| **w == withdrawal).cloned() else {
             return Ok(());
-        }
+        };
         let store = self.store.clone();
         let save = withdrawal.clone();
         #[cfg(target_os = "linux")]
@@ -912,6 +922,18 @@ pub(crate) mod tests {
     use super::*;
     use crate::{config::HostStore, desktop::mock::MockDesktopBackend};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn review_repeated_withdrawal_waits_for_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let state = store.load_state().unwrap();
+        let host = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+        let first = host.withdraw(&mut *host.state.lock().await, Withdrawal::Control);
+        let _second = host.withdraw(&mut *host.state.lock().await, Withdrawal::Control);
+        host.persist(first).await.unwrap();
+        assert!(!host.store.read_current().unwrap().control_enabled);
+    }
 
     #[tokio::test]
     async fn replacing_a_waiter_keeps_the_disk_queue_bounded() {

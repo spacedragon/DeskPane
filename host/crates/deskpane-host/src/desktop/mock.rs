@@ -29,6 +29,8 @@ pub enum RecordedInput {
 pub struct MockDesktopBackend {
     displays: Mutex<Vec<DisplayInfo>>,
     inputs: Mutex<Vec<RecordedInput>>,
+    #[cfg(test)]
+    pub(crate) on_key: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     clipboard_text: Mutex<Option<String>>,
     clipboard_tx: broadcast::Sender<String>,
     clipboard_files: Mutex<Option<Vec<PathBuf>>>,
@@ -77,6 +79,8 @@ impl Default for MockDesktopBackend {
                 },
             ]),
             inputs: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            on_key: Default::default(),
             clipboard_text: Mutex::new(None),
             clipboard_tx,
             clipboard_files: Mutex::new(None),
@@ -165,6 +169,8 @@ impl DesktopBackend for MockDesktopBackend {
     }
 
     fn inject_key(&self, key: KeyCode, pressed: bool, repeat: bool) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(check) = self.on_key.lock().unwrap().take() { check(); }
         self.inputs.lock().unwrap().push(RecordedInput::Key {
             key,
             pressed,

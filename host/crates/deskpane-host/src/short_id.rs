@@ -111,6 +111,13 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|_| Reason::Refused)?;
     let request = Request::parse(Connection::new(host, peer, exporter), read(s).await?)
         .map_err(|_| Reason::Refused)?;
+    // Only discovery needs an unresolved route to become a LAN route.
+    // No attempt is charged while waiting. Recheck the selected path below.
+    if request.entry().is_none() && request.retry_key().is_none()
+        && deskpane_iroh::approval::verified(conn).is_none()
+    {
+        let _ = deskpane_iroh::approval::wait_lan(conn).await;
+    }
     let x = loop {
         let outside = deskpane_iroh::approval::verified(conn).is_none_or(|a| !a.is_ipv4());
         let start = Start::from_request(&request, outside).map_err(reason)?;
@@ -406,7 +413,7 @@ pub async fn acquire(
                 *active = Some(hello.client_id.clone());
                 return Ok(None);
             }
-            if !state.control_enabled {
+            if !state.control_enabled && (rt.service_gate.is_some() || temporary) {
                 return Err(Refusal::Denied);
             }
             if active.is_some() && codes.live.is_none() {
@@ -420,6 +427,8 @@ pub async fn acquire(
                 } else {
                     return Err(Refusal::Busy);
                 }
+            } else if !state.control_enabled {
+                Some(codes.host.open_viewer(k))
             } else if visitor {
                 let token: Key = BASE64
                     .decode(&hello.auth_token)
@@ -569,10 +578,18 @@ fn sleep_ms() -> u64 {
     0
 }
 
+// Discard a sample if preemption between the two clock reads could itself
+// account for the apparent suspend. Retain the last reliable tick.
+fn sleep_sample() -> Option<u64> {
+    let start = std::time::Instant::now();
+    let value = sleep_ms();
+    (start.elapsed() < Duration::from_millis(50)).then_some(value)
+}
+
 pub async fn maintain(rt: Arc<HostRuntime>) {
     let mut last = now();
-    let mut slept = sleep_ms();
-    let mut cleanup = None;
+    let mut slept = sleep_sample();
+    let mut warned = false;
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let mut state = rt.state.lock().await;
@@ -580,38 +597,29 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
         let mut checks = vec![];
         {
             let mut codes = rt.codes();
-            let current = sleep_ms();
             let time = now();
-            if current.saturating_sub(slept) > 100 {
-                let stop = codes.host.resumed(last, time);
-                codes.stop(stop);
+            if let Some(current) = sleep_sample() {
+                if slept.is_some_and(|previous| current.saturating_sub(previous) > 100) {
+                    let stop = codes.host.resumed(last, time);
+                    codes.stop(stop);
+                }
+                last = time;
+                slept = Some(current);
             }
-            last = time;
-            slept = current;
             codes.host.tick(time);
             checks.append(&mut codes.checks);
             next.temporary.retain(|c| {
                 !codes.guests.contains(&key(&c.client_id))
                     || codes.host.guest(key(&c.client_id)).is_some()
             });
-            if codes
-                .live
-                .as_ref()
-                .is_some_and(|(id, ..)| !codes.host.accepts_input(*id))
-            {
-                if time
-                    .mono_ms
-                    .saturating_sub(*cleanup.get_or_insert(time.mono_ms))
-                    > 15000
-                {
-                    tracing::warn!(
-                        "Desktop cleanup is stalled. Restart the host if it does not finish."
-                    );
-                    cleanup = Some(time.mono_ms);
-                }
-            } else {
-                cleanup = None
+            if codes.live.as_ref().is_some_and(|(id, ..)| !codes.host.accepts_input(*id)) {
+                codes.cleanup_started.get_or_insert_with(std::time::Instant::now);
             }
+            let stalled = codes.restart_required();
+            if stalled && !warned {
+                tracing::warn!("Desktop cleanup is stalled. Restart the host.");
+            }
+            warned = stalled;
         }
         if !checks.is_empty() || state.temporary.len() != next.temporary.len() {
             rt.adopt(&mut state, next)
