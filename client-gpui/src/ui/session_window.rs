@@ -262,6 +262,12 @@ impl SessionWindowView {
                 }
             });
         },
+        stop: |view, cx| {
+            view.controller.update(cx, |ctrl, cx| {
+                ctrl.stop_waiting();
+                cx.notify();
+            });
+        },
         reconnect: |view, cx| {
             view.controller.update(cx, |ctrl, cx| {
                 if let Some(id) = ctrl.session_host_id().map(str::to_owned) {
@@ -2388,7 +2394,7 @@ impl Render for SessionWindowView {
             .session_host()
             .map(|h| h.host_name.clone())
             .unwrap_or_else(|| "Host".to_string());
-        let connecting = (host_connecting && toast.is_none()).then(|| tr::connecting_name(&host_name));
+        let connecting = (host_connecting && toast.is_none() && panel.is_none()).then(|| tr::connecting_name(&host_name));
         let drop_hint = if ctrl.paired_session_host().is_some() {
             tr::ft_drop_hint(&host_name)
         } else {

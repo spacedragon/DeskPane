@@ -72,6 +72,11 @@ impl Pending {
         Self { attempt, address, at_unix: now(), superseded: false }
     }
 
+    /// Whether the Host may still keep the result.
+    pub fn alive(&self) -> bool {
+        alive(self.at_unix, now())
+    }
+
     pub fn host(&self) -> Option<deskpane_iroh::EndpointId> {
         let ticket = self.address.strip_prefix(deskpane_iroh::PREFIX)?;
         Some(deskpane_iroh::parse_ticket(ticket).ok()?.id)

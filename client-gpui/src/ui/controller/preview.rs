@@ -93,11 +93,7 @@ impl AppController {
             self.main_window = None;
             // The dialog went with the window. As after "Cancel", a late answer
             // must not open a desktop while only the tray is left.
-            self.cancel_pairing();
-            self.pairing_status = None;
-            if !self.is_session_open() {
-                self.guest = None;
-            }
+            self.leave_dialog();
         }
     }
 

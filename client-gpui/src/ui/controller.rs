@@ -195,7 +195,7 @@ pub struct AppController {
     pub bridge: Arc<NativeBridge>,
     pub shared_video: Arc<SharedBridgeState>,
     pub host_client: Arc<HostSessionClient>,
-    pub pairing_store: PairingStore,
+    pub pairing_store: Arc<PairingStore>,
     pub history_store: SessionHistoryStore,
     pub prefs_store: ClientPrefsStore,
     pub(super) main_notice: Option<&'static str>,
@@ -358,6 +358,8 @@ pub struct AppController {
     pub(super) host_gamepad: bool,
     _tick_task: Task<()>,
     _route_task: Task<()>,
+    /// New routes are saved one after the other, not on this thread.
+    route_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -544,7 +546,7 @@ impl AppController {
     ) -> Self {
         let (bridge, shared_video, frame_wakeup_rx, bridge_event_rx) = NativeBridge::new();
         let bridge = Arc::new(bridge);
-        let pairing_store = PairingStore::open_default();
+        let pairing_store = Arc::new(PairingStore::open_default());
         let key = pairing_store.path().with_file_name("client_iroh.key");
         let directory = Arc::new(crate::transport::directory::Directory::open_default());
         let learned = directory.learned();
@@ -598,7 +600,8 @@ impl AppController {
         let bridge_task = Self::spawn_bridge_events(bridge_event_rx, cx);
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
-        let route_task = Self::spawn_learned_routes(learned, cx);
+        let route_turn = Arc::default();
+        let route_task = Self::spawn_learned_routes(learned, Arc::clone(&route_turn), cx);
 
         let mut controller = Self {
             bridge,
@@ -730,6 +733,7 @@ impl AppController {
             host_gamepad: false,
             _tick_task: tick_task,
             _route_task: route_task,
+            route_turn,
         };
         controller.reconcile_standby_preview_for_selected_host();
         controller
@@ -838,6 +842,7 @@ impl AppController {
                     .update(cx, |ctrl, cx| {
                         let shown = ctrl.presented_frames;
                         ctrl.on_periodic_tick(ticks);
+                        ctrl.expire_unfinished(cx);
                         let pruned = ctrl.prune_preview(cx);
                         if ticks.is_multiple_of(50) {
                             ctrl.picture_cleanup.retry();
@@ -1952,6 +1957,7 @@ impl AppController {
 
         // 4. Only retry link failures, with a bounded delay between attempts.
         self.expire_visits();
+        self.end_overdue_wait();
         self.host_update.expire(Instant::now());
         let restarting = self.host_update.restarting(self.session_host_id());
         if !self.manual_disconnect
@@ -2131,14 +2137,20 @@ impl AppController {
 
     // MARK: - Host Event Handling
 
-    fn handle_host_event(&mut self, ev: HostClientEvent, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn handle_host_event(&mut self, ev: HostClientEvent, cx: &mut Context<Self>) {
+        // After a sleep an answer can come before the next tick.
+        self.end_overdue_wait();
         match ev {
             HostClientEvent::Connecting {
                 host_id,
                 address,
                 port: _,
             } => {
-                if self.session_host_id() != Some(&host_id) || !self.lifecycle.on_host_connecting(&host_id) {
+                // This dial may have been stopped before its event arrived.
+                if !self.host_link().is_connecting()
+                    || self.session_host_id() != Some(&host_id)
+                    || !self.lifecycle.on_host_connecting(&host_id)
+                {
                     return;
                 }
                 self.push_notice(NoticeLevel::Info, tr::connecting_to_host(&address));
@@ -2166,7 +2178,7 @@ impl AppController {
                     self.last_disconnect_at = None;
                     return;
                 }
-                self.host_routes(routes);
+                self.host_routes(routes, cx);
                 adopt_unnamed_host(
                     &self.pairing_store,
                     &mut self.store_data,
@@ -2376,7 +2388,7 @@ impl AppController {
             }
             HostClientEvent::HostUpdateStatus(session, status) => {
                 if self.host_client.is_current_session(session) {
-                    self.report_host_update(status);
+                    self.report_host_update(status, cx);
                 }
             }
             HostClientEvent::VirtualDisplayStatus(status) => {

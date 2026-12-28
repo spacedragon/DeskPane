@@ -29,24 +29,38 @@ const OWN_CONNECTION: Duration = Duration::from_secs(12);
 /// How long the Host can repeat the result of an attempt.
 const RESULT: Duration = Duration::from_secs(15 * 60);
 
+/// By both clocks, because on some systems the first one stands still while the
+/// computer sleeps.
+type Moment = (Instant, SystemTime);
+
 /// The time that automatic reconnects go by. Tests can stop it.
 #[derive(Default)]
 pub(super) struct RetryClock {
     #[cfg(test)]
-    stopped: Option<Instant>,
+    stopped: Option<Moment>,
 }
 
 impl RetryClock {
-    pub(super) fn now(&self) -> Instant {
+    fn moment(&self) -> Moment {
         #[cfg(test)]
         if let Some(at) = self.stopped {
             return at;
         }
-        Instant::now()
+        (Instant::now(), SystemTime::now())
+    }
+
+    pub(super) fn now(&self) -> Instant {
+        self.moment().0
     }
 
     pub(super) fn since(&self, at: Instant) -> Duration {
         self.now().saturating_duration_since(at)
+    }
+
+    fn waited(&self, (at, wall): Moment) -> Duration {
+        let now = self.moment();
+        let asleep = now.1.duration_since(wall).unwrap_or_default();
+        now.0.saturating_duration_since(at).max(asleep)
     }
 }
 
@@ -56,6 +70,16 @@ pub struct CodeAnswered {
     pub opening: bool,
 }
 impl EventEmitter<CodeAnswered> for AppController {}
+
+/// Something else ended what the pairing dialog shows.
+#[derive(Clone, Copy)]
+pub enum DialogOver {
+    /// The main window was closed and only hidden. It opens without a dialog.
+    WindowHidden,
+    /// The Host no longer keeps the result of some attempt.
+    AttemptExpired,
+}
+impl EventEmitter<DialogOver> for AppController {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stopped {
@@ -73,8 +97,9 @@ pub(super) struct Visit {
     /// turning the clock back gains nothing.
     left: Option<(Instant, SystemTime)>,
     stopped: Stopped,
-    /// When the Host first told an automatic reconnect that it is in use.
-    busy_since: Option<Instant>,
+    /// When the Host first told an automatic reconnect that it is in use. All
+    /// automatic reconnects end `OWN_CONNECTION` later, whatever happens then.
+    busy_since: Option<Moment>,
     opened: bool,
     problem: Option<String>,
 }
@@ -119,7 +144,14 @@ pub(super) enum Refused {
 pub(in crate::ui) enum Panel {
     /// Names the Host too, because the window may show another one by now.
     TakeOver { host: String, name: String, request: u64 },
-    Visit { title: String, text: String, problem: Option<String>, over: bool },
+    Visit {
+        title: String,
+        text: String,
+        problem: Option<String>,
+        over: bool,
+        /// It still reconnects by itself, and the user can stop that.
+        waiting: bool,
+    },
 }
 
 fn clock(left: Duration) -> String {
@@ -171,7 +203,8 @@ impl Unfinished {
     fn refresh(&mut self) {
         self.memory.retain(|(at, _)| at.elapsed().is_ok_and(|age| age < RESULT));
         let mut all = self.memory.clone();
-        let offered = |e: &&Pending| !e.superseded && !self.over.contains(&e.attempt);
+        let offered =
+            |e: &&Pending| e.alive() && !e.superseded && !self.over.contains(&e.attempt);
         all.extend(self.saved.iter().filter(offered).map(|entry| {
             (UNIX_EPOCH + Duration::from_secs(entry.at_unix), Unconfirmed::from(entry.clone()))
         }));
@@ -182,6 +215,17 @@ impl Unfinished {
             .map(|(_, lost)| lost)
             .filter(|lost| lost.host().is_some_and(|host| hosts.insert(host)))
             .collect();
+    }
+
+    /// True if time has changed what can be repeated.
+    fn expire(&mut self) -> bool {
+        let attempts = |list: &[Unconfirmed]| list.iter().map(|l| l.attempt).collect::<Vec<_>>();
+        if self.list.is_empty() {
+            return false;
+        }
+        let before = attempts(&self.list);
+        self.refresh();
+        attempts(&self.list) != before
     }
 }
 
@@ -215,6 +259,32 @@ impl AppController {
 
     pub(in crate::ui) fn refresh_unfinished(&mut self, cx: &mut Context<Self>) {
         self.update_pending(|_| {}, cx);
+    }
+
+    /// Nobody can repeat an attempt after the Host has dropped its result.
+    pub(super) fn expire_unfinished(&mut self, cx: &mut Context<Self>) {
+        // An answer that is on its way says more.
+        if !self.pairing_in_progress && self.unfinished.expire() {
+            cx.emit(DialogOver::AttemptExpired);
+            cx.notify();
+        }
+    }
+
+    /// The user closed the main window, but it is only hidden. A late answer
+    /// must not open a desktop or save an approval. A code that the Host has
+    /// accepted by then stays on the disk as an unfinished connection.
+    pub fn main_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.leave_dialog();
+        cx.emit(DialogOver::WindowHidden);
+        cx.notify();
+    }
+
+    pub(super) fn leave_dialog(&mut self) {
+        self.cancel_pairing();
+        self.pairing_status = None;
+        if !self.is_session_open() {
+            self.guest = None;
+        }
     }
 
     /// Reads the file, and changes it first, without holding up the window.
@@ -274,8 +344,12 @@ impl AppController {
             let revision = self.unfinished.next_revision();
             self.unfinished.read(revision, saved);
         }
+        // A long-term one is over only when its pairing is saved here too.
         if let Some(attempt) = self.retried.take()
-            && matches!(result, Ok(_) | Err(Failure::RetryUnknown))
+            && matches!(
+                result,
+                Ok(Granted { visit: Some(_), .. }) | Err(Failure::RetryUnknown)
+            )
         {
             self.unfinished.drop_attempt(&attempt);
         }
@@ -312,6 +386,7 @@ impl AppController {
         } else {
             if request.is_none_or(|request| request.target_for(&host_id).is_none()) {
                 self.pairing_status = Some(Err(tr::pairing_request_stale().into()));
+                self.refresh_unfinished(cx);
                 return false;
             }
             let existing = self.store_data.hosts.iter().find(|h| h.host_id == host_id);
@@ -319,6 +394,7 @@ impl AppController {
             record.selected_display_id = existing.and_then(|h| h.selected_display_id.clone());
             if !self.save_pairing(record, cx) {
                 // The attempt stays on disk and can be repeated.
+                self.refresh_unfinished(cx);
                 return false;
             }
             self.long_term_paired(&host_id, Some(attempt), cx);
@@ -451,16 +527,52 @@ impl AppController {
         }
     }
 
-    /// Whether the next automatic reconnect of a visit comes in a second,
-    /// because the Host may still hold its last connection.
+    /// The visit that reconnects by itself for a few seconds, because the Host
+    /// may still hold its last connection. Also during such a dial.
+    fn waiting_visit(&self) -> Option<&Visit> {
+        let id = self.session_host_id()?;
+        let visit = self
+            .visits
+            .iter()
+            .find(|visit| visit.record.host_id == id && visit.busy_since.is_some())?;
+        let dials = self.lifecycle.host_link.is_connecting()
+            || self.lifecycle.reconnect_delay(self.auto_reconnect, false).is_some();
+        dials.then_some(visit)
+    }
+
     pub(in crate::ui) fn visit_waits(&self) -> bool {
-        let id = self.session_host_id();
-        self.lifecycle.reconnect_delay(self.auto_reconnect, false).is_some()
-            && self.visits.iter().any(|visit| {
-                Some(visit.record.host_id.as_str()) == id
-                    && visit.busy_since.is_some()
-                    && visit.stopped == Stopped::Left
-            })
+        self.waiting_visit().is_some()
+    }
+
+    /// The time is over even if the computer slept, the network failed in
+    /// between, or a dial is still on its way.
+    pub(super) fn end_overdue_wait(&mut self) {
+        let since = self.waiting_visit().and_then(|visit| visit.busy_since);
+        if since.is_some_and(|since| self.retry_clock.waited(since) >= OWN_CONNECTION) {
+            self.stop_waiting();
+        }
+    }
+
+    /// From now on only a click connects this visit.
+    pub(in crate::ui) fn stop_waiting(&mut self) {
+        let Some(id) = self.waiting_visit().map(|visit| visit.record.host_id.clone()) else {
+            return;
+        };
+        if self.lifecycle.host_link.is_connecting() {
+            // Whatever it still answers belongs to no session.
+            self.host_client.disconnect();
+            self.refusal = None;
+        }
+        let mut reason = tr::desktop_in_use_later().to_owned();
+        if let Some(visit) = self.visit_mut(&id) {
+            visit.busy_since = None;
+            visit.stopped = if visit.problem.is_none() { Stopped::InUse } else { Stopped::Left };
+            if let Some(problem) = &visit.problem {
+                reason.clone_from(problem);
+            }
+        }
+        self.lifecycle.host_link = HostLink::Error(reason);
+        self.lifecycle.on_host_error(true);
     }
 
     /// The time starts when the connection ends. A refusal does not restart it.
@@ -475,9 +587,10 @@ impl AppController {
         let over: Vec<_> = self
             .visits
             .iter()
-            .filter(|visit| visit.transport.is_some() && visit.remaining().is_zero())
+            .filter(|visit| visit.remaining().is_zero())
             .map(|visit| visit.record.host_id.clone())
-            // The Host may still accept a connection that is being opened.
+            // The Host may still accept a connection that is being opened. If it
+            // has just refused one, the end of that is still to be handled.
             .filter(|id| !self.is_host_connecting_for(id))
             .collect();
         for id in over {
@@ -556,7 +669,11 @@ impl AppController {
         // never answers a question that is for the user. A visit does so only
         // while the Host may still hold its last connection. Then the user has
         // a button for it as long as there is time.
-        let now = self.retry_clock.now();
+        let now = self.retry_clock.moment();
+        let waited = |since| self.retry_clock.waited(since);
+        let since = self.visits.iter().find(|visit| visit.record.host_id == host_id);
+        let since = since.and_then(|visit| visit.busy_since).unwrap_or(now);
+        let may_wait = !asked && waited(since) < OWN_CONNECTION;
         let mut wait = false;
         let mut stop = true;
         let refused = match (why, self.visit_mut(&host_id)) {
@@ -567,9 +684,9 @@ impl AppController {
             }
             (Refusal::Guest(_) | Refusal::InUse, Some(visit)) => {
                 visit.problem = None;
-                let since = *visit.busy_since.get_or_insert(now);
-                wait = !asked && now.saturating_duration_since(since) < OWN_CONNECTION;
+                wait = may_wait;
                 stop = !wait;
+                visit.busy_since = wait.then_some(since);
                 visit.stopped = if wait { Stopped::Left } else { Stopped::InUse };
                 Refused::Shown
             }
@@ -666,7 +783,7 @@ impl AppController {
 
     pub(in crate::ui) fn session_panel(&self) -> Option<Panel> {
         let id = self.session_host_id()?;
-        if !matches!(self.host_link(), HostLink::Error(_)) || self.visit_waits() {
+        if !matches!(self.host_link(), HostLink::Error(_)) && !self.visit_waits() {
             return None;
         }
         match self.guest.as_ref().filter(|guest| guest.host_id == id) {
@@ -681,8 +798,13 @@ impl AppController {
         let left = visit.remaining();
         let over = left.is_zero();
         let time = clock(left);
+        let waiting = !over && self.waiting_visit().is_some_and(|v| v.record.host_id == host_id);
         let (title, text) = match visit.stopped {
             _ if over => (tr::disconnected_from(name), tr::visit_time_over().into()),
+            _ if waiting && visit.problem.is_none() => {
+                (tr::connecting_name(name), tr::desktop_in_use_retrying().into())
+            }
+            _ if waiting => (tr::connecting_name(name), tr::visit_retrying().into()),
             Stopped::TakenOver => {
                 (tr::desktop_taken_over().into(), tr::visit_time_left_after(time))
             }
@@ -692,13 +814,22 @@ impl AppController {
             }
             Stopped::Left => (name.clone(), tr::visit_time_left(time)),
         };
-        Some(Panel::Visit { title, text, problem: visit.problem.clone(), over })
+        Some(Panel::Visit { title, text, problem: visit.problem.clone(), over, waiting })
     }
 
     /// From the first call on, the time of reconnects moves only by this.
     #[cfg(test)]
     pub(super) fn advance_retry(&mut self, by: Duration) {
-        self.retry_clock.stopped = Some(self.retry_clock.now() + by);
+        let (at, wall) = self.retry_clock.moment();
+        self.retry_clock.stopped = Some((at + by, wall + by));
+    }
+
+    /// Only one of the clocks goes on.
+    #[cfg(test)]
+    pub(super) fn sleep_retry(&mut self, by: Duration) {
+        let (at, wall) = self.retry_clock.moment();
+        self.retry_clock.stopped = Some((at, wall + by));
+        self.on_periodic_tick(0);
     }
 
     #[cfg(test)]

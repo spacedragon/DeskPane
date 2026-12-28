@@ -176,7 +176,7 @@ fn controlled_in(run: impl FnOnce(&mut AppController, &mut Wire, &mut gpui_kit::
 
         let dir = tempfile::tempdir().unwrap();
         c.prefs_store = ClientPrefsStore::new(dir.path().join("prefs"));
-        c.pairing_store = PairingStore::new(dir.path().join("hosts"));
+        c.pairing_store = PairingStore::new(dir.path().join("hosts")).into();
         let empty = c.pairing_store.load();
         c.store_data = c.pairing_store.upsert_host(PairedHostRecord {
             host_id: "host".into(), host_name: "host".into(), address: "memory".into(), port: 1,

@@ -17,6 +17,8 @@ pub(super) struct Actions<V> {
     /// With the connection that the question is about.
     pub take_over: fn(&mut V, u64, &mut Context<V>),
     pub end: Action<V>,
+    /// Ends the automatic reconnects.
+    pub stop: Action<V>,
     pub reconnect: Action<V>,
 }
 
@@ -58,6 +60,10 @@ pub(super) fn card<V: 'static>(panel: &Panel, actions: Actions<V>, cx: &Context<
         Panel::Visit { over: true, .. } => {
             vec![button("close-visit", tr::close(), actions.end, cx).outline()]
         }
+        Panel::Visit { waiting: true, .. } => vec![
+            button("stop-visit-retry", tr::stop_retrying(), actions.stop, cx).outline(),
+            button("reconnect-visit", tr::reconnect_now(), actions.reconnect, cx).primary(),
+        ],
         Panel::Visit { .. } => vec![
             button("end-visit", tr::end_visit(), actions.end, cx).outline(),
             button("reconnect-visit", tr::reconnect(), actions.reconnect, cx).primary(),
