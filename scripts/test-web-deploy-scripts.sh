@@ -16,6 +16,7 @@ import re
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -682,6 +683,237 @@ cat "{deployments_json_file}"
         if state["root_attempts"] != 1:
             raise SystemExit(f"FAIL [default-single-pass] expected 1 attempt, got {state['root_attempts']}")
         state["root_delay"] = 0.0
+
+        # 10 (r5071393881): First-pass post-verification version/traffic recheck.
+        # Uses a stateful mock `npx` sequence so call 1 (pre-check) sees 100% v1,
+        # while call 2 (post-pass recheck) sees stable v1, swapped v2, or 50/50 split
+        # with unchanged HTTP bytes.
+        seq_bin = tmp / "seq-bin"
+        seq_bin.mkdir()
+        seq_file = tmp / "seq.json"
+        seq_count_file = tmp / "seq_count.txt"
+        seq_npx = seq_bin / "npx"
+        seq_npx.write_text(
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+seq_path = pathlib.Path({str(seq_file)!r})
+cnt_path = pathlib.Path({str(seq_count_file)!r})
+items = json.loads(seq_path.read_text())
+idx = int(cnt_path.read_text()) if cnt_path.exists() else 0
+cnt_path.write_text(str(idx + 1))
+item = items[min(idx, len(items) - 1)]
+print(json.dumps(item))
+""",
+            encoding="utf-8",
+        )
+        seq_npx.chmod(0o755)
+        seq_env = dict(os.environ, PATH=f"{seq_bin}:{os.environ['PATH']}")
+
+        v1_100 = {"deployments": [{"versions": [{"version_id": "11111111-1111-4111-8111-111111111111", "percentage": 100}]}]}
+        v2_100 = {"deployments": [{"versions": [{"version_id": "22222222-2222-4222-8222-222222222222", "percentage": 100}]}]}
+        split_50 = {"deployments": [{"versions": [
+            {"version_id": "11111111-1111-4111-8111-111111111111", "percentage": 50},
+            {"version_id": "22222222-2222-4222-8222-222222222222", "percentage": 50},
+        ]}]}
+
+        # 10a: stable version on first pass (wait=0) -> passes and checks version twice.
+        seq_file.write_text(json.dumps([v1_100, v1_100]), encoding="utf-8")
+        seq_count_file.unlink(missing_ok=True)
+        assert_pass(
+            run(
+                [
+                    "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                    "--expected-version", "11111111-1111-4111-8111-111111111111",
+                    "--ca-bundle", str(cert_pem),
+                ],
+                env=seq_env,
+            ),
+            "first-pass stable version succeeds and rechecks after full edge pass",
+        )
+        if int(seq_count_file.read_text()) != 2:
+            raise SystemExit(f"FAIL [first-pass-stable] expected 2 version checks (pre+post), got {seq_count_file.read_text()}")
+
+        # 10b: first-pass unchanged bytes, version swapped mid-pass (wait=0) -> MUST FAIL.
+        seq_file.write_text(json.dumps([v1_100, v2_100]), encoding="utf-8")
+        seq_count_file.unlink(missing_ok=True)
+        assert_fail(
+            run(
+                [
+                    "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                    "--expected-version", "11111111-1111-4111-8111-111111111111",
+                    "--ca-bundle", str(cert_pem),
+                ],
+                env=seq_env,
+            ),
+            "Active deployment versions mismatch",
+            "first-pass catches version swap with unchanged bytes (wait=0)",
+        )
+        if int(seq_count_file.read_text()) != 2:
+            raise SystemExit(f"FAIL [first-pass-swap] expected 2 version checks, got {seq_count_file.read_text()}")
+
+        # 10c: first-pass unchanged bytes, traffic split mid-pass (with --wait-seconds) -> MUST FAIL.
+        seq_file.write_text(json.dumps([v1_100, split_50]), encoding="utf-8")
+        seq_count_file.unlink(missing_ok=True)
+        assert_fail(
+            run(
+                [
+                    "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                    "--expected-version", "11111111-1111-4111-8111-111111111111",
+                    "--wait-seconds", "0.6", "--retry-interval", "0.2",
+                    "--ca-bundle", str(cert_pem),
+                ],
+                env=seq_env,
+            ),
+            "Active deployment versions mismatch",
+            "first-pass catches mid-pass traffic split with unchanged bytes",
+        )
+
+        # 11 (r5071393879): Process-group cleanup on both total-budget timeout and
+        # single-command timeout when launcher spawns a separate slow child process,
+        # without disturbing unrelated sibling processes.
+        pg_bin = tmp / "pg-bin"
+        pg_bin.mkdir()
+        child_pid_file = tmp / "child_pid.txt"
+        child_tick_file = tmp / "child_ticks.txt"
+        pg_mode_file = tmp / "pg_mode.txt"
+        pg_call_file = tmp / "pg_calls.txt"
+        pg_npx = pg_bin / "npx"
+        pg_npx.write_text(
+            f"""#!/usr/bin/env python3
+import json, pathlib, subprocess, sys, time
+mode = pathlib.Path({str(pg_mode_file)!r}).read_text().strip()
+call_path = pathlib.Path({str(pg_call_file)!r})
+call = int(call_path.read_text()) if call_path.exists() else 0
+call_path.write_text(str(call + 1))
+if mode == "slow_second" and call == 0:
+    print(json.dumps({{"deployments": [{{"versions": [{{"version_id": "11111111-1111-4111-8111-111111111111", "percentage": 100}}]}}]}}))
+    sys.exit(0)
+child_code = (
+    "import os, pathlib, time\\n"
+    "pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()))\\n"
+    "ticks = pathlib.Path({str(child_tick_file)!r})\\n"
+    "for i in range(200):\\n"
+    "    with ticks.open('a') as f: f.write(f'{{i}}\\\\n'); f.flush()\\n"
+    "    time.sleep(0.05)\\n"
+)
+child = subprocess.Popen([sys.executable, "-c", child_code])
+child.wait()
+print(json.dumps({{"deployments": [{{"versions": [{{"version_id": "11111111-1111-4111-8111-111111111111", "percentage": 100}}]}}]}}))
+""",
+            encoding="utf-8",
+        )
+        pg_npx.chmod(0o755)
+        pg_env = dict(os.environ, PATH=f"{pg_bin}:{os.environ['PATH']}")
+
+        def assert_child_terminated(label: str):
+            if not child_pid_file.exists():
+                raise SystemExit(f"FAIL [{label}] mock launcher never spawned child process")
+            cpid = int(child_pid_file.read_text().strip())
+            t_clean = time.monotonic()
+            # Child process group must already be dead after verify-web-deploy.sh exits.
+            alive = True
+            for _ in range(10):
+                try:
+                    os.kill(cpid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            clean_ms = (time.monotonic() - t_clean) * 1000.0
+            if alive:
+                try:
+                    os.kill(cpid, 9)
+                except ProcessLookupError:
+                    pass
+                raise SystemExit(f"FAIL [{label}] spawned child pid {cpid} kept running after timeout")
+            ticks_before = child_tick_file.read_text() if child_tick_file.exists() else ""
+            time.sleep(0.15)
+            ticks_after = child_tick_file.read_text() if child_tick_file.exists() else ""
+            if ticks_before != ticks_after:
+                raise SystemExit(f"FAIL [{label}] child continued writing after timeout")
+            print(f"[ok] {label}: child pid {cpid} terminated & reaped (cleanup check {clean_ms:.1f}ms, zero post-exit work)")
+
+        # Start an unrelated sibling process in its own session to prove isolation.
+        sibling = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        try:
+            # 11a: Total-budget timeout kills launcher + slow child cleanly.
+            pg_mode_file.write_text("slow_always", encoding="utf-8")
+            pg_call_file.unlink(missing_ok=True)
+            child_pid_file.unlink(missing_ok=True)
+            child_tick_file.unlink(missing_ok=True)
+            t0 = time.monotonic()
+            assert_fail(
+                run(
+                    [
+                        "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                        "--expected-version", "11111111-1111-4111-8111-111111111111",
+                        "--wait-seconds", "0.5", "--retry-interval", "0.2", "--cf-timeout", "30",
+                        "--ca-bundle", str(cert_pem),
+                    ],
+                    env=pg_env,
+                ),
+                "wait budget",
+                "total-budget timeout terminates npx launcher and slow child",
+            )
+            elapsed = time.monotonic() - t0
+            if elapsed > 1.5:
+                raise SystemExit(f"FAIL [pg-total-budget] overran total budget: {elapsed:.2f}s")
+            assert_child_terminated("pg-total-budget")
+
+            # 11b: Single-command timeout (wait=0, --cf-timeout 0.4) kills launcher + slow child.
+            pg_mode_file.write_text("slow_always", encoding="utf-8")
+            pg_call_file.unlink(missing_ok=True)
+            child_pid_file.unlink(missing_ok=True)
+            child_tick_file.unlink(missing_ok=True)
+            t0 = time.monotonic()
+            assert_fail(
+                run(
+                    [
+                        "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                        "--expected-version", "11111111-1111-4111-8111-111111111111",
+                        "--cf-timeout", "0.4",
+                        "--ca-bundle", str(cert_pem),
+                    ],
+                    env=pg_env,
+                ),
+                "timed out after 0.4s",
+                "single-command timeout (wait=0) terminates npx launcher and slow child",
+            )
+            elapsed = time.monotonic() - t0
+            if elapsed > 1.5:
+                raise SystemExit(f"FAIL [pg-single-cmd] overran single-command timeout: {elapsed:.2f}s")
+            assert_child_terminated("pg-single-cmd")
+
+            # 11c: Post-pass recheck exceeding total deadline rejects late success & kills child.
+            pg_mode_file.write_text("slow_second", encoding="utf-8")
+            pg_call_file.unlink(missing_ok=True)
+            child_pid_file.unlink(missing_ok=True)
+            child_tick_file.unlink(missing_ok=True)
+            t0 = time.monotonic()
+            assert_fail(
+                run(
+                    [
+                        "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                        "--expected-version", "11111111-1111-4111-8111-111111111111",
+                        "--wait-seconds", "0.6", "--retry-interval", "0.2", "--cf-timeout", "30",
+                        "--ca-bundle", str(cert_pem),
+                    ],
+                    env=pg_env,
+                ),
+                "wait budget",
+                "post-pass recheck past deadline rejects late success and kills slow child",
+            )
+            elapsed = time.monotonic() - t0
+            if elapsed > 1.5:
+                raise SystemExit(f"FAIL [pg-post-recheck] overran total budget: {elapsed:.2f}s")
+            assert_child_terminated("pg-post-recheck")
+
+            if sibling.poll() is not None:
+                raise SystemExit("FAIL [pg-isolation] unrelated sibling process was affected by cleanup")
+            print(f"[ok] process-group isolation verified: unrelated sibling pid {sibling.pid} unaffected")
+        finally:
+            sibling.terminate()
+            sibling.wait(timeout=2)
     finally:
         server.shutdown()
         server.server_close()

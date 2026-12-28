@@ -5,14 +5,14 @@
 #
 #   scripts/verify-web-deploy.sh <base-url> <expected-sha256sums> \
 #     [--expected-version <version-id>] [--worker <name>] [--cf-dir <dir>] \
-#     [--wait-seconds <n>] [--retry-interval <s>] [--ca-bundle <pem>]
+#     [--wait-seconds <n>] [--retry-interval <s>] [--cf-timeout <s>] [--ca-bundle <pem>]
 #
 # Both <base-url> and <expected-sha256sums> are required so verification never
 # trusts the live site's own /SHA256SUMS as ground truth.
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
-  echo "Usage: $0 <base-url> <expected-sha256sums> [--expected-version <uuid>] [--worker <name>] [--cf-dir <dir>] [--wait-seconds <n>] [--retry-interval <s>] [--ca-bundle <pem>]" >&2
+  echo "Usage: $0 <base-url> <expected-sha256sums> [--expected-version <uuid>] [--worker <name>] [--cf-dir <dir>] [--wait-seconds <n>] [--retry-interval <s>] [--cf-timeout <s>] [--ca-bundle <pem>]" >&2
   echo "Refusing to verify without an independent expected SHA256SUMS manifest." >&2
   exit 2
 fi
@@ -26,6 +26,7 @@ worker_name="deskpane-web"
 cf_dir="deploy/cloudflare"
 wait_seconds="0"
 retry_interval="5"
+cf_timeout="30"
 ca_bundle=""
 
 while [ $# -gt 0 ]; do
@@ -50,6 +51,10 @@ while [ $# -gt 0 ]; do
       retry_interval="${2:?Missing value for --retry-interval}"
       shift 2
       ;;
+    --cf-timeout)
+      cf_timeout="${2:?Missing value for --cf-timeout}"
+      shift 2
+      ;;
     --ca-bundle)
       ca_bundle="${2:?Missing value for --ca-bundle}"
       shift 2
@@ -61,7 +66,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-python3 - "$base_url" "$expected_sums" "$expected_version" "$worker_name" "$cf_dir" "$wait_seconds" "$retry_interval" "$ca_bundle" <<'PY'
+python3 - "$base_url" "$expected_sums" "$expected_version" "$worker_name" "$cf_dir" "$wait_seconds" "$retry_interval" "$cf_timeout" "$ca_bundle" <<'PY'
 import hashlib
 import http.client
 import json
@@ -83,10 +88,11 @@ worker_name = sys.argv[4]
 cf_dir = pathlib.Path(sys.argv[5])
 wait_seconds = float(sys.argv[6])
 retry_interval = float(sys.argv[7])
-ca_bundle = sys.argv[8]
+cf_timeout = float(sys.argv[8])
+ca_bundle = sys.argv[9]
 
-if wait_seconds < 0 or retry_interval <= 0:
-    raise SystemExit("VERIFY FAILED: --wait-seconds must be >= 0 and --retry-interval must be > 0")
+if wait_seconds < 0 or retry_interval <= 0 or cf_timeout <= 0:
+    raise SystemExit("VERIFY FAILED: --wait-seconds must be >= 0 and --retry-interval/--cf-timeout must be > 0")
 
 if not expected_sums_path.is_file():
     raise SystemExit(f"VERIFY FAILED: expected SHA256SUMS file not found: {expected_sums_path}")
@@ -189,28 +195,75 @@ def check_unversioned_cache(hdrs: dict, label: str):
         fail(f"Unexpected Cache-Control for unversioned resource {label}: {cc!r}")
 
 
+def terminate_process_group(proc: subprocess.Popen):
+    """Terminate and reap the isolated process group launched for cf checks."""
+    pgid = proc.pid
+    if proc.poll() is None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=0.3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+    # Ensure no child spawned by the launcher outlived it in the isolated group.
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def check_expected_version():
     if not expected_version:
         return
-    timeout = require_budget("cf workers deployments list", 30.0)
+    timeout = require_budget("cf workers deployments list", cf_timeout)
     env = dict(os.environ, CF_SEND_TELEMETRY="false", NO_COLOR="1")
+    proc = subprocess.Popen(
+        ["npx", "cf", "workers", "deployments", "list", "--worker", worker_name],
+        cwd=str(cf_dir),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            ["npx", "cf", "workers", "deployments", "list", "--worker", worker_name],
-            cwd=str(cf_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise DeadlineExceeded(f"cf workers deployments list exceeded remaining wait budget ({wait_seconds:g}s)") from exc
+        terminate_process_group(proc)
+        if deadline is not None:
+            raise DeadlineExceeded(
+                f"cf workers deployments list exceeded remaining wait budget ({wait_seconds:g}s)"
+            ) from exc
+        fail(f"cf workers deployments list timed out after {cf_timeout:g}s")
+    except BaseException:
+        terminate_process_group(proc)
+        raise
+    else:
+        # Clean up any stray background child left in the isolated group.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     assert_within_deadline("cf workers deployments list")
     if proc.returncode != 0:
-        fail(f"cf workers deployments list failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        fail(f"cf workers deployments list failed (exit {proc.returncode}): {stderr.strip()}")
     try:
-        data = json.loads(proc.stdout)
+        data = json.loads(stdout)
     except json.JSONDecodeError as exc:
         fail(f"Could not parse cf workers deployments list JSON: {exc}")
     deployments = data.get("deployments") if isinstance(data, dict) else None
@@ -388,9 +441,9 @@ try:
         attempt += 1
         try:
             logs = verify_edge_once()
-            # If retries occurred, reconfirm target version still holds 100% traffic
-            # before reporting success.
-            if attempt > 1 and expected_version:
+            # Always reconfirm target version still holds 100% traffic after the
+            # full edge pass completes (covers first-pass, retried, and wait=0 runs).
+            if expected_version:
                 check_expected_version()
             assert_within_deadline("final verification check")
             for line in logs:
