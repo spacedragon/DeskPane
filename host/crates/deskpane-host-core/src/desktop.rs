@@ -28,7 +28,6 @@ pub(super) enum Desktop {
     },
     Cleaning {
         old: Id,
-        guest: Key,
         since: Time,
         next: Option<(Id, Key)>,
     },
@@ -53,34 +52,71 @@ impl Host {
             Desktop::Live { guest: true, .. } | Desktop::Cleaning { .. }
         )
     }
-    /// Seed from disk, and call on every approval, token replacement or removal.
-    /// Serialize external writes with Save. Reject guest keys before approval.
-    pub fn pairing_changed(&mut self, key: Key, paired: bool) {
+    /// Check under the host lock before beginning an external write.
+    /// Serialize approvals and saves through the same writer.
+    pub fn check_pairing(&self, key: Key) -> Result<(), Error> {
+        if self.guests.contains_key(&key) {
+            return Err(Error::Refused);
+        }
+        Ok(())
+    }
+    /// Returns the session to stop. Only closed() releases the slot.
+    pub fn pairing_changed(&mut self, key: Key, paired: bool) -> Result<Option<Id>, Error> {
+        let mut stop = None;
         if paired {
-            if self.guests.contains_key(&key) {
-                return;
-            }
+            self.check_pairing(key)?;
             self.paired.insert(key);
         } else {
             self.paired.remove(&key);
-            self.cancel(key);
+            self.guests.remove(&key);
+            stop = self.cancel(Some(key));
         }
         self.kept.retain(|_, k| k.claim.device != key);
         if let Some(p) = self.pending.as_mut().filter(|p| p.claim.device == key) {
             p.withdrawn = true;
         }
+        Ok(stop)
     }
-    pub fn end_guest(&mut self, key: Key) {
-        if self.guests.remove(&key).is_some() {
-            self.kept.retain(|_, k| k.claim.device != key);
-            self.cancel(key);
+    pub fn end_guest(&mut self, key: Key) -> Option<Id> {
+        self.guests.remove(&key)?;
+        self.kept.retain(|_, k| k.claim.device != key);
+        self.cancel(Some(key))
+    }
+    pub(super) fn cancel(&mut self, key: Option<Key>) -> Option<Id> {
+        match self.desktop {
+            Desktop::Live { id, key: k, .. } if key.is_none_or(|v| v == k) => {
+                self.desktop = Desktop::Cleaning {
+                    old: id,
+                    next: None,
+                    since: Time::default(),
+                };
+                Some(id)
+            }
+            Desktop::Cleaning {
+                old, ref mut next, ..
+            } => {
+                if key.is_none() || next.is_some_and(|(_, k)| Some(k) == key) {
+                    *next = None;
+                }
+                key.is_none().then_some(old)
+            }
+            _ => None,
         }
     }
-    fn cancel(&mut self, key: Key) {
-        match &mut self.desktop {
-            Desktop::Live { key: k, .. } if *k == key => self.desktop = Desktop::Free,
-            Desktop::Cleaning { next, .. } if next.is_some_and(|(_, k)| k == key) => *next = None,
-            _ => (),
+    /// Signal transport loss immediately, before asynchronous cleanup.
+    pub fn disconnected(&mut self, now: Time, id: Id) {
+        if let Desktop::Live {
+            id: current,
+            key,
+            guest,
+        } = self.desktop
+        {
+            if current == id {
+                if guest {
+                    self.guests.get_mut(&key).unwrap().disconnected = Some(now);
+                }
+                self.cancel(None);
+            }
         }
     }
     pub fn accepts_input(&self, id: Id) -> bool {
@@ -142,10 +178,11 @@ impl Host {
                     return Open::GuestBusy;
                 }
                 let reservation = self.id();
-                self.guests.get_mut(&guest).unwrap().taken = true;
+                let g = self.guests.get_mut(&guest).unwrap();
+                g.taken = true;
+                g.disconnected = Some(now);
                 self.desktop = Desktop::Cleaning {
                     old,
-                    guest,
                     since: now,
                     next: Some((reservation, key)),
                 };
@@ -168,12 +205,7 @@ impl Host {
                     self.guests.get_mut(&key).unwrap().disconnected = Some(now);
                 }
             }
-            Desktop::Cleaning {
-                old, guest, next, ..
-            } if old == id => {
-                if let Some(g) = self.guests.get_mut(&guest) {
-                    g.disconnected = Some(now);
-                }
+            Desktop::Cleaning { old, next, .. } if old == id => {
                 if let Some((i, key)) = next.filter(|(i, k)| {
                     self.reservation_live(now, *i) && !self.disabled && self.paired.contains(k)
                 }) {
@@ -194,19 +226,12 @@ impl Host {
         None
     }
     /// A suspend notification is distinct from a wall-clock adjustment.
-    pub fn resumed(&mut self, last_tick: Time, now: Time) {
-        match self.desktop {
-            Desktop::Live { id, .. } => {
-                self.closed(last_tick, id);
-            }
-            Desktop::Cleaning { guest, .. } => {
-                self.desktop = Desktop::Free;
-                if let Some(g) = self.guests.get_mut(&guest) {
-                    g.disconnected = Some(last_tick);
-                }
-            }
-            Desktop::Free => (),
+    pub fn resumed(&mut self, last_tick: Time, now: Time) -> Option<Id> {
+        if let Desktop::Live { id, .. } = self.desktop {
+            self.disconnected(last_tick, id);
         }
+        let stop = self.cancel(None);
         self.tick(now);
+        stop
     }
 }

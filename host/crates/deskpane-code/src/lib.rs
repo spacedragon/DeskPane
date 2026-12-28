@@ -224,8 +224,11 @@ impl Verified {
     }
 }
 
+/// Local, unforgeable link between a parsed QUIC request and its KE3 result.
+pub struct RequestTag(std::sync::Arc<()>);
 /// Validate the start before selecting a record or charging an attempt.
 pub struct Request {
+    tag: RequestTag,
     attempt: Attempt,
     connection: Connection,
     number: Option<Number>,
@@ -234,6 +237,12 @@ pub struct Request {
     ke1: Bytes<96>,
 }
 impl Request {
+    pub fn tag(&self) -> RequestTag {
+        RequestTag(self.tag.0.clone())
+    }
+    pub fn peer(&self) -> EndpointId {
+        self.connection.client
+    }
     pub fn parse(connection: Connection, start: Message) -> Result<Self, Invalid> {
         let Message::CodeStart {
             version: 1,
@@ -247,6 +256,7 @@ impl Request {
         };
         let entry = if retry { None } else { entry };
         Ok(Self {
+            tag: RequestTag(std::sync::Arc::new(())),
             connection,
             number: number(&entry)?,
             entry,
@@ -301,7 +311,17 @@ impl Request {
         let ids = self.connection.ids();
         // Registration authenticates both identifiers. The fresh client ID
         // becomes available only on this connection.
-        let (file, purpose) = if let Some((code, purpose)) = record {
+        // Run the same registration for an absent credential. The random
+        // code is disposable and purpose remains None in the verifier.
+        let dummy;
+        let (code, purpose) = match record {
+            Some(pair) => pair,
+            None => {
+                dummy = Code::generate();
+                (&dummy, Purpose::Temporary)
+            }
+        };
+        let file = {
             let reg =
                 ClientRegistration::<Suite>::start(&mut OsRng, &code.0).map_err(|_| Invalid)?;
             let reply =
@@ -316,9 +336,7 @@ impl Request {
                 )
                 .map_err(|_| Invalid)?;
             upload.export_key.zeroize();
-            (Some(ServerRegistration::finish(upload.message)), purpose)
-        } else {
-            (None, Purpose::Temporary)
+            Some(ServerRegistration::finish(upload.message))
         };
         let context = self
             .connection
@@ -331,6 +349,7 @@ impl Request {
             .map_err(|_| Invalid)?;
         Ok((
             Host {
+                tag: self.tag,
                 original,
                 attempt: self.attempt,
                 connection: self.connection,
@@ -350,6 +369,7 @@ impl Request {
 }
 
 pub struct Host {
+    tag: RequestTag,
     original: Option<Admission>,
     attempt: Attempt,
     connection: Connection,
@@ -385,6 +405,7 @@ impl Kept {
 
 #[derive(Clone)]
 pub struct Admission {
+    tag: std::sync::Arc<()>,
     host: EndpointId,
     transport: EndpointId,
     pub attempt: Attempt,
@@ -394,6 +415,9 @@ pub struct Admission {
     pub name: String,
 }
 impl Admission {
+    pub fn belongs_to(&self, tag: &RequestTag) -> bool {
+        std::sync::Arc::ptr_eq(&self.tag, &tag.0)
+    }
     pub fn keep(self, code: Code) -> Kept {
         Kept {
             original: self,
@@ -427,10 +451,11 @@ impl Host {
         if device.is_some() != needs_device(purpose, kind, self.original.is_some()) {
             return Err(Invalid);
         }
-        if let Some(original) = self.original {
+        if let Some(mut original) = self.original {
             if kind != original.kind {
                 return Err(Invalid);
             }
+            original.tag = self.tag.0;
             return Ok(original);
         }
         let identity = if let Some(device) = device {
@@ -445,6 +470,7 @@ impl Host {
             self.connection.client
         };
         Ok(Admission {
+            tag: self.tag.0,
             attempt: self.attempt,
             host: self.connection.host,
             transport: self.connection.client,

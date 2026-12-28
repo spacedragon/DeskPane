@@ -131,7 +131,9 @@ impl<'de> serde::de::Visitor<'de> for Shape {
 impl Message {
     fn validate(&self) -> Result<(), Invalid> {
         fn text(s: &str, max: usize) -> bool {
-            !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+            !s.trim().is_empty() && s.len() <= max && !s.chars().any(|c| c.is_control() || matches!(c,
+                '\u{ad}'|'\u{34f}'|'\u{61c}'|'\u{180e}'|'\u{200b}'..='\u{200f}'|
+                '\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'|'\u{e0000}'..='\u{e007f}'))
         }
         let valid = match self {
             Self::CodeStart { version, entry, .. } => {

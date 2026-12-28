@@ -60,12 +60,33 @@ struct Saved {
     moves: u8,
     changes: u8,
     last_move: Option<u64>,
+    #[serde(default)]
+    put_after: u64,
+}
+/// A single HTTP attempt. Disable transparent retries, especially for change.
+pub struct Report {
+    pub body: Vec<u8>,
+    id: u64,
+}
+struct Flight {
+    relay: String,
+    change: bool,
+    started: u64,
+    id: u64,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Update {
+    None,
+    Changed(Number),
+    ChangeLimited { retry_ms: u64 },
 }
 #[derive(Default)]
 pub struct Reporter {
     saved: Saved,
     relay: Option<(String, u64)>,
-    flight: Option<(String, bool)>,
+    flight: Option<Flight>,
+    serial: u64,
+    corrected: bool,
     force: bool,
     change: bool,
     blocked: bool,
@@ -110,7 +131,10 @@ impl Reporter {
         self.force |= reenabled && self.number().is_some();
     }
     fn roll_day(&mut self, now: Time) {
-        if now.unix_ms / DAY > self.saved.day {
+        if now.unix_ms / DAY != self.saved.day {
+            if self.saved.last_move.is_some_and(|t| t > now.unix_ms) {
+                self.saved.last_move = None;
+            }
             self.saved.day = now.unix_ms / DAY;
             self.saved.moves = 0;
             self.saved.changes = 0;
@@ -139,34 +163,45 @@ impl Reporter {
         key: &SecretKey,
         active: bool,
         created: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Report> {
         self.roll_day(now);
+        // A lost completion is ambiguous. Recover a change only by PUT.
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|f| now.mono_ms.saturating_sub(f.started) >= MINUTE)
+        {
+            self.flight = None;
+            self.unavailable(now, 0);
+        }
         let (relay, since) = self.relay.as_ref()?;
         if self.flight.is_some() || self.blocked || now.mono_ms < self.next {
             return None;
         }
         let known = self.number().is_some();
-        let due = known && now.unix_ms >= self.saved.due;
+        if !known && !active && !created {
+            return None;
+        }
+        if !self.change && now.unix_ms < self.saved.put_after {
+            return None;
+        }
+        let due = known
+            && (now.unix_ms >= self.saved.due
+                || self.saved.due.saturating_sub(now.unix_ms) > 8 * DAY);
         let moved = known && relay != &self.saved.relay;
         let urgent = self.change || self.saved.recover || self.force;
-        if !urgent {
-            if !known && !active && !created {
+        if !urgent && known && !due {
+            if !moved
+                || self.saved.moves >= 24
+                || self
+                    .saved
+                    .last_move
+                    .is_some_and(|t| now.unix_ms.saturating_sub(t) < MINUTE)
+                || (!created && now.mono_ms.saturating_sub(*since) < 30_000)
+            {
                 return None;
             }
-            if known && !due {
-                if !moved
-                    || self.saved.moves >= 24
-                    || self
-                        .saved
-                        .last_move
-                        .is_some_and(|t| now.unix_ms.saturating_sub(t) < MINUTE)
-                    || (!created && now.mono_ms.saturating_sub(*since) < 30_000)
-                {
-                    return None;
-                }
-                self.saved.moves += 1;
-                self.saved.last_move = Some(now.unix_ms);
-            }
+            self.saved.last_move = Some(now.unix_ms);
         }
         let time = self.suggestion.map_or(now.unix_ms, |(t, base)| {
             t.saturating_add(now.mono_ms.saturating_sub(base))
@@ -184,13 +219,31 @@ impl Reporter {
         } else if let Some(n) = self.number() {
             body["number"] = Value::from(n.digits());
         }
-        self.flight = Some((relay.clone(), self.change));
+        self.serial += 1;
+        self.flight = Some(Flight {
+            relay: relay.clone(),
+            change: self.change,
+            id: self.serial,
+            started: now.mono_ms,
+        });
         self.force = false;
-        Some(serde_json::to_vec(&body).unwrap())
+        Some(Report {
+            body: serde_json::to_vec(&body).unwrap(),
+            id: self.serial,
+        })
     }
-    /// Returns the new number only when it replaces a saved one.
-    pub fn complete(&mut self, now: Time, reply: Reply) -> Option<Number> {
-        let (relay, change) = self.flight.take()?;
+    fn unavailable(&mut self, now: Time, delay: u64) {
+        self.change = false;
+        self.backoff = (self.backoff * 2).clamp(10_000, 10 * MINUTE);
+        self.next = now.mono_ms.saturating_add(delay.max(self.backoff));
+    }
+    pub fn complete(&mut self, now: Time, report: Report, reply: Reply) -> Update {
+        self.finish(now, report.id, reply)
+    }
+    fn finish(&mut self, now: Time, id: u64, reply: Reply) -> Update {
+        let Some(Flight { relay, change, .. }) = self.flight.take_if(|f| f.id == id) else {
+            return Update::None;
+        };
         self.roll_day(now);
         self.next = now.mono_ms;
         match reply {
@@ -199,6 +252,14 @@ impl Reporter {
                 if change || (self.saved.recover && changed) {
                     self.saved.changes = self.saved.changes.saturating_add(1);
                 }
+                if !change && self.saved.number.is_some() && self.saved.relay != relay {
+                    self.saved.moves = self.saved.moves.saturating_add(1);
+                    self.saved.last_move = Some(now.unix_ms);
+                }
+                if !change {
+                    self.saved.put_after = 0;
+                }
+                self.corrected = false;
                 self.saved.number = Some(n.digits().to_owned());
                 self.saved.relay = relay;
                 self.saved.due = now
@@ -207,10 +268,19 @@ impl Reporter {
                 self.saved.recover = false;
                 self.change = false;
                 self.backoff = 0;
-                return changed.then_some(n);
+                return if changed {
+                    Update::Changed(n)
+                } else {
+                    Update::None
+                };
             }
             Reply::Clock(t) | Reply::Conflict(t) => {
-                self.next = self.next.saturating_add(1000);
+                if self.corrected {
+                    self.unavailable(now, 0);
+                } else {
+                    self.next = self.next.saturating_add(1000);
+                    self.corrected = true;
+                }
                 self.suggestion = Some((t, self.next));
                 self.force = true;
             }
@@ -222,18 +292,19 @@ impl Reporter {
                 }
             }
             Reply::Limited(delay) => {
-                self.next = self
-                    .next
-                    .saturating_add(if delay == 0 { MINUTE } else { delay });
+                let wait = if delay == 0 { MINUTE } else { delay };
+                if change {
+                    self.saved.recover = false;
+                    self.change = false;
+                    return Update::ChangeLimited { retry_ms: wait };
+                }
+                self.saved.put_after = now.unix_ms.saturating_add(wait);
+                self.next = now.mono_ms.saturating_add(wait);
                 self.force = true;
             }
-            Reply::Unavailable(delay) => {
-                self.change = false;
-                self.backoff = (self.backoff * 2).clamp(10_000, 10 * MINUTE);
-                self.next = self.next.saturating_add(delay.max(self.backoff));
-            }
+            Reply::Unavailable(delay) => self.unavailable(now, delay),
         }
-        None
+        Update::None
     }
 }
 
@@ -257,22 +328,27 @@ mod tests {
     fn other() -> Number {
         Number::canonical("100000006").unwrap()
     }
-    fn body(data: Vec<u8>) -> Value {
-        serde_json::from_slice(&data).unwrap()
+    fn body(data: Report) -> Value {
+        serde_json::from_slice(&data.body).unwrap()
     }
-    fn bytes(data: Vec<u8>) -> Vec<u8> {
+    fn bytes(data: Report) -> Vec<u8> {
         URL_SAFE_NO_PAD
             .decode(body(data)["record"].as_str().unwrap())
             .unwrap()
     }
-    fn signed_at(data: Vec<u8>) -> u64 {
+    fn signed_at(data: Report) -> u64 {
         u64::from_be_bytes(bytes(data)[55..63].try_into().unwrap())
+    }
+    impl Reporter {
+        fn respond(&mut self, now: Time, reply: Reply) -> Update {
+            self.finish(now, self.flight.as_ref().unwrap().id, reply)
+        }
     }
     fn ready() -> Reporter {
         let mut r = Reporter::default();
         r.observe(t(0), Some(RELAY), false);
         assert!(r.poll(t(0), &key(), true, true).is_some());
-        r.complete(t(0), Reply::Accepted(number()));
+        r.respond(t(0), Reply::Accepted(number()));
         r
     }
     #[test]
@@ -296,7 +372,7 @@ mod tests {
             let request = body(r.poll(now, &key, true, true).unwrap());
             assert!(request["record"] == record["record"]);
             assert!(r.poll(now, &key, true, true).is_none());
-            r.complete(now, Reply::Accepted(number()));
+            r.respond(now, Reply::Accepted(number()));
         }
     }
     #[test]
@@ -324,7 +400,10 @@ mod tests {
         assert!(r.poll(t(due - 1), &key(), true, true).is_none());
         let req = body(r.poll(t(due), &key(), false, false).unwrap());
         assert_eq!(req["number"], number().digits());
-        assert_eq!(r.complete(t(due), Reply::Accepted(other())), Some(other()));
+        assert_eq!(
+            r.respond(t(due), Reply::Accepted(other())),
+            Update::Changed(other())
+        );
         r.observe(t(due), None, false);
         assert!(r.poll(t(due), &key(), true, true).is_none());
         r.observe(t(due), Some(RELAY), true);
@@ -340,7 +419,7 @@ mod tests {
             r.observe(t(now + 1), Some(relay), false);
             assert!(r.poll(t(now + 29_999), &key(), false, false).is_none());
             assert!(r.poll(t(now + 30_000), &key(), false, false).is_some());
-            r.complete(t(now + 30_000), Reply::Accepted(number()));
+            r.respond(t(now + 30_000), Reply::Accepted(number()));
         }
         r.observe(t(24 * MINUTE), Some(OTHER), false);
         assert!(r.poll(t(DAY - 1), &key(), false, false).is_none());
@@ -352,7 +431,7 @@ mod tests {
         assert!(r.change(t(0)));
         assert_eq!(bytes(r.poll(t(0), &key(), false, false).unwrap())[22], 2);
         let snapshot = r.snapshot();
-        r.complete(t(0), Reply::Unavailable(0));
+        r.respond(t(0), Reply::Unavailable(0));
         assert!(!r.change(t(0)));
         assert!(r.poll(t(9999), &key(), false, false).is_none());
         assert_eq!(
@@ -362,11 +441,14 @@ mod tests {
         let mut r = Reporter::restore(&snapshot).unwrap();
         r.observe(t(0), Some(RELAY), false);
         assert_eq!(bytes(r.poll(t(0), &key(), false, false).unwrap())[22], 1);
-        assert_eq!(r.complete(t(0), Reply::Accepted(other())), Some(other()));
+        assert_eq!(
+            r.respond(t(0), Reply::Accepted(other())),
+            Update::Changed(other())
+        );
         for n in [number(), other()] {
             assert!(r.change(t(1)));
             assert!(r.poll(t(1), &key(), false, false).is_some());
-            r.complete(t(1), Reply::Accepted(n));
+            r.respond(t(1), Reply::Accepted(n));
         }
         assert!(!r.change(t(DAY - 1)));
         assert!(r.change(t(DAY)));
@@ -376,21 +458,23 @@ mod tests {
         let mut r = ready();
         assert!(r.change(t(0)));
         assert!(r.poll(t(0), &key(), false, false).is_some());
-        for (now, reply, suggested) in [
-            (0, Reply::Clock(4000), 4000),
-            (1000, Reply::Conflict(4100), 4100),
-        ] {
-            r.complete(t(now), reply);
-            assert!(r.poll(t(now + 999), &key(), true, true).is_none());
-            let data = r.poll(t(now + 1000), &key(), false, false).unwrap();
-            assert_eq!(bytes(data.clone())[22], 2);
-            assert_eq!(signed_at(data), suggested);
-        }
-        r.complete(t(2000), Reply::Accepted(other()));
+        r.respond(t(0), Reply::Clock(4000));
+        assert!(r.poll(t(999), &key(), true, true).is_none());
+        assert_eq!(
+            signed_at(r.poll(t(1000), &key(), false, false).unwrap()),
+            4000
+        );
+        r.respond(t(1000), Reply::Accepted(other()));
         r.observe(t(3000), Some(OTHER), false);
         assert_eq!(
             signed_at(r.poll(t(33000), &key(), false, false).unwrap()),
-            35100
+            36000
+        );
+        r.respond(t(33000), Reply::Conflict(41000));
+        assert!(r.poll(t(33999), &key(), false, false).is_none());
+        assert_eq!(
+            signed_at(r.poll(t(34000), &key(), false, false).unwrap()),
+            41000
         );
     }
     #[test]
@@ -405,16 +489,19 @@ mod tests {
             let mut r = ready();
             assert!(r.change(t(0)));
             assert!(r.poll(t(0), &key(), true, true).is_some());
-            r.complete(t(0), reply);
+            r.respond(t(0), reply);
             assert!(r.poll(t(9999), &key(), true, true).is_none());
             assert_eq!(bytes(r.poll(t(10000), &key(), true, true).unwrap())[22], 1);
         }
         let mut r = ready();
         assert!(r.change(t(0)));
         assert!(r.poll(t(0), &key(), true, true).is_some());
-        r.complete(t(0), Reply::parse(429, br#"{"error":"limited"}"#, Some(13)));
+        assert_eq!(
+            r.respond(t(0), Reply::parse(429, br#"{"error":"limited"}"#, Some(13))),
+            Update::ChangeLimited { retry_ms: 13000 }
+        );
         assert!(r.poll(t(12999), &key(), true, true).is_none());
-        assert_eq!(bytes(r.poll(t(13000), &key(), true, true).unwrap())[22], 2);
+        assert!(r.poll(t(13000), &key(), true, true).is_none());
     }
     #[test]
     fn exponential_backoff_and_bad_request() {
@@ -423,13 +510,140 @@ mod tests {
         let mut now = 0;
         for delay in [10, 20, 40, 80, 160, 320, 600, 600] {
             assert!(r.poll(t(now), &key(), true, false).is_some());
-            r.complete(t(now), Reply::Unavailable(0));
+            r.respond(t(now), Reply::Unavailable(0));
             now += delay * 1000;
             assert!(r.poll(t(now - 1), &key(), true, true).is_none());
         }
         assert!(r.poll(t(now), &key(), false, false).is_none());
         assert!(r.poll(t(now), &key(), true, true).is_some());
-        r.complete(t(now), Reply::BadRequest);
+        r.respond(t(now), Reply::BadRequest);
         assert!(r.poll(t(now + DAY), &key(), true, true).is_none());
+    }
+    #[test]
+    fn regression_cancel_change() {
+        let mut r = ready();
+        assert!(r.change(t(0)));
+        r.poll(t(0), &key(), false, false).unwrap();
+        r.respond(t(0), Reply::Limited(DAY));
+        r.observe(t(0), Some(OTHER), false);
+        assert_eq!(
+            bytes(r.poll(t(MINUTE), &key(), false, false).unwrap())[22],
+            1
+        );
+        r.respond(t(MINUTE), Reply::Accepted(number()));
+        assert!(r.poll(t(DAY), &key(), false, false).is_none());
+    }
+    #[test]
+    fn regression_restart_limit() {
+        let mut r = ready();
+        r.observe(t(0), Some(OTHER), true);
+        r.poll(t(0), &key(), true, true).unwrap();
+        r.respond(t(0), Reply::Limited(DAY));
+        let mut r = Reporter::restore(&r.snapshot()).unwrap();
+        r.observe(t(0), Some(OTHER), true);
+        assert!(r.poll(t(DAY - 1), &key(), false, false).is_none());
+        assert!(r.poll(t(DAY), &key(), false, false).is_some());
+    }
+    #[test]
+    fn regression_expired_before_retry() {
+        for reply in [
+            Reply::Clock(100),
+            Reply::Conflict(100),
+            Reply::Limited(1000),
+        ] {
+            let mut r = Reporter::default();
+            r.observe(t(0), Some(RELAY), false);
+            r.poll(t(0), &key(), true, true).unwrap();
+            r.respond(t(0), reply);
+            assert!(r.poll(t(1000), &key(), false, false).is_none());
+            assert!(r.poll(t(1000), &key(), true, true).is_some());
+        }
+    }
+    #[test]
+    fn regression_clock_reset() {
+        let mut r = Reporter::default();
+        let far = Time {
+            mono_ms: 0,
+            unix_ms: 400 * DAY,
+        };
+        r.observe(far, Some(RELAY), false);
+        r.poll(far, &key(), true, true).unwrap();
+        r.respond(far, Reply::Accepted(number()));
+        r.saved.changes = 3;
+        assert!(r.poll(t(9 * DAY), &key(), false, false).is_some());
+        assert_eq!(r.saved.changes, 0);
+    }
+    #[test]
+    fn regression_clock_loop() {
+        let mut r = Reporter::default();
+        r.observe(t(0), Some(RELAY), false);
+        let mut sent = 0;
+        for s in 0..600 {
+            if r.poll(t(s * 1000), &key(), true, false).is_some() {
+                sent += 1;
+                r.respond(t(s * 1000), Reply::Clock(s * 1000));
+            }
+        }
+        eprintln!("reports in ten minutes: {sent}");
+        assert!(sent <= 20, "{sent}");
+    }
+    #[test]
+    fn regression_move_outage() {
+        let mut r = ready();
+        r.observe(t(0), Some(OTHER), false);
+        let signing_key = key();
+        for s in (0..18000).step_by(10) {
+            if r.poll(t(s * 1000), &signing_key, false, false).is_some() {
+                r.respond(t(s * 1000), Reply::Unavailable(0));
+            }
+        }
+        assert!(r.poll(t(6 * 60 * MINUTE), &key(), false, false).is_some());
+    }
+    #[test]
+    fn regression_abandoned_report() {
+        let mut r = ready();
+        assert!(r.change(t(0)));
+        drop(r.poll(t(0), &key(), false, false).unwrap());
+        assert!(r.poll(t(MINUTE), &key(), false, false).is_none());
+        assert_eq!(
+            bytes(r.poll(t(2 * MINUTE), &key(), false, false).unwrap())[22],
+            1
+        );
+    }
+
+    #[test]
+    fn late_report_does_not_complete_recovery() {
+        let mut r = ready();
+        assert!(r.change(t(0)));
+        let late = r.poll(t(0), &key(), false, false).unwrap();
+        assert!(r.poll(t(MINUTE), &key(), false, false).is_none());
+        let recovery = r.poll(t(MINUTE + 10000), &key(), false, false).unwrap();
+        assert_eq!(
+            r.complete(t(MINUTE + 10001), late, Reply::Accepted(other())),
+            Update::None
+        );
+        assert_eq!(r.number(), Some(number()));
+        assert_eq!(
+            r.complete(t(MINUTE + 10002), recovery, Reply::Accepted(other())),
+            Update::Changed(other())
+        );
+    }
+    #[test]
+    fn restart_after_refused_change_has_no_pending_operation() {
+        let mut r = ready();
+        assert!(r.change(t(0)));
+        let request = r.poll(t(0), &key(), false, false).unwrap();
+        assert_eq!(
+            r.complete(t(0), request, Reply::Limited(DAY)),
+            Update::ChangeLimited { retry_ms: DAY }
+        );
+        let mut r = Reporter::restore(&r.snapshot()).unwrap();
+        r.observe(t(0), Some(RELAY), false);
+        assert!(r.poll(t(DAY), &key(), false, false).is_none());
+        r.observe(t(DAY), Some(OTHER), false);
+        assert_eq!(
+            bytes(r.poll(t(DAY + MINUTE), &key(), false, false).unwrap())[22],
+            1
+        );
     }
 }

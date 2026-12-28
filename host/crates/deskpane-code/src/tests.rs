@@ -426,3 +426,38 @@ fn attempt_binding() {
         .unwrap();
     assert!(client.check(reply).is_err());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "release timing smoke test on an idle host"]
+fn answer_time_does_not_reveal_a_record() {
+    use std::time::Instant;
+    let mut elapsed = [0.; 2];
+    for i in 0..400 {
+        let (_, start) = begin();
+        let r = Request::parse(conn(), start).unwrap();
+        let c = code();
+        let at = Instant::now();
+        let result = r.answer((i % 2 == 1).then_some((&c, Temporary)));
+        elapsed[i % 2] += at.elapsed().as_secs_f64();
+        assert!(result.is_ok());
+    }
+    let ratio = elapsed[1] / elapsed[0];
+    eprintln!("present / absent = {ratio}");
+    assert!((0.9..1.1).contains(&ratio));
+}
+
+#[test]
+fn reject_invisible_names() {
+    for c in [
+        '\u{061c}', '\u{200b}', '\u{200d}', '\u{200f}', '\u{202e}', '\u{2060}', '\u{2069}',
+        '\u{feff}',
+    ] {
+        let (_, v) = exchange(Temporary);
+        let mut msg = finish(v);
+        if let Message::CodeFinish { name, .. } = &mut msg {
+            *name = format!("A{c}B");
+        }
+        assert!(msg.frame().is_err());
+    }
+}

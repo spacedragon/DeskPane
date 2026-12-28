@@ -8,6 +8,7 @@ fn t(n: u64) -> Time {
 }
 fn start(n: u8) -> Start {
     Start {
+        tag: None,
         peer: [n; 32],
         attempt: [n; 16],
         retry: false,
@@ -42,14 +43,13 @@ fn guest(h: &mut Host, n: u8) -> Token {
     let x = h.begin(t(0), start(n), None).unwrap();
     grant(h.resolve(t(0), x, proof(n), false))
 }
-fn pair(h: &mut Host, n: u8, now: u64) -> Id {
-    let id = h.create(t(0), LongTerm, false).unwrap().0;
+fn pair(h: &mut Host, n: u8, now: u64) -> SaveGuard {
+    h.create(t(0), LongTerm, false).unwrap();
     let x = h.begin(t(now), start(n), None).unwrap();
-    assert!(matches!(
-        h.resolve(t(now), x, proof(9), true),
-        Ok(Outcome::Save { .. })
-    ));
-    id
+    let Ok(Outcome::Save { guard, .. }) = h.resolve(t(now), x, proof(9), true) else {
+        panic!()
+    };
+    guard
 }
 fn live(r: Open) -> Id {
     let Open::Live(id) = r else { panic!("{r:?}") };
@@ -191,12 +191,13 @@ fn void_during_save() {
         for cause in 0..6 {
             let mut h = Host::default();
             let g = guest(&mut h, 8);
-            let id = pair(&mut h, 1, 0);
+            let guard = pair(&mut h, 1, 0);
+            let id = h.current.as_ref().unwrap().record.id;
             match cause {
-                0 => h.revoke(id),
+                0 => assert_eq!(h.revoke(id), (Revocation::Pending, None)),
                 1 => {
                     h.set_access(false);
-                    h.set_access(true)
+                    h.set_access(true);
                 }
                 2 => {
                     h.create(t(0), Temporary, false).unwrap();
@@ -213,11 +214,11 @@ fn void_during_save() {
             }
             let r = h.saved(
                 t(if cause == 3 { LIFE } else { 0 }),
-                id,
+                guard,
                 success.then(Token::default),
             );
             if success && cause < 2 {
-                assert!(matches!(r, Ok(Outcome::Withdraw(_))))
+                assert!(matches!(r, Ok(Outcome::Withdraw { .. })))
             } else {
                 assert_eq!(r.is_ok(), success)
             }
@@ -254,7 +255,7 @@ fn retry_binds_both_keys_and_attempt_until_superseded() {
         h.begin(t(0), retry(1, 1), None),
         Err(Error::RetryUnknown)
     ));
-    h.pairing_changed([9; 32], true);
+    h.pairing_changed([9; 32], true).unwrap();
     assert!(h.kept.is_empty());
 }
 #[test]
@@ -316,7 +317,7 @@ fn real_exchange_lost_result_after_replacement() {
     use iroh_base::SecretKey;
     let mut h = Host::default();
     let device = SecretKey::from_bytes(&[4; 32]);
-    let (id, code) = h.create(t(0), LongTerm, false).unwrap();
+    let (_, code) = h.create(t(0), LongTerm, false).unwrap();
     let text = code.grouped();
     let mut attempt = [0; 16];
     for retry in [false, true] {
@@ -342,11 +343,7 @@ fn real_exchange_lost_result_after_replacement() {
         let r = Request::parse(conn(), msg).unwrap();
         attempt = r.attempt();
         let x = h
-            .begin(
-                t(0),
-                Start::from_request(&r, *peer.as_bytes(), retry).unwrap(),
-                None,
-            )
+            .begin(t(0), Start::from_request(&r, retry).unwrap(), None)
             .unwrap();
         let (server, msg) = if retry {
             r.answer_retry(x.retry_credential()).ok().unwrap()
@@ -364,7 +361,14 @@ fn real_exchange_lost_result_after_replacement() {
             assert!(*grant(result).0 == [7; 32]);
             assert_eq!(h.attempts(), Some((0, 0)));
         } else {
-            assert!(matches!(result, Ok(Outcome::Save { .. })));
+            let Ok(Outcome::Save {
+                guard: id,
+                kind: Kind::App,
+                ..
+            }) = result
+            else {
+                panic!()
+            };
             let _token = grant(h.saved(t(0), id, Some(Token(Zeroizing::new([7; 32])))));
             h.create(t(0), Temporary, true).unwrap();
         }
@@ -419,8 +423,8 @@ fn takeover_races_and_stale_cleanup() {
         let a = [2; 32];
         let b = [3; 32];
         let key = [1; 32];
-        h.pairing_changed(a, true);
-        h.pairing_changed(b, true);
+        h.pairing_changed(a, true).unwrap();
+        h.pairing_changed(b, true).unwrap();
         h.create(t(0), LongTerm, false).unwrap();
         let first = live(h.open_guest(t(0), key, &g.0, false));
         assert!(h.current.is_none());
@@ -438,8 +442,10 @@ fn takeover_races_and_stale_cleanup() {
             1 => {
                 h.closed(t(2), reservation);
             }
-            2 => h.pairing_changed(a, false),
-            3 => h.set_access(false),
+            2 => {
+                h.pairing_changed(a, false).unwrap();
+            }
+            3 => assert_eq!(h.set_access(false), Some(old)),
             4 => assert!(!h.reservation_live(t(5001), reservation)),
             _ => assert!(h.reservation_live(t(5000), reservation)),
         }
@@ -458,10 +464,10 @@ fn takeover_races_and_stale_cleanup() {
             }
             h.closed(t(at + 6000), reservation);
         }
-        assert_eq!(h.open_guest(t(at + GAP), key, &g.0, true), Open::TakenOver);
-        live(h.open_guest(t(at + GAP), key, &g.0, false));
+        assert_eq!(h.open_guest(t(GAP), key, &g.0, true), Open::TakenOver);
+        live(h.open_guest(t(GAP), key, &g.0, false));
         assert_eq!(
-            h.open_paired(t(at + GAP), a, true, false),
+            h.open_paired(t(GAP), a, true, false),
             if race == 2 {
                 Open::Denied
             } else {
@@ -476,7 +482,7 @@ fn click_targets_current_role_and_busy_never_extends() {
     let g = guest(&mut h, 1);
     let other = guest(&mut h, 2);
     let a = [3; 32];
-    h.pairing_changed(a, true);
+    h.pairing_changed(a, true).unwrap();
     let id = live(h.open_guest(t(0), [1; 32], &g.0, false));
     h.closed(t(0), id);
     let new = live(h.open_guest(t(0), [2; 32], &other.0, false));
@@ -493,7 +499,8 @@ fn revocation_and_access_interrupt_in_flight_results() {
     let g = guest(&mut h, 1);
     let code = h.current.as_ref().unwrap().record.id;
     let live_id = live(h.open_guest(t(0), [1; 32], &g.0, false));
-    h.revoke(code);
+    assert_eq!(h.revoke(code), (Revocation::Done, Some(live_id)));
+    h.closed(t(0), live_id);
     assert!(!h.accepts_input(live_id));
     assert_eq!(h.open_guest(t(0), [1; 32], &g.0, false), Open::Denied);
     assert!(matches!(
@@ -511,7 +518,7 @@ fn revocation_and_access_interrupt_in_flight_results() {
         Err(Error::Refused)
     ));
     live(h.open_paired(t(0), [9; 32], false, false));
-    h.pairing_changed([9; 32], false);
+    h.pairing_changed([9; 32], false).unwrap();
     assert!(h.kept.is_empty());
 }
 #[test]
@@ -538,4 +545,178 @@ fn replacement_during_verification_and_restart() {
         restarted.begin(t(1), retry(2, 2), None),
         Err(Error::RetryUnknown)
     ));
+}
+
+#[test]
+fn regression_forced_cleanup() {
+    for how in 0..5 {
+        let mut h = Host::default();
+        let g = guest(&mut h, 1);
+        let code = h.current.as_ref().unwrap().record.id;
+        h.pairing_changed([2; 32], true).unwrap();
+        let old = live(h.open_guest(t(0), [1; 32], &g.0, false));
+        match how {
+            0 => {
+                h.end_guest([1; 32]);
+            }
+            1 => {
+                h.revoke(code);
+            }
+            2 => {
+                h.set_access(false);
+                h.set_access(true);
+            }
+            3 => {
+                h.resumed(t(0), t(1));
+            }
+            _ => {
+                h.pairing_changed([1; 32], false).unwrap();
+            }
+        }
+        assert!(!h.accepts_input(old));
+        assert!(h.create(t(1), LongTerm, false).is_err());
+        assert_eq!(h.open_paired(t(1), [2; 32], false, false), Open::Busy);
+        h.closed(t(2), old);
+        assert!(h.create(t(2), LongTerm, false).is_ok());
+        live(h.open_paired(t(2), [2; 32], false, false));
+    }
+}
+#[test]
+fn regression_paused_cleanup() {
+    for action in 0..3 {
+        let mut h = Host::default();
+        let g = guest(&mut h, 1);
+        let a = [2; 32];
+        h.pairing_changed(a, true).unwrap();
+        let old = live(h.open_guest(t(0), [1; 32], &g.0, false));
+        let Open::StopGuest { reservation, .. } = h.open_paired(t(0), a, false, true) else {
+            panic!()
+        };
+        if action == 0 {
+            h.set_access(false);
+            h.set_access(true);
+        }
+        if action == 1 {
+            assert_eq!(h.resumed(t(1), t(2)), Some(old));
+        }
+        if action != 2 {
+            assert!(!h.reservation_live(t(2), reservation));
+        }
+        if action == 2 {
+            assert_eq!(h.open_guest(t(GAP), [1; 32], &g.0, false), Open::Busy);
+            assert_eq!(h.open_guest(t(GAP + 1), [1; 32], &g.0, false), Open::Denied);
+        }
+        h.closed(t(GAP + 1), reservation);
+        assert!(!h.accepts_input(old) && !h.accepts_input(reservation));
+        assert_eq!(h.open_paired(t(GAP + 1), a, false, false), Open::Busy);
+        assert!(h.create(t(GAP + 1), LongTerm, false).is_err());
+        assert_eq!(h.closed(t(GAP + 2), old), None);
+        live(h.open_paired(t(GAP + 2), a, false, false));
+    }
+}
+#[test]
+fn regression_reclaim_exchange() {
+    let mut h = Host::default();
+    h.create(t(0), Temporary, false).unwrap();
+    for _ in 0..3 {
+        drop(h.begin(t(0), start(1), None).unwrap())
+    }
+    assert!(h.begin(t(1), start(2), None).is_ok());
+    assert_eq!(h.attempts(), Some((4, 0)));
+    for _ in 4..10 {
+        drop(h.begin(t(1), start(2), None).unwrap());
+    }
+    h.tick(t(1));
+    assert_eq!(h.attempts(), None);
+}
+#[test]
+fn regression_reclaim_save() {
+    let mut h = Host::default();
+    pair(&mut h, 1, 0);
+    h.tick(t(MINUTE));
+    assert!(h.pending.is_none());
+    let x = h.begin(t(MINUTE), start(2), None).unwrap();
+    assert!(matches!(
+        h.resolve(t(MINUTE), x, proof(9), true),
+        Ok(Outcome::Save { .. })
+    ));
+}
+#[test]
+fn regression_pass_cap() {
+    let mut h = Host::default();
+    for _ in 0..256 {
+        h.issue_pass(t(0)).unwrap();
+    }
+    assert_eq!(h.issue_pass(t(1)).err(), Some(Error::Busy));
+    assert!(h.issue_pass(t(MINUTE)).is_ok());
+}
+#[test]
+fn regression_remove_guest() {
+    let mut h = Host::default();
+    let g = guest(&mut h, 1);
+    live(h.open_guest(t(0), [1; 32], &g.0, false));
+    h.pairing_changed([1; 32], false).unwrap();
+    h.tick(t(100 * LIFE));
+    assert!(h.guest([1; 32]).is_none());
+}
+#[test]
+fn guard_rejects_guest_and_holds_removed_desktop() {
+    let mut h = Host::default();
+    let _g = guest(&mut h, 1);
+    assert_eq!(h.check_pairing([1; 32]), Err(Error::Refused));
+    assert_eq!(h.pairing_changed([1; 32], true), Err(Error::Refused));
+    let a = [2; 32];
+    h.pairing_changed(a, true).unwrap();
+    let old = live(h.open_paired(t(0), a, false, false));
+    assert_eq!(h.pairing_changed(a, false).unwrap(), Some(old));
+    assert!(!h.accepts_input(old));
+    assert!(h.create(t(0), LongTerm, false).is_err());
+    h.closed(t(1), old);
+    assert!(h.create(t(1), LongTerm, false).is_ok());
+}
+#[test]
+fn browser_save_and_request_binding() {
+    use deskpane_code::{Client, Connection, Request};
+    use deskpane_protocol::code::Bytes;
+    use iroh_base::SecretKey;
+    for swap in [false, true] {
+        let mut h = Host::default();
+        let (_, code) = h.create(t(0), LongTerm, false).unwrap();
+        let conn = || {
+            Connection::new(
+                SecretKey::from_bytes(&[1; 32]).public(),
+                SecretKey::from_bytes(&[2; 32]).public(),
+                Bytes([3; 32]),
+            )
+        };
+        let (client, msg) =
+            Client::start(conn(), Code::parse(&code.grouped()).unwrap(), None).unwrap();
+        let other = Request::parse(
+            conn(),
+            deskpane_protocol::code::Message::decode(&msg.frame().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let req = Request::parse(conn(), msg).unwrap();
+        let start = Start::from_request(if swap { &other } else { &req }, false).unwrap();
+        assert!(start.peer == *req.peer().as_bytes());
+        let x = h.begin(t(0), start, None).unwrap();
+        let (server, msg) = req.answer(x.credential()).unwrap();
+        let msg = client
+            .check(msg)
+            .unwrap()
+            .finish("Browser".into(), Kind::Browser, None)
+            .unwrap();
+        let result = h.finish(t(0), x, Some(server.verify(msg).unwrap()), true);
+        if swap {
+            assert!(matches!(result, Err(Error::Refused)))
+        } else {
+            assert!(matches!(
+                result,
+                Ok(Outcome::Save {
+                    kind: Kind::Browser,
+                    ..
+                })
+            ))
+        }
+    }
 }

@@ -3,15 +3,21 @@
 mod desktop;
 pub mod directory;
 use deskpane_code::{Code, Number, Purpose};
+use deskpane_protocol::code::Kind;
 pub use desktop::*;
 use rand::{rngs::OsRng, RngCore};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use zeroize::Zeroizing;
 
 pub type Key = [u8; 32];
 pub use deskpane_code::Attempt;
-#[derive(Clone, Default)]
+/// No implicit all-zero production token.
+/// ```compile_fail
+/// let _ = deskpane_host_core::Token::default();
+/// ```
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct Token(pub Zeroizing<[u8; 32]>);
 const MINUTE: u64 = 60_000;
 const LIFE: u64 = 10 * MINUTE;
@@ -32,26 +38,23 @@ impl Time {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Id(u64);
-pub enum Entry {
+enum Entry {
     Lan,
     Number(Number),
     Pass([u8; 32]),
 }
 pub struct Start {
-    pub peer: Key,
-    pub attempt: Attempt,
-    pub retry: bool,
+    tag: Option<deskpane_code::RequestTag>,
+    peer: Key,
+    attempt: Attempt,
+    retry: bool,
     /// Classified by the host for this connection.
-    pub outside: bool,
-    pub entry: Entry,
+    outside: bool,
+    entry: Entry,
 }
 impl Start {
     /// Extract the wire fields. Peer and path come from the authenticated QUIC connection.
-    pub fn from_request(
-        request: &deskpane_code::Request,
-        peer: Key,
-        outside: bool,
-    ) -> Result<Self, Error> {
+    pub fn from_request(request: &deskpane_code::Request, outside: bool) -> Result<Self, Error> {
         use deskpane_protocol::code::Entry as Wire;
         let entry = match request.entry() {
             Some(Wire::Number(s)) => {
@@ -61,11 +64,9 @@ impl Start {
             None => Entry::Lan,
         };
         let retry = request.retry_key();
-        if retry.is_some_and(|k| *k.as_bytes() != peer) {
-            return Err(Error::Refused);
-        }
         Ok(Self {
-            peer,
+            tag: Some(request.tag()),
+            peer: *request.peer().as_bytes(),
             attempt: request.attempt(),
             retry: retry.is_some(),
             outside,
@@ -91,7 +92,7 @@ struct Record {
     audio: bool,
 }
 struct Current {
-    failures: u8,
+    outstanding: Vec<Weak<()>>,
     record: Arc<Record>,
     total: u8,
     outside: u8,
@@ -109,7 +110,15 @@ impl Claim {
         self.attempt == s.attempt && (self.peer == s.peer || self.device == s.peer)
     }
 }
+/// Move this guard into the durable writer. Drop only if no write committed.
+pub struct SaveGuard(Arc<()>);
+#[derive(Debug, PartialEq, Eq)]
+pub enum Revocation {
+    Done,
+    Pending,
+}
 struct Pending {
+    writer: Weak<()>,
     claim: Claim,
     withdrawn: bool,
 }
@@ -122,12 +131,13 @@ struct Kept {
 #[derive(Default)]
 struct Gate {
     starts: VecDeque<u64>,
-    running: u8,
+    running: Vec<Weak<()>>,
 }
 
-/// Complete every exchange once, including unknown-user responses and disconnects.
+/// Dropping the exchange releases its slot but keeps the attempt charged.
 #[must_use]
 pub struct Exchange {
+    slot: Arc<()>,
     retry: Option<Arc<deskpane_code::Kept>>,
     start: Start,
     epoch: u64,
@@ -150,6 +160,7 @@ struct Proof {
 }
 #[must_use]
 pub struct Verified {
+    kind: Kind,
     claim: Claim,
     name: String,
     desktop_capable: bool,
@@ -158,7 +169,8 @@ pub struct Verified {
 pub enum Outcome {
     Wait(Verified),
     Save {
-        id: Id,
+        guard: SaveGuard,
+        kind: Kind,
         device: Key,
         name: String,
     },
@@ -167,7 +179,10 @@ pub enum Outcome {
         token: Token,
     },
     /// Lock out immediately. Report completion only after durable removal.
-    Withdraw(Key),
+    Withdraw {
+        key: Key,
+        stop: Option<Id>,
+    },
 }
 
 #[derive(Default)]
@@ -190,6 +205,9 @@ impl Host {
         Id(self.serial)
     }
     pub fn tick(&mut self, now: Time) {
+        // Abandoned writes must not leave later claims waiting forever.
+        self.pending.take_if(|p| p.writer.strong_count() == 0);
+        self.expire_charges();
         self.passes.retain(|_, t| now.elapsed(*t) < MINUTE);
         self.guests
             .retain(|_, g| g.disconnected.is_none_or(|t| now.elapsed(t) <= GAP));
@@ -206,6 +224,14 @@ impl Host {
         {
             self.current = None;
         }
+    }
+    // Reservations count immediately. The last valid KE3 may still refund
+    // its charge, but an abandoned exchange cannot keep a spent code alive.
+    fn expire_charges(&mut self) {
+        self.current.take_if(|c| {
+            c.outstanding.retain(|slot| slot.strong_count() > 0);
+            c.total == 10 && c.outstanding.is_empty()
+        });
     }
     pub fn create(
         &mut self,
@@ -226,7 +252,7 @@ impl Host {
             audio,
         });
         let c = self.current.insert(Current {
-            failures: 0,
+            outstanding: Vec::new(),
             record,
             total: 0,
             outside: 0,
@@ -244,6 +270,9 @@ impl Host {
         self.tick(now);
         if self.disabled {
             return Err(Error::Refused);
+        }
+        if self.passes.len() >= 256 {
+            return Err(Error::Busy);
         }
         let mut pass = [0; 32];
         OsRng.fill_bytes(&mut pass);
@@ -263,9 +292,11 @@ impl Host {
         let gate = &mut self.gates[s.outside as usize];
         gate.starts
             .retain(|t| now.mono_ms.saturating_sub(*t) < MINUTE);
-        if gate.running >= 3 || gate.starts.len() >= 20 {
+        gate.running.retain(|slot| slot.strong_count() > 0);
+        if gate.running.len() >= 3 || gate.starts.len() >= 20 {
             return Err(Error::Busy);
         }
+        let slot = Arc::new(());
         let mut retry = None;
         let record = if s.retry {
             if self.pending.as_ref().is_some_and(|p| p.claim.matches(&s)) {
@@ -300,14 +331,16 @@ impl Host {
                 .as_mut()
                 .filter(|c| c.total < 10 && (!s.outside || c.outside < 5))
                 .map(|c| {
+                    c.outstanding.push(Arc::downgrade(&slot));
                     c.total += 1;
                     c.outside += u8::from(s.outside);
                     c.record.clone()
                 })
         };
-        gate.running += 1;
+        gate.running.push(Arc::downgrade(&slot));
         gate.starts.push_back(now.mono_ms);
         Ok(Exchange {
+            slot,
             retry,
             start: s,
             epoch: self.epoch,
@@ -324,12 +357,14 @@ impl Host {
     ) -> Result<Outcome, Error> {
         let proof = admission
             .filter(|a| {
-                a.attempt == x.start.attempt
+                x.start.tag.as_ref().is_some_and(|tag| a.belongs_to(tag))
+                    && a.attempt == x.start.attempt
                     && x.record.as_ref().is_some_and(|r| r.purpose == a.purpose)
             })
             .map(|a| Proof {
                 identity: *a.identity.as_bytes(),
                 name: a.name.clone(),
+                // Phase 3 accepts only QUIC. Phase 8 must gate TLS separately.
                 desktop_capable: true,
                 admission: Some(a),
             });
@@ -344,23 +379,13 @@ impl Host {
     ) -> Result<Outcome, Error> {
         self.tick(now);
         let s = x.start;
-        self.gates[s.outside as usize].running -= 1;
+
         if self.disabled || x.epoch != self.epoch {
             return Err(Error::Refused);
         }
         let Some(proof) = proof else {
-            if !s.retry {
-                if let Some(c) = self
-                    .current
-                    .as_mut()
-                    .filter(|c| x.record.as_ref().is_some_and(|r| r.id == c.record.id))
-                {
-                    c.failures += 1;
-                    if c.failures == 10 {
-                        self.current = None;
-                    }
-                }
-            }
+            drop(x.slot);
+            self.expire_charges();
             return Err(Error::Refused);
         };
         let record = x.record.ok_or(Error::Refused)?;
@@ -383,12 +408,14 @@ impl Host {
             c.total -= 1;
             c.outside -= u8::from(s.outside);
         }
+        let kind = proof.admission.as_ref().map_or(Kind::Browser, |a| a.kind);
         let credential = proof.admission.map(|a| {
             Arc::new(a.keep(Code::parse(&record.code.grouped()).expect("generated code")))
         });
         self.admit(
             now,
             Verified {
+                kind,
                 claim: Claim {
                     credential,
                     record,
@@ -442,7 +469,7 @@ impl Host {
                 if self.guests.len() >= 4 {
                     return Err(Error::Full);
                 }
-                let mut token = Token::default();
+                let mut token = Token(Zeroizing::new([0; 32]));
                 OsRng.fill_bytes(&mut *token.0);
                 self.guests.insert(
                     a.peer,
@@ -461,12 +488,16 @@ impl Host {
                 if !room && !self.paired.contains(&a.device) {
                     return Err(Error::Full);
                 }
+                let guard = SaveGuard(Arc::new(()));
+                let writer = Arc::downgrade(&guard.0);
                 let result = Outcome::Save {
-                    id: a.record.id,
+                    guard,
+                    kind: v.kind,
                     device: a.device,
                     name: v.name,
                 };
                 self.pending = Some(Pending {
+                    writer,
                     claim: v.claim,
                     withdrawn: false,
                 });
@@ -490,25 +521,32 @@ impl Host {
         );
         Outcome::Granted { purpose, token }
     }
-    pub fn saved(&mut self, now: Time, id: Id, token: Option<Token>) -> Result<Outcome, Error> {
+    pub fn saved(
+        &mut self,
+        now: Time,
+        guard: SaveGuard,
+        token: Option<Token>,
+    ) -> Result<Outcome, Error> {
         self.tick(now);
         let p = self
             .pending
-            .take_if(|p| p.claim.record.id == id)
+            .take_if(|p| p.writer.ptr_eq(&Arc::downgrade(&guard.0)))
             .ok_or(Error::Refused)?;
         let Some(token) = token else {
             return Err(Error::Refused);
         };
         let key = p.claim.device;
-        self.pairing_changed(key, !p.withdrawn);
+        let stop = self.pairing_changed(key, !p.withdrawn)?;
         if p.withdrawn {
-            return Ok(Outcome::Withdraw(key));
+            return Ok(Outcome::Withdraw { key, stop });
         }
         Ok(self.grant(now, p.claim, token))
     }
-    pub fn revoke(&mut self, id: Id) {
+    pub fn revoke(&mut self, id: Id) -> (Revocation, Option<Id>) {
+        let mut status = Revocation::Done;
         if let Some(p) = self.pending.as_mut().filter(|p| p.claim.record.id == id) {
             p.withdrawn = true;
+            status = Revocation::Pending;
         }
         if self.current.as_ref().is_some_and(|c| c.record.id == id) {
             self.current = None;
@@ -519,14 +557,15 @@ impl Host {
             .find(|k| k.claim.record.id == id && k.claim.record.purpose == Purpose::Temporary)
             .map(|k| k.claim.device)
         {
-            self.end_guest(key);
+            return (status, self.end_guest(key));
         }
+        (status, None)
     }
-    pub fn set_access(&mut self, on: bool) {
+    pub fn set_access(&mut self, on: bool) -> Option<Id> {
         self.disabled = !on;
         if !on {
             self.epoch += 1;
-            self.desktop = Desktop::Free;
+
             self.current = None;
             self.guests.clear();
             self.passes.clear();
@@ -535,7 +574,9 @@ impl Host {
             if let Some(p) = &mut self.pending {
                 p.withdrawn = true;
             }
+            return self.cancel(None);
         }
+        None
     }
 }
 
