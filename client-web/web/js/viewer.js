@@ -34,6 +34,7 @@ export class Viewer {
   #toast;
   #rate = null;
   #wakeLock = null;
+  #waitForSound = false;
   #fullscreen = false;
 
   /** `message(text)` translates what a Host said, `exit()` leaves. */
@@ -80,9 +81,9 @@ export class Viewer {
     this.canvas.classList.remove('live');
     this.view.fit();
     this.input.release('disconnect');
-    this.waitForSound = !!transport.automatic;
-    if (!this.waitForSound) this.#startSound();
-    this.sound.muted = this.waitForSound || this.#settings.muted;
+    this.#waitForSound = !!transport.automatic;
+    if (!this.#waitForSound) this.#startSound();
+    this.sound.muted = this.#waitForSound || this.#settings.muted;
     $('host-name').textContent = '';
     this.#openPanel(false);
     this.#cover({ title: t('connecting'), text: t('connecting_hint'), busy: true });
@@ -104,7 +105,12 @@ export class Viewer {
     }
     // Someone left while the Host was still answering.
     if (run !== this.#run || run.attempt !== attempt) return link.close({ end: !run.transport.visit && run !== this.#run });
-    run.transport.connected?.();
+    try {
+      run.transport.connected?.();
+    } catch (error) {
+      link.close();
+      return this.#exit(error);
+    }
     this.#link = link;
     const desktop = new Desktop(link, {
       picture: this.picture,
@@ -197,7 +203,7 @@ export class Viewer {
 
   /** What the user wants and the browser can do. */
   get #listening() {
-    return !this.waitForSound && !this.#settings.muted && !this.sound.failed;
+    return !this.#waitForSound && !this.#settings.muted && !this.sound.failed;
   }
 
   async #startSound() {
@@ -333,10 +339,10 @@ export class Viewer {
       [t('stat_rate'), `${Math.round((frames - last.frames) / seconds)} fps · ${(Math.max(0, bytes - last.bytes) * 8 / seconds / 1e6).toFixed(1)} Mbps`],
       ...(lan ? [
         [t('stat_signal'), t('relay')],
-        ['ICE', lan.pair || '–'],
+        [t('stat_pair'), lan.pair || '–'],
         [t('stat_drawn'), String(lan.frames)],
-        ['RTP H.264', `${lan.video} B`],
-        ['RTP Opus', `${lan.audio} B`],
+        [t('stat_in_video'), `${lan.video} B`],
+        [t('stat_in_audio'), `${lan.audio} B`],
         [t('stat_input'), `${lan.inputs} · ${lan.bytes} B`],
       ] : desktop.fallback ? [[t('stat_fallback'), desktop.fallback]] : []),
       ...(lan ? [] : this.#noSound() ? [[t('stat_no_sound'), t(this.#noSound())]] : this.sound.running ? [[t('stat_sound'), `${this.sound.buffered} ms`]] : []),
@@ -517,7 +523,7 @@ export class Viewer {
     };
     $('sound').onclick = () => {
       const muted = this.#listening;
-      this.waitForSound = false;
+      this.#waitForSound = false;
       this.sound.muted = muted;
       if (!muted) this.#startSound();
       store({ muted });

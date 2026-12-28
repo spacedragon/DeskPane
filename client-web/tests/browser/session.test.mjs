@@ -201,8 +201,8 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const { host, page } = await connected(t, { lan: true });
     await page.click('#more');
     const details = () => page.locator('#stats').innerText();
-    await until('direct media', async () => /WebRTC · LAN/.test(await details()));
-    await until('native sound', async () => /RTP Opus\s+[1-9]\d* B/.test(await details()));
+    await until('direct media', async () => /Direct · LAN/.test(await details()));
+    await until('native sound', async () => /Audio received\s+[1-9]\d* B/.test(await details()));
     await until('Opus playback', () => page.evaluate(async () => [...(await window.peer.getStats()).values()]
       .some((r) => r.type === 'inbound-rtp' && r.kind === 'audio' && r.totalSamplesReceived > 0 && r.totalAudioEnergy > 0)));
     assert.match(await details(), /Frames shown\s+[1-9]/);

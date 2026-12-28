@@ -6,17 +6,25 @@ Preview. Open a Host in a browser, without installing or pairing anything.
 2. Run in this folder:  python3 serve.py
    On Windows:          py serve.py
 3. Open http://127.0.0.1:8788/ in Chrome, Edge, Safari or Firefox.
-4. On the Host, turn on remote access. Under "Open in a browser", select
-   "Create and copy session key". Paste it into the page and connect.
+4. Enter the Host's short number and six-character temporary code, or
+   open a temporary link. Select "Connect". The Host console commands
+   are "number" and "code". Browser pairing is not yet available.
 
-The key works once and for 5 minutes. The session ends when you disconnect,
-close or reload the page, or end it on the Host.
+A link fills in the form without using the code. Keep it private. The lookup
+service receives the short number. The tab keeps visit credentials in session
+storage. Reloading can resume the visit. After disconnecting you have up to
+5 minutes to reconnect. A copied tab cannot share the original visit. If a
+paired device takes over, reconnect manually when the desktop is free.
+On shared computers, select "End visit" before you leave.
+
+For older Hosts, choose "Create and copy session key" under "Open in a
+browser". Expand "Use a session key" on the page, paste it and connect.
+A session key works once within 5 minutes and stays in memory only.
+Disconnecting, closing or reloading the page ends this kind of session.
 
 The server listens on this computer only. To use a phone, put the folder on any
 static web server with HTTPS. Browsers do not decode video on plain HTTP pages
 of other computers.
-
-The browser stores neither the key nor an identity.
 
 Keep the relay open for authorization and signalling. The browser tries
 direct WebRTC for picture, sound and controls, preferring the LAN. With a

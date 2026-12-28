@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { launch, serve, startHost, until, watch } from './fixture.mjs';
+import { BROWSER, launch, serve, startHost, until, watch } from './fixture.mjs';
 
 const browser = await launch();
 after(() => browser.close());
@@ -70,6 +70,14 @@ test('a temporary visit survives reload and disconnect, and ends without opening
   }
   assert.ok(!JSON.stringify(visit).includes(code));
   await page.reload();
+  // A browser can tear down the old socket before its close frame is sent.
+  // In that case the automatic Hello must stop at busy until a real click.
+  await page.locator('#picture.live, #return:not([hidden])').first().waitFor();
+  if (await page.locator('#resume').isVisible()) {
+    assert.match(await page.innerText('#reason'), /Another device/);
+    await until('previous connection cleared', async () => !await host('active'), 12_000);
+    await page.click('#resume');
+  }
   await live(page);
   assert.ok((await records(page))[0].id === visit.id);
   await page.click('#leave');
@@ -89,6 +97,12 @@ test('a copied tab discards its credentials without touching the live relay', as
   const { host, page, seen } = await setup(t);
   await enter(page, await host('code'));
   await live(page);
+  await page.context().addInitScript(() => {
+    window.socketCount = 0;
+    window.WebSocket = class extends WebSocket {
+      constructor(...args) { super(...args); window.socketCount++; }
+    };
+  });
   const sockets = () => seen.filter((event) => event.startsWith('socket ')).length;
   const before = sockets();
   const popup = page.waitForEvent('popup');
@@ -96,6 +110,7 @@ test('a copied tab discards its credentials without touching the live relay', as
   const copy = await popup;
   await problem(copy, /another tab/);
   assert.equal((await records(copy)).length, 0);
+  assert.equal(await copy.evaluate(() => window.socketCount), 0);
   assert.equal(sockets(), before);
   assert.ok(await host('active'));
   await copy.close();
@@ -117,6 +132,12 @@ for (const fault of ['finish', 'result']) {
     await page.locator('#recover').waitFor();
     assert.ok(!(await host('active')));
     assert.equal(await page.inputValue('#code'), '');
+    if (fault === 'result') {
+      await enter(page, code);
+      await problem(page, /Retry last connection/);
+      const entries = await records(page);
+      assert.ok(entries.length === 1 && entries[0].id === pending.id);
+    }
     const next = await host('code');
     await page.click('#recover');
     if (fault === 'result') {
@@ -197,20 +218,33 @@ test('check digits, refusal before proof, wrong code, unsupported pairing and st
   assert.equal((await host('sessions')).length, 0);
 });
 
-test('a paired app takes over an active direct desktop and the guest waits for a click', async (t) => {
+const direct = ['chrome', 'chromium'].includes(BROWSER);
+test(`a paired app takes over a ${direct ? 'WebRTC' : 'live'} desktop and the guest waits for a click`, async (t) => {
   const { page, host } = await setup(t, { paired: true });
   await enter(page, await host('code'));
   await live(page);
   await page.click('#more');
-  await page.locator('#stats').filter({ hasText: /WebRTC · LAN/ }).waitFor();
+  await page.locator('#stats').filter({ hasText: direct ? /Direct · LAN/ : /Encrypted relay|Direct ·/ }).waitFor();
   await page.click('#more');
   await page.locator('#stage.controlling').waitFor();
   await page.focus('#stage');
   await page.keyboard.down('KeyW');
   await until('held key', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
+  await page.mouse.move(330, 300);
+  await page.mouse.down();
+  await page.mouse.move(470, 400, { steps: 10 });
+  let events = '';
+  await until('drag', async () => {
+    events += (await host('inputs')).join();
+    return /Left, pressed: true.*MouseMove/.test(events);
+  });
   assert.equal(await host('take'), true);
   await page.locator('#reason').filter({ hasText: /took over/ }).waitFor();
-  await until('release on takeover', async () => (await host('inputs')).join().includes('KeyW, pressed: false'));
+  await until('release on takeover', async () => {
+    events += (await host('inputs')).join();
+    return events.includes('KeyW, pressed: false') && events.includes('Left, pressed: false');
+  });
+  await page.mouse.up();
   await page.keyboard.up('KeyW');
   const [visit] = await records(page);
   await page.reload();

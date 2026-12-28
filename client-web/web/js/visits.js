@@ -1,18 +1,23 @@
 // One tab owns each browser identity. Never open its relay endpoint before
 // acquiring the lock, even for a pending retry or an explicit End visit.
+import { GIVE_UP_MS } from './reconnect.js';
+
 export const VISITS = 'deskpane.visits.v1';
 const PENDING = 15 * 60_000;
-export const GAP = 5 * 60_000;
+const GAP = GIVE_UP_MS;
 const error = (code) => Object.assign(new Error(code), { code });
 
 async function lock(id) {
   if (!navigator.locks) throw error('storage');
+  // A copy must not queue ahead of its source if the source reloads.
+  // A reload itself can briefly overlap the outgoing document.
+  const reload = performance.getEntriesByType('navigation')[0]?.type === 'reload';
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 2000);
   try {
     return await new Promise((resolve, reject) => {
-      navigator.locks.request('deskpane-visit-' + id, { signal: abort.signal },
-        () => new Promise((release) => resolve(release)))
+      navigator.locks.request('deskpane-visit-' + id, reload ? { signal: abort.signal } : { ifAvailable: true },
+        (held) => held ? new Promise((release) => resolve(release)) : reject(error('duplicate')))
         .catch(() => reject(error(abort.signal.aborted ? 'duplicate' : 'storage')));
     });
   } finally {
@@ -24,12 +29,14 @@ export class Visits {
   #entries = [];
   #locks = new Map();
   #client;
+  #warn;
 
-  constructor(client) {
+  constructor(client, warn) {
     this.#client = client;
+    this.#warn = warn;
   }
 
-  #save(entries) {
+  #save(entries, { cleanup = false } = {}) {
     try {
       if (entries.length) {
         const data = JSON.stringify(entries);
@@ -37,7 +44,11 @@ export class Visits {
         if (sessionStorage.getItem(VISITS) !== data) throw error('storage');
       } else sessionStorage.removeItem(VISITS);
     } catch {
-      throw error('storage');
+      if (!cleanup) throw error('storage');
+      // Quota or permission changes must not leave a stale automatic
+      // reconnect after takeover, or block Disconnect and End visit.
+      try { sessionStorage.removeItem(VISITS); } catch { /* Storage was disabled. */ }
+      this.#warn?.('storage');
     }
     this.#entries = entries;
     for (const [id, release] of this.#locks) {
@@ -60,6 +71,7 @@ export class Visits {
     const owned = await Promise.all(entries.map(async (entry) => {
       try {
         if (!entry?.secret || !entry.attempt || entry.purpose !== 'temporary'
+          || (entry.pending ? 'token' in entry || 'name' in entry : !entry.token || !entry.name)
           || entry.transport !== 'quic' || !Number.isFinite(entry.created)
           || this.#client(entry).public_key() !== entry.id) throw error('storage');
         if (this.expired(entry)) throw error(entry.pending ? 'retry_unknown' : 'expired');
@@ -83,21 +95,22 @@ export class Visits {
   }
 
   remove(entry) {
-    this.#save(this.#entries.filter((other) => other !== entry));
+    this.#save(this.#entries.filter((other) => other !== entry), { cleanup: true });
   }
 
   prune() {
     const live = this.#entries.filter((entry) => !this.expired(entry));
-    if (live.length !== this.#entries.length) this.#save(live);
+    if (live.length !== this.#entries.length) this.#save(live, { cleanup: true });
   }
 
   update(entry, changes) {
     if (!this.#entries.includes(entry)) return;
     Object.assign(entry, changes);
-    this.#save(this.#entries);
+    this.#save(this.#entries, { cleanup: changes.until != null });
   }
 
   disconnected(entry, reason) {
+    if (entry.until != null && entry.reason === reason) return;
     this.update(entry, { until: entry.until ?? Date.now() + GAP, reason });
   }
 
@@ -109,20 +122,23 @@ export class Visits {
     const client = this.#client(previous ?? route);
     const id = client.public_key();
     let pending = previous;
-    if (!previous) this.#locks.set(id, await lock(id));
+    const release = previous ? null : await lock(id);
     try {
       const result = await client.exchange(number, code, previous?.attempt, (attempt, secret) => {
         if (previous) {
           if (!this.#entries.includes(previous) || this.expired(previous)) throw error('retry_unknown');
+          this.#save(this.#entries);
           return;
         }
         const entry = { ...route, id, attempt, secret, created: Date.now(), pending: true,
           purpose: 'temporary', transport: 'quic' };
         this.#save([entry, ...this.#entries]);
+        this.#locks.set(id, release);
         pending = entry;
       });
       // Publish the verified name and token in the same write. No earlier
       // attempt for this Host is retired until this write succeeds.
+      if (!this.#entries.includes(pending)) throw error('retry_unknown');
       const confirmed = { ...pending, ...JSON.parse(result), until: Date.now() + GAP };
       delete confirmed.pending;
       this.#save([confirmed, ...this.#entries.filter((entry) => entry.host !== confirmed.host)]);
@@ -131,10 +147,7 @@ export class Visits {
       if (pending && ['retry_unknown', 'finish_refused', 'finish_busy', 'code_used'].includes(e.code)) {
         this.remove(pending);
       }
-      if (!pending) {
-        this.#locks.get(id)?.();
-        this.#locks.delete(id);
-      }
+      if (!pending) release?.();
       throw e;
     }
   }

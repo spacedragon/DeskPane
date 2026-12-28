@@ -7,10 +7,35 @@ import { Client, directory_route, short_number, visit_code } from './wasm/deskpa
 const $ = (id) => document.getElementById(id);
 const directory = new Directory((record) => JSON.parse(directory_route(record)));
 
+class VisitTransport extends RelayTransport {
+  visit = true;
+
+  constructor(client, visits, entry, automatic) {
+    super(client);
+    this.visits = visits;
+    this.entry = entry;
+    this.automatic = automatic;
+  }
+
+  open(options) {
+    if (this.visits.expired(this.entry)) throw { code: 'expired' };
+    return super.open(options);
+  }
+
+  connected() {
+    this.visits.update(this.entry, { until: null, reason: null });
+  }
+
+  lost() {
+    this.visits.disconnected(this.entry, this.entry.reason);
+  }
+}
+
 export function setupVisits({ viewer, name, show }) {
   const client = ({ host, relay, secret, token }) => Client.visit(host, relay, name, secret, token);
-  const visits = new Visits(client);
-  let active, retry, busy = false, problem = '';
+  let active, retry, busy = false, problem = '', generation = 0;
+
+  const visits = new Visits(client, (code) => { problem = code; });
 
   function render() {
     const entry = visits.confirmed;
@@ -53,16 +78,7 @@ export function setupVisits({ viewer, name, show }) {
     problem = '';
     retry = null;
     active = entry;
-    const transport = new RelayTransport(client(entry));
-    transport.visit = true;
-    transport.automatic = automatic;
-    transport.connected = () => visits.update(entry, { until: null, reason: null });
-    transport.lost = () => visits.disconnected(entry, entry.reason);
-    const dial = transport.open.bind(transport);
-    transport.open = (options) => {
-      if (visits.expired(entry)) throw { code: 'expired' };
-      return dial(options);
-    };
+    const transport = new VisitTransport(client(entry), visits, entry, automatic);
     $('end-live').hidden = false;
     show('session');
     viewer.connect(transport);
@@ -77,14 +93,17 @@ export function setupVisits({ viewer, name, show }) {
     }
     if (retry && visits.expired(retry)) {
       retry = null;
+      $('code').value = '';
       problem = 'retry_unknown';
     }
+    const pending = visits.pending;
     visits.prune();
-    render();
+    if ((entry && (!active || visits.expired(entry))) || pending !== visits.pending) render();
   }
 
   function link(fragment) {
     if (fragment === undefined) return false;
+    generation++;
     const params = new URLSearchParams(fragment);
     $('number').value = $('code').value = '';
     retry = null;
@@ -106,6 +125,7 @@ export function setupVisits({ viewer, name, show }) {
     event.preventDefault();
     if (busy) return;
     const previous = retry;
+    const current = generation;
     let number, code;
     try {
       if (!previous) number = short_number($('number').value);
@@ -122,10 +142,16 @@ export function setupVisits({ viewer, name, show }) {
     render();
     try {
       const route = previous ?? await directory.lookup(number);
+      if (current !== generation) return;
       const entry = await visits.admit(route, number ?? '', code, previous);
+      if (current !== generation) {
+        visits.disconnected(entry, 'disconnected');
+        return;
+      }
       $('number').value = '';
       open(entry);
     } catch (error) {
+      if (current !== generation) return;
       problem = error.code ?? 'connection_lost';
       if (!previous && problem !== 'wrong_code') directory.forget();
       if (problem === 'code_used' && visits.pending) problem = 'used_retry';

@@ -21,7 +21,7 @@ test('every text exists in three languages with the same values', () => {
     for (const text of texts) {
       assert.ok(text.trim(), key);
       assert.equal(values(text), values(texts[0]), key);
-      assert.ok(!/iroh/i.test(text), key);
+      assert.ok(!/iroh|wasm|webassembly|opaque|webrtc|datachannel/i.test(text), key);
     }
   }
   setLanguage('zh-Hant');
