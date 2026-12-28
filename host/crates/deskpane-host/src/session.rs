@@ -4490,7 +4490,7 @@ async fn nearby_disconnect_before_commit_allows_only_the_same_peer_to_retry() {
         drop(peer);
         tokio::time::timeout(Duration::from_secs(2), pair).await.unwrap();
         drop(resume);
-        rt.finish_saves().await;
+        rt.saves_idle().await;
         assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
         assert!(rt.pending_pairings().is_empty());
         assert!(!allow_prompt(&mut rt.lan_prompts.lock().unwrap(), now, "other"));
@@ -4589,12 +4589,49 @@ async fn a_failed_nearby_response_keeps_the_slot_until_its_removal_is_saved() {
     assert!(rt.slots_reserved(&disk, "next"));
     #[cfg(target_os = "linux")]
     assert!(rt.lock_pairings().is_err());
+    // Shutdown does not wait for a slow disk, and does not free the slot.
+    tokio::time::timeout(Duration::from_secs(10), rt.finish_saves()).await.unwrap();
+    assert!(rt.slots_reserved(&disk, "next"));
     drop(resume);
     pair.await;
     rt.saves_idle().await;
     assert!(rt.unsaved.lock().unwrap().is_empty());
     assert!(!rt.slots_reserved(&disk, "next"));
     assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_retries_a_rollback_that_fails_while_it_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    let (mut full, _peer) = tokio::io::duplex(1);
+    let stall = rt.store.stall_next_save();
+    let mut pair = Box::pin(complete_pairing(
+        &mut full, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true)),
+    ));
+    let resume = tokio::select! {
+        _ = &mut pair => panic!("ended before commit"),
+        resume = stall => resume.unwrap(),
+    };
+    drop(resume);
+    rt.saves.disk.run(|| ()).await.unwrap();
+    // Shutdown starts while the session still has to answer, so there is
+    // nothing to remove yet. Without its limit, which a slow disk could reach.
+    let mut drain = Box::pin(rt.drain_saves());
+    tokio::select! {
+        biased;
+        _ = &mut drain => panic!("did not wait for the pairing"),
+        () = std::future::ready(()) => (),
+    }
+    assert!(rt.unsaved.lock().unwrap().is_empty());
+    rt.store.fail_next_write();
+    let ((), drained) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(pair, drain)
+    }).await.unwrap();
+    drained.unwrap();
+    assert!(rt.unsaved.lock().unwrap().is_empty());
+    let (_dir, restarted) = after_crash(dir.path());
+    assert!(restarted.state.lock().await.paired_clients.is_empty());
 }
 
 #[tokio::test]

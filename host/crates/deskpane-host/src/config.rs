@@ -432,7 +432,9 @@ impl HostStore {
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         std::io::Write::write_all(&mut tmp, json.as_bytes())?;
         #[cfg(test)]
-        if let Some(started) = self.stall.lock().unwrap().take() {
+        let stall = self.stall.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(started) = stall {
             let (resume, wait) = std::sync::mpsc::channel();
             let _ = started.send(resume);
             let _ = wait.recv_timeout(Duration::from_secs(15));

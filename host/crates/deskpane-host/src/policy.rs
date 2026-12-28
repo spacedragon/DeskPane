@@ -706,14 +706,20 @@ impl HostRuntime {
     }
 
     /// One failed write does not cost the others their attempt.
-    async fn drain_saves(&self) -> Result<(), String> {
-        let pending = self.unsaved.lock().unwrap().clone();
-        let mut result = Ok(());
-        for w in pending {
-            result = result.and(self.persist(w).await);
+    pub(crate) async fn drain_saves(&self) -> Result<(), String> {
+        loop {
+            let pending = self.unsaved.lock().unwrap().clone();
+            let mut result = Ok(());
+            for w in pending {
+                result = result.and(self.persist(w).await);
+            }
+            let _turn = self.saves.turn.lock().await;
+            result.and(self.saves.disk.run(|| ()).await)?;
+            // A pairing that held the turn until now can have left a removal.
+            if self.unsaved.lock().unwrap().is_empty() {
+                return Ok(());
+            }
         }
-        let _turn = self.saves.turn.lock().await;
-        result.and(self.saves.disk.run(|| ()).await)
     }
 
     /// Waits for the saves under way without starting one, so that a test sees
