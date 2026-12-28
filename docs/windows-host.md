@@ -25,6 +25,12 @@ The Windows Host can stream the selected display over the network. A client with
 
 - The [independent terminal](terminal.md) uses the same listeners and device authentication and is started by the agent with ConPTY. The SYSTEM agent only creates a shell with the token of the console user obtained from `WTSQueryUserToken`. It refuses tokens that are elevated, contain an enabled administrators group or belong to a service account. Every shell has its own job object. Disconnecting, pausing, revoking the pairing or stopping the service ends the terminals.
 
+## Default relay discovery
+
+When the Windows Host uses the default iroh relay pool, it starts iroh's IPv4 and IPv6 lookups together, even when a probe asks for just one family. Each family can return as soon as its addresses are available. If neither IPv4 nor IPv6 returns an address within 1.2 seconds, the Host gives the Windows system resolver up to 700 ms to resolve the same name. A usable answer from either family or an explicit NXDOMAIN prevents the fallback. The relay URL and TLS hostname checks stay unchanged. Custom relays, disabled relays and loopback-only tests keep their existing behavior.
+
+The Host shares results for each default relay name for up to three seconds across probes and connection attempts. This limits repeated queries but can delay a retry after a transient failure. A slow primary answer can miss the deadline. Windows can continue a lookup after the Host stops waiting, so the Host limits outstanding system calls to the size of the default pool and ignores late results. Resolving a name alone does not establish a relay connection.
+
 ## Building and Verification
 
 On a Windows x64 build machine with Rust MSVC, the Visual Studio C++ tools and the Windows SDK installed, run `powershell -NoProfile -File scripts\package-windows.ps1` from the repository root. The script builds `deskpane-gpui` in `client-gpui` and ships it as `deskpane.exe`. It checks the PE architecture and the windows subsystem, checks the reported version, creates the ZIP and its SHA-256 digest and does not install the service.
