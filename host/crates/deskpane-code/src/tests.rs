@@ -503,3 +503,19 @@ fn cleaned_host_names_fit_the_result_frame() {
     assert_eq!(clean_name("A\u{200c}B\u{200d}C"), "A\u{200c}B\u{200d}C");
     assert_eq!(clean_name("a\u{061c}\n\u{2068}b"), "ab");
 }
+#[test]
+fn invisible_names_get_the_fallback() {
+    for name in [
+        "\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}",
+        " \u{fe0f}\u{034f}",
+        "\u{2800}\u{3164}",
+    ] {
+        assert_eq!(deskpane_protocol::code::clean_name(name), "DeskPane");
+        let result = Message::CodeResult {
+            host_name: name.into(),
+            host_id: "host".into(),
+            token: Token("token".into()),
+        };
+        assert!(result.frame().is_err());
+    }
+}
