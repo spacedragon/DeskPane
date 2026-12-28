@@ -320,6 +320,15 @@ struct RouteJob {
 const ROUTE_SAMPLE_QUEUE: usize = 16;
 const ROUTE_SAMPLE_CONCURRENCY: usize = 2;
 
+static SHARED_ROUTE_PERMITS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+fn shared_route_permits() -> Arc<tokio::sync::Semaphore> {
+    SHARED_ROUTE_PERMITS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(ROUTE_SAMPLE_CONCURRENCY)))
+        .clone()
+}
+
 struct RouteSampler {
     tx: Option<mpsc::Sender<RouteJob>>,
     _cancel: Option<tokio::sync::oneshot::Sender<()>>,
@@ -328,7 +337,10 @@ struct RouteSampler {
 impl RouteSampler {
     fn system() -> Self {
         if cfg!(windows) {
-            Self::spawn(Arc::new(deskpane_iroh::inspect_udp_route))
+            Self::spawn_with_permits(
+                Arc::new(deskpane_iroh::inspect_udp_route),
+                shared_route_permits(),
+            )
         } else {
             Self {
                 tx: None,
@@ -337,10 +349,20 @@ impl RouteSampler {
         }
     }
 
+    #[cfg(test)]
     fn spawn(inspect: RouteInspectFn) -> Self {
+        Self::spawn_with_permits(
+            inspect,
+            Arc::new(tokio::sync::Semaphore::new(ROUTE_SAMPLE_CONCURRENCY)),
+        )
+    }
+
+    fn spawn_with_permits(
+        inspect: RouteInspectFn,
+        permits: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::channel::<RouteJob>(ROUTE_SAMPLE_QUEUE);
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        let permits = Arc::new(tokio::sync::Semaphore::new(ROUTE_SAMPLE_CONCURRENCY));
         tokio::spawn(async move {
             loop {
                 let job = tokio::select! {
@@ -354,13 +376,11 @@ impl RouteSampler {
                 if job.socket.upgrade().is_none() {
                     continue;
                 }
-                let permit = tokio::select! {
-                    biased;
-                    _ = &mut cancel_rx => break,
-                    permit = permits.clone().acquire_owned() => match permit {
-                        Ok(permit) => permit,
-                        Err(_) => break,
-                    },
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    if let Some(socket) = job.socket.upgrade() {
+                        socket.routes.lock().unwrap().publish(job.is_stun, None);
+                    }
+                    continue;
                 };
                 if job.socket.upgrade().is_none() {
                     drop(permit);
@@ -1457,44 +1477,62 @@ mod tests {
         assert_eq!(counter.forwarded.load(Relaxed), 1);
     }
 
-    #[tokio::test]
-    async fn paused_route_inspector_does_not_block_probes_candidates_stats_or_new_sessions() {
-        use std::net::{IpAddr, Ipv4Addr};
-        use std::sync::{Condvar, Mutex};
+    struct BoundedGate {
+        state: std::sync::Mutex<(usize, bool)>,
+        cv: std::sync::Condvar,
+    }
 
-        struct Gate {
-            state: Mutex<(usize, bool)>,
-            cv: Condvar,
+    struct GateGuard(Arc<BoundedGate>);
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            self.0.release();
         }
-        impl Gate {
-            fn new() -> Arc<Self> {
-                Arc::new(Self {
-                    state: Mutex::new((0, false)),
-                    cv: Condvar::new(),
-                })
-            }
-            fn enter_and_wait(&self) {
-                let mut guard = self.state.lock().unwrap();
-                guard.0 += 1;
-                self.cv.notify_all();
-                while !guard.1 {
-                    guard = self.cv.wait(guard).unwrap();
-                }
-            }
-            fn wait_entered(&self, count: usize) {
-                let mut guard = self.state.lock().unwrap();
-                while guard.0 < count {
-                    guard = self.cv.wait(guard).unwrap();
-                }
-            }
-            fn release(&self) {
-                let mut guard = self.state.lock().unwrap();
-                guard.1 = true;
-                self.cv.notify_all();
-            }
+    }
+
+    impl BoundedGate {
+        fn new() -> (Arc<Self>, GateGuard) {
+            let gate = Arc::new(Self {
+                state: std::sync::Mutex::new((0, false)),
+                cv: std::sync::Condvar::new(),
+            });
+            let guard = GateGuard(gate.clone());
+            (gate, guard)
         }
 
-        let sample = deskpane_iroh::UdpRouteCheck {
+        fn enter_and_wait(&self, limit: Duration) -> bool {
+            let mut guard = self.state.lock().unwrap();
+            guard.0 += 1;
+            self.cv.notify_all();
+            let (guard, _) = self
+                .cv
+                .wait_timeout_while(guard, limit, |s| !s.1)
+                .unwrap();
+            guard.1
+        }
+
+        fn wait_entered(&self, count: usize, limit: Duration) -> bool {
+            let guard = self.state.lock().unwrap();
+            let (guard, _) = self
+                .cv
+                .wait_timeout_while(guard, limit, |s| s.0 < count && !s.1)
+                .unwrap();
+            guard.0 >= count
+        }
+
+        fn entered(&self) -> usize {
+            self.state.lock().unwrap().0
+        }
+
+        fn release(&self) {
+            let mut guard = self.state.lock().unwrap();
+            guard.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn loopback_route_sample() -> deskpane_iroh::UdpRouteCheck {
+        deskpane_iroh::UdpRouteCheck {
             sys_ok: true,
             sys_if_kind: "loopback",
             sys_same_if: false,
@@ -1509,40 +1547,46 @@ mod tests {
             bound_connect_ok: true,
             weak_host_send: None,
             weak_host_recv: None,
-        };
+        }
+    }
 
-        let make_client = || {
-            let mut client = Rtc::builder()
-                .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
-                .clear_codecs()
-                .enable_h264(true)
-                .enable_opus(true, false)
-                .set_sctp_max_message_size(4096)
-                .build(Instant::now());
-            let mut changes = client.sdp_api();
-            changes.add_media(
-                MediaKind::Video,
-                str0m::media::Direction::RecvOnly,
-                None,
-                None,
-                None,
-            );
-            let dc = changes.add_channel("deskpane-v1".into());
-            let (offer, pending) = changes.apply().unwrap();
-            (client, dc, offer.to_sdp_string(), pending)
-        };
+    fn make_test_client() -> (Rtc, ChannelId, String, str0m::change::SdpPendingOffer) {
+        let mut client = Rtc::builder()
+            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .set_sctp_max_message_size(4096)
+            .build(Instant::now());
+        let mut changes = client.sdp_api();
+        changes.add_media(
+            MediaKind::Video,
+            str0m::media::Direction::RecvOnly,
+            None,
+            None,
+            None,
+        );
+        let dc = changes.add_channel("deskpane-v1".into());
+        let (offer, pending) = changes.apply().unwrap();
+        (client, dc, offer.to_sdp_string(), pending)
+    }
 
+    #[tokio::test]
+    async fn paused_route_inspector_does_not_block_probes_candidates_stats_or_new_sessions() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let sample = loopback_route_sample();
         let fake_stun = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let fake_stun_addr = fake_stun.local_addr().unwrap();
         let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client_sock.local_addr().unwrap();
-        let (mut client, client_dc, offer_sdp, pending) = make_client();
+        let (mut client, client_dc, offer_sdp, pending) = make_test_client();
 
-        let gate = Gate::new();
+        let (gate, _gate_guard) = BoundedGate::new();
         let gate_in = gate.clone();
         let inspector: RouteInspectFn = Arc::new(move |_, _, _| {
-            gate_in.enter_and_wait();
-            Some(sample)
+            let released = gate_in.enter_and_wait(Duration::from_secs(3));
+            released.then_some(sample)
         });
 
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1574,38 +1618,31 @@ mod tests {
             .add_local_candidate(Candidate::host(client_addr, "udp").unwrap())
             .unwrap();
 
-        // Wait until the STUN route inspection is actively blocked in the background.
         let g = gate.clone();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::task::spawn_blocking(move || g.wait_entered(1)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        assert!(
+            tokio::task::spawn_blocking(move || g.wait_entered(1, Duration::from_secs(2)))
+                .await
+                .unwrap()
+        );
 
-        // While the inspector is STILL paused:
-        // 1) STUN probe packet is transmitted without waiting.
         let mut stun_buf = [0u8; 64];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(2), fake_stun.recv_from(&mut stun_buf))
-            .await
-            .expect("STUN probe must proceed while route inspector is paused")
-            .unwrap();
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(2), fake_stun.recv_from(&mut stun_buf))
+                .await
+                .expect("STUN probe must proceed while route inspector is paused")
+                .unwrap();
         assert!(stats::binding(&stun_buf[..n], [0, 1]));
 
-        // 2) Candidate handling, stats reporting, and full ICE/DTLS/DC ready proceed.
         peer.candidate(format!(
             "candidate:live 1 udp 2113929214 127.0.0.1 {} typ host",
             client_addr.port()
         ));
         let g2 = gate.clone();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::task::spawn_blocking(move || g2.wait_entered(2)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        assert!(
+            tokio::task::spawn_blocking(move || g2.wait_entered(2, Duration::from_secs(2)))
+                .await
+                .unwrap()
+        );
         peer.report();
 
         let mut buf = [0u8; 2048];
@@ -1656,7 +1693,6 @@ mod tests {
         assert_eq!(peer.stats.sockets[0].routes.lock().unwrap().stun.ready(), None);
         assert_eq!(peer.stats.sockets[0].routes.lock().unwrap().remote.ready(), None);
 
-        // Releasing the gate publishes both route samples without blocking.
         gate.release();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -1675,13 +1711,13 @@ mod tests {
         drop(peer);
 
         // Late completion after session shutdown must not block drop or pollute a new session.
-        let gate_late = Gate::new();
+        let (gate_late, _gate_late_guard) = BoundedGate::new();
         let gate_late_in = gate_late.clone();
         let late_inspector: RouteInspectFn = Arc::new(move |_, _, _| {
-            gate_late_in.enter_and_wait();
-            Some(sample)
+            let released = gate_late_in.enter_and_wait(Duration::from_secs(3));
+            released.then_some(sample)
         });
-        let (_c1, _dc1, offer1, _p1) = make_client();
+        let (_c1, _dc1, offer1, _p1) = make_test_client();
         let (peer1, _) = negotiate_on(
             &offer1,
             "route-late-session-1",
@@ -1704,17 +1740,15 @@ mod tests {
         .await
         .unwrap();
         let gl = gate_late.clone();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::task::spawn_blocking(move || gl.wait_entered(1)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        assert!(
+            tokio::task::spawn_blocking(move || gl.wait_entered(1, Duration::from_secs(2)))
+                .await
+                .unwrap()
+        );
         let weak_socket = Arc::downgrade(&peer1.stats.sockets[0]);
         drop(peer1);
 
-        let (_c2, _dc2, offer2, _p2) = make_client();
+        let (_c2, _dc2, offer2, _p2) = make_test_client();
         let (peer2, _) = negotiate_on(
             &offer2,
             "route-late-session-2",
@@ -1740,7 +1774,236 @@ mod tests {
         gate_late.release();
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(weak_socket.upgrade().is_none());
-        assert_eq!(peer2.stats.sockets[0].routes.lock().unwrap().stun, stats::RouteSlot::Empty);
-        assert_eq!(peer2.stats.sockets[0].routes.lock().unwrap().remote, stats::RouteSlot::Empty);
+        assert_eq!(
+            peer2.stats.sockets[0].routes.lock().unwrap().stun,
+            stats::RouteSlot::Empty
+        );
+        assert_eq!(
+            peer2.stats.sockets[0].routes.lock().unwrap().remote,
+            stats::RouteSlot::Empty
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_route_sampler_bounds_concurrency_across_reconnects() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let sample = loopback_route_sample();
+        let fake_stun = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fake_stun_addr = fake_stun.local_addr().unwrap();
+        let shared = Arc::new(tokio::sync::Semaphore::new(ROUTE_SAMPLE_CONCURRENCY));
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let (gate1, _guard1) = BoundedGate::new();
+        let g1_in = gate1.clone();
+        let blocking: RouteInspectFn = Arc::new(move |_, _, _| {
+            let released = g1_in.enter_and_wait(Duration::from_secs(3));
+            released.then_some(sample)
+        });
+
+        let (_c1, _dc1, offer1, _p1) = make_test_client();
+        let (mut peer1, _) = negotiate_on(
+            &offer1,
+            "reconnect-1",
+            std::future::pending(),
+            PumpConfig {
+                mode: IceMode {
+                    full: true,
+                    isolated: true,
+                },
+                routes: RouteSampler::spawn_with_permits(blocking, shared.clone()),
+                stun_server: Some(fake_stun_addr),
+            },
+            vec![NetworkEntry {
+                addr: loopback,
+                index: 0,
+                on_link: Box::new(move |ip| ip == loopback),
+                kind: "loopback",
+            }],
+        )
+        .await
+        .unwrap();
+        peer1.candidate(format!(
+            "candidate:1 1 udp 100 127.0.0.1 {} typ host",
+            fake_stun_addr.port()
+        ));
+        let g1_wait = gate1.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || {
+                g1_wait.wait_entered(ROUTE_SAMPLE_CONCURRENCY, Duration::from_secs(2))
+            })
+            .await
+            .unwrap()
+        );
+        assert_eq!(shared.available_permits(), 0);
+        drop(peer1);
+
+        // Reconnect while both shared permits are still held by session 1:
+        // session 2 must not spawn more blocking work and must still send its STUN probe.
+        let (gate2, _guard2) = BoundedGate::new();
+        let g2_in = gate2.clone();
+        let second_inspector: RouteInspectFn = Arc::new(move |_, _, _| {
+            g2_in.enter_and_wait(Duration::from_secs(3));
+            Some(sample)
+        });
+        let (_c2, _dc2, offer2, _p2) = make_test_client();
+        let (mut peer2, _) = negotiate_on(
+            &offer2,
+            "reconnect-2",
+            std::future::pending(),
+            PumpConfig {
+                mode: IceMode {
+                    full: true,
+                    isolated: true,
+                },
+                routes: RouteSampler::spawn_with_permits(second_inspector, shared.clone()),
+                stun_server: Some(fake_stun_addr),
+            },
+            vec![NetworkEntry {
+                addr: loopback,
+                index: 0,
+                on_link: Box::new(move |ip| ip == loopback),
+                kind: "loopback",
+            }],
+        )
+        .await
+        .unwrap();
+        peer2.candidate(format!(
+            "candidate:2 1 udp 100 127.0.0.1 {} typ host",
+            fake_stun_addr.port()
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while peer2.stats.sockets[0].probes.load(Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("reconnected session must still probe while shared permits are busy");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (s, r) = {
+                    let routes = peer2.stats.sockets[0].routes.lock().unwrap();
+                    (routes.stun, routes.remote)
+                };
+                if s == stats::RouteSlot::Unavailable && r == stats::RouteSlot::Unavailable {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("saturated shared sampler should drop without waiting");
+        assert_eq!(gate2.entered(), 0);
+        drop(peer2);
+
+        // Releasing session 1 returns permits so session 3 inspects and publishes cleanly.
+        gate1.release();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.available_permits() < ROUTE_SAMPLE_CONCURRENCY {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let immediate: RouteInspectFn = Arc::new(move |_, _, _| Some(sample));
+        let (_c3, _dc3, offer3, _p3) = make_test_client();
+        let (peer3, _) = negotiate_on(
+            &offer3,
+            "reconnect-3",
+            std::future::pending(),
+            PumpConfig {
+                mode: IceMode {
+                    full: true,
+                    isolated: true,
+                },
+                routes: RouteSampler::spawn_with_permits(immediate, shared),
+                stun_server: Some(fake_stun_addr),
+            },
+            vec![NetworkEntry {
+                addr: loopback,
+                index: 0,
+                on_link: Box::new(move |ip| ip == loopback),
+                kind: "loopback",
+            }],
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while peer3.stats.sockets[0].routes.lock().unwrap().stun.ready() != Some(sample) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("session after permit release should publish its route sample");
+    }
+
+    #[test]
+    fn paused_route_inspector_timeout_allows_prompt_runtime_shutdown() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (gate, guard) = BoundedGate::new();
+        // Exercise the timeout path directly without releasing before drop(rt);
+        // keep guard alive until after shutdown so panics still wake the worker.
+        let gate_in = gate.clone();
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out_in = timed_out.clone();
+
+        rt.block_on(async {
+            let fake_stun = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let fake_stun_addr = fake_stun.local_addr().unwrap();
+            let (_c, _dc, offer, _p) = make_test_client();
+            let inspector: RouteInspectFn = Arc::new(move |_, _, _| {
+                if !gate_in.enter_and_wait(Duration::from_millis(60)) {
+                    timed_out_in.store(true, Relaxed);
+                }
+                None
+            });
+            let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let (peer, _) = negotiate_on(
+                &offer,
+                "route-timeout-shutdown",
+                std::future::pending(),
+                PumpConfig {
+                    mode: IceMode {
+                        full: true,
+                        isolated: true,
+                    },
+                    routes: RouteSampler::spawn(inspector),
+                    stun_server: Some(fake_stun_addr),
+                },
+                vec![NetworkEntry {
+                    addr: loopback,
+                    index: 0,
+                    on_link: Box::new(move |ip| ip == loopback),
+                    kind: "loopback",
+                }],
+            )
+            .await
+            .unwrap();
+            let g = gate.clone();
+            assert!(
+                tokio::task::spawn_blocking(move || g.wait_entered(1, Duration::from_secs(1)))
+                    .await
+                    .unwrap()
+            );
+            // Simulate early exit / timeout without releasing the gate manually.
+            drop(peer);
+        });
+
+        let start = Instant::now();
+        drop(rt);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "runtime shutdown took {:?}",
+            start.elapsed()
+        );
+        assert!(timed_out.load(Relaxed));
+        drop(guard);
     }
 }

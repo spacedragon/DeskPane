@@ -143,9 +143,9 @@ test('loss of channel pongs has a distinct cause even on a still desktop', async
   assert.deepEqual(p.failures, ['pong']);
 });
 
-async function negotiation(t, { internet = true, offerDelay = 0, answerApplyDelay = 0 } = {}) {
+async function negotiation(t, { internet = true, offerDelay = 0, answerApplyDelay = 0, rejectAnswer = false } = {}) {
   const events = [], failures = [], submitted = [], added = [];
-  let now = 0, pc, nextId = 1;
+  let now = 0, pc, nextId = 1, remoteDescCalls = 0, signalingState = 'stable';
   const timers = new Map();
   const dc = { readyState: 'open', bufferedAmount: 0, send() {} };
   const replace = (name, value) => {
@@ -192,9 +192,14 @@ async function negotiation(t, { internet = true, offerDelay = 0, answerApplyDela
       if (offerDelay) await sleep(offerDelay);
       return { sdp: 'offer' };
     }
-    async setLocalDescription() {}
+    async setLocalDescription() { signalingState = 'have-local-offer'; }
     async setRemoteDescription() {
+      remoteDescCalls++;
+      if (rejectAnswer || signalingState !== 'have-local-offer') {
+        throw new Error(`InvalidStateError: cannot apply answer in state ${signalingState}`);
+      }
       if (answerApplyDelay) await sleep(answerApplyDelay);
+      signalingState = 'stable';
     }
     async addIceCandidate(init) { added.push({ at: now, candidate: init.candidate }); }
     async getStats() { return new Map(); }
@@ -209,8 +214,10 @@ async function negotiation(t, { internet = true, offerDelay = 0, answerApplyDela
   t.after(() => lan.close());
   const started = lan.start(false, internet);
   return {
-    lan, dc, events, failures, submitted, added, started,
+    lan, dc, events, failures, submitted, added, started, timers,
     now: () => now,
+    setNow: (ms) => { now = ms; },
+    remoteDescCalls: () => remoteDescCalls,
     emitLocal: (candidate) => pc.onicecandidate?.({ candidate: { candidate } }),
     ready: () => dc.onmessage({ data: 'ready' }),
     advanceTo,
@@ -294,28 +301,45 @@ test('slow signalling preserves a bounded public ICE check window without unboun
   assert.deepEqual(veryLate.failures, [{ at: 7500, reason: 'timeout' }]);
 });
 
-test('duplicate answers, late answers after close, and delayed grace callbacks remain bounded', async (t) => {
-  // Duplicate answer before grace fires does not double-trickle or exceed the 7500ms cap.
-  const dup = await negotiation(t, { internet: true });
+test('duplicate answers, late answers, and event-loop stalls past deadline remain bounded', async (t) => {
+  // Stateful peer mock rejects a second setRemoteDescription. Duplicate answers
+  // while the first call is still pending AND after ready must apply only once
+  // and must never trigger relay fallback.
+  const dup = await negotiation(t, { internet: true, answerApplyDelay: 200 });
   await dup.started;
   dup.emitLocal('candidate:1 1 udp 100 8.8.8.8 4000 typ srflx raddr 0.0.0.0 rport 0');
-  await dup.advanceTo(4500);
-  await dup.lan.answer(
-    'a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n'
-    + 'a=candidate:3 1 udp 100 1.1.1.1 4001 typ srflx\r\n',
-  );
-  await dup.advanceTo(4600);
-  await dup.lan.answer(
-    'a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n'
-    + 'a=candidate:3 1 udp 100 1.1.1.1 4001 typ srflx\r\n',
-  );
-  await dup.advanceTo(4850);
+  const sdp = 'a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n'
+    + 'a=candidate:3 1 udp 100 1.1.1.1 4001 typ srflx\r\n';
+  await dup.advanceTo(1000);
+  const first = dup.lan.answer(sdp);
+  const secondWhilePending = dup.lan.answer(sdp);
+  await secondWhilePending;
+  assert.equal(dup.remoteDescCalls(), 1);
+  assert.deepEqual(dup.failures, []);
+  await dup.advanceTo(1200);
+  await first;
+  await dup.advanceTo(1450);
   assert.equal(dup.submitted.length, 1);
   assert.equal(dup.added.length, 1);
-  await dup.advanceTo(7499);
+  dup.ready();
+  assert.equal(dup.lan.active, true);
+  // Duplicate answer after ready must also be ignored without calling setRemoteDescription.
+  await dup.lan.answer(sdp);
+  assert.equal(dup.remoteDescCalls(), 1);
+  assert.equal(dup.lan.active, true);
   assert.deepEqual(dup.failures, []);
-  await dup.advanceTo(7500);
-  assert.deepEqual(dup.failures, [{ at: 7500, reason: 'timeout' }]);
+  // Connected session continues receiving pongs past 7500ms without hitting negotiation deadline.
+  dup.setNow(10000);
+  dup.dc.onmessage({ data: 'pong' });
+  assert.equal(dup.lan.active, true);
+  assert.deepEqual(dup.failures, []);
+
+  // A legitimate first setRemoteDescription failure still falls back with 'answer'.
+  const bad = await negotiation(t, { internet: true, rejectAnswer: true });
+  await bad.started;
+  await bad.lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  assert.equal(bad.remoteDescCalls(), 1);
+  assert.deepEqual(bad.failures, [{ at: 0, reason: 'answer' }]);
 
   // Late answer arriving after the 5500ms timeout cannot renew the timer or open the channel.
   const late = await negotiation(t, { internet: true });
@@ -323,75 +347,59 @@ test('duplicate answers, late answers after close, and delayed grace callbacks r
   await late.advanceTo(5500);
   assert.deepEqual(late.failures, [{ at: 5500, reason: 'timeout' }]);
   await late.lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  assert.equal(late.remoteDescCalls(), 0);
   late.ready();
   assert.equal(late.lan.active, false);
   assert.equal(late.failures.length, 1);
 
-  // Delayed grace callback (event loop stalls grace from +4098ms to +4900ms) stays pinned at 7500ms.
-  const timers = new Map();
-  let now = 0, nextId = 1, graceId = null, pc;
-  const failures = [], submitted = [];
-  const dc = { readyState: 'open', bufferedAmount: 0, send() {} };
-  const replace = (name, value) => {
-    const old = Object.getOwnPropertyDescriptor(globalThis, name);
-    Object.defineProperty(globalThis, name, { value, configurable: true });
-    t.after(() => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]);
-  };
-  replace('performance', { now: () => now });
-  replace('setTimeout', (fn, ms = 0) => {
-    const id = nextId++;
-    if (ms === 250) graceId = id;
-    timers.set(id, { at: now + Math.max(0, ms), fn });
-    return id;
-  });
-  replace('clearTimeout', (id) => { timers.delete(id); });
-  replace('clearInterval', (id) => { timers.delete(id); });
-  replace('RTCRtpReceiver', { getCapabilities: () => ({
-    codecs: [{ mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1' }],
-  }) });
-  replace('RTCPeerConnection', class {
-    constructor() { pc = this; }
-    addTransceiver() { return { setCodecPreferences() {} }; }
-    createDataChannel() { return dc; }
-    async createOffer() { return { sdp: 'offer' }; }
-    async setLocalDescription() {}
-    async setRemoteDescription() {}
-    async addIceCandidate() {}
-    close() {}
-  });
-  const advance = async (target) => {
-    while (true) {
-      let next = null;
-      for (const [id, entry] of timers) {
-        if (entry.at <= target && (!next || entry.at < next.entry.at)) next = { id, entry };
-      }
-      if (!next) break;
-      now = next.entry.at;
-      timers.delete(next.id);
-      next.entry.fn();
-      for (let i = 0; i < 4; i++) await Promise.resolve();
-    }
-    now = target;
-  };
-  const lan = new LanPath({ drawTrack: () => true, on: { shown() {} } }, null, {
-    offer() {},
-    candidate(line) { submitted.push({ at: now, line }); },
-    ready() {},
-    fallback(reason) { failures.push({ at: now, reason }); },
-  });
-  t.after(() => lan.close());
-  await lan.start(false, true);
-  pc.onicecandidate({ candidate: { candidate: 'candidate:1 1 udp 100 8.8.8.8 4000 typ srflx raddr 0.0.0.0 rport 0' } });
-  now = 3848;
-  await lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
-  assert.ok(graceId !== null && timers.has(graceId));
-  // Delay the 250ms grace callback until +4900ms (past +4098ms).
-  timers.get(graceId).at = 4900;
-  await advance(4900);
-  assert.equal(submitted.length, 1);
-  assert.equal(submitted[0].at, 4900);
-  await advance(7499);
-  assert.deepEqual(failures, []);
-  await advance(7500);
-  assert.deepEqual(failures, [{ at: 7500, reason: 'timeout' }]);
+  // Event loop stalls past 5500ms BEFORE the timeout callback fires:
+  // answer() must fail with timeout instead of applying or extending.
+  const stalledAnswer = await negotiation(t, { internet: true });
+  await stalledAnswer.started;
+  stalledAnswer.setNow(5600);
+  await stalledAnswer.lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  assert.equal(stalledAnswer.remoteDescCalls(), 0);
+  assert.deepEqual(stalledAnswer.failures, [{ at: 5600, reason: 'timeout' }]);
+
+  // Event loop stalls past 7500ms BEFORE the timeout callback fires:
+  // a late ready must fail with timeout instead of activating the peer.
+  const stalledReady = await negotiation(t, { internet: true });
+  await stalledReady.started;
+  await stalledReady.advanceTo(5000);
+  await stalledReady.lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  stalledReady.setNow(7600);
+  stalledReady.ready();
+  assert.equal(stalledReady.lan.active, false);
+  assert.deepEqual(stalledReady.failures, [{ at: 7600, reason: 'timeout' }]);
+
+  // Event loop stalls past the 7500ms cap BEFORE the timeout callback fires,
+  // and the delayed grace callback executes first: must fail with timeout and NOT trickle.
+  const stalledGrace = await negotiation(t, { internet: true });
+  await stalledGrace.started;
+  stalledGrace.emitLocal('candidate:1 1 udp 100 8.8.8.8 4000 typ srflx raddr 0.0.0.0 rport 0');
+  await stalledGrace.advanceTo(5000);
+  await stalledGrace.lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  const graceEntry = [...stalledGrace.timers.values()].find((entry) => entry.ms === 250);
+  assert.ok(graceEntry);
+  stalledGrace.setNow(7600);
+  graceEntry.fn();
+  assert.equal(stalledGrace.submitted.length, 0);
+  assert.deepEqual(stalledGrace.failures, [{ at: 7600, reason: 'timeout' }]);
+
+  // Delayed grace callback firing BEFORE the cap (+4900ms) stays pinned at 7500ms.
+  const delayedGrace = await negotiation(t, { internet: true });
+  await delayedGrace.started;
+  delayedGrace.emitLocal('candidate:1 1 udp 100 8.8.8.8 4000 typ srflx raddr 0.0.0.0 rport 0');
+  await delayedGrace.advanceTo(3848);
+  await delayedGrace.lan.answer('a=candidate:2 1 udp 100 192.168.1.2 4000 typ host\r\n');
+  const delayedEntry = [...delayedGrace.timers.values()].find((entry) => entry.ms === 250);
+  assert.ok(delayedEntry);
+  delayedEntry.at = 4900;
+  await delayedGrace.advanceTo(4900);
+  assert.equal(delayedGrace.submitted.length, 1);
+  assert.equal(delayedGrace.submitted[0].at, 4900);
+  await delayedGrace.advanceTo(7499);
+  assert.deepEqual(delayedGrace.failures, []);
+  await delayedGrace.advanceTo(7500);
+  assert.deepEqual(delayedGrace.failures, [{ at: 7500, reason: 'timeout' }]);
 });

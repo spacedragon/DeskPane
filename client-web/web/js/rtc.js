@@ -61,6 +61,7 @@ export class LanPath {
   #timer;
   #started = 0;
   #deadline = 0;
+  #answered = false;
   #closed = false;
   #pong = 0;
   #firstFrame;
@@ -132,9 +133,14 @@ export class LanPath {
     this.#pc.addIceCandidate({ candidate, sdpMLineIndex: 0 }).catch(() => {});
   }
 
+  #expired() {
+    return !this.active && performance.now() >= this.#deadline;
+  }
+
   #ensureWindow(minRemaining) {
     if (!this.#internet || this.#closed || this.active) return;
     const now = performance.now();
+    if (now >= this.#deadline) return;
     const target = Math.min(this.#started + MAX_INTERNET_DEADLINE, now + minRemaining);
     if (target <= this.#deadline) return;
     this.#deadline = target;
@@ -143,7 +149,9 @@ export class LanPath {
   }
 
   async answer(sdp) {
-    if (this.#closed) return;
+    if (this.#closed || this.#answered || !this.#pc) return;
+    if (this.#expired()) return this.#fail('timeout');
+    this.#answered = true;
     try {
       // Start with private Host addresses. Defer public host and reflexive
       // addresses in both directions until the LAN has had a head start.
@@ -153,13 +161,16 @@ export class LanPath {
         return '';
       });
       await this.#pc.setRemoteDescription({ type: 'answer', sdp });
-      if (this.#internet && !this.#closed && !this.active && !this.#trickle) {
+      if (this.#closed || this.active) return;
+      if (this.#expired()) return this.#fail('timeout');
+      if (this.#internet && !this.#trickle) {
         // Slow signalling must not starve public ICE checks after the answer
         // arrives, while keeping total negotiation bounded on silence.
         this.#ensureWindow(LAN_GRACE + PUBLIC_CHECK_WINDOW);
         clearTimeout(this.#grace);
         this.#grace = setTimeout(() => {
           if (this.#closed || this.active) return;
+          if (this.#expired()) return this.#fail('timeout');
           this.#ensureWindow(PUBLIC_CHECK_WINDOW);
           this.#trickle = true;
           for (const line of this.#local) this.#on.candidate(line);
@@ -174,6 +185,7 @@ export class LanPath {
   #message(data) {
     if (this.#closed) return;
     if (data === 'ready' && !this.active) {
+      if (this.#expired()) return this.#fail('timeout');
       clearTimeout(this.#timer);
       this.active = true;
       this.#pong = performance.now();
