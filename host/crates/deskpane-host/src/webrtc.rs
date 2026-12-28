@@ -356,27 +356,19 @@ async fn pump(
                 }
                 Output::Event(event) => match event {
                     Event::IceConnectionStateChange(state) => {
-                        stats.counts.lock().unwrap().ice = Some(state)
+                        stats.counts.lock().unwrap().set_ice(state)
                     }
                     Event::PeerStats(peer) => {
                         let mut counts = stats.counts.lock().unwrap();
                         counts.rtp_bytes = peer.bytes_tx;
-                        counts.selected = peer.selected_candidate_pair.and_then(|p| {
-                            counts.family = if p.remote.addr.is_ipv6() {
-                                "IPv6"
-                            } else {
-                                "IPv4"
-                            };
-                            counts.remote_public = ice::public(p.remote.addr.ip());
-                            counts.rtt_ms = p.current_round_trip_time.map(|d| d.as_millis() as u64);
-                            counts.replies = p.responses_received;
+                        counts.select(peer.selected_candidate_pair, |local| {
                             sockets
                                 .iter()
-                                .position(|(addr, _)| *addr == p.local.addr)
+                                .position(|(addr, _)| *addr == local)
                                 .or_else(|| {
                                     mappings
                                         .iter()
-                                        .find_map(|(a, i)| (*a == p.local.addr).then_some(*i))
+                                        .find_map(|(a, i)| (*a == local).then_some(*i))
                                 })
                         });
                     }
