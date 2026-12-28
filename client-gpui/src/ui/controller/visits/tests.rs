@@ -1198,7 +1198,7 @@ fn a_repeated_pairing_that_cannot_be_saved_stays_unfinished() {
     let answer = |ctrl: &mut AppController, cx: &mut Context<_>| {
         ctrl.pair_generation += 1;
         ctrl.pairing_in_progress = true;
-        ctrl.retried = Some(entry.attempt);
+        ctrl.retried = Some((entry.attempt, None));
         ctrl.pending_pair_target = Some(PendingPair::new(String::new(), 0));
         let granted = Granted { attempt: entry.attempt, record: paired.clone(), visit: None };
         ctrl.code_finished(ctrl.pair_generation, Ok(granted), None, cx);

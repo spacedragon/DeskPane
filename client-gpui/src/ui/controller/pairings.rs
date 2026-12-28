@@ -56,7 +56,7 @@ impl AppController {
             tracing::warn!(kind = ?err.kind(), "could not save a pairing change");
         }
         match change {
-            Change::Pair { record, attempt, request } => {
+            Change::Pair { record, attempt, request, .. } => {
                 self.pairing_written(record, attempt, request, result, cx);
             }
             Change::Unpair(host) => self.unpairing_written(host.host_id, result.is_ok(), cx),
@@ -94,7 +94,8 @@ impl AppController {
         record.clipboard_enabled = existing.is_none_or(|host| host.clipboard_enabled);
         record.selected_display_id = existing.and_then(|host| host.selected_display_id.clone());
         self.pairing_in_progress = true;
-        self.change_pairings(Change::Pair { record, attempt, request: self.pair_generation });
+        self.pairings.pair(record, attempt, self.pair_generation);
+        self.store_data = self.pairings.shown();
     }
 
     fn pairing_written(
@@ -292,7 +293,7 @@ impl AppController {
     }
 
     pub(super) fn pair_now(&mut self, record: PairedHostRecord) {
-        self.change_pairings(Change::Pair { record, attempt: None, request: 0 });
+        self.pairings.pair(record, None, 0);
         self.pairings.wait_idle();
         while let Ok(written) = self.written.try_recv() {
             assert!(written.result.is_ok());
