@@ -4766,6 +4766,66 @@ async fn a_device_back_before_its_pairing_is_listed_waits_for_it() {
     session.abort();
 }
 
+/// The client has its token, but the Host has not listed the pairing yet.
+#[tokio::test]
+async fn a_nearby_device_back_right_after_the_answer_waits_and_can_be_removed() {
+    for removed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+        let (tx, answered) = tokio::sync::oneshot::channel();
+        *rt.saves.answered.lock().unwrap() = Some(tx);
+        let (mut out, mut peer) = tokio::io::duplex(4096);
+        let runtime = rt.clone();
+        let pair = tokio::spawn(async move {
+            complete_pairing(&mut out, &runtime, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+        });
+        let publish = answered.await.unwrap();
+        let msg = read_message(&mut peer).await.unwrap().unwrap();
+        let MessageBody::PairResponse(response) = msg.body else { panic!() };
+        assert!(response.approved);
+        assert!(rt.state.lock().await.paired_clients.is_empty());
+
+        let (mut client, server) = tokio::io::duplex(65536);
+        let session = tokio::spawn(handle_connection(server, rt.clone()));
+        write_message(&mut client, &WireMessage::v1(MessageBody::Hello(deskpane_protocol::Hello {
+            client_id: "peer".into(),
+            client_name: "Peer".into(),
+            auth_token: response.auth_token.unwrap(),
+            capabilities: Capabilities::default(),
+            session: None,
+        }))).await.unwrap();
+        let reply = read_message(&mut client);
+        tokio::pin!(reply);
+        tokio::select! {
+            reply = &mut reply => panic!("answered before the pairing was listed: {reply:?}"),
+            () = tokio::time::sleep(Duration::from_millis(200)) => (),
+        }
+        let removal = removed.then(|| {
+            let rt = rt.clone();
+            tokio::spawn(async move { rt.revoke_client("peer").await })
+        });
+        if removed {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !rt.pending_pairings().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+        }
+        publish.send(()).unwrap();
+        pair.await.unwrap();
+        let reply = reply.await.unwrap().unwrap().body;
+        if let Some(removal) = removal {
+            assert!(matches!(reply, MessageBody::Error(_)), "{reply:?}");
+            assert!(removal.await.unwrap().unwrap());
+            assert!(rt.state.lock().await.paired_clients.is_empty());
+        } else {
+            assert!(matches!(reply, MessageBody::Welcome(_)), "{reply:?}");
+        }
+        assert_eq!(rt.store.read_state().unwrap().paired_clients.is_empty(), removed);
+        session.abort();
+    }
+}
+
 #[tokio::test]
 async fn nearby_sends_no_token_if_the_last_step_of_the_save_fails() {
     let dir = tempfile::tempdir().unwrap();

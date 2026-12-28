@@ -361,6 +361,7 @@ The Host accepts `device` only for the long-term purpose.
 **A retry while the first request is still running.** This applies to QUIC and TLS. `retry_unknown` makes the client delete its record, so **the Host sends it only when this attempt can no longer succeed**:
 
 - **Already in CLAIMING:** the kept record exists from the step that claims the code. The Host waits for the outcome of saving before it continues with the retry. If saving succeeds, the retry goes on with KE2 as usual. If it fails or the pairing is withdrawn, the answer is `retry_unknown`. An older pairing stays as it was.
+- **Decided, but not finished:** the Host still cleans up after a pairing of this device, or could not save its removal yet. It checks the KE3 of the retry and gives the attempt back. Then it waits up to 10 seconds and looks at the kept record again. If the device is still not settled, the answer is `busy`, and the client keeps its record.
 - **Not claimed yet**, for example because `code_finish` of the old connection is still on its way: in one step under the state lock the Host ends that exchange, so it can no longer claim anything, and answers `retry_unknown`.
 - If the client stops waiting or loses the connection, it has no answer and **keeps its record**. The user can retry again until the 15 minutes are over.
 

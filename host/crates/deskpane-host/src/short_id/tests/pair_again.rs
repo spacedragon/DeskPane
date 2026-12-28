@@ -69,9 +69,9 @@ async fn listed(f: &Fixture) -> Vec<PairedClient> {
     f.rt.state.lock().await.paired_clients.clone()
 }
 
-/// Whether the device gets in with this token.
-async fn admitted(f: &Fixture, device: &deskpane_iroh::SecretKey, token: &str) -> bool {
-    let ep = Endpoint::builder(presets::Minimal)
+/// An endpoint that proves the key of the device itself.
+async fn own_endpoint(device: &deskpane_iroh::SecretKey) -> Endpoint {
+    Endpoint::builder(presets::Minimal)
         .secret_key(device.clone())
         .clear_ip_transports()
         .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -79,7 +79,12 @@ async fn admitted(f: &Fixture, device: &deskpane_iroh::SecretKey, token: &str) -
         .relay_mode(RelayMode::Disabled)
         .bind()
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// Whether the device gets in with this token.
+async fn admitted(f: &Fixture, device: &deskpane_iroh::SecretKey, token: &str) -> bool {
+    let ep = own_endpoint(device).await;
     matches!(
         f.desktop(&ep, token, true, false).await.1,
         MessageBody::Welcome(_)
@@ -438,4 +443,92 @@ async fn a_disconnect_right_after_the_claim_is_not_missed() {
     f.rt.saves_idle().await;
     assert!(disk(&f).is_empty() && listed(&f).await.is_empty());
     assert!(unknown(retry(&f, &reply.lose()).await));
+}
+
+/// More retries than an attempt has. None of them may count while the device is
+/// not settled, whichever key asks. The next one waits for `settle`.
+async fn retries_wait(
+    f: &Fixture,
+    device: &deskpane_iroh::SecretKey,
+    attempt: (Endpoint, String, [u8; 16]),
+    settle: impl std::future::Future<Output = ()>,
+) -> Message {
+    let by_device = (own_endpoint(device).await, attempt.1.clone(), attempt.2);
+    let impatient = |on| {
+        f.rt.saves
+            .impatient
+            .store(on, std::sync::atomic::Ordering::Relaxed)
+    };
+    impatient(true);
+    for _ in 0..3 {
+        for attempt in [&attempt, &by_device] {
+            assert!(matches!(
+                retry(f, attempt).await,
+                Message::CodeError {
+                    reason: Reason::Busy
+                }
+            ));
+        }
+    }
+    impatient(false);
+    let answer = retry(f, &by_device);
+    tokio::pin!(answer);
+    tokio::select! {
+        _ = &mut answer => panic!("answered before the device was settled"),
+        () = tokio::time::sleep(Duration::from_millis(200)) => (),
+    }
+    tokio::join!(answer, settle).0
+}
+
+#[tokio::test]
+async fn a_retry_waits_for_the_cleanup_after_an_accepted_pairing() {
+    let (
+        Again {
+            f,
+            device,
+            first,
+            new,
+            resume,
+            ..
+        },
+        reply,
+    ) = again().await;
+    let second = reply.lose();
+    let (tx, accepted) = oneshot::channel();
+    *f.rt.saves.accepted.lock().unwrap() = Some(tx);
+    resume.send(()).unwrap();
+    let finish = accepted.await.unwrap();
+    assert!(disk(&f) == [new.clone()] && listed(&f).await == [new.clone()]);
+    // This one can never succeed again, so it need not wait.
+    assert!(unknown(retry(&f, &first).await));
+    let answer = retries_wait(&f, &device, second, async { finish.send(()).unwrap() }).await;
+    assert!(token(answer) == new.auth_token);
+}
+
+#[tokio::test]
+async fn a_retry_waits_for_a_rollback_that_failed_at_first() {
+    let (
+        Again {
+            f,
+            device,
+            first,
+            old,
+            new,
+            resume,
+            ..
+        },
+        mut reply,
+    ) = again().await;
+    f.rt.revoke_code().await;
+    f.rt.store.fail_next_write();
+    resume.send(()).unwrap();
+    assert!(refused(reply.get().await));
+    f.rt.saves_idle().await;
+    assert!(disk(&f) == [new.clone()]);
+    assert!(unknown(retry(&f, &reply.lose()).await));
+    // The running Host tries this again every second.
+    let again = async { f.rt.synchronize().await.unwrap() };
+    let answer = retries_wait(&f, &device, first, again).await;
+    assert!(token(answer) == old.auth_token);
+    assert!(disk(&f) == [old.clone()]);
 }

@@ -22,6 +22,15 @@ pub(crate) struct Saves {
     /// After the rename of a pairing by code, before it is accepted.
     #[cfg(test)]
     pub(crate) committed: Checkpoint,
+    /// After a pairing is accepted and listed, before its cleanup.
+    #[cfg(test)]
+    pub(crate) accepted: Checkpoint,
+    /// After a nearby client has its token, before the pairing is listed.
+    #[cfg(test)]
+    pub(crate) answered: Checkpoint,
+    /// Lets a retry give up at once instead of waiting for its device.
+    #[cfg(test)]
+    pub(crate) impatient: AtomicBool,
     /// Runs right after a code was claimed and the state lock released.
     #[cfg(test)]
     pub(crate) claimed: std::sync::Mutex<Option<Hook>>,
@@ -809,6 +818,8 @@ impl HostRuntime {
             let (receipt, delivered) = tokio::sync::oneshot::channel();
             let _ = lan.ready.send(Handoff { staged, receipt });
             let outcome = delivered.await.unwrap_or(PairOutcome::Undelivered);
+            #[cfg(test)]
+            pause_at(&self.saves.answered).await;
             current = self.state.lock().await;
             if !matches!(outcome, PairOutcome::Saved) {
                 let withdrawal = self.refuse(&mut current, candidate, replaced);
@@ -822,6 +833,8 @@ impl HostRuntime {
         }
         self.publish_locked(&mut current, latest, None);
         drop(current);
+        #[cfg(test)]
+        pause_at(&self.saves.accepted).await;
         #[cfg(target_os = "linux")]
         if outdated {
             self.forget_replaced_consent(candidate.client_id.clone(), turn, lock).await;
