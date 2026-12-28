@@ -148,8 +148,13 @@ export class Desktop {
   /** The Host accepts input only for the desktop that this page has shown. */
   #confirmed() {
     const epoch = this.#health?.input_epoch ?? null;
-    return this.#visible && this.#wanted && this.hostControl && this.#streaming !== null && epoch !== null
-      && this.#acked?.epoch === this.#health.epoch ? epoch : null;
+    if (!this.#visible || !this.#wanted || !this.hostControl || this.#streaming === null
+        || epoch === null || this.#health.epoch == null || !this.#acked) return null;
+    // As in the native client, a new video epoch can repair the same
+    // confirmed desktop. Keep its input token so a physical key-up can
+    // arrive during the gap. Never acquire a token through this exception.
+    const continuing = this.capabilities.desktop_input && this.#ready && this.#input.epoch === epoch;
+    return continuing || this.#acked.epoch === this.#health.epoch ? epoch : null;
   }
 
   #gate(reason) {

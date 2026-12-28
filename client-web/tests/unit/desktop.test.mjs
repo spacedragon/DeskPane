@@ -54,6 +54,58 @@ test('control starts only after the current desktop was shown', (t) => {
   assert.equal(s.input.epoch, 1);
 });
 
+function holding(t, independent = true) {
+  const s = start(t, { welcome: { capabilities: { video_stream: true, desktop_input: independent } } });
+  s.say('video_health', health(1, 81));
+  s.desktop.shown({ epoch: 1, seq: 0, key: true });
+  s.input.key('key_a', true);
+  s.log();
+  return s;
+}
+
+test('only an already confirmed input desktop survives a video restart', (t) => {
+  for (const releaseDuring of [true, false]) {
+    const s = holding(t);
+    const turn = s.input.turn;
+    for (let epoch = 2; epoch <= 5; epoch++) {
+      s.say('video_health', health(epoch, 81));
+      assert.equal(s.input.turn, turn);
+      assert.ok(s.input.held('key_a'));
+      assert.deepEqual(s.log(), []);
+    }
+    if (!releaseDuring) s.desktop.shown({ epoch: 5, seq: 0, key: true });
+    s.input.key('key_a', false);
+    const sent = s.log().filter(([type]) => type !== 'video_presented');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0][0], 'input_event');
+    assert.equal(sent[0][1].video_epoch, 81);
+    assert.equal(sent[0][1].event.pressed, false);
+  }
+});
+
+test('a media gap cannot carry input across withdrawal, a boundary or a missing capability', (t) => {
+  for (const stop of [
+    (s) => s.say('video_health', health(3, null)),
+    (s) => s.say('video_health', health(3, 82)),
+    (s) => s.say('control_state', { active: false, reason: 'host_paused' }),
+    (s) => s.say('error', { code: 'unauthorized' }),
+    (s) => s.input.release('window_blur'),
+    (s) => s.closed(),
+  ]) {
+    const s = holding(t);
+    s.say('video_health', health(2, 81));
+    assert.deepEqual(s.log(), []);
+    stop(s);
+    assert.equal(s.log().filter(([type]) => type === 'release_all_input').length, 1);
+    assert.ok(!s.input.held('key_a'));
+    s.input.key('key_a', false);
+    assert.deepEqual(s.log(), []);
+  }
+  const legacy = holding(t, false);
+  legacy.say('video_health', health(2, 81));
+  assert.ok(!legacy.input.active);
+});
+
 test('another desktop releases held keys until it is shown', (t) => {
   const s = start(t);
   s.say('video_health', health(1));

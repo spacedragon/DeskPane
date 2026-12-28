@@ -48,6 +48,7 @@ struct Stage {
     sounding: AtomicBool,
     /// Counts up with every simulated switch of the input desktop.
     desktop: AtomicU32,
+    restart: AtomicBool,
     corrupt: AtomicBool,
     /// Capture time and number of the pictures handed to the Host.
     sent: Mutex<VecDeque<(u64, usize)>>,
@@ -104,7 +105,7 @@ impl VideoStreamProvider for Scene {
         tokio::spawn(async move {
             let (width, height) = stage.size;
             let fps = config.max_fps.min(60);
-            sink.push(StreamPipelineEvent::Started {
+            let started = || sink.push(StreamPipelineEvent::Started {
                 stream_id: config.stream_id,
                 codec,
                 tier: EncoderTier::Nvenc,
@@ -112,10 +113,28 @@ impl VideoStreamProvider for Scene {
                 height,
                 fps,
             });
+            started();
             let mut tick = tokio::time::interval(Duration::from_secs(1) / fps);
             let (mut index, mut shown) = (0usize, false);
             while !stop.load(SeqCst) {
                 tick.tick().await;
+                if stage.restart.load(SeqCst) {
+                    sink.push(StreamPipelineEvent::MediaRestart {
+                        stream_id: config.stream_id,
+                        reason: "simulated video restart".into(),
+                    });
+                    // Keep the gap open until the test observes the physical
+                    // release. A busy CI runner must not race a fixed timer.
+                    while stage.restart.load(SeqCst) {
+                        if stop.load(SeqCst) {
+                            return;
+                        }
+                        tick.tick().await;
+                    }
+                    tick.reset();
+                    started();
+                    key.store(true, SeqCst);
+                }
                 let mut asked = key.swap(false, SeqCst);
                 let (mut held, mut full) = (false, false);
                 if let Some(recovery) = &config.recovery {
@@ -355,6 +374,10 @@ async fn run() {
                 Value::Null
             }
             "switch" => json!(stage.desktop.fetch_add(1, SeqCst)),
+            "restart" => {
+                stage.restart.store(argument == "on", SeqCst);
+                Value::Null
+            }
             "sent" => json!(*stage.sent.lock().unwrap()),
             "keys" => json!(stage.keys_asked.load(SeqCst)),
             "starts" => json!(*stage.starts.lock().unwrap()),

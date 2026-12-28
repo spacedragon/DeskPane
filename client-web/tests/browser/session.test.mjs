@@ -697,6 +697,54 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.ok(await page.locator('#cover').isHidden());
   });
 
+  for (const lan of [true, false]) {
+    it(`a media restart keeps the input desktop on ${lan ? 'WebRTC' : 'relay'}`, chrome, async (t) => {
+      const { page, host } = await setup(t, { lan });
+      await page.evaluate(async () => {
+        const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+        const { open } = RelayTransport.prototype;
+        RelayTransport.prototype.open = async function (...args) {
+          const link = await open.apply(this, args);
+          const { listen } = link;
+          link.listen = (on) => listen({
+            ...on,
+            message(msg) {
+              on.message(msg);
+              if (msg.type === 'video_health') {
+                const { epoch, input_epoch, latest } = msg.payload;
+                window.health = { epoch, input: input_epoch, gap: latest == null };
+              }
+            },
+          });
+          return link;
+        };
+      });
+      await connect(page, await host('key'));
+      await until('control', () => page.locator('#stage.controlling').count());
+      const current = () => page.evaluate(() => window.health);
+      const before = await current();
+      await holdW(page, host);
+      await host('restart', 'on');
+      await until('new video epoch without a picture', async () => {
+        const h = await current();
+        return h.epoch !== before.epoch && h.gap;
+      });
+      assert.equal((await current()).input, before.input);
+      assert.equal(await page.locator('#stage.controlling').count(), 1);
+      assert.equal((await host('inputs')).length, 0);
+      await page.keyboard.up('KeyW');
+      await until('physical release during restart', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+      assert.ok((await current()).gap);
+      await host('restart', 'off');
+      await moves(page);
+      if (lan) assert.equal(await page.evaluate(() => window.dc.readyState), 'open');
+      await holdW(page, host);
+      await host('switch');
+      await until('automatic release on real switch', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+      await page.keyboard.up('KeyW');
+    });
+  }
+
   it('a protected desktop stops input until it is shown', async (t) => {
     const { host, page } = await connected(t);
     await holdW(page, host);
