@@ -28,7 +28,10 @@ pub fn key(id: &str) -> Key {
 /// The reported name is a label, never an authorization input. Disambiguate
 /// only identical visible labels within the relevant list.
 pub fn display_name(c: &PairedClient, peers: &[PairedClient]) -> String {
-    let visible = |v: &PairedClient| crate::local::label(&deskpane_protocol::code::clean_name(&v.client_name));
+    distinguish(c, peers, |v| crate::local::label(&deskpane_protocol::code::clean_name(&v.client_name)))
+}
+
+pub(crate) fn distinguish(c: &PairedClient, peers: &[PairedClient], visible: impl Fn(&PairedClient) -> String) -> String {
     let name = visible(c);
     if peers.iter().any(|p| p.client_id != c.client_id && visible(p) == name) {
         let suffix = key(&c.client_id);

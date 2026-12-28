@@ -217,7 +217,7 @@ export class Visits {
         else this.remove(pending);
       }
       if (e.code === 'exchange_busy_finish') throw error('exchange_busy');
-      if (paired && e.code === 'storage') throw error('pair_prepare');
+      if (paired && e.code === 'storage') throw error(previous ? 'pair_storage' : 'pair_prepare');
       throw e;
     } finally {
       if (paired || !pending) release?.();

@@ -964,6 +964,21 @@ for (const fault of ['finish', 'result']) {
       await problem(page, /previous code/);
       assert.deepEqual(await host('fixture'), [0, 0]);
     }
+    if (accepted.length) {
+      await page.evaluate(() => {
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function () {
+          IDBObjectStore.prototype.put = put;
+          throw Error();
+        };
+      });
+      await page.fill('#code', code);
+      await page.click('#submit');
+      await problem(page, /Browser pairing storage/);
+      assert.doesNotMatch(await page.locator('#problem').textContent(), /not used|unused/i);
+      const [retained] = await vault(page);
+      assert.ok(retained.pending && retained.secret === pending.secret && retained.attempt === pending.attempt);
+    }
     await page.fill('#code', code);
     await page.click('#submit');
     if (!accepted.length) {
@@ -1122,6 +1137,70 @@ test('paired browser keeps authorization failures and refuses credentials after 
   assert.equal((await savedBrowsers(host)).length, 1);
 });
 
+test('paired browser keeps a pending route refresh across consecutive wake events', async (t) => {
+  const { page, host, lookups } = await setup(t);
+  await pair(page, host);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  const [original] = await vault(page);
+  await page.evaluate(async () => {
+    const url = (name) => new URL(name, document.querySelector('script[src$="main.js"]').src);
+    const { Pairings } = await import(url('./pairings.js'));
+    const { RelayTransport } = await import(url('./transport.js'));
+    const { Directory } = await import(url('./directory.js'));
+    const { Client } = await import(url('./wasm/deskpane_web.js'));
+    const { retryClock } = await import(url('./reconnect.js'));
+    const pairs = new Pairings(() => {});
+    await pairs.restore();
+    const [entry] = pairs.confirmed;
+    await pairs.update(entry, { relay: 'https://127.0.0.1:1/' });
+    // The initial session works. Its saved relay then goes offline.
+    const visit = Client.visit;
+    Client.visit = (host, _, ...rest) => {
+      Client.visit = visit;
+      return visit(host, entry.relay, ...rest);
+    };
+    const lookup = Directory.prototype.lookupHost;
+    Directory.prototype.lookupHost = async function (...args) {
+      const route = await lookup.apply(this, args);
+      await new Promise((go) => { window.finishLookup = go; });
+      return route;
+    };
+    const schedule = retryClock.schedule;
+    window.deadlines = 0;
+    retryClock.schedule = (fn, ms) => {
+      if (ms === 12000) window.deadlines++;
+      return schedule(fn, ms);
+    };
+    window.dials = [];
+    const { open } = RelayTransport.prototype;
+    RelayTransport.prototype.open = async function (options) {
+      window.dials.push([options.automatic, !!options.takeOver]);
+      if (window.dials.length === 2) throw { kind: 'host', code: 'session_busy' };
+      if (window.dials.length === 3) throw { kind: 'client', code: 'host_unreachable' };
+      const link = await open.call(this, options);
+      const { listen } = link;
+      link.listen = (on) => { window.drop = () => on.closed(false); return listen(on); };
+      return link;
+    };
+  });
+  await page.click(savedConnect);
+  await live(page);
+  await page.evaluate(() => window.drop());
+  await page.waitForFunction(() => !!window.finishLookup);
+  await until('old connection released', async () => !await host('active'));
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    window.finishLookup();
+  });
+  await until('refreshed relay saved', async () => (await vault(page))[0].relay === original.relay);
+  await live(page);
+  assert.deepEqual(await page.evaluate(() => window.dials), [[false, false], [true, false], [true, false], [true, false]]);
+  assert.equal(await page.evaluate(() => window.deadlines), 1);
+  assert.equal(lookups.filter(({ path }) => path.startsWith('/v1/keys/')).length, 1);
+});
+
 test('paired browser refreshes a stale relay through the local directory once per five minutes', async (t) => {
   const { page, host, lookups } = await setup(t);
   await pair(page, host);
@@ -1219,9 +1298,31 @@ test('paired browser can use two Hosts in different tabs with separate identitie
   assert.ok(first.host !== latest.host && first.secret !== latest.secret && first.id !== latest.id);
   const other = await context.newPage();
   await other.goto(site.url);
-  await other.locator(savedConnect).nth(1).click();
+  const names = other.locator('#host-list bdi');
+  await names.nth(1).waitFor();
+  const [secondName, firstName] = await names.allTextContents();
+  assert.notEqual(firstName, secondName);
+  assert.ok([firstName, secondName].every((label) => /^Test Host · [0-9a-f]{4}(-[12])?$/.test(label)));
+  const row = (label) => other.locator('#host-list > div').filter({ has: other.getByText(label, { exact: true }) });
+  await row(firstName).locator('.primary').click();
   await live(other);
   assert.ok(await host('active') && await second('active'));
+  await other.click('#leave');
+  await until('first desktop free again', async () => !await host('active'));
+  route(await host('record'));
+  await pair(other, host);
+  await other.click('#leave');
+  await until('reordered hosts', async () => (await names.first().textContent()) === firstName);
+  assert.deepEqual(await names.allTextContents(), [firstName, secondName]);
+  await row(secondName).locator('[aria-expanded]').click();
+  await row(secondName).locator('.unpair').click();
+  assert.ok((await other.locator('#host-question').textContent()).includes(secondName));
+  await other.click('#host-confirm');
+  await hostStatus(other, /and the Host/);
+  assert.deepEqual(await names.allTextContents(), ['Test Host']);
+  assert.ok((await vault(other))[0].host === first.host);
+  assert.equal((await savedBrowsers(second)).length, 0);
+  assert.equal((await savedBrowsers(host)).length, 1);
 });
 
 test('paired browser reports a saved Host even when first access is denied and clears it before notifying', async (t) => {
