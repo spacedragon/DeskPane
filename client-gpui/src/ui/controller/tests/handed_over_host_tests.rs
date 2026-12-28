@@ -21,7 +21,7 @@
 //! the Host answers with `<name>.done`, mode 0600.
 //!
 //! Without these variables the test plays both ends on loopback.
-use super::remote_clipboard_tests::{CHILD, Session, alone};
+use super::remote_clipboard_tests::{CHILD, Session, alone, network_app};
 use super::*;
 use crate::transport::client::wire_log::{self, Wire};
 use core::prelude::v1::test; // not the one of gpui
@@ -33,7 +33,6 @@ use deskpane_host::{
 };
 use deskpane_iroh::{EndpointId, iroh::TransportAddr};
 use deskpane_protocol::KeyCode;
-use gpui_kit::TestAppContext;
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -214,9 +213,15 @@ fn an_early_end_leaves_the_observation_incomplete() {
         return;
     }
     let (ok, text) = run_child(true);
-    assert!(!ok && text.contains("observation incomplete, control stream ended after 2."), "{text}");
-    // QUIC itself had not reported an end yet.
-    assert!(text.contains(&format!("{}, None", deskpane_i18n::host_closed_connection())), "{text}");
+    // The end of the stream was read as such, not as an error of QUIC. The Host
+    // closes the connection right after that, so its reason may be here or not.
+    let closed = format!("{}, ", deskpane_i18n::host_closed_connection());
+    let ended = |line: &str| {
+        let rest = line.strip_prefix("observation incomplete, control stream ended after ")?;
+        let (after, why) = rest.split_once("s: ")?;
+        why.starts_with(&closed).then(|| after.parse::<f32>().unwrap())
+    };
+    assert!(!ok && text.lines().find_map(ended).is_some_and(|after| after >= 2.0), "{text}");
 }
 
 #[test]
@@ -306,8 +311,7 @@ fn child() {
     );
     step("identity of the Host checked");
 
-    let mut app = TestAppContext::single();
-    app.update(gpui_kit::init);
+    let mut app = network_app();
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
     let (transport, id) =
         ctrl.read_with(&app, |ctrl, _| (ctrl.host_client.transport(), ctrl.store_data.client_id.clone()));
