@@ -74,6 +74,28 @@ if not cancel_c:
     raise SystemExit("FAIL [workflow-concurrency] dry-run group should allow canceling superseded dry-runs")
 print(f"[ok] workflow concurrency isolates dry-run ({group_c}) from queued main push B ({group_b}, cancel={cancel_b})")
 
+# 1b. Verify committed pre-CI initial baseline manifest (19daba9) is well-formed
+# and contains only public staged web assets (no offline-only files).
+baseline_path = ROOT / "deploy/cloudflare/initial-baseline-19daba9.SHA256SUMS"
+if not baseline_path.is_file():
+    raise SystemExit(f"FAIL [initial-baseline] missing {baseline_path}")
+baseline_lines = [line for line in baseline_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+baseline_files = []
+for line in baseline_lines:
+    parts = line.split("  ", 1)
+    if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+        raise SystemExit(f"FAIL [initial-baseline] malformed line: {line!r}")
+    baseline_files.append(parts[1])
+for req in ("index.html", "manifest.webmanifest"):
+    if req not in baseline_files:
+        raise SystemExit(f"FAIL [initial-baseline] missing required entry: {req}")
+if not any(f.endswith(".wasm") for f in baseline_files):
+    raise SystemExit("FAIL [initial-baseline] missing .wasm entry")
+for forbidden in ("serve.py", "README.txt", "test-pattern.html", "test-pattern.js", "_headers"):
+    if forbidden in baseline_files:
+        raise SystemExit(f"FAIL [initial-baseline] contains excluded file: {forbidden}")
+print(f"[ok] committed initial baseline manifest verified ({len(baseline_files)} public files, no offline files)")
+
 with tempfile.TemporaryDirectory(prefix="deskpane-cf-test-") as td:
     tmp = pathlib.Path(td)
 
@@ -284,6 +306,53 @@ cat "{deployments_json_file}"
             run(["scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"), "--ca-bundle", str(cert_pem)]),
             "does not match independent manifest",
             "verify catches failed rollback when live serves different self-consistent version",
+        )
+        state["site"] = staged_good
+
+        # Counterexample 2b (r5070946573): pre-workflow rollback path with NO prior
+        # workflow artifact — raw offline package SHA256SUMS (which includes
+        # serve.py/README.txt/test-pattern.*) must fail, whereas staging the old
+        # package with stage-web-cloudflare.sh produces a valid independent manifest
+        # that passes for the old release and fails when a different release is live.
+        raw_offline_sums = tmp / "offline-SHA256SUMS"
+        raw_entries = [
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(good_pkg).as_posix()}\n"
+            for p in sorted(p for p in good_pkg.rglob("*") if p.is_file())
+        ]
+        raw_offline_sums.write_text("".join(raw_entries), encoding="utf-8")
+        assert_fail(
+            run(["scripts/verify-web-deploy.sh", base, str(raw_offline_sums), "--ca-bundle", str(cert_pem)]),
+            "does not match independent manifest",
+            "verify rejects raw offline package SHA256SUMS containing excluded files",
+        )
+        restaged_old = tmp / "restaged-old"
+        assert_pass(
+            run(["scripts/stage-web-cloudflare.sh", str(good_pkg), str(restaged_old)]),
+            "re-stage pre-workflow package without prior CI artifact",
+        )
+        assert_pass(
+            run(
+                [
+                    "scripts/verify-web-deploy.sh", base, str(restaged_old / "SHA256SUMS"),
+                    "--expected-version", "11111111-1111-4111-8111-111111111111",
+                    "--ca-bundle", str(cert_pem),
+                ],
+                env=mock_env,
+            ),
+            "verify passes old release using re-staged manifest with no prior CI artifact",
+        )
+        state["site"] = staged_v2
+        assert_fail(
+            run(
+                [
+                    "scripts/verify-web-deploy.sh", base, str(restaged_old / "SHA256SUMS"),
+                    "--expected-version", "11111111-1111-4111-8111-111111111111",
+                    "--ca-bundle", str(cert_pem),
+                ],
+                env=mock_env,
+            ),
+            "does not match independent manifest",
+            "verify rejects different live release against re-staged old manifest",
         )
         state["site"] = staged_good
 

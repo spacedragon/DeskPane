@@ -94,7 +94,12 @@ Cloudflare keeps previous Worker versions, so rollback does not require rebuildi
    (cd deploy/cloudflare && npx cf workers deployments list --worker deskpane-web)
    ```
 
-2. Obtain the independent expected `SHA256SUMS` manifest for that target commit — either by downloading the `deskpane-web-manifest-<COMMIT_SHA>` artifact from the target commit's GitHub Actions run, or by checking out that target commit and running `scripts/package-web.sh && scripts/stage-web-cloudflare.sh` (builds are reproducible). Never verify a rollback against the live site's own `/SHA256SUMS`.
+2. Obtain the independent `(version_id, SHA256SUMS)` rollback baseline for the target release (never verify a rollback against the live site's own `/SHA256SUMS`, and never pass the raw offline ZIP's `SHA256SUMS` which includes excluded files such as `serve.py`):
+   - **For releases deployed by `.github/workflows/deploy-web.yml`**: download the archived `deskpane-web-release-<COMMIT_SHA>` artifact from that commit's `Deploy Browser Client` workflow run (`SHA256SUMS`, `version_id.txt`, and `commit_sha.txt`, retained 90 days).
+   - **For the initial pre-CI baseline (`19daba9`, deployed before this workflow existed)**:
+     - Worker version ID: `d8b9d8bc-5a01-412e-8c12-5f48b68f2c78`
+     - Committed independent baseline manifest (public SHA-256 digests only, no secrets or account IDs): [`deploy/cloudflare/initial-baseline-19daba9.SHA256SUMS`](../deploy/cloudflare/initial-baseline-19daba9.SHA256SUMS)
+   - **Why retained manifests are required for instant version rollback**: `deskpane_web.wasm` compiles C objects from `ring` with the host `clang`/`llvm` toolchain, so rebuilding an older commit on a different OS, compiler version, or build path can produce different `.wasm` bytes and a different `assets-<hash>` directory name than an already-uploaded Worker version. To verify an instant traffic switch to an existing `<PREVIOUS_VERSION_ID>`, always use the retained manifest captured when that version was uploaded.
 
 3. Shift 100% of traffic back to that target version immediately:
 
@@ -110,8 +115,25 @@ Cloudflare keeps previous Worker versions, so rollback does not require rebuildi
    ```bash
    scripts/verify-web-deploy.sh \
      https://deskpane.app \
-     /path/to/target-commit/SHA256SUMS \
+     /path/to/target-release/SHA256SUMS \
      --expected-version "<PREVIOUS_VERSION_ID>"
    ```
+
+   For example, to recover and verify the initial pre-CI `19daba9` baseline:
+
+   ```bash
+   (cd deploy/cloudflare && npx cf workers deployments create \
+     --worker deskpane-web \
+     --strategy percentage \
+     --versions '[{"version_id":"d8b9d8bc-5a01-412e-8c12-5f48b68f2c78","percentage":100}]')
+   scripts/verify-web-deploy.sh \
+     https://deskpane.app \
+     deploy/cloudflare/initial-baseline-19daba9.SHA256SUMS \
+     --expected-version d8b9d8bc-5a01-412e-8c12-5f48b68f2c78
+   ```
+
+5. **Forward recovery without a retained artifact (e.g. older than 90 days)**: check out the target `<COMMIT_SHA>` in a detached worktree, rebuild with its pinned toolchain (`scripts/package-web.sh`), stage with the current `scripts/stage-web-cloudflare.sh`, upload and promote that fresh version (`cf workers versions create` + `cf workers deployments create`), and verify with `scripts/verify-web-deploy.sh` against the newly staged `SHA256SUMS` and newly uploaded `version_id`.
+
+6. To keep Git and Cloudflare in sync, revert the offending commit on `main` (which triggers a clean forward deployment and archives a new rollback record through CI).
 
 5. To keep Git and Cloudflare in sync, revert the offending commit on `main` (which triggers a clean forward deployment through CI).

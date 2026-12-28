@@ -152,18 +152,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Archive expected SHA256SUMS manifest for rollback verification
-        if: >-
-          github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: deskpane-web-manifest-${{ github.sha }}
-          path: dist/deskpane-web-site/SHA256SUMS
-          include-hidden-files: false
-          if-no-files-found: error
-          retention-days: 90
-
   deploy:
     name: Deploy to deskpane.app
     needs: [build-and-verify]
@@ -243,3 +231,19 @@ jobs:
           https://deskpane.app
           dist/deskpane-web-site/SHA256SUMS
           --expected-version "${{ steps.cf_deploy.outputs.version_id }}"
+
+      - name: Prepare independent rollback record
+        run: |
+          mkdir -p dist/rollback-record
+          cp dist/deskpane-web-site/SHA256SUMS dist/rollback-record/SHA256SUMS
+          printf '%s\n' "${{ steps.cf_deploy.outputs.version_id }}" > dist/rollback-record/version_id.txt
+          printf '%s\n' "${GITHUB_SHA}" > dist/rollback-record/commit_sha.txt
+
+      - name: Archive independent rollback record
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deskpane-web-release-${{ github.sha }}
+          path: dist/rollback-record
+          include-hidden-files: false
+          if-no-files-found: error
+          retention-days: 90
