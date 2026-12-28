@@ -722,8 +722,36 @@ test('paired browser holds a desktop lock only while connected and can unpair on
 test('paired browser is disconnected on Host removal and keeps its entry until explicitly removed', async (t) => {
   const { page, host } = await setup(t);
   await pair(page, host);
+  if (direct) {
+    await page.click('#more');
+    await until('playing sound', async () => /Audio received\s+[1-9]\d* B|Sound buffer\s+[1-9]\d* ms/
+      .test(await page.innerText('#stats')));
+    await page.click('#more');
+  }
+  await page.locator('#stage.controlling').waitFor();
+  await page.focus('#stage');
+  await page.keyboard.down('KeyW');
+  await page.mouse.move(330, 300);
+  await page.mouse.down();
+  let events = '';
+  await until('held key and pointer', async () => {
+    events += (await host('inputs')).join();
+    return events.includes('KeyW, pressed: true') && events.includes('Left, pressed: true');
+  });
   assert.equal(await host('revoke-browser'), true);
   await home(page);
+  await until('released both inputs', async () => {
+    events += (await host('inputs')).join();
+    return events.includes('KeyW, pressed: false') && events.includes('Left, pressed: false');
+  });
+  await until('audio stopped', async () => !(await host('sounding')));
+  assert.ok(await page.evaluate(() => {
+    const canvas = document.querySelector('#picture');
+    const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    return pixels.every((value, i) => i % 4 === 3 || !value);
+  }));
+  await page.mouse.up();
+  await page.keyboard.up('KeyW');
   await hostStatus(page, /no longer recognizes/);
   await page.click(savedConnect);
   await hostStatus(page, /no longer recognizes/);
@@ -1065,4 +1093,38 @@ test('paired browser can use two Hosts in different tabs with separate identitie
   await other.locator(savedConnect).nth(1).click();
   await live(other);
   assert.ok(await host('active') && await second('active'));
+});
+
+test('paired browser reports a saved Host even when first access is denied and clears it before notifying', async (t) => {
+  const { page, host } = await setup(t);
+  await page.evaluate(async () => {
+    const url = (name) => new URL(name, document.querySelector('script[src$="main.js"]').src);
+    const { RelayTransport } = await import(url('./transport.js'));
+    const { Client } = await import(url('./wasm/deskpane_web.js'));
+    RelayTransport.prototype.open = async () => {
+      throw { kind: 'host', code: 'unauthorized', message: 'deskpane:system_sharing_required' };
+    };
+    Client.prototype.unpair = () => new Promise(() => { window.notifying = true; });
+  });
+  await enter(page, await host('code', 'long'));
+  await page.locator('#saved-text').filter({ hasText: /remembers .Test Host/ }).waitFor();
+  await hostStatus(page, /Allow sharing/);
+  await page.click('#saved-unpair');
+  await page.click('#host-confirm');
+  await page.waitForFunction(() => window.notifying);
+  assert.equal((await vault(page)).length, 0);
+  await page.reload();
+  await home(page);
+  assert.equal((await vault(page)).length, 0);
+});
+
+test('paired browser can revoke on the Host even if the browser cannot clear storage', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  await page.click('#unpair-live');
+  await page.evaluate(() => { IDBObjectStore.prototype.put = () => { throw Error(); }; });
+  await page.click('#host-confirm');
+  await hostStatus(page, /Could not clear/);
+  assert.equal((await savedBrowsers(host)).length, 0);
+  assert.equal((await vault(page)).length, 1);
 });

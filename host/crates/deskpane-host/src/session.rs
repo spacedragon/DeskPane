@@ -1460,9 +1460,14 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 _ = lost, if !independent_session => (),
                 _ = stop.changed(), if !independent_session => {
                     if let Some(c) = &transport {
-                        let taken = runtime.codes().host
-                            .guest(*c.remote_id().as_bytes()).is_some_and(|g| g.taken_over());
-                        if taken { c.close(0u32.into(), b"taken_over"); }
+                        let codes = runtime.codes();
+                        let revoked = codes.live.as_ref().is_some_and(|(id, _, _)|
+                            codes.revoked_desktop == Some(*id));
+                        if revoked {
+                            c.close(0u32.into(), b"revoked");
+                        } else if codes.host.guest(*c.remote_id().as_bytes()).is_some_and(|g| g.taken_over()) {
+                            c.close(0u32.into(), b"taken_over");
+                        }
                     }
                 },
                 _ = handle_control_session(&mut stream, runtime.clone(), hello, iroh_conn, route_ticket, disconnect, intent) => (),
@@ -2141,7 +2146,9 @@ async fn handle_control_session<S>(
     let sharing_refused = |id| {
         WireMessage::v1(MessageBody::Error(ErrorMessage {
             code: ErrorCode::Unauthorized,
-            message: deskpane_i18n::plain_diagnostic(id).into(),
+            // Older apps can recognize other diagnostics but still expect
+            // this refusal as plain English. Browsers translate the IDs.
+            message: session_diagnostic(id, diagnostic_ids && access != Access::App).into(),
             fatal: true,
         }))
     };

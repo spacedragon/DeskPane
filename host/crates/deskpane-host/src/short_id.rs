@@ -50,6 +50,9 @@ impl PairingCodes {
     pub fn change(&mut self, key: Key, paired: bool) -> bool {
         match self.host.pairing_changed(key, paired) {
             Ok(id) => {
+                if !paired && id.is_some() {
+                    self.revoked_desktop = id;
+                }
                 self.stop(id);
                 true
             }
@@ -507,6 +510,7 @@ pub async fn acquire(
                         codes.active = None
                     }
                     *active = Some(hello.client_id.clone());
+                    codes.revoked_desktop = None;
                     codes.live = Some((id, stop, hello.client_id.clone()));
                     return Ok(Some(id));
                 }

@@ -330,7 +330,7 @@ impl Session {
 
     /// Starts delivery. The callbacks get `message(json)`,
     /// `video(epoch, seq, key, codec, capture_us, bytes)`, `gap(epoch, why)`,
-    /// `audio(stream, seq, bytes)` and once `closed()`.
+    /// `audio(stream, seq, bytes)` and once `closed(reason)`.
     pub fn listen(
         &self,
         message: Function,
@@ -354,11 +354,16 @@ impl Session {
                 }
             }
             shared.stop();
-            let taken = matches!(shared.conn.close_reason(),
-                Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
-                    if close.reason.as_ref() == b"taken_over");
+            let reason = match shared.conn.close_reason() {
+                Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => match close.reason.as_ref() {
+                    b"taken_over" => "taken_over",
+                    b"revoked" => "revoked",
+                    _ => "",
+                },
+                _ => "",
+            };
             shared.conn.close(0u32.into(), b"session ended");
-            let _ = closed.call1(&JsValue::NULL, &taken.into());
+            let _ = closed.call1(&JsValue::NULL, &reason.into());
         });
     }
 

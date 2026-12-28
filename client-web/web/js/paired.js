@@ -1,4 +1,5 @@
-import { known, t } from './i18n.js';
+import { claim, receiveMove } from './handoff.js';
+import { known, sharingNotice, t } from './i18n.js';
 import { Pairings } from './pairings.js';
 import { PairedTransport, unpairHost } from './paired-transport.js';
 import { RelayTransport } from './transport.js';
@@ -6,31 +7,10 @@ import { RelayTransport } from './transport.js';
 const $ = (id) => document.getElementById(id);
 const lockName = (entry) => 'deskpane-desktop-' + entry.host;
 
-async function claim(entry, move) {
-  const name = lockName(entry);
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 5000);
-  try {
-    if (move && typeof BroadcastChannel === 'function') {
-      const channel = new BroadcastChannel(name);
-      channel.postMessage('release');
-      channel.close();
-    }
-    return await new Promise((resolve, reject) => {
-      navigator.locks.request(name, move ? { signal: abort.signal } : { ifAvailable: true }, (held) => {
-        if (!held) return resolve(null);
-        return new Promise((release) => resolve(release));
-      }).catch(reject);
-    });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 // The vault belongs to the profile. Only an open desktop holds a Host lock.
 // A handoff asks the old tab to disconnect, never to send its credentials.
 export function setupPaired({ viewer, client, directory, show, render, busy, current }) {
-  let live, prompt, notice, list;
+  let live, prompt, notice, list, moving, remembered;
   const pairs = new Pairings((error) => {
     if (error) notice = error;
     else if (live && !find(live.entry)) {
@@ -63,6 +43,9 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
     const entries = pairs.confirmed;
     if (prompt && !find(prompt.entry)) prompt = null;
     $('hosts').hidden = !entries.length && !notice;
+    if (remembered && !find(remembered)) remembered = null;
+    $('saved-notice').hidden = !remembered;
+    $('saved-text').textContent = remembered ? t('remembered', { name: remembered.name }) : '';
     $('hosts-title').hidden = !entries.length;
     $('host-status').textContent = notice ? t(known('e_' + notice) ? 'e_' + notice : 'e_connection_lost') : '';
     const labels = JSON.stringify([entries.map(({ id, name }) => [id, name]), t('connect')]);
@@ -134,7 +117,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
       ask('take_over', entry, error.guestName);
     } else if (error) {
       if (['deskpane:invalid_token', 'deskpane:revoked'].includes(error.message)) notice = 'pair_removed';
-      else if (error.message === 'deskpane:sharing_required') notice = 'sharing';
+      else if (sharingNotice(error.message)) notice = sharingNotice(error.message);
       else if (error.code === 'session_busy') notice = 'pair_busy';
       else notice = error.code || 'connection_lost';
     }
@@ -145,10 +128,12 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
   async function open(entry, action) {
     const valid = current();
     notice = prompt = null;
+    remembered = action === 'remember' ? entry : null;
+    moving = new AbortController();
     busy('connecting');
     let release;
     try {
-      release = await claim(entry, action === 'move');
+      release = await claim(lockName(entry), action === 'move', moving);
       if (!valid()) return;
       if (!release) return ask('move', entry);
       await pairs.restore();
@@ -158,20 +143,21 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
       const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(lockName(entry)) : null;
       const session = live = { entry, channel, release, takeOver: action === 'take_over' };
       release = null;
-      if (channel) channel.onmessage = (event) => {
-        if (event.data === 'release' && live === session) {
+      if (channel) receiveMove(channel, () => {
+        if (live === session) {
           stop();
           notice = 'pair_moved';
           show('home');
           render();
         }
-      };
+      });
       let first = action === 'remember';
       const transport = new PairedTransport(entry, {
         directory, pairs, make: (route) => new RelayTransport(client(route)), takeOver: session.takeOver,
         ready(error) {
           if (live !== session) return;
           session.takeOver = false;
+          remembered = null;
           if (first || error) {
             $('remembered-text').textContent = error ? t('e_pair_storage') : t('remembered', { name: entry.name });
             $('remembered').hidden = false;
@@ -184,11 +170,13 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
       show('session');
       viewer.connect(transport);
     } catch (e) {
+      if (!valid()) return;
       stop();
       show('home');
       notice = e.name === 'AbortError' ? 'move_timeout' : 'pair_storage';
     } finally {
       release?.();
+      moving = null;
       busy(false);
     }
   }
@@ -226,6 +214,8 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
     show('home');
     ask('unpair', entry);
   };
-  window.addEventListener('pagehide', () => stop());
-  return { pairs, draw, stop, open, clear() { prompt = notice = null; } };
+  $('saved-unpair').onclick = () => ask('unpair', remembered);
+  $('saved-close').onclick = () => { remembered = null; render(); };
+  window.addEventListener('pagehide', () => { moving?.abort(); stop(); });
+  return { pairs, draw, stop, open, clear() { moving?.abort(); remembered = prompt = notice = null; } };
 }
