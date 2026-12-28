@@ -201,7 +201,7 @@ impl IrohServer {
         let approvals = runtime.service_gate.is_some()
             && runtime.approval_tx.is_some()
             && !runtime.auto_approve_pairing;
-        let endpoint = match bind_endpoint(
+        let (endpoint, fallback) = match bind_endpoint(
             secret.clone(),
             mode.clone(),
             &name,
@@ -210,21 +210,33 @@ impl IrohServer {
         )
         .await
         {
-            Ok(ep) => ep,
+            Ok(ep) => (ep, None),
             Err(err) if target_port != 0 && port_unavailable(err.kind()) => {
-                tracing::warn!(
-                    port = target_port,
-                    error = %err,
-                    "fixed QUIC UDP port {target_port} is not available; falling back to ephemeral UDP port 0"
-                );
-                bind_endpoint(secret.clone(), mode, &name, 0, approvals)
+                let ep = bind_endpoint(secret.clone(), mode, &name, 0, approvals)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                (ep, Some(err))
             }
             Err(err) => return Err(err.to_string()),
         };
         let bound_sockets = endpoint.bound_sockets();
-        runtime.pairing_codes.lock().unwrap().endpoint = bound_sockets.iter().find(|a| a.is_ipv4()).or(bound_sockets.first()).map(|a| (endpoint.id(), a.port()));
+        if let Some(err) = fallback {
+            let ports = bound_sockets
+                .iter()
+                .map(|addr| {
+                    let family = if addr.is_ipv4() { "IPv4" } else { "IPv6" };
+                    format!("{family} UDP {}", addr.port())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::warn!(
+                port = target_port,
+                error = %err,
+                "fixed QUIC UDP port {target_port} unavailable, using {ports}"
+            );
+        }
+        runtime.pairing_codes.lock().unwrap().endpoint =
+            crate::pairing::CodeEndpoint::from_sockets(endpoint.id(), &bound_sockets);
         tracing::info!(
             requested_port = target_port,
             ?bound_sockets,

@@ -91,7 +91,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         .unwrap()
         .endpoint
         .ok_or(Reason::Refused)?
-        .0;
+        .id;
     let peer = conn.remote_id();
     let mut exporter = Bytes([0; 32]);
     conn.export_keying_material(&mut exporter.0, deskpane_code::EXPORTER_LABEL, b"")
@@ -304,7 +304,7 @@ pub async fn initial<S: AsyncRead + AsyncWrite + Unpin>(
             }
             times.push_back(at);
             let mut loc = json!({});
-            if let Some((id, port)) = codes.endpoint {
+            if let Some((id, port)) = codes.endpoint.and_then(|ep| ep.location(ip)) {
                 loc = json!({"key":id.to_string(),"port":port});
                 if let Ok(pass) = codes.host.issue_pass(now()) {
                     loc["pass"] = json!(Bytes(pass))
