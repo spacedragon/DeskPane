@@ -173,6 +173,7 @@ After success the Host stores the client's EndpointId, a random token, a name, t
 - After a takeover the guest is disconnected like after a lost network, but does not come back by itself (section 5.3).
 - **To reconnect**, the client opens a new QUIC connection with the same key and sends its token. iroh proves the key. The Host checks both, as `paired` does today.
 - **The timer starts when the Host notices the end.** A regular close is immediate. A lost network is noticed after 6 seconds without a message (`DEFAULT_HEARTBEAT_TIMEOUT_MS`). The client sees at most these few seconds in its favor. An accepted Hello clears the timer. A guest that never opens a desktop has 5 minutes from admission.
+- **The timer starts with the end of the connection, not with the end of the cleanup.** The desktop itself becomes free only when the cleanup of the old session is done (section 5.2). This also holds when the Host or a takeover ends the connection.
 - **Being refused because the desktop is in use does not stop the timer.**
 - **Disconnect** on the client keeps the right to reconnect for 5 minutes. **End visit** (结束访问) sends `END_CODE` and removes it at once.
 - WebRTC from #80 and #81 never extends a visit. Without the iroh connection the visit is disconnected.
@@ -200,7 +201,7 @@ Measures without a limit: the Host shows every guest with its name, state, durat
 
 **A guest sees the screen of the Host**, so it could read a long-term code there, or create one itself while it has control. Nearby approval already refuses every request while a desktop session is open ([`session.rs:1574`](../../host/crates/deskpane-host/src/session.rs#L1574)), but creating a code has no such check today **[source]**. Therefore:
 
-- **While a guest has the desktop open, the Host creates no long-term codes**, neither in the interface nor in the console nor through the service pipe. This includes old six-digit codes, which always pair for the long term. The user has to disconnect the guest first.
+- **While a guest has the desktop open, the Host creates no long-term codes**, neither in the interface nor in the console nor through the service pipe. This includes old six-digit codes, which always pair for the long term. The user has to disconnect the guest first. **The rule holds until the cleanup of the guest's session is done**, also after a forced end, because until then the session may still have control or show the screen.
 - **When a guest connects, also when it reconnects, an unused long-term code becomes invalid.** Both rules are checked under the state lock, in the same step that gives the guest the desktop. So either the code comes first and is voided, or the guest comes first and the code is refused. No picture is sent before.
 - A pairing whose client has already proven the code (CLAIMING) is completed, unless the user revokes it. **If saving it fails, the code is void** and does not become active again while the guest watches the screen (section 4.2).
 - Temporary codes can still be created. Someone who reads one gets no more than the guest already has.
@@ -237,7 +238,7 @@ This is a barrier against a careless moment, not against a guest who controls th
 | Guest, automatic reconnect | Gets it, unless it was taken over | "In use" | "In use" |
 
 - Terminals, file transfers and other sessions without a desktop do not take the place and are not touched by a takeover.
-- The desktop is free as soon as the Host notices that a connection ended, without a grace period, as in [ADR 0001](../adr/0001-concurrent-host-sessions.md). The view-only part of that ADR is still not implemented, and this design does not change it.
+- The desktop is free as soon as the Host has noticed that a connection ended **and the cleanup of that session is done**. Until then it counts as in use for everybody, also if the Host ended the guest by force. There is no further grace period, as in [ADR 0001](../adr/0001-concurrent-host-sessions.md). The view-only part of that ADR is still not implemented, and this design does not change it.
 - "In use" never extends the 5 minutes of a guest.
 
 ### 5.3 Takeover
@@ -258,7 +259,7 @@ This is a barrier against a careless moment, not against a guest who controls th
 4. When the cleanup has finished, check pairing and access again, then let the paired device in. Its input is accepted only from here on.
 5. If the cleanup takes longer than 5 seconds, the reservation ends and the paired device gets "in use". The place becomes free when the cleanup is really done.
 
-**The guest** sees 「已配对设备接管了此主机」 with the time left and **重新连接**. The 5 minutes start when its connection ends. The page does not reconnect by itself. The Host makes sure of it: it refuses `automatic` from a guest that was taken over with `taken_over`, so that a guest who missed the reason and takes it for a network failure also stops. A click clears the mark if the desktop is free, and the guest has normal control again. If the desktop is in use, it gets 「其他设备正在使用此主机」 and can try again until the 5 minutes are over.
+**The guest** sees 「已配对设备接管了此主机」 with the time left and **重新连接**. The 5 minutes start when its connection ends, not when the cleanup is done. The page does not reconnect by itself. The Host makes sure of it: it refuses `automatic` from a guest that was taken over with `taken_over`, so that a guest who missed the reason and takes it for a network failure also stops. A click clears the mark if the desktop is free, and the guest has normal control again. If the desktop is in use, it gets 「其他设备正在使用此主机」 and can try again until the 5 minutes are over.
 
 ### 5.4 Races
 
@@ -269,7 +270,7 @@ This is a barrier against a careless moment, not against a guest who controls th
 | The guest leaves, or its connection is replaced, just before the click arrives | If the place is free, the click simply opens the desktop. If the same or another guest has it by then, the click takes over |
 | Another paired device has got the desktop just before | "In use". The click does not work against paired devices |
 | Two paired devices click together | The first reserves the place, the second gets "in use" |
-| The new device disappears during the takeover | The reservation ends with its connection. The place is free, and the guest can click **重新连接** |
+| The new device disappears during the takeover | The reservation ends with its connection. The place is free when the cleanup of the guest's session is done, and the guest can click **重新连接** |
 | The new device is removed, or access is turned off, during the takeover | Step 4 refuses it. If access is off, the guest is gone too |
 | **The paired device loses its connection briefly** | The Host notices after at most 6 seconds. Until then everybody gets "in use", also the device itself, which tries again as today. Then the place is free, and the first to arrive gets it. If a guest clicks first, the automatic reconnect of the paired device finds the guest, stops and shows **接管**. It does not take the desktop back by itself |
 | Guest and paired device arrive at a free desktop together | One gets it under the lock. If it is the guest, the paired device sees **接管** |
@@ -356,6 +357,12 @@ The Host accepts `device` only for the long-term purpose.
 - A result can be retried only over the kind of connection that created it, QUIC or TLS, because the saved pairing belongs to that kind. The client stores the kind with the attempt. The Host answers a retry over the other kind with `retry_unknown`, without counting.
 - In a retry the client accepts only the purpose that it stored for the attempt. Any other stops before KE3.
 - `retry_unknown` means that the Host never accepted the earlier attempt or no longer keeps it. The client cleans up as described below and shows the normal form. **It never turns a retry into a new attempt by itself.** The user submits number or address and code again, with a fresh key and under the rules for new attempts. From outside this needs the current number.
+
+**A retry while the first request is still running.** This applies to QUIC and TLS. `retry_unknown` makes the client delete its record, so **the Host sends it only when this attempt can no longer succeed**:
+
+- **Already in CLAIMING:** the kept record exists from the step that claims the code. The Host waits for the outcome of saving before it continues with the retry. If saving succeeds, the retry goes on with KE2 as usual. If it fails or the pairing is withdrawn, the answer is `retry_unknown`. An older pairing stays as it was.
+- **Not claimed yet**, for example because `code_finish` of the old connection is still on its way: in one step under the state lock the Host ends that exchange, so it can no longer claim anything, and answers `retry_unknown`.
+- If the client stops waiting or loses the connection, it has no answer and **keeps its record**. The user can retry again until the 15 minutes are over.
 
 **Two attempts with the same device key.** The app uses one device key for all its pairings, so a second pairing with the same Host has the same key as the first. Only `attempt` tells them apart:
 
@@ -459,7 +466,7 @@ Client                                                          Host
 
 | Step | New attempt | Retry |
 | --- | --- | --- |
-| `code_start` arrives | Checks `entry` and the limits for load. Refuses an `attempt` that is already kept | The same checks of `entry` and load. Then it looks for the kept record **by `attempt` alone**. None, superseded, created over QUIC or without attempts left: `retry_unknown`, nothing is counted |
+| `code_start` arrives | Checks `entry` and the limits for load. Refuses an `attempt` that is already kept | The same checks of `entry` and load. Then it looks for the kept record **by `attempt` alone**. If the pairing is still being saved, it waits for the outcome, as over QUIC (section 6.2). None, failed, superseded, created over QUIC or without attempts left: `retry_unknown`, nothing is counted |
 | Before KE2 | Takes one attempt of the unused code | Takes one attempt of this record. **It does not wait for a proof of the device** |
 | `code_finish` arrives | Checks KE3. A temporary code ends here with `direct_required` and gives the attempt back. Otherwise it checks the `device` signature over the context of this connection | Checks KE3 and the signature in the same way, then compares the proven key with the device key in the record |
 | All correct | In one step under the state lock: gives the attempt back and claims the code | In one step under the state lock: checks that the record is still valid, gives the attempt back and **only now releases the stored result** |
@@ -557,7 +564,7 @@ Today the page promises to store nothing, and a browser test checks it (`session
 | Several tabs | One tab per Host, by Web Lock. The second one offers 「在此标签页中打开」 and asks the first through `BroadcastChannel` to close its session |
 | Unpair in the browser | The page asks the Host to remove its own token, then deletes the record. If the Host is unreachable, it deletes only the record and says that the Host still lists this browser |
 
-A paired browser gets the desktop only: no terminal, files, clipboard, gamepad or Host updates. It can take over from a guest like the app. The page offers none of these, and a browser profile is easier to steal than the key of the app. `PairedClient` gets a `kind`, and its existing flags stay off. `Snapshot::withholds` must not report such a device as restricted by an old Host. The kind is a statement of the client. Whoever holds a long-term code could claim to be the app, which is what the code permits.
+A paired browser gets the desktop only: no terminal, files, clipboard, gamepad or Host updates. It can take over from a guest like the app. The page offers none of these, and a browser profile is easier to steal than the key of the app. `PairedClient` gets a `kind`, app or browser, and for a browser its existing flags stay off. **The Host takes the kind from `code_finish` and saves it in the same write as the pairing**, from phase 3 on. It refuses a `code_finish` without a known kind, so no new pairing exists without one. Nearby approval and old codes save "app", and entries from before this field count as "app". `Snapshot::withholds` must not report such a device as restricted by an old Host. The kind is a statement of the client. Whoever holds a long-term code could claim to be the app, which is what the code permits.
 
 ### 8.3 Unconfirmed records
 
@@ -608,6 +615,8 @@ There is no name, IP address, code, device list or online state. The record cont
 - At once when the user turns the relay on again, if the Host has a number.
 - Every 7 days plus a random part of a day. A Host that was off reports after it starts, if it is due.
 - When a new code is created, if the saved report is not current. **The code is shown at once and does not wait for the answer.** Only number and link depend on it (section 7.6).
+
+**Change number is not a report and is never repeated later.** If the directory refuses it with `limited`, it is cancelled: the number stays, the interface says so, and only a new click tries again. The Host keeps no waiting change. The refusal does not delay or change its ordinary reports, which follow their own schedule and their own `Retry-After`.
 
 The Host watches `Endpoint::watch_addr` and `home_relay_status` **[source]**. It sends no heartbeat and nothing when it goes offline.
 
@@ -918,12 +927,15 @@ Ways to connect:
 - Directory and relay unreachable, and relay turned off: the code appears, discovery and manual IP work with both purposes. No request leaves the LAN with the relay turned off.
 - A false Host in the LAN with its own key and certificate, for discovery and `location`: the client fails and sends neither KE3 nor the code.
 - A Host returns after 179, 181, 364 and 366 days without a report, with its old number free and taken: number and lookup as in section 3 (phase 1 with a controlled clock, the message in phase 7).
+- **Change number** is refused with `limited`: the number stays, no change is sent afterwards, also not after a restart or the next day, and the ordinary reports go on as planned.
 - Nearby approval succeeds while a code is unused, and the code is still valid afterwards.
 - Only TCP: a new long-term pairing with UDP blocked and another with QUIC turned off, then reconnecting an existing pair in both situations. Port 39450 taken by another program: the reported port is used.
 - **Only TCP, restart of the app during a long-term pairing.** Each case with another paired Host, whose pairing and `client_iroh.key` must stay as they were. Counters are compared with the values immediately before the retry:
   - *Missing finish:* `code_finish` never arrives. The retry gets `retry_unknown` before KE2, no counter changes, and only the pending entry is deleted. An earlier pairing with this Host still connects.
   - *Missing reply:* the Host has saved the pairing, but `code_result` is lost. The retry gets KE2 without any proof of the device. The Host sends the stored token only after KE3 and signature are checked, and the pairing then connects over TLS. Afterwards the counter of the record is unchanged. If the client stops after KE2, exactly one attempt of the record is used.
   - *Wrong device:* right `attempt` and code, but the signature is missing, comes from another device key or is copied from another connection. The answer is `retry_unknown` without token or Host name, one attempt of the record is used, and nothing else changes. The right device can still retry. After the fifth failure the answer comes before KE2.
+  - *Save still pending:* the write is held up after the code was claimed, the app is restarted and retries before the write continues. Until then it gets no answer and never `retry_unknown`. **The write succeeds:** the same retry continues and returns the stored token. **The write fails:** it gets `retry_unknown`, only the pending entry is deleted, and an earlier pairing with this Host still connects. If the app gives up while waiting, its entry stays, and a later retry gets the result. No unrelated counter changes. The same over QUIC in phase 3.
+  - *Finish still on its way:* `code_finish` is held back and arrives after the retry. The retry gets `retry_unknown`, and the late message saves nothing. The same over QUIC in phase 3.
 - Over TLS, a new attempt with the right code and a wrong signature is refused. The code stays valid and one attempt is used.
 - Opening a temporary link with an empty cache and a delayed `link.js`: until the fragment is removed, only the page and static files of the same origin are requested, and no request contains number, code or referrer. WebAssembly, directory, relay and WebRTC come later. If `link.js` cannot be loaded, the fragment is removed and none of them is requested.
 - Mixed versions as in section 11. A new client never sends a code with a letter to an old or pretended old Host.
@@ -939,12 +951,14 @@ Guests and control:
 - `take_over` from a guest, and from a paired device against another one, has no effect.
 - Every other race of 5.4. A failed takeover leaves neither a reservation nor an occupied place.
 - Each row of section 5.1, with a guest in both states, WebRTC and a terminal of a paired app.
+- The Host ends a guest by force, or a takeover does, while the cleanup is held up: the desktop stays in use, and long-term and old codes are refused until the cleanup is done. After a takeover the 5 minutes count from the end of the connection.
 - While a guest has the desktop, the Host creates no long-term and no old code, through interface, tray, console and pipe. When a guest connects or reconnects, an unused one is void before the first picture. Both orders of creating and connecting at the same moment, repeated.
 
 General:
 
 - **Never anywhere:** codes, KE messages and `pass` do not appear in logs, state files, browser storage, page addresses after loading, or requests to the directory. Tokens and private keys do not appear in logs, addresses or those requests.
 - **Temporary material is not saved:** after a visit, and after a restart of either side during a visit, the state files of the Host and the files of the app contain no key, token or entry of the guest. The browser has them only in the `sessionStorage` of the tab, and nothing in IndexedDB.
+- **Kind of client:** a pairing as app and one as browser are saved with their kind in the first write and keep it after a restart of the Host and after a retry. A `code_finish` without a known kind saves nothing.
 - **Pairings are saved and work:** a paired app and a paired browser reconnect without a code after both sides were restarted. Their tokens and keys are only in the intended places: state file of the Host, pairing file and `client_iroh.key` of the app, IndexedDB of the browser.
 - On real devices: Windows Host with app and Chrome in different networks, Safari on iPhone with a tab in the background, directory switched off, a network without internet.
 
@@ -956,12 +970,12 @@ A phase is done when its own cases pass. It does not wait for clients that are b
 | --- | --- |
 | 1 | Expiry and return of numbers |
 | 2 | Generated codes, equal answers, changed purpose and messages from another exchange, on the level of the library |
-| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `retry` also through the relay after a changed number, two attempts with the same device key, a new code after an unconfirmed attempt, `code_used`, all state changes including failed saves, a guest connecting and the user revoking during a save with both outcomes, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, restart of the Host, logs and state files |
+| 3 | **Host only, with a test client that speaks the protocol over QUIC:** simultaneous clients, lost answer, `retry` also through the relay after a changed number, two attempts with the same device key, retries while the first request is still being saved or its finish is on its way, a new code after an unconfirmed attempt, `code_used`, all state changes including failed saves, a guest connecting and the user revoking during a save with both outcomes, one unused code, attempts and `entry`, LAN without directory and relay, `location` and another port, nearby approval next to a code, times and sleep, takeover and all races of 5.4 with input over QUIC, no long-term codes through console and pipe, section 5.1, a forced end with a delayed cleanup, **Change number** with `limited`, kind of client, restart of the Host, logs and state files |
 | 4 | App: place of the key for both purposes, restart during a long-term pairing with the device key and other pairings untouched, also with two attempts at the same Host, false Host in the LAN, old Hosts, a click for takeover, short loss of network, terminal and file transfer during a takeover, restart of a paired app, nothing left of a temporary visit |
 | 5 | Browser: place of the temporary key, reload and retry of an unconfirmed record in `sessionStorage`, a new code of the same purpose next to it, link with an empty cache, takeover from a guest with WebRTC, no automatic return after it, address and requests |
 | 6 | Browser: place of the long-term key, reload and retry of an unconfirmed record in IndexedDB, a new code with a change of purpose in both directions, takeover by a paired browser, restart of a paired browser |
 | 7 | Interface and tray: every state, no long-term and no old code while a guest has the desktop, message for a changed number |
-| 8 | Only TCP: new pairing, reconnecting, and a restart with a missing finish, a missing reply and a wrong device |
+| 8 | Only TCP: new pairing, reconnecting, and a restart with a missing finish, a missing reply, a wrong device, a save still pending and a late finish |
 | First release | All cases together, mixed versions and the real devices |
 
 ## 13. Remaining risks
