@@ -249,6 +249,86 @@ fn an_unfinished_connection_can_be_repeated_with_its_code() {
     });
 }
 
+/// With Enter in the code field, or with the button "Connect".
+fn submit(view: &View, button: bool, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| view.update(cx, |view, cx| view.focus_field(Field::Code, window, cx)));
+    draw(cx);
+    // "Close" stands between the field and the button.
+    cx.simulate_keystrokes(if button { "tab tab enter" } else { "enter" });
+    draw(cx);
+}
+
+#[test]
+fn the_six_digits_that_are_shown_are_sent() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            tab(&view, Method::Number, cx);
+            let pin = "ab".repeat(32);
+            let info = format!("123456 127.0.0.1:1 SHA256 {pin}");
+            enter(&view, Field::Number, &info, cx);
+            assert_eq!(text(&view, Field::Code, cx), "123456");
+            for button in [false, true] {
+                for code in ["", "12345", "12345a", CODE] {
+                    enter(&view, Field::Code, code, cx);
+                    submit(&view, button, cx);
+                    let expected = at(Field::Code, tr::enter_six_digits());
+                    assert_eq!(problem(&view, cx), expected, "{code} {button}");
+                    assert!(!busy(&view, cx));
+                }
+                enter(&view, Field::Code, "654 321", cx);
+                view.read_with(cx, |view, cx| {
+                    let code = view.typed(&view.pairing.code, cx);
+                    assert!(matches!(
+                        view.pairing_form(false, &code, cx),
+                        Ok(Submission::Old { address, port: 1, code: Some(code), pin: Some(sent) })
+                            if address == "127.0.0.1" && code == "654321" && sent == pin
+                    ));
+                });
+                submit(&view, button, cx);
+                assert!(busy(&view, cx), "{button}");
+                stop(&view, cx);
+            }
+        });
+    });
+}
+
+#[test]
+fn a_pasted_link_replaces_the_attempt_that_was_chosen_before() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            for button in [false, true] {
+                let id = SecretKey::generate().public();
+                let addr = EndpointAddr::new(id).with_ip_addr("127.0.0.1:1".parse().unwrap());
+                let lost = Unconfirmed {
+                    attempt: [7; 16],
+                    purpose: deskpane_code::Purpose::LongTerm,
+                    address: format!("{}{}", deskpane_iroh::PREFIX, EndpointTicket::new(addr)),
+                    key: None,
+                };
+                enter(&view, Field::Code, "", cx);
+                cx.update(|window, cx| {
+                    view.update(cx, |view, cx| view.retry_pairing(lost, window, cx));
+                });
+                draw(cx);
+                cx.simulate_input("https://deskpane.app/#id=482913053&key=K7Q2MX");
+                draw(cx);
+                assert_eq!(text(&view, Field::Number, cx), NUMBER);
+                view.read_with(cx, |view, cx| {
+                    assert_eq!(view.pairing.method, Method::Number);
+                    assert!(matches!(
+                        view.pairing_form(false, CODE, cx),
+                        Ok(Submission::Code(Plan::New(Way::Number(number))))
+                            if number.digits() == "482913053"
+                    ));
+                });
+                submit(&view, button, cx);
+                assert!(busy(&view, cx), "{button}");
+                stop(&view, cx);
+            }
+        });
+    });
+}
+
 #[test]
 fn every_failure_is_shown_next_to_its_field() {
     use Field::*;
