@@ -569,6 +569,16 @@ mod tests {
         // Before file transfer and the gamepad existed, neither was reported.
         assert!(read(true, r#"[{"id":"a","name":"A","terminal":true}]"#).withholds());
         assert!(!read(false, "[]").withholds(), "nobody to withhold it from");
+        let key = deskpane_iroh::SecretKey::generate().public();
+        let browser = serde_json::json!([{
+            "id": deskpane_iroh::device_id(key),
+            "name": format!("Browser {} · Test", &key.to_string()[..8]),
+            "gamepad": false, "terminal": false, "file_transfer": false
+        }]);
+        assert!(!read(false, &browser.to_string()).withholds());
+        let mut mixed = browser;
+        mixed.as_array_mut().unwrap().push(serde_json::json!({"id":"a","name":"A","terminal":true}));
+        assert!(read(true, &mixed.to_string()).withholds());
     }
 
     #[test]

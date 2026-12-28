@@ -44,7 +44,7 @@ pub struct PairedClient {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostState {
-    /// Every paired device may use everything this Host offers. Missing in
+    /// Every paired app may use everything this Host offers. Missing in
     /// files of earlier versions, whose switches `read_state` then ignores.
     /// Those versions drop it when they save, so it is never out of date.
     #[serde(default)]
