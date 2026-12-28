@@ -6,6 +6,7 @@
 use wasm_bindgen::prelude::*;
 
 mod attempt;
+mod visit;
 mod key;
 mod link;
 mod order;
