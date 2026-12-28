@@ -539,8 +539,7 @@ fn exercise_recovery(scenario: Recovery) {
             }
         }
     });
-    let mut app = TestAppContext::single();
-    app.update(gpui_kit::init);
+    let mut app = network_app();
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
     ctrl.update(&mut app, |ctrl, cx| {
         ctrl.host_client = Arc::new(client);
@@ -792,8 +791,7 @@ fn a_partial_copy_ends_only_its_session() {
             }
         }
     });
-    let mut app = TestAppContext::single();
-    app.update(gpui_kit::init);
+    let mut app = network_app();
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
     ctrl.update(&mut app, |ctrl, cx| {
         assert!(ctrl.video_devices.is_empty() && ctrl.current_frame.is_none());

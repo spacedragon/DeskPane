@@ -88,6 +88,17 @@ impl Drop for Host {
     }
 }
 
+/// An app that threads of the network wake. Without `allow_parking`, GPUI's
+/// scheduler takes a backtrace with symbols on every such wake, and holds its
+/// lock meanwhile. On macOS the first one can take over six seconds. The client
+/// then sends no heartbeat in time, and the Host rightly ends the session.
+pub(super) fn network_app() -> TestAppContext {
+    let app = TestAppContext::single();
+    app.executor().allow_parking();
+    app.update(gpui_kit::init);
+    app
+}
+
 /// This end. `H` is how the test reaches the other one.
 pub(super) struct Session<'a, H> {
     pub app: &'a mut TestAppContext,
@@ -232,8 +243,7 @@ fn child() {
         None => alone(MODULE, "host_fixture", host_profile.path()),
     });
 
-    let mut app = TestAppContext::single();
-    app.update(gpui_kit::init);
+    let mut app = network_app();
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
     let (transport, id) =
         ctrl.read_with(&app, |ctrl, _| (ctrl.host_client.transport(), ctrl.store_data.client_id.clone()));

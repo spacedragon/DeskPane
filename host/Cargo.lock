@@ -937,6 +937,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskpane-host-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "deskpane-code",
+ "deskpane-protocol",
+ "iroh-base",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "subtle",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "deskpane-i18n"
 version = "0.1.0"
 
@@ -982,6 +998,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
+ "icu_properties",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

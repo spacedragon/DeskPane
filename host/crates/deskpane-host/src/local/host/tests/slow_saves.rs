@@ -256,6 +256,6 @@ async fn a_committed_pairing_is_published_if_the_request_ends() {
         rt.saves.disk.run(|| ()).await.unwrap();
         assert_eq!(rt.store.read_state().unwrap().paired_clients.len(), 1);
     }
-    rt.finish_saves().await;
+    rt.saves_done().await;
     assert_eq!(rt.state.lock().await.paired_clients.len(), 1);
 }

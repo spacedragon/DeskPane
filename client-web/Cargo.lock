@@ -952,6 +952,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
+ "icu_properties",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
