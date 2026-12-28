@@ -323,17 +323,22 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await acknowledge(page);
     await connect(page, await host('key', line.port));
     await until('control', () => page.locator('#stage.controlling').count());
-    assert.equal(await page.evaluate(() => window.peer.connectionState), 'connected');
+    const peer = await page.evaluateHandle(() => window.peer);
+    assert.equal(await peer.evaluate((pc) => pc.connectionState), 'connected');
     await holdW(page, async (command) => {
       const lines = await host(command);
       await page.evaluate(() => window.deliver?.());
       return lines;
     });
     assert.equal(await page.evaluate(() => window.presses), 1);
+    // A fallback during the wait would already have closed the peer and
+    // released the key, satisfying both assertions below before the cut.
+    assert.ok(await peer.evaluate((pc) => pc === window.peer && pc.connectionState === 'connected'));
+    assert.doesNotMatch((await host('inputs')).join('\n'), /KeyW, pressed: false/);
     line.stop();
     await until('release on lost heartbeat', async () =>
       (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)), 12000);
-    await until('closed peer', () => page.evaluate(() => window.peer.connectionState === 'closed'));
+    await until('closed peer', () => peer.evaluate((pc) => pc.connectionState === 'closed'));
   });
 
   it('one pasted key shows the picture and is kept nowhere', async (t) => {
