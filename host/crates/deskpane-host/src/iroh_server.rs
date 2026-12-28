@@ -223,7 +223,7 @@ impl IrohServer {
             Err(err) if target_port != 0 && port_unavailable(err.kind()) => {
                 let ep = bind_endpoint(secret.clone(), mode, &name, 0, approvals)
                     .await
-                    .map_err(|fallback| bind_failure(target_port, err, fallback))?;
+                    .map_err(|fallback| bind_failure(target_port, &err, fallback))?;
                 (ep, Some(err))
             }
             Err(err) => return Err(err.to_string()),
