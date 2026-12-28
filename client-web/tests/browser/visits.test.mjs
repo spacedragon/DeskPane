@@ -1277,14 +1277,13 @@ async function delayedTab(page) {
   assert.ok((await records(copy))[0]?.id === original.id);
   await page.bringToFront();
   const url = page.url();
-  const gate = Promise.withResolvers();
-  const started = Promise.withResolvers();
+  // Hold evaluation inside the popup. WebKit can share an in-flight
+  // script fetch with the original tab when that tab reloads.
   await copy.route('**/js/main.js', async (route) => {
     const response = await route.fetch();
-    started.resolve();
-    const now = await gate.promise;
     const body = `
-      Date.now = () => ${now};
+      const now = await new Promise((start) => { window.startCopy = start; });
+      Date.now = () => now;
       window.sockets = 0;
       window.WebSocket = class extends WebSocket {
         constructor(...args) { super(...args); window.sockets++; }
@@ -1293,10 +1292,11 @@ async function delayedTab(page) {
     await route.fulfill({ response, body });
   });
   await copy.goto(url, { waitUntil: 'commit' });
-  await started.promise;
+  await copy.waitForFunction(() => !!window.startCopy, null, { polling: 50 });
+  await page.bringToFront();
   return async (wall) => {
-    gate.resolve(wall);
     await copy.bringToFront();
+    await copy.evaluate((time) => window.startCopy(time), wall);
     return copy;
   };
 }
