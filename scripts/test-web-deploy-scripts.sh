@@ -74,27 +74,31 @@ if not cancel_c:
     raise SystemExit("FAIL [workflow-concurrency] dry-run group should allow canceling superseded dry-runs")
 print(f"[ok] workflow concurrency isolates dry-run ({group_c}) from queued main push B ({group_b}, cancel={cancel_b})")
 
-# 1b. Verify committed pre-CI initial baseline manifest (19daba9) is well-formed
-# and contains only public staged web assets (no offline-only files).
-baseline_path = ROOT / "deploy/cloudflare/initial-baseline-19daba9.SHA256SUMS"
-if not baseline_path.is_file():
-    raise SystemExit(f"FAIL [initial-baseline] missing {baseline_path}")
-baseline_lines = [line for line in baseline_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-baseline_files = []
-for line in baseline_lines:
-    parts = line.split("  ", 1)
-    if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
-        raise SystemExit(f"FAIL [initial-baseline] malformed line: {line!r}")
-    baseline_files.append(parts[1])
-for req in ("index.html", "manifest.webmanifest"):
-    if req not in baseline_files:
-        raise SystemExit(f"FAIL [initial-baseline] missing required entry: {req}")
-if not any(f.endswith(".wasm") for f in baseline_files):
-    raise SystemExit("FAIL [initial-baseline] missing .wasm entry")
-for forbidden in ("serve.py", "README.txt", "test-pattern.html", "test-pattern.js", "_headers"):
-    if forbidden in baseline_files:
-        raise SystemExit(f"FAIL [initial-baseline] contains excluded file: {forbidden}")
-print(f"[ok] committed initial baseline manifest verified ({len(baseline_files)} public files, no offline files)")
+# 1b. Verify committed baseline manifests (19daba9 & 0f0ae9b) are well-formed
+# and contain only public staged web assets (no offline-only files).
+for baseline_rel in (
+    "deploy/cloudflare/initial-baseline-19daba9.SHA256SUMS",
+    "deploy/cloudflare/release-baseline-0f0ae9b.SHA256SUMS",
+):
+    baseline_path = ROOT / baseline_rel
+    if not baseline_path.is_file():
+        raise SystemExit(f"FAIL [baseline] missing {baseline_path}")
+    baseline_lines = [line for line in baseline_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    baseline_files = []
+    for line in baseline_lines:
+        parts = line.split("  ", 1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+            raise SystemExit(f"FAIL [baseline] malformed line in {baseline_rel}: {line!r}")
+        baseline_files.append(parts[1])
+    for req in ("index.html", "manifest.webmanifest"):
+        if req not in baseline_files:
+            raise SystemExit(f"FAIL [baseline] {baseline_rel} missing required entry: {req}")
+    if not any(f.endswith(".wasm") for f in baseline_files):
+        raise SystemExit(f"FAIL [baseline] {baseline_rel} missing .wasm entry")
+    for forbidden in ("serve.py", "README.txt", "test-pattern.html", "test-pattern.js", "_headers"):
+        if forbidden in baseline_files:
+            raise SystemExit(f"FAIL [baseline] {baseline_rel} contains excluded file: {forbidden}")
+    print(f"[ok] committed baseline manifest verified: {baseline_rel} ({len(baseline_files)} public files, no offline files)")
 
 with tempfile.TemporaryDirectory(prefix="deskpane-cf-test-") as td:
     tmp = pathlib.Path(td)
@@ -174,6 +178,8 @@ with tempfile.TemporaryDirectory(prefix="deskpane-cf-test-") as td:
         "sums_cache_override": None,
         "bad_wasm_mime": False,
         "expose_serve_py": False,
+        "transient_asset_404s": 0,
+        "tamper_js_digest": False,
     }
 
     mimes = {
@@ -218,6 +224,11 @@ with tempfile.TemporaryDirectory(prefix="deskpane-cf-test-") as td:
                 self.end_headers()
                 return
             rel = "index.html" if self.path == "/" else self.path.lstrip("/")
+            if rel.startswith("assets-") and state["transient_asset_404s"] > 0:
+                state["transient_asset_404s"] -= 1
+                self.send_response(404)
+                self.end_headers()
+                return
             target = site / rel
             if not target.is_file():
                 self.send_response(404)
@@ -230,6 +241,8 @@ with tempfile.TemporaryDirectory(prefix="deskpane-cf-test-") as td:
                 # Stale root page that still has valid CSP marker and headers,
                 # while /index.html returns 200 with current bytes.
                 body = body.replace(b"assets-0123456789ab", b"assets-stale0000000")
+            elif target.suffix.lower() == ".js" and state["tamper_js_digest"]:
+                body += b"\n// tampered\n"
             mime = mimes.get(target.suffix.lower(), "text/plain")
             if target.suffix.lower() == ".wasm" and state["bad_wasm_mime"]:
                 mime = "application/octet-stream"
@@ -447,6 +460,78 @@ cat "{deployments_json_file}"
             "Active deployment versions mismatch",
             "verify catches traffic split (<100% on rollback target version)",
         )
+
+        # Positive 8: bounded propagation retry (--wait-seconds) rides out transient
+        # edge 404s right after version promotion while still enforcing expected
+        # version, 100% traffic, and full byte-for-byte checks.
+        deployments_json_file.write_text(
+            json.dumps({"deployments": [{"versions": [{"version_id": "11111111-1111-4111-8111-111111111111", "percentage": 100}]}]}),
+            encoding="utf-8",
+        )
+        state["transient_asset_404s"] = 2
+        assert_pass(
+            run(
+                [
+                    "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                    "--expected-version", "11111111-1111-4111-8111-111111111111",
+                    "--wait-seconds", "5", "--retry-interval", "0.2",
+                    "--ca-bundle", str(cert_pem),
+                ],
+                env=mock_env,
+            ),
+            "verify succeeds after transient edge propagation 404s with --wait-seconds + --expected-version",
+        )
+
+        # Counterexample 8a: persistent 404 (missing deployed file or wrong path) still fails.
+        state["transient_asset_404s"] = 9999
+        assert_fail(
+            run(
+                [
+                    "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                    "--expected-version", "11111111-1111-4111-8111-111111111111",
+                    "--wait-seconds", "0.6", "--retry-interval", "0.2",
+                    "--ca-bundle", str(cert_pem),
+                ],
+                env=mock_env,
+            ),
+            "returned HTTP 404",
+            "verify fails cleanly on persistent 404 past --wait-seconds",
+        )
+        state["transient_asset_404s"] = 0
+
+        # Counterexample 8b: persistent old/different version still fails after --wait-seconds.
+        state["site"] = staged_v2
+        assert_fail(
+            run(
+                [
+                    "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                    "--expected-version", "11111111-1111-4111-8111-111111111111",
+                    "--wait-seconds", "0.6", "--retry-interval", "0.2",
+                    "--ca-bundle", str(cert_pem),
+                ],
+                env=mock_env,
+            ),
+            "does not match independent manifest",
+            "verify fails cleanly when old/different version persists past --wait-seconds",
+        )
+        state["site"] = staged_good
+
+        # Counterexample 8c: persistent wrong file digest (tampered JS asset) still fails after --wait-seconds.
+        state["tamper_js_digest"] = True
+        assert_fail(
+            run(
+                [
+                    "scripts/verify-web-deploy.sh", base, str(staged_good / "SHA256SUMS"),
+                    "--expected-version", "11111111-1111-4111-8111-111111111111",
+                    "--wait-seconds", "0.6", "--retry-interval", "0.2",
+                    "--ca-bundle", str(cert_pem),
+                ],
+                env=mock_env,
+            ),
+            "SHA-256 mismatch",
+            "verify fails cleanly on persistent wrong file digest past --wait-seconds",
+        )
+        state["tamper_js_digest"] = False
     finally:
         server.shutdown()
         server.server_close()
