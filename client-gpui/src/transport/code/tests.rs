@@ -46,6 +46,10 @@ impl Host {
         rt.audio_stream_provider = None;
         rt.scene_source = None;
         rt.gamepad_source = None;
+        // Never the real folder for downloads.
+        let files = dir.path().canonicalize().unwrap().join("files");
+        std::fs::create_dir(&files).unwrap();
+        rt.file_transfer_root = Some(files);
         let rt = Arc::new(rt);
         let tls = deskpane_host::server::start_tls_server("127.0.0.1:0", &identity, rt.clone());
         let tls = tls.await.unwrap();
@@ -58,6 +62,17 @@ impl Host {
 
     pub(crate) async fn code(&self, purpose: Purpose) -> String {
         self.rt.create_code(purpose, false).await.unwrap().to_string()
+    }
+
+    pub(crate) fn quic(&self) -> SocketAddr {
+        self.quic.as_ref().unwrap().bound_sockets()[0]
+    }
+
+    /// This Host, reached through another local address.
+    pub(crate) fn behind(&self, addr: SocketAddr) -> String {
+        let id = self.quic.as_ref().unwrap().status().endpoint_id.parse().unwrap();
+        let addr = EndpointAddr::new(id).with_ip_addr(addr);
+        format!("{PREFIX}{}", EndpointTicket::new(addr))
     }
 
     async fn paired(&self) -> Vec<(String, String)> {
@@ -576,6 +591,121 @@ async fn only_a_click_takes_over_from_a_visitor() {
     host.free().await;
     assert_eq!(guest.open(&visit.record, automatic()).await, Seen::Refused(Refusal::TakenOver));
     assert_eq!(guest.open(&visit.record, Opening::default()).await, connected);
+}
+
+/// Terminals and file transfers have their own connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_disturbs_no_terminal_and_no_transfer() {
+    use crate::transport::{
+        file_transfer::{
+            FileTransferClientEvent as File, FileTransferCommand, FileTransferConnection,
+        },
+        terminal::{TerminalClientEvent as Term, TerminalConnection},
+    };
+    use deskpane_protocol::{ConflictPolicy, ErrorCode};
+
+    let (host, app) = (Host::start("Office").await, App::new());
+    let received = host.rt.file_transfer_root.clone().unwrap();
+    let code = host.code(Purpose::LongTerm).await;
+    let paired = app.enter(host.way(), &code).await.unwrap().record;
+    let transport: Arc<dyn HostTransport> = Arc::new(app.codes.device.clone());
+    let names = || ("legacy".to_owned(), "Client".to_owned());
+
+    // A runner without an interactive console offers no terminal at all.
+    let ((id, name), device) = (names(), transport.clone());
+    let (terminal, output) = TerminalConnection::new(paired.clone(), id, name, device);
+    terminal.connect((80, 24), None);
+    let opened = timeout(Duration::from_secs(20), async {
+        loop {
+            match output.recv().await.unwrap().event {
+                Term::Ready(_) => return true,
+                Term::Disconnected { code: Some(ErrorCode::TerminalUnavailable), .. }
+                    if cfg!(windows) => return false,
+                Term::Disconnected { reason, .. } => panic!("{reason}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let echo = async |word: &str| {
+        if !opened {
+            return;
+        }
+        // The shell puts the word together, so the typed line does not match.
+        let (a, b) = word.split_at(3);
+        let line = if cfg!(windows) { format!("echo {a}^{b}\r") } else { format!("echo {a}''{b}\r") };
+        let line = if cfg!(windows) { format!("cmd /c \"{}\"\r", line.trim_end()) } else { line };
+        terminal.send_input(line.as_bytes()).unwrap();
+        let mut text = String::new();
+        timeout(Duration::from_secs(20), async {
+            while !text.contains(word) {
+                match output.recv().await.unwrap().event {
+                    Term::Output { bytes, .. } => text += &String::from_utf8_lossy(&bytes),
+                    Term::Disconnected { reason, .. } => panic!("{reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {word} in {text}"));
+    };
+    echo("before").await;
+
+    let (id, name) = names();
+    let (files, events) =
+        FileTransferConnection::new(paired.clone(), id, name, transport, Default::default());
+    files.connect(None);
+    let next = async || {
+        timeout(Duration::from_secs(60), events.recv()).await.unwrap().unwrap().event
+    };
+    let folder = loop {
+        match next().await {
+            File::Ready(_) => {
+                files.send(FileTransferCommand::ListDir { request_id: "list".into(), path: None });
+            }
+            File::DirListing(list) => break list.path,
+            File::Disconnected { reason, .. } => panic!("{reason}"),
+            _ => {}
+        }
+    };
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("large.bin");
+    let data: Vec<u8> = (0..96 * 1024 * 1024u32).map(|i| (i / 7) as u8).collect();
+    std::fs::write(&source, &data).unwrap();
+
+    let guest = enter(host.way(), &host.code(Purpose::Temporary).await).await.unwrap();
+    let visitor = Desk::new(guest.visit.unwrap());
+    let connected = Seen::Connected("Office".into());
+    assert_eq!(visitor.open(&guest.record, Opening::default()).await, connected);
+    files.send(FileTransferCommand::Upload {
+        transfer_id: "upload".into(),
+        local_sources: vec![source],
+        remote_dest_dir: folder,
+        conflict_policy: ConflictPolicy::Ask,
+        resume_token: None,
+    });
+    while !matches!(next().await, File::TransferProgress { bytes_transferred, .. } if bytes_transferred > 0) {}
+    let desk = Desk::new(app.codes.device.clone());
+    let take = Opening { take_over: true, ..Default::default() };
+    assert_eq!(desk.open(&paired, take).await, connected);
+    assert_eq!(visitor.next().await, Seen::Refused(Refusal::TakenOver));
+    let mut running = false;
+    loop {
+        match next().await {
+            File::TransferProgress { .. } => running = true,
+            File::TransferCompleted { success, error_message, .. } => {
+                assert!(success, "{error_message:?}");
+                break;
+            }
+            File::Disconnected { reason, .. } => panic!("{reason}"),
+            _ => {}
+        }
+    }
+    assert!(running, "the transfer was over before the takeover");
+    assert!(std::fs::read(received.join("large.bin")).unwrap() == data);
+    echo("after_it").await;
+    terminal.close();
 }
 
 #[tokio::test(flavor = "multi_thread")]

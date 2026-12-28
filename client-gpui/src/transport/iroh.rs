@@ -27,6 +27,8 @@ pub struct IrohTransport {
     /// The endpoint of a visit stays open between its connections, so the Host
     /// is still reachable at once where the code was exchanged.
     kept: Option<Arc<SharedEndpoint>>,
+    #[cfg(test)]
+    v6: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -65,7 +67,25 @@ impl IrohTransport {
     }
 
     fn with_key(key: Key) -> Self {
-        Self { key, shared: Default::default(), directory: None, kept: None }
+        Self {
+            key,
+            shared: Default::default(),
+            directory: None,
+            kept: None,
+            #[cfg(test)]
+            v6: Default::default(),
+        }
+    }
+
+    /// From now on this device and its clones have only an IPv6 loopback
+    /// address. A test Host has only an IPv4 one, so every path between them
+    /// leads through the test.
+    #[cfg(test)]
+    pub(crate) fn only_v6(mut self) -> Self {
+        self.kept = None;
+        self.shared.blocking_lock().clear();
+        self.v6.store(true, std::sync::atomic::Ordering::SeqCst);
+        self
     }
 
     pub(super) fn keeping(mut self, endpoint: Arc<SharedEndpoint>) -> Self {
@@ -230,6 +250,13 @@ impl IrohTransport {
                 false,
             ),
             None => (builder, discover),
+        };
+        #[cfg(test)]
+        let builder = if self.v6.load(std::sync::atomic::Ordering::SeqCst) {
+            let ip = std::net::Ipv6Addr::LOCALHOST;
+            builder.clear_ip_transports().bind_addr((ip, 0)).unwrap()
+        } else {
+            builder
         };
         let endpoint = builder
             .bind()

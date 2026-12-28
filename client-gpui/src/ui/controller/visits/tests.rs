@@ -336,3 +336,164 @@ fn a_visitor_sees_who_took_over_and_how_long_it_can_return() {
     app.connected();
     app.act(|ctrl, _| assert!(ctrl.session_panel().is_none()));
 }
+
+/// Carries the datagrams between one client and the Host until it is cut.
+struct Cable {
+    near: std::net::SocketAddr,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Cable {
+    fn new(host: std::net::SocketAddr) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cut = Arc::new(AtomicBool::new(false));
+        let broken = cut.clone();
+        let near = shared_runtime().block_on(async move {
+            let near = Arc::new(tokio::net::UdpSocket::bind("[::1]:0").await.unwrap());
+            let addr = near.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut far = HashMap::new();
+                let mut data = [0; 2048];
+                loop {
+                    // Windows reports an unreachable client here.
+                    let Ok((size, client)) = near.recv_from(&mut data).await else { continue };
+                    if !far.contains_key(&client) {
+                        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                        socket.connect(host).await.unwrap();
+                        let socket = Arc::new(socket);
+                        far.insert(client, socket.clone());
+                        let (near, broken) = (near.clone(), broken.clone());
+                        tokio::spawn(async move {
+                            let mut data = [0; 2048];
+                            loop {
+                                let Ok(size) = socket.recv(&mut data).await else { continue };
+                                if !broken.load(Ordering::SeqCst) {
+                                    let _ = near.send_to(&data[..size], client).await;
+                                }
+                            }
+                        });
+                    }
+                    if !broken.load(Ordering::SeqCst) {
+                        let _ = far[&client].send(&data[..size]).await;
+                    }
+                }
+            });
+            addr
+        });
+        Self { near, cut }
+    }
+
+    fn set(&self, cut: bool) {
+        self.cut.store(cut, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl App {
+    /// Lets the controller run while the network is away.
+    fn wait(&mut self, time: Duration) {
+        let start = Instant::now();
+        self.until("the time", |_| start.elapsed() >= time);
+    }
+}
+
+/// A paired app loses the network for this long and wants to return by itself.
+fn lose_network(seconds: u64) {
+    let (host, mut app) = (host("Office"), App::new());
+    app.enter(host.way(), &code(&host, Purpose::LongTerm));
+    app.connected();
+    app.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
+    let cable = Cable::new(host.quic());
+    let address = host.behind(cable.near);
+    let id = app.act(|ctrl, cx| {
+        let _ = ctrl.codes.device.clone().only_v6();
+        ctrl.store_data.hosts[0].address = address;
+        ctrl.edit_profile(Surface::Settings, |p| p.auto_reconnect = true);
+        ctrl.open_or_focus_session_window(ControlState::Controlling, cx);
+        ctrl.store_data.hosts[0].host_id.clone()
+    });
+    app.connected();
+    let (guest, record) = visitor(&host);
+    let rt = shared_runtime();
+    let noticed = seconds > 6;
+
+    for clicking in [false, true] {
+        cable.set(true);
+        if clicking {
+            // The Host needs 6 seconds without a message to notice it.
+            let before = Duration::from_millis(if noticed { 7500 } else { 1000 });
+            app.wait(before);
+            let seen = rt.block_on(guest.open(&record, Opening::default()));
+            let expected = if noticed {
+                Seen::Connected("Office".into())
+            } else {
+                Seen::Refused(Refusal::InUse)
+            };
+            assert_eq!(seen, expected);
+            app.wait(Duration::from_secs(seconds) - before);
+        } else {
+            app.wait(Duration::from_secs(seconds));
+        }
+        if seconds > 12 {
+            app.act(|ctrl, _| assert!(!ctrl.host_link().is_connected()));
+        }
+        cable.set(false);
+        if clicking && noticed {
+            app.until("the question", |ctrl| {
+                matches!(ctrl.session_panel(), Some(Panel::TakeOver { .. }))
+            });
+            // It stays with the visitor until somebody clicks.
+            app.wait(Duration::from_secs(5));
+            app.act(|ctrl, cx| {
+                assert!(matches!(ctrl.session_panel(), Some(Panel::TakeOver { .. })));
+                assert!(!ctrl.took_over);
+                ctrl.take_over(cx);
+            });
+        }
+        // An old connection can seem alive for a moment, so it has to last.
+        let mut since = None;
+        app.until("the desktop for 3 seconds", |ctrl| {
+            let there = ctrl.is_host_connected_for(&id)
+                && rt.block_on(async { host.rt.active_session_client_id.lock().await.is_some() });
+            since = there.then(|| since.unwrap_or_else(Instant::now));
+            since.is_some_and(|since| since.elapsed() >= Duration::from_secs(3))
+        });
+        app.act(|ctrl, _| assert_eq!(ctrl.took_over, clicking && noticed));
+    }
+}
+
+#[test]
+fn a_paired_app_returns_after_3_seconds_without_network() {
+    lose_network(3);
+}
+
+#[test]
+fn a_paired_app_returns_after_8_seconds_without_network() {
+    lose_network(8);
+}
+
+#[test]
+fn a_paired_app_returns_after_20_seconds_without_network() {
+    lose_network(20);
+}
+
+#[test]
+fn a_visitor_returns_after_a_short_loss_of_the_network() {
+    let (host, mut app) = (host("Guest room"), App::new());
+    let cable = Cable::new(host.quic());
+    let code = code(&host, Purpose::Temporary);
+    let granted = crate::transport::code::tests::enter(host.way(), &code);
+    let granted = shared_runtime().block_on(granted).unwrap();
+    app.act(|ctrl, cx| {
+        let record = PairedHostRecord { address: host.behind(cable.near), ..granted.record };
+        let id = record.host_id.clone();
+        ctrl.add_visit(record, Arc::new(granted.visit.unwrap().only_v6()));
+        ctrl.reconnect_visit(&id, cx);
+    });
+    app.connected();
+    cable.set(true);
+    app.until("the end", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
+    let panel = app.panel();
+    assert!(matches!(&panel, Panel::Visit { over: false, problem: None, .. }), "{panel:?}");
+    cable.set(false);
+    app.connected();
+}
