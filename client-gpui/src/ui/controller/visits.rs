@@ -17,7 +17,7 @@ use crate::{
         client::Refusal,
         code::{Failure, Granted, Plan, Request, Unconfirmed},
     },
-    model::pending::Pending,
+    model::pending::{Pending, PendingStore, supersede},
 };
 
 /// How long the Host lets a visitor return.
@@ -104,21 +104,48 @@ fn clock(left: Duration) -> String {
 pub(super) struct Unfinished {
     /// Temporary attempts exist only here.
     memory: Vec<(SystemTime, Unconfirmed)>,
-    /// What was last read from the disk.
+    /// What was last read from the disk, newest first.
     saved: Vec<Pending>,
+    /// Long-term attempts that ended here. What is read from the disk may be
+    /// from before that.
+    over: HashSet<Attempt>,
+    /// Counts what was read. An older one can arrive last.
+    revision: u64,
     list: Vec<Unconfirmed>,
 }
 
 impl Unfinished {
     fn drop_attempt(&mut self, attempt: &Attempt) {
         self.memory.retain(|(_, lost)| lost.attempt != *attempt);
-        self.saved.retain(|entry| entry.attempt != *attempt);
+        self.over.insert(*attempt);
+    }
+
+    fn next_revision(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    /// Takes what was read from the disk, unless something newer is known.
+    fn read(&mut self, revision: u64, saved: Vec<Pending>) {
+        if revision == self.revision {
+            self.saved = saved;
+            self.refresh();
+        }
+    }
+
+    /// Hides what is over at once. The disk follows.
+    fn paired(&mut self, host: deskpane_iroh::EndpointId, attempt: Option<&Attempt>) {
+        supersede(&mut self.saved, host, attempt);
+        self.over.extend(attempt);
+        self.over.extend(self.saved.iter().filter(|e| e.superseded).map(|e| e.attempt));
+        self.refresh();
     }
 
     fn refresh(&mut self) {
         self.memory.retain(|(at, _)| at.elapsed().is_ok_and(|age| age < RESULT));
         let mut all = self.memory.clone();
-        all.extend(self.saved.iter().filter(|entry| !entry.superseded).map(|entry| {
+        let offered = |e: &&Pending| !e.superseded && !self.over.contains(&e.attempt);
+        all.extend(self.saved.iter().filter(offered).map(|entry| {
             (UNIX_EPOCH + Duration::from_secs(entry.at_unix), Unconfirmed::from(entry.clone()))
         }));
         all.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
@@ -166,10 +193,11 @@ impl AppController {
     /// Reads the file, and changes it first, without holding up the window.
     fn update_pending(
         &mut self,
-        change: impl FnOnce(&crate::model::pending::PendingStore) + Send + 'static,
+        change: impl FnOnce(&PendingStore) + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let store = self.codes.pending.clone();
+        let revision = self.unfinished.next_revision();
         let read = cx.background_spawn(async move {
             change(&store);
             store.list()
@@ -177,8 +205,7 @@ impl AppController {
         cx.spawn(async move |this, cx| {
             let saved = read.await;
             let _ = this.update(cx, |ctrl, cx| {
-                ctrl.unfinished.saved = saved;
-                ctrl.unfinished.refresh();
+                ctrl.unfinished.read(revision, saved);
                 cx.notify();
             });
         })
@@ -194,6 +221,7 @@ impl AppController {
     ) {
         let key = host_id.strip_prefix(deskpane_iroh::PREFIX).and_then(|key| key.parse().ok());
         let Some(key) = key else { return };
+        self.unfinished.paired(key, attempt.as_ref());
         self.update_pending(
             move |store| {
                 if let Err(err) = store.paired(key, attempt.as_ref()) {
@@ -216,7 +244,8 @@ impl AppController {
         }
         self.pairing_in_progress = false;
         if let Some(saved) = saved {
-            self.unfinished.saved = saved;
+            let revision = self.unfinished.next_revision();
+            self.unfinished.read(revision, saved);
         }
         if let Some(attempt) = self.retried.take()
             && matches!(result, Ok(_) | Err(Failure::RetryUnknown))

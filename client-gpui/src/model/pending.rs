@@ -39,6 +39,20 @@ struct Saved {
     superseded: bool,
 }
 
+/// A long-term pairing with `host` was saved, by this attempt or without a
+/// code. It and earlier ones, which come later in the list, are not offered.
+pub fn supersede(list: &mut [Pending], host: deskpane_iroh::EndpointId, attempt: Option<&Attempt>) -> bool {
+    let own = list.iter().position(|entry| Some(&entry.attempt) == attempt);
+    let mut changed = false;
+    for entry in list.iter_mut().skip(own.unwrap_or(0)) {
+        if !entry.superseded && entry.host() == Some(host) {
+            entry.superseded = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub struct PendingStore {
     path: PathBuf,
     turn: Mutex<()>,
@@ -126,25 +140,15 @@ impl PendingStore {
         Ok(())
     }
 
-    /// A long-term pairing with `host` was saved, by this attempt or without a
-    /// code. It deletes only its own entry. Earlier ones of the same Host could
-    /// only return an older token, so they are kept but no longer offered.
+    /// See `supersede`. It deletes only the entry of this attempt. Earlier ones
+    /// of the same Host could only return an older token, so they are kept.
     pub fn paired(&self, host: deskpane_iroh::EndpointId, attempt: Option<&Attempt>) -> io::Result<()> {
         let _turn = self.turn.lock();
         let (mut list, mut changed) = self.read()?;
-        let own = list.iter().position(|entry| Some(&entry.attempt) == attempt);
-        if let Some(own) = own {
-            list.remove(own);
-            changed = true;
-        }
-        // The newest is the first.
-        for entry in list.iter_mut().skip(own.unwrap_or(0)) {
-            if !entry.superseded && entry.host() == Some(host) {
-                entry.superseded = true;
-                changed = true;
-            }
-        }
-        if changed { self.write(&list) } else { Ok(()) }
+        changed |= supersede(&mut list, host, attempt);
+        let before = list.len();
+        list.retain(|entry| Some(&entry.attempt) != attempt);
+        if changed || list.len() != before { self.write(&list) } else { Ok(()) }
     }
 
     /// An unreadable file is an error, or the next entry would replace others.
