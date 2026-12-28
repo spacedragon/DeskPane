@@ -184,6 +184,43 @@ fn token(msg: Message) -> String {
     token.0.clone()
 }
 #[tokio::test]
+async fn cancel_legacy_window_preserves_guest_reconnect() {
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let visit = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+    let (conn, result) = f.desktop(&ep, &visit, false, false).await;
+    assert!(matches!(result, MessageBody::Welcome(_)));
+    conn.close(0u32.into(), b"");
+    timeout(Duration::from_secs(5), async {
+        while f.rt.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let legacy =
+        f.rt.start_pairing_window(None, crate::pairing::CODE_TTL)
+            .await;
+    assert_eq!(legacy.len(), 6);
+    assert_eq!(
+        f.rt.revoke_code().await,
+        deskpane_host_core::Revocation::Done
+    );
+    assert!(f
+        .rt
+        .pairing_codes
+        .lock()
+        .unwrap()
+        .redeem(&legacy, false)
+        .is_err());
+    assert!(matches!(
+        f.desktop(&ep, &visit, false, false).await.1,
+        MessageBody::Welcome(_)
+    ));
+}
+
+#[tokio::test]
 async fn pause_forgets_guest_before_same_endpoint_returns() {
     for legacy in [false, true] {
         let f = Fixture::new().await;

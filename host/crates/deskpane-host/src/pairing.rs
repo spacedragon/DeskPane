@@ -88,7 +88,11 @@ impl PairingCodes {
                 }
             },
         };
+        // Cancellation targets the new window. Keep established visits
+        // and in-flight durable claims independent of its lifetime.
         self.host.replace_unused();
+        self.current = None;
+        self.long_term = false;
         self.last = Some(window.code.clone());
         self.active = Some(window);
         self.last.clone()
