@@ -975,19 +975,23 @@ test('paired browser refreshes a stale relay through the local directory once pe
     const url = (name) => new URL(name, document.querySelector('script[src$="main.js"]').src);
     const { Pairings } = await import(url('./pairings.js'));
     const { RelayTransport } = await import(url('./transport.js'));
-    const { open } = RelayTransport.prototype;
     const pairs = new Pairings(() => {});
     await pairs.restore();
     await pairs.update(pairs.confirmed[0], { relay: 'https://127.0.0.1:1/' });
     let first = true;
-    RelayTransport.prototype.open = async function (options) {
+    RelayTransport.prototype.open = async function () {
       if (first) {
         first = false;
         throw { kind: 'client', code: 'host_unreachable' };
       }
-      return open.call(this, options);
+      throw { kind: 'host', code: 'session_busy', holder: 'guest' };
     };
   });
+  await page.click(savedConnect);
+  await page.locator('#host-confirm').filter({ hasText: /Take over/ }).waitFor();
+  const [busy] = await vault(page);
+  assert.ok(busy.relay !== original.relay && busy.candidate.relay === original.relay);
+  await page.reload();
   await page.click(savedConnect);
   await live(page);
   await until('new relay saved', async () => (await vault(page))[0].relay === original.relay);
@@ -1004,6 +1008,8 @@ test('paired browser refreshes a stale relay through the local directory once pe
   assert.equal(await reserve(), false);
   await page.clock.setFixedTime(new Date(lookupAfter));
   assert.equal((await Promise.all([reserve(), reserve()])).filter(Boolean).length, 1);
+  await page.clock.setFixedTime(new Date(lookupAfter - 86400_000));
+  assert.equal(await reserve(), true);
 });
 
 test('paired browser preserves a working pairing through a failed confirmation write', async (t) => {
@@ -1037,6 +1043,7 @@ test('paired browser preserves a working pairing through a failed confirmation w
   await live(page);
   const after = await vault(page);
   assert.ok(after.length === 1 && !after[0].pending && after[0].id === pending.id);
+  await until('replaced browser retired', async () => (await savedBrowsers(host)).length === 1);
 });
 
 test('paired browser can use two Hosts in different tabs with separate identities', async (t) => {

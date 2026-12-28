@@ -1,6 +1,6 @@
 import { known, t } from './i18n.js';
 import { Pairings } from './pairings.js';
-import { PairedTransport } from './paired-transport.js';
+import { PairedTransport, unpairHost } from './paired-transport.js';
 import { RelayTransport } from './transport.js';
 
 const $ = (id) => document.getElementById(id);
@@ -195,18 +195,20 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
 
   async function unpair(entry) {
     busy('unpairing');
+    let saved = find(entry) ?? entry;
+    let cleared = false;
     try {
-      await pairs.restore();
-      const saved = find(entry);
-      if (!saved) { notice = 'pair_missing'; return; }
-      let removed = false;
-      try {
-        await client(saved).unpair();
-        removed = true;
-      } catch { /* Only an acknowledgment proves the Host removed it. */ }
-      await pairs.remove(saved);
-      notice = removed ? 'unpaired' : 'unpair_offline';
-    } catch { notice = 'unpair_storage'; }
+      // Commit removal before starting any network work, including a retry
+      // on another relay. Keep the in-memory copy if storage is unavailable.
+      saved = await pairs.remove(saved);
+      if (!saved) { notice = 'pair_missing'; busy(false); return; }
+      cleared = true;
+      render();
+    } catch { /* Still request revocation using the last readable entry. */ }
+    try {
+      await unpairHost(saved, client);
+      notice = cleared ? 'unpaired' : 'unpair_storage';
+    } catch { notice = cleared ? 'unpair_offline' : 'unpair_storage'; }
     finally { busy(false); }
   }
 
