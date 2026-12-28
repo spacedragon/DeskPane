@@ -380,7 +380,7 @@ impl HostRuntime {
         }).await??;
         self.publish(latest, Some(&withdrawal)).await;
         if let Withdrawal::Pairing(c) = withdrawal.as_ref() {
-            self.pairing_codes.lock().unwrap().removing.retain(|(_, id)| id != &c.client_id);
+            self.codes().removing.retain(|(_, id)| id != &c.client_id);
         }
         Ok(())
     }
@@ -483,11 +483,11 @@ impl HostRuntime {
         struct Writing<'a>(&'a HostRuntime);
         impl Drop for Writing<'_> {
             fn drop(&mut self) {
-                self.0.pairing_codes.lock().unwrap().writing = None;
+                self.0.codes().writing = None;
             }
         }
         {
-            let mut codes = self.pairing_codes.lock().unwrap();
+            let mut codes = self.codes();
             if codes.host.check_pairing(key).is_err() || codes.removing.iter().any(|(_,id)| id==&client.client_id) {
                 return Ok(PairOutcome::Failed);
             }
@@ -563,7 +563,7 @@ impl HostRuntime {
         }
         let accepted = {
             use deskpane_host_core::Outcome;
-            let mut codes = self.pairing_codes.lock().unwrap();
+            let mut codes = self.codes();
             if let Some((guard, token)) = pending.take() {
                 let code = codes.host.pending_code();
                 match codes.host.saved(crate::directory::now(), guard, Some(token)) {
@@ -670,8 +670,8 @@ impl HostRuntime {
         ));
         {
             use crate::short_id::key;
-            let mut codes = self.pairing_codes.lock().unwrap();
-            next.paired_clients.retain(|c| !codes.removing.iter().any(|(_,id)|id==&c.client_id));
+            let mut codes = self.codes();
+            next.paired_clients.retain(|c| !codes.checking.contains(&key(&c.client_id)) && !codes.removing.iter().any(|(_,id)|id==&c.client_id));
             if current.control_enabled != next.control_enabled {
                 let stop = if self.service_gate.is_none() && !next.control_enabled {
                     codes.host.pause_input()
@@ -701,7 +701,7 @@ impl HostRuntime {
             }
         }
         if current.control_enabled && !next.control_enabled {
-            self.pairing_codes.lock().unwrap().active = None;
+            self.codes().active = None;
             self.temporary.lock().unwrap().withdraw();
             next.temporary.clear();
             self.revoke_text_control();

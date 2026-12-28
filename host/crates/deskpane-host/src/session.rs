@@ -884,9 +884,7 @@ impl HostRuntime {
     }
 
     fn code_active(&self) -> bool {
-        self.pairing_codes
-            .lock()
-            .unwrap()
+        self.codes()
             .active
             .as_ref()
             .is_some_and(|w| w.remaining_secs() > 0)
@@ -898,9 +896,7 @@ impl HostRuntime {
         if !state.control_enabled {
             return String::new();
         }
-        self.pairing_codes
-            .lock()
-            .unwrap()
+        self.codes()
             .open(code, ttl)
             .unwrap_or_default()
     }
@@ -1449,7 +1445,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 biased;
                 _ = stop.changed(), if !independent_session => {
                     if let Some(c) = transport {
-                        let taken = runtime.pairing_codes.lock().unwrap().host
+                        let taken = runtime.codes().host
                             .guest(*c.remote_id().as_bytes()).is_some_and(|g| g.taken_over());
                         if taken { c.close(0u32.into(), b"taken_over"); }
                     }
@@ -1658,7 +1654,7 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let retry = || runtime.retry_nearby(&client_id);
     let reason = match &method {
-        Pairing::Code(code) => runtime.pairing_codes.lock().unwrap().redeem(code, full).err(),
+        Pairing::Code(code) => runtime.codes().redeem(code, full).err(),
         Pairing::Nearby(reason, _) => {
             if !valid() {
                 if reason.is_none() {
@@ -1996,8 +1992,9 @@ async fn handle_control_session<S>(
             c.client_id == hello.client_id && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes()));
         let refreshed = if visitor { Ok(()) } else { runtime.refresh_state().await };
         let mut st = runtime.state.lock().await;
+        let checking = runtime.codes().checking.contains(&crate::short_id::key(&hello.client_id));
         let client_flags =
-            paired(&mut st, &hello).and_then(|c| {
+            paired(&mut st, &hello).filter(|_| !checking).and_then(|c| {
                 let browser = visitor || c.kind == deskpane_protocol::code::Kind::Browser;
                 (!browser || matches!(hello.session, None | Some(deskpane_protocol::SessionRequest::Desktop)))
                     .then_some((c.clipboard_enabled, c.file_transfer_enabled, browser))
@@ -2184,7 +2181,7 @@ async fn handle_control_session<S>(
         fn drop(&mut self) {
             let lease = self.lease;
             if let Some(id) = lease {
-                self.runtime.pairing_codes.lock().unwrap().host.disconnected(crate::directory::now(), id);
+                self.runtime.codes().host.disconnected(crate::directory::now(), id);
             }
             if let Some(video) = self.active_video.take() {
                 video.stop();
@@ -2215,11 +2212,11 @@ async fn handle_control_session<S>(
                 }
                 #[cfg(test)]
                 {
-                    let cleanup = rt.pairing_codes.lock().unwrap().cleanup.take();
+                    let cleanup = rt.codes().cleanup.take();
                     if let Some(wait) = cleanup { let _ = wait.await; }
                 }
                 let mut active = rt.active_session_client_id.lock().await;
-                let mut codes = rt.pairing_codes.lock().unwrap();
+                let mut codes = rt.codes();
                 if codes.live.as_ref().map(|(id,..)| *id) != lease {return}
                 *rt.desktop_session.lock().unwrap() = None;
                 *active = None;
@@ -3339,7 +3336,7 @@ async fn handle_control_session<S>(
                                 let next = report.state.zip(permit).map(|(state, permit)| {
                                     crate::gamepad::Snapshot { state, received: last_activity, permit }
                                 });
-                                let codes = runtime.pairing_codes.lock().unwrap();
+                                let codes = runtime.codes();
                                 if lease.is_some_and(|id| !codes.host.accepts_input(id)) {continue}
                                 runtime.gamepad.lock().unwrap().update(claim, next);
                             }
@@ -3386,7 +3383,7 @@ async fn handle_control_session<S>(
                                                 slot_guard.release_input();
                                                 continue;
                                             };
-                                        let codes = runtime.pairing_codes.lock().unwrap();
+                                        let codes = runtime.codes();
                                         if lease.is_some_and(|id| !codes.host.accepts_input(id)) {continue}
                                         if host_scene { detector.input(&ev.event); }
                                         slot_guard.held.apply_event(

@@ -95,7 +95,7 @@ pub(crate) struct Directory {
 impl Drop for Directory {
     fn drop(&mut self) {
         self.task.abort();
-        self.runtime.pairing_codes.lock().unwrap().number = None;
+        self.runtime.codes().number = None;
     }
 }
 impl Directory {
@@ -152,7 +152,7 @@ impl Directory {
                     let _ = save(&path, &reporter).await;
                 }
                 let (active, created) = {
-                    let mut codes = rt.pairing_codes.lock().unwrap();
+                    let mut codes = rt.codes();
                     codes.host.tick(now());
                     codes.number = (!reporter.stale()).then(|| reporter.number()).flatten();
                     (
@@ -172,7 +172,7 @@ impl Directory {
                     continue;
                 };
                 if reporter.stale() {
-                    rt.pairing_codes.lock().unwrap().number = None;
+                    rt.codes().number = None;
                 }
                 let reply = if save(&path, &reporter).await {
                     put(&client, &url, std::mem::take(&mut report.body))
@@ -190,7 +190,7 @@ impl Directory {
                     reenabled = false;
                 }
                 let number = (!reporter.stale()).then(|| reporter.number()).flatten();
-                rt.pairing_codes.lock().unwrap().number = number;
+                rt.codes().number = number;
                 finish_change(&mut pending, update);
             }
         });

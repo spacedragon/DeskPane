@@ -286,7 +286,7 @@ impl LocalHost {
                 }
             }
             Request::CancelCode {} => {
-                rt.pairing_codes.lock().unwrap().active = None;
+                rt.codes().active = None;
             }
             Request::OfferSession {} if *gate.borrow() => {
                 let unreachable = || io::Error::other(deskpane_i18n::session_needs_relay());
@@ -374,7 +374,7 @@ impl LocalHost {
             let visitor = st.temporary.first().map(|c| label(&crate::short_id::display_name(c)));
             (label(&st.host_name), controller, devices, visitor)
         };
-        let pairing = rt.pairing_codes.lock().unwrap();
+        let pairing = rt.codes();
         let win = pairing
             .active
             .as_ref()

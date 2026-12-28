@@ -217,7 +217,7 @@ impl IrohServer {
             Err(err) => return Err(err.to_string()),
         };
         let bound_sockets = endpoint.bound_sockets();
-        runtime.pairing_codes.lock().unwrap().endpoint = bound_sockets.iter().find(|a| a.is_ipv4()).or(bound_sockets.first()).map(|a| (endpoint.id(), a.port()));
+        runtime.codes().endpoint = bound_sockets.iter().find(|a| a.is_ipv4()).or(bound_sockets.first()).map(|a| (endpoint.id(), a.port()));
         tracing::info!(
             requested_port = target_port,
             ?bound_sockets,
@@ -347,7 +347,7 @@ impl Drop for IrohServer {
     fn drop(&mut self) {
         self.listener.abort();
         self.maintenance.abort();
-        self.runtime.pairing_codes.lock().unwrap().endpoint = None;
+        self.runtime.codes().endpoint = None;
     }
 }
 

@@ -97,7 +97,7 @@ impl HostRuntime {
         // preferences with an already paired client.
         let key = crate::short_id::key(client_id);
         let reserved = {
-            let codes = self.pairing_codes.lock().unwrap();
+            let codes = self.codes();
             codes.guests.contains(&key) || codes.writing == Some(key)
         };
         if reserved || state.paired_clients.iter().any(|c| c.client_id == client_id) {
@@ -130,7 +130,7 @@ impl HostRuntime {
         let token = generate_auth_token();
         let answer = response(&token);
         let mut next = state.clone();
-        next.temporary.retain(|c| self.pairing_codes.lock().unwrap().guests.contains(&crate::short_id::key(&c.client_id)));
+        next.temporary.retain(|c| self.codes().guests.contains(&crate::short_id::key(&c.client_id)));
         next.temporary.push(PairedClient {
             kind: deskpane_protocol::code::Kind::Browser,
             client_id: client_id.into(),

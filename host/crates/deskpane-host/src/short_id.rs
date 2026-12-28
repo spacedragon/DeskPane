@@ -104,13 +104,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     rt: Arc<HostRuntime>,
     conn: &deskpane_iroh::Connection,
 ) -> Result<Message, Reason> {
-    let host = rt
-        .pairing_codes
-        .lock()
-        .unwrap()
-        .endpoint
-        .ok_or(Reason::Refused)?
-        .0;
+    let host = rt.codes().endpoint.ok_or(Reason::Refused)?.0;
     let peer = conn.remote_id();
     let mut exporter = Bytes([0; 32]);
     conn.export_keying_material(&mut exporter.0, deskpane_code::EXPORTER_LABEL, b"")
@@ -121,7 +115,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         let outside = deskpane_iroh::approval::verified(conn).is_none_or(|a| !a.is_ipv4());
         let start = Start::from_request(&request, outside).map_err(reason)?;
         let result = {
-            let mut codes = rt.pairing_codes.lock().unwrap();
+            let mut codes = rt.codes();
             let number = codes.number;
             if codes.host.waiting_for_save(&start) {
                 Err(Error::WaitForSave)
@@ -150,7 +144,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         let next = {
             let mut state = rt.state.lock().await;
             let room = !rt.slots_reserved(&state, "");
-            let mut codes = rt.pairing_codes.lock().unwrap();
+            let mut codes = rt.codes();
             if !state.control_enabled
                 || codes
                     .removing
@@ -218,12 +212,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                     let mut pending = Some((guard, saved));
                     let result = host.pair_inner(client, None, grant, &mut pending).await;
                     if let Some((guard, _)) = pending {
-                        let _ = host
-                            .pairing_codes
-                            .lock()
-                            .unwrap()
-                            .host
-                            .saved(now(), guard, None);
+                        let _ = host.codes().host.saved(now(), guard, None);
                     }
                     matches!(result, Ok(crate::policy::PairOutcome::Saved))
                 })
@@ -313,7 +302,7 @@ pub async fn initial<S: AsyncRead + AsyncWrite + Unpin>(
             if !state.control_enabled {
                 return Ok(None);
             }
-            let mut codes = rt.pairing_codes.lock().unwrap();
+            let mut codes = rt.codes();
             let at = std::time::Instant::now();
             codes.locates.retain(|_, times| {
                 times.retain(|t| at.duration_since(*t) < Duration::from_secs(60));
@@ -357,7 +346,7 @@ struct Reservation<'a>(&'a HostRuntime, Option<Id>);
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.1 {
-            let mut codes = self.0.pairing_codes.lock().unwrap();
+            let mut codes = self.0.codes();
             codes.host.closed(now(), id);
             if codes.reservation == Some(id) {
                 codes.reservation = None
@@ -394,8 +383,10 @@ pub async fn acquire(
                 .temporary
                 .iter()
                 .any(|c| c.client_id == hello.client_id);
-            let mut codes = rt.pairing_codes.lock().unwrap();
-            if codes.removing.iter().any(|(_, id)| id == &hello.client_id) {
+            let mut codes = rt.codes();
+            if codes.checking.contains(&k)
+                || codes.removing.iter().any(|(_, id)| id == &hello.client_id)
+            {
                 return Err(Refusal::Denied);
             }
             let visitor = codes.guests.contains(&k);
@@ -482,7 +473,7 @@ impl HostRuntime {
         if !state.control_enabled || self.service_gate.as_ref().is_some_and(|g| !*g.borrow()) {
             return None;
         }
-        let mut codes = self.pairing_codes.lock().unwrap();
+        let mut codes = self.codes();
         codes.endpoint?;
         let (id, code) = codes.host.create(now(), purpose, audio).ok()?;
         let display = code.grouped();
@@ -495,7 +486,7 @@ impl HostRuntime {
         let mut state = self.state.lock().await;
         let mut next = state.clone();
         let result = {
-            let mut codes = self.pairing_codes.lock().unwrap();
+            let mut codes = self.codes();
             codes.active = None;
             let Some(id) = codes.current else {
                 return deskpane_host_core::Revocation::Done;
@@ -576,7 +567,7 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
         let mut next = state.clone();
         let mut checks = vec![];
         {
-            let mut codes = rt.pairing_codes.lock().unwrap();
+            let mut codes = rt.codes();
             let current = sleep_ms();
             let time = now();
             if current.saturating_sub(slept) > 100 {
@@ -586,14 +577,7 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
             last = time;
             slept = current;
             codes.host.tick(time);
-            while let Some(check) = codes.host.take_disk_check() {
-                codes.stop(check.stop);
-                if let Ok(id) = EndpointId::from_bytes(&check.key) {
-                    let device = deskpane_iroh::device_id(id);
-                    codes.removing.push((check.code, device.clone()));
-                    checks.push(device);
-                }
-            }
+            checks.append(&mut codes.checks);
             next.temporary.retain(|c| {
                 !codes.guests.contains(&key(&c.client_id))
                     || codes.host.guest(key(&c.client_id)).is_some()
@@ -621,18 +605,26 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
             rt.adopt(&mut state, next)
         }
         drop(state);
-        for id in checks {
+        for check in checks {
             let runtime = rt.clone();
             tokio::spawn(async move {
+                // We do not have a verified pre-write snapshot. Never
+                // restore an uncertain credential. Use the serial remover.
+                let Ok(public) = EndpointId::from_bytes(&check.key) else {
+                    return;
+                };
+                let id = deskpane_iroh::device_id(public);
                 while runtime.revoke_client(&id).await.is_err() {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
-                runtime
-                    .pairing_codes
-                    .lock()
-                    .unwrap()
-                    .removing
-                    .retain(|(_, client)| client != &id);
+                let mut codes = runtime.codes();
+                if codes
+                    .host
+                    .finish_disk_check(&check, deskpane_host_core::DiskResult::Removed)
+                    .is_ok()
+                {
+                    codes.checking.remove(&check.key);
+                }
             });
         }
     }

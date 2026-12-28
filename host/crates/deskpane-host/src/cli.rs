@@ -565,7 +565,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                     }
                                     "guest-end" if parts.len()==2 => runtime.end_session(Some(parts[1])).await,
                                     "number" => {
-                                        let codes = runtime.pairing_codes.lock().unwrap();
+                                        let codes = runtime.codes();
                                         println!("{}", codes.number.as_ref().map_or("Number unavailable.", |n| n.digits()));
                                     }
                                     "change-number" => {
@@ -581,7 +581,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             .start_pairing_window(None, Duration::from_secs(pairing_ttl_secs))
                                             .await;
                                         if code.is_empty() {
-                                            let retry = runtime.pairing_codes.lock().unwrap().retry_seconds();
+                                            let retry = runtime.codes().retry_seconds();
                                             if retry > 0 {
                                                 println!("{}", deskpane_i18n::code_retry(retry));
                                             } else {
