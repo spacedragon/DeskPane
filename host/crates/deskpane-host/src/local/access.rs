@@ -263,6 +263,23 @@ impl AccessPanel {
 }
 
 impl Snapshot {
+    pub fn allows_code(&self, purpose: Use) -> bool {
+        self.enabled && match purpose {
+            Use::Legacy => self.retry_seconds.is_none() && self.access.as_ref().is_none_or(|a| a.blocked.is_none()),
+            _ => self.access.as_ref().is_some_and(|a| a.reach != Reach::LocalOnly
+                && (purpose == Use::Temporary || a.blocked.is_none())),
+        }
+    }
+
+    /// Pin the choice from the open menu, including which service schema
+    /// supplied it. A failed refresh must never reinterpret that choice.
+    pub fn selected_code(&self, purpose: Use, latest: &Self) -> Option<super::Request> {
+        let generation = |s: &Self| s.access.as_ref().map(|a| a.generation);
+        (generation(self) == generation(latest)
+            && self.allows_code(purpose) && latest.allows_code(purpose))
+            .then(|| purpose.request(false))
+    }
+
     pub fn display_code(&self) -> Option<String> {
         let code = self.code.as_deref()?;
         if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {

@@ -658,6 +658,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_menu_cannot_reinterpret_a_temporary_choice_after_a_slow_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        host.runtime.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
+            deskpane_iroh::SecretKey::generate().public(), &["127.0.0.1:32123".parse().unwrap()]);
+        let shown = host.apply(Request::PrivateStatus {}).await.unwrap();
+        let legacy = host.apply(Request::CodeStatus {}).await.unwrap();
+        let fallback = service_panel(Request::PrivateStatus {}, |request| match request {
+            Request::CodeStatus {} => Ok(legacy.clone()),
+            _ => Err(io::ErrorKind::TimedOut),
+        }).unwrap();
+        assert!(shown.selected_code(Use::Temporary, &fallback).is_none());
+        assert!(fallback.selected_code(Use::Legacy, &shown).is_none());
+        assert!(host.runtime.codes().active.is_none());
+        let refreshed = host.apply(Request::PrivateStatus {}).await.unwrap();
+        let request = shown.selected_code(Use::Temporary, &refreshed).unwrap();
+        let issued = host.apply(request).await.unwrap();
+        assert_eq!(issued.access.as_ref().unwrap().purpose, Use::Temporary);
+        assert!(shown.selected_code(Use::Temporary, &issued).is_none());
+        assert!(host.runtime.codes().active.is_none());
+    }
+
+    #[tokio::test]
     async fn older_service_returns_legacy_digits_only_to_the_private_panel() {
         let dir = tempfile::tempdir().unwrap();
         let host = managed(dir.path());

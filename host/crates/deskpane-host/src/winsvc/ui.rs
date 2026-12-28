@@ -15,6 +15,10 @@ use windows_sys::Win32::{
 
 const TRAY: u32 = WM_APP + 7;
 const DONE: u32 = WM_APP + 8;
+const POLLED: u32 = WM_APP + 9;
+const ACTION_DONE: u32 = WM_APP + 10;
+const EXIT_READY: u32 = WM_APP + 11;
+type PanelReply = (Result<Option<bool>>, Option<Snapshot>);
 // 1 and 2 are reserved for IDOK / IDCANCEL by IsDialogMessageW.
 const GENERATE: usize = 13;
 const PAIR: usize = 20;
@@ -56,6 +60,8 @@ struct View {
     dpi: i32,
 }
 thread_local! {
+    static POLL: RefCell<TrayPoll<PanelReply>> = const { RefCell::new(TrayPoll::new()) };
+    static OFFER: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
     static VIEW:RefCell<View>=RefCell::new(View::default());
     /// What the Disconnect button offered when it went down, while it is held.
     static PRESS: RefCell<Option<Option<DisconnectTarget>>> = const { RefCell::new(None) };
@@ -114,6 +120,7 @@ impl View {
         let s = self.snapshot.as_ref();
         let can_pair = self.enabled();
         let pending = s.is_some_and(|s| s.pending.is_some());
+        let retry = s.and_then(|s| s.access.as_ref()).is_some_and(|a| a.status == OfferStatus::RemovalFailed);
         let active_code = s.is_some_and(|s| s.seconds > 0);
         [
             (
@@ -124,10 +131,10 @@ impl View {
                     tr::generate_code()
                 },
                 self.rect(44, 300, 128, 36),
-                can_pair && s.is_some_and(|s| s.access.is_some() || s.retry_seconds.is_none()),
+                s.is_some_and(|s| s.allows_code(if s.access.is_some() { Use::Temporary } else { Use::Legacy })),
             ),
             (COPY, tr::copy_pairing_info(), self.rect(180, 300, 148, 36), s.is_some_and(|s| s.code.is_some())),
-            (CANCEL_CODE, tr::cancel_code(), self.rect(336, 300, 116, 36), active_code),
+            (CANCEL_CODE, if retry { tr::retry_offer() } else { tr::cancel_code() }, self.rect(336, 300, 116, 36), active_code || retry),
             (
                 ADDRESS,
                 tr::copy_address(),
@@ -228,17 +235,21 @@ unsafe fn layout(hwnd: HWND, v: &View) {
 }
 
 unsafe fn refresh(hwnd: HWND) {
+    let target = hwnd as usize;
+    POLL.with_borrow_mut(|poll| poll.start(|| {
+        let status = service_running();
+        let snapshot = matches!(status, Ok(Some(true)))
+            .then(|| service_panel(panel_request(), call).ok()).flatten();
+        (status, snapshot)
+    }, move || { PostMessageW(target as HWND, POLLED, 0, 0); }));
+}
+
+unsafe fn apply_poll(hwnd: HWND, (status, snapshot): PanelReply) {
     let old = view();
-    let status = service_running();
     if old.installed_ui && matches!(status, Ok(None)) && !old.busy {
         DestroyWindow(hwnd);
         return;
     }
-    let snapshot = if matches!(status, Ok(Some(true))) {
-        service_panel(panel_request(), call).ok()
-    } else {
-        None
-    };
     let mut v = View {
         snapshot,
         error: status.is_err(),
@@ -361,15 +372,18 @@ unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
         n if (FIRST_GUEST..FIRST_GUEST + 8).contains(&n) => {
             if let Some(guest) = original.snapshot.as_ref().and_then(|s| s.access.as_ref())
                 .and_then(|a| a.visitors.get(n - FIRST_GUEST)) {
-                if call(Request::EndVisit { id: guest.id.clone() }).is_err() {
-                    error(tr::query_failed());
-                }
+                send_action(hwnd, Request::EndVisit { id: guest.id.clone() });
             }
         }
         DISCONNECT_DESKTOP | DISCONNECT_ALL => {
             // WM_TIMER may have changed VIEW while TrackPopupMenu was open.
             let offered = original.snapshot.as_ref().and_then(Snapshot::disconnect_target);
-            if let Err(e) = disconnect(choice, offered) {
+            if let Err(e) = disconnect(hwnd, choice, offered) {
+                error(&e.to_string());
+            }
+        }
+        GENERATE | LEGACY | PAIR | CANCEL_CODE => {
+            if let Err(e) = offer_action(hwnd, choice, original.snapshot.as_ref()) {
                 error(&e.to_string());
             }
         }
@@ -388,21 +402,35 @@ fn clicked_target(id: usize) -> Option<DisconnectTarget> {
         .unwrap_or_else(|| view().snapshot.as_ref().and_then(Snapshot::disconnect_target))
 }
 
-fn disconnect(id: usize, offered: Option<DisconnectTarget>) -> Result<()> {
+fn disconnect(hwnd: HWND, id: usize, offered: Option<DisconnectTarget>) -> Result<()> {
     if let Some(target) = tray::selected_disconnect(id, offered) {
-        dispatch_disconnect(target)?;
+        dispatch_disconnect(hwnd, target)?;
     }
     Ok(())
 }
 
-fn dispatch_disconnect(target: DisconnectTarget) -> Result<()> {
+fn background(hwnd: HWND, action: impl FnOnce() -> Result<()> + Send + 'static) {
+    POLL.with_borrow_mut(TrayPoll::invalidate);
+    let target = hwnd as usize;
+    std::thread::spawn(move || {
+        let failed = action().is_err();
+        unsafe { PostMessageW(target as HWND, ACTION_DONE, failed as usize, 0); }
+    });
+}
+
+fn send_action(hwnd: HWND, request: Request) {
+    background(hwnd, move || call(request).map(drop));
+}
+
+fn dispatch_disconnect(hwnd: HWND, target: DisconnectTarget) -> Result<()> {
     if target.request(view().snapshot.as_ref()).is_none() {
         return Ok(());
     }
-    let latest = call(Request::TrayStatus {}).ok();
-    if let Some(request) = target.request(latest.as_ref()) {
-        call(request)?;
-    }
+    background(hwnd, move || {
+        let latest = call(Request::TrayStatus {})?;
+        if let Some(request) = target.request(Some(&latest)) { call(request)?; }
+        Ok(())
+    });
     Ok(())
 }
 
@@ -415,7 +443,7 @@ unsafe fn menu(hwnd: HWND) {
     if let Some(a) = v.snapshot.as_ref().and_then(|s| s.access.as_ref()) {
         if let Some(number) = &a.number {
             item(NUMBER, &format!("{}  {number} · {}", tr::short_number(), tr::copy()), 0);
-            item(CHANGE, tr::number_change(), if a.change.blocked() { MF_GRAYED } else { 0 });
+            item(CHANGE, tr::number_change(), if !v.enabled() || a.change.blocked() { MF_GRAYED } else { 0 });
         }
         for message in [a.availability().map(String::from), a.receipt(), a.result(), a.blocker().map(String::from)].into_iter().flatten() {
             item(0, &message, MF_GRAYED);
@@ -426,9 +454,10 @@ unsafe fn menu(hwnd: HWND) {
                 item(0, tr::replace_offer(), MF_GRAYED);
             }
             if s.code.is_some() && a.link_available() { item(LINK, tr::copy_link(), 0); }
-            let flags = if !s.enabled || a.blocked.is_some() { MF_GRAYED } else { 0 };
-            item(PAIR, tr::use_pair(), flags);
-            item(LEGACY, tr::make_digits(), flags);
+            let flags = |purpose| if s.allows_code(purpose) { 0 } else { MF_GRAYED };
+            item(PAIR, tr::use_pair(), flags(Use::Pair));
+            item(LEGACY, tr::make_digits(), flags(Use::Legacy));
+            if let Some(wait) = s.retry_seconds { item(0, &tr::code_retry(wait), MF_GRAYED); }
         }
         for (index, guest) in a.visitors.iter().enumerate() {
             let seconds = guest.seconds;
@@ -530,6 +559,34 @@ pub(super) unsafe fn copy_on(
     result
 }
 
+unsafe fn offer_action(hwnd: HWND, id: usize, original: Option<&Snapshot>) -> Result<()> {
+    let changed = || io::Error::other(tr::menu_changed());
+    let shown = original.ok_or_else(changed)?;
+    let latest = view().snapshot.ok_or_else(changed)?;
+    if id == CANCEL_CODE {
+        let request = match (&shown.access, &latest.access) {
+            (Some(a), Some(b)) if a.generation == b.generation => Request::VoidCode { generation: a.generation },
+            (None, None) => Request::CancelCode {},
+            _ => return Err(changed()),
+        };
+        send_action(hwnd, request);
+        return Ok(());
+    }
+    let purpose = match id {
+        GENERATE if shown.access.is_some() => Use::Temporary,
+        GENERATE | LEGACY => Use::Legacy,
+        PAIR => Use::Pair,
+        _ => return Err(changed()),
+    };
+    let role = match shown.selected_code(purpose, &latest).ok_or_else(changed)? {
+        Request::CreateCode { purpose: Use::Temporary, .. } => "--review-visit",
+        Request::CreateCode { purpose: Use::Pair, .. } => "--review-pair",
+        Request::Generate {} => "--review-code",
+        _ => return Err(changed()),
+    };
+    start_role(hwnd, role)
+}
+
 unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
     let v = view();
     let s = v.snapshot.clone().unwrap_or_default();
@@ -546,17 +603,23 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
                 tr::quit_tray_warning(),
             ) {
                 if s.controller.is_some() || s.terminals != 0 {
-                    call(Request::Disconnect {})?;
+                    let target = hwnd as usize;
+                    std::thread::spawn(move || {
+                        let failed = call(Request::Disconnect {}).is_err();
+                        PostMessageW(target as HWND, EXIT_READY, failed as usize, 0);
+                    });
+                    return Ok(());
                 }
                 DestroyWindow(hwnd);
             }
             return Ok(());
         }
-        GENERATE if s.access.is_some() => "--review-visit",
-        GENERATE | LEGACY => "--review-code",
-        PAIR => "--review-pair",
+        GENERATE | LEGACY | PAIR | CANCEL_CODE => {
+            let shown = OFFER.take();
+            return offer_action(hwnd, id, shown.as_ref().or(v.snapshot.as_ref()));
+        }
         CHANGE => {
-            if !confirm(tr::number_effect()) { return Ok(()); }
+            if admin() && !confirm(tr::number_effect()) { return Ok(()); }
             "--change-number"
         }
         NUMBER => return copy(hwnd, s.access.and_then(|a| a.number).ok_or_else(denied)?, false),
@@ -564,9 +627,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             ShowWindow(hwnd, if v.added { SW_HIDE } else { SW_SHOWMINNOACTIVE });
             return Ok(());
         }
-        DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, clicked_target(id)),
-        CANCEL_CODE if s.access.is_some() => return call(Request::VoidCode { generation: s.access.unwrap().generation }).map(drop),
-        CANCEL_CODE => return call(Request::CancelCode {}).map(drop),
+        DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(hwnd, id, clicked_target(id)),
         COPY_CODE => {
             return copy(hwnd, s.code.ok_or_else(denied)?, true)
                 .map_err(|_| io::Error::other(tr::copy_failed()));
@@ -582,7 +643,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
         TICKET => return copy(hwnd, s.addresses.ticket.ok_or_else(denied)?, false),
         TOGGLE if s.enabled => {
             if confirm(tr::pause_warning()) {
-                call(Request::Pause {})?;
+                send_action(hwnd, Request::Pause {});
             }
             return Ok(());
         }
@@ -599,9 +660,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             "--uninstall"
         }
         DENY => {
-            call(Request::Deny {
-                id: s.pending.ok_or_else(denied)?.0,
-            })?;
+            send_action(hwnd, Request::Deny { id: s.pending.ok_or_else(denied)?.0 });
             return Ok(());
         }
         APPROVE => {
@@ -612,7 +671,11 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
         }
         _ => return Ok(()),
     };
-    if !v.busy {
+    start_role(hwnd, role)
+}
+
+unsafe fn start_role(hwnd: HWND, role: &str) -> Result<()> {
+    if !view().busy {
         VIEW.with_borrow_mut(|v| v.busy = true);
         let target = hwnd as usize;
         let role = role.to_owned();
@@ -974,7 +1037,7 @@ unsafe fn create_buttons(hwnd: HWND, module: HINSTANCE) -> Result<()> {
         if b.is_null() {
             return Err(io::Error::last_os_error());
         }
-        if id == DISCONNECT_DESKTOP {
+        if matches!(id, DISCONNECT_DESKTOP | GENERATE | CANCEL_CODE) {
             let original = GetWindowLongPtrW(b, GWLP_WNDPROC);
             BUTTON.set(std::mem::transmute::<isize, WNDPROC>(original));
             SetWindowLongPtrW(b, GWLP_WNDPROC, disconnect_button as *const () as isize);
@@ -996,6 +1059,7 @@ unsafe extern "system" fn disconnect_button(
     let down = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
         || (msg == WM_KEYDOWN && space && l & (1 << 30) == 0);
     if down && GetCapture() != hwnd {
+        OFFER.set(view().snapshot);
         let offered = view().snapshot.as_ref().and_then(Snapshot::disconnect_target);
         PRESS.set(Some(offered));
     }
@@ -1004,6 +1068,7 @@ unsafe extern "system" fn disconnect_button(
     let up = msg == WM_LBUTTONUP || (msg == WM_KEYUP && space);
     if up && GetCapture() != hwnd {
         PRESS.set(None);
+        OFFER.set(None);
     }
     result
 }
@@ -1027,6 +1092,18 @@ unsafe fn resize(hwnd: HWND, dpi: u32) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER => refresh(hwnd),
+        POLLED => match POLL.with_borrow_mut(TrayPoll::take) {
+            Some(reply) => apply_poll(hwnd, reply),
+            None => refresh(hwnd),
+        },
+        EXIT_READY => {
+            if w == 0 { DestroyWindow(hwnd); } else { error(tr::query_failed()); }
+        }
+        ACTION_DONE => {
+            POLL.with_borrow_mut(TrayPoll::invalidate);
+            if w != 0 { error(tr::query_failed()); }
+            refresh(hwnd);
+        }
         WM_PAINT => paint(hwnd),
         WM_DRAWITEM if l != 0 => {
             button(&*(l as *const DRAWITEMSTRUCT));
@@ -1038,7 +1115,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_COMMAND => {
             let result = if w == DISCONNECT_DESKTOP && l == 0 {
-                bar::target().map_or(Ok(()), dispatch_disconnect)
+                bar::target().map_or(Ok(()), |target| dispatch_disconnect(hwnd, target))
             } else {
                 command(hwnd, w & 0xffff)
             };
@@ -1050,6 +1127,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         DONE => {
+            POLL.with_borrow_mut(TrayPoll::invalidate);
             VIEW.with_borrow_mut(|v| v.busy = false);
             refresh(hwnd);
         }

@@ -4742,3 +4742,8 @@ message!(number_daily(seconds: Display),
     "Daily number change limit reached. Try again in {seconds} seconds.",
     "今天更换短号的次数已达上限，请在 {seconds} 秒后重试。",
     "今天更換短號的次數已達上限，請在 {seconds} 秒後重試。");
+
+message!(menu_changed,
+    "The Host status changed. Reopen the menu and try again.",
+    "主机状态已变化，请重新打开菜单再试。",
+    "主機狀態已變更，請重新開啟選單再試。");

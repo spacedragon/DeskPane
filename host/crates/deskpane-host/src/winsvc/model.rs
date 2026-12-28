@@ -1339,3 +1339,52 @@ fn blocked_capture_worker_does_not_keep_the_agent_process_alive() {
         std::thread::park_timeout(Duration::from_millis(20));
     }
 }
+
+/// Keep only one background query. A command invalidates the outstanding
+/// response without blocking the window on a pipe or a service timeout.
+pub(crate) struct TrayPoll<T> {
+    pending: Option<std::sync::mpsc::Receiver<T>>,
+    stale: bool,
+}
+
+impl<T: Send + 'static> TrayPoll<T> {
+    pub(crate) const fn new() -> Self {
+        Self { pending: None, stale: false }
+    }
+
+    pub(crate) fn start(&mut self, query: impl FnOnce() -> T + Send + 'static, ready: impl FnOnce() + Send + 'static) -> bool {
+        if self.pending.is_some() { return false; }
+        let (send, receive) = std::sync::mpsc::channel();
+        self.pending = Some(receive);
+        self.stale = false;
+        std::thread::spawn(move || {
+            let _ = send.send(query());
+            ready();
+        });
+        true
+    }
+
+    pub(crate) fn invalidate(&mut self) { self.stale = true; }
+
+    pub(crate) fn take(&mut self) -> Option<T> {
+        let reply = self.pending.take()?.try_recv().ok()?;
+        (!self.stale).then_some(reply)
+    }
+}
+
+#[test]
+fn slow_service_poll_never_overlaps_or_undoes_an_action() {
+    let mut poll = TrayPoll::new();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (done, finished) = std::sync::mpsc::channel();
+    assert!(poll.start(move || wait.recv().unwrap(), move || done.send(()).unwrap()));
+    assert!(!poll.start(|| 2, || {}));
+    poll.invalidate();
+    release.send(1).unwrap();
+    finished.recv().unwrap();
+    assert_eq!(poll.take(), None);
+    let (done, finished) = std::sync::mpsc::channel();
+    assert!(poll.start(|| 3, move || done.send(()).unwrap()));
+    finished.recv().unwrap();
+    assert_eq!(poll.take(), Some(3));
+}
