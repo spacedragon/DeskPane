@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { BROWSER, launch, serve, startHost, until, watch } from './fixture.mjs';
 
@@ -11,7 +14,7 @@ const live = (page) => page.locator('#picture.live').waitFor();
 const home = (page) => page.locator('#home').waitFor();
 const problem = (page, text) => page.locator('#problem').filter({ hasText: text }).waitFor();
 
-async function setup(t, { paired = false, start = true, second } = {}) {
+async function setup(t, { paired = false, start = true, second, persistent = false } = {}) {
   const host = await startHost({ paired });
   await host('fixture');
   let record = await host('record');
@@ -20,31 +23,38 @@ async function setup(t, { paired = false, start = true, second } = {}) {
     lookups.push({ path: req.url, referrer: req.headers.referer });
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(record));
   }, second ? [second.relay] : []);
-  const context = await browser.newContext({ locale: 'en-US' });
+  const profile = persistent ? await mkdtemp(join(tmpdir(), 'deskpane-test-profile-')) : null;
+  let context;
   t.after(async () => {
-    await context.close();
+    await context?.close();
+    if (profile) await rm(profile, { force: true, recursive: true });
     site.stop();
     await host.stop();
   });
-  // The signed directory protocol requires HTTPS. Substitute only the
-  // loopback relay's socket transport after the signature has been checked.
-  for (const relayHost of [host, second].filter(Boolean)) await context.addInitScript((relay) => {
-    const local = (url) => String(url).replace('wss://' + relay, 'ws://' + relay)
-      .replace('https://' + relay, 'http://' + relay);
-    window.WebSocket = class extends WebSocket {
-      constructor(url, ...args) { super(local(url), ...args); }
-    };
-    const fetch = window.fetch;
-    window.fetch = (url, options) => fetch(url instanceof Request ? new Request(local(url.url), url) : local(url), options);
-  }, relayHost.relay);
-  const page = await context.newPage();
-  page.setDefaultTimeout(18_000);
+  async function startBrowser() {
+    context = profile ? await launch({ profile, locale: 'en-US' }) : await browser.newContext({ locale: 'en-US' });
+    // The signed directory protocol requires HTTPS. Substitute only the
+    // loopback relay's socket transport after the signature has been checked.
+    for (const relayHost of [host, second].filter(Boolean)) await context.addInitScript((relay) => {
+      const local = (url) => String(url).replace('wss://' + relay, 'ws://' + relay)
+        .replace('https://' + relay, 'http://' + relay);
+      window.WebSocket = class extends WebSocket {
+        constructor(url, ...args) { super(local(url), ...args); }
+      };
+      const fetch = window.fetch;
+      window.fetch = (url, options) => fetch(url instanceof Request ? new Request(local(url.url), url) : local(url), options);
+    }, relayHost.relay);
+    const page = await context.newPage();
+    page.setDefaultTimeout(18_000);
+    return page;
+  }
+  const page = await startBrowser();
   const seen = watch(page);
   if (start) {
     await page.goto(site.url);
     await home(page);
   }
-  return { page, context, host, site, seen, lookups, route: (next) => { record = next; } };
+  return { page, context, host, site, seen, lookups, startBrowser, route: (next) => { record = next; } };
 }
 
 async function enter(page, code, id = number) {
@@ -672,4 +682,237 @@ test('paired browser is disconnected on Host removal and keeps its entry until e
   await hostStatus(page, /no longer recognizes/);
   await page.locator(savedRemove).waitFor();
   assert.ok(!await host('active'));
+});
+
+// Inspect the actual committed value, independently of the page's memory.
+// Assertions involving credentials return booleans to keep them out of logs.
+async function vault(page) {
+  return page.evaluate(async () => {
+    const request = (r) => new Promise((resolve, reject) => {
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(Error('database request failed'));
+    });
+    const db = await request(indexedDB.open('deskpane.pairings.v1'));
+    try {
+      const sealed = await request(db.transaction('vault').objectStore('vault').get('records'));
+      const { key, iv, data } = sealed;
+      if (key.extractable || key.algorithm.name !== 'AES-GCM' || !(data instanceof ArrayBuffer)
+          || Object.keys(sealed).sort().join() !== 'data,iv,key') throw Error('unexpected storage format');
+      const clear = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+      return JSON.parse(new TextDecoder().decode(clear));
+    } finally { db.close(); }
+  });
+}
+
+test('paired browser restart and Host restart retain only the encrypted pairing and require no code', async (t) => {
+  const { page, context, host, startBrowser, site, lookups, seen } = await setup(t, { persistent: true });
+  const code = await pair(page, host);
+  const [saved] = await vault(page);
+  assert.ok(saved.name === 'Test Host' && saved.secret && saved.token && !saved.pending);
+  assert.ok(saved.token === (await savedBrowsers(host))[0].auth_token);
+  const exposed = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, document.cookie])
+    + document.documentElement.outerHTML);
+  for (const value of [saved.secret, saved.token, code, code.toLowerCase()]) {
+    assert.ok(![exposed, ...seen].some((line) => line.includes(value)));
+  }
+  assert.ok(!JSON.stringify(saved).includes(code) && !(await host('saved')).includes(saved.secret));
+  await context.close();
+  await until('closed desktop', async () => !await host('active'));
+  await host('restart-host');
+  const restarted = await startBrowser();
+  await restarted.goto(site.url);
+  await restarted.locator(savedConnect).waitFor();
+  assert.ok(!await host('active'));
+  await restarted.click(savedConnect);
+  await live(restarted);
+  const [again] = await vault(restarted);
+  assert.ok(again.secret === saved.secret && again.token === saved.token);
+  assert.equal(lookups.length, 1);
+});
+
+for (const fault of ['finish', 'result']) {
+  test('paired browser retries after a lost ' + fault + ' using the original identity', async (t) => {
+    const { page, host } = await setup(t);
+    const code = await host('code', 'long');
+    await host('fixture', fault);
+    await enter(page, code);
+    await page.locator('#recover').waitFor();
+    await page.reload();
+    await page.locator('#recover').waitFor();
+    const [pending] = await vault(page);
+    assert.ok(pending.pending && pending.purpose === 'paired' && pending.secret && pending.attempt
+      && !('name' in pending) && !('token' in pending) && !JSON.stringify(pending).includes(code));
+    assert.equal((await records(page)).length, 0);
+    assert.equal(await page.locator(savedConnect).count(), 0);
+    assert.ok(!await host('active'));
+    const accepted = await savedBrowsers(host);
+    assert.equal(accepted.length, fault === 'result' ? 1 : 0);
+    if (accepted.length) {
+      await enter(page, code);
+      await problem(page, /Retry last connection/);
+    }
+    const next = await host('code', 'long');
+    await page.click('#recover');
+    if (accepted.length) {
+      await page.fill('#code', next);
+      await page.click('#submit');
+      await problem(page, /previous code/);
+      assert.deepEqual(await host('fixture'), [0, 0]);
+    }
+    await page.fill('#code', code);
+    await page.click('#submit');
+    if (!accepted.length) {
+      await problem(page, /cannot be recovered/);
+      assert.equal((await vault(page)).length, 0);
+      await enter(page, next);
+    }
+    await live(page);
+    const [confirmed] = await vault(page);
+    assert.ok(!confirmed.pending && confirmed.name === 'Test Host' && confirmed.token);
+    assert.ok((confirmed.secret === pending.secret) === !!accepted.length);
+    assert.ok((confirmed.attempt === pending.attempt) === !!accepted.length);
+    if (accepted.length) assert.ok(confirmed.token === accepted[0].auth_token);
+  });
+
+  for (const [first, next] of [['temporary', 'paired'], ['paired', 'temporary'], ['paired', 'paired']]) {
+    test('new code from ' + first + ' to ' + next + ' after lost ' + fault, async (t) => {
+      const { page, host } = await setup(t);
+      const read = (purpose) => purpose === 'paired' ? vault(page) : records(page);
+      const generate = (purpose) => host('code', purpose === 'paired' ? 'long' : '');
+      const code = await generate(first);
+      await host('fixture', fault);
+      await enter(page, code);
+      await page.locator('#recover').waitFor();
+      const [pending] = await read(first);
+      await page.reload();
+      await page.locator('#recover').waitFor();
+      await enter(page, await generate(next));
+      await live(page);
+      const [fresh] = await read(next);
+      assert.ok(fresh.purpose === next && !fresh.pending && fresh.secret !== pending.secret
+        && fresh.id !== pending.id && fresh.attempt !== pending.attempt);
+      const old = (await read(first)).find((entry) => entry.id === pending.id);
+      assert.ok(old?.pending && old.attempt === pending.attempt && old.purpose === first);
+      assert.equal(!!old.superseded, first === next);
+      const accepted = fault === 'result';
+      assert.equal((await savedBrowsers(host)).length, Number(next === 'paired') + Number(first === 'paired' && accepted));
+      assert.equal((await host('sessions')).length, Number(next === 'temporary') + Number(first === 'temporary' && accepted));
+      await page.click('#leave');
+      assert.equal(await page.isVisible('#recover'), first !== next);
+    });
+  }
+}
+
+test('paired browser automatic recovery waits for an explicit takeover of a guest', async (t) => {
+  const { page, host, context, site } = await setup(t, { paired: true });
+  await page.evaluate(async () => {
+    const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+    const { open } = RelayTransport.prototype;
+    window.claims = [];
+    RelayTransport.prototype.open = async function (options) {
+      window.claims.push([options.automatic, options.takeOver]);
+      if (options.automatic) await new Promise((resolve) => { window.restoreNetwork = resolve; });
+      const link = await open.call(this, options);
+      const { listen } = link;
+      link.listen = (on) => {
+        window.disconnect = () => on.closed(false);
+        return listen(on);
+      };
+      return link;
+    };
+  });
+  await pair(page, host);
+  await page.evaluate(() => window.disconnect());
+  await page.waitForFunction(() => !!window.restoreNetwork);
+  await until('free desktop', async () => !await host('active'));
+  const guest = await context.newPage();
+  await guest.goto(site.url);
+  await home(guest);
+  await enter(guest, await host('code'));
+  await live(guest);
+  const guestId = await host('active');
+  await page.bringToFront();
+  await page.evaluate(() => window.restoreNetwork());
+  const takeover = page.locator('#host-confirm').filter({ hasText: /Take over/ });
+  await takeover.waitFor();
+  assert.match(await page.innerText('#host-question'), /Guest .+Test Host/);
+  assert.ok(guestId === await host('active'));
+  assert.deepEqual(await page.evaluate(() => window.claims), [[false, false], [true, false]]);
+  await page.click('#host-cancel');
+  await page.click(savedConnect);
+  await takeover.waitFor();
+  assert.ok(guestId === await host('active'));
+  await takeover.click();
+  await live(page);
+  await guest.locator('#reason').filter({ hasText: /took over/ }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.claims.slice(-2)), [[false, false], [false, true]]);
+  if (direct) {
+    await page.click('#more');
+    await page.locator('#stats').filter({ hasText: /Direct · LAN/ }).waitFor();
+    await page.click('#more');
+  }
+  assert.equal(await host('take'), false);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  assert.equal(await host('take'), true);
+  await page.click(savedConnect);
+  await hostStatus(page, /Another device/);
+  assert.equal(await takeover.isVisible(), false);
+  await host('release');
+});
+
+test('paired browser refuses a failed readback before proof and distinguishes local-only unpair', async (t) => {
+  const { page, host } = await setup(t);
+  const code = await host('code', 'long');
+  await page.evaluate(() => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (...args) {
+      if (window.written) throw Error();
+      return get.apply(this, args);
+    };
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      window.written = true;
+      return put.apply(this, args);
+    };
+  });
+  await enter(page, code);
+  await problem(page, /Browser pairing storage/);
+  assert.equal((await savedBrowsers(host)).length, 0);
+  assert.deepEqual(await host('fixture'), [1, 1]);
+  await page.reload();
+  await page.locator('#recover').waitFor();
+  await enter(page, code);
+  await live(page);
+  await page.click('#unpair-live');
+  await page.evaluate(async () => {
+    const { Client } = await import(new URL('./wasm/deskpane_web.js', document.querySelector('script[src$="main.js"]').src));
+    Client.prototype.unpair = async () => { throw { code: 'unpair_offline' }; };
+  });
+  await page.click('#host-confirm');
+  await hostStatus(page, /did not confirm/);
+  assert.equal((await vault(page)).filter((entry) => !entry.pending).length, 0);
+  assert.equal((await savedBrowsers(host)).length, 1);
+});
+
+test('paired browser keeps authorization failures and refuses credentials after site data is cleared', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  await page.click('#leave');
+  await page.evaluate(async () => {
+    const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+    RelayTransport.prototype.open = async () => { throw { kind: 'host', code: 'unauthorized', message: 'deskpane:sharing_required' }; };
+  });
+  await page.click(savedConnect);
+  await hostStatus(page, /Allow sharing/);
+  assert.equal((await vault(page)).length, 1);
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const deletion = indexedDB.deleteDatabase('deskpane.pairings.v1');
+    deletion.onsuccess = () => resolve();
+    deletion.onerror = () => reject(Error('deletion failed'));
+  }));
+  await page.click(savedConnect);
+  await hostStatus(page, /saved pairing is gone/);
+  assert.equal(await page.locator(savedConnect).count(), 0);
+  assert.equal((await savedBrowsers(host)).length, 1);
 });

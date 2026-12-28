@@ -96,7 +96,7 @@ export async function serve(relay, lookup, extra = []) {
   const refuse = [];
   const server = http.createServer(async (request, response) => {
     requests.push(request.url);
-    if (lookup && request.url.startsWith('/v1/numbers/')) return lookup(request, response);
+    if (lookup && (request.url.startsWith('/v1/numbers/') || request.url.startsWith('/v1/keys/'))) return lookup(request, response);
     const refused = refuse.findIndex((end) => request.url.endsWith(end));
     if (refused >= 0) {
       refuse.splice(refused, 1);
@@ -125,12 +125,14 @@ export async function serve(relay, lookup, extra = []) {
 
 export const BROWSER = process.env.WEB_BROWSER ?? 'chrome';
 
-export async function launch(options = {}) {
+export async function launch({ profile, ...options } = {}) {
   const chromium = BROWSER === 'chrome' || BROWSER === 'chromium';
   const args = chromium ? ['--autoplay-policy=user-gesture-required'] : [];
   // Chromium without the brand has no H.264 decoder of its own on every system.
   const channel = BROWSER === 'chrome' ? { channel: 'chrome' } : {};
-  return playwright[chromium ? 'chromium' : BROWSER].launch({ args, ...channel, ...options });
+  const engine = playwright[chromium ? 'chromium' : BROWSER];
+  return profile ? engine.launchPersistentContext(profile, { args, ...channel, ...options })
+    : engine.launch({ args, ...channel, ...options });
 }
 
 /** Records everything a page could leak, to search it later. */
