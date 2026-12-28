@@ -22,6 +22,8 @@ const MAX_ANSWER: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(8);
 /// A paired Host that does not answer is looked up at most this often.
 const PER_HOST: Duration = Duration::from_secs(5 * 60);
+/// A number can move to another Host, so its route is not kept for longer.
+const KEEP: Duration = Duration::from_secs(5 * 60);
 const FIRST_WAIT: Duration = Duration::from_secs(15);
 const LONGEST_WAIT: Duration = Duration::from_secs(60 * 60);
 
@@ -41,7 +43,7 @@ struct State {
     failures: u32,
     asked: HashMap<EndpointId, Instant>,
     /// The last number that was found. A wrong code does not ask again.
-    found: Option<(String, EndpointAddr)>,
+    found: Option<(String, EndpointAddr, Instant)>,
 }
 
 pub struct Directory {
@@ -72,19 +74,20 @@ impl Directory {
 
     pub async fn number(&self, number: &Number) -> Lookup {
         let digits = number.digits();
-        if let Some((known, addr)) = &self.state.lock().found
+        if let Some((known, addr, at)) = &self.state.lock().found
             && known == digits
+            && at.elapsed() < KEEP
         {
             return Lookup::Found(addr.clone());
         }
         let result = self.ask(&format!("numbers/{digits}"), None).await;
         if let Lookup::Found(addr) = &result {
-            self.state.lock().found = Some((digits.to_owned(), addr.clone()));
+            self.state.lock().found = Some((digits.to_owned(), addr.clone(), Instant::now()));
         }
         result
     }
 
-    /// The Host behind the last number did not answer, or refused the number.
+    /// The Host behind the last number did not answer.
     pub fn forget_number(&self) {
         self.state.lock().found = None;
     }
@@ -128,23 +131,28 @@ impl Directory {
             None => (Lookup::Unavailable, None),
         };
         let mut state = self.state.lock();
+        let now = Instant::now();
+        // Another request may have ended with a pause in the meantime. The
+        // longest pause counts, and an earlier question does not end it.
+        let paused = state.wait.filter(|until| now < *until);
         match &result {
             Lookup::Limited(wait) => {
                 state.failures = 0;
-                state.wait = Some(Instant::now() + *wait);
+                state.wait = paused.max(Some(now + *wait));
             }
-            Lookup::Unavailable => {
-                let wait = FIRST_WAIT.saturating_mul(1 << state.failures.min(8)).min(LONGEST_WAIT);
+            _ if answer.is_none() || !matches!(result, Lookup::Unavailable) => {
                 // A user can press the button again at once after a lost
                 // network. Only an answer that was not ours asks for a pause.
-                state.wait = answer.is_some().then(|| {
-                    Instant::now() + retry.map_or(wait, |s| Duration::from_secs(s).max(wait))
-                });
-                state.failures = if answer.is_some() { state.failures.saturating_add(1) } else { 0 };
+                if paused.is_none() {
+                    state.failures = 0;
+                    state.wait = None;
+                }
             }
-            Lookup::Found(_) | Lookup::NotFound => {
-                state.failures = 0;
-                state.wait = None;
+            _ => {
+                let wait = FIRST_WAIT.saturating_mul(1 << state.failures.min(8)).min(LONGEST_WAIT);
+                let wait = retry.map_or(wait, |s| Duration::from_secs(s).max(wait));
+                state.wait = paused.max(Some(now + wait));
+                state.failures = state.failures.saturating_add(1);
             }
         }
         result
@@ -379,6 +387,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_late_answer_does_not_end_the_pause_of_another_request() {
+        let limited = http(429, "Retry-After: 40\r\n", r#"{"error":"limited"}"#);
+        let short = http(429, "Retry-After: 5\r\n", r#"{"error":"limited"}"#);
+        let missing = http(404, "", r#"{"error":"not_found"}"#);
+        let foreign = http(429, "", "error code: 1015");
+        for late in [missing, short, foreign, String::new()] {
+            let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let directory = Directory::new(&format!("http://{}", socket.local_addr().unwrap()));
+            let number = Number::parse("482913053").unwrap();
+            let answers = async {
+                let (mut first, _) = socket.accept().await.unwrap();
+                let (mut second, _) = socket.accept().await.unwrap();
+                let mut request = [0; 2048];
+                first.read(&mut request).await.unwrap();
+                second.read(&mut request).await.unwrap();
+                second.write_all(limited.as_bytes()).await.unwrap();
+                while directory.state.lock().wait.is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                first.write_all(late.as_bytes()).await.unwrap();
+            };
+            tokio::join!(directory.number(&number), directory.number(&number), answers);
+            let until = directory.state.lock().wait.unwrap();
+            assert!(until - Instant::now() > Duration::from_secs(35), "{late}");
+            // The third question is not sent before that.
+            let third = tokio::time::timeout(Duration::from_secs(1), directory.number(&number));
+            assert!(!matches!(third.await.unwrap(), Lookup::Found(_) | Lookup::NotFound));
+            let accepted = tokio::time::timeout(Duration::from_millis(100), socket.accept()).await;
+            assert!(accepted.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn asks_once_per_number_and_paired_host() {
         let key = SecretKey::generate();
         let body = format!(r#"{{"record":"{}"}}"#, record(&key, 1, "https://relay.example.org/"));
@@ -392,13 +433,19 @@ pub(crate) mod tests {
         directory.forget_number();
         directory.number(&number).await;
         assert_eq!(count.load(Ordering::SeqCst), 2);
+        // The number may belong to another Host by now.
+        if let Some((_, _, at)) = &mut directory.state.lock().found {
+            *at = at.checked_sub(KEEP).unwrap();
+        }
+        directory.number(&number).await;
+        assert_eq!(count.load(Ordering::SeqCst), 3);
 
         assert_eq!(directory.paired(key.public()).await.unwrap().as_str(), "https://relay.example.org/");
         assert!(directory.paired(key.public()).await.is_none());
-        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(count.load(Ordering::SeqCst), 4);
         // Another Host has its own five minutes, but this answer is not its.
         assert!(directory.paired(SecretKey::generate().public()).await.is_none());
-        assert_eq!(count.load(Ordering::SeqCst), 4);
+        assert_eq!(count.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]

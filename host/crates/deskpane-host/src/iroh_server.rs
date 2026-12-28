@@ -334,10 +334,10 @@ impl IrohServer {
         key.to_text()
     }
 
-    pub(crate) async fn change_number(&self) -> String {
+    pub(crate) fn change_number(&self) -> crate::directory::ChangeReply {
         match &self.directory {
-            Some(directory) => directory.change().await,
-            None => "Directory unavailable.".into(),
+            Some(directory) => directory.change(),
+            None => Box::pin(async { "Directory unavailable.".into() }),
         }
     }
 
