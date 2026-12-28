@@ -26,8 +26,16 @@ fn turn_to(owner: &mut ClipboardOwner) -> Arc<Claim> {
     focused_turn(owner)
 }
 
+/// Far more than a request lasts. It also ends the wait for a lock that is
+/// never free, where no request begins and nothing can expire.
+const FOCUS_POLLS: usize = 200;
+
 #[track_caller]
 fn focused_turn(owner: &mut ClipboardOwner) -> Arc<Claim> {
+    focused_turn_within(owner, FOCUS_POLLS).unwrap_or_else(|why| panic!("{why}"))
+}
+
+fn focused_turn_within(owner: &mut ClipboardOwner, polls: usize) -> Result<Arc<Claim>, String> {
     // Narrow can report a blocked write before Permit::submit drops its
     // claim. Poll the original focus like the UI, without creating a new
     // ticket or treating an existing lease as a successful takeover. The
@@ -36,16 +44,39 @@ fn focused_turn(owner: &mut ClipboardOwner) -> Arc<Claim> {
     let mut turn = owner.check(|| true, None, true);
     if matches!(turn, Turn::Theirs) {
         let ticket = owner.pending_focus_ticket()
-            .unwrap_or_else(|| panic!("takeover denied: {}", owner.diagnostics()));
+            .ok_or_else(|| format!("takeover denied: {}", owner.diagnostics()))?;
+        let mut left = polls;
         while matches!(turn, Turn::Theirs) {
+            if left == 0 {
+                return Err(format!("no takeover after {polls} polls: {}", owner.diagnostics()));
+            }
+            left -= 1;
             std::thread::sleep(Duration::from_millis(25));
             owner.advance_to_next_poll();
-            assert_eq!(owner.pending_focus_ticket(), Some(ticket), "{}", owner.diagnostics());
+            if owner.pending_focus_ticket() != Some(ticket) {
+                return Err(format!("takeover denied: {}", owner.diagnostics()));
+            }
             turn = owner.check(|| true, None, true);
         }
     }
-    assert!(matches!(turn, Turn::Taken { .. }), "expected a new turn, got {turn:?}");
-    owner.claim().unwrap().clone()
+    if !matches!(turn, Turn::Taken { .. }) {
+        return Err(format!("expected a new turn, got {turn:?}"));
+    }
+    Ok(owner.claim().unwrap().clone())
+}
+
+#[test]
+fn a_takeover_that_cannot_register_gives_up() {
+    #[cfg(target_os = "macos")]
+    NativeBridge::isolate_test_process();
+    let mut sessions = Sessions::new();
+    let claim = turn_to(&mut sessions.a);
+    let Attempt::Held(held) = claim.try_hold() else { panic!("a new claim is not free") };
+    assert!(!matches!(sessions.b.check(|| true, None, false), Turn::Taken { .. }));
+    let why = focused_turn_within(&mut sessions.b, 5).err().unwrap();
+    assert_eq!(why, "no takeover after 5 polls: waiting for intent retries=0");
+    drop(held);
+    focused_turn(&mut sessions.b);
 }
 
 impl Sessions {
@@ -879,8 +910,7 @@ impl ReadyFrames {
 
 impl Line {
     // The reader and the blocked writer become ready together.
-    // Returns when the replies end.
-    fn continuous(&self, withdraw_after: Option<usize>, writable: bool) -> Instant {
+    fn continuous(&self, withdraw_after: Option<usize>, writable: bool) {
         let mut valve = self.valve.lock();
         let repeat = encode_frame(&WireMessage::v1(MessageBody::Pong(deskpane_protocol::Pong {
             seq: 0, sent_at_ms: 0,
@@ -898,15 +928,45 @@ impl Line {
             valve.room = usize::MAX;
         }
         valve.blocked.take().unwrap().wake();
-        until
     }
 
-    /// The replies go on for another three seconds from now.
-    fn stays_busy(&self) -> Instant {
-        let until = Instant::now() + Duration::from_secs(3);
+    /// The replies go on until then, instead of what `continuous` said.
+    fn replies_until(&self, until: Instant) {
         self.valve.lock().ready.as_mut().unwrap().until = until;
-        until
     }
+
+    /// What `look` finds, if the replies have not ended yet. They only end
+    /// under the same lock, so nothing counts that had to wait for the end.
+    fn while_busy<T>(&self, look: impl FnOnce(&Valve) -> T) -> Option<T> {
+        let valve = self.valve.lock();
+        let found = look(&valve);
+        (Instant::now() < valve.ready.as_ref().unwrap().until).then_some(found)
+    }
+}
+
+#[tokio::test]
+async fn what_waits_for_a_busy_reader_to_finish_does_not_count() {
+    #[cfg(target_os = "macos")]
+    NativeBridge::isolate_test_process();
+    let mut line = Line::with_heartbeat(true, 500).await;
+    let before = line.stops().await;
+    line.client.send(WireMessage::v1(MessageBody::ReleaseAllInput(
+        deskpane_protocol::ReleaseAllInput { reason: "test".into() },
+    )));
+    line.blocked_after(before).await;
+    line.continuous(None, true);
+    assert!(line.while_busy(|_| ()).is_some());
+    line.replies_until(Instant::now());
+    let limit = Duration::from_secs(5);
+    tokio::time::timeout(limit, async {
+        while line.valve.lock().taken.len() == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.expect("nothing left");
+    assert!(line.while_busy(|_| ()).is_none(), "a late write counts");
+    line.client.disconnect();
+    tokio::time::timeout(limit, line.peer.read_to_end(&mut Vec::new())).await.expect("no close").unwrap();
+    assert!(line.while_busy(|_| ()).is_none(), "a late close counts");
 }
 
 #[tokio::test]
@@ -923,17 +983,16 @@ async fn a_busy_reader_allows_input_heartbeats_and_close() {
         ))));
         assert_eq!(line.blocked_after(before).await, 0);
         let began = Instant::now();
-        let busy_until = line.continuous(None, writable);
-        let (mut input, mut heartbeat) = (false, false);
+        line.continuous(None, writable);
+        let (mut input, mut heartbeat, mut count) = (false, false, 0);
         // The next heartbeat is due after 500 ms at most. A client that only
         // reads sends nothing before the replies end.
-        while !(input && heartbeat) && (writable || began.elapsed() < Duration::from_millis(600))
-            || line.valve.lock().ready.as_ref().unwrap().count <= 100
-        {
-            assert!(Instant::now() < busy_until, "starved: input={input}, heartbeat={heartbeat}");
+        while !(input && heartbeat) && (writable || began.elapsed() < Duration::from_millis(600)) || count <= 100 {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            let valve = line.valve.lock();
-            let mut bytes = &valve.taken[before..];
+            let seen = line.while_busy(|valve| (valve.taken[before..].to_vec(), valve.ready.as_ref().unwrap().count));
+            let Some((sent, replies)) = seen else { panic!("starved: input={input}, heartbeat={heartbeat}") };
+            count = replies;
+            let mut bytes = &sent[..];
             while !bytes.is_empty() {
                 let message = deskpane_protocol::framing::decode_frame(bytes).unwrap();
                 match message.body {
@@ -945,8 +1004,9 @@ async fn a_busy_reader_allows_input_heartbeats_and_close() {
             }
         }
         // It also has to close while the replies go on.
-        let busy_until = line.stays_busy();
         let started = Instant::now();
+        let busy_until = started + Duration::from_secs(3);
+        line.replies_until(busy_until);
         line.client.disconnect();
         let mut bytes = Vec::new();
         let closed = tokio::time::timeout_at(busy_until.into(), line.peer.read_to_end(&mut bytes)).await;
@@ -954,7 +1014,8 @@ async fn a_busy_reader_allows_input_heartbeats_and_close() {
             assert!(started.elapsed() >= Duration::from_millis(240));
             assert!(bytes.is_empty());
         }
-        observations.push((input, heartbeat, matches!(closed, Ok(Ok(_)))));
+        let closed = line.while_busy(|_| matches!(closed, Ok(Ok(_)))).unwrap_or(false);
+        observations.push((input, heartbeat, closed));
     }
     assert_eq!(observations, [(true, true, true), (false, false, true)],
         "(ordinary input, periodic ping, EOF despite the reader) for writable and blocked streams");
