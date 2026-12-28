@@ -53,7 +53,11 @@ impl Fixture {
             .await
             .unwrap()
             .unwrap();
-        let (id, port) = rt.pairing_codes.lock().unwrap().endpoint.unwrap();
+        let (id, port) = rt
+            .codes()
+            .endpoint
+            .and_then(|ep| ep.location(std::net::Ipv4Addr::LOCALHOST.into()))
+            .unwrap();
         let addr = if let Some(url) = relay {
             timeout(Duration::from_secs(8), async {
                 while server.status().relay_url.is_none() {
@@ -491,6 +495,40 @@ async fn local_directory_and_number_retry() {
             reporter.observe(now(), Some("https://relay.example.org/"), false);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn locate_uses_only_the_tls_peer_address_family() {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    let f = Fixture::new().await;
+    let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 41001));
+    let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 41002));
+    for sockets in [vec![v6, v4], vec![v4], vec![v6], vec![]] {
+        f.rt.codes().endpoint =
+            crate::pairing::CodeEndpoint::from_sockets(f.addr.id, &sockets);
+        for peer in [v4, v6] {
+            let (mut client, mut host) = tokio::io::duplex(512);
+            write_json(
+                &mut client,
+                serde_json::json!({"version":1,"type":"locate","payload":{}}),
+            )
+            .await
+            .unwrap();
+            assert!(initial(&mut host, &f.rt, Some(peer.ip())).await.unwrap().is_none());
+            let mut data = vec![0; client.read_u32().await.unwrap() as usize];
+            client.read_exact(&mut data).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(reply["type"], "location");
+            let payload = &reply["payload"];
+            if sockets.contains(&peer) {
+                assert_eq!(payload["key"], f.addr.id.to_string());
+                assert_eq!(payload["port"], peer.port());
+                assert!(payload["pass"].is_string());
+            } else {
+                assert_eq!(payload, &serde_json::json!({}));
+            }
+        }
     }
 }
 
@@ -1459,7 +1497,11 @@ async fn quic_restart_forgets_visits() {
         .await
         .unwrap()
         .unwrap();
-    let (id, port) = f.rt.codes().endpoint.unwrap();
+    let (id, port) = f.rt
+        .codes()
+        .endpoint
+        .and_then(|ep| ep.location(std::net::Ipv4Addr::LOCALHOST.into()))
+        .unwrap();
     f.addr = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], port).into());
     assert!(f.rt.codes().host.attempts().is_none());
     assert!(matches!(
@@ -1926,7 +1968,7 @@ async fn tls_locate_to_quic_and_outside_budget() {
     let answer: serde_json::Value = serde_json::from_slice(&data).unwrap();
     let loc = &answer["payload"];
     let port = loc["port"].as_u64().unwrap() as u16;
-    assert_eq!(port, f.rt.codes().endpoint.unwrap().1);
+    assert!(f._server.bound_sockets().iter().any(|a| a.is_ipv4() && a.port() == port));
     f.addr = EndpointAddr::new(loc["key"].as_str().unwrap().parse().unwrap())
         .with_ip_addr((tls.local_addr.ip(), port).into());
     let pass = || {

@@ -1351,7 +1351,42 @@ async fn ephemeral_port_zero_allows_parallel_endpoints() {
 
 #[tokio::test]
 async fn occupied_fixed_udp_port_falls_back_to_ephemeral_port() {
-    let blocker = hold_udp_port();
+    falls_back_from(hold_udp_port()).await;
+}
+
+/// Windows answers "access denied" here, as for a port in a block that it
+/// reserved, and not "in use".
+#[cfg(windows)]
+#[tokio::test]
+async fn denied_fixed_udp_port_falls_back_to_ephemeral_port() {
+    use std::os::windows::io::FromRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        bind, setsockopt, socket, AF_INET6, INVALID_SOCKET, IPPROTO_IPV6, IPPROTO_UDP, IPV6_V6ONLY,
+        SOCKADDR_IN6, SOCK_DGRAM, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+    };
+    // Also starts Winsock.
+    let free = hold_udp_port();
+    let ip = free.local_addr().unwrap().ip();
+    // Both address families on every address, for this socket alone.
+    let blocker = unsafe {
+        let raw = socket(AF_INET6 as i32, SOCK_DGRAM, IPPROTO_UDP);
+        assert_ne!(raw, INVALID_SOCKET);
+        let owned = std::net::UdpSocket::from_raw_socket(raw as _);
+        for (level, option, value) in [(IPPROTO_IPV6, IPV6_V6ONLY, 0i32), (SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)] {
+            assert_eq!(setsockopt(raw, level, option, (&raw const value).cast(), 4), 0);
+        }
+        let mut any: SOCKADDR_IN6 = std::mem::zeroed();
+        any.sin6_family = AF_INET6;
+        assert_eq!(bind(raw, (&raw const any).cast(), size_of::<SOCKADDR_IN6>() as i32), 0);
+        owned
+    };
+    let port = blocker.local_addr().unwrap().port();
+    let denied = std::net::UdpSocket::bind((ip, port)).unwrap_err();
+    assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied, "{denied}");
+    falls_back_from(blocker).await;
+}
+
+async fn falls_back_from(blocker: std::net::UdpSocket) {
     let busy_port = blocker.local_addr().unwrap().port();
 
     let dir = tempfile::tempdir().unwrap();
@@ -1360,7 +1395,7 @@ async fn occupied_fixed_udp_port_falls_back_to_ephemeral_port() {
 
     let server = IrohServer::start_with_default_port(runtime, busy_port)
         .await
-        .expect("AddrInUse on fixed UDP port must gracefully fall back to port 0")
+        .expect("a fixed UDP port that cannot be had must gracefully fall back to port 0")
         .unwrap();
 
     let fallback_port = server

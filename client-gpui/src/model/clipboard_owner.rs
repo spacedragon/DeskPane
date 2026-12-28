@@ -33,6 +33,28 @@ const TAKE_LIMIT: Duration = Duration::from_secs(1);
 const MAX_RETRIES: u8 = 2;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// What a request and its polls are timed with. A test can stop it, so that
+/// slow file access on a busy computer does not use up the limit.
+#[derive(Clone, Copy, Debug, Default)]
+struct Clock {
+    #[cfg(test)]
+    stopped: Option<Instant>,
+}
+
+impl Clock {
+    fn now(self) -> Instant {
+        #[cfg(test)]
+        if let Some(at) = self.stopped {
+            return at;
+        }
+        Instant::now()
+    }
+
+    fn since(self, at: Instant) -> Duration {
+        self.now().saturating_duration_since(at)
+    }
+}
+
 // Open without truncation. A path check alone cannot protect a later open,
 // and even a regular file can be another name for an unrelated file.
 #[cfg(unix)]
@@ -268,17 +290,18 @@ impl Claim {
         file: &Path,
         turn: &Focus,
         pending: &mut Option<Request>,
+        clock: Clock,
         first: bool,
         still_may_use: impl FnOnce() -> bool,
     ) -> Option<(Self, Held)> {
         // Input events can cause many checks in a single frame. Never wait
         // for a lock here, and space out polls after contention.
         let request = pending.as_mut()?;
-        if request.poll_after.is_some_and(|at| Instant::now() < at) {
+        if request.poll_after.is_some_and(|at| clock.now() < at) {
             return None;
         }
         if !first {
-            request.poll_after = Some(Instant::now() + POLL_INTERVAL);
+            request.poll_after = Some(clock.now() + POLL_INTERVAL);
         }
         let held = try_lock(file, "lock").held()?;
         let intent = match shared(file, "intent") {
@@ -311,7 +334,7 @@ impl Claim {
             return None;
         }
         let _order = turn.guard(file, &read_open(&intent).ok()?)?;
-        if request.at.elapsed() >= TAKE_LIMIT {
+        if clock.since(request.at) >= TAKE_LIMIT {
             *pending = Some(request);
             return None;
         }
@@ -333,7 +356,7 @@ impl Claim {
         // If this fails half way, nobody has the clipboard.
         let name = claim.id.to_string();
         replace_record(&mut open_record(file, true).ok()?, name.as_bytes()).ok()?;
-        if request.at.elapsed() >= TAKE_LIMIT {
+        if clock.since(request.at) >= TAKE_LIMIT {
             request.before = Some(name.into_bytes());
             *pending = Some(request);
             return None;
@@ -416,7 +439,7 @@ impl Request {
     }
 
     fn register(
-        file: &Path, at: Instant, turn: &mut Focus, claim: Option<&Claim>,
+        file: &Path, clock: Clock, at: Instant, turn: &mut Focus, claim: Option<&Claim>,
         still_may_use: impl FnOnce() -> bool,
     ) -> Option<Self> {
         turn.register_after = None;
@@ -426,7 +449,7 @@ impl Request {
                 // A send can hold the shared lock. Keep the original ticket
                 // and snapshot until we can validate both under the lock.
                 turn.latest_order(file)?;
-                turn.register_after = Some(Instant::now() + POLL_INTERVAL);
+                turn.register_after = Some(clock.now() + POLL_INTERVAL);
                 return None;
             }
             Attempt::Lost => return None,
@@ -449,7 +472,7 @@ impl Request {
         };
         // Even an expired check must fence off the old owner. The intent
         // alone never grants access. A new generation will finish the turn.
-        if at.elapsed() >= TAKE_LIMIT {
+        if clock.since(at) >= TAKE_LIMIT {
             return Some(request);
         }
         let mut focus = match try_lock(file, "focus") {
@@ -537,6 +560,7 @@ pub struct ClipboardOwner {
     expired: Option<Request>,
     retries: u8,
     checked: Option<Instant>,
+    clock: Clock,
 }
 
 impl ClipboardOwner {
@@ -563,11 +587,24 @@ impl ClipboardOwner {
             expired: None,
             retries: 0,
             checked: None,
+            clock: Clock::default(),
         }
     }
 
     pub fn claim(&self) -> Option<&Arc<Claim>> {
         self.claim.as_ref()
+    }
+
+    /// Time stands still for this owner until `advance_to_next_poll`.
+    #[cfg(test)]
+    pub(crate) fn with_stopped_clock(mut self) -> Self {
+        self.clock.stopped = Some(Instant::now());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_to_next_poll(&mut self) {
+        *self.clock.stopped.as_mut().expect("the clock runs by itself") += POLL_INTERVAL;
     }
 
     /// A simulated window may poll only an outstanding, still eligible
@@ -576,7 +613,7 @@ impl ClipboardOwner {
     pub(crate) fn pending_focus_ticket(&self) -> Option<[u8; 24]> {
         let focus = self.focus.as_ref()?;
         let pending = focus.register_after.is_some()
-            || self.turned.as_ref().is_some_and(|request| request.at.elapsed() < TAKE_LIMIT);
+            || self.turned.as_ref().is_some_and(|request| self.clock.since(request.at) < TAKE_LIMIT);
         if !self.focused || !self.may_use || !pending || self.expired.is_some() || self.retries != 0 {
             return None;
         }
@@ -591,7 +628,7 @@ impl ClipboardOwner {
         let state = match (&self.expired, &self.turned) {
             (Some(request), _) if request.deferred => "expired before focus registration".into(),
             (Some(_), _) => "expired after focus registration".into(),
-            (_, Some(request)) => format!("pending {:?} deferred={}", request.at.elapsed(), request.deferred),
+            (_, Some(request)) => format!("pending {:?} deferred={}", self.clock.since(request.at), request.deferred),
             _ if self.focus.as_ref().is_some_and(|f| f.register_after.is_some()) => "waiting for intent".into(),
             _ if self.focused && self.focus.is_none() => "missing focus ticket".into(),
             _ if self.claim.is_some() => "claimed".into(),
@@ -633,7 +670,7 @@ impl ClipboardOwner {
     /// The next check must still verify permission and the same focus event.
     pub(crate) fn resume_expired(&mut self) {
         if self.focused && self.may_use && self.retries == MAX_RETRIES
-            && (self.expired.is_some() || self.turned.as_ref().is_some_and(|r| r.at.elapsed() >= TAKE_LIMIT))
+            && (self.expired.is_some() || self.turned.as_ref().is_some_and(|r| self.clock.since(r.at) >= TAKE_LIMIT))
         {
             self.retries = 0;
         }
@@ -649,15 +686,16 @@ impl ClipboardOwner {
     /// permission while the user is there. Merely being in front is not
     /// enough, since the news that another window came forward can be late.
     pub fn check(&mut self, still_may_use: impl Fn() -> bool, host: Option<&str>, focused: bool) -> Turn {
-        self.check_at(Instant::now(), still_may_use, host, focused)
+        self.check_at(self.clock.now(), still_may_use, host, focused)
     }
 
     fn check_at(&mut self, at: Instant, still_may_use: impl Fn() -> bool, host: Option<&str>, focused: bool) -> Turn {
+        let clock = self.clock;
         self.window_focus(focused);
         if self.host.as_deref() != host {
             // A Host change neither inherits ownership nor creates a focus.
             *self = Self {
-                host: host.map(Into::into), focus: self.focus.take(), focused, ..Self::new(self.file.take())
+                host: host.map(Into::into), focus: self.focus.take(), focused, clock, ..Self::new(self.file.take())
             };
         }
         let register = !self.may_use
@@ -669,7 +707,7 @@ impl ClipboardOwner {
         } else if register {
             self.retries = 0;
             self.turned = self.file.as_deref().and_then(|file| {
-                Request::register(file, at, self.focus.as_mut()?, self.claim.as_deref(), || {
+                Request::register(file, clock, at, self.focus.as_mut()?, self.claim.as_deref(), || {
                     may_use = still_may_use();
                     may_use
                 })
@@ -688,9 +726,9 @@ impl ClipboardOwner {
         if !may_use {
             return Turn::Theirs;
         }
-        let fresh = same && self.checked.is_some_and(|at| at.elapsed() < FRESH);
+        let fresh = same && self.checked.is_some_and(|at| clock.since(at) < FRESH);
         if !fresh || self.claim.as_ref().is_some_and(|claim| claim.ended.load(Ordering::Acquire)) {
-            self.checked = Some(Instant::now());
+            self.checked = Some(clock.now());
             if let Some(claim) = &self.claim {
                 match claim.verified_focus() {
                     Ok(_) => {}
@@ -713,10 +751,10 @@ impl ClipboardOwner {
         }
         // Revalidate a renewed registration on the next poll, just like a
         // deferred registration. Only a fresh claim can start a new lease.
-        if self.turned.as_ref().is_some_and(|request| request.at.elapsed() < TAKE_LIMIT)
+        if self.turned.as_ref().is_some_and(|request| clock.since(request.at) < TAKE_LIMIT)
             && let Some(file) = &self.file
             && let Some(turn) = &self.focus
-            && let Some((claim, held)) = Claim::take(file, turn, &mut self.turned, register, || {
+            && let Some((claim, held)) = Claim::take(file, turn, &mut self.turned, clock, register, || {
                 // Loss under the lock counts even if the next poll already
                 // sees a new grant and the window never lost focus.
                 self.may_use = still_may_use();
@@ -726,7 +764,7 @@ impl ClipboardOwner {
             self.claim = Some(Arc::new(claim));
             return Turn::Taken { held, again: std::mem::take(&mut self.lost) };
         }
-        if let Some(expired) = self.turned.take_if(|request| request.at.elapsed() >= TAKE_LIMIT) {
+        if let Some(expired) = self.turned.take_if(|request| clock.since(request.at) >= TAKE_LIMIT) {
             self.expired = Some(expired);
         }
         Turn::Theirs

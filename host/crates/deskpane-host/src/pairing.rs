@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
@@ -17,6 +18,30 @@ pub struct PairingInfo {
 
 pub const CODE_TTL: Duration = Duration::from_secs(300);
 
+/// The OS can assign different UDP ports to the two address families.
+#[derive(Clone, Copy)]
+pub(crate) struct CodeEndpoint {
+    pub id: deskpane_iroh::EndpointId,
+    ipv4: Option<u16>,
+    ipv6: Option<u16>,
+}
+
+impl CodeEndpoint {
+    pub fn from_sockets(id: deskpane_iroh::EndpointId, sockets: &[SocketAddr]) -> Option<Self> {
+        let ipv4 = sockets.iter().find(|a| a.is_ipv4()).map(SocketAddr::port);
+        let ipv6 = sockets.iter().find(|a| a.is_ipv6()).map(SocketAddr::port);
+        (ipv4.is_some() || ipv6.is_some()).then_some(Self { id, ipv4, ipv6 })
+    }
+
+    pub fn location(self, peer: IpAddr) -> Option<(deskpane_iroh::EndpointId, u16)> {
+        let port = match peer {
+            IpAddr::V4(_) => self.ipv4,
+            IpAddr::V6(_) => self.ipv6,
+        }?;
+        Some((self.id, port))
+    }
+}
+
 /// Shared by TLS and iroh. Only a local action opens a window. Neither
 /// regeneration nor changing peer identities resets the failure budget.
 #[derive(Default)]
@@ -27,7 +52,7 @@ pub(crate) struct PairingCodes {
     pub checks: Vec<deskpane_host_core::DiskCheck>,
     pub checking: std::collections::HashSet<[u8; 32]>,
     pub locates: std::collections::HashMap<std::net::IpAddr, VecDeque<Instant>>,
-    pub endpoint: Option<(deskpane_iroh::EndpointId, u16)>,
+    pub endpoint: Option<CodeEndpoint>,
     pub before_save: std::collections::HashMap<[u8; 32], crate::config::PairedClient>,
     pub writer_epoch: u64,
     pub writing: Option<[u8; 32]>,
