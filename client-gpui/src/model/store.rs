@@ -141,18 +141,15 @@ pub struct PairingStore {
     /// still says on until some later save, so no reload may believe it.
     /// Only the pairing that the user saw is changed in the file.
     unsaved_off: Mutex<HashMap<String, Grant>>,
-    /// Between this thread and those that save routes. The lock file is only
-    /// for other processes and never waits.
-    turn: Mutex<()>,
     #[cfg(test)]
     before_replace: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 // Never unlink this sidecar. Replacing the JSON changes its inode and would
 // allow a second process to lock a different file during the same transaction.
-pub(crate) struct PairingLock<'a>(fs::File, #[allow(dead_code)] parking_lot::MutexGuard<'a, ()>);
+pub(crate) struct PairingLock(fs::File);
 
-impl Drop for PairingLock<'_> {
+impl Drop for PairingLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
@@ -176,7 +173,6 @@ impl PairingStore {
         Self {
             file_path,
             unsaved_off: Mutex::default(),
-            turn: Mutex::default(),
             #[cfg(test)]
             before_replace: None,
         }
@@ -194,10 +190,7 @@ impl PairingStore {
         &self.file_path
     }
 
-    pub(crate) fn lock(&self) -> std::io::Result<PairingLock<'_>> {
-        // The other one only replaces a small file.
-        let turn = self.turn.try_lock_for(std::time::Duration::from_secs(1));
-        let turn = turn.ok_or(std::io::ErrorKind::WouldBlock)?;
+    pub(crate) fn lock(&self) -> std::io::Result<PairingLock> {
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -207,9 +200,10 @@ impl PairingStore {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(self.file_path.with_added_extension("lock"))?;
         // These mutations run on the UI thread. Report contention instead of
-        // freezing the app if another writer stalls.
+        // freezing the app if another writer stalls. The app itself never
+        // begins a second write before the first one has ended.
         file.try_lock()?;
-        Ok(PairingLock(file, turn))
+        Ok(PairingLock(file))
     }
 
     fn parse(&self, bytes: &[u8]) -> std::io::Result<ClientStoreData> {
@@ -292,6 +286,16 @@ impl PairingStore {
         })
     }
 
+    /// Removes the pairing that the user saw, not one that replaced it.
+    pub fn remove_pairing(
+        &self,
+        host: &PairedHostRecord,
+        current: &ClientStoreData,
+    ) -> std::io::Result<ClientStoreData> {
+        same_pairing(&current.hosts, host)?;
+        self.remove_host(&host.host_id, current)
+    }
+
     pub fn remove_host(
         &self,
         host_id: &str,
@@ -341,6 +345,12 @@ impl PairingStore {
             self.unsaved_off.lock().insert(host.host_id.clone(), Grant::of(host));
         }
         result
+    }
+
+    /// Off counts from now on, though `set_clipboard` follows later.
+    pub(crate) fn hold_clipboard_off(&self, host: &PairedHostRecord, shown: &mut ClientStoreData) {
+        self.unsaved_off.lock().insert(host.host_id.clone(), Grant::of(host));
+        self.keep_off(shown);
     }
 
     /// Whether the file may still say on for a device that was turned off.

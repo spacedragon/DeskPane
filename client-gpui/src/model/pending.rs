@@ -103,8 +103,8 @@ impl Pending {
     }
 
     /// Whether the Host may still keep the result.
-    pub fn alive(&self) -> bool {
-        alive(self.at_unix, now())
+    pub fn alive(&self, now: SystemTime) -> bool {
+        alive(self.at_unix, now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
     }
 
     fn save(&self) -> Option<Saved> {

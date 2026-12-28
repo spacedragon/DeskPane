@@ -696,12 +696,16 @@ fn an_open_dialog_drops_an_attempt_that_the_host_has_forgotten() {
     without_host(|control| {
         dialog(control, |view, cx| {
             let ctrl = view.read_with(cx, |view, _| view.controller.clone());
-            let mut lost = crate::model::pending::Pending::new([9; 16], Place::Quic(office().address));
-            lost.at_unix -= 15 * 60 - 3;
+            let lost = crate::model::pending::Pending::new([9; 16], Place::Quic(office().address));
             ctrl.update(cx, |ctrl, cx| {
                 pending().add(lost).unwrap();
                 ctrl.refresh_unfinished(cx);
             });
+            // It is read in the background.
+            while ctrl.read_with(cx, |ctrl, _| ctrl.unfinished().is_empty()) {
+                cx.run_until_parked();
+                std::thread::yield_now();
+            }
             draw(cx);
             cx.update(|window, cx| {
                 view.update(cx, |view, cx| {
@@ -710,9 +714,14 @@ fn an_open_dialog_drops_an_attempt_that_the_host_has_forgotten() {
                     assert!(view.pairing.retry.is_some());
                 });
             });
-            std::thread::sleep(std::time::Duration::from_secs(4));
-            cx.executor().advance_clock(std::time::Duration::from_secs(1));
-            draw(cx);
+            // Nothing changes until the Host has forgotten it.
+            let second = std::time::Duration::from_secs(1);
+            for (age, over) in [(15 * 60 - 60, false), (15 * 60, true)] {
+                ctrl.update(cx, |ctrl, _| ctrl.age_unfinished(second * age));
+                cx.executor().advance_clock(second);
+                draw(cx);
+                assert_eq!(view.read_with(cx, |view, _| view.pairing.retry.is_none()), over);
+            }
             view.read_with(cx, |view, cx| {
                 assert!(view.pairing.retry.is_none());
                 assert!(view.controller.read(cx).unfinished().is_empty());
