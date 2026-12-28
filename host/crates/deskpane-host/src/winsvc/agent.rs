@@ -10,14 +10,14 @@ use std::{sync::Arc, time::Instant};
 use tokio::sync::{mpsc, watch};
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 
-async fn wait_for_stop(id: u32, stop: &Handle, port: u16, host: &LocalHost) {
+async fn wait_for_stop(id: u32, stop: &Handle, port: u16, host: &LocalHost) -> bool {
     let mut next = Instant::now();
     while unsafe {
         WaitForSingleObject(stop.0, 0) == WAIT_TIMEOUT && WTSGetActiveConsoleSessionId() == id
     } {
         if host.retire_stalled_agent().await {
             tracing::warn!("Desktop cleanup stalled. Returning the agent to the service supervisor.");
-            return;
+            return true;
         }
         if Instant::now() >= next {
             host.publish_addresses(lan_route(port));
@@ -25,6 +25,7 @@ async fn wait_for_stop(id: u32, stop: &Handle, port: u16, host: &LocalHost) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    false
 }
 
 /// An installer start has a fresh SYSTEM-only event. Exercise our actual
@@ -123,11 +124,11 @@ pub fn run(id: u32) -> Result<()> {
     ));
     rt.virtual_display = Some(virtual_display.clone());
     let runtime = Arc::new(rt);
-    tokio::runtime::Builder::new_multi_thread()
+    let executor = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .build()?
-        .block_on(async {
+        .build()?;
+    let result = executor.block_on(async {
             let ticker = virtual_display.spawn_ticker();
             let server = start_tls_server(
                 &format!("0.0.0.0:{SERVICE_PORT}"),
@@ -152,6 +153,7 @@ pub fn run(id: u32) -> Result<()> {
                 move || desktop.input_error(),
             );
             host.publish_addresses(None);
+            let mut retiring = false;
             let result = tokio::select! {
                 res = ipc::serve(id, Channel::Status, &host) => res,
                 res = ipc::serve(id, Channel::Operator, &host) => res,
@@ -160,15 +162,32 @@ pub fn run(id: u32) -> Result<()> {
                 res = ipc::serve(id, Channel::ClipboardImage, &host) => res,
                 res = host.approvals(rx) => res,
                 () = confirm_ready(id, pending.as_ref(), &host, &server) => unreachable!(),
-                () = wait_for_stop(id, &stop, server.local_addr.port(), &host) => Ok(()),
+                stalled = wait_for_stop(id, &stop, server.local_addr.port(), &host) => {
+                    retiring = stalled;
+                    Ok(())
+                },
             };
             host.stop().await;
             server.shutdown().await;
             host.wait_until_released().await;
             host.runtime.finish_saves().await;
+            if retiring {
+                // A withdrawal could arrive between the retirement check
+                // and shutting down the last pipe. Never announce early.
+                while !host.runtime.unsaved.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    host.runtime.finish_saves().await;
+                }
+                if let Ok(event) = Handle::new(unsafe {
+                    OpenEventW(EVENT_MODIFY_STATE, 0, service::retiring_event(id).as_ptr())
+                }) {
+                    unsafe { SetEvent(event.0) };
+                }
+            }
             ticker.abort();
             // Only the display this application added, never the driver.
             virtual_display.shutdown().await;
             result
-        })
+        });
+    exit_agent(executor, result.is_ok())
 }

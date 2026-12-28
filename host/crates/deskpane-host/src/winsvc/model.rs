@@ -1275,3 +1275,67 @@ mod tests {
         assert!(agent_ready(4, 4, true, true));
     }
 }
+
+/// The service may force termination only after the agent signals that it
+/// has closed admission and drained withdrawals.
+#[derive(Default)]
+pub(crate) struct Retirement(Option<std::time::Instant>);
+
+impl Retirement {
+    pub(crate) fn overdue(&mut self, ready: bool, now: std::time::Instant) -> bool {
+        ready && now.duration_since(*self.0.get_or_insert(now)) >= std::time::Duration::from_secs(5)
+    }
+}
+
+/// A capture task may be blocked forever in a driver. The agent owns this
+/// process and has already completed all durable work.
+pub(crate) fn exit_agent(runtime: tokio::runtime::Runtime, success: bool) -> ! {
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    std::process::exit(if success { 0 } else { 1 })
+}
+
+#[test]
+fn retirement_requires_a_signal_and_gives_the_agent_time_to_exit() {
+    use std::time::{Duration, Instant};
+    let mut retirement = Retirement::default();
+    let now = Instant::now();
+    assert!(!retirement.overdue(false, now));
+    let signal = now + Duration::from_secs(600);
+    assert!(!retirement.overdue(true, signal));
+    assert!(!retirement.overdue(true, signal + Duration::from_secs(4)));
+    assert!(retirement.overdue(true, signal + Duration::from_secs(5)));
+    assert_eq!(reconcile(3, Some(3), true, false, false), Action::Retire);
+    assert_eq!(reconcile(3, None, false, false, false), Action::Spawn(3));
+}
+
+#[test]
+fn blocked_capture_worker_does_not_keep_the_agent_process_alive() {
+    use std::{process::Command, sync::mpsc, time::Duration};
+    const CHILD: &str = "DESKPANE_TEST_AGENT_EXIT";
+    if std::env::var_os(CHILD).is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let (began, started) = mpsc::channel();
+        runtime.spawn_blocking(move || {
+            began.send(()).unwrap();
+            loop { std::thread::park(); }
+        });
+        started.recv().unwrap();
+        exit_agent(runtime, true);
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "winsvc_model::blocked_capture_worker_does_not_keep_the_agent_process_alive"])
+        .env(CHILD, "1").spawn().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("blocked worker prevented exit");
+        }
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+}

@@ -123,6 +123,12 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
         if stop {
             report(SERVICE_STOP_PENDING, 0);
         }
+        if let Some(agent) = child.as_mut() {
+            let signaled = WaitForSingleObject(agent.retiring.0, 0) == WAIT_OBJECT_0;
+            if agent.retirement.overdue(signaled, Instant::now()) {
+                terminate_agent_job(&agent._job);
+            }
+        }
         let exited = child
             .as_ref()
             .is_some_and(|a| WaitForSingleObject(a.process.0, 0) != WAIT_TIMEOUT);
@@ -179,6 +185,14 @@ pub fn stop_event(id: u32) -> Vec<u16> {
     wide(format!(r"Global\DeskPaneHost.Stop.{id}"))
 }
 
+pub(super) fn retiring_event(id: u32) -> Vec<u16> {
+    wide(format!(r"Global\DeskPaneHost.Retiring.{id}"))
+}
+
+fn terminate_agent_job(job: &Handle) {
+    unsafe { TerminateJobObject(job.0, 1); }
+}
+
 pub(super) fn ready_event(id: u32) -> Vec<u16> {
     wide(format!(r"Global\DeskPaneHost.AgentReady.{id}"))
 }
@@ -188,6 +202,8 @@ struct Agent {
     process: Handle,
     stop: Handle,
     ready: Option<Handle>,
+    retiring: Handle,
+    retirement: Retirement,
     update: Option<update::Handoff>,
     _job: Handle,
 }
@@ -206,6 +222,7 @@ impl Agent {
                 Ok(h)
             };
             let stop = event(stop_event(id))?;
+            let retiring = event(retiring_event(id))?;
             let ready = checking.then(|| event(ready_event(id))).transpose()?;
             // Update events are optional. A name collision must never
             // prevent the agent from starting.
@@ -248,6 +265,8 @@ impl Agent {
                 process,
                 stop,
                 ready,
+                retiring,
+                retirement: Retirement::default(),
                 update,
                 _job: job,
             })
@@ -333,5 +352,38 @@ fn installer_confirmation_is_specific_to_one_start() -> Result<()> {
         assert_eq!(WaitForSingleObject(event.0, 0), WAIT_OBJECT_0);
         assert_eq!(WaitForSingleObject(other.0, 0), WAIT_TIMEOUT);
     }
+    Ok(())
+}
+
+#[test]
+fn supervisor_ends_a_stalled_job_after_the_retirement_deadline() -> Result<()> {
+    use std::{os::windows::io::AsRawHandle, process::Command};
+    const CHILD: &str = "DESKPANE_TEST_STALLED_JOB";
+    if std::env::var_os(CHILD).is_some() {
+        loop { thread::park(); }
+    }
+    let job = Handle::new(unsafe { CreateJobObjectW(null(), null()) })?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "winsvc::service::supervisor_ends_a_stalled_job_after_the_retirement_deadline"])
+        .env(CHILD, "1").spawn()?;
+    let process = child.as_raw_handle() as _;
+    let assigned = unsafe { AssignProcessToJobObject(job.0, process) };
+    if assigned == 0 {
+        let err = io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+    let mut timer = Retirement::default();
+    let started = Instant::now();
+    assert!(!timer.overdue(true, started));
+    assert_eq!(unsafe { WaitForSingleObject(process, 0) }, WAIT_TIMEOUT);
+    if timer.overdue(true, started + Duration::from_secs(5)) {
+        terminate_agent_job(&job);
+    }
+    let result = unsafe { WaitForSingleObject(process, 5000) };
+    if result != WAIT_OBJECT_0 { let _ = child.kill(); }
+    assert!(!child.wait()?.success());
+    assert_eq!(result, WAIT_OBJECT_0);
     Ok(())
 }
