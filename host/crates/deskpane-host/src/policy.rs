@@ -661,7 +661,7 @@ impl HostRuntime {
         })
     }
 
-    async fn synchronize(&self) -> Result<(), String> {
+    pub(crate) async fn synchronize(&self) -> Result<(), String> {
         let unsaved = self.unsaved.lock().unwrap().clone();
         let mut result = self.refresh_state().await;
         for withdrawal in unsaved {

@@ -7,6 +7,8 @@ use tokio::time::timeout;
 
 struct Fixture {
     desktop: Arc<MockDesktopBackend>,
+    audio: Arc<AudioProbe>,
+    picture: Arc<Picture>,
     _dir: tempfile::TempDir,
     _server: IrohServer,
     rt: Arc<HostRuntime>,
@@ -24,7 +26,10 @@ impl Fixture {
         store.save_state(&state).unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
         let mut runtime = HostRuntime::new(store, state, desktop.clone(), true, None);
-        runtime.video_stream_provider = Some(Arc::new(Picture));
+        let picture = Arc::new(Picture::default());
+        let audio = Arc::new(AudioProbe::default());
+        runtime.audio_stream_provider = Some(audio.clone());
+        runtime.video_stream_provider = Some(picture.clone());
         let rt = Arc::new(runtime);
         if let Some(url) = &relay {
             std::fs::write(
@@ -52,6 +57,8 @@ impl Fixture {
         };
         Self {
             desktop,
+            audio,
+            picture,
             _dir: dir,
             _server: server,
             rt,
@@ -637,9 +644,19 @@ use deskpane_protocol::{
     read_message, write_message, InputEvent, InputEventMessage, KeyCode, VideoCodec, VideoPresented,
 };
 
-struct Picture;
-struct Capture(VideoSink);
+#[derive(Default)]
+struct Picture(Arc<std::sync::Mutex<Option<Exit>>>);
+struct Exit(std::sync::mpsc::Receiver<()>);
+impl Drop for Exit {
+    fn drop(&mut self) {
+        tokio::task::block_in_place(|| self.0.recv_timeout(Duration::from_secs(3))).unwrap();
+    }
+}
+struct Capture(VideoSink, Arc<std::sync::Mutex<Option<Exit>>>);
 impl VideoStreamProducerHandle for Capture {
+    fn sender_lifetime(&self) -> Option<Box<dyn Send>> {
+        self.1.lock().unwrap().take().map(|l| Box::new(l) as _)
+    }
     fn request_idr(&self) {
         self.frame();
     }
@@ -685,7 +702,7 @@ impl VideoStreamProvider for Picture {
             target_bps: 6_000_000,
             rate: (true, Some(0)),
         });
-        let capture = Capture(sink);
+        let capture = Capture(sink, self.0.clone());
         capture.frame();
         Ok(Box::new(capture))
     }
@@ -796,6 +813,8 @@ async fn input_takeover(direct: bool) {
     use crate::desktop::mock::RecordedInput;
     use deskpane_protocol::{CaptureTarget, StartStream, StreamCursorMode};
     let f = Fixture::new().await;
+    let (release, wait) = std::sync::mpsc::channel();
+    *f.picture.0.lock().unwrap() = Some(Exit(wait));
     let guest = endpoint().await;
     let owner = endpoint().await;
     let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
@@ -905,8 +924,18 @@ async fn input_takeover(direct: bool) {
     while f.desktop.recorded_inputs().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let (release, wait) = tokio::sync::oneshot::channel();
-    f.rt.codes().cleanup = Some(wait);
+    for _ in 0..16 {
+        write_message(
+            &mut tx,
+            &WireMessage::v1(MessageBody::StopStream(deskpane_protocol::StopStream {
+                stream_id: 1,
+            })),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.rt.codes().tracked, 1 + usize::from(direct));
     let takeover = f.desktop(&owner, &saved, true, false);
     tokio::pin!(takeover);
     assert!(timeout(Duration::from_millis(250), &mut takeover)
@@ -931,17 +960,156 @@ async fn input_takeover(direct: bool) {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quic_input_takeover() {
     timeout(Duration::from_secs(15), input_takeover(false))
         .await
         .unwrap();
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires DESKPANE_LOOPBACK_ONLY=1 for isolated ICE"]
 async fn rtc_input_takeover() {
     assert!(deskpane_iroh::loopback_only());
     timeout(Duration::from_secs(15), input_takeover(true))
         .await
         .unwrap();
+}
+
+#[derive(Default)]
+struct AudioProbe(std::sync::atomic::AtomicBool);
+impl crate::audio_stream::AudioStreamProvider for AudioProbe {
+    fn start_stream(
+        &self,
+        _: deskpane_media_win::AudioCaptureConfig,
+        _: tokio::sync::mpsc::Sender<deskpane_media_win::AudioPipelineEvent>,
+    ) -> Result<Box<dyn crate::audio_stream::AudioStreamProducerHandle>, String> {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        Err("synthetic audio probe".into())
+    }
+}
+
+#[tokio::test]
+async fn quic_guest_audio_policy() {
+    for audio in [false, true] {
+        let f = Fixture::new().await;
+        let guest = endpoint().await;
+        let code = f.rt.create_code(Purpose::Temporary, audio).await.unwrap();
+        let token = token(f.exchange(&guest, &code, None, Some(f.pass())).await.1);
+        let conn = guest
+            .connect(f.addr.clone(), deskpane_iroh::ALPN_V2)
+            .await
+            .unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        write_message(
+            &mut tx,
+            &WireMessage::v1(MessageBody::Hello(Hello {
+                client_id: deskpane_iroh::device_id(guest.id()),
+                client_name: "Guest".into(),
+                auth_token: token,
+                capabilities: Capabilities {
+                    audio_stream: true,
+                    ..Default::default()
+                },
+                session: None,
+            })),
+        )
+        .await
+        .unwrap();
+        let MessageBody::Welcome(w) = read_message(&mut rx).await.unwrap().unwrap().body else {
+            panic!("no welcome")
+        };
+        assert_eq!(w.capabilities.audio_stream, audio);
+        write_message(
+            &mut tx,
+            &WireMessage::v1(MessageBody::StartAudioStream(
+                serde_json::from_str("{}").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let MessageBody::AudioStreamStatus(status) =
+                    read_message(&mut rx).await.unwrap().unwrap().body
+                {
+                    assert_eq!(
+                        status.state == deskpane_protocol::AudioStreamState::Starting,
+                        audio
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(f.audio.0.load(std::sync::atomic::Ordering::Relaxed), audio);
+    }
+}
+
+#[tokio::test]
+async fn stale_removal_after_watcher_and_repair() {
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let id = deskpane_iroh::device_id(ep.id());
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let old = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+    f.rt.store.fail_next_write();
+    assert!(f.rt.revoke_client(&id).await.is_err());
+    let retry = f.rt.unsaved_revocations(&id).pop().unwrap();
+    f.rt.synchronize().await.unwrap();
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let new = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+    f.rt.persist(retry).await.unwrap();
+    assert!(f.rt.store.read_current().unwrap().paired_clients[0].auth_token == new);
+    assert!(matches!(
+        f.desktop(&ep, &old, false, false).await.1,
+        MessageBody::Error(_)
+    ));
+    assert!(matches!(
+        f.desktop(&ep, &new, false, false).await.1,
+        MessageBody::Welcome(_)
+    ));
+}
+
+#[tokio::test]
+async fn quic_restart_forgets_visits() {
+    let mut f = Fixture::new().await;
+    let owner = endpoint().await;
+    let guest = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let saved = token(f.exchange(&owner, &code, None, Some(f.pass())).await.1);
+    let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+    let visitor = token(f.exchange(&guest, &code, None, Some(f.pass())).await.1);
+    let state = f.rt.store.read_current().unwrap();
+    let data = serde_json::to_string(&state).unwrap();
+    assert!(
+        !data.contains(&visitor)
+            && !data.contains(code.as_str())
+            && !data.contains(&deskpane_iroh::device_id(guest.id()))
+    );
+    assert!(f.rt.store.dir().join(crate::directory::DISABLED).exists());
+    let store = f.rt.store.clone();
+    drop(f._server);
+    f.rt = Arc::new(HostRuntime::new(
+        store,
+        state,
+        f.desktop.clone(),
+        true,
+        None,
+    ));
+    f._server = IrohServer::start_with_options(f.rt.clone(), 0, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let (id, port) = f.rt.codes().endpoint.unwrap();
+    f.addr = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], port).into());
+    assert!(f.rt.codes().host.attempts().is_none());
+    assert!(matches!(
+        f.desktop(&guest, &visitor, false, false).await.1,
+        MessageBody::Error(_)
+    ));
+    assert!(matches!(
+        f.desktop(&owner, &saved, false, false).await.1,
+        MessageBody::Welcome(_)
+    ));
 }

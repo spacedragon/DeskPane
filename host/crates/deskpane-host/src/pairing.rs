@@ -30,6 +30,8 @@ pub(crate) struct PairingCodes {
     pub writer_epoch: u64,
     pub writing: Option<[u8; 32]>,
     #[cfg(test)]
+    pub tracked: usize,
+    #[cfg(test)]
     pub cleanup: Option<oneshot::Receiver<()>>,
     pub reservation: Option<deskpane_host_core::Id>,
     pub live: Option<(

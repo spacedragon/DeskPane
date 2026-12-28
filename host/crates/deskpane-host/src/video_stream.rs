@@ -50,6 +50,8 @@ use tokio::sync::mpsc;
 
 /// Control handle for a running capture/encode producer (real Windows DXGI+NVENC/MFT or test provider).
 pub trait VideoStreamProducerHandle: Send + Sync {
+    #[cfg(test)]
+    fn sender_lifetime(&self) -> Option<Box<dyn Send>> { None }
     fn request_idr(&self);
     fn set_fps(&self, _fps: Option<u16>) {}
     fn stop(&self);
@@ -2004,7 +2006,11 @@ impl ActiveVideoStream {
         let shared = gate.clone();
         let tracker_task = tracker.clone();
         let (delivery_tx, mut delivery_rx) = mpsc::unbounded_channel::<DeliveryEvent>();
+        #[cfg(test)]
+        let lifetime = producer.sender_lifetime();
         let sender_task = tokio::spawn(async move {
+            #[cfg(test)]
+            let _lifetime = lifetime;
             let mut stats = UniMediaSendStats::default();
             let mut key_written: Option<Instant> = None;
             // End of the time that this task spent on purpose: it paces large

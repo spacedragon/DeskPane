@@ -2243,6 +2243,8 @@ async fn handle_control_session<S>(
         fn track(&mut self, task: tokio::task::AbortHandle) {
             self.senders.retain(|sender| !sender.is_finished());
             self.senders.push(task);
+            #[cfg(test)]
+            { self.runtime.codes().tracked = self.senders.len(); }
         }
 
         /// Accepts a token. Nothing held under an earlier one carries over.
