@@ -131,7 +131,9 @@ impl Credential {
     }
 
     pub(crate) fn grant_clipboard(&self, state: &mut HostState, _revision: u64) -> Option<()> {
-        self.find(state)?.clipboard_enabled = true;
+        let client = self.find(state)?;
+        if client.kind == deskpane_protocol::code::Kind::Browser { return None; }
+        client.clipboard_enabled = true;
         // Preserve a withdrawal that took effect before a failed save.
         #[cfg(target_os = "linux")]
         if _revision > state.device_clipboard_revision(&self.client_id) {
@@ -654,7 +656,11 @@ impl HostRuntime {
             use crate::short_id::key;
             let mut codes = self.pairing_codes.lock().unwrap();
             if current.control_enabled != next.control_enabled {
-                let stop = codes.host.set_access(next.control_enabled);
+                let stop = if self.service_gate.is_none() && !next.control_enabled {
+                    codes.host.pause_input()
+                } else {
+                    codes.host.set_access(next.control_enabled)
+                };
                 codes.stop(stop);
             }
             for old in &current.paired_clients {

@@ -322,6 +322,12 @@ impl Host {
         self.passes.insert(pass, now);
         Ok(pass)
     }
+    /// Check immediately before begin under the same lock. A matching
+    /// retry must wait without consuming a handshake or starting OPAQUE.
+    pub fn waiting_for_save(&self, start: &Start) -> bool {
+        start.retry && self.pending.as_ref().is_some_and(|p| p.claim.matches(start))
+    }
+
     pub fn begin(
         &mut self,
         now: Time,
@@ -625,6 +631,21 @@ impl Host {
         }
         (status, None)
     }
+    /// The standalone input switch leaves the existing paired viewer in
+    /// place. Managed access shutdown, by contrast, ends every desktop.
+    pub fn pause_input(&mut self) -> Option<Id> {
+        let viewer = match self.desktop {
+            Desktop::Live { guest: false, .. } => Some(self.desktop),
+            _ => None,
+        };
+        let stop = self.set_access(false);
+        if let Some(viewer) = viewer {
+            self.desktop = viewer;
+            return None;
+        }
+        stop
+    }
+
     pub fn set_access(&mut self, on: bool) -> Option<Id> {
         self.disabled = !on;
         if !on {

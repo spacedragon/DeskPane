@@ -104,7 +104,11 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         let result = {
             let mut codes = rt.pairing_codes.lock().unwrap();
             let number = codes.number;
-            codes.host.begin(now(), start, number)
+            if codes.host.waiting_for_save(&start) {
+                Err(Error::WaitForSave)
+            } else {
+                codes.host.begin(now(), start, number)
+            }
         };
         match result {
             Err(Error::WaitForSave) => tokio::time::sleep(Duration::from_millis(25)).await,
@@ -211,7 +215,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(Message::CodeResult {
             host_id: state.host_id.clone(),
             host_name: deskpane_protocol::code::clean_name(&state.host_name),
-            token: deskpane_protocol::code::Token(BASE64.encode(&*token.0)),
+            token: deskpane_protocol::code::Token(BASE64.encode(token.0.as_slice())),
         });
     }
 }
@@ -221,7 +225,7 @@ fn client(client_id: String, client_name: String, token: &Token, kind: Kind) -> 
         kind,
         client_id,
         client_name,
-        auth_token: BASE64.encode(&*token.0),
+        auth_token: BASE64.encode(token.0.as_slice()),
         clipboard_enabled: false,
         gamepad_enabled: app,
         terminal_enabled: app,
@@ -591,3 +595,6 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

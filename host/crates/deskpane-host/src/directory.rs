@@ -22,7 +22,7 @@ pub(crate) fn now() -> Time {
     }
 }
 
-fn client() -> Result<reqwest::Client, reqwest::Error> {
+pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
@@ -30,7 +30,7 @@ fn client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
-async fn put(client: &reqwest::Client, url: &str, body: Vec<u8>) -> Result<Reply, reqwest::Error> {
+pub(crate) async fn put(client: &reqwest::Client, url: &str, body: Vec<u8>) -> Result<Reply, reqwest::Error> {
     let mut response = client
         .put(url)
         .header("content-type", "application/json")
@@ -52,7 +52,7 @@ async fn put(client: &reqwest::Client, url: &str, body: Vec<u8>) -> Result<Reply
     Ok(Reply::parse(response.status().as_u16(), &data, retry))
 }
 
-async fn save(path: &Path, reporter: &Reporter) -> bool {
+pub(crate) async fn save(path: &Path, reporter: &Reporter) -> bool {
     let path = path.to_owned();
     let data = reporter.snapshot();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {

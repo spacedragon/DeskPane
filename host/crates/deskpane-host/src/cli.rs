@@ -219,7 +219,10 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
             let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
             let store = HostStore::new(state_dir)?;
             let state = store.load_state()?;
-            println!("{}", serde_json::to_string_pretty(&state.paired_clients)?);
+            let devices: Vec<_> = state.paired_clients.iter().map(|c|serde_json::json!({
+                "client_id":c.client_id,"client_name":c.client_name,"kind":c.kind
+            })).collect();
+            println!("{}", serde_json::to_string_pretty(&devices)?);
         }
         Commands::Revoke { client_id } => {
             let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);

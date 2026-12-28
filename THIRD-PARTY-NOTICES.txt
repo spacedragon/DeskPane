@@ -75,6 +75,7 @@ Components
   backon 1.7.0  [Linux, Windows, macOS]  Apache-2.0
   backon 1.7.1  [Web]  Apache-2.0
   backtrace 0.3.77  [Linux, Windows, macOS]  MIT
+  base16ct 0.2.0  [Linux, Windows, macOS]  MIT
   base16ct 1.0.0  [Linux, Web, Windows, macOS]  MIT
   base62 2.2.6  [Linux, Windows, macOS]  MIT
   base64 0.22.1  [Linux, Web, Windows, macOS]  MIT
@@ -118,6 +119,7 @@ Components
   combine 4.6.10  [Linux, Windows, macOS]  MIT
   concurrent-queue 2.5.0  [Linux, Windows, macOS]  MIT
   const-oid 0.10.3  [Linux, Web, Windows, macOS]  MIT
+  const-oid 0.9.6  [Linux, Windows, macOS]  MIT
   const-random 0.1.20  [Linux]  MIT
   constant_time_eq 0.6.2  [Linux, Web, Windows, macOS]  Apache-2.0
   cordyceps 0.3.5  [Linux, Web, Windows, macOS]  MIT
@@ -139,16 +141,19 @@ Components
   crossbeam-deque 0.8.8  [Linux, Windows, macOS]  MIT
   crossbeam-epoch 0.9.21  [Linux, Windows, macOS]  MIT
   crossbeam-utils 0.8.23  [Linux, Windows, macOS]  MIT
+  crypto-bigint 0.5.5  [Linux, Windows, macOS]  MIT
   crypto-common 0.1.7  [Linux, Windows, macOS]  MIT
   crypto-common 0.2.2  [Linux, Web, Windows, macOS]  MIT
   ctor 1.0.14  [macOS]  MIT
   ctr 0.10.1  [Linux, Web, Windows, macOS]  MIT
   ctutils 0.4.9  [Linux, Web, Windows, macOS]  MIT
+  curve25519-dalek 4.1.4  [Linux, Windows, macOS]  BSD-3-Clause
   curve25519-dalek 5.1.0  [Linux, Windows, macOS]  BSD-3-Clause
   curve25519-dalek 5.1.1  [Web]  BSD-3-Clause
   data-encoding 2.11.1  [Linux, Web, Windows, macOS]  MIT
   data-encoding-macro 0.1.21  [Linux, Web, Windows, macOS]  MIT
   data-url 0.3.2  [Linux, Windows, macOS]  MIT
+  der 0.7.10  [Linux, Windows, macOS]  MIT
   der 0.8.3  [Linux, Web, Windows, macOS]  MIT
   deranged 0.5.9  [Linux, Web, Windows, macOS]  MIT
   derive_more 2.1.1  [Linux, Web, Windows, macOS]  MIT
@@ -166,6 +171,7 @@ Components
   ed25519 3.0.0  [Linux, Web, Windows, macOS]  MIT
   ed25519-dalek 3.0.0  [Linux, Web, Windows, macOS]  BSD-3-Clause
   either 1.19.0  [Linux, Windows, macOS]  MIT
+  elliptic-curve 0.13.8  [Linux, Windows, macOS]  MIT
   encoding_rs 0.8.44  [Linux]  BSD-3-Clause AND MIT
   endi 1.1.1  [Linux]  MIT
   enum-iterator 2.3.0  [Linux, Windows, macOS]  0BSD
@@ -181,6 +187,7 @@ Components
   fastrand 2.5.0  [Linux, Web, Windows, macOS]  MIT
   fax 0.2.7  [Linux, Windows, macOS]  MIT
   fdeflate 0.3.7  [Linux, Windows, macOS]  MIT
+  ff 0.13.1  [Linux, Windows, macOS]  MIT
   filedescriptor 0.8.3  [Linux, macOS]  MIT
   fixedbitset 0.5.9  [Linux, Web, Windows, macOS]  MIT
   flagset 0.4.7  [Linux, Windows, macOS]  Apache-2.0
@@ -244,6 +251,7 @@ Components
   gpui_shared_string 0.3.0  [Linux, Windows, macOS]  Apache-2.0
   gpui_sum_tree 0.3.0  [Linux, Windows, macOS]  Apache-2.0
   gpui_util 0.3.0  [Linux, Windows, macOS]  Apache-2.0
+  group 0.13.0  [Linux, Windows, macOS]  MIT
   h2 0.4.21  [Linux, Windows, macOS]  MIT
   half 2.7.1  [Linux, Windows, macOS]  MIT
   harfrust 0.12.0  [Linux, Windows, macOS]  MIT
@@ -257,7 +265,9 @@ Components
   heapless 0.9.4  [Linux, Windows, macOS]  MIT
   hex 0.4.3  [Linux]  MIT
   hickory-proto 0.26.4  [Linux, Windows, macOS]  MIT
+  hkdf 0.12.4  [Linux, Windows, macOS]  MIT
   hkdf 0.13.0  [Linux]  MIT
+  hmac 0.12.1  [Linux, Windows, macOS]  MIT
   hmac 0.13.0  [Linux]  MIT
   html5ever 0.27.0  [Linux, Windows, macOS]  MIT
   http 1.6.0  [Linux, Web, Windows, macOS]  MIT
@@ -422,6 +432,7 @@ Components
   once_cell 1.21.4  [Linux, Web, Windows, macOS]  MIT
   once_cell_polyfill 1.70.2  [Windows]  MIT
   oo7 0.7.3  [Linux]  MIT
+  opaque-ke 4.0.1  [Linux, Windows, macOS]  MIT
   open 5.4.5  [Linux]  MIT
   openh264 0.9.10  [Linux]  BSD-2-Clause
   openh264-sys2 0.9.10  [Linux]  BSD-2-Clause
@@ -522,6 +533,7 @@ Components
   scopeguard 1.2.0  [Linux, Windows, macOS]  MIT
   sctp-proto 0.10.9  [Linux, Windows, macOS]  MIT
   seahash 4.1.0  [Linux, Windows, macOS]  MIT
+  sec1 0.7.3  [Linux, Windows, macOS]  MIT
   sec1 0.8.1  [Linux, Windows, macOS]  MIT
   security-framework 3.7.0  [macOS]  MIT
   security-framework-sys 2.17.0  [macOS]  MIT
@@ -641,6 +653,7 @@ Components
   uuid 1.29.3  [Linux, Windows, macOS]  MIT
   vec_map 0.8.2  [Windows, macOS]  MIT
   vigem-client 0.1.4  [Windows]  MIT
+  voprf 0.5.0  [Linux, Windows, macOS]  MIT
   vt100 0.18.1  [Linux, Windows, macOS]  MIT
   vte 0.15.0  [Linux, Windows, macOS]  MIT
   waker-fn 1.2.0  [Linux, Windows, macOS]  MIT
@@ -4077,6 +4090,7 @@ BSD-3-Clause
 
 Used by:
   - aws-lc-sys 0.48.0, copyright AWS-LC
+  - curve25519-dalek 4.1.4, copyright Isis Lovecruft, Henry de Valence
   - exr 1.74.3, copyright johannesvollmer
   - sha1_smol 1.0.1, copyright Armin Ronacher
 
@@ -5112,6 +5126,7 @@ Used by:
   - flume 0.12.0
   - futures-lite 2.7.0
   - glow 0.18.0
+  - group 0.13.0
   - inventory 0.3.25
   - itoa 1.0.19
   - khronos-egl 6.0.0
@@ -5120,6 +5135,7 @@ Used by:
   - mousiki 0.2.1
   - num_enum 0.7.6
   - once_cell 1.21.4
+  - opaque-ke 4.0.1
   - ordered-stream 0.2.0
   - parking 2.2.1
   - pin-project 1.2.0
@@ -5149,6 +5165,7 @@ Used by:
   - thiserror 2.0.24
   - unicode-ident 1.0.27
   - utf-8 0.7.6
+  - voprf 0.5.0
   - waker-fn 1.2.0
   - wasm-streams 0.5.0
   - wmi 0.18.4
@@ -5721,6 +5738,40 @@ Used by:
 ------------------------------------------------------------------------------
 
 Copyright (c) 2014 Alex Crichton
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
+  - base16ct 0.2.0
+------------------------------------------------------------------------------
+
+Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com)
+Copyright (c) 2022 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -6468,6 +6519,39 @@ THE SOFTWARE.
 MIT
 
 Used by:
+  - const-oid 0.9.6
+------------------------------------------------------------------------------
+
+Copyright (c) 2020-2022 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
   - const-random 0.1.20
   - hashbrown 0.14.5
   - hashbrown 0.16.1
@@ -6886,6 +6970,39 @@ DEALINGS IN THE SOFTWARE.
 MIT
 
 Used by:
+  - crypto-bigint 0.5.5
+------------------------------------------------------------------------------
+
+Copyright (c) 2021 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
   - crypto-common 0.1.7
 ------------------------------------------------------------------------------
 
@@ -7067,6 +7184,39 @@ DEALINGS IN THE SOFTWARE.
 MIT
 
 Used by:
+  - der 0.7.10
+------------------------------------------------------------------------------
+
+Copyright (c) 2020-2023 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
   - deranged 0.5.9
 ------------------------------------------------------------------------------
 
@@ -7153,6 +7303,7 @@ MIT
 
 Used by:
   - digest 0.10.7
+  - hmac 0.12.1
   - hmac 0.13.0
 ------------------------------------------------------------------------------
 
@@ -7392,6 +7543,39 @@ DEALINGS IN THE SOFTWARE.
 MIT
 
 Used by:
+  - elliptic-curve 0.13.8
+------------------------------------------------------------------------------
+
+Copyright (c) 2020-2022 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
   - encoding_rs 0.8.44
   - utf8_iter 1.1.0
   - utf_types 1.0.0
@@ -7599,6 +7783,35 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
+  - ff 0.13.1
+------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2017 Sean Bowe
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 MIT
@@ -9069,6 +9282,7 @@ SOFTWARE.
 MIT
 
 Used by:
+  - hkdf 0.12.4
   - hkdf 0.13.0
 ------------------------------------------------------------------------------
 
@@ -12023,6 +12237,39 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
+  - sec1 0.7.3
+------------------------------------------------------------------------------
+
+Copyright (c) 2021-2022 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 MIT
@@ -15526,6 +15773,25 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+------------------------------------------------------------------------------
+group 0.13.0: COPYRIGHT
+------------------------------------------------------------------------------
+
+Copyrights in the "group" library are retained by their contributors. No
+copyright assignment is required to contribute to the "group" library.
+
+The "group" library is licensed under either of
+
+ * Apache License, Version 2.0, (see ./LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0)
+ * MIT license (see ./LICENSE-MIT or http://opensource.org/licenses/MIT)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
 
 ------------------------------------------------------------------------------
 linux-raw-sys 0.12.1: COPYRIGHT
