@@ -43,6 +43,9 @@ pub enum Open {
 }
 
 impl Host {
+    pub fn is_paired(&self, key: Key) -> bool {
+        self.paired.contains(&key)
+    }
     pub fn guest(&self, key: Key) -> Option<&Guest> {
         self.guests.get(&key)
     }
