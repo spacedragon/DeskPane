@@ -75,11 +75,11 @@ jobs:
 
       - name: Rust clippy
         working-directory: host
-        run: cargo clippy --locked -p deskpane-host -p deskpane-code --all-targets -- -D warnings
+        run: cargo clippy --locked -p deskpane-host -p deskpane-code -p deskpane-host-core --all-targets -- -D warnings
 
       - name: Code exchange tests
         working-directory: host
-        run: cargo test --locked -p deskpane-code -p deskpane-protocol
+        run: cargo test --locked -p deskpane-code -p deskpane-protocol -p deskpane-host-core
 
       - name: Rust tests
         working-directory: host

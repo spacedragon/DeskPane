@@ -635,6 +635,10 @@ fn regression_reclaim_save() {
     pair(&mut h, 1, 0);
     h.tick(t(MINUTE));
     assert!(h.pending.is_none());
+    let check = h.take_disk_check().unwrap();
+    assert!(check.key == [9; 32] && !check.withdrawn);
+    assert!(h.take_disk_check().is_none());
+    h.create(t(MINUTE), LongTerm, false).unwrap();
     let x = h.begin(t(MINUTE), start(2), None).unwrap();
     assert!(matches!(
         h.resolve(t(MINUTE), x, proof(9), true),
@@ -719,4 +723,89 @@ fn browser_save_and_request_binding() {
             ))
         }
     }
+}
+
+#[test]
+fn retry_ends_unclaimed_attempt_even_after_device_restart() {
+    for (purpose, peer) in [(Temporary, 1), (LongTerm, 9)] {
+        let mut h = Host::default();
+        h.create(t(0), purpose, false).unwrap();
+        let x = h.begin(t(0), start(1), None).unwrap();
+        let before = h.attempts();
+        assert!(matches!(
+            h.begin(t(0), retry(1, peer), None),
+            Err(Error::RetryUnknown)
+        ));
+        assert_eq!(h.attempts(), before);
+        assert!(matches!(
+            h.resolve(t(1), x, proof(peer), true),
+            Err(Error::Refused)
+        ));
+        assert!(h.pending.is_none() && h.guests.is_empty());
+    }
+}
+#[test]
+fn retry_ends_waiting_proof() {
+    let mut h = Host::default();
+    let guard = pair(&mut h, 1, 0);
+    let x = h.begin(t(0), start(2), None).unwrap();
+    let Ok(Outcome::Wait(v)) = h.resolve(t(0), x, proof(8), true) else {
+        panic!()
+    };
+    assert!(matches!(
+        h.begin(t(0), retry(2, 8), None),
+        Err(Error::RetryUnknown)
+    ));
+    assert!(h.saved(t(1), guard, None).is_err());
+    assert!(matches!(h.admit(t(1), v, true), Err(Error::Refused)));
+}
+#[test]
+fn retry_waits_for_claimed_device_after_restart() {
+    for success in [true, false] {
+        let mut h = Host::default();
+        let guard = pair(&mut h, 1, 0);
+        assert!(matches!(
+            h.begin(t(0), retry(1, 9), None),
+            Err(Error::WaitForSave)
+        ));
+        assert_eq!(
+            h.saved(t(1), guard, success.then(Token::default)).is_ok(),
+            success
+        );
+        let r = h.begin(t(2), retry(1, 9), None);
+        if success {
+            let _token = grant(h.resolve(t(2), r.unwrap(), proof(9), true));
+        } else {
+            assert!(matches!(r, Err(Error::RetryUnknown)))
+        }
+    }
+}
+#[test]
+fn abandoned_save_voids_only_its_code() {
+    let mut h = Host::default();
+    drop(pair(&mut h, 1, 0));
+    h.tick(t(1));
+    assert!(h.current.is_none());
+}
+#[test]
+fn revoke_detects_abandoned_writer() {
+    let mut h = Host::default();
+    drop(pair(&mut h, 1, 0));
+    let id = h.current.as_ref().unwrap().record.id;
+    assert_eq!(h.revoke(id).0, Revocation::CheckDisk);
+    let check = h.take_disk_check().unwrap();
+    assert!(check.withdrawn && check.key == [9; 32]);
+}
+
+#[test]
+fn abandoned_writer_preserves_replacement_and_reports_withdrawal() {
+    let mut h = Host::default();
+    let guard = pair(&mut h, 1, 0);
+    let old = h.current.as_ref().unwrap().record.id;
+    let replacement = h.create(t(1), Temporary, false).unwrap().0;
+    assert_eq!(h.revoke(old).0, Revocation::Pending);
+    drop(guard);
+    let check = h.take_disk_check().unwrap();
+    assert!(check.key == [9; 32] && check.withdrawn && check.code == old);
+    assert_eq!(h.current.as_ref().unwrap().record.id, replacement);
 }

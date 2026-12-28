@@ -358,8 +358,13 @@ Use the four-byte big-endian length prefix with exactly one UTF-8 JSON
 object per payload. Check the 1 to 2048 byte bound before allocation.
 Each object has one member named below whose value is an object.
 Reject unknown fields, positional arrays and explicit nulls. Binary fields use unpadded base64url without JSON
-escapes. Sizes below are decoded bytes. Text is nonblank without control
-characters, measured in UTF-8 bytes. Omit absent optional fields.
+escapes. Sizes below are decoded bytes. Text is nonblank, measured in UTF-8 bytes. Reject Unicode control characters
+(category Cc) and bidirectional controls (U+061C, U+200E, U+200F, U+202A
+through U+202E and U+2066 through U+2069). Allow U+200C and U+200D in names
+for script shaping and joined emoji. Before sending `name` or `host_name`,
+remove forbidden characters and truncate at a UTF-8 character boundary
+within 128 bytes. Use `DeskPane` if the result is blank. Receivers reject
+invalid text. Omit absent optional fields.
 
 | Member | Fields |
 | --- | --- |

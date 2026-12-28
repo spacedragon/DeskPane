@@ -45,6 +45,7 @@ impl Reply {
             (409, Some("conflict"), Some(t)) => Self::Conflict(t),
             (400, Some("bad_request"), _) => Self::BadRequest,
             (429, Some("limited"), _) => Self::Limited(delay),
+            (429, _, _) if retry_seconds.is_none() => Self::Unavailable(15_000),
             _ => Self::Unavailable(delay),
         }
     }
@@ -78,6 +79,7 @@ struct Flight {
 pub enum Update {
     None,
     Changed(Number),
+    ChangeFailed,
     ChangeLimited { retry_ms: u64 },
 }
 #[derive(Default)]
@@ -122,13 +124,20 @@ impl Reporter {
     }
     /// Connected home relay. None pauses all reports. Set reenabled only
     /// on an explicit switch from disabled to enabled, never on startup.
-    pub fn observe(&mut self, now: Time, relay: Option<&str>, reenabled: bool) {
+    pub fn observe(&mut self, now: Time, relay: Option<&str>, reenabled: bool) -> Update {
         let relay = relay.filter(|r| valid(r));
         if relay != self.relay.as_ref().map(|(r, _)| r.as_str()) {
             self.relay = relay.map(|s| (s.to_owned(), now.mono_ms));
             self.blocked = false;
         }
         self.force |= reenabled && self.number().is_some();
+        if relay.is_none() && self.change && self.flight.is_none() {
+            self.force = false;
+            self.change = false;
+            self.saved.recover = false;
+            return Update::ChangeFailed;
+        }
+        Update::None
     }
     fn roll_day(&mut self, now: Time) {
         if now.unix_ms / DAY != self.saved.day {
@@ -140,9 +149,19 @@ impl Reporter {
             self.saved.changes = 0;
         }
     }
+    // The longest directory wait ends at the next UTC midnight. Discard
+    // an impossible wall deadline after clock correction, even on restart.
+    fn waiting(&mut self, now: Time) -> bool {
+        if self.saved.put_after.saturating_sub(now.unix_ms) > DAY {
+            self.saved.put_after = 0;
+        }
+        now.mono_ms < self.next || now.unix_ms < self.saved.put_after
+    }
+    /// A false result rejects the click immediately. Poll now on success.
     pub fn change(&mut self, now: Time) -> bool {
         self.roll_day(now);
-        if self.number().is_none()
+        if self.waiting(now)
+            || self.number().is_none()
             || self.relay.is_none()
             || self.flight.is_some()
             || self.change
@@ -174,17 +193,15 @@ impl Reporter {
             self.flight = None;
             self.unavailable(now, 0);
         }
-        let (relay, since) = self.relay.as_ref()?;
-        if self.flight.is_some() || self.blocked || now.mono_ms < self.next {
+        if self.flight.is_some() || self.blocked || self.waiting(now) {
             return None;
         }
+        let (relay, since) = self.relay.as_ref()?;
         let known = self.number().is_some();
         if !known && !active && !created {
             return None;
         }
-        if !self.change && now.unix_ms < self.saved.put_after {
-            return None;
-        }
+
         let due = known
             && (now.unix_ms >= self.saved.due
                 || self.saved.due.saturating_sub(now.unix_ms) > 8 * DAY);
@@ -234,8 +251,17 @@ impl Reporter {
     }
     fn unavailable(&mut self, now: Time, delay: u64) {
         self.change = false;
-        self.backoff = (self.backoff * 2).clamp(10_000, 10 * MINUTE);
-        self.next = now.mono_ms.saturating_add(delay.max(self.backoff));
+        let wait = if self.backoff == 0 {
+            if delay == 0 {
+                10_000
+            } else {
+                delay
+            }
+        } else {
+            (self.backoff * 2).min(10 * MINUTE).max(delay)
+        };
+        self.backoff = wait.min(10 * MINUTE);
+        self.next = now.mono_ms.saturating_add(wait);
     }
     pub fn complete(&mut self, now: Time, report: Report, reply: Reply) -> Update {
         self.finish(now, report.id, reply)
@@ -249,7 +275,8 @@ impl Reporter {
         match reply {
             Reply::Accepted(n) => {
                 let changed = self.number().is_some_and(|old| old != n);
-                if change || (self.saved.recover && changed) {
+                let changing = change || self.saved.recover;
+                if changing && changed {
                     self.saved.changes = self.saved.changes.saturating_add(1);
                 }
                 if !change && self.saved.number.is_some() && self.saved.relay != relay {
@@ -270,25 +297,33 @@ impl Reporter {
                 self.backoff = 0;
                 return if changed {
                     Update::Changed(n)
+                } else if changing {
+                    Update::ChangeFailed
                 } else {
                     Update::None
                 };
             }
             Reply::Clock(t) | Reply::Conflict(t) => {
+                self.suggestion = Some((t, now.mono_ms.saturating_add(1000)));
                 if self.corrected {
                     self.unavailable(now, 0);
+                    if change {
+                        self.saved.recover = false;
+                        return Update::ChangeFailed;
+                    }
                 } else {
                     self.next = self.next.saturating_add(1000);
                     self.corrected = true;
                 }
-                self.suggestion = Some((t, self.next));
+
                 self.force = true;
             }
             Reply::BadRequest => {
                 self.blocked = true;
-                if change {
+                if change || self.saved.recover {
                     self.saved.recover = false;
                     self.change = false;
+                    return Update::ChangeFailed;
                 }
             }
             Reply::Limited(delay) => {
@@ -490,8 +525,8 @@ mod tests {
             assert!(r.change(t(0)));
             assert!(r.poll(t(0), &key(), true, true).is_some());
             r.respond(t(0), reply);
-            assert!(r.poll(t(9999), &key(), true, true).is_none());
-            assert_eq!(bytes(r.poll(t(10000), &key(), true, true).unwrap())[22], 1);
+            assert!(r.poll(t(6999), &key(), true, true).is_none());
+            assert_eq!(bytes(r.poll(t(7000), &key(), true, true).unwrap())[22], 1);
         }
         let mut r = ready();
         assert!(r.change(t(0)));
@@ -645,5 +680,89 @@ mod tests {
             bytes(r.poll(t(DAY + MINUTE), &key(), false, false).unwrap())[22],
             1
         );
+    }
+    #[test]
+    fn reject_change_during_backoff() {
+        for reply in [Reply::Unavailable(0), Reply::Limited(DAY)] {
+            let mut r = ready();
+            r.observe(t(0), Some(OTHER), true);
+            r.poll(t(0), &key(), false, false).unwrap();
+            r.respond(t(0), reply);
+            assert!(!r.change(t(1)));
+            r.observe(t(2), None, false);
+            r.observe(t(3), Some(OTHER), true);
+            assert_eq!(bytes(r.poll(t(DAY), &key(), false, false).unwrap())[22], 1);
+        }
+    }
+    #[test]
+    fn disconnect_cancels_unsent_change() {
+        let mut r = ready();
+        assert!(r.change(t(0)));
+        assert_eq!(r.observe(t(1), None, false), Update::ChangeFailed);
+        r.observe(t(2), Some(RELAY), true);
+        assert_eq!(bytes(r.poll(t(2), &key(), false, false).unwrap())[22], 1);
+    }
+    #[test]
+    fn corrected_clock_drops_put_deadline() {
+        let far = Time {
+            mono_ms: 0,
+            unix_ms: 400 * DAY,
+        };
+        let mut r = Reporter::default();
+        r.observe(far, Some(RELAY), false);
+        r.poll(far, &key(), true, true).unwrap();
+        r.respond(far, Reply::Accepted(number()));
+        r.observe(far, Some(OTHER), true);
+        r.poll(far, &key(), false, false).unwrap();
+        r.respond(far, Reply::Limited(MINUTE));
+        assert!(r.poll(t(9 * DAY), &key(), false, false).is_some());
+    }
+    #[test]
+    fn clock_after_backoff_signs_current_time() {
+        let mut r = Reporter::default();
+        r.observe(t(0), Some(RELAY), false);
+        r.corrected = true;
+        r.backoff = 10 * MINUTE;
+        r.poll(t(0), &key(), true, true).unwrap();
+        r.respond(t(0), Reply::Clock(5000));
+        let data = r.poll(t(10 * MINUTE), &key(), true, true).unwrap();
+        assert_eq!(signed_at(data), 5000 + 10 * MINUTE - 1000);
+    }
+    #[test]
+    fn failed_changes_notify_the_ui() {
+        for reply in [Reply::BadRequest, Reply::Clock(4000), Reply::Unavailable(0)] {
+            let mut r = ready();
+            assert!(r.change(t(0)));
+            r.poll(t(0), &key(), false, false).unwrap();
+            let update = match reply {
+                Reply::Clock(_) => {
+                    r.respond(t(0), Reply::Conflict(1000));
+                    r.poll(t(1000), &key(), false, false).unwrap();
+                    r.respond(t(1000), reply)
+                }
+                Reply::Unavailable(_) => {
+                    r.respond(t(0), reply);
+                    r.poll(t(10000), &key(), false, false).unwrap();
+                    r.respond(t(10000), Reply::Accepted(number()))
+                }
+                _ => r.respond(t(0), reply),
+            };
+            assert_eq!(update, Update::ChangeFailed);
+        }
+    }
+    #[test]
+    fn edge_backoff_doubles_from_first_wait() {
+        for (header, first) in [(None, 15000), (Some(7), 7000), (Some(23), 23000)] {
+            let mut r = ready();
+            assert!(r.change(t(0)));
+            r.poll(t(0), &key(), false, false).unwrap();
+            let mut now = 0;
+            for delay in [first, first * 2] {
+                r.respond(t(now), Reply::parse(429, b"error code: 1015", header));
+                now += delay;
+                assert!(r.poll(t(now - 1), &key(), false, false).is_none());
+                assert_eq!(bytes(r.poll(t(now), &key(), false, false).unwrap())[22], 1);
+            }
+        }
     }
 }

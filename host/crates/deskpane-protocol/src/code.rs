@@ -130,12 +130,32 @@ impl<'de> serde::de::Visitor<'de> for Shape {
     }
 }
 
+fn forbidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Prepare a local client or host name before constructing the wire message.
+/// Incoming frames are validated strictly and never silently repaired.
+pub fn clean_name(input: &str) -> String {
+    let mut name = String::new();
+    for c in input.chars().filter(|c| !forbidden(*c)) {
+        if name.len() + c.len_utf8() > 128 {
+            break;
+        }
+        name.push(c);
+    }
+    if name.trim().is_empty() {
+        "DeskPane".into()
+    } else {
+        name
+    }
+}
+
 impl Message {
     fn validate(&self) -> Result<(), Invalid> {
         fn text(s: &str, max: usize) -> bool {
-            !s.trim().is_empty() && s.len() <= max && !s.chars().any(|c| c.is_control() || matches!(c,
-                '\u{ad}'|'\u{34f}'|'\u{61c}'|'\u{180e}'|'\u{200b}'..='\u{200f}'|
-                '\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'|'\u{e0000}'..='\u{e007f}'))
+            !s.trim().is_empty() && s.len() <= max && !s.chars().any(forbidden)
         }
         let valid = match self {
             Self::CodeStart { version, entry, .. } => {
