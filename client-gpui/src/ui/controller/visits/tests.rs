@@ -129,6 +129,28 @@ impl App {
         self.app.run_until_parked();
     }
 
+    fn dials(&mut self) -> u64 {
+        self.act(|ctrl, _| ctrl.host_client.dials())
+    }
+
+    /// The Hellos since the last call: automatic, and with a takeover.
+    fn hellos(&mut self) -> Vec<(bool, bool)> {
+        self.act(|ctrl, _| std::mem::take(&mut *ctrl.host_client.hellos.lock()))
+    }
+
+    /// The app notices at once that its connection is gone, and the Host does
+    /// not. From now on the time of reconnects moves only with `pass`.
+    fn notice_loss(&mut self) {
+        self.act(|ctrl, _| {
+            ctrl.disconnect_host();
+            ctrl.manual_disconnect = false;
+            ctrl.visit_left();
+            ctrl.lifecycle.host_link = HostLink::Error("lost".into());
+            ctrl.advance_retry(Duration::ZERO);
+            ctrl.last_disconnect_at = Some(ctrl.retry_clock.now());
+        });
+    }
+
     fn panel(&mut self) -> Panel {
         self.act(|ctrl, _| ctrl.session_panel()).expect("a panel")
     }
@@ -1098,7 +1120,8 @@ impl Loss {
 
     /// The app notices the loss too and dials without an answer.
     fn dialling(&mut self) {
-        self.app.until("a new dial", |ctrl| matches!(ctrl.host_link(), HostLink::Connecting));
+        let before = self.app.dials();
+        self.app.until("a new dial", |ctrl| ctrl.host_client.dials() > before);
     }
 
     fn restore(&mut self) {
@@ -1127,14 +1150,190 @@ fn owner(rt: &deskpane_host::session::HostRuntime) -> Option<String> {
     shared_runtime().block_on(async { rt.active_session_client_id.lock().await.clone() })
 }
 
-#[test]
-fn a_paired_app_keeps_its_desktop_when_the_host_notices_no_loss() {
+const BY_ITSELF: (bool, bool) = (true, false);
+const TAKEOVER: (bool, bool) = (false, true);
+
+/// Nobody has noticed the loss yet.
+fn away_for_3_seconds(visitor: bool) {
     let mut test = Loss::new();
+    let dials = test.app.dials();
+    test.app.hellos();
     test.cable.set(true);
-    assert_eq!(test.visitor_asks(), Seen::Refused(Refusal::InUse));
+    test.app.pass(Duration::from_secs(3));
+    if visitor {
+        assert_eq!(test.visitor_asks(), Seen::Refused(Refusal::InUse));
+    }
     test.restore();
     test.returned();
+    assert_eq!(test.app.dials(), dials);
+    assert!(test.app.hellos().is_empty());
     test.app.act(|ctrl, _| assert!(!ctrl.took_over));
+}
+
+#[test]
+fn a_paired_app_keeps_its_desktop_after_3_seconds_without_network() {
+    away_for_3_seconds(false);
+}
+
+#[test]
+fn a_paired_app_keeps_its_desktop_after_3_seconds_with_a_visitor_waiting() {
+    away_for_3_seconds(true);
+}
+
+/// Both sides notice the loss after 6 seconds. The app dials 4 seconds later
+/// and then 8 seconds after that dial has failed.
+fn away_until_the_host_has_noticed(seconds: u64, visitor: bool) {
+    let mut test = Loss::new();
+    let owner = test.owner();
+    test.cable.set(true);
+    test.app.notice_loss();
+    test.freed();
+    let dials = test.app.dials();
+    test.app.hellos();
+    if visitor {
+        assert_eq!(test.visitor_asks(), Seen::Connected("Office".into()));
+    }
+    let mut failed = 0;
+    let mut next = 4;
+    if seconds >= 6 + 4 {
+        test.app.pass(Duration::from_secs(4));
+        assert_eq!(test.app.dials(), dials + 1);
+        test.app.until("the end of a dial without network", |ctrl| {
+            matches!(ctrl.host_link(), HostLink::Error(_))
+        });
+        assert!(test.app.hellos().is_empty(), "nobody heard it");
+        (failed, next) = (1, 8);
+    }
+    test.app.pass(Duration::from_secs(next - 1));
+    assert_eq!(test.app.dials(), dials + failed, "no dial before its time");
+    test.cable.set(false);
+    test.app.pass(Duration::from_secs(1));
+    assert_eq!(test.app.dials(), dials + failed + 1);
+    if !visitor {
+        test.app.connected();
+        assert_eq!(test.app.hellos(), [BY_ITSELF]);
+        assert_eq!(test.owner(), owner);
+        assert_eq!(test.app.dials(), dials + failed + 1);
+        return;
+    }
+    test.app.until("the question", |ctrl| {
+        matches!(ctrl.session_panel(), Some(Panel::TakeOver { .. }))
+            && matches!(ctrl.host_link(), HostLink::Error(_))
+    });
+    assert_eq!(test.app.hellos(), [BY_ITSELF]);
+    for _ in 0..60 {
+        test.app.pass(Duration::from_secs(1));
+    }
+    assert_eq!(test.app.dials(), dials + failed + 1, "it waits for a click");
+    assert_ne!(test.owner(), owner);
+    test.app.take_over();
+    test.app.connected();
+    assert_eq!(test.app.hellos(), [TAKEOVER]);
+    assert_eq!(test.app.dials(), dials + failed + 2);
+    assert_eq!(test.owner(), owner);
+}
+
+#[test]
+fn a_paired_app_returns_after_8_seconds_without_network() {
+    away_until_the_host_has_noticed(8, false);
+}
+
+#[test]
+fn a_paired_app_asks_after_8_seconds_when_a_visitor_was_faster() {
+    away_until_the_host_has_noticed(8, true);
+}
+
+#[test]
+fn a_paired_app_returns_after_20_seconds_without_network() {
+    away_until_the_host_has_noticed(20, false);
+}
+
+#[test]
+fn a_paired_app_asks_after_20_seconds_when_a_visitor_was_faster() {
+    away_until_the_host_has_noticed(20, true);
+}
+
+/// The first connection to a Host with another relay finds the new route. All
+/// later ones use it, without asking the directory again.
+#[test]
+fn a_new_relay_serves_files_then_the_question_and_the_takeover() {
+    use crate::transport::{
+        FileTransferConnection,
+        code::tests::relay,
+        directory::{
+            TEST_DIRECTORY,
+            tests::{http, record, serve},
+        },
+        file_transfer::FileTransferClientEvent as File,
+    };
+
+    let rt = shared_runtime();
+    let ((old_server, old), (_new_server, new)) = rt.block_on(async { (relay().await, relay().await) });
+    let (mut host, mut app) = (host("Office"), App::new());
+    app.enter(host.way(), &code(&host, Purpose::LongTerm));
+    app.connected();
+    let key = host.key();
+    let ticket = |url: &deskpane_iroh::RelayUrl| {
+        let addr = deskpane_iroh::EndpointAddr::new(key.public()).with_relay_url(url.clone());
+        format!("{}{}", deskpane_iroh::PREFIX, deskpane_iroh::EndpointTicket::new(addr))
+    };
+    // The saved pairing knows only the relay from before.
+    app.act(|ctrl, cx| {
+        ctrl.exit_desktop_session("test", cx);
+        let known = PairedHostRecord { address: ticket(&old), ..ctrl.store_data.hosts[0].clone() };
+        ctrl.store_data = ctrl.pairing_store.upsert_host(known, &ctrl.store_data).unwrap();
+    });
+    crate::transport::client::host_runtime().block_on(host.use_relay(&new));
+    drop(old_server);
+    // A directory names only encrypted relays. Tests read this as the local one.
+    let named = new.to_string().replacen("http:", "https:", 1);
+    let answer = http(200, "", &format!(r#"{{"record":"{}"}}"#, record(&key, 1, &named)));
+    let (directory, asked) = rt.block_on(serve(answer));
+    TEST_DIRECTORY.set(Some(directory));
+    app.restart();
+    TEST_DIRECTORY.set(None);
+
+    let (files, events) = app.act(|ctrl, _| {
+        FileTransferConnection::new(
+            ctrl.store_data.hosts[0].clone(),
+            ctrl.store_data.client_id.clone(),
+            "Client".into(),
+            ctrl.host_client.transport(),
+            Default::default(),
+        )
+    });
+    files.connect(None);
+    app.until("the files over the new relay", |_| {
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| match event.event {
+            File::Ready(_) => true,
+            File::Disconnected { reason, .. } => panic!("{reason}"),
+            _ => false,
+        })
+    });
+    let relays = |host: &PairedHostRecord| {
+        let ticket = host.address.strip_prefix(deskpane_iroh::PREFIX).unwrap();
+        deskpane_iroh::parse_ticket(ticket).unwrap().relay_urls().cloned().collect::<HashSet<_>>()
+    };
+    let both = HashSet::from([old, new]);
+    app.until("the saved relay", |ctrl| {
+        relays(&ctrl.store_data.hosts[0]) == both && relays(&ctrl.pairing_store.load().hosts[0]) == both
+    });
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+    let (guest, visit) = visitor(&host);
+    let seen = rt.block_on(guest.open(&visit, Opening::default()));
+    assert_eq!(seen, Seen::Connected("Office".into()));
+    app.act(|ctrl, cx| ctrl.open_or_focus_session_window(ControlState::Controlling, cx));
+    app.until("the question", |ctrl| ctrl.guest_question().is_some());
+    app.take_over();
+    app.connected();
+    assert_eq!(rt.block_on(guest.next()), Seen::Refused(Refusal::TakenOver));
+    assert_eq!(app.hellos(), [(false, false), TAKEOVER]);
+    // Neither of the two desktops asked for a way to the Host.
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event.event, File::Disconnected { .. }), "{event:?}");
+    }
 }
 
 /// The Host gives the desktop free during the loss. The app notices the loss
@@ -1149,18 +1348,15 @@ fn lose_desktop(app_notices: bool) {
         }
     };
     let app = test.owner();
+    let dials = test.app.dials();
     lose(&mut test);
     test.restore();
     if !app_notices {
         // Its own old connection does not refuse the first dial, or the next
         // one would come only 8 seconds later.
-        test.app.until("the first dial", |ctrl| {
-            assert!(ctrl.lifecycle.automatic_attempts < 2);
-            ctrl.host_link().is_connecting()
-        });
-        test.app.until("its desktop", |ctrl| {
-            assert!(ctrl.lifecycle.automatic_attempts < 2);
-            ctrl.host_link().is_connected()
+        test.app.until("its desktop after one dial", |ctrl| {
+            assert!(ctrl.host_client.dials() <= dials + 1);
+            ctrl.host_link().is_connected() && ctrl.host_client.dials() == dials + 1
         });
     }
     test.returned();
@@ -1237,14 +1433,7 @@ impl Away {
     /// now on the time of reconnects moves only with `pass`.
     fn lose(&mut self) {
         self.cable.set(true);
-        self.app.act(|ctrl, _| {
-            ctrl.disconnect_host();
-            ctrl.manual_disconnect = false;
-            ctrl.visit_left();
-            ctrl.lifecycle.host_link = HostLink::Error("lost".into());
-            ctrl.advance_retry(Duration::ZERO);
-            ctrl.last_disconnect_at = Some(ctrl.retry_clock.now());
-        });
+        self.app.notice_loss();
         assert!(owner(&self.host.rt).is_some());
     }
 

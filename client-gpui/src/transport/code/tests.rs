@@ -65,6 +65,28 @@ impl Host {
         Self { rt, tls, _dir: dir, quic: None }
     }
 
+    /// Restarts QUIC with this relay, as after a change of the setting.
+    pub(crate) async fn use_relay(&mut self, relay: &RelayUrl) {
+        if let Some(quic) = self.quic.take() {
+            quic.shutdown().await;
+        }
+        let config = serde_json::json!({ "relay_url": relay.to_string(), "directory_url": "off" });
+        std::fs::write(self._dir.path().join("iroh.json"), config.to_string()).unwrap();
+        let quic = IrohServer::start_with_options(self.rt.clone(), 0, false).await;
+        self.quic = Some(quic.unwrap().unwrap());
+        timeout(Duration::from_secs(10), async {
+            while self.quic.as_ref().unwrap().status().relay_url.is_none() {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the relay");
+    }
+
+    pub(crate) fn key(&self) -> SecretKey {
+        load_secret(&self._dir.path().join("host_iroh.key")).unwrap()
+    }
+
     pub(crate) fn way(&self) -> Way {
         Way::Address { host: "127.0.0.1".into(), port: self.tls.local_addr.port() }
     }

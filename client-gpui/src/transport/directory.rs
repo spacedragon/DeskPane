@@ -61,12 +61,19 @@ pub struct Directory {
     state: Mutex<State>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Used by a controller that a test starts on this thread.
+    pub(crate) static TEST_DIRECTORY: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl Directory {
     pub fn open_default() -> Self {
         let base = std::env::var(DIRECTORY_VAR).ok();
         // Tests of this crate never reach the public directory by accident.
         #[cfg(test)]
-        let base = base.or(Some("off".into()));
+        let base = base.or_else(|| TEST_DIRECTORY.with_borrow(Clone::clone)).or(Some("off".into()));
         Self::new(base.as_deref().unwrap_or(PUBLIC))
     }
 
