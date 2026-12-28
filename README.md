@@ -13,7 +13,8 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - [Browser client](docs/web-client.md) — Preview: open a Host in Chrome, Edge, Safari or Firefox on a computer or phone with one session key, from static files
 - [What pairing allows](docs/pairing.md) — A paired device can view and control the computer, including its files and terminal
 - [Independent terminal](docs/terminal.md) — Open the command line of a paired Windows computer from the Mac: usage, reconnecting and security boundaries
-- `protocol/` — Versioned v1 wire protocol specification (`schema.md`) and shared cross-language golden test vectors (`test-vectors/v1-messages.json`)
+- `protocol/` — Versioned v1 wire protocol specification (`schema.md`) and shared cross-language golden test vectors (`test-vectors/v1-messages.json`). [`directory.md`](protocol/directory.md) specifies the lookup of Hosts by short number
+- `deploy/directory/` — The lookup service for short numbers, a Cloudflare Worker. Not deployed yet and not used by any Host or client. See [how it is run](docs/directory-cloudflare-deploy.md)
 - `host/` — Rust workspace:
   - `crates/deskpane-protocol` — Wire messages, 4-byte length-prefixed framing, multi-monitor virtual desktop coordinate mapping, bounded prioritized outbound queue
   - `crates/deskpane-host` — Host core and Windows user-session helper (TLS self-signed identity & SHA-256 fingerprint, one-time codes and nearby approval, device revocation, heartbeat & stuck-key release ledger, independent terminals, bidirectional clipboard coordinator, Win32 `SendInput` / `EnumDisplayMonitors` / `WM_CLIPBOARDUPDATE` backend + mock backend for cross-platform tests). Linux supports headless independent terminals and experimental opt-in KDE Wayland sharing. See [Linux Host](docs/linux-host.md).
