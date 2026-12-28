@@ -91,7 +91,10 @@ impl PendingStore {
     /// The entries that can still be repeated, newest first.
     pub fn list(&self) -> Vec<Pending> {
         let _turn = self.turn.lock();
-        let (list, stale) = self.read();
+        let (list, stale) = self.read().unwrap_or_else(|err| {
+            tracing::warn!(kind = ?err.kind(), "could not read the pairing attempts");
+            (Vec::new(), false)
+        });
         if stale && let Err(err) = self.write(&list) {
             tracing::warn!(kind = ?err.kind(), "could not drop expired pairing attempts");
         }
@@ -100,7 +103,7 @@ impl PendingStore {
 
     pub fn add(&self, entry: Pending) -> io::Result<()> {
         let _turn = self.turn.lock();
-        let (mut list, _) = self.read();
+        let (mut list, _) = self.read()?;
         list.insert(0, entry);
         self.write(&list)
     }
@@ -108,7 +111,7 @@ impl PendingStore {
     /// Deletes only the entry of this attempt.
     pub fn remove(&self, attempt: &Attempt) -> io::Result<()> {
         let _turn = self.turn.lock();
-        let (mut list, stale) = self.read();
+        let (mut list, stale) = self.read()?;
         let before = list.len();
         list.retain(|entry| entry.attempt != *attempt);
         if stale || list.len() != before {
@@ -117,12 +120,19 @@ impl PendingStore {
         Ok(())
     }
 
-    fn read(&self) -> (Vec<Pending>, bool) {
-        let Ok(bytes) = fs::read(&self.path) else {
-            return (Vec::new(), false);
+    /// An unreadable file is an error, or the next entry would replace others.
+    fn read(&self) -> io::Result<(Vec<Pending>, bool)> {
+        let bytes = match fs::read(&self.path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+            result => result?,
         };
         let now = now();
-        let saved: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap_or_default();
+        let saved: Vec<serde_json::Value> = match serde_json::from_slice(&bytes) {
+            Ok(saved) => saved,
+            // By now every entry in it is too old, so it blocks nothing for good.
+            Err(_) if self.untouched_for(LIFE) => return Ok((Vec::new(), true)),
+            Err(err) => return Err(err.into()),
+        };
         let count = saved.len();
         let list: Vec<_> = saved
             .into_iter()
@@ -132,7 +142,12 @@ impl PendingStore {
             .filter(|entry| alive(entry.at_unix, now))
             .collect();
         let stale = list.len() != count;
-        (list, stale)
+        Ok((list, stale))
+    }
+
+    fn untouched_for(&self, time: Duration) -> bool {
+        let modified = fs::metadata(&self.path).and_then(|data| data.modified());
+        modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= time))
     }
 
     fn write(&self, list: &[Pending]) -> io::Result<()> {
@@ -200,7 +215,34 @@ mod tests {
         // A later version may add another kind of connection.
         fs::write(&store.path, text.replace("quic", "tls")).unwrap();
         assert!(store.list().is_empty());
-        fs::write(&store.path, "broken").unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_file_is_never_replaced_while_it_may_matter() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PendingStore::new(dir.path().join("client_pending.json"));
+        store.add(entry(1, 0)).unwrap();
+        // Cut off in the middle, with the entry still in it.
+        let mut broken = fs::read(&store.path).unwrap();
+        broken.pop();
+        fs::write(&store.path, &broken).unwrap();
         assert!(store.list().is_empty());
+        assert!(store.add(entry(2, 0)).is_err());
+        assert!(store.remove(&[1; 16]).is_err());
+        assert_eq!(fs::read(&store.path).unwrap(), broken);
+        // Nothing in it can be repeated any more.
+        let file = fs::File::options().write(true).open(&store.path).unwrap();
+        file.set_modified(SystemTime::now() - LIFE).unwrap();
+        drop(file);
+        store.add(entry(2, 0)).unwrap();
+        assert_eq!(store.list().len(), 1);
+
+        // A path that cannot be read as a file.
+        let store = PendingStore::new(dir.path().join("folder"));
+        fs::create_dir(&store.path).unwrap();
+        fs::write(store.path.join("kept"), "A").unwrap();
+        assert!(store.add(entry(2, 0)).is_err());
+        assert!(store.list().is_empty());
+        assert_eq!(fs::read(store.path.join("kept")).unwrap(), b"A");
     }
 }

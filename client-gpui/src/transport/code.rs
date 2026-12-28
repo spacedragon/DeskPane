@@ -270,13 +270,7 @@ impl Codes {
         };
         match result {
             Ok(message) => return Ok((attempt, address, purpose, message)),
-            Err(Stop::Early(failure)) => {
-                if matches!((way, &failure), (Way::Number(_), Failure::WrongCode)) {
-                    // It may belong to another Host by now.
-                    self.directory.forget_number();
-                }
-                return Err(failure);
-            }
+            Err(Stop::Early(failure)) => return Err(failure),
             Err(Stop::Refused(failure)) => {
                 self.forget(&attempt);
                 return Err(failure);
