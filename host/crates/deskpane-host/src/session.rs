@@ -4363,7 +4363,7 @@ async fn approval_must_survive_store_commit_and_credential_handoff() {
         let store = HostStore::new(dir.path()).unwrap();
         let rt = Arc::new(pairing_runtime(store));
         let checks = AtomicUsize::new(0);
-        // Pause before mutation, before rename or at handoff. Inspect
+        // Pause before mutation, after the flush or at handoff. Inspect
         // the published state there and disconnect before resuming the save.
         let runtime = rt.clone();
         let path = dir.path().to_owned();
@@ -4372,8 +4372,8 @@ async fn approval_must_survive_store_commit_and_credential_handoff() {
                 let file = std::fs::File::options().read(true).write(true)
                     .open(path.join("host_state.lock")).unwrap();
                 let locked = matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
-                assert_eq!(locked, pause < 4);
-                assert_eq!(runtime.store.read_state().unwrap().paired_clients.len(), usize::from(pause == 4));
+                assert!(locked, "another process could save in between");
+                assert!(runtime.store.read_state().unwrap().paired_clients.is_empty());
                 return false;
             }
             true
