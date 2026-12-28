@@ -113,6 +113,9 @@ pub fn reconcile(
     }
 }
 
+/// Another tray already owns the mutex. Only a user's normal quit returns zero.
+pub(crate) const TRAY_ALREADY_RUNNING: u32 = 2;
+
 /// A service start gets a fresh record. Fast user switching can bring
 /// back an existing logon, and Windows may recycle its console session ID.
 pub(crate) struct TrayStarts<P> {
@@ -671,6 +674,30 @@ mod tests {
         drop(service);
         trays.tick(&mut TrayStarts::new(), 9, 10, None, false, false);
         assert_eq!(trays.starts, [(9, 10), (9, 10)]);
+    }
+
+    #[test]
+    fn tray_inherited_from_a_previous_service_can_be_replaced_after_a_crash() {
+        let mut trays = Trays::default();
+        trays.tick(&mut TrayStarts::new(), 9, 10, None, false, false);
+        let original = trays.processes[0].clone();
+        let mut service = TrayStarts::new();
+        trays.tick(&mut service, 9, 10, None, false, false);
+        for attempted in 2..=4 {
+            assert_eq!(trays.starts.len(), attempted);
+            trays.processes.last().unwrap().set(Some(TRAY_ALREADY_RUNNING));
+            trays.tick(&mut service, 9, 10, Some(9), false, false);
+            assert_eq!(trays.starts.len(), attempted);
+            assert_eq!(trays.processes.iter().filter(|p| p.get().is_none()).count(), 1);
+            if attempted == 4 {
+                original.set(Some(1));
+            }
+            trays.tick(&mut service, 9, 10, Some(9), true, false);
+        }
+        assert_eq!(trays.starts.len(), 5);
+        assert_eq!(trays.processes[4].get(), None);
+        trays.tick(&mut service, 9, 10, Some(9), true, false);
+        assert_eq!(trays.starts.len(), 5);
     }
 
     #[test]

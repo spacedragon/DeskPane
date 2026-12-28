@@ -1301,21 +1301,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
 }
 
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-pub fn run(show: bool) -> Result<()> {
+fn tray_instance(name: &str, show: bool) -> Result<Handle> {
     unsafe {
-        let _instance = Handle::new(CreateMutexW(
-            null(),
-            0,
-            wide(TRAY_MUTEX).as_ptr(),
-        ))?;
-        let class = wide(CLASS);
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let existing = FindWindowW(class.as_ptr(), null());
-            if show && !existing.is_null() {
+        let name = wide(name);
+        let instance = Handle::new(CreateMutexW(null(), 0, name.as_ptr()))?;
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return Ok(instance);
+        }
+        if show {
+            let existing = FindWindowW(wide(CLASS).as_ptr(), null());
+            if !existing.is_null() {
                 PostMessageW(existing, WM_COMMAND, OPEN, 0);
             }
-            return Ok(());
         }
+        // The service may have restarted while the previous tray survived.
+        // A duplicate launch tells us nothing about the user's intent.
+        std::process::exit(TRAY_ALREADY_RUNNING as i32)
+    }
+}
+
+pub fn run(show: bool) -> Result<()> {
+    let _instance = tray_instance(TRAY_MUTEX, show)?;
+    unsafe {
+        let class = wide(CLASS);
         let module = GetModuleHandleW(null());
         let wc = WNDCLASSW {
             lpfnWndProc: Some(proc),
@@ -1388,6 +1396,29 @@ pub fn run(show: bool) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn duplicate_tray_exits_without_claiming_a_user_quit() -> Result<()> {
+    const NAME: &str = "DESKPANE_TEST_TRAY_MUTEX";
+    if let Ok(name) = std::env::var(NAME) {
+        let _instance = tray_instance(&name, false)?;
+        return Ok(());
+    }
+    let name = format!(r"Local\DeskPane.Test.Tray.{}", uuid::Uuid::new_v4());
+    let original = tray_instance(&name, false)?;
+    let try_start = || {
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "winsvc::ui::duplicate_tray_exits_without_claiming_a_user_quit"])
+            .env(NAME, &name)
+            .status()
+    };
+    for _ in 0..2 {
+        assert_eq!(try_start()?.code(), Some(TRAY_ALREADY_RUNNING as i32));
+    }
+    drop(original);
+    assert!(try_start()?.success());
     Ok(())
 }
 

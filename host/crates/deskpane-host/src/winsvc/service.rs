@@ -359,7 +359,7 @@ fn tray_process_distinguishes_clean_exit_and_failure() -> Result<()> {
         std::process::exit(code.parse().unwrap());
     }
     assert_eq!(tray_exit_code(unsafe { GetCurrentProcess() }), None);
-    for code in [0, 1] {
+    for code in [0, 1, TRAY_ALREADY_RUNNING] {
         let mut child = Command::new(std::env::current_exe()?)
             .args(["--exact", "winsvc::service::tray_process_distinguishes_clean_exit_and_failure"])
             .env(EXIT, code.to_string())
