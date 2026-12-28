@@ -409,7 +409,7 @@ mod tests {
             for message in [
                 language.pair_host_first(),
                 language.pairing_save_failed(),
-                language.discover_hint(),
+                language.approval_choose(),
                 language.panel_closed(),
             ] {
                 assert!(message.contains(language.host()), "{language:?}: {message}");
