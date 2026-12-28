@@ -1,6 +1,6 @@
 use crate::session::HostRuntime;
 use deskpane_host_core::{
-    directory::{Reply, Reporter, Update},
+    directory::{Reply, Report, Reporter, Update},
     Time,
 };
 use deskpane_iroh::{Endpoint, SecretKey};
@@ -60,8 +60,11 @@ pub(crate) async fn put(
 }
 
 pub(crate) async fn save(path: &Path, reporter: &Reporter) -> bool {
+    save_bytes(path, reporter.snapshot()).await
+}
+
+async fn save_bytes(path: &Path, data: Vec<u8>) -> bool {
     let path = path.to_owned();
-    let data = reporter.snapshot();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         use std::io::Write;
         let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
@@ -121,6 +124,36 @@ async fn send_after_save(
         return Reply::Unavailable(0);
     }
     send.await.unwrap_or(Reply::Unavailable(0))
+}
+
+pub(crate) async fn run_report<F: std::future::Future<Output = bool>>(
+    reporter: &mut Reporter,
+    report: Report,
+    click: Option<(tokio::time::Instant, &oneshot::Sender<String>)>,
+    persist: impl Fn(Vec<u8>) -> F,
+    send: impl std::future::Future<Output = Result<Reply, reqwest::Error>>,
+    rt: &HostRuntime,
+) -> (Update, bool) {
+    let publish = |r: &Reporter| {
+        let mut codes = rt.pairing_codes.lock().unwrap();
+        codes.number = r.usable_number();
+        codes.number_stale = r.stale();
+    };
+    // The durable snapshot must anticipate a crash after dispatch. The live
+    // number only becomes uncertain once the HTTP request can actually run.
+    let reply = send_after_save(persist(reporter.snapshot()), click, async {
+        publish(reporter);
+        send.await
+    })
+    .await;
+    let accepted = !report.change && matches!(reply, Reply::Accepted(_));
+    let update = reporter.complete(now(), report, reply);
+    publish(reporter);
+    let saved = persist(reporter.snapshot()).await;
+    if !saved {
+        tracing::warn!("Could not save directory status");
+    }
+    (update, saved && accepted)
 }
 
 pub(crate) struct Directory {
@@ -232,29 +265,20 @@ impl Directory {
                 let Some(mut report) = reporter.poll(time, &key, active, created) else {
                     continue;
                 };
-                {
-                    let mut codes = rt.pairing_codes.lock().unwrap();
-                    codes.number = reporter.usable_number();
-                    codes.number_stale = reporter.stale();
-                }
-                let reply = send_after_save(
-                    save(&path, &reporter),
-                    deadline.zip(pending.as_ref()).filter(|_| report.change),
-                    put(&client, &url, std::mem::take(&mut report.body)),
+                let click = deadline.zip(pending.as_ref()).filter(|_| report.change);
+                let send = put(&client, &url, std::mem::take(&mut report.body));
+                let (update, durable_put) = run_report(
+                    &mut reporter,
+                    report,
+                    click,
+                    |data| save_bytes(&path, data),
+                    send,
+                    &rt,
                 )
                 .await;
-                let accepted = !report.change && matches!(reply, Reply::Accepted(_));
-                let update = reporter.complete(now(), report, reply);
-                if !save(&path, &reporter).await {
-                    tracing::warn!("Could not save directory status");
-                } else if marker_present && accepted {
+                if marker_present && durable_put {
                     let _ = tokio::fs::remove_file(&marker).await;
                     marker_present = false;
-                }
-                {
-                    let mut codes = rt.pairing_codes.lock().unwrap();
-                    codes.number = reporter.usable_number();
-                    codes.number_stale = reporter.stale();
                 }
                 finish_change(&mut pending, update);
             }
