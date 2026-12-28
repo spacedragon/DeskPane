@@ -2991,6 +2991,7 @@ async fn handle_control_session<S>(
                 {
                     continue;
                 }
+                slot_guard.begin_cleanup();
                 tracing::info!("session write failed: {e}");
                 slot_guard.release_input();
                 return;
@@ -4258,6 +4259,13 @@ async fn handle_control_session<S>(
                 // Keep the periodic refresh from winning the controlled race.
                 #[cfg(test)]
                 if first.is_some() { continue; }
+                // A delayed tick can expire both the heartbeat and video lease.
+                // Start the disconnect clocks before any synchronous release.
+                if last_activity.elapsed() > runtime.heartbeat_timeout {
+                    slot_guard.begin_cleanup();
+                    tracing::warn!(session_id = %session_id, "heartbeat timeout; releasing inputs and closing session");
+                    break;
+                }
                 check_files = true;
                 #[cfg(target_os = "linux")]
                 if linux_share.as_ref().is_some_and(|share| !share.live()) {
@@ -4275,10 +4283,6 @@ async fn handle_control_session<S>(
                     }
                 }
                 if expired { slot_guard.release_input(); }
-                if last_activity.elapsed() > runtime.heartbeat_timeout {
-                    tracing::warn!(session_id = %session_id, "heartbeat timeout; releasing inputs and closing session");
-                    break;
-                }
             }
         }
     }

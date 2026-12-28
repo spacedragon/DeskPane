@@ -962,6 +962,8 @@ impl DataChannel {
 enum Ending {
     Takeover,
     Eof,
+    WriteFailure,
+    Heartbeat,
     Queued,
 }
 
@@ -1054,55 +1056,15 @@ async fn input_takeover(direct: bool, ending: Ending) {
             h.video_epoch().unwrap(),
         )
     };
-    if ending == Ending::Eof {
-        let (entered, blocked) = tokio::sync::oneshot::channel();
-        let (resume, pause) = std::sync::mpsc::channel();
-        *f.picture.1.lock().unwrap() = Some(Box::new(move || {
-            let _ = entered.send(());
-            tokio::task::block_in_place(|| {
-                let _ = pause.recv_timeout(Duration::from_secs(25));
-            });
-        }));
-        tx.finish().unwrap();
-        blocked.await.unwrap();
-        let started =
-            f.rt.codes()
-                .host
-                .guest(*guest.id().as_bytes())
-                .unwrap()
-                .disconnected_since();
-        assert!(
-            started.is_some(),
-            "reconnect deadline must start before producer shutdown"
-        );
-        tokio::time::sleep(Duration::from_secs(16)).await;
-        assert!(f.rt.status().await.desktop_restart_required);
-        assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
-        resume.send(()).unwrap();
-        while f.rt.active_session_client_id.lock().await.is_some() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!f.rt.status().await.desktop_restart_required);
-        assert_eq!(
-            f.rt.codes()
-                .host
-                .guest(*guest.id().as_bytes())
-                .unwrap()
-                .disconnected_since()
-                .unwrap()
-                .mono_ms,
-            started.unwrap().mono_ms
-        );
-        assert!(matches!(
-            f.desktop(&owner, &saved, false, false).await.1,
-            MessageBody::Welcome(_)
-        ));
-        return;
-    }
-    let (checked, result) = tokio::sync::oneshot::channel();
+    let (checked, mut result) = tokio::sync::oneshot::channel();
+    let delayed = ending == Ending::Heartbeat;
+    let (wake, delay) = std::sync::mpsc::channel();
     let rt = f.rt.clone();
     *f.desktop.on_key.lock().unwrap() = Some(Box::new(move || {
         let _ = checked.send(rt.pairing_codes.try_lock().is_ok());
+        if delayed {
+            tokio::task::block_in_place(|| delay.recv_timeout(Duration::from_secs(15)).unwrap());
+        }
     }));
     let key = |seq| {
         let mut e = InputEventMessage::display(
@@ -1129,8 +1091,88 @@ async fn input_takeover(direct: bool, ending: Ending) {
                 .unwrap();
         }
     }
-    while f.desktop.recorded_inputs().is_empty() {
+    if delayed {
+        assert!((&mut result).await.unwrap());
+    }
+    while !delayed && f.desktop.recorded_inputs().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if matches!(
+        ending,
+        Ending::Eof | Ending::WriteFailure | Ending::Heartbeat
+    ) {
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let (resume, pause) = std::sync::mpsc::channel();
+        let stall = Box::new(move || {
+            let _ = entered.send(());
+            tokio::task::block_in_place(|| {
+                let _ = pause.recv_timeout(Duration::from_secs(25));
+            });
+        });
+        if ending == Ending::Eof {
+            *f.picture.1.lock().unwrap() = Some(stall);
+            tx.finish().unwrap();
+        } else if delayed {
+            // Hold the session in key injection until the next tick has to
+            // handle both the video lease and heartbeat expiring together.
+            *f.desktop.on_key.lock().unwrap() = Some(stall);
+            tokio::time::sleep(f.rt.heartbeat_timeout + Duration::from_millis(250)).await;
+            wake.send(()).unwrap();
+        } else {
+            *f.desktop.on_key.lock().unwrap() = Some(stall);
+            // Keep the connection and request stream alive. Only the
+            // response stream fails while the host still holds KeyA.
+            rx.stop(0u32.into()).unwrap();
+            write_message(
+                &mut tx,
+                &WireMessage::v1(MessageBody::StopStream(deskpane_protocol::StopStream {
+                    stream_id: 1,
+                })),
+            )
+            .await
+            .unwrap();
+        }
+        blocked.await.unwrap();
+        let started =
+            f.rt.codes()
+                .host
+                .guest(*guest.id().as_bytes())
+                .unwrap()
+                .disconnected_since();
+        assert!(
+            started.is_some(),
+            "reconnect deadline must start before blocking cleanup"
+        );
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert!(f.rt.status().await.desktop_restart_required);
+        assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
+        resume.send(()).unwrap();
+        while f.rt.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!f.rt.status().await.desktop_restart_required);
+        assert_eq!(
+            f.rt.codes()
+                .host
+                .guest(*guest.id().as_bytes())
+                .unwrap()
+                .disconnected_since()
+                .unwrap()
+                .mono_ms,
+            started.unwrap().mono_ms
+        );
+        assert!(matches!(
+            f.desktop(&owner, &saved, false, false).await.1,
+            MessageBody::Welcome(_)
+        ));
+        assert!(matches!(
+            f.desktop.recorded_inputs()[..],
+            [
+                RecordedInput::Key { pressed: true, .. },
+                RecordedInput::Key { pressed: false, .. }
+            ]
+        ));
+        return;
     }
     if ending == Ending::Queued {
         // The guest policy lock is already held here. Advance core ownership
@@ -1180,8 +1222,14 @@ async fn input_takeover(direct: bool, ending: Ending) {
         )
         .await
         .unwrap();
+        loop {
+            if matches!(read_message(&mut rx).await.unwrap().unwrap().body,
+                MessageBody::VideoStreamStatus(status) if status.stream_id == 1 && status.state == deskpane_protocol::VideoStreamState::Stopped
+            ) {
+                break;
+            }
+        }
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(f.rt.codes().tracked, 1 + usize::from(direct));
     let unlocked = result.await.unwrap();
     let takeover = f.desktop(&owner, &saved, true, false);
@@ -1207,6 +1255,26 @@ async fn input_takeover(direct: bool, ending: Ending) {
             RecordedInput::Key { pressed: false, .. }
         ]
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_tick_starts_cleanup_before_key_release() {
+    timeout(
+        Duration::from_secs(40),
+        input_takeover(false, Ending::Heartbeat),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_failure_starts_cleanup_before_key_release() {
+    timeout(
+        Duration::from_secs(35),
+        input_takeover(false, Ending::WriteFailure),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2241,4 +2309,75 @@ async fn mixed_guests_show_active_visit_and_end_all() {
     panel.apply(Request::EndSession {}).await.unwrap();
     assert!(f.rt.state.lock().await.temporary.is_empty());
     assert!(f.rt.codes().guests.is_empty());
+}
+
+#[tokio::test]
+async fn live_number_tracks_dispatch_instead_of_disk_latency() {
+    use deskpane_code::Number;
+    use deskpane_host_core::directory::{Reply, Reporter};
+    use std::cell::Cell;
+    let old = Number::canonical("482913053").unwrap();
+    let new = Number::canonical("100000006").unwrap();
+    for (reply, expected, timeout) in [
+        (Reply::BadRequest, Some(old), false),
+        (Reply::Accepted(new), Some(new), false),
+        (Reply::Unavailable(0), None, false),
+        (Reply::Accepted(new), Some(old), true),
+    ] {
+        let f = Fixture::new().await;
+        let key = deskpane_iroh::SecretKey::generate();
+        let mut r = Reporter::default();
+        r.observe(now(), Some("https://relay.example.org/"), false);
+        let initial = r.poll(now(), &key, true, true).unwrap();
+        r.complete(now(), initial, Reply::Accepted(old));
+        f.rt.codes().number = Some(old);
+        assert!(r.change(now()));
+        let report = r.poll(now(), &key, false, false).unwrap();
+        let writes = &Cell::new(0);
+        let sent = Cell::new(false);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let until = tokio::time::Instant::now()
+            + if timeout {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_secs(45)
+            };
+        let f = &f;
+        crate::directory::run_report(
+            &mut r,
+            report,
+            Some((until, &tx)),
+            |data| async move {
+                // Hold each save open until a new QUIC client tries the live number.
+                let first = writes.get() == 0;
+                if first && timeout {
+                    tokio::time::sleep_until(until).await;
+                }
+                let live = if first { Some(old) } else { expected };
+                let current = f.rt.codes().number;
+                assert_eq!(current, live);
+                assert_eq!(
+                    Reporter::restore(&data).unwrap().usable_number(),
+                    if first { None } else { expected }
+                );
+                let ep = endpoint().await;
+                let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+                let entry = Entry::Number(live.unwrap_or(old).digits().into());
+                let result = f.exchange(&ep, &code, None, Some(entry)).await.1;
+                assert_eq!(matches!(result, Message::CodeResult { .. }), live.is_some());
+                writes.set(writes.get() + 1);
+                true
+            },
+            async {
+                let current = f.rt.codes().number;
+                assert_eq!(current, None);
+                sent.set(true);
+                Ok(reply)
+            },
+            &f.rt,
+        )
+        .await;
+        assert_eq!(sent.get(), !timeout);
+        assert_eq!(writes.get(), 2);
+    }
 }

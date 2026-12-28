@@ -170,7 +170,12 @@ impl DesktopBackend for MockDesktopBackend {
 
     fn inject_key(&self, key: KeyCode, pressed: bool, repeat: bool) -> Result<(), String> {
         #[cfg(test)]
-        if let Some(check) = self.on_key.lock().unwrap().take() { check(); }
+        {
+            let hook = self.on_key.lock().unwrap().take();
+            if let Some(check) = hook {
+                check();
+            }
+        }
         self.inputs.lock().unwrap().push(RecordedInput::Key {
             key,
             pressed,
