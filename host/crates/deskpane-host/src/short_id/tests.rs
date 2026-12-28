@@ -184,6 +184,47 @@ fn token(msg: Message) -> String {
     token.0.clone()
 }
 #[tokio::test]
+async fn pause_forgets_guest_before_same_endpoint_returns() {
+    for legacy in [false, true] {
+        let f = Fixture::new().await;
+        let ep = endpoint().await;
+        let id = deskpane_iroh::device_id(ep.id());
+        let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
+        let visitor = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+        let (_first, response) = f.desktop(&ep, &visitor, false, false).await;
+        assert!(matches!(response, MessageBody::Welcome(_)));
+        f.rt.set_control_enabled(false).await.unwrap();
+        f.rt.set_control_enabled(true).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while f.rt.active_session_client_id.lock().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            f.desktop(&ep, &visitor, false, false).await.1,
+            MessageBody::Error(_)
+        ));
+        let new = if legacy {
+            let secret = f.rt.offer_session().await.unwrap();
+            f.rt.redeem_session(&id, "Browser", &secret)
+                .await
+                .unwrap()
+                .auth_token
+                .unwrap()
+        } else {
+            let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+            token(f.exchange(&ep, &code, None, Some(f.pass())).await.1)
+        };
+        assert!(matches!(
+            f.desktop(&ep, &new, false, false).await.1,
+            MessageBody::Welcome(_)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn quic_retry_and_takeover() {
     timeout(Duration::from_secs(40), async {
         let f = Fixture::new().await;
