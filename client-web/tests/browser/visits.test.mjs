@@ -916,3 +916,44 @@ test('paired browser keeps authorization failures and refuses credentials after 
   assert.equal(await page.locator(savedConnect).count(), 0);
   assert.equal((await savedBrowsers(host)).length, 1);
 });
+
+test('paired browser refreshes a stale relay through the local directory once per five minutes', async (t) => {
+  const { page, host, lookups } = await setup(t);
+  await pair(page, host);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  const [original] = await vault(page);
+  await page.evaluate(async () => {
+    const url = (name) => new URL(name, document.querySelector('script[src$="main.js"]').src);
+    const { Pairings } = await import(url('./pairings.js'));
+    const { RelayTransport } = await import(url('./transport.js'));
+    const { open } = RelayTransport.prototype;
+    const pairs = new Pairings(() => {});
+    await pairs.restore();
+    await pairs.update(pairs.confirmed[0], { relay: 'https://127.0.0.1:1/' });
+    let first = true;
+    RelayTransport.prototype.open = async function (options) {
+      if (first) {
+        first = false;
+        throw { kind: 'client', code: 'host_unreachable' };
+      }
+      return open.call(this, options);
+    };
+  });
+  await page.click(savedConnect);
+  await live(page);
+  await until('new relay saved', async () => (await vault(page))[0].relay === original.relay);
+  assert.ok(lookups.length === 2 && lookups[1].path === '/v1/keys/' + original.host && !lookups[1].referrer);
+  await page.click('#leave');
+  const [{ lookupAfter }] = await vault(page);
+  const reserve = () => page.evaluate(async () => {
+    const { Pairings } = await import(new URL('./pairings.js', document.querySelector('script[src$="main.js"]').src));
+    const pairs = new Pairings(() => {});
+    await pairs.restore();
+    return pairs.reserveLookup(pairs.confirmed[0]);
+  });
+  await page.clock.setFixedTime(new Date(lookupAfter - 1));
+  assert.equal(await reserve(), false);
+  await page.clock.setFixedTime(new Date(lookupAfter));
+  assert.equal((await Promise.all([reserve(), reserve()])).filter(Boolean).length, 1);
+});

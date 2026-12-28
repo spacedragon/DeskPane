@@ -240,7 +240,7 @@ impl Client {
             Message::CodeError { reason } => Err(refused(match reason {
                 Reason::CodeUsed => "code_used",
                 Reason::RetryUnknown => "retry_unknown",
-                Reason::Busy if purpose == "paired" => "exchange_busy",
+                Reason::Busy if purpose == "paired" => "exchange_busy_finish",
                 Reason::Busy => "finish_busy",
                 Reason::Refused => "finish_refused",
             })),

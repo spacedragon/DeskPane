@@ -82,7 +82,7 @@ export class Pairings {
           const { key, entries } = await read(db);
           const live = entries.filter((entry) => !entry.pending || Date.now() - entry.created < TTL);
           const result = change?.(live);
-          if (change || live.length !== entries.length) {
+          if ((change && result !== false) || live.length !== entries.length) {
             await write(db, key, live);
             this.#channel?.postMessage('changed');
           }

@@ -135,7 +135,9 @@ export class Visits {
     const client = this.#client(previous ?? route);
     const id = client.public_key();
     let pending = previous, paired = previous?.purpose === 'paired';
-    const release = previous ? null : await lock(id);
+    // A pending pairing can be offered in several tabs. One tab at a
+    // time may retry its exchange, before any desktop lock is needed.
+    const release = previous && !paired ? null : await lock(id);
     try {
       const result = await client.exchange(number, code, previous?.attempt, async (attempt, secret, purpose) => {
         if (previous && purpose !== previous.purpose) throw error('storage');
@@ -173,11 +175,12 @@ export class Visits {
       }
       return confirmed;
     } catch (e) {
-      if (pending && ['retry_unknown', 'finish_refused', 'finish_busy', 'code_used'].includes(e.code)) {
+      if (pending && ['retry_unknown', 'finish_refused', 'finish_busy', 'exchange_busy_finish', 'code_used'].includes(e.code)) {
         if (paired) await this.#pairs.remove(pending);
         else this.remove(pending);
       }
-      if (paired && e.code === 'storage') throw error('pair_storage');
+      if (e.code === 'exchange_busy_finish') throw error('exchange_busy');
+      if (paired && e.code === 'storage') throw error('pair_prepare');
       throw e;
     } finally {
       if (paired || !pending) release?.();

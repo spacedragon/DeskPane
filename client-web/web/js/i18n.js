@@ -67,6 +67,10 @@ const TEXT = {
   e_move_timeout: ['The other tab did not respond. Disconnect it there and try again.', '其他标签页未响应。请在该页断开后重试。', '其他分頁未回應。請在該分頁中斷連線後重試。'],
   e_pair_moved: ['Opened in another tab. Continue there.', '已在其他标签页打开，请在那里继续。', '已在其他分頁開啟，請在該處繼續。'],
   e_pair_busy: ['Another device is using this Host. Try again when it disconnects.', '其他设备正在使用此主机，请在对方断开后重试。', '其他裝置正在使用此主機，請在對方中斷連線後重試。'],
+  e_pair_prepare: [
+    'Browser pairing storage failed before confirmation. The code was not used. Allow site storage, free space or leave private browsing, then try again.',
+    '浏览器未能保存配对，尚未使用此码。请允许网站存储、释放空间或退出隐私浏览后重试。',
+    '瀏覽器未能儲存配對，尚未使用此碼。請允許網站儲存資料、釋出空間或退出私密瀏覽後重試。'],
   e_pair_storage: [
     'Browser pairing storage is unavailable or full. Allow site storage, free space or leave private browsing, then retry the last connection if shown.',
     '浏览器无法保存或读取配对，可能空间已满。请允许网站存储、释放空间或退出隐私浏览。如有未完成的连接，请重试。',

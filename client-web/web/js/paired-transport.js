@@ -23,6 +23,9 @@ export class PairedTransport {
     this.#make = make;
     this.#ready = ready;
     this.#takeOver = takeOver;
+    for (const [id, route] of candidates) {
+      if (route.until <= Date.now()) candidates.delete(id);
+    }
     const candidate = candidates.get(entry.id);
     this.#relay = candidate?.until > Date.now() ? candidate.relay : entry.relay;
   }
@@ -46,7 +49,15 @@ export class PairedTransport {
       return await dial(takeOver);
     } catch (error) {
       if (attempt !== this.#attempt || error.kind !== 'client' || !unreachable.has(error.code)) throw error;
-      const route = await this.#directory.lookupHost(entry.host, () => this.#pairs.reserveLookup(entry));
+      let route;
+      try {
+        route = await this.#directory.lookupHost(entry.host, () => this.#pairs.reserveLookup(entry));
+      } catch (lookup) {
+        // Missing directory data cannot invalidate a saved Host. During
+        // recovery, keep trying the existing relay through a network loss.
+        if (lookup.code === 'pair_missing' || lookup.code === 'pair_storage') throw lookup;
+        throw error;
+      }
       if (!route || route.relay === this.#relay || attempt !== this.#attempt) throw error;
       this.#relay = route.relay;
       candidates.set(entry.id, { relay: this.#relay, until: Date.now() + 300_000 });
