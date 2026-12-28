@@ -1412,11 +1412,10 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 let answer = match answer {
                     Ok(answer) => answer,
                     Err(reason) => {
-                        let state = runtime.state.lock().await;
                         deskpane_protocol::PairResponse {
                             approved: false,
-                            host_id: state.host_id.clone(),
-                            host_name: state.host_name.clone(),
+                            host_id: String::new(),
+                            host_name: String::new(),
                             auth_token: None,
                             reason: Some(reason.into()),
                         }
@@ -1692,8 +1691,8 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             stream,
             &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
                 approved: false,
-                host_id,
-                host_name,
+                host_id: String::new(),
+                host_name: String::new(),
                 auth_token: None,
                 reason: Some(reason.into()),
             })),
@@ -1736,8 +1735,8 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let response = WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
         approved: true,
-        host_id: host_id.clone(),
-        host_name: host_name.clone(),
+        host_id,
+        host_name,
         auth_token: Some(token),
         reason: None,
     }));
@@ -1810,8 +1809,8 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
                 stream,
                 &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
                     approved: false,
-                    host_id,
-                    host_name,
+                    host_id: String::new(),
+                    host_name: String::new(),
                     auth_token: None,
                     reason: Some("pairing_save_failed".into()),
                 })),
@@ -2008,10 +2007,18 @@ async fn handle_control_session<S>(
     let verified = {
         // A guest is never on disk. A pending device write must not
         // postpone a guest reconnect until that write completes.
-        let visitor = runtime.state.lock().await.temporary.iter().any(|c|
-            c.client_id == hello.client_id && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes()));
-        let refreshed = if visitor { Ok(()) } else { runtime.refresh_state().await };
+        // Only a credential already authenticated in memory may queue a
+        // disk refresh. External additions arrive via the policy watcher.
         let mut st = runtime.state.lock().await;
+        let matches = |c: &crate::config::PairedClient| c.client_id == hello.client_id
+            && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes());
+        let visitor = st.temporary.iter().any(matches);
+        let refreshed = if !visitor && st.paired_clients.iter().any(matches) {
+            drop(st);
+            let result = runtime.refresh_state().await;
+            st = runtime.state.lock().await;
+            result
+        } else { Ok(()) };
         let checking = runtime.codes().checking.contains(&crate::short_id::key(&hello.client_id));
         let client_flags =
             paired(&mut st, &hello).filter(|_| !checking).and_then(|c| {
@@ -2200,8 +2207,12 @@ async fn handle_control_session<S>(
     impl Drop for SessionSlotGuard {
         fn drop(&mut self) {
             let lease = self.lease;
-            if let Some(id) = lease {
-                self.runtime.codes().host.disconnected(crate::directory::now(), id);
+            {
+                let mut codes = self.runtime.codes();
+                codes.cleanup_started.get_or_insert_with(Instant::now);
+                if let Some(id) = lease {
+                    codes.host.disconnected(crate::directory::now(), id);
+                }
             }
             if let Some(video) = self.active_video.take() {
                 video.stop();
@@ -2241,6 +2252,7 @@ async fn handle_control_session<S>(
                 *rt.desktop_session.lock().unwrap() = None;
                 *active = None;
                 codes.legacy_guest = false;
+                codes.cleanup_started = None;
                 if let Some(id) = lease {
                     codes.live = None;
                     if let Some(next) = codes.host.closed(crate::directory::now(), id) {
@@ -3362,8 +3374,7 @@ async fn handle_control_session<S>(
                                 let next = report.state.zip(permit).map(|(state, permit)| {
                                     crate::gamepad::Snapshot { state, received: last_activity, permit }
                                 });
-                                let codes = runtime.codes();
-                                if lease.is_some_and(|id| !codes.host.accepts_input(id)) {continue}
+                                if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id)) { continue; }
                                 runtime.gamepad.lock().unwrap().update(claim, next);
                             }
                             MessageBody::InputEvent(ev) => {
@@ -3409,8 +3420,7 @@ async fn handle_control_session<S>(
                                                 slot_guard.release_input();
                                                 continue;
                                             };
-                                        let codes = runtime.codes();
-                                        if lease.is_some_and(|id| !codes.host.accepts_input(id)) {continue}
+                                        if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id)) { continue; }
                                         if host_scene { detector.input(&ev.event); }
                                         slot_guard.held.apply_event(
                                             &ev.event, target, &displays, desktop.as_ref(),

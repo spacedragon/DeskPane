@@ -560,7 +560,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                     "code-revoke" => {
                                         use deskpane_host_core::Revocation;
                                         match runtime.revoke_code().await {
-                                            Revocation::Done=>println!("Code revoked."),
+                                            Revocation::Done=>println!("Code revoked. Use revoke to remove an already paired device."),
                                             Revocation::Pending|Revocation::CheckDisk=>println!("Withdrawal pending. Check devices after the save."),
                                         }
                                     }
@@ -572,8 +572,8 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         }
                                     }
                                     "number" => {
-                                        let codes = runtime.codes();
-                                        println!("{}", codes.number.as_ref().map_or("Number unavailable.", |n| n.digits()));
+                                        let number = runtime.codes().number;
+                                        println!("{}", number.as_ref().map_or("Number unavailable.", |n| n.digits()));
                                     }
                                     "change-number" => {
                                         if let Some(server) = &iroh {

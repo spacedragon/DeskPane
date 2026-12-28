@@ -43,6 +43,7 @@ pub(crate) struct PairingCodes {
     pub number: Option<deskpane_code::Number>,
     pub created: bool,
     pub legacy_guest: bool,
+    pub cleanup_started: Option<Instant>,
     pub long_term: bool,
     pub current: Option<deskpane_host_core::Id>,
     pub removing: Vec<(deskpane_host_core::Id, String)>,
@@ -52,6 +53,10 @@ pub(crate) struct PairingCodes {
 }
 
 impl PairingCodes {
+    pub fn restart_required(&self) -> bool {
+        self.cleanup_started.is_some_and(|at| at.elapsed() >= Duration::from_secs(15))
+    }
+
     fn prune_failures(&mut self, now: Instant) {
         self.failures
             .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
