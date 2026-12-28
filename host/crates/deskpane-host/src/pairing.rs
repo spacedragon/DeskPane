@@ -29,6 +29,7 @@ pub(crate) struct PairingCodes {
     pub live: Option<(deskpane_host_core::Id, tokio::sync::watch::Sender<()>, String)>,
     pub guests: std::collections::HashSet<[u8;32]>,
     pub number: Option<deskpane_code::Number>,
+    pub number_stale: bool,
     pub created: bool,
     pub current: Option<deskpane_host_core::Id>,
     pub active: Option<ActivePairingWindow>,
