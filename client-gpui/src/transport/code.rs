@@ -483,7 +483,8 @@ fn granted(attempt: Attempt, address: String, result: Message, visit: Option<Iro
         attempt,
         record: PairedHostRecord {
             host_id: match visit {
-                Some(_) => format!("{VISIT}{id}"),
+                // Two visits at one Host have different keys and tokens.
+                Some(_) => format!("{VISIT}{id}-{:032x}", u128::from_be_bytes(attempt)),
                 None => device_id(id),
             },
             host_name,

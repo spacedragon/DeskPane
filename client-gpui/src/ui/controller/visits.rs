@@ -195,8 +195,10 @@ impl AppController {
         let Granted { attempt, mut record, visit } = granted;
         let request = self.pending_pair_target.take();
         let host_id = record.host_id.clone();
+        let mut window = None;
         let text = if let Some(transport) = visit {
             self.add_visit(record, Arc::new(transport));
+            window = self.replace_visits(&host_id, cx);
             tr::visit_not_saved()
         } else {
             if request.is_none_or(|request| request.target_for(&host_id).is_none()) {
@@ -222,6 +224,7 @@ impl AppController {
         }
         self.select_host(host_id);
         self.arrival = Some(text);
+        self.session_window = window;
         self.open_or_focus_session_window(ControlState::Controlling, cx);
         true
     }
@@ -238,6 +241,31 @@ impl AppController {
             problem: None,
         });
         self.keep_visit_preferences();
+    }
+
+    /// The visit `new` takes the place of the older ones at the same Host,
+    /// except one that is connected. Returns the session window of an older one.
+    fn replace_visits(&mut self, new: &str, cx: &mut Context<Self>) -> Option<AnyWindowHandle> {
+        let key = self.host(new)?.cert_fingerprint.clone();
+        let old: Vec<_> = self
+            .visits()
+            .filter(|visit| visit.cert_fingerprint == key && visit.host_id != new)
+            .map(|visit| visit.host_id.clone())
+            .filter(|id| !self.is_host_connected_for(id))
+            .collect();
+        let mut window = None;
+        for id in old {
+            if self.is_session_open() && self.session_host_id() == Some(&id) {
+                // Closing it would end the session that opens next.
+                window = self.session_window;
+                self.exit_desktop_session("new_visit", cx);
+            }
+            if self.selected_host_id.as_ref() == Some(&id) {
+                self.select_host(new.to_owned());
+            }
+            self.end_visit(&id, cx);
+        }
+        window
     }
 
     /// A visit has preferences like every device, but only in memory.
