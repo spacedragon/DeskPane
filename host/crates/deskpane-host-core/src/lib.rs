@@ -704,6 +704,10 @@ impl Host {
         }
         Ok(self.grant(now, p.claim, token))
     }
+    pub fn revoking(&self, id: Id) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.claim.record.id == id && p.withdrawn)
+            || self.disk_checks.iter().any(|c| c.code == id && c.withdrawn)
+    }
     pub fn revoke(&mut self, id: Id) -> (Revocation, Option<Id>) {
         self.reap_writer();
         if let Some(check) = self.disk_checks.iter_mut().find(|c| c.code == id) {

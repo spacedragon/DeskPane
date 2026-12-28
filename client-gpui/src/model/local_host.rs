@@ -311,7 +311,7 @@ mod tests {
         ];
         let reductions = [
             Request::AccessStatus {},
-            Request::VoidCode {},
+            Request::VoidCode { generation: 1 },
             Request::EndVisit { id: id.clone() },
             Request::CancelCode {},
             Request::WithdrawKey {},

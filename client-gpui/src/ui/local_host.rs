@@ -43,6 +43,7 @@ const QUIET: bool = cfg!(any(windows, target_os = "linux"));
 enum Action {
     Request(fn(String) -> Request, String),
     Create(Use, bool),
+    Void(u64),
     Revoke(String),
     Disconnect(DisconnectTarget),
     Service(ServiceTask),
@@ -73,6 +74,7 @@ impl Action {
     fn run(self, control: &LocalHostControl) -> std::io::Result<()> {
         match self {
             Self::Request(make, id) => control.request(make(id)),
+            Self::Void(generation) => control.request(Request::VoidCode { generation }),
             Self::Create(purpose, audio) => control.request(purpose.request(audio)),
             Self::Revoke(id) => control.revoke(id),
             Self::Disconnect(target) => control.disconnect(target),
@@ -375,10 +377,10 @@ impl LocalHostPanel {
 
     fn run(&mut self, action: Action, cx: &mut Context<Self>) {
         // Ending a session must work even while a UAC prompt is open.
-        let urgent = matches!(&action, Action::Disconnect(_) | Action::TurnOff)
+        let urgent = matches!(&action, Action::Disconnect(_) | Action::Void(_) | Action::TurnOff)
             || matches!(&action, Action::Request(make, id)
             if matches!(make(id.clone()), Request::Disconnect {}
-                | Request::VoidCode {} | Request::EndVisit { .. }
+                | Request::VoidCode { .. } | Request::EndVisit { .. }
                 | Request::CancelCode {}
                 | Request::WithdrawKey {}
                 | Request::EndSession {}

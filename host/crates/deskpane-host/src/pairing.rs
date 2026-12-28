@@ -79,6 +79,11 @@ pub(crate) struct PairingCodes {
     pub legacy_guest: bool,
     pub cleanup_started: Option<Instant>,
     pub long_term: bool,
+    pub offer_generation: u64,
+    pub offer_audio: bool,
+    pub removal_failed: Option<deskpane_host_core::Id>,
+    #[cfg(test)]
+    pub fail_rollback: bool,
     pub current: Option<deskpane_host_core::Id>,
     pub removing: Vec<(deskpane_host_core::Id, String)>,
     pub active: Option<ActivePairingWindow>,
@@ -138,6 +143,8 @@ impl PairingCodes {
         self.host.replace_unused();
         self.current = None;
         self.long_term = false;
+        self.offer_generation = rand::random();
+        self.offer_audio = false;
         self.legacy_status = Some(crate::local::OfferStatus::Open);
         self.last = Some(window.code.clone());
         self.active = Some(window);
@@ -159,7 +166,11 @@ impl PairingCodes {
             self.legacy_status = Some(crate::local::OfferStatus::Used(String::new()));
             return Ok(());
         }
-        if window.remaining_secs() > 0 {
+        if window.remaining_secs() == 0 {
+            self.legacy_status = Some(crate::local::OfferStatus::Expired);
+            return Err(INVALID);
+        }
+        {
             let now = Instant::now();
             self.prune_failures(now);
             self.failures.push_back(now);

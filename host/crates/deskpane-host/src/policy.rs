@@ -647,7 +647,16 @@ impl HostRuntime {
                 let mut state = self.state.lock().await;
                 self.withdraw(&mut state, generation.permission.clone())
             };
-            self.persist_in_turn(withdrawal, turn, lock).await?;
+            #[cfg(test)]
+            if self.codes().fail_rollback {
+                self.store.fail_next_write();
+            }
+            if let Err(error) = self.persist_in_turn(withdrawal, turn, lock).await {
+                let mut codes = self.codes();
+                codes.removal_failed = codes.removing.iter()
+                    .find(|(_, id)| id == &candidate.client_id).map(|(code, _)| *code);
+                return Err(error);
+            }
             return Ok(PairOutcome::Failed);
         }
         if let Some(lan) = nearby {

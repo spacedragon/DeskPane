@@ -94,6 +94,7 @@ impl LocalHostPanel {
         let waiting = panel.change.blocked();
         let blocked = panel.blocked.is_some();
         let active = s.seconds > 0;
+        let generation = panel.generation;
         let choice = self.purpose;
         let mut view = card(tr::host_code());
         if let Some(number) = &panel.number {
@@ -182,13 +183,18 @@ impl LocalHostPanel {
                                 ))
                             })
                         })
-                        .child(self.button("void-offer", tr::void_offer(), cx, |this, cx| {
-                            this.run(Action::plain(|_| Request::VoidCode {}), cx)
+                        .child(self.button(SharedString::from(format!("void-{generation}")), tr::void_offer(), cx, move |this, cx| {
+                            this.run(Action::Void(generation), cx)
                         })),
                 );
         }
         if let Some(message) = panel.receipt() {
             view = view.child(muted(format!("{} · {message}", panel.purpose.title())));
+        }
+        if panel.status == OfferStatus::RemovalFailed {
+            view = view.child(self.button(SharedString::from(format!("retry-{generation}")), tr::retry_offer(), cx, move |this, cx| {
+                this.run(Action::Void(generation), cx)
+            }));
         }
         if let Some(reason) = panel.blocker() {
             view = view.child(

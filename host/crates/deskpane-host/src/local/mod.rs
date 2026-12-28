@@ -341,7 +341,7 @@ pub enum Request {
     AccessStatus {},
     PrivateStatus {},
     CreateCode { purpose: Use, audio: bool },
-    VoidCode {},
+    VoidCode { generation: u64 },
     ChangeNumber {},
     EndVisit { id: String },
     TrayStatus {},
@@ -390,7 +390,7 @@ impl Request {
             Self::AccessStatus {} | Self::Status {} | Self::TrayStatus {} | Self::PanelStatus {} | Self::SessionStatus {} => {
                 Channel::Status
             }
-            Self::VoidCode {} | Self::EndVisit { .. } | Self::Disconnect {}
+            Self::VoidCode { .. } | Self::EndVisit { .. } | Self::Disconnect {}
             | Self::DisconnectDesktop { .. }
             | Self::Review { .. }
             | Self::CancelCode {}

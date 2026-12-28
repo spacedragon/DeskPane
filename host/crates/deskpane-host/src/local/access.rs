@@ -26,6 +26,8 @@ pub enum OfferStatus {
     LanOnly,
     Used(String),
     Expired,
+    Withdrawing,
+    RemovalFailed,
     Withdrawn,
     GuestJoined,
     Exhausted,
@@ -86,6 +88,8 @@ pub struct AccessPanel {
     pub reach: Reach,
     pub change: NumberChange,
     pub purpose: Use,
+    pub generation: u64,
+    pub audio: bool,
     pub status: OfferStatus,
     pub blocked: Option<Block>,
     pub visitors: Vec<Visitor>,
@@ -149,6 +153,8 @@ impl AccessPanel {
                 Reach::Ready
             },
             change: codes.number_change(),
+            generation: codes.offer_generation,
+            audio: codes.offer_audio,
             blocked: match codes.pairing_blocker() {
                 Some("deskpane:desktop_cleanup_stalled") => Some(Block::Stalled),
                 Some("deskpane:desktop_cleaning") => Some(Block::Cleaning),
@@ -204,6 +210,16 @@ impl AccessPanel {
         } else {
             Use::Temporary
         };
+        if let Some(id) = codes.current {
+            if codes.host.revoking(id) || codes.removing.iter().any(|(code, _)| *code == id) {
+                panel.status = if codes.removal_failed == Some(id) {
+                    OfferStatus::RemovalFailed
+                } else {
+                    OfferStatus::Withdrawing
+                };
+                return (panel, None, 0);
+            }
+        }
         let (receipt, offer) = codes.host.offer(time);
         if let Some((code, seconds, local)) = offer {
             panel.status = if local {
@@ -334,6 +350,8 @@ impl AccessPanel {
             OfferStatus::Used(name) if name.is_empty() => tr::offer_spent().into(),
             OfferStatus::Used(name) => tr::offer_used(name),
             OfferStatus::Expired => tr::offer_expired().into(),
+            OfferStatus::Withdrawing => tr::offer_saving().into(),
+            OfferStatus::RemovalFailed => tr::offer_retry().into(),
             OfferStatus::Withdrawn => tr::offer_withdrawn().into(),
             OfferStatus::GuestJoined => tr::offer_guest().into(),
             OfferStatus::Exhausted => tr::offer_exhausted().into(),

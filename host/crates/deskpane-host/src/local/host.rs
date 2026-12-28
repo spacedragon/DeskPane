@@ -259,7 +259,7 @@ impl LocalHost {
             rt.end_session(None).await;
         }
         let access = matches!(req, Request::AccessStatus {} | Request::PrivateStatus {}
-            | Request::CreateCode { .. } | Request::VoidCode {} | Request::ChangeNumber {} | Request::EndVisit { .. });
+            | Request::CreateCode { .. } | Request::VoidCode { .. } | Request::ChangeNumber {} | Request::EndVisit { .. });
         let private = !pipe || matches!(req, Request::PrivateStatus {} | Request::CreateCode { .. });
         let mut pending = self.pending.lock().await;
         expire(&mut pending, Instant::now());
@@ -330,7 +330,7 @@ impl LocalHost {
                 };
                 rt.try_create_code(purpose, audio).await.map_err(io::Error::other)?;
             }
-            Request::VoidCode {} => { rt.revoke_code().await; }
+            Request::VoidCode { generation } => { rt.revoke_offer(Some(generation)).await; }
             Request::EndVisit { ref id } if valid_device_id(id) => rt.end_session(Some(id)).await,
             Request::ChangeNumber {} if *gate.borrow() => {
                 let directory = self.live_quic().and_then(IrohServer::directory).ok_or_else(denied)?;
@@ -689,7 +689,8 @@ mod tests {
         let pair = create(Use::Pair).await.unwrap();
         assert!(pair.invitation(true).is_none());
         assert!(host.apply(Request::CodeStatus {}).await.unwrap().code.is_none());
-        host.apply(Request::VoidCode {}).await.unwrap();
+        let generation = pair.access.unwrap().generation;
+        host.apply(Request::VoidCode { generation }).await.unwrap();
         let status = host.apply(Request::PrivateStatus {}).await.unwrap();
         assert!(status.code.is_none());
         assert_eq!(status.access.unwrap().status, OfferStatus::Withdrawn);

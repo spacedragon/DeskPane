@@ -4707,3 +4707,18 @@ message!(remove_access,
     "Remove",
     "移除",
     "移除");
+
+message!(offer_saving,
+    "Invalidating the code. Waiting for the change to be saved…",
+    "正在作废码，等待保存更改…",
+    "正在作廢碼，等待儲存變更…");
+
+message!(offer_retry,
+    "The removal could not be saved. Check disk space and retry before restarting the Host.",
+    "移除未能保存。请检查磁盘空间，在重启主机程序前重试。",
+    "移除未能儲存。請檢查磁碟空間，在重新啟動主機程式前重試。");
+
+message!(retry_offer,
+    "Retry removal",
+    "重试移除",
+    "重試移除");

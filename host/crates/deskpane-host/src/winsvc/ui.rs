@@ -565,7 +565,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, clicked_target(id)),
-        CANCEL_CODE if s.access.is_some() => return call(Request::VoidCode {}).map(drop),
+        CANCEL_CODE if s.access.is_some() => return call(Request::VoidCode { generation: s.access.unwrap().generation }).map(drop),
         CANCEL_CODE => return call(Request::CancelCode {}).map(drop),
         COPY_CODE => {
             return copy(hwnd, s.code.ok_or_else(denied)?, true)
