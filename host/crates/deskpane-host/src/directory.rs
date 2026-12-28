@@ -109,13 +109,16 @@ async fn send_after_save(
     click: Option<(tokio::time::Instant, &oneshot::Sender<String>)>,
     send: impl std::future::Future<Output = Result<Reply, reqwest::Error>>,
 ) -> Reply {
-    if !save.await {
-        return Reply::Unavailable(0);
-    }
-    if click.is_some_and(|(until, tx)| tokio::time::Instant::now() >= until || tx.is_closed()) {
+    let saved = save.await;
+    if click
+        .is_some_and(|(until, tx)| !saved || tokio::time::Instant::now() >= until || tx.is_closed())
+    {
         // The change was definitely never sent. Complete as a definitive
         // refusal to clear recovery, even if the caller has disappeared.
         return Reply::BadRequest;
+    }
+    if !saved {
+        return Reply::Unavailable(0);
     }
     send.await.unwrap_or(Reply::Unavailable(0))
 }
@@ -406,5 +409,36 @@ mod tests {
             assert_eq!(sent.get(), mode == "put");
             assert_eq!(reply == Reply::BadRequest, mode != "put");
         }
+    }
+    #[tokio::test]
+    async fn unsent_change_keeps_number_but_lost_reply_hides_it() {
+        let key = SecretKey::generate();
+        let mut reporter = ready(&key);
+        let old = reporter.usable_number().unwrap();
+        let (tx, _rx) = oneshot::channel();
+        let until = tokio::time::Instant::now() + Duration::from_secs(45);
+        for saved in [false, true] {
+            assert!(reporter.change(t(1)));
+            let report = reporter.poll(t(1), &key, false, false).unwrap();
+            let sent = std::cell::Cell::new(false);
+            let reply = send_after_save(async { saved }, Some((until, &tx)), async {
+                sent.set(true);
+                Ok(Reply::Unavailable(0))
+            })
+            .await;
+            assert_eq!(sent.get(), saved);
+            let result = reporter.complete(t(1), report, reply);
+            if saved {
+                assert_eq!(result, Update::None);
+                assert!(reporter.usable_number().is_none());
+            } else {
+                assert_eq!(result, Update::ChangeFailed);
+                assert_eq!(reporter.usable_number(), Some(old));
+            }
+        }
+        assert_eq!(
+            send_after_save(async { false }, None, async { panic!("unexpected PUT") }).await,
+            Reply::Unavailable(0)
+        );
     }
 }
