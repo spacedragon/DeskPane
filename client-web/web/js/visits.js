@@ -198,7 +198,8 @@ export class Visits {
       delete confirmed.pending;
       // Replace the old grant in the same successful storage write. A
       // different attempt or Host is never part of this replacement.
-      const replaced = this.available.filter((entry) => entry.host === confirmed.host);
+      const replaced = this.#entries.filter((entry) => !entry.pending && entry.host === confirmed.host);
+      const owned = replaced.filter((entry) => this.#locks.has(entry.id));
       recovery.publish(confirmed, true);
       try {
         this.#save([confirmed, ...this.#entries.filter((entry) => entry !== pending && !replaced.includes(entry))]);
@@ -206,7 +207,7 @@ export class Visits {
         recovery.forget(confirmed);
         throw e;
       }
-      for (const entry of replaced) {
+      for (const entry of owned) {
         Promise.resolve().then(() => this.#client(entry).end_visit()).catch(() => {});
       }
       return confirmed;
