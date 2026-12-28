@@ -652,6 +652,11 @@ impl Host {
         );
         Outcome::Granted { purpose, token }
     }
+    /// Check directly before committing. `saved` would only report it later,
+    /// when the pairing is already on disk.
+    pub fn save_withdrawn(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.withdrawn)
+    }
     pub fn saved(
         &mut self,
         now: Time,

@@ -1658,7 +1658,7 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     let current = runtime.state.lock().await;
     let host_id = current.host_id.clone();
     let host_name = current.host_name.clone();
-    use crate::policy::{Nearby, PairOutcome};
+    use crate::policy::{Handoff, Nearby, PairOutcome};
     use tokio::io::AsyncReadExt;
     let full = runtime.slots_reserved(&current, &client_id);
     let valid = || match &method {
@@ -1759,26 +1759,37 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             }
             return;
         }
-        Some((offer, mut current)) = async {
+        Some((Handoff { latest, staged, receipt }, mut current)) = async {
             let offer = handoff.await.ok()?;
             Some((offer, runtime.state.lock().await))
         } => {
-            // Publish with the immediate handoff so a reconnect sees the grant.
+            // Publish before the handoff so a reconnect sees the grant.
             // Never hold the state lock across a disk or network wait.
-            let outcome = if generation.revoked() || !current.control_enabled || !valid() {
+            let open = !generation.revoked() && current.control_enabled && valid();
+            if open {
+                runtime.publish_locked(&mut current, latest, None);
+            }
+            drop(current);
+            // From here to the receipt nothing may await. Otherwise a request
+            // cancelled in between leaves a saved pairing that nobody received,
+            // and it survives if the Host exits before the rollback. That is
+            // also why this one rename runs here and not on the disk worker.
+            let outcome = if !open {
+                drop(staged);
                 PairOutcome::RouteChanged
+            } else if let Err(e) = staged.commit() {
+                tracing::error!("failed to save paired client: {e}");
+                PairOutcome::Failed
             } else if deskpane_protocol::encode_frame(&response).is_ok_and(|bytes| {
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 matches!(std::pin::Pin::new(&mut *stream).poll_write(&mut cx, &bytes),
                     std::task::Poll::Ready(Ok(n)) if n == bytes.len())
             }) {
-                runtime.publish_locked(&mut current, offer.latest, None);
                 PairOutcome::Saved
             } else {
                 PairOutcome::Undelivered
             };
-            let _ = offer.receipt.send(outcome);
-            drop(current);
+            let _ = receipt.send(outcome);
             saved.await
         }
         result = &mut saved => result,
@@ -4431,11 +4442,11 @@ async fn failed_nearby_handoff_allows_the_same_device_after_restart() {
     let store = HostStore::new(dir.path()).unwrap();
     let rt = Arc::new(pairing_runtime(store.clone()));
     let (mut stalled, _peer) = tokio::io::duplex(1);
-    #[cfg(target_os = "linux")]
     let runtime = rt.clone();
     let check = move || {
+        assert!(runtime.store.read_state().unwrap().paired_clients.is_empty(), "saved too early");
         #[cfg(target_os = "linux")]
-        if !runtime.store.read_state().unwrap().paired_clients.is_empty() {
+        if !runtime.pending_pairings().is_empty() {
             assert!(runtime.lock_pairings().is_err(), "lock must cover the handoff");
         }
         true
@@ -4491,7 +4502,7 @@ async fn nearby_disconnect_before_commit_allows_only_the_same_peer_to_retry() {
 
 #[tokio::test]
 async fn cancelling_nearby_before_handoff_releases_the_lock_and_reservation() {
-    for committed in [false, true] {
+    for flushed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut host = pairing_runtime(HostStore::new(dir.path()).unwrap());
         host.system_service = true;
@@ -4508,36 +4519,24 @@ async fn cancelling_nearby_before_handoff_releases_the_lock_and_reservation() {
         assert_eq!(rt.pending_pairings().len(), 1);
         #[cfg(target_os = "linux")]
         assert!(rt.lock_pairings().is_err());
-        if committed {
-            // Stop polling the session until the disk worker has renamed the file.
+        if flushed {
+            // Stop polling the session until only its own step is left.
             drop(resume);
             rt.saves.disk.run(|| ()).await.unwrap();
-            let mut disk = rt.store.read_state().unwrap();
-            assert_eq!(disk.paired_clients.len(), 1);
-            let candidate = disk.paired_clients.pop().unwrap();
-            for n in 1..crate::local::MAX_DEVICES {
-                disk.paired_clients.push(PairedClient {
-                    kind: Default::default(),
-                    client_id: format!("visitor-{n}"), ..candidate.clone()
-                });
-            }
             assert!(rt.state.lock().await.paired_clients.is_empty());
             #[cfg(target_os = "linux")]
             assert!(rt.lock_pairings().is_err());
-            let rollback = rt.store.stall_next_save();
+            // Keep any rollback from finishing before the Host dies. There is
+            // nothing to roll back, so nobody takes this.
+            let _rollback = rt.store.stall_next_save();
             drop(pair);
-            assert!(rt.slots_reserved(&disk, "next"));
-            let resume = tokio::time::timeout(Duration::from_secs(2), rollback).await.unwrap().unwrap();
-            #[cfg(target_os = "linux")]
-            assert!(rt.lock_pairings().is_err());
-            assert!(rt.slots_reserved(&disk, "next"));
-            drop(resume);
-            rt.finish_saves().await;
-            assert!(!rt.slots_reserved(&disk, "next"));
+            let (_dir, restarted) = after_crash(dir.path());
+            assert!(restarted.state.lock().await.paired_clients.is_empty());
+            rt.saves_idle().await;
         } else {
             drop(pair);
             drop(resume);
-            rt.finish_saves().await;
+            rt.saves_idle().await;
         }
         assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
         assert!(rt.state.lock().await.paired_clients.is_empty());
@@ -4546,6 +4545,108 @@ async fn cancelling_nearby_before_handoff_releases_the_lock_and_reservation() {
         #[cfg(target_os = "linux")]
         assert!(rt.lock_pairings().unwrap().is_some());
     }
+}
+
+/// What the next Host finds if this one dies now, without any shutdown.
+#[cfg(test)]
+fn after_crash(dir: &std::path::Path) -> (tempfile::TempDir, HostRuntime) {
+    let copy = tempfile::tempdir().unwrap();
+    std::fs::copy(dir.join("host_state.json"), copy.path().join("host_state.json")).unwrap();
+    let store = HostStore::new(copy.path()).unwrap();
+    (copy, pairing_runtime(store))
+}
+
+#[tokio::test]
+async fn a_failed_nearby_response_keeps_the_slot_until_its_removal_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = pairing_runtime(HostStore::new(dir.path()).unwrap());
+    host.system_service = true;
+    let rt = Arc::new(host);
+    let (mut full, _peer) = tokio::io::duplex(1);
+    let stall = rt.store.stall_next_save();
+    let mut pair = Box::pin(complete_pairing(
+        &mut full, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true)),
+    ));
+    let resume = tokio::select! {
+        _ = &mut pair => panic!("ended before commit"),
+        resume = stall => resume.unwrap(),
+    };
+    let rollback = rt.store.stall_next_save();
+    drop(resume);
+    let resume = tokio::select! {
+        _ = &mut pair => panic!("ended before the rollback was saved"),
+        resume = rollback => resume.unwrap(),
+    };
+    // The connection broke at the very last step.
+    let mut disk = rt.store.read_state().unwrap();
+    let candidate = disk.paired_clients.pop().unwrap();
+    for n in 1..crate::local::MAX_DEVICES {
+        disk.paired_clients.push(PairedClient {
+            client_id: format!("visitor-{n}"), ..candidate.clone()
+        });
+    }
+    assert!(rt.state.lock().await.paired_clients.is_empty());
+    assert!(rt.slots_reserved(&disk, "next"));
+    #[cfg(target_os = "linux")]
+    assert!(rt.lock_pairings().is_err());
+    drop(resume);
+    pair.await;
+    rt.saves_idle().await;
+    assert!(rt.unsaved.lock().unwrap().is_empty());
+    assert!(!rt.slots_reserved(&disk, "next"));
+    assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
+}
+
+#[tokio::test]
+async fn a_received_token_survives_a_crash_of_the_host() {
+    for nearby in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+        let method = if nearby {
+            Pairing::Nearby(None, Arc::new(|| true))
+        } else {
+            Pairing::Code(rt.start_pairing_window(None, Duration::from_secs(60)).await)
+        };
+        let (mut out, mut peer) = tokio::io::duplex(4096);
+        let pair = complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), method);
+        tokio::pin!(pair);
+        let msg = tokio::select! {
+            biased;
+            msg = read_message(&mut peer) => msg,
+            () = &mut pair => read_message(&mut peer).await,
+        };
+        let MessageBody::PairResponse(response) = msg.unwrap().unwrap().body else { panic!() };
+        let (_dir, restarted) = after_crash(dir.path());
+        let state = restarted.state.lock().await;
+        assert_eq!(state.paired_clients.len(), 1);
+        assert_eq!(Some(&state.paired_clients[0].auth_token), response.auth_token.as_ref());
+    }
+}
+
+#[tokio::test]
+async fn nearby_sends_no_token_if_the_last_step_of_the_save_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    let stall = rt.store.stall_next_save();
+    let mut pair = Box::pin(complete_pairing(
+        &mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true)),
+    ));
+    let resume = tokio::select! {
+        _ = &mut pair => panic!("ended before commit"),
+        resume = stall => resume.unwrap(),
+    };
+    // A file cannot replace a directory.
+    let path = dir.path().join("host_state.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    drop(resume);
+    pair.await;
+    let msg = read_message(&mut peer).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert_eq!(response.reason.as_deref(), Some("pairing_save_failed"));
+    assert!(!response.approved && response.auth_token.is_none());
+    assert!(rt.state.lock().await.paired_clients.is_empty());
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
-use crate::config::{HostState, PairedClient};
+use crate::config::{HostState, PairedClient, Staged};
 use crate::session::{HostControlCommand, HostRuntime};
 
 mod disk;
@@ -35,6 +35,9 @@ pub(crate) struct Nearby {
 
 pub(crate) struct Handoff {
     pub latest: HostState,
+    /// Nothing is on disk before the session commits this. Dropped before
+    /// `receipt`, because a rollback needs the lock in it.
+    pub staged: Staged<()>,
     pub receipt: tokio::sync::oneshot::Sender<PairOutcome>,
 }
 
@@ -558,7 +561,7 @@ impl HostRuntime {
                 // A device whose revocation is not saved yet is no longer paired.
                 let revoked = host.unsaved_revocations(&id);
                 let failure = std::cell::OnceCell::<String>::new();
-                let (latest, saved) = host.store.update_if(|latest| {
+                let (latest, staged) = host.store.stage_if(|latest| {
                     // Recheck under the store lock. A new service credential must
                     // always fit in the panel and have an ID the pipe can revoke.
                     if !latest.control_enabled {
@@ -596,7 +599,9 @@ impl HostRuntime {
                     changed.set(route.as_ref().is_some_and(|valid| {
                         host.service_gate.as_ref().is_some_and(|g| !*g.borrow()) || !valid()
                     }));
-                    !changed.get() && check.valid()
+                    // Without this a code withdrawn during the flush would
+                    // still be saved, and only a second write would undo it.
+                    !changed.get() && check.valid() && !(guarded && host.codes().host.save_withdrawn())
                 }).map_err(|e| e.to_string())?;
                 if let Some(e) = failure.into_inner() {
                     return Err(e);
@@ -606,7 +611,16 @@ impl HostRuntime {
                 #[cfg(not(target_os = "linux"))]
                 let lock = None;
                 let failure = if changed.get() { PairOutcome::RouteChanged } else { PairOutcome::Failed };
-                Ok::<_, String>((turn, lock, latest, saved.ok_or(failure)))
+                // Only the session knows whether a nearby request is still
+                // there to be answered. Leave the last step to it.
+                let staged = match staged {
+                    Some(staged) if route.is_none() => {
+                        staged.commit().map_err(|e| e.to_string())?;
+                        Ok(None)
+                    }
+                    staged => staged.map(Some).ok_or(failure),
+                };
+                Ok::<_, String>((turn, lock, latest, staged))
             };
             (writing, write())
         }).await?;
@@ -616,11 +630,14 @@ impl HostRuntime {
             return Err("injected lost commit result".into());
         }
         *pending = returned;
-        let (turn, lock, latest, saved) = result?;
-        if let Err(failure) = saved {
-            self.publish(latest, None).await;
-            return Ok(failure);
-        }
+        let (turn, lock, latest, staged) = result?;
+        let staged = match staged {
+            Ok(staged) => staged,
+            Err(failure) => {
+                self.publish(latest, None).await;
+                return Ok(failure);
+            }
+        };
         let accepted = {
             use deskpane_host_core::Outcome;
             let mut codes = self.codes();
@@ -643,6 +660,7 @@ impl HostRuntime {
             }
         };
         if !accepted {
+            drop(staged);
             let withdrawal = {
                 let mut state = self.state.lock().await;
                 self.withdraw(&mut state, generation.permission.clone())
@@ -650,11 +668,11 @@ impl HostRuntime {
             self.persist_in_turn(withdrawal, turn, lock).await?;
             return Ok(PairOutcome::Failed);
         }
-        if let Some(lan) = nearby {
+        if let (Some(lan), Some(staged)) = (nearby, staged) {
             // The session borrows the stream. Its cancellation drops the
             // receipt, leaving this task responsible for durable rollback.
             let (receipt, delivered) = tokio::sync::oneshot::channel();
-            let _ = lan.ready.send(Handoff { latest, receipt });
+            let _ = lan.ready.send(Handoff { latest, staged, receipt });
             let outcome = delivered.await.unwrap_or(PairOutcome::Undelivered);
             if !matches!(outcome, PairOutcome::Saved) {
                 let withdrawal = {
@@ -687,21 +705,41 @@ impl HostRuntime {
         result
     }
 
-    /// Acknowledged changes are already durable. Give outstanding session
-    /// requests and any failed withdrawals one bounded chance to finish.
-    pub(crate) async fn finish_saves(&self) {
-        let drain = async {
-            let pending = self.unsaved.lock().unwrap().clone();
-            for w in pending {
-                self.persist(w).await?;
-            }
+    /// One failed write does not cost the others their attempt.
+    async fn drain_saves(&self) -> Result<(), String> {
+        let pending = self.unsaved.lock().unwrap().clone();
+        let mut result = Ok(());
+        for w in pending {
+            result = result.and(self.persist(w).await);
+        }
+        let _turn = self.saves.turn.lock().await;
+        result.and(self.saves.disk.run(|| ()).await)
+    }
+
+    /// Waits for the saves under way without starting one, so that a test sees
+    /// a first attempt that failed or never ran. The limit only ends a deadlock.
+    #[cfg(test)]
+    pub(crate) async fn saves_idle(&self) {
+        tokio::time::timeout(Duration::from_secs(60), async {
             let _turn = self.saves.turn.lock().await;
-            self.saves.disk.run(|| ()).await
+            self.saves.disk.run(|| ()).await.unwrap();
+        }).await.expect("the saves are stuck");
+    }
+
+    /// Acknowledged changes are already durable. Give outstanding session
+    /// requests and any failed withdrawals a bounded time to finish. Whatever
+    /// is still not saved then is back after the next start.
+    pub(crate) async fn finish_saves(&self) {
+        let mut error = None;
+        let drain = async {
+            while let Err(e) = self.drain_saves().await {
+                error = Some(e);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         };
-        match tokio::time::timeout(Duration::from_secs(1), drain).await {
-            Ok(Ok(())) => (),
-            Ok(Err(e)) => tracing::warn!("could not finish saving Host settings: {e}"),
-            Err(_) => tracing::warn!("Host settings still pending at shutdown"),
+        if tokio::time::timeout(Duration::from_secs(1), drain).await.is_err() {
+            tracing::warn!("Host settings still pending at shutdown: {}",
+                error.as_deref().unwrap_or("the disk is busy"));
         }
     }
 
@@ -933,6 +971,78 @@ pub(crate) mod tests {
         let _second = host.withdraw(&mut *host.state.lock().await, Withdrawal::Control);
         host.persist(first).await.unwrap();
         assert!(!host.store.read_current().unwrap().control_enabled);
+    }
+
+    fn paired_host(dir: &std::path::Path, ids: &[&str]) -> HostRuntime {
+        let store = HostStore::new(dir).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.paired_clients = ids.iter().map(|id| serde_json::from_value(serde_json::json!({
+            "client_id": id, "client_name": id, "auth_token": id,
+            "clipboard_enabled": false, "paired_at_unix": 1
+        })).unwrap()).collect();
+        store.save_state(&state).unwrap();
+        HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None)
+    }
+
+    fn saved_ids(host: &HostRuntime) -> Vec<String> {
+        host.store.read_current().unwrap().paired_clients.into_iter().map(|c| c.client_id).collect()
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_removal_is_already_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = paired_host(dir.path(), &["one", "two"]);
+        let stall = host.store.stall_next_save();
+        let removal = host.revoke_client("one");
+        tokio::pin!(removal);
+        let resume = tokio::select! {
+            _ = &mut removal => panic!("confirmed before it was saved"),
+            resume = stall => resume.unwrap(),
+        };
+        // Access ends at once. The confirmation has to wait.
+        assert!(host.state.lock().await.paired_clients.iter().all(|c| c.client_id != "one"));
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut removal).await.is_err());
+        drop(resume);
+        assert!(removal.await.unwrap());
+        assert_eq!(saved_ids(&host), ["two"]);
+    }
+
+    #[tokio::test]
+    async fn the_running_host_retries_a_failed_removal_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = paired_host(dir.path(), &["one"]);
+        host.store.fail_next_write();
+        host.revoke_client("one").await.unwrap_err();
+        host.saves_idle().await;
+        assert_eq!(saved_ids(&host), ["one"]);
+        assert_eq!(host.unsaved.lock().unwrap().len(), 1);
+        assert!(host.state.lock().await.paired_clients.is_empty());
+        // Only the watcher of the running Host may save it from here on.
+        tokio::select! {
+            () = host.watch_state() => unreachable!(),
+            result = tokio::time::timeout(Duration::from_secs(60), async {
+                while !host.unsaved.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }) => result.expect("nobody retried the removal"),
+        }
+        assert!(saved_ids(&host).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_at_shutdown_does_not_bring_other_removals_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = paired_host(dir.path(), &["one", "two"]);
+        for id in ["one", "two"] {
+            let mut state = host.state.lock().await;
+            let device = Credential::of(&state, id).unwrap();
+            host.withdraw(&mut state, Withdrawal::Pairing(device));
+        }
+        host.store.fail_next_write();
+        host.drain_saves().await.unwrap_err();
+        assert_eq!(saved_ids(&host), ["one"]);
+        host.drain_saves().await.unwrap();
+        assert!(saved_ids(&host).is_empty());
     }
 
     #[tokio::test]

@@ -177,6 +177,22 @@ impl std::ops::Deref for FileLock {
     }
 }
 
+/// A flushed state that nobody can see yet. Dropping it leaves the saved state
+/// as it was. The lock comes last, so that it also covers removing the file.
+pub(crate) struct Staged<T> {
+    file: tempfile::NamedTempFile,
+    path: PathBuf,
+    result: T,
+    _lock: FileLock,
+}
+
+impl<T> Staged<T> {
+    pub(crate) fn commit(self) -> Result<T, ConfigError> {
+        self.file.persist(&self.path).map_err(|e| e.error)?;
+        Ok(self.result)
+    }
+}
+
 #[cfg(test)]
 type SaveBarrier = tokio::sync::oneshot::Sender<std::sync::mpsc::Sender<()>>;
 
@@ -334,16 +350,31 @@ impl HostStore {
         change: impl FnOnce(&mut HostState) -> Option<T>,
         current: impl Fn() -> bool,
     ) -> Result<(HostState, Option<T>), ConfigError> {
-        let _lock = self.lock_state()?;
+        let (state, staged) = self.stage_if(change, current)?;
+        Ok((state, staged.map(Staged::commit).transpose()?))
+    }
+
+    /// `update_if` up to the final rename. Until `Staged::commit` the file is
+    /// unchanged, and other processes wait for the lock.
+    pub(crate) fn stage_if<T>(
+        &self,
+        change: impl FnOnce(&mut HostState) -> Option<T>,
+        current: impl Fn() -> bool,
+    ) -> Result<(HostState, Option<Staged<T>>), ConfigError> {
+        let lock = self.lock_state()?;
         let mut state = self.read_state()?;
         if !current() {
             return Ok((state, None));
         }
-        let result = change(&mut state);
-        if result.is_some() && !self.write_if(&state, current)? {
+        let Some(result) = change(&mut state) else {
+            return Ok((state, None));
+        };
+        let file = self.flush(&state)?;
+        // A withdrawal or a cancelled request can arrive during the flush.
+        if !current() {
             return Ok((self.read_state()?, None));
         }
-        Ok((state, result))
+        Ok((state, Some(Staged { file, path: self.state_path(), result, _lock: lock })))
     }
 
     /// When any process last saved the state.
@@ -388,10 +419,11 @@ impl HostStore {
     }
 
     fn write_state(&self, state: &HostState) -> Result<(), ConfigError> {
-        self.write_if(state, || true).map(|_| ())
+        self.flush(state)?.persist(self.state_path()).map_err(|e| e.error)?;
+        Ok(())
     }
 
-    fn write_if(&self, state: &HostState, current: impl Fn() -> bool) -> Result<bool, ConfigError> {
+    fn flush(&self, state: &HostState) -> Result<tempfile::NamedTempFile, ConfigError> {
         #[cfg(test)]
         if self.fail_write.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Err(std::io::Error::other("injected state write failure").into());
@@ -409,12 +441,7 @@ impl HostStore {
             }
         }
         tmp.as_file().sync_all()?;
-        // A withdrawal or a cancelled request can arrive during the flush.
-        if !current() {
-            return Ok(false);
-        }
-        tmp.persist(self.state_path()).map_err(|e| e.error)?;
-        Ok(true)
+        Ok(tmp)
     }
 
     pub fn load_or_generate_tls(&self, host_name: &str) -> Result<TlsIdentity, ConfigError> {
