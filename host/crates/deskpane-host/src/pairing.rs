@@ -21,6 +21,10 @@ pub const CODE_TTL: Duration = Duration::from_secs(300);
 /// regeneration nor changing peer identities resets the failure budget.
 #[derive(Default)]
 pub(crate) struct PairingCodes {
+    pub host: deskpane_host_core::Host,
+    pub number: Option<deskpane_code::Number>,
+    pub created: bool,
+    pub current: Option<deskpane_host_core::Id>,
     pub active: Option<ActivePairingWindow>,
     last: Option<String>,
     failures: VecDeque<Instant>,
@@ -41,6 +45,7 @@ impl PairingCodes {
     }
 
     pub fn open(&mut self, code: Option<String>, ttl: Duration) -> Option<String> {
+        if self.host.guest_open() { return None; }
         self.prune_failures(Instant::now());
         if self.failures.len() >= 10 {
             return None;
@@ -54,6 +59,9 @@ impl PairingCodes {
                 }
             },
         };
+        if self.host.attempts().is_some() {
+            if let Some(id) = self.current.take() { self.host.revoke(id); }
+        }
         self.last = Some(window.code.clone());
         self.active = Some(window);
         self.last.clone()

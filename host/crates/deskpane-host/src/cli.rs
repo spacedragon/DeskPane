@@ -545,6 +545,15 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             Err(e) => println!("Error: {e}"),
                                         }
                                     }
+                                    "number" => {
+                                        let codes = runtime.pairing_codes.lock().unwrap();
+                                        println!("{}", codes.number.as_ref().map_or("Number unavailable.", |n| n.digits()));
+                                    }
+                                    "change-number" => {
+                                        if let Some(server) = &iroh {
+                                            println!("{}", server.change_number().await);
+                                        } else { println!("Directory unavailable."); }
+                                    }
                                     "ticket" => {
                                         println!("{}", serde_json::to_string(&iroh.as_ref().map(IrohServer::status))?);
                                     }

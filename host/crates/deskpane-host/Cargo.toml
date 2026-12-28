@@ -6,6 +6,9 @@ license.workspace = true
 default-run = "deskpane-host"
 
 [dependencies]
+deskpane-code = { path = "../deskpane-code" }
+deskpane-host-core = { path = "../deskpane-host-core" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 deskpane-i18n = { path = "../deskpane-i18n" }
 tempfile = "3"
 deskpane-iroh = { path = "../deskpane-iroh" }

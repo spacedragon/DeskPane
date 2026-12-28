@@ -15,6 +15,7 @@ pub mod elevation;
 pub mod file_transfer;
 pub mod input_state;
 pub mod iroh_server;
+mod directory;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod local;

@@ -25,6 +25,7 @@ use crate::session::{handle_peer, HostRuntime};
 #[serde(default)]
 pub struct IrohConfig {
     pub enabled: bool,
+    pub directory_url: String,
     /// Absent uses the public relay pool, "off" is LAN only.
     pub relay_url: Option<String>,
     /// Optional fixed QUIC UDP bind port.
@@ -54,6 +55,7 @@ impl Default for IrohConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            directory_url: if cfg!(test) { "off" } else { "https://id.deskpane.app" }.into(),
             relay_url: None,
             bind_port: None,
         }
@@ -134,6 +136,7 @@ pub struct IrohServer {
     mdns: bool,
     _publisher: Option<deskpane_iroh::LanPublisher>,
     listener: tokio::task::JoinHandle<()>,
+    directory: Option<crate::directory::Directory>,
     configured_port: Option<u16>,
 }
 
@@ -200,7 +203,7 @@ impl IrohServer {
                     error = %err,
                     "fixed QUIC UDP port {target_port} is already in use; falling back to ephemeral UDP port 0"
                 );
-                bind_endpoint(secret, mode, &name, 0, approvals)
+                bind_endpoint(secret.clone(), mode, &name, 0, approvals)
                     .await
                     .map_err(|e| e.to_string())?
             }
@@ -229,6 +232,9 @@ impl IrohServer {
                 false
             }
         };
+        let directory = use_relay.then(|| crate::directory::Directory::start(
+            runtime.clone(), endpoint.clone(), secret, config.directory_url,
+        )).flatten();
         let acceptor = endpoint.clone();
         let listener = tokio::spawn(async move {
             while let Some(incoming) = acceptor.accept().await {
@@ -268,6 +274,7 @@ impl IrohServer {
             mdns: advertising || publisher.is_some(),
             _publisher: publisher,
             listener,
+            directory,
             configured_port: config.bind_port,
         })
     }
@@ -310,6 +317,13 @@ impl IrohServer {
             secret,
         };
         key.to_text()
+    }
+
+    pub(crate) async fn change_number(&self) -> String {
+        match &self.directory {
+            Some(directory) => directory.change().await,
+            None => "Directory unavailable.".into(),
+        }
     }
 
     pub async fn shutdown(self) {
