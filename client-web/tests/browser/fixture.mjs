@@ -108,7 +108,7 @@ export async function serve(relay, lookup, extra = []) {
       if (file.endsWith('index.html')) data = data.toString()
         .replaceAll('http://' + PACKAGED, [relay, ...extra].map((address) => 'http://' + address).join(' '))
         .replaceAll('ws://' + PACKAGED, [relay, ...extra].map((address) => 'ws://' + address).join(' '))
-        .replaceAll(/https:\/\/id[.]deskpane[.]app|http:\/\/127[.]0[.]0[.]1:3341/g, `http://127.0.0.1:${server.address().port}`);
+        .replaceAll(/https:\/\/id[.]deskpane[.]app|http:\/\/127[.]0[.]0[.]1:3341(?!\d)/g, `http://127.0.0.1:${server.address().port}`);
       response.writeHead(200, { 'content-type': TYPES[path.extname(file)] ?? 'text/plain' }).end(data);
     } catch {
       response.writeHead(404).end();

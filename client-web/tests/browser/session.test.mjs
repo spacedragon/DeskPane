@@ -104,6 +104,17 @@ const cover = (page) => page.locator('#cover').innerText();
 describe(BROWSER, { concurrency: 4 }, () => {
   const chrome = { skip: BROWSER !== 'chrome' };
 
+  it('keeps relay ports starting with the directory port in the page policy', async (t) => {
+    const relay = '127.0.0.1:33417';
+    const site = await serve(relay);
+    t.after(() => site.stop());
+    const html = await (await fetch(site.url)).text();
+    const sources = html.match(/connect-src ([^;]+)/)[1].split(' ');
+    assert.ok(sources.includes('http://' + relay));
+    assert.ok(sources.includes('ws://' + relay));
+    assert.ok(sources.includes(new URL(site.url).origin));
+  });
+
   it('full ICE opens both UDP mappings before either side can receive checks', chrome, async (t) => {
     const { host, page, seen } = await setup(t, { lan: true });
     assert.equal(await page.evaluate(() => !!window.peer), false);
