@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc, Mutex};
 use uuid::Uuid;
 
+use crate::arrivals::Arrival;
 use crate::audio_stream::{default_audio_stream_provider, ActiveAudioStream, AudioStreamProvider};
 use crate::clipboard::{ClipboardCoordinator, WriteFailure};
 use crate::service_clipboard::LocalCopy;
@@ -1311,7 +1312,7 @@ pub(crate) async fn handle_peer<S>(
 pub(crate) async fn handle_from<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S, runtime: Arc<HostRuntime>,
     iroh_conn: Option<deskpane_iroh::Connection>, route_ticket: Option<String>,
-    ip: Option<std::net::IpAddr>,
+    arrival: Option<&Arrival>,
 ) {
     let mut closed = runtime.panel_closed.clone();
     if let Some(closed) = &mut closed {
@@ -1332,11 +1333,11 @@ pub(crate) async fn handle_from<S: AsyncRead + AsyncWrite + Unpin>(
                 biased;
                 _ = cancelled => (),
                 _ = permit.changed() => (),
-                _ = dispatch(&mut stream, runtime, iroh_conn, route_ticket, ip) => (),
+                _ = dispatch(&mut stream, runtime, iroh_conn, route_ticket, arrival) => (),
             }
         }
     } else {
-        dispatch(&mut stream, runtime, iroh_conn, route_ticket, ip).await;
+        dispatch(&mut stream, runtime, iroh_conn, route_ticket, arrival).await;
     }
 }
 
@@ -1345,7 +1346,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
     runtime: Arc<HostRuntime>,
     iroh_conn: Option<deskpane_iroh::Connection>,
     route_ticket: Option<String>,
-    ip: Option<std::net::IpAddr>,
+    arrival: Option<&Arrival>,
 ) {
     if let Some(conn) = iroh_conn
         .as_ref()
@@ -1358,6 +1359,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
         crate::short_id::serve(&mut stream, runtime, conn).await;
         return;
     }
+    let ip = arrival.map(|arrival| arrival.ip);
     // First message must be either PairRequest or Hello.
     let (first_msg,intent) =
         match tokio::time::timeout(Duration::from_secs(10), crate::short_id::initial(&mut stream,&runtime,ip)).await {
@@ -1405,6 +1407,9 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
 
     match first_msg.body {
         MessageBody::PairRequest(req) => {
+            if let Some(arrival) = arrival {
+                arrival.keep();
+            }
             // Only iroh proves who redeems the key.
             let secret = peer.and_then(|_| Secret::from_redeem_code(&req.pairing_code));
             if let Some(secret) = secret {
@@ -1463,7 +1468,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                         if taken { c.close(0u32.into(), b"taken_over"); }
                     }
                 },
-                _ = handle_control_session(&mut stream, runtime.clone(), hello, iroh_conn, route_ticket, disconnect, intent) => (),
+                _ = handle_control_session(&mut stream, runtime.clone(), hello, iroh_conn, route_ticket, disconnect, intent, arrival) => (),
             }
         }
         _ => {
@@ -2010,6 +2015,7 @@ async fn start_save(
     rx
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_control_session<S>(
     stream: &mut S,
     runtime: Arc<HostRuntime>,
@@ -2018,6 +2024,7 @@ async fn handle_control_session<S>(
     route_ticket: Option<String>,
     disconnect: tokio::sync::watch::Sender<()>,
     intent: crate::short_id::Intent,
+    arrival: Option<&Arrival>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -2035,8 +2042,13 @@ async fn handle_control_session<S>(
         let matches = |c: &crate::config::PairedClient| c.client_id == hello.client_id
             && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes());
         let visitor = st.temporary.iter().any(matches);
-        let refreshed = if !visitor && (st.paired_clients.iter().any(matches)
-            || runtime.saves.pairing(&hello.client_id, &hello.auth_token)) {
+        let known = st.paired_clients.iter().any(matches)
+            || runtime.saves.pairing(&hello.client_id, &hello.auth_token);
+        // The token is right, so what follows may take its time.
+        if let Some(arrival) = arrival.filter(|_| visitor || known) {
+            arrival.admitted();
+        }
+        let refreshed = if !visitor && known {
             drop(st);
             let result = runtime.refresh_state().await;
             st = runtime.state.lock().await;
