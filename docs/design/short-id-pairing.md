@@ -872,7 +872,7 @@ The new code and the old six digits have the same length. These measures prevent
 
 Other points:
 
-- A Host rolled back to 0.2.3-rc.5 or earlier forgets which devices are browsers, and a later update then grants them terminal and files (`trust_pairings`, [`config.rs:93`](../../host/crates/deskpane-host/src/config.rs#L93)). Remove paired browsers before such a rollback.
+- Hosts predating browser pairing ignore the separate browser records. A configuration save in an old version can drop those records, requiring another pairing after upgrading. A browser never becomes a full-access app through a rollback.
 - The service pipe rejects unknown fields, so new data goes only into answers to new requests, as `temporary` does today. Old requests stay for old trays.
 - **Relay turned off** (`relay_url: "off"`): no report, no link, and the number is shown as unavailable. Without reports the periods in section 3 run on: an existing number is reserved for 365 days after the last report, **not without limit**. For up to 180 days others can still look it up, but the Host does not answer. When the relay is turned on again, the Host reports at once and section 3 decides whether it keeps the number. Codes work in the LAN all the time. **Own relay:** codes work in the app, but the published page cannot contact that relay.
 - **QUIC turned off** (`enabled: false` in `iroh.json`): `location` contains no key, and the client uses the TLS fallback of section 7.3 at once, without waiting for QUIC. Only long-term pairing is possible.

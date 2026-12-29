@@ -154,6 +154,7 @@ export class Viewer {
     run.busy = null;
     // A hidden desktop can receive Welcome without ever displaying a frame.
     run.tries = 0;
+    if (run.transport.access === 'paired') run.resuming = true;
     this.#link = link;
     const desktop = new Desktop(link, {
       picture: this.picture,
@@ -187,7 +188,7 @@ export class Viewer {
   #failed(run, error) {
     const now = retryClock.now();
     if (!run.tries++) run.since = now;
-    if (this.#busyElapsed(run) >= BUSY_MS && error.message !== 'taken_over') {
+    if (this.#busyElapsed(run) >= BUSY_MS && error.message !== 'taken_over' && !over(error)) {
       return this.#stopRetry(run, run.busy.error);
     }
     if (error.code === 'session_busy' && error.message !== 'taken_over' && run.attempt.automatic && !run.busy) {

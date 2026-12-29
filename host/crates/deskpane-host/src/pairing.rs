@@ -63,6 +63,7 @@ pub(crate) struct PairingCodes {
     #[cfg(test)]
     pub cleanup: Option<oneshot::Receiver<()>>,
     pub reservation: Option<deskpane_host_core::Id>,
+    pub revoked_desktop: Option<deskpane_host_core::Id>,
     pub live: Option<(
         deskpane_host_core::Id,
         tokio::sync::watch::Sender<()>,

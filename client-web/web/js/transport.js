@@ -22,8 +22,8 @@ export class RelayTransport {
   }
 
   /** Also used to come back after the connection was lost. */
-  async open({ sound, automatic = false }) {
-    const session = await this.#client.open(sound, automatic);
+  async open({ sound, automatic = false, takeOver = false }) {
+    const session = await this.#client.open(sound, automatic, takeOver);
     return {
       route: 'relay',
       welcome: JSON.parse(session.welcome()),
