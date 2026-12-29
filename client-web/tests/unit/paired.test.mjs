@@ -184,7 +184,7 @@ test('a stale candidate cannot consume a takeover approved on the saved relay', 
 });
 
 for (const change of ['expired', 'disconnected']) {
-  test('a ' + change + ' candidate requires fresh approval on the fallback relay', async (t) => {
+  test('fresh approval is required on the fallback relay after the candidate ' + change, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: 1000 });
     const entry = { relay: 'saved', candidate: { relay: 'new', until: 301000 } };
     const calls = [];

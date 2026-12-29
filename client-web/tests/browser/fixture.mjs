@@ -149,13 +149,22 @@ export function watch(page) {
 /** Pastes a session key and waits for the picture. */
 export async function connect(page, key) {
   await enter(page, key);
+  await firstPicture(page);
+}
+
+export async function firstPicture(page) {
   const picture = page.locator('#picture.live:visible');
-  const stopped = page.locator('#cover-actions .primary:visible, #key-status:not(:empty):visible');
+  const stopped = page.locator('#cover-actions .primary:visible, '
+    + ':is(#key-status, #problem, #host-status):not(:empty):visible');
   try {
     await picture.or(stopped).first().waitFor();
     if (!await picture.isVisible()) throw new Error('connection stopped before first picture');
   } catch (error) {
-    const trace = await page.evaluate(() => ({ events: window.startup, hidden: document.hidden })).catch(() => null);
+    const trace = await page.evaluate(() => ({
+      events: window.relayStartup, hidden: document.hidden,
+      session: !document.getElementById('session').hidden,
+      shown: document.getElementById('picture').classList.contains('live'),
+    })).catch(() => null);
     throw new Error(`First picture startup (ms) ${JSON.stringify(trace)}`, { cause: error });
   }
 }
@@ -198,9 +207,9 @@ export const acknowledge = (page) => page.evaluate(async () => {
   const { open } = RelayTransport.prototype;
   // Only fixed stage names and elapsed times, never connection data or Host text.
   const start = performance.now();
-  window.startup = [];
+  window.relayStartup = [];
   const mark = (stage) => {
-    if (window.startup.length < 32) window.startup.push([Math.round(performance.now() - start), stage]);
+    if (window.relayStartup.length < 32) window.relayStartup.push([Math.round(performance.now() - start), stage]);
   };
   const waiting = new Map();
   let link = null;
@@ -218,7 +227,11 @@ export const acknowledge = (page) => page.evaluate(async () => {
     return {
       ...opened,
       send(type, payload) {
-        if (['rtc_offer', 'rtc_stop', 'start_stream', 'request_idr'].includes(type)) mark(type);
+        if (['rtc_offer', 'rtc_stop', 'start_stream', 'stop_stream'].includes(type)) mark(type);
+        if (type === 'request_idr') {
+          const reasons = ['decode_error', 'waiting_for_key', 'decoder_backlog', 'frame_lost', 'no_parameters'];
+          mark(reasons.includes(payload.reason) ? payload.reason : 'request_idr');
+        }
         if (type === 'video_presented' && !presented) { presented = true; mark('presented'); }
         return opened.send(type, payload);
       },
