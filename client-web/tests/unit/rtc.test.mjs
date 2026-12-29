@@ -158,6 +158,19 @@ test('a late direct picture from the previous Host epoch cannot cancel a refresh
   assert.ok(input.active);
 });
 
+test('a repeated direct stream error cannot tear down the new relay request', (t) => {
+  const { desktop, host, sent } = watching(t);
+  const status = (state) => host.message({ type: 'video_stream_status', payload: { stream_id: 0, state } });
+  status('error');
+  assert.equal(desktop.fallback, 'codec');
+  status('error');
+  assert.equal(sent.filter((m) => m.type === 'rtc_stop').length, 1);
+  assert.ok(!sent.some((m) => m.type === 'stop_stream'));
+  status('starting');
+  status('error');
+  assert.equal(sent.filter((m) => m.type === 'stop_stream').length, 1);
+});
+
 test('a still direct picture requests a refresh and keeps the same peer', (t) => {
   const { p, desktop, sent, input } = watching(t);
   desktop.control = true;

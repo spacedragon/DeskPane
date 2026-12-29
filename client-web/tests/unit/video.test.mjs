@@ -64,6 +64,25 @@ function session(t) {
   return { desktop, picture, decoders, host, health, frame, requests, advance };
 }
 
+test('a late decoder callback cannot restore a failed stream or enable input', (t) => {
+  const { desktop, decoders, host, health, frame, advance } = session(t);
+  health(1);
+  frame(1, 1);
+  decoders[0].finish();
+  assert.ok(desktop.controlling);
+  frame(1, 2);
+  host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'error' } });
+  host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'stopped', reason: 'stopped_by_client' } });
+  advance(500);
+  health(2);
+  frame(1, 1);
+  frame(2, 1);
+  decoders[0].finish();
+  assert.ok(!desktop.picturing && !desktop.controlling);
+  decoders[1].finish();
+  assert.ok(desktop.picturing && desktop.controlling);
+});
+
 test('a throttled repair retries the current epoch on a silent stream until a key arrives', (t) => {
   const { desktop, picture, decoders, host, health, frame, requests, advance } = session(t);
   health(1);

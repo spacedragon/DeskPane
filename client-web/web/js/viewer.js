@@ -352,12 +352,23 @@ export class Viewer {
 
     if (!desktop) return this.#banner(null);
     const status = desktop.video;
-    const trouble = status && ['unsupported', 'error', 'secure_desktop_protected'].includes(status.state);
     if (desktop.undecodable) this.#cover({ title: t('e_undecodable') });
     else if (!desktop.capabilities.video_stream) this.#cover({ title: t('e_no_video') });
     else if (!desktop.target) this.#cover({ title: t('no_display') });
-    else if (trouble && !desktop.picturing) this.#cover({ title: t('waiting_picture'), text: this.#message(status.reason ?? '') });
-    else if (!desktop.picturing) this.#cover({ title: t('waiting_picture'), busy: true });
+    else if (desktop.videoInterrupted) this.#cover({
+      title: t('video_interrupted'),
+      text: this.#message(status?.reason ?? ''),
+      actions: [
+        { text: t('disconnect'), go: () => this.#exit() },
+        { text: t('retry_video'), main: true, go: () => {
+          desktop.retryVideo();
+          $('stage').focus({ preventScroll: true });
+        } },
+      ],
+    });
+    else if (status?.state === 'secure_desktop_protected' && !desktop.picturing) {
+      this.#cover({ title: t('waiting_picture'), text: this.#message(status.reason ?? '') });
+    } else if (!desktop.picturing) this.#cover({ title: t('waiting_picture'), busy: true });
     else this.#cover(null);
     this.#banner(desktop.picturing && paused && wanted ? t('host_paused') : null);
   }

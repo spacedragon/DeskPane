@@ -341,6 +341,63 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.equal((await host('sessions')).length, 1);
   });
 
+  it('restarts only video after a relay stream error and offers manual recovery', chrome, async (t) => {
+    const { host, page } = await setup(t, { lan: true });
+    await page.evaluate(async () => {
+      // Force fallback before gathering candidates. Only the fault signals
+      // are synthetic. The Host, relay, stream restarts and decoder are real.
+      window.RTCPeerConnection = class { constructor() { throw new Error('no peer'); } };
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      const counts = window.mediaCounts = { stops: 0, sound: 0, packets: 0 };
+      RelayTransport.prototype.open = async function (...args) {
+        const link = await open.apply(this, args);
+        const { send, listen } = link;
+        link.send = (type, payload) => {
+          if (type === 'rtc_stop') counts.stops++;
+          if (type === 'start_audio_stream') counts.sound++;
+          return send(type, payload);
+        };
+        link.listen = (on) => {
+          window.failVideo = () => on.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'error' } });
+          listen({ ...on, audio(...args) { counts.packets++; on.audio(...args); } });
+        };
+        return link;
+      };
+    });
+    await connect(page, await host('key'));
+    const ready = () => until('control on the new picture', () => page.locator('#stage.controlling').count());
+    await ready();
+    await holdW(page, host);
+    const before = await page.evaluate(() => {
+      window.failVideo();
+      window.failVideo();
+      return window.mediaCounts.packets;
+    });
+    await until('release on interruption', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+    await page.keyboard.up('KeyW');
+    await ready();
+    await moves(page);
+    assert.equal((await host('starts')).length, 2);
+    await until('sound continues', () => page.evaluate((n) => window.mediaCounts.packets > n, before));
+    await page.evaluate(() => window.failVideo());
+    await ready();
+    await page.evaluate(() => window.failVideo());
+    await page.getByText('Video interrupted', { exact: true }).waitFor();
+    assert.equal(await page.locator('#stage.controlling').count(), 0);
+    assert.equal((await host('starts')).length, 3);
+    await page.getByRole('button', { name: 'Restart video' }).click();
+    await ready();
+    await moves(page);
+    await holdW(page, host);
+    await page.keyboard.up('KeyW');
+    await until('release after recovery', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+    assert.equal((await host('starts')).length, 4);
+    assert.equal((await host('sessions')).length, 1);
+    const { stops, sound } = await page.evaluate(() => window.mediaCounts);
+    assert.deepEqual({ stops, sound }, { stops: 1, sound: 1 });
+  });
+
   for (const discovery of [false, true]) {
     it(`silent ICE after slow authentication still brings up the relay desktop (${discovery ? 'full' : 'local'})`,
       chrome, (t) => silent(t, discovery));

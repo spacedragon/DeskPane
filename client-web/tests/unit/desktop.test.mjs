@@ -42,6 +42,33 @@ function start(t, { welcome = {}, ...options } = {}) {
 
 const health = (epoch, input_epoch = epoch, latest = null) => ({ epoch, input_epoch, latest, window: null });
 
+const status = (s, state, reason) => s.say('video_stream_status', { stream_id: 0, state, reason });
+
+test('a failed relay picture restarts while sound and health keep the visit alive', (t) => {
+  const played = [];
+  const sound = { format: {}, accept: (seq) => played.push(seq), reset() {} };
+  const s = start(t, { sound, control: false });
+  status(s, 'running');
+  s.say('video_health', health(1));
+  s.desktop.shown({ epoch: 1, seq: 1, key: true });
+  s.log();
+  status(s, 'error');
+  status(s, 'stopped', 'stopped_by_client');
+  for (let i = 1; i <= 4; i++) {
+    s.say('video_health', health(null, null));
+    s.audio(65535, i);
+    s.pass(250);
+  }
+  assert.deepEqual(s.log().filter(([type]) => type.startsWith('start_')).map(([type]) => type), ['start_stream']);
+  assert.deepEqual(played, [1, 2, 3, 4]);
+  assert.equal(s.ended, null);
+  assert.ok(!s.desktop.picturing);
+  status(s, 'running');
+  s.say('video_health', health(2));
+  s.desktop.shown({ epoch: 2, seq: 1, key: true });
+  assert.ok(s.desktop.picturing && !s.input.active);
+});
+
 test('control starts only after the current desktop was shown', (t) => {
   const s = start(t);
   assert.deepEqual(s.log().map(([type, p]) => [type, p.reason ?? p.target?.display_id]),
@@ -62,6 +89,101 @@ function holding(t, independent = true) {
   s.log();
   return s;
 }
+
+test('a stream error releases held input and fences old health, pictures and status', (t) => {
+  const s = holding(t);
+  s.say('video_stream_status', { stream_id: 1, state: 'error' });
+  assert.ok(s.input.held('key_a'));
+  status(s, 'error');
+  status(s, 'error');
+  assert.deepEqual(s.log().map(([type]) => type), ['release_all_input', 'control_state', 'stop_stream']);
+  assert.ok(!s.input.active && !s.input.held('key_a'));
+  s.pass(500);
+  status(s, 'error'); // queued before the stop reply
+  s.say('video_health', health(1, 81));
+  s.desktop.shown({ epoch: 1, seq: 2, key: true });
+  s.input.key('key_a', false);
+  assert.deepEqual(s.log().map(([type]) => type), ['start_stream']);
+  status(s, 'stopped', 'stopped_by_client');
+  s.say('video_health', health(2, 82));
+  s.desktop.shown({ epoch: 1, seq: 3, key: true });
+  s.input.key('key_b', true);
+  assert.deepEqual(s.log(), []);
+  s.desktop.shown({ epoch: 2, seq: 1, key: true });
+  s.input.key('key_b', true);
+  s.input.key('key_b', false);
+  const keys = s.log().filter(([type]) => type === 'input_event');
+  assert.deepEqual(keys.map(([, p]) => [p.video_epoch, p.event.pressed]), [[82, true], [82, false]]);
+});
+
+test('failure retries back off, stop even with intermittent frames and allow one explicit restart', (t) => {
+  const s = start(t, { control: false });
+  s.log();
+  for (const [epoch, delay] of [[1, 500], [2, 2000]]) {
+    status(s, 'error');
+    status(s, 'stopped', 'stopped_by_client');
+    s.pass(delay - 1);
+    assert.deepEqual(s.log().map(([type]) => type), ['stop_stream']);
+    s.pass(1);
+    assert.deepEqual(s.log().map(([type]) => type), ['start_stream']);
+    status(s, 'running');
+    s.say('video_health', health(epoch));
+    s.desktop.shown({ epoch, seq: 1, key: true });
+    s.log();
+  }
+  status(s, 'error');
+  status(s, 'stopped', 'stopped_by_client');
+  status(s, 'running');
+  s.pass(5000);
+  assert.ok(s.desktop.videoInterrupted);
+  assert.deepEqual(s.log().map(([type]) => type), ['stop_stream']);
+  s.desktop.visible = false;
+  s.desktop.visible = true;
+  assert.ok(s.desktop.videoInterrupted && !s.log().some(([type]) => type === 'start_stream'));
+  s.desktop.retryVideo();
+  s.desktop.retryVideo();
+  assert.deepEqual(s.log().map(([type]) => type), ['start_stream']);
+  assert.ok(!s.desktop.videoInterrupted);
+  for (let i = 0; i < 10; i++) {
+    s.say('video_health', health(null, null));
+    s.pass(1000);
+  }
+  assert.ok(s.desktop.videoInterrupted, 'even a silent restart must end');
+  assert.equal(s.ended, null);
+});
+
+test('unsupported and explained failures wait for the user, protection stays Host-managed', (t) => {
+  for (const state of ['unsupported', 'error', 'secure_desktop_protected']) {
+    const s = start(t);
+    s.log();
+    status(s, state, 'deskpane:video_unavailable_host');
+    s.pass(5000);
+    assert.equal(s.desktop.videoInterrupted, state !== 'secure_desktop_protected');
+    assert.ok(!s.log().some(([type]) => type === 'start_stream'));
+  }
+});
+
+test('leaving, hiding or changing the display cancels the pending video restart', (t) => {
+  for (const action of ['leave', 'hide', 'switch']) {
+    const s = holding(t);
+    status(s, 'error');
+    s.log();
+    if (action === 'leave') s.desktop.stop();
+    if (action === 'hide') s.desktop.visible = false;
+    if (action === 'switch') s.desktop.selectDisplay('b');
+    status(s, 'stopped', 'stopped_by_client');
+    status(s, 'error');
+    s.pass(2500);
+    assert.ok(!s.log().some(([type]) => type === 'start_stream'));
+    if (action === 'switch') {
+      for (const revision of [2, 2, 1]) {
+        s.say('display_state', { displays: [display('b')], selected_display_id: 'b', layout_revision: revision });
+      }
+      s.pass(2500);
+      assert.deepEqual(s.log().map(([type, p]) => [type, p.target.display_id]), [['start_stream', 'b']]);
+    }
+  }
+});
 
 test('only an already confirmed input desktop survives a video restart', (t) => {
   for (const releaseDuring of [true, false]) {

@@ -145,6 +145,8 @@ const TEXT = {
     '如果主机请求授权，需要有人在主机上允许。',
     '如果主機要求授權，需要有人在主機上允許。'],
   waiting_picture: ['Waiting for the picture…', '正在等待画面…', '正在等待畫面…'],
+  video_interrupted: ['Video interrupted', '画面已中断', '畫面已中斷'],
+  retry_video: ['Restart video', '重新获取画面', '重新取得畫面'],
   reconnecting: ['Connection lost. Reconnecting…', '连接中断，正在重连…', '連線中斷，正在重新連線…'],
   connected: ['Connected', '已连接', '已連線'],
   disconnect: ['Disconnect', '断开连接', '中斷連線'],
