@@ -880,30 +880,36 @@ async fn a_local_directory_leads_to_hosts_by_number_and_by_key() {
     app.enter(Way::Number(second), "K7Q2MX").await.unwrap();
 
     // A paired Host whose saved address no longer works.
-    let v2 = deskpane_iroh::ALPN_V2;
-    let paired = Peer::start(v2, Some(url.clone()), "K7Q2MX", Purpose::LongTerm, Reply::Accept).await;
-    paired.endpoint.online().await;
-    report(port, &paired.key, 1, &named).await;
+    let (paired, key, answer) = sessions(url.clone()).await;
+    paired.online().await;
+    report(port, &key, 1, &named).await;
     let known = directory();
-    let device = app.codes.device.clone().with_directory(known.clone());
-    let id = paired.endpoint.id();
-    let old = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 1).into());
-    let address = format!("{PREFIX}{}", EndpointTicket::new(old));
-    let mut target = TransportTarget::new(address, 0, Some(id.to_string()));
-    assert!(device.connect(&target).await.is_err());
-    target.wanted = true;
     let learned = known.learned();
-    let _connected = device.connect(&target).await.unwrap();
-    let confirmed = timeout(Duration::from_secs(10), learned.recv()).await;
-    assert_eq!(confirmed.unwrap().unwrap(), (id, url.clone()));
-    assert_eq!(known.route(id), Some(url));
+    let saved = moved(paired.id());
+    let open = async || {
+        let device = app.codes.device.clone().with_directory(known.clone());
+        session("desktop", &saved, device).await
+    };
+    // The Host is found there, but its relay is saved only with a session.
+    assert!(!open().await);
+    assert_eq!(known.route(paired.id()), Some(url.clone()));
+    *answer.lock() = Session::Accept;
+    assert!(learned.is_empty() && open().await);
+    let route = timeout(Duration::from_secs(10), learned.recv()).await;
+    assert_eq!(route.unwrap().unwrap(), (paired.id(), url.clone()));
+    assert!(open().await);
+    sleep(Duration::from_millis(100)).await;
+    assert!(learned.is_empty(), "saved once");
 
     // Without a report nobody finds it, by number or by key.
+    let id = host.endpoint.id();
+    let found = directory().key(id).await;
+    assert!(matches!(&found, Lookup::Found(addr) if addr.id == id), "{found:?}");
     report(port, &host.key, 3, "").await;
     app.codes.directory = directory();
     let gone = app.enter(Way::Number(second), "K7Q2MX").await;
     assert!(matches!(gone, Err(Failure::NumberUnknown)), "{gone:?}");
-    assert!(directory().paired(host.endpoint.id()).await.is_none());
+    assert_eq!(directory().key(id).await, Lookup::NotFound);
 
     // Its own limit names the rest of the minute. The Worker's clock stands
     // still, and without the header the pause would be 60 seconds.
@@ -1233,6 +1239,21 @@ async fn sessions(relay: RelayUrl) -> (Endpoint, SecretKey, Arc<parking_lot::Mut
     (endpoint, key, answer)
 }
 
+/// The pairing of a Host whose saved address no longer works.
+fn moved(id: deskpane_iroh::EndpointId) -> PairedHostRecord {
+    let gone = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 1).into());
+    PairedHostRecord {
+        host_id: device_id(id),
+        host_name: "Office".into(),
+        address: format!("{PREFIX}{}", EndpointTicket::new(gone)),
+        port: 0,
+        cert_fingerprint: id.to_string(),
+        auth_token: "token".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+    }
+}
+
 /// Opens a desktop, a terminal or the files, and tells whether it worked.
 async fn session(kind: &str, record: &PairedHostRecord, transport: IrohTransport) -> bool {
     use crate::transport::{file_transfer::*, terminal::*};
@@ -1285,17 +1306,7 @@ async fn a_relay_is_saved_once_and_only_after_an_accepted_session() {
         let directory = Arc::new(Directory::new(&base));
         let learned = directory.learned();
         let app = App::new();
-        let gone = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 1).into());
-        let record = PairedHostRecord {
-            host_id: device_id(id),
-            host_name: "Office".into(),
-            address: format!("{PREFIX}{}", EndpointTicket::new(gone)),
-            port: 0,
-            cert_fingerprint: id.to_string(),
-            auth_token: "token".into(),
-            clipboard_enabled: false,
-            selected_display_id: None,
-        };
+        let record = moved(id);
         for (reply, saved) in
             [(Session::Refuse, 0), (Session::End, 0), (Session::Accept, 1), (Session::Accept, 0)]
         {
