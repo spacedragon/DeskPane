@@ -97,7 +97,13 @@ async fn exchange(
         return;
     };
     let _ = tokio::time::timeout(LIMIT, async {
-        let outside = !deskpane_iroh::approval::tcp_in_lan(local, peer);
+        let scan = deskpane_iroh::approval::tcp_in_lan;
+        #[cfg(test)]
+        let scan = rt.codes().scan.unwrap_or(scan);
+        // This can list the network interfaces, which takes seconds on some
+        // computers. The other sessions and the time limit must not wait.
+        let near = tokio::task::spawn_blocking(move || scan(local, peer));
+        let outside = !near.await.unwrap_or(false);
         let answer = run(s, rt, connection, first, outside)
             .await
             .unwrap_or_else(|reason| Message::CodeError { reason });

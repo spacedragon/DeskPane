@@ -677,6 +677,44 @@ async fn closing_the_service_ends_a_waiting_connection() {
 
 /// At the limit a known device may replace its own pairing, because it proves
 /// its key. A new one finds no room, also under the name of a known one.
+/// On one runtime thread, which the look at the network interfaces must not
+/// take. Its result still decides about a client without a pass.
+#[tokio::test]
+async fn a_slow_look_at_the_network_delays_nobody_else() {
+    const SLOW: Duration = Duration::from_millis(1500);
+    fn near(_: SocketAddr, _: SocketAddr) -> bool {
+        std::thread::sleep(SLOW);
+        true
+    }
+    fn far(_: SocketAddr, _: SocketAddr) -> bool {
+        std::thread::sleep(SLOW);
+        false
+    }
+    within(async {
+        let desk = Desk::new().await;
+        let code = desk.code(Purpose::LongTerm).await;
+        for (scan, admitted) in [(far as fn(_, _) -> _, false), (near, true)] {
+            desk.rt.codes().scan = Some(scan);
+            let mut wire = desk.wire().await;
+            let code = Code::parse(&code).unwrap();
+            let (client, first) = Client::start(wire.binding(), code, None).unwrap();
+            let start = tokio::time::Instant::now();
+            wire.send(first).await;
+            let reply = wire.receive();
+            tokio::pin!(reply);
+            tokio::select! {
+                _ = &mut reply => panic!("answered before the look at the network"),
+                () = tokio::time::sleep(SLOW / 5) => (),
+            }
+            assert!(start.elapsed() < SLOW, "the runtime thread was taken");
+            let reply = reply.await;
+            assert!(start.elapsed() >= SLOW);
+            assert_eq!(client.check(reply).is_ok(), admitted);
+        }
+    })
+    .await
+}
+
 /// The panel withdraws the code between the save and its acceptance, and the
 /// removal cannot be saved at first.
 #[tokio::test]

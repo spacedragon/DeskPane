@@ -189,6 +189,44 @@ async fn a_slow_look_at_the_network_never_delays_the_fallback() {
     }
 }
 
+/// The Host has answered over QUIC, but gave no pass. The check of that path
+/// shares the three seconds, and TCP is still there after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_check_of_the_path_leaves_the_code_to_tcp() {
+    const NEVER: Duration = Duration::from_secs(3600);
+    let case = async |slow, near: bool, expected, tcp| {
+        let reply = Reply::RefuseEarly(Reason::Refused);
+        let peer = Peer::start(ALPN, None, "K7Q-2MX", Purpose::LongTerm, reply).await;
+        let quic = Some((peer.endpoint.id(), peer.endpoint.bound_sockets()[0].port()));
+        let (used, mut uses) = mpsc::unbounded_channel();
+        let (way, ..) = false_host_with(quic, false, move |mut client| {
+            let used = used.clone();
+            async move {
+                if read(&mut client).await.is_some() {
+                    let _ = used.send(());
+                }
+            }
+        })
+        .await;
+        let mut app = App::new();
+        app.codes.scan = if near { |_, _| true } else { |_, _| false };
+        app.codes.slow_path = Some(slow);
+        let failure = app.enter(way, "K7Q-2MX").await.unwrap_err();
+        // Over QUIC the Host would have said something else.
+        assert_eq!(format!("{failure:?}"), expected);
+        assert_eq!(uses.try_recv().is_ok(), tcp);
+    };
+    let all = async {
+        tokio::join!(
+            case(Duration::ZERO, true, "NotAdmitted", false),
+            case(NEVER, true, "Busy", true),
+            case(NEVER, false, "Busy", false),
+        )
+    };
+    // The limit is the one of `Codes::direct`, for busy computers.
+    timeout(Duration::from_secs(60), all).await.expect("the check has an end");
+}
+
 /// The Host proves the code after 28 of the 30 seconds and then says nothing.
 #[tokio::test(start_paused = true)]
 async fn a_late_proof_leaves_it_unclear_what_became_of_the_code() {

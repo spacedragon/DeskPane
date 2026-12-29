@@ -58,6 +58,9 @@ pub(crate) struct PairingCodes {
     pub tls_ids: std::collections::HashMap<[u8; 32], String>,
     pub writer_epoch: u64,
     pub writing: Option<[u8; 32]>,
+    /// Instead of `tcp_in_lan`.
+    #[cfg(test)]
+    pub scan: Option<fn(std::net::SocketAddr, std::net::SocketAddr) -> bool>,
     #[cfg(test)]
     pub tracked: usize,
     #[cfg(test)]

@@ -202,6 +202,10 @@ pub struct Codes {
     /// Instead of `tcp_in_lan`.
     #[cfg(test)]
     scan: fn(SocketAddr, SocketAddr) -> bool,
+    /// Finds a path over QUIC to be local after this time, instead of skipping
+    /// that check on a loopback address.
+    #[cfg(test)]
+    slow_path: Option<Duration>,
 }
 
 /// Why an exchange ended without a result.
@@ -289,6 +293,8 @@ impl Codes {
             bind: Default::default(),
             #[cfg(test)]
             scan: deskpane_iroh::approval::tcp_in_lan,
+            #[cfg(test)]
+            slow_path: None,
         }
     }
 
@@ -326,7 +332,7 @@ impl Codes {
         match self.open(&way, Found { addr, entry, udp: Some((udp, end)) }).await {
             Ok(direct) => self.over_quic(&way, direct, code, name).await,
             // The Host has refused.
-            Err(failure @ (Failure::OldHost | Failure::Busy)) => Err(failure),
+            Err(Failure::OldHost) => Err(Failure::OldHost),
             // Nothing has used the pass yet.
             Err(failure) => self.over_tls(located, admitted.await, failure, code, name).await,
         }
@@ -379,17 +385,29 @@ impl Codes {
         })?;
         // The Host admits an exchange without number or pass only on a path
         // that both sides know to be local. It would call the code wrong.
-        if lan
-            && direct.entry.is_none()
-            && !deskpane_iroh::loopback_only()
-            && !is_local(&direct.connection).await
-        {
-            return Err(match way {
-                Way::Address { .. } => Failure::Busy,
-                _ => Failure::Other(tr::lan_direct_unverifiable().into()),
-            });
+        if lan && direct.entry.is_none() {
+            let local = self.is_local(&direct.connection);
+            let local = match udp {
+                None => local.await,
+                Some((_, end)) => tokio::time::timeout_at(end, local).await.unwrap_or(false),
+            };
+            if !local {
+                return Err(match way {
+                    Way::Address { .. } => Failure::Busy,
+                    _ => Failure::Other(tr::lan_direct_unverifiable().into()),
+                });
+            }
         }
         Ok(direct)
+    }
+
+    async fn is_local(&self, connection: &Connection) -> bool {
+        #[cfg(test)]
+        if let Some(wait) = self.slow_path {
+            tokio::time::sleep(wait).await;
+            return true;
+        }
+        deskpane_iroh::loopback_only() || is_local(connection).await
     }
 
     /// The flag tells whether the endpoint is limited to the LAN.
