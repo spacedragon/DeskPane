@@ -212,35 +212,32 @@ impl Directory {
                 return (result, false);
             }
         }
-        let answer = fetch(&format!("{base}/v1/{path}"), |retry| self.pause(retry)).await;
-        let (result, retry) = match &answer {
-            Ok((status, retry, body)) => (parse(*status, *retry, body, expected), *retry),
-            Err(_) => (Lookup::Unavailable, None),
+        // The pause that the head of this answer has asked for.
+        let mut named = None;
+        let head = |retry| named = Some(self.pause(retry));
+        let answer = fetch(&format!("{base}/v1/{path}"), head).await;
+        let result = match &answer {
+            Ok((status, retry, body)) => parse(*status, *retry, body, expected),
+            Err(_) => Lookup::Unavailable,
         };
         let mut state = self.state.lock();
         let now = Instant::now();
-        // This answer may have named a pause in its head, or another request
-        // did meanwhile. The longest counts, and no other answer ends it.
-        let paused = state.wait.filter(|until| now < *until);
         match &result {
             Lookup::Limited(wait) => {
                 state.failures = 0;
-                state.limited = true;
-                // The head already set the pause that it named.
-                state.wait = paused.max(retry.is_none().then(|| now + *wait));
+                state.pause(named.unwrap_or(now + *wait), true);
             }
             _ if answer.is_err() || !matches!(result, Lookup::Unavailable) => {
                 // A user can press the button again at once after a lost
                 // network. Only an answer that was not ours asks for a pause.
-                if paused.is_none() {
+                if !waiting(&state, now) {
                     state.failures = 0;
                     state.wait = None;
                 }
             }
             _ => {
                 let wait = FIRST_WAIT.saturating_mul(1 << state.failures.min(8)).min(LONGEST_WAIT);
-                state.wait = paused.max(Some(now + wait));
-                state.limited = false;
+                state.pause((now + wait).max(named.unwrap_or(now)), false);
                 state.failures = state.failures.saturating_add(1);
             }
         }
@@ -249,13 +246,21 @@ impl Directory {
 
     /// The head of an answer asks for a pause. It counts at once, because the
     /// body can take long or the lookup can be given up before it arrives.
-    fn pause(&self, seconds: u64) {
+    fn pause(&self, seconds: u64) -> Instant {
         // Whoever sent it must not stop all other lookups for longer.
         let until = Instant::now() + Duration::from_secs(seconds).min(LONGEST_WAIT);
-        let mut state = self.state.lock();
-        if state.wait.is_none_or(|wait| wait < until) {
-            state.wait = Some(until);
-            state.limited = false;
+        self.state.lock().pause(until, false);
+        until
+    }
+}
+
+impl State {
+    /// Of several requests the longest pause counts, with its own reason. The
+    /// same moment comes back when the body has told whose pause it is.
+    fn pause(&mut self, until: Instant, limited: bool) {
+        if self.wait.is_none_or(|wait| wait <= until) {
+            self.wait = Some(until);
+            self.limited = limited;
         }
     }
 }
@@ -601,6 +606,59 @@ pub(crate) mod tests {
             assert!(!matches!(third.await.unwrap(), Lookup::Found(_) | Lookup::NotFound));
             let accepted = tokio::time::timeout(Duration::from_millis(100), socket.accept()).await;
             assert!(accepted.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_longest_pause_keeps_its_own_reason() {
+        let limited = |wait| http(429, &format!("Retry-After: {wait}\r\n"), r#"{"error":"limited"}"#);
+        let foreign = |wait| http(429, &format!("Retry-After: {wait}\r\n"), "error code: 1015");
+        let unnamed = http(429, "", "error code: 1015");
+        for (long, short, ours) in [
+            (limited(90), foreign(40), true),
+            (limited(90), unnamed, true),
+            (foreign(90), limited(40), false),
+            // Without a time it is a minute.
+            (foreign(90), http(429, "", r#"{"error":"limited"}"#), false),
+        ] {
+            for long_first in [true, false] {
+                let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                let directory = Directory::new(&format!("http://{}", socket.local_addr().unwrap()));
+                let number = Number::parse("482913053").unwrap();
+                let (mut one, mut two) =
+                    (Box::pin(directory.number(&number)), Box::pin(directory.number(&number)));
+                let asked = async {
+                    let mut streams = Vec::new();
+                    for _ in 0..2 {
+                        let (mut stream, _) = socket.accept().await.unwrap();
+                        stream.read(&mut [0; 2048]).await.unwrap();
+                        streams.push(stream);
+                    }
+                    streams
+                };
+                let mut streams = tokio::select! {
+                    streams = asked => streams,
+                    result = &mut one => panic!("{result:?}"),
+                    result = &mut two => panic!("{result:?}"),
+                };
+                let answers = if long_first { [&long, &short] } else { [&short, &long] };
+                streams.remove(0).write_all(answers[0].as_bytes()).await.unwrap();
+                // The first answer has done all it can before the second comes.
+                let last = tokio::select! {
+                    _ = &mut one => two,
+                    _ = &mut two => one,
+                };
+                streams.remove(0).write_all(answers[1].as_bytes()).await.unwrap();
+                last.await;
+                let left = match directory.number(&number).await {
+                    Lookup::Limited(left) if ours => left,
+                    Lookup::Unavailable if !ours => {
+                        directory.state.lock().wait.unwrap() - Instant::now()
+                    }
+                    other => panic!("{other:?} after {answers:?}"),
+                };
+                assert!(left > Duration::from_secs(80) && left <= Duration::from_secs(90), "{left:?}");
+            }
         }
     }
 

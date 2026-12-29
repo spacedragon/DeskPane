@@ -214,6 +214,16 @@ enum Stop {
     Lost,
 }
 
+impl Stop {
+    /// What the user hears after asking for the result of `lost`.
+    fn failure(self, lost: &Unconfirmed) -> Failure {
+        match self {
+            Self::Early(failure) | Self::Refused(failure) => failure,
+            Self::Lost => Failure::Unfinished(Box::new(lost.clone())),
+        }
+    }
+}
+
 struct Found {
     addr: EndpointAddr,
     entry: Option<Entry>,
@@ -491,8 +501,9 @@ impl Codes {
             tokio::time::sleep(Duration::from_secs(wait)).await;
             match self.again(&lost, endpoint, code, name).await {
                 Ok(message) => return Ok((lost, message)),
-                Err(failure @ Failure::RetryUnknown) => return Err(failure),
-                Err(_) => {}
+                // Asking again could only hide why.
+                Err(Stop::Refused(failure)) => return Err(failure),
+                Err(Stop::Early(_) | Stop::Lost) => {}
             }
         }
         Err(Failure::Unfinished(Box::new(lost)))
@@ -505,13 +516,15 @@ impl Codes {
         name: &str,
     ) -> Result<Granted, Failure> {
         let Some(addr) = quic_addr(&lost.place) else {
-            let result = self.again(lost, None, code, name).await?;
+            let result = self.again(lost, None, code, name).await;
+            let result = result.map_err(|stop| stop.failure(lost))?;
             return self.granted(lost, result, None).await;
         };
         let visit = lost.key.clone().map(IrohTransport::visit);
         let transport = visit.as_ref().unwrap_or(&self.device);
         let endpoint = transport.endpoint(&addr).await.map_err(Failure::Other)?;
-        let result = self.again(lost, Some(&endpoint), code, name).await?;
+        let result = self.again(lost, Some(&endpoint), code, name).await;
+        let result = result.map_err(|stop| stop.failure(lost))?;
         let visit = visit.filter(|_| lost.purpose == Purpose::Temporary);
         let visit = visit.map(|visit| visit.keeping(endpoint));
         self.granted(lost, result, visit).await
@@ -525,16 +538,16 @@ impl Codes {
         endpoint: Option<&SharedEndpoint>,
         code: &str,
         name: &str,
-    ) -> Result<Message, Failure> {
+    ) -> Result<Message, Stop> {
         let retry = Some((lost.purpose, lost.attempt));
         let result = match &lost.place {
             Place::Quic(_) => {
-                let addr = quic_addr(&lost.place).ok_or(Failure::RetryUnknown)?;
-                let endpoint = endpoint.ok_or(Failure::NoAnswer)?;
-                let connection = dial(&endpoint.0, addr, DIAL).await?;
+                let addr = quic_addr(&lost.place).ok_or(Stop::Refused(Failure::RetryUnknown))?;
+                let endpoint = endpoint.ok_or(Stop::Early(Failure::NoAnswer))?;
+                let connection = dial(&endpoint.0, addr, DIAL).await.map_err(Stop::Early)?;
                 let me = endpoint.0.id();
                 let (stream, bound) =
-                    quic_stream(&connection, me).await.ok_or(Failure::NoAnswer)?;
+                    quic_stream(&connection, me).await.ok_or(Stop::Early(Failure::NoAnswer))?;
                 let line = Line { stream, bound, tls: false, place: &lost.place, code, name };
                 let result = self.exchange(line, Start { entry: None, retry }, &mut None).await;
                 connection.close(0u32.into(), b"done");
@@ -543,24 +556,20 @@ impl Codes {
             // Here too the Host wants to see where the client is. So this gets
             // a new pass, but only from the Host that proved the code before.
             Place::Tls { host, port, certificate } => {
-                let located = locate(host, *port, Some(certificate)).await?;
+                let located = locate(host, *port, Some(certificate)).await;
+                let located = located.map_err(Stop::Early)?;
                 if !self.admitted(&located, Instant::now() + DIRECT).await {
-                    return Err(Failure::Busy);
+                    return Err(Stop::Early(Failure::Busy));
                 }
                 let entry = located.pass().map(Entry::Pass);
-                let line = located.line(&lost.place, code, name).ok_or(Failure::NoAnswer)?;
+                let line = located.line(&lost.place, code, name).ok_or(Stop::Early(Failure::NoAnswer))?;
                 self.exchange(line, Start { entry, retry }, &mut None).await
             }
         };
-        match result {
-            Ok(message) => Ok(message),
-            Err(Stop::Early(failure)) => Err(failure),
-            Err(Stop::Refused(failure)) => {
-                self.forget(&lost.attempt).await;
-                Err(failure)
-            }
-            Err(Stop::Lost) => Err(Failure::Unfinished(Box::new(lost.clone()))),
+        if matches!(result, Err(Stop::Refused(_))) {
+            self.forget(&lost.attempt).await;
         }
+        result
     }
 
     async fn granted(

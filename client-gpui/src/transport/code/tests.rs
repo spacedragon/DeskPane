@@ -253,6 +253,8 @@ enum Reply {
     Silence,
     /// Closes as soon as it has the first message.
     Hangup,
+    /// The first result is lost, and a repeated attempt is refused.
+    LoseThenRefuse(Reason),
 }
 
 impl Peer {
@@ -265,9 +267,11 @@ impl Peer {
         let endpoint = deskpane_iroh::confine(builder, mode, 0).unwrap().bind().await.unwrap();
         let finished = Arc::new(AtomicUsize::new(0));
         let (host, count, reply) = (endpoint.clone(), finished.clone(), Arc::new(reply));
+        let kept = Arc::new(parking_lot::Mutex::new(None));
         tokio::spawn(async move {
             while let Some(incoming) = host.accept().await {
                 let (host, count, reply) = (host.clone(), count.clone(), reply.clone());
+                let kept = kept.clone();
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else { return };
                     let Ok((mut send, mut recv)) = connection.accept_bi().await else { return };
@@ -285,11 +289,16 @@ impl Peer {
                     }
                     let asked = Asked::parse(bound, start).unwrap();
                     let code = Code::parse(code).unwrap();
-                    let Ok((proof, answer)) = asked.answer(Some((&code, purpose))) else { return };
+                    let retry = asked.retry_key().is_some();
+                    let answer = match retry {
+                        true => asked.answer_retry(kept.lock().as_ref()).ok(),
+                        false => asked.answer(Some((&code, purpose))).ok(),
+                    };
+                    let Some((proof, answer)) = answer else { return };
                     write(&mut send, &answer).await.unwrap();
                     let Some(finish) = read(&mut recv).await else { return };
                     count.fetch_add(1, Ordering::SeqCst);
-                    proof.verify(finish).unwrap();
+                    let admission = proof.verify(finish).unwrap();
                     let message = match &*reply {
                         Reply::Accept => Message::CodeResult {
                             host_id: "peer".into(),
@@ -298,6 +307,14 @@ impl Peer {
                         },
                         Reply::Refuse(reason) => Message::CodeError { reason: *reason },
                         Reply::RefuseEarly(_) | Reply::Hangup => unreachable!(),
+                        Reply::LoseThenRefuse(reason) if retry => {
+                            Message::CodeError { reason: *reason }
+                        }
+                        Reply::LoseThenRefuse(_) => {
+                            *kept.lock() = Some(admission.keep(code));
+                            connection.close(0u32.into(), b"");
+                            return;
+                        }
                         Reply::Silence => {
                             connection.close(0u32.into(), b"");
                             return;
@@ -501,6 +518,39 @@ async fn a_refusal_after_the_proof_deletes_the_entry_and_a_lost_answer_keeps_it(
     let away = cut.retry(entry.clone(), "K7Q2MX").await;
     assert!(matches!(away, Err(Failure::NoAnswer)), "{away:?}");
     assert_eq!(cut.codes.pending.list(), [entry]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_follows_a_lost_result_is_final() {
+    for purpose in [Purpose::Temporary, Purpose::LongTerm] {
+        for reason in [Reason::Refused, Reason::CodeUsed, Reason::RetryUnknown] {
+            let app = App::new();
+            let mut elsewhere = App::new();
+            elsewhere.restart(Some(Cut::BeforeResult));
+            let silent = Peer::start(ALPN, None, "K7Q-2MX", Purpose::LongTerm, Reply::Silence).await;
+            assert!(elsewhere.enter(silent.nearby(), "K7Q2MX").await.is_err());
+            let other = elsewhere.codes.pending.list().remove(0);
+            app.codes.pending.add(other.clone()).unwrap();
+
+            let reply = Reply::LoseThenRefuse(reason);
+            let host = Peer::start(ALPN, None, "K7Q-2MX", purpose, reply).await;
+            let refused = app.enter(host.nearby(), "K7Q2MX").await;
+            match reason {
+                Reason::Refused => assert!(matches!(refused, Err(Failure::NotCompleted)), "{refused:?}"),
+                Reason::CodeUsed => assert!(matches!(refused, Err(Failure::CodeUsed)), "{refused:?}"),
+                _ => assert!(matches!(refused, Err(Failure::RetryUnknown)), "{refused:?}"),
+            }
+            assert_eq!(host.finished(), 2, "asked more than once");
+            assert_eq!(app.codes.pending.list(), [other]);
+        }
+    }
+    // Busy only means that the Host cannot tell yet.
+    let app = App::new();
+    let reply = Reply::LoseThenRefuse(Reason::Busy);
+    let host = Peer::start(ALPN, None, "K7Q-2MX", Purpose::LongTerm, reply).await;
+    let busy = app.enter(host.nearby(), "K7Q2MX").await;
+    assert!(matches!(busy, Err(Failure::Unfinished(_))), "{busy:?}");
+    assert_eq!((host.finished(), app.codes.pending.list().len()), (1 + REPEAT.len(), 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]

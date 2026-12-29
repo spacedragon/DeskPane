@@ -59,8 +59,8 @@ impl AppController {
             tracing::warn!(kind = ?err.kind(), "could not save a pairing change");
         }
         match change {
-            Change::Pair { record, attempt, request, .. } => {
-                self.pairing_written(record, attempt, request, result, cx);
+            Change::Pair { record, attempt, begun, request, .. } => {
+                self.pairing_written(record, attempt, begun, request, result, cx);
             }
             Change::Unpair(host) => self.unpairing_written(host.host_id, result.is_ok(), cx),
             Change::Clipboard { enabled, .. } => {
@@ -85,17 +85,15 @@ impl AppController {
 
     // MARK: - Pairing
 
-    /// The pairing is in progress until it is saved. It takes over what the
-    /// user has chosen for this Host, up to this moment.
+    /// The pairing is in progress until it is saved. What was chosen for this
+    /// Host by then stays, only a new one gets these settings.
     pub(super) fn save_pairing(
         &mut self,
         mut record: PairedHostRecord,
         attempt: Option<deskpane_code::Attempt>,
     ) {
-        let newest = self.pairings.newest();
-        let existing = newest.hosts.iter().find(|host| host.host_id == record.host_id);
-        record.clipboard_enabled = existing.is_none_or(|host| host.clipboard_enabled);
-        record.selected_display_id = existing.and_then(|host| host.selected_display_id.clone());
+        record.clipboard_enabled = true;
+        record.selected_display_id = None;
         self.pairing_in_progress = true;
         self.pairings.pair(record, attempt, self.pair_generation);
         self.store_data = self.pairings.shown();
@@ -105,6 +103,7 @@ impl AppController {
         &mut self,
         record: PairedHostRecord,
         attempt: Option<deskpane_code::Attempt>,
+        begun: usize,
         request: u64,
         result: Result<(), Arc<std::io::Error>>,
         cx: &mut Context<Self>,
@@ -149,7 +148,7 @@ impl AppController {
             self.last_connect_error.take_if(|(id, _)| *id == host_id);
         }
         let _ = self.lifecycle.on_host_paired(&host_id);
-        self.long_term_paired(&host, attempt.as_ref(), cx);
+        self.long_term_paired(&host, attempt.as_ref(), begun, cx);
         let paired = tr::paired_open_desktop(&record.host_name);
         match (attempt, wanted) {
             // There is no picture to open.
