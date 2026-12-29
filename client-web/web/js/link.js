@@ -5,7 +5,8 @@
   function read() {
     const fragment = location.hash;
     if (!fragment) return;
-    history.replaceState(null, '', location.pathname);
+    try { history.replaceState(null, '', location.pathname); }
+    catch { return; } // Startup will show the local safety notice.
     pending = fragment.slice(1);
     window.dispatchEvent(new Event('deskpane-link'));
   }

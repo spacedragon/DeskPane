@@ -40,7 +40,7 @@ export class Visits {
     this.#warn = warn;
   }
 
-  #save(entries, { cleanup = false } = {}) {
+  #save(entries, { cleanup = false, ending = [], close } = {}) {
     try {
       if (entries.length) {
         const data = JSON.stringify(entries);
@@ -58,11 +58,22 @@ export class Visits {
       if (entry.visit && this.#locks.has(entry.id) && !entries.some((next) => next.visit === entry.visit)) recovery.forget(entry);
     }
     this.#entries = entries;
+    const notices = [];
     for (const [id, release] of this.#locks) {
       if (entries.some((entry) => entry.id === id)) continue;
-      release();
       this.#locks.delete(id);
+      // The identity is no longer accessible here. Keep its Web Lock
+      // until the last endpoint using it has finished, even on failure.
+      const entry = ending.find((old) => old.id === id);
+      if (entry) notices.push(this.#notify(entry, close).finally(release));
+      else release();
     }
+    if (ending.length) return Promise.all(notices);
+  }
+
+  async #notify(entry, close) {
+    // A live desktop can carry the end notice on its existing connection.
+    if (!close?.()) await this.#client(entry).end_visit();
   }
 
   async restore() {
@@ -135,6 +146,10 @@ export class Visits {
     this.#save(this.#entries.filter((other) => other !== entry), { cleanup: true });
   }
 
+  end(entry, close) {
+    return this.#save(this.#entries.filter((other) => other !== entry), { cleanup: true, ending: [entry], close });
+  }
+
   prune() {
     for (const entry of this.available) {
       if (entry.until == null) recovery.renew(entry);
@@ -199,16 +214,13 @@ export class Visits {
       // Replace the old grant in the same successful storage write. A
       // different attempt or Host is never part of this replacement.
       const replaced = this.#entries.filter((entry) => !entry.pending && entry.host === confirmed.host);
-      const owned = replaced.filter((entry) => this.#locks.has(entry.id));
       recovery.publish(confirmed, true);
       try {
-        this.#save([confirmed, ...this.#entries.filter((entry) => entry !== pending && !replaced.includes(entry))]);
+        const entries = [confirmed, ...this.#entries.filter((entry) => entry !== pending && !replaced.includes(entry))];
+        this.#save(entries, { ending: replaced })?.catch(() => {});
       } catch (e) {
         recovery.forget(confirmed);
         throw e;
-      }
-      for (const entry of owned) {
-        Promise.resolve().then(() => this.#client(entry).end_visit()).catch(() => {});
       }
       return confirmed;
     } catch (e) {

@@ -111,7 +111,10 @@ const applyLanguage = () => setLanguage(settings.language || pick(navigator.lang
 async function start() {
   const failed = !window.takeDeskPaneLink || location.hash;
   if (failed) {
-    const clear = () => history.replaceState(null, '', location.pathname);
+    const clear = () => {
+      try { history.replaceState(null, '', location.pathname); }
+      catch { /* Stay on the local safety notice if history is blocked. */ }
+    };
     window.addEventListener('hashchange', clear);
     clear();
   }

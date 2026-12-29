@@ -100,10 +100,9 @@ export function setupVisits({ viewer, name, show }) {
     if (paired.stop(error)) return;
     const entry = active;
     active = null;
-    if (end && entry) visits.remove(entry);
-    const notified = viewer.leave(end || !entry);
+    if (end && entry) return notifyEnd(entry, () => viewer.leave(true));
+    viewer.leave(!entry);
     if (!entry) return;
-    if (end) return notified ? render() : notifyEnd(entry);
     if (error?.code === 'expired'
         || ['deskpane:invalid_token', 'deskpane:revoked'].includes(error?.message)) {
       visits.remove(entry);
@@ -233,11 +232,12 @@ export function setupVisits({ viewer, name, show }) {
     $('code').value = problem = '';
     render();
   };
-  async function notifyEnd(entry) {
+  async function notifyEnd(entry, close) {
+    const notification = visits.end(entry, close);
     busy = 'ending';
     problem = '';
     render();
-    try { await client(entry).end_visit(); }
+    try { await notification; }
     catch { problem = 'end_offline'; }
     finally {
       busy = false;
@@ -245,11 +245,7 @@ export function setupVisits({ viewer, name, show }) {
     }
   }
   $('resume').onclick = () => open(selected);
-  $('end').onclick = () => {
-    const entry = selected;
-    visits.remove(entry);
-    notifyEnd(entry);
-  };
+  $('end').onclick = () => notifyEnd(selected);
   $('end-live').onclick = () => { stop(null, true); show('home'); };
   window.addEventListener('pagehide', () => {
     if (active) visits.disconnected(active, active.reason, active.busySince);

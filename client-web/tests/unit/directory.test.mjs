@@ -29,8 +29,12 @@ test('only the documented responses identify a missing number or a rate limit', 
     assert.equal(calls, before + 1);
     t.mock.timers.tick(1);
   };
-  await reject('unavailable', 15);
-  await reject('unavailable', 15);
+  for (const seconds of [15, 30, 60, 120, 240, 480, 960, 1920, 3600, 3600]) {
+    await reject('unavailable', seconds);
+  }
+  answer = Response.json({ record: 'valid' });
+  assert.deepEqual(await lookup(), { host: 'test' });
+  dir.forget();
   answer = new Response('error code: 1015', { status: 429 });
   await reject('unavailable', 15);
   answer = Response.json({ error_code: 1015 }, { status: 429, headers: { 'Retry-After': '7' } });
