@@ -3,7 +3,7 @@
 use super::{label, Snapshot};
 use crate::{
     config::HostState,
-    directory::now,
+    directory::{now, DirectoryAccess},
     pairing::PairingCodes,
     short_id::{display_name, key},
 };
@@ -66,7 +66,9 @@ pub enum Reach {
     Waiting,
     Ready,
     Stale,
-    RelayOff,
+    // Older panels already understand this as no short number or link.
+    #[serde(rename = "RelayOff")]
+    NumbersOff,
     Offline,
     LocalOnly,
 }
@@ -95,7 +97,9 @@ pub struct AccessPanel {
     pub purpose: Use,
     pub generation: u64,
     pub audio: bool,
-    pub custom_relay: bool,
+    // Keep the service wire key for readers that already hide custom relay links.
+    #[serde(rename = "custom_relay")]
+    pub app_only: bool,
     pub status: OfferStatus,
     pub blocked: Option<Block>,
     pub visitors: Vec<Visitor>,
@@ -163,7 +167,7 @@ impl NumberChange {
 
 impl AccessPanel {
     pub fn link_available(&self) -> bool {
-        !self.custom_relay && self.number.is_some()
+        !self.app_only && self.number.is_some()
             && matches!(self.reach, Reach::Ready | Reach::Stale)
             && self.purpose == Use::Temporary
             && self.status == OfferStatus::Open
@@ -183,14 +187,17 @@ impl AccessPanel {
         let mut panel = Self {
             number: codes
                 .number
-                .filter(|_| codes.endpoint.is_some() && !relay_off && !offline)
+                .filter(|_| codes.endpoint.is_some() && !relay_off && !offline
+                    && codes.directory != DirectoryAccess::Off)
                 .map(|n| n.grouped()),
             reach: if codes.endpoint.is_none() {
                 Reach::LocalOnly
             } else if relay_off {
-                Reach::RelayOff
+                Reach::NumbersOff
             } else if offline {
                 Reach::Offline
+            } else if codes.directory == DirectoryAccess::Off {
+                Reach::NumbersOff
             } else if codes.number.is_none() {
                 if codes.waiting_for_relay && codes.created {
                     Reach::WaitingForNetwork
@@ -209,7 +216,8 @@ impl AccessPanel {
             change: codes.number_change(),
             generation: codes.offer_generation,
             audio: codes.offer_audio,
-            custom_relay: codes.custom_relay,
+            // With relays on, a private or disabled directory requires the app.
+            app_only: !relay_off && codes.directory != DirectoryAccess::Public,
             blocked: match codes.pairing_blocker() {
                 Some("deskpane:desktop_cleanup_stalled") => Some(Block::Stalled),
                 Some("deskpane:desktop_cleaning") => Some(Block::Cleaning),
@@ -443,10 +451,11 @@ impl AccessPanel {
             Reach::WaitingForNetwork => tr::number_network(),
             Reach::NotRequested => tr::number_idle(),
             Reach::Fetching => tr::number_fetching(),
-            Reach::Ready | Reach::Stale if self.custom_relay => tr::custom_relay_hint(),
+            Reach::Ready | Reach::Stale if self.app_only => tr::custom_relay_hint(),
             Reach::Waiting => tr::number_wait(),
             Reach::Stale => tr::number_stale(),
-            Reach::RelayOff => tr::number_off(),
+            Reach::NumbersOff if self.app_only => tr::number_directory_off(),
+            Reach::NumbersOff => tr::number_off(),
             Reach::Offline => tr::number_offline(),
             Reach::LocalOnly => tr::number_local(),
             Reach::Ready => return None,
@@ -593,25 +602,69 @@ mod tests {
         assert!(lan.selected_copy(&shown, false, false).is_none());
     }
 
-    #[test]
-    fn reachability_preserves_local_codes_and_limits_links() {
+    fn online_offer() -> PairingCodes {
         let mut codes = PairingCodes::default();
-        let state = HostState::default();
-        let read = |codes: &mut PairingCodes, off, offline| {
-            AccessPanel::read(codes, &state, None, 0, off, offline, false)
-        };
-        assert_eq!(read(&mut codes, false, false).0.reach, Reach::LocalOnly);
         codes.endpoint = crate::pairing::CodeEndpoint::from_sockets(
             deskpane_iroh::SecretKey::generate().public(),
             &["127.0.0.1:1".parse().unwrap()],
         );
-        codes.current = Some(
-            codes
-                .host
-                .create(now(), Purpose::Temporary, false)
-                .unwrap()
-                .0,
-        );
+        codes.current = Some(codes.host.create(now(), Purpose::Temporary, false).unwrap().0);
+        codes.created = true;
+        codes
+    }
+
+    #[test]
+    fn public_links_require_the_public_directory_and_default_relays() {
+        let mut codes = online_offer();
+        codes.number = Some(Number::parse("482913053").unwrap());
+        for (base, default_relay, public) in [
+            ("https://ID.DESKPANE.APP:443/", true, true),
+            ("https://id.deskpane.app", false, false),
+            ("https://directory.example.org", true, false),
+            ("https://id.deskpane.app/custom", true, false),
+            ("https://id.deskpane.app:8443", true, false),
+        ] {
+            codes.directory = crate::directory::report_url(base, default_relay).unwrap().1;
+            let (panel, code, seconds) = AccessPanel::read(
+                &mut codes, &HostState::default(), None, 0, false, false, true,
+            );
+            assert_eq!(panel.link_available(), public, "{base}");
+            let app = format!("482 913 053\n{}", code.as_ref().unwrap());
+            let snapshot = Snapshot { access: Some(panel), code, seconds, ..Default::default() };
+            assert_eq!(snapshot.invitation(true).is_some(), public, "{base}");
+            assert_eq!(snapshot.invitation(false), Some(app));
+        }
+    }
+
+    #[test]
+    fn disabled_directory_does_not_wait_for_a_lookup_after_creation() {
+        let mut codes = online_offer();
+        assert!(crate::directory::report_url("off", true).is_none());
+        let read = |codes: &mut PairingCodes| {
+            AccessPanel::read(codes, &HostState::default(), None, 0, false, false, true).0
+        };
+        let panel = read(&mut codes);
+        assert_eq!(panel.reach, Reach::NumbersOff);
+        assert_eq!(panel.availability(), Some(tr::number_directory_off()));
+        let wire = serde_json::to_value(&panel).unwrap();
+        assert_eq!(wire["reach"], "RelayOff");
+        assert_eq!(wire["custom_relay"], true);
+        let relay_off = AccessPanel::read(&mut codes, &HostState::default(), None, 0, true, false, true).0;
+        assert_eq!(relay_off.availability(), Some(tr::number_off()));
+        codes.directory = DirectoryAccess::Public;
+        assert_eq!(read(&mut codes).reach, Reach::Fetching);
+    }
+
+    #[test]
+    fn reachability_preserves_local_codes_and_limits_links() {
+        let state = HostState::default();
+        let read = |codes: &mut PairingCodes, off, offline| {
+            AccessPanel::read(codes, &state, None, 0, off, offline, false)
+        };
+        assert_eq!(read(&mut PairingCodes::default(), false, false).0.reach, Reach::LocalOnly);
+        let mut codes = online_offer();
+        codes.created = false;
+        codes.directory = DirectoryAccess::Public;
         let (mut panel, secret, seconds) = read(&mut codes, false, false);
         assert!(secret.is_none() && seconds > 0);
         assert_eq!(panel.reach, Reach::NotRequested);
@@ -630,7 +683,7 @@ mod tests {
         assert!(!panel.link_available());
         codes.number = Some(Number::parse("482913053").unwrap());
         for (off, offline, stale, expected) in [
-            (true, false, false, Reach::RelayOff),
+            (true, false, false, Reach::NumbersOff),
             (false, true, false, Reach::Offline),
             (false, false, true, Reach::Stale),
             (false, false, false, Reach::Ready),
@@ -646,7 +699,7 @@ mod tests {
                 matches!(expected, Reach::Ready | Reach::Stale)
             );
         }
-        codes.custom_relay = true;
+        codes.directory = DirectoryAccess::AppOnly;
         let custom = read(&mut codes, false, false).0;
         assert!(!custom.link_available());
         assert_eq!(custom.availability(), Some(tr::custom_relay_hint()));

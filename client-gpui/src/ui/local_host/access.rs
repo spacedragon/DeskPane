@@ -138,7 +138,7 @@ impl LocalHostPanel {
         let copy_id = |item: &str| SharedString::from(format!(
             "copy-{item}-{generation}-{:?}-{:?}-{}", panel.number, panel.reach, panel.link_available()
         ));
-        let choice = self.offer.purpose;
+        let choice = self.offer.choice(panel.reach);
         let mut view = card(tr::host_code());
         if let Some(number) = &panel.number {
             let shown = s.clone();
@@ -283,15 +283,26 @@ impl LocalHostPanel {
                         this.offer.audio = false;
                         cx.notify();
                     })
-                    .when(choice == purpose, |b| b.primary())
+                    .when(choice == Some(purpose), |b| b.primary())
                     .disabled(!s.enabled || (blocked && purpose == Use::Pair)
                         || (panel.reach == Reach::LocalOnly && purpose == Use::Temporary))
                 },
             )),
         );
+        let legacy = self.button("legacy-offer", tr::use_legacy(), cx, |this, cx| {
+            this.offer.purpose = Use::Legacy;
+            this.offer.audio = false;
+            cx.notify();
+        })
+        .ghost()
+        .disabled(!s.enabled || blocked);
+        let Some(choice) = choice else {
+            if s.enabled && !blocked { view = view.child(muted(tr::choose_pair())); }
+            return view.child(actions().child(legacy));
+        };
         view = view.child(muted(choice.hint()));
         #[cfg(target_os = "linux")]
-        if choice == Use::Temporary && panel.reach != Reach::LocalOnly && s.system_sharing.is_some() {
+        if choice == Use::Temporary && s.system_sharing.is_some() {
             if active { view = view.child(muted(tr::next_audio())); }
             view = view.child(
                 actions().child(
@@ -329,17 +340,7 @@ impl LocalHostPanel {
                     ),
                 )
                 .when(active, |row| row.child(muted(tr::replace_offer())))
-                .when(choice != Use::Legacy, |row| {
-                    row.child(
-                        self.button("legacy-offer", tr::use_legacy(), cx, |this, cx| {
-                            this.offer.purpose = Use::Legacy;
-                            this.offer.audio = false;
-                            cx.notify();
-                        })
-                        .ghost()
-                        .disabled(!s.enabled || blocked),
-                    )
-                }),
+                .when(choice != Use::Legacy, |row| row.child(legacy)),
         )
     }
 }
