@@ -16,7 +16,9 @@ use deskpane_host::{
     desktop::mock::MockDesktopBackend,
     session::{HostRuntime, handle_connection},
 };
-use deskpane_protocol::{ClipboardToggle, ConflictPolicy, FileClipboardAck, FileClipboardUpdate};
+use deskpane_protocol::{
+    ClipboardToggle, ConflictPolicy, FILE_TRANSFER_MAX_CHUNK_BYTES, FileClipboardAck, FileClipboardUpdate,
+};
 use std::{fs, path::{Path, PathBuf}};
 use std::{io, pin::Pin, task::{Context, Poll, ready}};
 use tokio::{io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex}, sync::{oneshot, watch}};
@@ -89,11 +91,16 @@ impl Drop for Tapped {
     }
 }
 
+/// Either side sends this many chunks before it waits for an answer.
+const WINDOW: usize = 4;
+
 /// Joins the client to the Host. On a connection for files, only so many
 /// chunks, or answers to chunks, of the Host pass.
 struct Line {
     host: Arc<HostRuntime>,
     pass: watch::Sender<usize>,
+    /// How many of them the Host has sent, whether they passed or not.
+    came: watch::Sender<usize>,
     pause: Mutex<Option<Pause>>,
     /// What passed: from the Host, and requests, chunks and answers to it.
     passed: Arc<Mutex<(usize, Vec<&'static str>)>>,
@@ -131,10 +138,23 @@ impl HostTransport for Line {
                         }
                     }
                 });
-                let passed = self.passed.clone();
+                let (passed, came) = (self.passed.clone(), self.came.clone());
+                let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel();
+                let limited = |msg: &WireMessage| {
+                    matches!(msg.body, MessageBody::FileTransferChunk(_) | MessageBody::FileTransferAck(_))
+                };
                 tokio::spawn(async move {
                     while let Ok(Some(msg)) = read_message(&mut from_host).await {
-                        if matches!(msg.body, MessageBody::FileTransferChunk(_) | MessageBody::FileTransferAck(_)) {
+                        let count = limited(&msg);
+                        if queue.send(msg).is_err() {
+                            return;
+                        }
+                        came.send_modify(|came| *came += usize::from(count));
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some(msg) = queued.recv().await {
+                        if limited(&msg) {
                             let before = passed.lock().0;
                             if pass.wait_for(|pass| before < *pass).await.is_err() {
                                 return;
@@ -256,6 +276,7 @@ impl Files {
         let line = Arc::new(Line {
             host: Arc::new(runtime),
             pass: watch::channel(0).0,
+            came: watch::channel(0).0,
             pause: Mutex::default(),
             passed: Default::default(),
         });
@@ -461,20 +482,30 @@ async fn transfer(upload: bool, ready: bool, picked: bool, event: &str) {
     if !ready {
         files.line.pass.send_replace(1);
         assert!(conn.send(command.take().unwrap()));
-        // The wire counter can advance before the receiver writes to disk.
-        // Wait for both observations within the existing transfer timeout.
-        let destination = if upload { &files.there } else { &files.here };
-        while files.passed().0 < 1 || stored(destination) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        // One chunk is answered, which lets one more follow the window. The
+        // Host answers a chunk after it has stored it, and so does the client
+        // before the last chunk comes. Both now wait for the other side.
+        files.line.came.subscribe().wait_for(|came| *came == WINDOW + 1).await.unwrap();
+        // The client tells what it has sent, or received.
+        let chunks = if upload { WINDOW + 1 } else { 1 };
+        let told = (chunks * FILE_TRANSFER_MAX_CHUNK_BYTES) as u64;
+        loop {
+            if let FileTransferClientEvent::TransferProgress { bytes_transferred, .. } =
+                events.recv().await.unwrap().event
+                && bytes_transferred == told
+            {
+                break;
+            }
         }
+        let stored = stored(if upload { &files.there } else { &files.here });
+        assert!(stored >= told && stored < SIZE as u64, "{what}: {stored}");
+        assert_eq!(files.passed().1[0], "request", "{what}");
     }
     let before = files.quiet().await;
+    assert!(events.try_recv().is_err(), "{what}: not at rest");
     if !ready {
-        assert_eq!(before.1[0], "request", "{what}");
-        let stored = if upload { before.3 } else { before.2 };
-        assert!(stored > 0 && stored < SIZE as u64, "{what}: {before:?}");
+        assert_eq!((before.0, *files.line.came.borrow()), (1, WINDOW + 1), "{what}");
     }
-    while events.try_recv().is_ok() {}
 
     let ends = match event {
         "nothing" => false,
