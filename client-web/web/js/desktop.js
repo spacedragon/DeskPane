@@ -8,6 +8,9 @@ const AUDIO_STREAM = 65535;
 // Running or a single good frame between errors must not refill this budget.
 const VIDEO_RETRY_MS = [500, 2000];
 const VIDEO_RESTART_MS = 10_000;
+// A delivered key can hold the Host's repair slot for one second.
+// Allow one more health interval before asking for a replacement.
+const TURN_REFRESH_MS = 1250;
 
 export class Desktop {
   #link;
@@ -28,8 +31,10 @@ export class Desktop {
   #wanted;
   #turn = 0;
   #resumedAt = 0;
+  #refreshTurn = false;
   #visible = true;
   #stopsPending = 0;
+  #missedLegacyFrame = false;
   #layoutRevision = 0;
   #streaming = null;
   #replacing = false;
@@ -153,6 +158,7 @@ export class Desktop {
       // must not re-enable input after a pause.
       this.#turn++;
       this.#resumedAt = this.#now();
+      if (this.#retired && this.#picture.discardUnconfirmed()) this.#refreshTurn = true;
     }
     this.#ready = false;
     // The Host closes a direct peer on any inactive declaration. A watcher
@@ -176,7 +182,7 @@ export class Desktop {
   /** The Host accepts input only for the desktop that this page has shown. */
   #confirmed() {
     const epoch = this.#health?.input_epoch ?? null;
-    if (!this.#visible || !this.#wanted || !this.hostControl || this.#streaming === null
+    if (!this.capabilities.video_visibility || !this.#visible || !this.#wanted || !this.hostControl || this.#streaming === null
         || epoch === null || this.#health.epoch == null || this.#acked?.turn !== this.#turn) return null;
     // As in the native client, a new video epoch can repair the same
     // confirmed desktop. Keep its input token so a physical key-up can
@@ -223,6 +229,7 @@ export class Desktop {
     const target = this.target;
     if (this.#ended || !this.#visible || !target || !this.capabilities.video_stream || !this.codecs.length) return;
     this.#retryAt = null;
+    this.#refreshTurn = false;
     this.#restartDeadline = this.#recovering ? this.#now() + VIDEO_RESTART_MS : null;
     this.video = null;
     this.videoInterrupted = false;
@@ -255,10 +262,11 @@ export class Desktop {
     if (streaming) {
       this.#input.allow(null, 'signal_lost');
       this.#ready = false;
-      if (this.#shown || this.#health || !this.#retired) {
+      if (this.capabilities.video_visibility && (this.#shown || this.#health || !this.#retired)) {
         this.#retired = new Set([this.#shown?.epoch, this.#health?.epoch]);
       }
     }
+    this.#missedLegacyFrame = false;
     this.#health = this.#shown = this.#acked = null;
     this.#streaming = null;
     this.#retryAt = this.#restartDeadline = null;
@@ -348,6 +356,12 @@ export class Desktop {
     if (this.#ended || this.#retired?.has(frame.epoch)) return;
     this.#heard = this.#now();
     if (this.#streaming !== null) {
+      // Untagged video cannot be matched to health. Do not decode across
+      // the ordered stop barrier, even if the new key beats the reply.
+      if (!this.capabilities.video_visibility && this.#stopsPending) {
+        this.#missedLegacyFrame = true;
+        return;
+      }
       frame.turn = this.#turn;
       this.#picture.accept(frame, this.#health?.epoch);
     }
@@ -357,11 +371,16 @@ export class Desktop {
   shown({ epoch, seq, key, turn = this.#turn }) {
     if (this.#ended || this.#streaming === null || this.#retired?.has(epoch)) return;
     if (this.#retired && epoch !== this.#health?.epoch) return;
-    if (this.#restartDeadline !== null && turn !== this.#turn) return;
+    if (this.#retired && turn !== this.#turn) return;
+    this.#refreshTurn = false;
     const first = this.#shown === null;
     const urgent = key || this.#acked?.epoch !== epoch || this.#acked.turn !== turn;
     this.#shown = { epoch, seq, turn };
-    if (urgent || this.#now() - this.#ackedAt >= 100) this.#ack();
+    if (!this.capabilities.video_visibility) {
+      // A legacy picture restores viewing only. It cannot confirm input.
+      this.#recovering = false;
+      this.#restartDeadline = null;
+    } else if (urgent || this.#now() - this.#ackedAt >= 100) this.#ack();
     if (first) this.#on.change();
   }
 
@@ -392,7 +411,7 @@ export class Desktop {
       case 'ping':
         return this.#send('pong', payload);
       case 'video_health':
-        if (this.#stopsPending || (!this.#lan && this.#streaming === null)) return;
+        if (!this.capabilities.video_visibility || this.#stopsPending || (!this.#lan && this.#streaming === null)) return;
         if (this.#retired?.has(payload.epoch)) return;
         this.#health = payload;
         if (this.#retired) this.#picture.confirmHealth(payload.epoch);
@@ -402,6 +421,10 @@ export class Desktop {
         if (payload.stream_id !== 0) return;
         if (this.#stopsPending && payload.state === 'stopped' && payload.reason === 'stopped_by_client') {
           this.#stopsPending--;
+          if (!this.#stopsPending && this.#missedLegacyFrame) {
+            this.#missedLegacyFrame = false;
+            this.needKey(null, 'waiting_for_key');
+          }
           return;
         }
         if (this.#stopsPending) return;
@@ -471,6 +494,13 @@ export class Desktop {
     if (this.#visible && now - this.#heard > 6000) return this.#end(true);
     if (this.#retryAt !== null && now >= this.#retryAt) this.#watch();
     if (this.#restartDeadline !== null && now >= this.#restartDeadline) return this.#interrupt(false);
+    // An idle desktop may send nothing after the discarded key. Ask once
+    // for this turn, unless a new picture or a decoder repair got there first.
+    if (this.#refreshTurn && this.#health?.epoch != null && now - this.#resumedAt >= TURN_REFRESH_MS
+        && !this.#picture.backlog) {
+      this.#refreshTurn = false;
+      if (!this.#picture.refreshPending) this.needKey(this.#health.epoch, 'awaiting_picture');
+    }
     // A lost or throttled request may be the last event on a still desktop.
     // Retry against the current Host epoch even before the first presentation.
     if (!this.#lan && this.#streaming !== null && this.#health?.epoch != null && this.#picture.refreshPending) {
@@ -486,7 +516,7 @@ export class Desktop {
       if (now - this.#resumedAt >= 4000) return this.#relay('stalled');
       this.#picture.ask(this.#health.epoch, 'awaiting_picture');
     }
-    if (!this.#shown) return;
+    if (!this.#shown || !this.capabilities.video_visibility) return;
     const pending = this.#shown !== this.#acked;
     const still = this.#health?.latest === this.#shown.seq && this.#health.epoch === this.#shown.epoch;
     if (!this.#lan && still && !this.#picture.refreshPending && this.#wanted && this.hostControl && this.#shown.turn !== this.#turn

@@ -398,6 +398,74 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.deepEqual({ stops, sound }, { stops: 1, sound: 1 });
   });
 
+  it('asks for a fresh key when control starts after a still restart key decoded', chrome, async (t) => {
+    const { host, page } = await setup(t);
+    await host('still', 'on');
+    await page.evaluate(async () => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      const state = window.repair = { starts: 0, requests: 0, presented: 0 };
+      window.VideoDecoder = class extends VideoDecoder {
+        constructor(options) {
+          super({ ...options, output(frame) {
+            options.output(frame);
+            if (state.key) state.decoded = true;
+          } });
+        }
+      };
+      RelayTransport.prototype.open = async function (...args) {
+        const link = await open.apply(this, args);
+        const { listen, send } = link;
+        link.send = (type, payload) => {
+          if (type === 'start_stream') state.starts++;
+          if (state.starts === 2 && type === 'request_idr') state.requests++;
+          if (state.starts === 2 && type === 'video_presented') state.presented++;
+          return send(type, payload);
+        };
+        link.listen = (on) => {
+          window.failVideo = () => on.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'error' } });
+          listen({
+            ...on,
+            video(frame) {
+              if (state.starts === 2 && !state.requests) {
+                if (state.key || !frame.key) return;
+                state.key = frame.epoch;
+              }
+              on.video(frame);
+            },
+            message(m) {
+              if (state.starts === 2 && m.type === 'video_health' && !state.resume) {
+                state.health = m.payload.epoch;
+                return;
+              }
+              on.message(m);
+            },
+          });
+        };
+        return link;
+      };
+    });
+    await connect(page, await host('key'));
+    await until('initial control', () => page.locator('#stage.controlling').count());
+    await page.click('#control');
+    await page.evaluate(() => window.failVideo());
+    await page.waitForFunction(() => window.repair.decoded && window.repair.key === window.repair.health);
+    await page.evaluate(() => {
+      document.getElementById('control').click();
+      window.repair.resume = true;
+    });
+    assert.equal(await page.locator('#stage.controlling').count(), 0);
+    await until('control on the fresh IDR', () => page.locator('#stage.controlling').count());
+    const { starts, requests, presented } = await page.evaluate(() => window.repair);
+    assert.equal(starts, 2);
+    assert.equal(requests, 1);
+    assert.ok(presented > 0);
+    await page.locator('#stage').focus();
+    await holdW(page, host);
+    await page.keyboard.up('KeyW');
+    await until('key released', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
+  });
+
   it('offers recovery after hiding during backoff and during manual restart', chrome, async (t) => {
     const { host, page } = await setup(t);
     await page.evaluate(async () => {

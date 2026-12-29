@@ -103,7 +103,7 @@ function watching(t) {
   picture.drawTrack = () => true;
   picture.accept = (frame) => desktop.shown(frame);
   const desktop = new Desktop({
-    welcome: { displays: [{ id: 'a' }], control_enabled: true, capabilities: { video_stream: true, webrtc_lan: true } },
+    welcome: { displays: [{ id: 'a' }], control_enabled: true, capabilities: { video_stream: true, video_visibility: true, webrtc_lan: true } },
     listen: (sink) => { host = sink; }, send: (type, payload) => sent.push({ type, payload }), close() {},
   }, { picture, input, control: false, codecs: ['h264'], on: { change() {}, ended() {} } });
   t.after(() => desktop.stop());

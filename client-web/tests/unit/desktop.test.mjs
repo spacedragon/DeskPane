@@ -14,7 +14,7 @@ function start(t, { welcome = {}, ...options } = {}) {
     route: 'relay',
     welcome: {
       displays: [display('a', true), display('b')], selected_display: null, control_enabled: true,
-      capabilities: { video_stream: true, video_policy: true, audio_stream: true }, ...welcome,
+      capabilities: { video_stream: true, video_visibility: true, video_policy: true, audio_stream: true }, ...welcome,
     },
     send: (type, payload) => sent.push([type, payload]),
     listen: (on) => { host = on; },
@@ -82,7 +82,7 @@ test('control starts only after the current desktop was shown', (t) => {
 });
 
 function holding(t, independent = true) {
-  const s = start(t, { welcome: { capabilities: { video_stream: true, desktop_input: independent } } });
+  const s = start(t, { welcome: { capabilities: { video_stream: true, video_visibility: true, desktop_input: independent } } });
   s.say('video_health', health(1, 81));
   s.desktop.shown({ epoch: 1, seq: 0, key: true });
   s.input.key('key_a', true);

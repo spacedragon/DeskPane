@@ -65,6 +65,17 @@ export class Picture {
     return this.#waiting;
   }
 
+  // Control started before a replacement picture could be confirmed. Both
+  // the held output and callbacks still in the decoder predate this turn.
+  discardUnconfirmed() {
+    if (!this.#waitForHealth || (!this.#pending && !this.backlog)) return false;
+    this.#pending?.picture.close();
+    this.#pending = null;
+    // Keep the decoder references for a new delta, but ignore old output.
+    this.#inside.clear();
+    return true;
+  }
+
   // Video and health can arrive in either order. An older key must
   // not silence the next request for the Host's current epoch.
   confirmRefresh(epoch) {
