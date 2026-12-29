@@ -20,7 +20,7 @@ use crate::transport::RouteRefresh;
 
 /// Another program may be writing, or the disk may be full.
 const RETRY: Duration = Duration::from_secs(1);
-/// How often a change is tried that nobody waits for.
+/// How often a change is tried by itself that nobody waits for.
 const TRIES: u8 = 5;
 
 #[derive(Clone)]
@@ -28,11 +28,14 @@ pub enum Change {
     /// Only counts once it is saved. `attempt` is the exchange with a code
     /// that it came from, `request` whatever its sender knows it by. It takes
     /// the place of what this app knows, a pairing or none (see `expected`), so
-    /// it undoes neither a newer pairing nor a removal by another client.
+    /// it undoes neither a newer pairing nor a removal by another client. The
+    /// settings of the record are only for a new device. `begun` counts the
+    /// attempts of this app at that time, see `PendingStore::later`.
     Pair {
         record: PairedHostRecord,
         expected: Vec<Option<Grant>>,
         attempt: Option<Attempt>,
+        begun: usize,
         request: u64,
     },
     /// Only counts once it is saved.
@@ -79,17 +82,24 @@ impl Change {
                 if is_visit(&record.host_id) {
                     return Err(io::Error::other("a visit is never saved"));
                 }
-                let new = serde_json::to_value(record)?;
+                let mut new = serde_json::to_value(record)?;
                 let index = position(&saved, &record.host_id)?;
                 let found = index.map(|index| Grant::of(&saved[index]));
                 // An earlier try may have written the new one without telling.
                 if !expected.contains(&found) && found != Some(Grant::of(record)) {
                     return Err(io::Error::other("Another client has changed the pairing"));
                 }
-                match index {
-                    Some(index) => hosts[index] = new,
-                    None => hosts.push(new),
-                }
+                let Some(index) = index else {
+                    hosts.push(new);
+                    return Ok(true);
+                };
+                // Whoever changed the settings of the device last has decided.
+                let (Some(host), Some(new)) = (hosts[index].as_object_mut(), new.as_object_mut())
+                else {
+                    return Err(io::Error::other("Invalid pairing"));
+                };
+                new.retain(|key, _| key != "clipboardEnabled" && key != "selectedDisplayId");
+                host.append(new);
             }
             Self::Unpair(host) => {
                 hosts.remove(granted(&saved, &host.host_id, &[Grant::of(host)])?);
@@ -166,7 +176,9 @@ impl State {
     }
 
     fn has_work(&self) -> bool {
-        !self.changes.is_empty() || (self.off_unsaved && (self.ending || self.again))
+        // What has failed often enough waits for the next write, or the end.
+        self.changes.iter().any(|entry| self.ending || entry.tries < TRIES)
+            || (self.off_unsaved && (self.ending || self.again))
     }
 }
 
@@ -268,7 +280,8 @@ impl Pairings {
         // can still fail.
         let expected = [self.shown(), self.newest()]
             .map(|list| list.hosts.iter().find(|h| h.host_id == record.host_id).map(Grant::of));
-        self.change(Change::Pair { record, expected: expected.into(), attempt, request });
+        let (expected, begun) = (expected.into(), self.pending.begun());
+        self.change(Change::Pair { record, expected, attempt, begun, request });
     }
 
     pub fn set_clipboard(self: &Arc<Self>, host_id: &str, enabled: bool) {
@@ -412,8 +425,14 @@ impl Pairings {
                 state.problem = Some(err.clone());
                 for mut entry in entries {
                     entry.tries = entry.tries.saturating_add(1);
-                    let patient = matches!(entry.change, Change::Routes(_) | Change::Name { .. });
-                    if state.ending || (patient && entry.tries < TRIES) {
+                    let kept_anyway = match entry.change {
+                        Change::Routes(_) | Change::Name { .. } => entry.tries < TRIES,
+                        // It is shown already, and nothing else would tell the
+                        // user at the end that it was not saved.
+                        Change::Display { .. } => true,
+                        _ => false,
+                    };
+                    if state.ending || kept_anyway {
                         kept.push(entry);
                     } else {
                         written.push((entry.change, Err(err.clone())));
@@ -444,10 +463,10 @@ impl Pairings {
     /// because the window may be gone by now.
     fn clean_up(&self, change: &Change) {
         let result = match change {
-            Change::Pair { record, attempt, .. } => {
+            Change::Pair { record, attempt, begun, .. } => {
                 let key = record.host_id.strip_prefix(deskpane_iroh::PREFIX);
                 match key.and_then(|key| key.parse().ok()) {
-                    Some(key) => self.pending.paired(key, attempt.as_ref()),
+                    Some(key) => self.pending.paired(key, attempt.as_ref(), *begun),
                     None => Ok(()),
                 }
             }

@@ -41,11 +41,17 @@ struct Saved {
 
 /// A long-term pairing with `host` was saved, by this attempt or without a
 /// code. It and earlier ones, which come later in the list, are not offered.
-pub fn supersede(list: &mut [Pending], host: deskpane_iroh::EndpointId, attempt: Option<&Attempt>) -> bool {
+/// `later` are those that began while the pairing waited to be saved.
+pub fn supersede(
+    list: &mut [Pending],
+    host: deskpane_iroh::EndpointId,
+    attempt: Option<&Attempt>,
+    later: &[Attempt],
+) -> bool {
     let own = list.iter().position(|entry| Some(&entry.attempt) == attempt);
     let mut changed = false;
     for entry in list.iter_mut().skip(own.unwrap_or(0)) {
-        if !entry.superseded && entry.host() == Some(host) {
+        if !entry.superseded && entry.host() == Some(host) && !later.contains(&entry.attempt) {
             entry.superseded = true;
             changed = true;
         }
@@ -56,6 +62,8 @@ pub fn supersede(list: &mut [Pending], host: deskpane_iroh::EndpointId, attempt:
 pub struct PendingStore {
     path: PathBuf,
     turn: Mutex<()>,
+    /// The attempts since the start of the app, in order.
+    begun: Mutex<Vec<Attempt>>,
 }
 
 fn now() -> u64 {
@@ -110,7 +118,17 @@ impl Pending {
 
 impl PendingStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, turn: Mutex::default() }
+        Self { path, turn: Mutex::default(), begun: Mutex::default() }
+    }
+
+    /// How many attempts have begun so far. It never waits for the disk.
+    pub fn begun(&self) -> usize {
+        self.begun.lock().len()
+    }
+
+    /// Those that came after the first `begun`.
+    pub fn later(&self, begun: usize) -> Vec<Attempt> {
+        self.begun.lock().get(begun..).unwrap_or_default().to_vec()
     }
 
     /// The entries that can still be repeated, newest first.
@@ -127,6 +145,7 @@ impl PendingStore {
     }
 
     pub fn add(&self, entry: Pending) -> io::Result<()> {
+        self.begun.lock().push(entry.attempt);
         let _turn = self.turn.lock();
         let (mut list, _) = self.read()?;
         list.insert(0, entry);
@@ -147,10 +166,15 @@ impl PendingStore {
 
     /// See `supersede`. It deletes only the entry of this attempt. Earlier ones
     /// of the same Host could only return an older token, so they are kept.
-    pub fn paired(&self, host: deskpane_iroh::EndpointId, attempt: Option<&Attempt>) -> io::Result<()> {
+    pub fn paired(
+        &self,
+        host: deskpane_iroh::EndpointId,
+        attempt: Option<&Attempt>,
+        begun: usize,
+    ) -> io::Result<()> {
         let _turn = self.turn.lock();
         let (mut list, mut changed) = self.read()?;
-        changed |= supersede(&mut list, host, attempt);
+        changed |= supersede(&mut list, host, attempt, &self.later(begun));
         let before = list.len();
         list.retain(|entry| Some(&entry.attempt) != attempt);
         if changed || list.len() != before { self.write(&list) } else { Ok(()) }
@@ -248,13 +272,19 @@ mod tests {
         let state = || -> Vec<_> {
             PendingStore::new(store.path.clone()).list().iter().map(|e| (e.attempt[0], e.superseded)).collect()
         };
-        store.paired(host.host().unwrap(), Some(&[2; 16])).unwrap();
+        // All began before the pairing, except in the last step.
+        store.paired(host.host().unwrap(), Some(&[2; 16]), store.begun()).unwrap();
         assert_eq!(state(), [(3, false), (9, false), (1, true)]);
         // Paired again without a code.
-        store.paired(host.host().unwrap(), None).unwrap();
+        store.paired(host.host().unwrap(), None, store.begun()).unwrap();
         assert_eq!(state(), [(3, true), (9, false), (1, true)]);
-        store.paired(entry(4, 0).host().unwrap(), Some(&[4; 16])).unwrap();
+        store.paired(entry(4, 0).host().unwrap(), Some(&[4; 16]), store.begun()).unwrap();
         assert_eq!(state().len(), 3);
+        // The approval was slow to save, and the user began another attempt.
+        let begun = store.begun();
+        store.add(at(5)).unwrap();
+        store.paired(host.host().unwrap(), None, begun).unwrap();
+        assert_eq!(state(), [(5, false), (3, true), (9, false), (1, true)]);
     }
 
     #[test]
