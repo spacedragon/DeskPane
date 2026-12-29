@@ -45,7 +45,7 @@ function session(t) {
   let now = 1000, host;
   t.mock.method(performance, 'now', () => now);
   const requests = [];
-  const picture = new Picture({ getContext: () => ({ drawImage() {} }) }, {
+  const picture = new Picture({ getContext: () => ({ drawImage() {}, clearRect() {} }) }, {
     shown: (frame) => desktop.shown(frame), rtt: () => 50,
     needKey: (epoch, reason) => desktop.needKey(epoch, reason),
   });
