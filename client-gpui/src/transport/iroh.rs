@@ -445,6 +445,38 @@ async fn in_time<T>(
     }
 }
 
+/// Dials, and asks for another route in the last third of the same wait. So a
+/// dial that is answered soon asks nothing, and one without an answer does not
+/// take longer because of the question. What comes too late is not used here.
+async fn dial_and_ask<T, R>(
+    wait: Duration,
+    dial: impl Future<Output = Result<T, DialError>>,
+    ask: impl Future<Output = Option<R>>,
+) -> Result<T, (Option<R>, TransportError)> {
+    let end = tokio::time::Instant::now() + wait;
+    let quiet = tokio::time::sleep(wait * 2 / 3);
+    let dial = in_time(wait, dial);
+    tokio::pin!(quiet, dial, ask);
+    let (mut asking, mut route) = (false, None);
+    let error = loop {
+        tokio::select! {
+            biased;
+            result = &mut dial => match result {
+                Ok(done) => return Ok(done),
+                Err((false, error)) => return Err((None, error)),
+                Err((true, error)) => break error,
+            },
+            () = &mut quiet, if !asking => asking = true,
+            found = &mut ask, if asking && route.is_none() => route = Some(found),
+        }
+    };
+    let route = match route {
+        Some(route) => route,
+        None => tokio::time::timeout_at(end, ask).await.ok().flatten(),
+    };
+    Err((route, error))
+}
+
 impl HostTransport for IrohTransport {
     fn name(&self) -> &'static str {
         "QUIC"
@@ -456,7 +488,6 @@ impl HostTransport for IrohTransport {
     ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
         Box::pin(async move {
             let wait = target.connect_timeout.max(DIAL);
-            let dial = async |relay| in_time(wait, self.dial(target, relay)).await;
             // The Host may have moved to another relay since it was saved. The
             // first connection that found it there tells all later ones.
             let known = target.address.strip_prefix(PREFIX).and_then(|t| parse_ticket(t).ok());
@@ -464,19 +495,16 @@ impl HostTransport for IrohTransport {
             let is_new = |relay: &RelayUrl| known.is_some_and(|k| k.relay_urls().all(|url| url != relay));
             let directory = self.directory.as_ref();
             let route = known.and_then(|k| directory?.route(k.id)).filter(is_new);
-            let error = match dial(route.clone()).await {
-                Ok(connected) => return Ok(connected),
-                Err((true, error)) if target.wanted => error,
-                Err((_, error)) => return Err(error),
+            let ask = async {
+                let directory = directory.filter(|_| target.wanted)?;
+                directory.paired(known?.id).await
             };
-            let (Some(directory), Some(known)) = (directory, known) else {
-                return Err(error);
-            };
-            match directory.paired(known.id).await {
-                Some(relay) if is_new(&relay) && route.as_ref() != Some(&relay) => {
-                    dial(Some(relay)).await.map_err(|(_, error)| error)
+            match dial_and_ask(wait, self.dial(target, route.clone()), ask).await {
+                Ok(connected) => Ok(connected),
+                Err((Some(relay), _)) if is_new(&relay) && route.as_ref() != Some(&relay) => {
+                    in_time(wait, self.dial(target, Some(relay))).await.map_err(|(_, error)| error)
                 }
-                _ => Err(error),
+                Err((_, error)) => Err(error),
             }
         })
     }
@@ -590,6 +618,94 @@ mod tests {
             Ok(())
         };
         assert!(in_time(DIAL, late).await.is_ok());
+    }
+
+    /// When the dial is answered and how, when the directory answers after it
+    /// was asked, and then: when it was asked, when all ended, and the route.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_for_the_route_never_makes_a_dial_longer() {
+        use tokio::time::{Instant, sleep};
+        type Answer = Option<Result<(), DialError>>;
+        let never = u64::MAX;
+        for (dial, answer, asked, ended, route) in [
+            // An answer within 8 seconds asks nothing.
+            (Some((1, Ok(()))), 0, None, 1, None),
+            (Some((7, Ok(()))), 0, None, 7, None),
+            (Some((9, Ok(()))), never, Some(8), 9, None),
+            (Some((9, Ok(()))), 0, Some(8), 9, None),
+            // Nor does a Host that refuses.
+            (Some((1, Err(DialError::Other("no".into())))), 0, None, 1, None),
+            // Without any answer the dial takes its 12 seconds.
+            (None, 0, Some(8), 12, Some("route")),
+            (None, 3, Some(8), 12, Some("route")),
+            (None, 5, Some(8), 12, None),
+            (None, never, Some(8), 12, None),
+            // The system knows at once that there is no network.
+            (Some((1, Err(DialError::Silent))), 2, Some(1), 3, Some("route")),
+            (Some((1, Err(DialError::Silent))), never, Some(1), 12, None),
+        ] {
+            let (start, at) = (Instant::now(), std::cell::Cell::new(None));
+            let (after, result): (_, Answer) = dial.map_or((0, None), |(after, result)| (after, Some(result)));
+            let good = matches!(result, Some(Ok(())));
+            let dial = async {
+                sleep(Duration::from_secs(after)).await;
+                match result {
+                    Some(result) => result,
+                    None => std::future::pending().await,
+                }
+            };
+            let ask = async {
+                at.set(Some(start.elapsed().as_secs()));
+                match answer == never {
+                    true => std::future::pending().await,
+                    false => sleep(Duration::from_secs(answer)).await,
+                }
+                Some("route")
+            };
+            let result = dial_and_ask(DIAL, dial, ask).await;
+            let row = format!("{after} {good} {answer}");
+            assert_eq!(result.is_ok(), good, "{row}");
+            assert_eq!(result.err().and_then(|(route, _)| route), route, "{row}");
+            assert_eq!((at.get(), start.elapsed()), (asked, Duration::from_secs(ended)), "{row}");
+        }
+    }
+
+    /// Also when the dial ended before the directory said that it wants a pause.
+    #[tokio::test]
+    async fn dials_keep_the_pause_that_the_directory_asks_for() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let limited = "HTTP/1.1 429 X\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        for given_up in [false, true] {
+            let server = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let directory = Arc::new(Directory::new(&format!("http://{}", server.local_addr().unwrap())));
+            let dial = async |wait| {
+                let silent = async { Err::<(), _>(DialError::Silent) };
+                let id = SecretKey::generate().public();
+                let (route, _) = dial_and_ask(wait, silent, directory.paired(id)).await.unwrap_err();
+                assert!(route.is_none());
+            };
+            let answer = async || {
+                let (mut stream, _) = server.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 2048]).await;
+                stream.write_all(limited.as_bytes()).await.unwrap();
+                stream
+            };
+            if given_up {
+                dial(Duration::from_millis(1)).await;
+                let _stream = answer().await;
+                while !directory.is_waiting() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } else {
+                tokio::join!(dial(DIAL), answer());
+            }
+            // Neither this Host nor another one is asked for now.
+            for _ in 0..3 {
+                dial(DIAL).await;
+            }
+            let more = tokio::time::timeout(Duration::from_millis(200), server.accept()).await;
+            assert!(more.is_err(), "{given_up}");
+        }
     }
 
     #[tokio::test]

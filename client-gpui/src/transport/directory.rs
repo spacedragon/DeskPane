@@ -15,7 +15,8 @@ use tokio::sync::watch;
 
 const PUBLIC: &str = "https://id.deskpane.app";
 /// Another address for a test or a private directory, or `off`.
-pub const DIRECTORY_VAR: &str = "DESKPANE_DIRECTORY_URL";
+#[cfg(not(test))]
+const DIRECTORY_VAR: &str = "DESKPANE_DIRECTORY_URL";
 const PREFIX: &[u8] = b"deskpane-directory-v1\0";
 const HEAD: usize = PREFIX.len() + 1 + 32 + 8 + 2;
 const SIGNATURE: usize = 64;
@@ -73,10 +74,12 @@ thread_local! {
 
 impl Directory {
     pub fn open_default() -> Self {
+        #[cfg(not(test))]
         let base = std::env::var(DIRECTORY_VAR).ok();
-        // Tests of this crate never reach the public directory by accident.
+        // Tests of this crate never reach the public directory by accident, nor
+        // one that is set where they run.
         #[cfg(test)]
-        let base = base.or_else(|| TEST_DIRECTORY.with_borrow(Clone::clone)).or(Some("off".into()));
+        let base = TEST_DIRECTORY.with_borrow(Clone::clone).or(Some("off".into()));
         Self::new(base.as_deref().unwrap_or(PUBLIC))
     }
 
@@ -151,6 +154,11 @@ impl Directory {
             }
         };
         answer.wait_for(Option::is_some).await.ok()?.clone().flatten()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_waiting(&self) -> bool {
+        waiting(&self.state.lock(), Instant::now())
     }
 
     /// The whole answer about this key, always asked anew.

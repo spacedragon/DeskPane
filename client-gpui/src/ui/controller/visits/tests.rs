@@ -1584,18 +1584,6 @@ impl Cable {
     fn set(&self, cut: bool) {
         self.cut.store(cut, Ordering::SeqCst);
     }
-
-    /// Cuts now and restores at this moment in real time, whatever the app and
-    /// the test do meanwhile. Returns how long it was cut.
-    fn lose(&self, time: Duration) -> std::thread::JoinHandle<Duration> {
-        self.set(true);
-        let (start, cut) = (Instant::now(), self.cut.clone());
-        std::thread::spawn(move || {
-            std::thread::sleep(time.saturating_sub(start.elapsed()));
-            cut.store(false, Ordering::SeqCst);
-            start.elapsed()
-        })
-    }
 }
 
 impl App {
@@ -1621,14 +1609,6 @@ impl App {
     fn restore(&mut self, cable: &Cable) {
         self.forget_quality();
         cable.set(false);
-    }
-
-    /// Waits for the end of a loss that has to last this long in real time.
-    fn restored(&mut self, loss: std::thread::JoinHandle<Duration>, time: Duration) {
-        self.until("the network", |_| loss.is_finished());
-        let lasted = loss.join().unwrap();
-        assert!(lasted >= time && lasted < time + Duration::from_secs(1), "{lasted:?}");
-        self.forget_quality();
     }
 
     /// The app has the desktop, and the Host answered its heartbeat. After a
@@ -1755,7 +1735,7 @@ enum Step {
 /// The timetable of the app around a loss, in simulated time: it passes second
 /// by second, and only here. What needs real time, like a dial, comes to its end
 /// within the second in which it is due. The cable is cut in between, but not
-/// for this long. `lose_for` is about the real time.
+/// for this long. `lose_until` is about the real time.
 fn without_network(
     app: &mut App,
     (host, cable): (&Host, &Cable),
@@ -1943,53 +1923,71 @@ fn a_paired_app_asks_after_25_seconds_when_a_visitor_was_faster() {
     ]);
 }
 
-/// The network is away for this long in real time, and every wait of the app
-/// and the Host runs in real time too.
-fn lose_for(seconds: u64) {
-    let time = Duration::from_secs(seconds);
+/// How far the app is when the network comes back.
+#[derive(Clone, Copy, PartialEq)]
+enum Back {
+    BeforeAnyoneNotices,
+    /// The app and the Host have given up the connection.
+    Noticed,
+    DuringDial,
+    DialFailed,
+}
+
+/// Every wait of the app and the Host runs in real time here. The network comes
+/// back as soon as they are that far, however long it takes them on a busy
+/// computer. `without_network` tells what is due after how many seconds.
+fn lose_until(back: Back) {
     let mut test = Loss::new();
     let app = test.owner();
     test.app.hellos();
-    // While it is away: nobody notices, or the app is dialling, or that dial
-    // has failed already.
+    // Returns what the visitor saw, and the dials until the network came back.
     let lose = |test: &mut Loss, visitor: bool| {
+        let noticed = back != Back::BeforeAnyoneNotices;
         let dials = test.app.dials();
-        let loss = test.cable.lose(time);
-        let visitor = visitor.then(|| test.visitor_until_answered(seconds > SILENCE));
+        let start = Instant::now();
+        test.cable.set(true);
+        let visitor = visitor.then(|| test.visitor_until_answered(noticed));
         let seen = visitor.map(|visitor| test.app.join("the visitor", visitor));
-        if seconds > SILENCE {
+        if noticed {
             test.app.until("the loss", |ctrl| !ctrl.host_link().is_connected());
+        } else {
+            test.app.until("a short loss", |_| start.elapsed() >= Duration::from_secs(2));
         }
-        if seen.is_none() && seconds > SILENCE {
+        if seen.is_none() && noticed {
             test.freed();
         }
-        if seconds > SILENCE + 5 {
+        println!("noticed, if at all, {:?} after the loss", start.elapsed());
+        if matches!(back, Back::DuringDial | Back::DialFailed) {
             test.app.until("a dial without network", |ctrl| {
                 ctrl.host_client.dials() == dials + 1 && ctrl.host_link().is_connecting()
             });
-        }
-        if seconds > SILENCE + 5 + DIAL {
-            test.app.until("its end", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
-        }
-        assert!(!loss.is_finished(), "the network came back too early");
-        if (SILENCE + 5..SILENCE + 5 + DIAL).contains(&seconds) {
-            // This dial has to find the network again.
-            test.app.until("the network", |ctrl| {
+            let dial = Instant::now();
+            // Shown only if the test fails.
+            println!("the dial starts {:?} after the loss", start.elapsed());
+            test.app.until("its end", |ctrl| {
                 let failed = matches!(ctrl.host_link(), HostLink::Error(_));
-                assert!(!failed && ctrl.host_client.dials() == dials + 1, "the dial ended early");
-                loss.is_finished()
+                assert!(!failed || back == Back::DialFailed, "the dial ended early");
+                failed || back == Back::DuringDial && dial.elapsed() >= Duration::from_secs(4)
             });
+            // It was only one dial, and nothing else took long.
+            assert!(dial.elapsed() < Duration::from_secs(2 * DIAL - 4), "{:?}", dial.elapsed());
         }
-        test.app.restored(loss, time);
-        seen
+        let dials = test.app.dials();
+        println!("the network comes back {:?} after the loss", start.elapsed());
+        test.restore();
+        (seen, dials)
     };
-    lose(&mut test, false);
+    let (_, dials) = lose(&mut test, false);
     test.returned();
     assert_eq!(test.owner(), app);
     test.app.act(|ctrl, _| assert!(!ctrl.took_over && ctrl.session_panel().is_none()));
+    if back == Back::DuringDial {
+        // This dial has found the network again.
+        assert_eq!(test.app.dials(), dials);
+    }
 
-    let seen = lose(&mut test, true);
-    if seconds < SILENCE {
+    let (seen, dials) = lose(&mut test, true);
+    if back == Back::BeforeAnyoneNotices {
         assert_eq!(seen, Some(Seen::Refused(Refusal::InUse)));
         test.returned();
         assert_eq!(test.owner(), app);
@@ -1999,12 +1997,15 @@ fn lose_for(seconds: u64) {
             matches!(ctrl.session_panel(), Some(Panel::TakeOver { .. }))
         });
         assert_ne!(test.owner(), app);
+        if back == Back::DuringDial {
+            assert_eq!(test.app.dials(), dials);
+        }
     }
     // Whatever the app did by itself, it never asked for a takeover.
     let hellos = test.app.hellos();
     assert!(hellos.iter().all(|hello| *hello == BY_ITSELF), "{hellos:?}");
     test.app.act(|ctrl, _| assert!(!ctrl.took_over));
-    if seconds > SILENCE {
+    if back != Back::BeforeAnyoneNotices {
         test.app.take_over();
         test.returned();
         assert_eq!(test.owner(), app);
@@ -2013,23 +2014,23 @@ fn lose_for(seconds: u64) {
 }
 
 #[test]
-fn a_real_loss_of_3_seconds() {
-    lose_for(3);
+fn a_real_loss_before_anyone_notices() {
+    lose_until(Back::BeforeAnyoneNotices);
 }
 
 #[test]
-fn a_real_loss_of_8_seconds() {
-    lose_for(8);
+fn a_real_loss_until_both_sides_noticed() {
+    lose_until(Back::Noticed);
 }
 
 #[test]
-fn a_real_loss_of_20_seconds() {
-    lose_for(20);
+fn a_real_loss_that_ends_during_a_dial() {
+    lose_until(Back::DuringDial);
 }
 
 #[test]
-fn a_real_loss_of_25_seconds() {
-    lose_for(25);
+fn a_real_loss_until_a_dial_has_failed() {
+    lose_until(Back::DialFailed);
 }
 
 /// A visitor whose app is stuck before it can ask holds up nothing: the network
@@ -2045,10 +2046,9 @@ fn a_real_loss_with_a_visitor_who_is_held_up() {
         held.await.unwrap();
         guest.open(&record, Opening::default()).await
     });
-    let time = Duration::from_secs(8);
-    let loss = test.cable.lose(time);
+    test.cable.set(true);
     test.freed();
-    test.app.restored(loss, time);
+    test.restore();
     test.returned();
     assert!(!visitor.is_finished());
     go.send(()).unwrap();
