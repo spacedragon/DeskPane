@@ -8,6 +8,7 @@ default-run = "deskpane-host"
 [features]
 # What tests of the client need to see in a real Host. Never in a release.
 test-support = []
+browser-tests = []
 
 [dependencies]
 deskpane-code = { path = "../deskpane-code" }

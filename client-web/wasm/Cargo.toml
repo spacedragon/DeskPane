@@ -10,6 +10,8 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64 = "0.22"
+deskpane-code = { path = "../../host/crates/deskpane-code" }
 deskpane-i18n = { path = "../../host/crates/deskpane-i18n" }
 deskpane-protocol = { path = "../../host/crates/deskpane-protocol" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -18,6 +20,7 @@ js-sys = "0.3"
 n0-future = "0.3"
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "sync"] }
+url = "2"
 # The generated JavaScript has to come from exactly this version, see ../bindgen.
 wasm-bindgen = "=0.2.131"
 wasm-bindgen-futures = "0.4"

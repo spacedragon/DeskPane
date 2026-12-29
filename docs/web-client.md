@@ -1,18 +1,33 @@
 # Browser client
 
-DeskPane for browsers is a preview. It opens a Host in Chrome, Edge, Safari or Firefox on a computer or phone, without installing or pairing anything there. The Host gives out one session key, and the browser needs nothing else.
+DeskPane for browsers is a preview. It opens a Host in Chrome, Edge, Safari or Firefox on a computer or phone, without installing or pairing anything there. Use a short number and a temporary code, a temporary link, or an older session key.
 
-The client is a folder of static files. It has no server part, loads nothing from other sites and collects nothing.
+The page serves its own static assets and collects no analytics. Short numbers require the directory and a relay. A session key or a reconnect uses the relay directly.
 
 ## Try it
 
-You need the ZIP or a build of your own, Python 3 for the local server, and a Host that offers session keys.
+You need the ZIP or a build of your own, Python 3 for the local server and a Host with remote access enabled.
 
 1. Unpack the ZIP. Opening `index.html` directly does not work.
 2. Run `python3 serve.py` in the folder, or `py serve.py` on Windows. It listens on `127.0.0.1` only.
 3. Open <http://127.0.0.1:8788/>.
-4. On the Host, turn on remote access. Under **Open in a browser**, select **Create and copy session key**.
-5. Paste it into the page and select **Connect**.
+4. Choose one of the following ways to connect.
+
+### Short number and code
+
+On a Host with a registered number, use `number` and `code` in the console. On the page, enter the nine-digit number and the six-character code. Spaces and hyphens are optional and letter case does not matter. Select **Connect**. A temporary link opens the same form with both fields filled in. Opening the link alone does not use the code.
+
+The Host chooses what the code allows. A temporary code admits one visitor within ten minutes. The browser stops before completing a long-term pairing. This counts as one attempt and leaves the code available within its normal time and attempt limits. Ask for a temporary code to use this page.
+
+- Reloading the tab resumes a visit. Turn sound back on with a click. **Disconnect** keeps access in this tab for up to five minutes. Each successful reconnect clears that deadline. There is no overall time limit.
+- When the desktop is in use or a paired device takes it over, wait until it is free and select **Reconnect** before the countdown ends. A visitor cannot take control from another user. During automatic recovery, the page retries a busy desktop once per second for up to twelve seconds while the old connection may be closing. The twelve seconds start at the first busy reply and include network failures, pending connections, reloads and time in the background. The tab keeps the first busy time until a successful connection or a stop. Either clock can end the window. A clock reset before the first busy time also stops automatic recovery. A hidden page waits until visible and checks the deadline before dialing, including on reload. A takeover stops recovery immediately. If more than one visit is available, select one by Host and time before reconnecting or ending it.
+- **On a shared computer, select End visit before leaving.** Closing the tab normally clears its storage, but a browser may restore it from disk. If the Host was unreachable, end the guest there too for immediate revocation.
+- If confirmation was interrupted, select **Retry last connection** and enter the previous code. The tab keeps the unfinished attempt for up to 15 minutes. The Host may already have forgotten it. Entering a short number and code in the normal form always starts a new attempt. Once saved, a new confirmed visit replaces this tab’s earlier visit to the same Host and tries to end it there. Visits to other Hosts and all other unfinished attempts stay intact. If several are unfinished, choose the correct one by time.
+- If number lookup fails, check the number on the Host and check connectivity. Respect any request to wait before trying again. Session keys still work without the directory. A custom relay needs a page built for that relay.
+
+### Session key
+
+On the Host, under **Open in a browser**, select **Create and copy session key**. On the page, expand **Use an older session key**, paste the key and select **Connect**.
 
 The key works for one browser and for 5 minutes. The app never shows it, only copies it. A Host without the app offers `session-key` and `session-end` in its console. `revoke` is for paired devices and does not end a browser session.
 
@@ -24,19 +39,22 @@ A Host that was started with `--share-with` limits sharing to the devices named 
 
 ### On a phone
 
-Browsers decode video only on secure pages. `http://127.0.0.1` counts as secure, `http://192.168.…` does not. Put the folder on a static web server with HTTPS that you control. Nobody can reach a Host through it without a key.
+Browsers decode video only on secure pages. `http://127.0.0.1` counts as secure, `http://192.168.…` does not. Put the folder on a static web server with HTTPS that you control. Share credentials only with the intended visitor.
 
 Slide to move the pointer and tap to click. Two fingers scroll, a pinch zooms, and a tap with two fingers is a right click. Tap and slide drags. **More → Touch → Direct** puts the pointer under the finger instead.
 
 ## Security
 
-- **A key works once.** The first browser that uses it gets the session, also if several try at the same moment. Creating another key withdraws an unused one.
-- **The session is temporary.** The Host keeps it in memory only and does not list a paired device. After a lost connection the same page can come back within 3 minutes. **Disconnect**, closing or reloading the page, a new key that is used, **End browser session** and pausing remote access on the Host all end it for good.
+- **Temporary links are sensitive.** Use the fragment format `#id=…&key=…` only. A query string would send both values to the page server. The page clears the fragment immediately, before starting any request. The browser can fetch same-origin static assets in parallel and may have already recorded the link in history. Anyone handling the message that carried the link can read it.
+- **The directory sees the short number and source address.** Only the number is queried, without a referrer, cookies or code. A signed record identifies a public key and relay. The encrypted code exchange authenticates the Host. Neither the code nor the short number is kept in browser storage.
+- **One tab owns each visit.** Before sending its final proof the page writes a temporary identity and attempt, Host public key and relay to `sessionStorage`. Confirmation adds the verified Host name and token together. An exclusive Web Lock prevents a copied tab from using the same identity. A copy that cannot obtain the lock drops its own record. A delayed copy that can obtain it checks the current recovery window before connecting. Shared storage contains only random visit and round IDs, the first busy time, a stop flag and an expiry. A stopped round, a different round or unavailable state requires a click. Ending the visit removes this metadata. The page also clears expired records on startup. If a reload waits two seconds without acquiring the lock, it keeps the record for a later reload and opens no connection. Scripts on the page origin and anyone with access to the browser profile could read this storage. Only open a page you trust.
+- **A session key works once.** The first browser that uses it gets the session, also if several try at the same moment. Creating another key withdraws an unused one.
+- **For session keys only.** The Host keeps it in memory only and does not list a paired device. After a lost connection the same page can come back within 3 minutes. **Disconnect**, closing or reloading the page, a new key that is used, **End browser session** and pausing remote access on the Host all end it for good.
 - **The rights are limited.** The session can see the screen, hear the sound if the Host shares it, and use the pointer and keyboard. The Host refuses it the terminal, files, the clipboard and gamepads.
-- **The Host is verified.** The key contains its public key, and the connection fails if the other side cannot prove that it owns it. The connection is encrypted from the browser to the Host. A relay forwards it without being able to read it.
-- **The browser stores no key.** The page makes up an identity for each session and keeps it and the key in memory only. Neither appears in the address, the log or a request to the web server, and the field is emptied at once. Only settings such as the bandwidth limit stay.
+- **The Host is verified.** The session key contains its public key, and the connection fails if the other side cannot prove that it owns it. The connection is encrypted from the browser to the Host. A relay forwards it without being able to read it.
+- **Session keys stay in memory.** The page makes up an identity for each legacy session and keeps it and the session key in memory only. Neither appears in the address, the log or a request to the web server, and the field is emptied at once. Only settings such as the bandwidth limit stay.
 - Whoever has an unused key can control the computer. Send it only over a way that you trust, and withdraw it if it went astray. Whoever can change the files on the web server could take it as well, so use the page only from an address that you trust.
-- Content security policy limits HTTP and WebSocket requests to the page origin and the configured relays. A WebRTC peer can also send UDP directly to the authenticated Host. Only the encrypted iroh session carries the offer, answer, ICE credentials, both peers’ candidates and DTLS fingerprints.
+- Content security policy limits HTTP and WebSocket requests to the page origin, directory and configured relays. A WebRTC peer can also send UDP directly to the authenticated Host. Only the encrypted iroh session carries the offer, answer, ICE credentials, both peers’ candidates and DTLS fingerprints.
 
 ## Limits
 
@@ -45,7 +63,7 @@ Slide to move the pointer and tap to click. Two fingers scroll, a pinch zooms, a
 | Path | Signalling and authorization require a relay. The browser prefers direct WebRTC on the LAN, then tries public IPv4 or native IPv6. If either end lacks support, or UDP is unavailable, the relay carries the desktop. |
 | Keyboard | Physical keys only, in the US arrangement. For Chinese and other input methods, use the one on the Host. Outside full screen the browser keeps shortcuts such as Ctrl+W. In full screen, Chrome and Edge pass them on. |
 | Not included | Clipboard, files, terminal, gamepad, relative mouse movement for games, and virtual displays |
-| Tabs | One at a time. A second tab offers to take over. |
+| Tabs | One tab per temporary identity. Return to the original tab to continue. |
 | Background | A hidden page stops the picture and releases all keys. It continues when it is shown again. |
 | iPhone | Safari has no full screen for pages. The button hides the bar. Add the page to the Home Screen for more room. |
 | Sound | Needs Safari 26, Chrome, Edge or Firefox. Older browsers show the picture without sound. On a slow connection parts of the sound are left out rather than played late. |
@@ -67,7 +85,7 @@ The existing encoders supply H.264 and Opus to native WebRTC tracks. One reliabl
 
 ### Checking the selected path
 
-In session details, **Signalling** stays on encrypted iroh. A WebRTC path label requires a successful selected UDP pair for the inbound video transport, received bytes and a matched canvas presentation. ICE shows browser/Host candidate types. **LAN** means a private Host address or isolated loopback. **Public IPv4** and **Public IPv6** describe the selected Host address. A reported VPN interface or shared/unique-local address gets a separate label. Hidden addresses remain unclassified. Browser stats cannot exclude transparent tunnels or NAT hairpinning. To establish Internet traversal independently, verify distinct networks and the absence of overlays at both ends, confirm the same address family and public peer at the Host, and observe progressing RTP, canvas and DataChannel counts with no corresponding relay media. Keep addresses local to that check. Compare the audio and video bytes with `inbound-rtp` in `RTCPeerConnection.getStats()`. The `transport.selectedCandidatePairId` links to the nominated pair. **Input queued** counts only input events accepted by the browser channel. DataChannel totals also include heartbeats and feedback.
+In session details, **Signalling** stays on encrypted iroh. A **Direct** path label requires a successful selected UDP pair for the inbound video transport, received bytes and a matched canvas presentation. **Address types** shows browser and Host candidate types. **LAN** means a private Host address or isolated loopback. **Public IPv4** and **Public IPv6** describe the selected Host address. A reported VPN interface or shared/unique-local address gets a separate label. Hidden addresses remain unclassified. Browser stats cannot exclude transparent tunnels or NAT hairpinning. To establish Internet traversal independently, verify distinct networks and the absence of overlays at both ends, confirm the same address family and public peer at the Host, and observe progressing RTP, canvas and DataChannel counts with no corresponding relay media. Keep addresses local to that check. Compare the audio and video bytes with `inbound-rtp` in `RTCPeerConnection.getStats()`. The `transport.selectedCandidatePairId` links to the nominated pair. **Input queued** counts only input events accepted by the browser channel. DataChannel totals also include heartbeats and feedback.
 
 At info level, filter Host logs to `deskpane_host::webrtc`. Match the random session ID across progress and closing reports. Each socket has an index, adapter type, inbound STUN Binding request count, on-subnet count and successful UDP reply count. `stun_probes` and `stun_mapped` count public discovery, `remote_candidates` counts accepted signalled candidates and `outbound_checks` counts sent ICE requests. Only read `family`, `remote_public`, `socket`, `rtt_ms` and `selected_replies` when `pair_selected=true`. These fields clear on loss of the pair or ICE connectivity. Discovery, socket, media and input counters remain cumulative across pair changes within the same peer. Requests alone do not prove authentication. ICE state and pair selection, channel readiness, media submitted, sampled outgoing RTP payload bytes, presentation reports and input counts are separate measures. `presentation_reports` counts received feedback messages. The browser can batch updates or confirm the same still picture every 400 ms. Use **Frames shown** in the browser to count canvas presentations matched to RTP timestamps. Pair and byte samples may be absent on very short sessions. Compare `input_received` (parsed events) with `input_applied` (successful desktop input calls). Only collect aggregate fields. Never save raw descriptions, candidate addresses, keys, input or media.
 
@@ -89,6 +107,8 @@ This writes `dist/DeskPane-Web`, a ZIP and its SHA-256. The build includes the d
 scripts/package-web.sh --relay https://relay.example.org
 ```
 
+To use a self-hosted directory, add `--directory https://directory.example.org`. Supply one HTTPS origin without a path. This changes both the lookup address and the content security policy. Local tests may also use HTTP on loopback. The client reads up to 4,096 bytes per response and caps the lookup backoff at one hour.
+
 The same sources and tools give the same bytes. `SHA256SUMS` in the folder lists every file.
 
 ## Test
@@ -98,7 +118,7 @@ cd client-web && cargo test                     # key, frame order, input queue
 cd tests && npm ci && npm run unit              # page logic
 ```
 
-The browser tests need FFmpeg, Chrome and the browsers of Playwright. They run the real Host session code with a simulated desktop, a temporary identity and a relay on `127.0.0.1`. Nothing is captured or injected.
+The browser tests need FFmpeg, Chrome and the browsers of Playwright. They run the real Host session code with a simulated desktop, a temporary identity and a relay on `127.0.0.1`. Nothing is captured or injected. For short number tests the local server replaces the directory origin with its own and serves a record signed by the test Host. The browser fixture maps its verified relay to a loopback socket. The Host can discard a finish or a result and a paired test peer can take over the desktop. These fixtures are only enabled in the test build.
 
 ```bash
 scripts/package-web.sh --name DeskPane-Web-Loopback --relay http://127.0.0.1:3340
@@ -118,5 +138,7 @@ WEB_BROWSER=webkit npm run browser              # chrome, webkit or firefox
 | `client-web/web` | The page: decoding with WebCodecs, sound, input and interface. Plain JavaScript modules without dependencies. |
 | `client-web/bindgen` | Generates the JavaScript part of the WebAssembly module, with the version fixed in `Cargo.lock` |
 | `client-web/test-host` | The Host for the browser tests |
+
+`web/js/link.js` clears fragments synchronously. `web/js/join.js` coordinates the form, `directory.js` handles lookups and `visits.js` owns per-tab storage and locks. `wasm/src/visit.rs` verifies signed routes and uses `deskpane-code` for the exchange.
 
 `web/js/transport.js` owns the iroh link. `web/js/rtc.js` owns the optional WebRTC peer. `web/js/desktop.js` selects one path per event and manages fallback.

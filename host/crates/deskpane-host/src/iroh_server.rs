@@ -279,6 +279,12 @@ impl IrohServer {
                     let Ok(Ok((mut send, recv))) =
                         timeout(Duration::from_secs(10), conn.accept_bi()).await
                     else {
+                        // End visit from a disconnected tab. QUIC already
+                        // authenticated the guest. Opening a desktop just to
+                        // end it could interrupt another session.
+                        if deskpane_iroh::ended_session(&conn) {
+                            runtime.end_session(Some(&deskpane_iroh::device_id(conn.remote_id()))).await;
+                        }
                         return;
                     };
                     let _ = send.set_priority(deskpane_iroh::CONTROL_STREAM_PRIORITY);
