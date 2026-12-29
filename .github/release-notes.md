@@ -38,8 +38,13 @@ This works with supported Windows and Linux app installations and the installed 
 ## Other changes
 
 - **Windows Hosts** capture the desktop separately from video encoding and send pointer updates with desktop frames. If Windows reserves the usual UDP port, the Host tries another port for QUIC.
-- **Linux desktop sharing** remains experimental. The Host tries VA-API hardware encoding, then the system OpenH264 library. With a compatible client, either can reduce video resolution when bandwidth or encoder capacity runs low. The FFmpeg fallback remains limited to 1280 × 800. See [Linux Host requirements](https://github.com/spacedragon/DeskPane/blob/main/docs/linux-host.md).
+- **Linux desktop sharing** remains experimental. The Host tries VA-API hardware encoding, then the system OpenH264 software encoder. The FFmpeg fallback remains limited to 1280 × 800. See [Linux Host requirements](https://github.com/spacedragon/DeskPane/blob/main/docs/linux-host.md).
 - **File transfers** can now use a Downloads folder that links to another drive on the Host. DeskPane still refuses links inside that folder.
+
+## Known limitations
+
+- **Steam Deck as a Linux Host.** We haven't finished testing connections from Mac and Windows clients to the Steam Deck's actual desktop. For both clients, we still need to verify that video follows the selected monitor's resolution, that hardware encoding works and that the Host falls back to software encoding when needed.
+- **Linux video quality.** With VA-API or OpenH264, the Host can lower the video bitrate for both Mac and Windows clients. If bandwidth remains extremely low or the encoder cannot keep up, the Host can also temporarily reduce video resolution when streaming to a Mac. The Windows client does not yet support this automatic resolution change. The Host's display resolution stays the same.
 
 ## Installation
 
