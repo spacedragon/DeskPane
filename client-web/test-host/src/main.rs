@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod media;
+mod visits;
 
 fn now_us() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64
@@ -304,11 +305,13 @@ async fn run() {
     let relay = relay(port).await;
     let url = format!("http://{}/", relay.http_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("iroh.json"), json!({ "relay_url": url }).to_string()).unwrap();
+    std::fs::write(dir.path().join("iroh.json"), json!({ "relay_url": url, "directory_url": "off" }).to_string()).unwrap();
     let store = HostStore::new(dir.path()).unwrap();
     let mut state = store.load_state().unwrap();
     state.host_name = "Test Host".into();
     state.control_enabled = true;
+    let mut peer = visits::Peer::new();
+    if std::env::var_os("WEB_TEST_PEER").is_some() { state.paired_clients.push(peer.pairing()); }
     store.save_state(&state).unwrap();
     let desktop = Arc::new(MockDesktopBackend::with_displays(vec![
         display("DISPLAY1", 0, size),
@@ -381,6 +384,7 @@ async fn run() {
             "sent" => json!(*stage.sent.lock().unwrap()),
             "keys" => json!(stage.keys_asked.load(SeqCst)),
             "starts" => json!(*stage.starts.lock().unwrap()),
+            "fixture" | "record" | "code" | "take" | "release" => peer.command(command, argument, &runtime, &server, dir.path()).await,
             "quit" => break,
             _ => json!({ "error": "unknown command" }),
         };

@@ -147,8 +147,10 @@ pub(super) fn is_same_host(record: &PairedHostRecord, connected: &ConnectedTrans
     let peer = &connected.peer_fingerprint;
     !record.cert_fingerprint.is_empty()
         && if iroh {
-            let id = record.host_id.strip_prefix(crate::model::store::VISIT)
-                .or(record.host_id.strip_prefix(deskpane_iroh::PREFIX));
+            let id = match record.host_id.strip_prefix(crate::model::store::VISIT) {
+                Some(visit) => visit.split_once('-').map(|(id, _)| id),
+                None => record.host_id.strip_prefix(deskpane_iroh::PREFIX),
+            };
             id == Some(peer) && record.cert_fingerprint == *peer
         } else {
             !record.host_id.starts_with(deskpane_iroh::PREFIX) && !crate::model::store::is_visit(&record.host_id)

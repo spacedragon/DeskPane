@@ -70,7 +70,10 @@ export class Desktop {
       gap: (epoch) => this.#streaming && this.#picture.lost(epoch, 'frame_lost'),
       // Packets of a stream that was stopped can still be on their way.
       audio: (stream, seq, data) => stream === this.#audioStream && this.#sound?.accept(seq, data),
-      closed: () => this.#end(true),
+      closed: (taken) => {
+        if (taken) this.#error = { code: 'session_busy', message: 'taken_over' };
+        this.#end(true);
+      },
     });
     this.#timer = setInterval(() => this.tick(), 100);
     this.#announce(false);

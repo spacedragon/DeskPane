@@ -42,19 +42,18 @@ const REDEEM_LIMIT: Duration = Duration::from_secs(20);
 /// Frames read at the same time. A relay path can hold many at 60 fps.
 const READS: usize = 32;
 
-/// One temporary session. Its key pair and token exist only in the memory of
-/// this page and are never handed to JavaScript.
+/// Session keys remain memory-only. Code visits can restore a tab identity.
 #[wasm_bindgen]
 pub struct Client {
-    identity: SecretKey,
-    key: Key,
-    token: RefCell<Option<String>>,
-    name: String,
+    pub(crate) identity: SecretKey,
+    pub(crate) key: Key,
+    pub(crate) token: RefCell<Option<String>>,
+    pub(crate) name: String,
     /// Closing this ends a dial that is still running.
-    endpoint: RefCell<Slot<Endpoint>>,
+    pub(crate) endpoint: RefCell<Slot<Endpoint>>,
 }
 
-fn release(endpoint: Endpoint) {
+pub(crate) fn release(endpoint: Endpoint) {
     spawn_local(async move { endpoint.close().await });
 }
 
@@ -87,9 +86,29 @@ impl Client {
     /// Opens a desktop session, or opens it again after the connection was
     /// lost. A Linux Host may first ask someone sitting in front of it, which
     /// `abort` can end. Opening again ends an attempt that is still running.
-    pub async fn open(&self, sound: bool) -> Result<Session, JsValue> {
+    pub async fn open(&self, sound: bool, automatic: bool) -> Result<Session, JsValue> {
         self.abort();
         let attempt = self.endpoint.borrow().newest();
+        let endpoint = self.bind().await?;
+        let held = self.endpoint.borrow_mut().hold(attempt, endpoint.clone());
+        if let Err(endpoint) = held {
+            release(endpoint);
+            return Err(refused("connection_lost"));
+        }
+        let session = self.greet(&endpoint, sound, automatic).await;
+        // Whoever began a newer attempt has already released this endpoint.
+        let Some(endpoint) = self.endpoint.borrow_mut().finish(attempt) else {
+            return Err(refused("connection_lost"));
+        };
+        if session.is_err() {
+            release(endpoint);
+        }
+        session
+    }
+}
+
+impl Client {
+    pub(crate) async fn bind(&self) -> Result<Endpoint, JsValue> {
         let transport = QuicTransportConfig::builder()
             .datagram_receive_buffer_size(Some(64 * 1024))
             .datagram_send_buffer_size(64 * 1024)
@@ -101,22 +120,10 @@ impl Client {
             .bind()
             .await
             .map_err(|_| refused("network_unavailable"))?;
-        let held = self.endpoint.borrow_mut().hold(attempt, endpoint.clone());
-        if let Err(endpoint) = held {
-            release(endpoint);
-            return Err(refused("connection_lost"));
-        }
-        let session = self.greet(&endpoint, sound).await;
-        // Whoever began a newer attempt has already released this endpoint.
-        let held = self.endpoint.borrow_mut().finish(attempt);
-        let Some(endpoint) = held else { return Err(refused("connection_lost")) };
-        if session.is_err() {
-            release(endpoint);
-        }
-        session
+        Ok(endpoint)
     }
 
-    async fn greet(&self, endpoint: &Endpoint, sound: bool) -> Result<Session, JsValue> {
+    async fn greet(&self, endpoint: &Endpoint, sound: bool, automatic: bool) -> Result<Session, JsValue> {
         if timeout(RELAY_LIMIT, endpoint.online()).await.is_err() {
             return Err(refused("relay_unreachable"));
         }
@@ -136,7 +143,17 @@ impl Client {
         let greeting = async {
             let (mut send, mut recv) = conn.open_bi().await.ok()?;
             let _ = send.set_priority(CONTROL_PRIORITY);
-            write_message(&mut send, &hello).await.ok()?;
+            if self.key.secret.is_some() {
+                write_message(&mut send, &hello).await.ok()?;
+            } else {
+                // The optional extensions are outside the legacy Hello type.
+                let mut wire = serde_json::to_value(hello).ok()?;
+                wire["payload"]["capabilities"]["guest_takeover"] = true.into();
+                wire["payload"]["automatic"] = automatic.into();
+                let data = serde_json::to_vec(&wire).ok()?;
+                send.write_all(&(data.len() as u32).to_be_bytes()).await.ok()?;
+                send.write_all(&data).await.ok()?;
+            }
             loop {
                 match read_message(&mut recv).await.ok()??.body {
                     // Sent while the Host waits for consent. It takes any
@@ -159,7 +176,7 @@ impl Client {
 
     /// QUIC checks that the Host owns the public key in the session key, so a
     /// relay can neither read nor redirect the connection.
-    async fn dial(&self, endpoint: &Endpoint) -> Result<Connection, JsValue> {
+    pub(crate) async fn dial(&self, endpoint: &Endpoint) -> Result<Connection, JsValue> {
         match timeout(HOST_LIMIT, endpoint.connect(self.key.host.clone(), ALPN)).await {
             Ok(Ok(conn)) if conn.remote_id() == self.key.host.id => Ok(conn),
             _ => Err(refused("host_unreachable")),
@@ -173,7 +190,7 @@ impl Client {
         let request = WireMessage::v1(MessageBody::PairRequest(PairRequest {
             client_id: self.device_id(),
             client_name: self.name.clone(),
-            pairing_code: self.key.secret.redeem_code(),
+            pairing_code: self.key.secret.as_ref().ok_or_else(|| refused("storage"))?.redeem_code(),
         }));
         let reply = timeout(REDEEM_LIMIT, async {
             let (mut send, mut recv) = conn.open_bi().await.ok()?;
@@ -286,8 +303,11 @@ impl Session {
                 }
             }
             shared.stop();
+            let taken = matches!(shared.conn.close_reason(),
+                Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+                    if close.reason.as_ref() == b"taken_over");
             shared.conn.close(0u32.into(), b"session ended");
-            let _ = closed.call0(&JsValue::NULL);
+            let _ = closed.call1(&JsValue::NULL, &taken.into());
         });
     }
 

@@ -26,13 +26,21 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) async fn start(name: &str) -> Self {
-        let mut host = Self::without_quic(name).await;
+        Self::start_with(name, |_| {}).await
+    }
+
+    pub(crate) async fn start_with(name: &str, set: impl FnOnce(&mut HostRuntime)) -> Self {
+        let mut host = Self::prepare(name, set).await;
         let quic = IrohServer::start_with_options(host.rt.clone(), 0, true).await;
         host.quic = Some(quic.unwrap().unwrap());
         host
     }
 
     async fn without_quic(name: &str) -> Self {
+        Self::prepare(name, |_| {}).await
+    }
+
+    async fn prepare(name: &str, set: impl FnOnce(&mut HostRuntime)) -> Self {
         assert!(deskpane_iroh::loopback_only());
         let dir = tempfile::tempdir().unwrap();
         let store = HostStore::new(dir.path()).unwrap();
@@ -46,10 +54,37 @@ impl Host {
         rt.audio_stream_provider = None;
         rt.scene_source = None;
         rt.gamepad_source = None;
+        // Never the real folder for downloads.
+        let files = dir.path().canonicalize().unwrap().join("files");
+        std::fs::create_dir(&files).unwrap();
+        rt.file_transfer_root = Some(files);
+        set(&mut rt);
         let rt = Arc::new(rt);
         let tls = deskpane_host::server::start_tls_server("127.0.0.1:0", &identity, rt.clone());
         let tls = tls.await.unwrap();
         Self { rt, tls, _dir: dir, quic: None }
+    }
+
+    /// Restarts QUIC with this relay, as after a change of the setting.
+    pub(crate) async fn use_relay(&mut self, relay: &RelayUrl) {
+        if let Some(quic) = self.quic.take() {
+            quic.shutdown().await;
+        }
+        let config = serde_json::json!({ "relay_url": relay.to_string(), "directory_url": "off" });
+        std::fs::write(self._dir.path().join("iroh.json"), config.to_string()).unwrap();
+        let quic = IrohServer::start_with_options(self.rt.clone(), 0, false).await;
+        self.quic = Some(quic.unwrap().unwrap());
+        timeout(Duration::from_secs(10), async {
+            while self.quic.as_ref().unwrap().status().relay_url.is_none() {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the relay");
+    }
+
+    pub(crate) fn key(&self) -> SecretKey {
+        load_secret(&self._dir.path().join("host_iroh.key")).unwrap()
     }
 
     pub(crate) fn way(&self) -> Way {
@@ -60,12 +95,23 @@ impl Host {
         self.rt.create_code(purpose, false).await.unwrap().to_string()
     }
 
+    pub(crate) fn quic(&self) -> SocketAddr {
+        self.quic.as_ref().unwrap().bound_sockets()[0]
+    }
+
+    /// This Host, reached through another local address.
+    pub(crate) fn behind(&self, addr: SocketAddr) -> String {
+        let id = self.quic.as_ref().unwrap().status().endpoint_id.parse().unwrap();
+        let addr = EndpointAddr::new(id).with_ip_addr(addr);
+        format!("{PREFIX}{}", EndpointTicket::new(addr))
+    }
+
     async fn paired(&self) -> Vec<(String, String)> {
         let state = self.rt.state.lock().await;
         state.paired_clients.iter().map(|c| (c.client_id.clone(), c.auth_token.clone())).collect()
     }
 
-    async fn free(&self) {
+    pub(crate) async fn free(&self) {
         timeout(Duration::from_secs(5), async {
             while self.rt.active_session_client_id.lock().await.is_some() {
                 sleep(Duration::from_millis(10)).await;
@@ -127,6 +173,18 @@ impl App {
     fn key(&self) -> Vec<u8> {
         std::fs::read(self.dir.path().join("client_iroh.key")).unwrap()
     }
+}
+
+/// Another app that enters a code.
+pub(crate) async fn enter(way: Way, code: &str) -> Result<Granted, Failure> {
+    App::new().enter(way, code).await
+}
+
+/// Another app that is paired with a long-term code, and its files.
+pub(crate) async fn pair(way: Way, code: &str) -> (PairedHostRecord, Desk, tempfile::TempDir) {
+    let app = App::new();
+    let granted = app.enter(way, code).await.unwrap();
+    (granted.record, Desk::new(app.codes.device.clone()), app.dir)
 }
 
 pub(crate) struct Desk {
@@ -200,6 +258,8 @@ enum Reply {
     RefuseEarly(Reason),
     Refuse(Reason),
     Silence,
+    /// The first result is lost, and a repeated attempt is refused.
+    LoseThenRefuse(Reason),
 }
 
 impl Peer {
@@ -212,9 +272,11 @@ impl Peer {
         let endpoint = deskpane_iroh::confine(builder, mode, 0).unwrap().bind().await.unwrap();
         let finished = Arc::new(AtomicUsize::new(0));
         let (host, count, reply) = (endpoint.clone(), finished.clone(), Arc::new(reply));
+        let kept = Arc::new(parking_lot::Mutex::new(None));
         tokio::spawn(async move {
             while let Some(incoming) = host.accept().await {
                 let (host, count, reply) = (host.clone(), count.clone(), reply.clone());
+                let kept = kept.clone();
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else { return };
                     let Ok((mut send, mut recv)) = connection.accept_bi().await else { return };
@@ -229,11 +291,16 @@ impl Peer {
                     }
                     let asked = Asked::parse(bound, start).unwrap();
                     let code = Code::parse(code).unwrap();
-                    let Ok((proof, answer)) = asked.answer(Some((&code, purpose))) else { return };
+                    let retry = asked.retry_key().is_some();
+                    let answer = match retry {
+                        true => asked.answer_retry(kept.lock().as_ref()).ok(),
+                        false => asked.answer(Some((&code, purpose))).ok(),
+                    };
+                    let Some((proof, answer)) = answer else { return };
                     write(&mut send, &answer).await.unwrap();
                     let Some(finish) = read(&mut recv).await else { return };
                     count.fetch_add(1, Ordering::SeqCst);
-                    proof.verify(finish).unwrap();
+                    let admission = proof.verify(finish).unwrap();
                     let message = match &*reply {
                         Reply::Accept => Message::CodeResult {
                             host_id: "peer".into(),
@@ -242,6 +309,14 @@ impl Peer {
                         },
                         Reply::Refuse(reason) => Message::CodeError { reason: copy(reason) },
                         Reply::RefuseEarly(_) => unreachable!(),
+                        Reply::LoseThenRefuse(reason) if retry => {
+                            Message::CodeError { reason: copy(reason) }
+                        }
+                        Reply::LoseThenRefuse(_) => {
+                            *kept.lock() = Some(admission.keep(code));
+                            connection.close(0u32.into(), b"");
+                            return;
+                        }
                         Reply::Silence => {
                             connection.close(0u32.into(), b"");
                             return;
@@ -448,6 +523,39 @@ async fn a_refusal_after_the_proof_deletes_the_entry_and_a_lost_answer_keeps_it(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_follows_a_lost_result_is_final() {
+    for purpose in [Purpose::Temporary, Purpose::LongTerm] {
+        for reason in [Reason::Refused, Reason::CodeUsed, Reason::RetryUnknown] {
+            let app = App::new();
+            let mut elsewhere = App::new();
+            elsewhere.restart(Some(Cut::BeforeResult));
+            let silent = Peer::start(ALPN, None, "K7Q-2MX", Purpose::LongTerm, Reply::Silence).await;
+            assert!(elsewhere.enter(silent.nearby(), "K7Q2MX").await.is_err());
+            let other = elsewhere.codes.pending.list().remove(0);
+            app.codes.pending.add(other.clone()).unwrap();
+
+            let reply = Reply::LoseThenRefuse(copy(&reason));
+            let host = Peer::start(ALPN, None, "K7Q-2MX", purpose, reply).await;
+            let refused = app.enter(host.nearby(), "K7Q2MX").await;
+            match reason {
+                Reason::Refused => assert!(matches!(refused, Err(Failure::NotCompleted)), "{refused:?}"),
+                Reason::CodeUsed => assert!(matches!(refused, Err(Failure::CodeUsed)), "{refused:?}"),
+                _ => assert!(matches!(refused, Err(Failure::RetryUnknown)), "{refused:?}"),
+            }
+            assert_eq!(host.finished(), 2, "asked more than once");
+            assert_eq!(app.codes.pending.list(), [other]);
+        }
+    }
+    // Busy only means that the Host cannot tell yet.
+    let app = App::new();
+    let reply = Reply::LoseThenRefuse(Reason::Busy);
+    let host = Peer::start(ALPN, None, "K7Q-2MX", Purpose::LongTerm, reply).await;
+    let busy = app.enter(host.nearby(), "K7Q2MX").await;
+    assert!(matches!(busy, Err(Failure::Unfinished(_))), "{busy:?}");
+    assert_eq!((host.finished(), app.codes.pending.list().len()), (1 + REPEAT.len(), 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_host_in_the_lan_is_reached_only_over_ipv4() {
     let app = App::new();
     let host = Peer::start(ALPN, None, "K7Q-2MX", Purpose::Temporary, Reply::Accept).await;
@@ -631,20 +739,26 @@ async fn an_address_without_quic_or_without_a_host_is_told_apart() {
 }
 
 /// A Host that answers every Hello for its desktop in the same way: with this
-/// message, or by giving the desktop to a paired device in the middle.
-async fn desktop(answer: Option<&'static str>) -> (Endpoint, PairedHostRecord) {
-    use deskpane_protocol::framing::{read_message, write_message};
+/// message, or by giving the desktop to a paired device in the middle. It also
+/// tells what the Hello said.
+async fn desktop(
+    answer: Option<&'static str>,
+) -> (Endpoint, PairedHostRecord, async_channel::Receiver<serde_json::Value>) {
+    use deskpane_protocol::framing::write_message;
     use deskpane_protocol::{ErrorCode, ErrorMessage, MessageBody, WireMessage};
     let builder = Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::generate())
         .alpns(vec![deskpane_iroh::ALPN_V2.to_vec()]);
     let endpoint = deskpane_iroh::confine(builder, RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     let host = endpoint.clone();
+    let (said, hellos) = async_channel::unbounded();
     tokio::spawn(async move {
         while let Some(incoming) = host.accept().await {
             let connection = incoming.await.unwrap();
             let (mut send, mut recv) = connection.accept_bi().await.unwrap();
-            read_message(&mut recv).await.unwrap();
+            let mut hello = vec![0; recv.read_u32().await.unwrap() as usize];
+            recv.read_exact(&mut hello).await.unwrap();
+            let _ = said.try_send(serde_json::from_slice(&hello).unwrap());
             let Some(message) = answer else {
                 connection.close(0u32.into(), b"taken_over");
                 continue;
@@ -661,7 +775,7 @@ async fn desktop(answer: Option<&'static str>) -> (Endpoint, PairedHostRecord) {
     let id = endpoint.id();
     let addr = EndpointAddr::new(id).with_ip_addr(endpoint.bound_sockets()[0]);
     let record = PairedHostRecord {
-        host_id: format!("{VISIT}{id}"),
+        host_id: format!("{VISIT}{id}-00"),
         host_name: "Office".into(),
         address: format!("{PREFIX}{}", EndpointTicket::new(addr)),
         port: 0,
@@ -670,7 +784,7 @@ async fn desktop(answer: Option<&'static str>) -> (Endpoint, PairedHostRecord) {
         clipboard_enabled: false,
         selected_display_id: None,
     };
-    (endpoint, record)
+    (endpoint, record, hellos)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -682,15 +796,39 @@ async fn a_visit_ends_only_when_the_host_no_longer_knows_it() {
         (Some("deskpane:system_sharing_required"), Refusal::NotShared(refused)),
         (Some("something new"), Refusal::NotShared("something new".into())),
     ] {
-        let (_host, record) = desktop(answer).await;
+        let (_host, record, _) = desktop(answer).await;
         let desk = Desk::new(IrohTransport::visit(SecretKey::generate()));
         assert_eq!(desk.open(&record, Opening::default()).await, Seen::Refused(why));
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_a_click_asks_the_host_for_a_takeover() {
+    let (_host, record, hellos) = desktop(None).await;
+    let desk = Desk::new(IrohTransport::visit(SecretKey::generate()));
+    let take = Opening { take_over: true, ..Default::default() };
+    let automatic_take = Opening { take_over: true, ..automatic() };
+    let yes = Some(serde_json::Value::Bool(true));
+    for (opening, by_itself, takes) in [
+        (Opening::default(), None, None),
+        (automatic(), yes.clone(), None),
+        (automatic_take, yes.clone(), None),
+        (take, None, yes.clone()),
+    ] {
+        assert_eq!(desk.open(&record, opening).await, Seen::Refused(Refusal::TakenOver));
+        let hello = hellos.try_recv().unwrap();
+        assert_eq!(hello["type"], "hello");
+        let payload = &hello["payload"];
+        assert_eq!(payload.get("automatic").cloned(), by_itself, "{payload}");
+        assert_eq!(payload.get("take_over").cloned(), takes, "{payload}");
+        assert_eq!(payload["capabilities"].get("guest_takeover").cloned(), yes);
+        assert!(hellos.try_recv().is_err(), "one Hello for each opening");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_ended_session_keeps_its_endpoint_only_until_it_is_released() {
-    let (_host, record) = desktop(None).await;
+    let (_host, record, _) = desktop(None).await;
     let visit: Arc<dyn HostTransport> = Arc::new(IrohTransport::visit(SecretKey::generate()));
     let held = Arc::downgrade(&visit);
     let desk = Desk::new(IrohTransport::visit(SecretKey::generate()));
@@ -748,6 +886,97 @@ async fn a_number_leads_through_the_directory_and_its_relay() {
     assert!(matches!(offline, Err(Failure::DirectoryUnavailable)));
 }
 
+/// Signs a record as the Host does and sends it to the Worker.
+async fn report(port: u16, key: &SecretKey, operation: u8, relay: &str) -> serde_json::Value {
+    let body = format!(r#"{{"record":"{}"}}"#, record(key, operation, relay));
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let head = format!(
+        "PUT /v1/host HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all((head + &body).as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let json = &answer[answer.find('{').unwrap()..=answer.rfind('}').unwrap()];
+    serde_json::from_str(json).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires deploy/directory in local Miniflare, see its client-loopback.mjs"]
+async fn a_local_directory_leads_to_hosts_by_number_and_by_key() {
+    let port: u16 = std::env::var("DESKPANE_DIRECTORY_TEST_PORT").unwrap().parse().unwrap();
+    let directory = || Arc::new(Directory::new(&format!("http://127.0.0.1:{port}")));
+    let (_relay, url) = relay().await;
+    let named = url.to_string().replacen("http:", "https:", 1);
+    let host = Peer::start(ALPN, Some(url.clone()), "K7Q2MX", Purpose::LongTerm, Reply::Accept).await;
+    host.endpoint.online().await;
+    let number = |answer: serde_json::Value| Number::parse(answer["number"].as_str().unwrap()).unwrap();
+    let first = number(report(port, &host.key, 1, &named).await);
+    let mut app = App::new();
+    app.codes.directory = directory();
+    let wrong = app.enter(Way::Number(first), "K7Q2MY").await;
+    assert!(matches!(wrong, Err(Failure::WrongCode)), "{wrong:?}");
+    let granted = app.enter(Way::Number(first), "K7Q-2MX").await.unwrap();
+    assert_eq!(granted.record.cert_fingerprint, host.endpoint.id().to_string());
+
+    // The Host changes its number. The old one leads nowhere.
+    let second = number(report(port, &host.key, 2, &named).await);
+    assert_ne!(first.digits(), second.digits());
+    app.codes.directory = directory();
+    let gone = app.enter(Way::Number(first), "K7Q2MX").await;
+    assert!(matches!(gone, Err(Failure::NumberUnknown)), "{gone:?}");
+    app.enter(Way::Number(second), "K7Q2MX").await.unwrap();
+
+    // A paired Host whose saved address no longer works.
+    let (paired, key, answer) = sessions(url.clone()).await;
+    paired.online().await;
+    report(port, &key, 1, &named).await;
+    let known = directory();
+    let learned = known.learned();
+    let saved = moved(paired.id());
+    let open = async || {
+        let device = app.codes.device.clone().with_directory(known.clone());
+        session("desktop", &saved, device).await
+    };
+    // The Host is found there, but its relay is saved only with a session.
+    assert!(!open().await);
+    assert_eq!(known.route(paired.id()), Some(url.clone()));
+    *answer.lock() = Session::Accept;
+    assert!(learned.is_empty() && open().await);
+    let route = timeout(Duration::from_secs(10), learned.recv()).await;
+    assert_eq!(route.unwrap().unwrap(), (paired.id(), url.clone()));
+    assert!(open().await);
+    sleep(Duration::from_millis(100)).await;
+    assert!(learned.is_empty(), "saved once");
+
+    // Without a report nobody finds it, by number or by key.
+    let id = host.endpoint.id();
+    let found = directory().key(id).await;
+    assert!(matches!(&found, Lookup::Found(addr) if addr.id == id), "{found:?}");
+    report(port, &host.key, 3, "").await;
+    app.codes.directory = directory();
+    let gone = app.enter(Way::Number(second), "K7Q2MX").await;
+    assert!(matches!(gone, Err(Failure::NumberUnknown)), "{gone:?}");
+    assert_eq!(directory().key(id).await, Lookup::NotFound);
+
+    // Its own limit names the rest of the minute. The Worker's clock stands
+    // still, and without the header the pause would be 60 seconds.
+    let pause: u64 = std::env::var("DESKPANE_DIRECTORY_TEST_PAUSE").unwrap().parse().unwrap();
+    for asked in 0.. {
+        assert!(asked < 40, "the directory limits lookups");
+        match directory().number(&second).await {
+            Lookup::NotFound => {}
+            Lookup::Limited(wait) => {
+                assert_eq!(wait, Duration::from_secs(pause));
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_click_takes_over_from_a_visitor() {
     let (host, visitor, owner) = (Host::start("Office").await, App::new(), App::new());
@@ -774,6 +1003,167 @@ async fn only_a_click_takes_over_from_a_visitor() {
     host.free().await;
     assert_eq!(guest.open(&visit.record, automatic()).await, Seen::Refused(Refusal::TakenOver));
     assert_eq!(guest.open(&visit.record, Opening::default()).await, connected);
+}
+
+/// A visitor who has the desktop of this Host.
+async fn visiting(host: &Host) -> Desk {
+    let guest = enter(host.way(), &host.code(Purpose::Temporary).await).await.unwrap();
+    let visitor = Desk::new(guest.visit.unwrap());
+    let seen = visitor.open(&guest.record, Opening::default()).await;
+    assert_eq!(seen, Seen::Connected("Office".into()));
+    visitor
+}
+
+/// Takes the desktop from this visitor.
+async fn take_over(app: &App, paired: &PairedHostRecord, visitor: &Desk) -> Desk {
+    let desk = Desk::new(app.codes.device.clone());
+    let take = Opening { take_over: true, ..Default::default() };
+    assert_eq!(desk.open(paired, take).await, Seen::Connected("Office".into()));
+    assert_eq!(visitor.next().await, Seen::Refused(Refusal::TakenOver));
+    desk
+}
+
+/// Terminals and file transfers have their own connections.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(windows, ignore = "requires an ordinary user at the console, or the Host offers no terminal")]
+async fn a_takeover_disturbs_no_terminal() {
+    use crate::transport::terminal::{TerminalClientEvent as Term, TerminalConnection};
+
+    let (host, app) = (Host::start("Office").await, App::new());
+    let code = host.code(Purpose::LongTerm).await;
+    let paired = app.enter(host.way(), &code).await.unwrap().record;
+    let transport: Arc<dyn HostTransport> = Arc::new(app.codes.device.clone());
+    let (terminal, output) =
+        TerminalConnection::new(paired.clone(), "legacy".into(), "Client".into(), transport);
+    terminal.connect((80, 24), None);
+    timeout(Duration::from_secs(20), async {
+        loop {
+            match output.recv().await.unwrap().event {
+                Term::Ready(_) => break,
+                Term::Disconnected { reason, .. } => panic!("{reason}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a terminal");
+    let echo = async |word: &str| {
+        // The shell puts the word together, so the typed line does not match.
+        let (a, b) = word.split_at(3);
+        let line = if cfg!(windows) {
+            format!("cmd /c \"echo {a}^{b}\"\r")
+        } else {
+            format!("echo {a}''{b}\r")
+        };
+        terminal.send_input(line.as_bytes()).unwrap();
+        let mut text = String::new();
+        timeout(Duration::from_secs(20), async {
+            while !text.contains(word) {
+                match output.recv().await.unwrap().event {
+                    Term::Output { bytes, .. } => text += &String::from_utf8_lossy(&bytes),
+                    Term::Disconnected { reason, .. } => panic!("{reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {word} in {text}"));
+    };
+    echo("before").await;
+    let visitor = visiting(&host).await;
+    let _desk = take_over(&app, &paired, &visitor).await;
+    // The same shell on the same connection.
+    echo("after_it").await;
+    terminal.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_disturbs_no_transfer() {
+    use crate::transport::file_transfer::{
+        FileTransferClientEvent as File, FileTransferCommand, FileTransferConnection,
+    };
+    use deskpane_protocol::{ConflictDecision, ConflictPolicy};
+
+    let (host, app) = (Host::start("Office").await, App::new());
+    let received = host.rt.file_transfer_root.clone().unwrap();
+    let code = host.code(Purpose::LongTerm).await;
+    let paired = app.enter(host.way(), &code).await.unwrap().record;
+    let transport: Arc<dyn HostTransport> = Arc::new(app.codes.device.clone());
+    let (files, events) = FileTransferConnection::new(
+        paired.clone(),
+        "legacy".into(),
+        "Client".into(),
+        transport,
+        Default::default(),
+    );
+    files.connect(None);
+    let next = async || {
+        let event = timeout(Duration::from_secs(60), events.recv()).await.unwrap().unwrap().event;
+        if let File::Disconnected { reason, .. } = &event {
+            panic!("{reason}");
+        }
+        event
+    };
+    let folder = loop {
+        match next().await {
+            File::Ready(_) => {
+                files.send(FileTransferCommand::ListDir { request_id: "list".into(), path: None });
+            }
+            File::DirListing(list) => break list.path,
+            _ => {}
+        }
+    };
+    let local = tempfile::tempdir().unwrap();
+    let data = |seed: u32| (0..4 * 1024 * 1024u32).map(|i| (i / 7 + seed) as u8).collect::<Vec<_>>();
+    let (first, second) = (data(0), data(5));
+    std::fs::write(local.path().join("a.bin"), &first).unwrap();
+    std::fs::write(local.path().join("b.bin"), &second).unwrap();
+    std::fs::write(received.join("b.bin"), "older").unwrap();
+
+    let visitor = visiting(&host).await;
+    files.send(FileTransferCommand::Upload {
+        transfer_id: "upload".into(),
+        local_sources: vec![local.path().join("a.bin"), local.path().join("b.bin")],
+        remote_dest_dir: folder,
+        conflict_policy: ConflictPolicy::Ask,
+        resume_token: None,
+    });
+    // The question about the second file holds the transfer in the middle.
+    let entry_id = loop {
+        match next().await {
+            File::ConflictRequired { entry_id, .. } => break entry_id,
+            File::TransferCompleted { error_message, .. } => panic!("{error_message:?}"),
+            _ => {}
+        }
+    };
+    let content = |name: &str| std::fs::read(received.join(name)).unwrap_or_default();
+    timeout(Duration::from_secs(60), async {
+        while content("a.bin") != first {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first file");
+
+    let _desk = take_over(&app, &paired, &visitor).await;
+    while let Ok(event) = events.try_recv() {
+        let over = matches!(event.event, File::TransferCompleted { .. } | File::Disconnected { .. });
+        assert!(!over, "{event:?}");
+    }
+    assert_eq!(content("b.bin"), b"older");
+    files.send(FileTransferCommand::ResolveConflict {
+        transfer_id: "upload".into(),
+        entry_id,
+        decision: ConflictDecision::Overwrite,
+        apply_to_all: false,
+    });
+    loop {
+        if let File::TransferCompleted { success, error_message, transferred_files, .. } = next().await {
+            assert!(success && transferred_files == 2, "{transferred_files} {error_message:?}");
+            break;
+        }
+    }
+    assert!(content("a.bin") == first && content("b.bin") == second);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -899,6 +1289,21 @@ async fn sessions(relay: RelayUrl) -> (Endpoint, SecretKey, Arc<parking_lot::Mut
     (endpoint, key, answer)
 }
 
+/// The pairing of a Host whose saved address no longer works.
+fn moved(id: deskpane_iroh::EndpointId) -> PairedHostRecord {
+    let gone = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 1).into());
+    PairedHostRecord {
+        host_id: device_id(id),
+        host_name: "Office".into(),
+        address: format!("{PREFIX}{}", EndpointTicket::new(gone)),
+        port: 0,
+        cert_fingerprint: id.to_string(),
+        auth_token: "token".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+    }
+}
+
 /// Opens a desktop, a terminal or the files, and tells whether it worked.
 async fn session(kind: &str, record: &PairedHostRecord, transport: IrohTransport) -> bool {
     use crate::transport::{file_transfer::*, terminal::*};
@@ -951,17 +1356,7 @@ async fn a_relay_is_saved_once_and_only_after_an_accepted_session() {
         let directory = Arc::new(Directory::new(&base));
         let learned = directory.learned();
         let app = App::new();
-        let gone = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 1).into());
-        let record = PairedHostRecord {
-            host_id: device_id(id),
-            host_name: "Office".into(),
-            address: format!("{PREFIX}{}", EndpointTicket::new(gone)),
-            port: 0,
-            cert_fingerprint: id.to_string(),
-            auth_token: "token".into(),
-            clipboard_enabled: false,
-            selected_display_id: None,
-        };
+        let record = moved(id);
         for (reply, saved) in
             [(Session::Refuse, 0), (Session::End, 0), (Session::Accept, 1), (Session::Accept, 0)]
         {

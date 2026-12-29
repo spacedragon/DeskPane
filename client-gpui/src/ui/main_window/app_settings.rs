@@ -110,11 +110,10 @@ impl MainWindowView {
             // Keep input values, selection and focus intact across a locale change.
             for (input, hint) in [
                 (&self.search_input, tr::search_devices()),
-                (&self.pair_ticket_input, tr::paste_ticket()),
-                (&self.pair_addr_input, tr::address_hint()),
-                (&self.pair_code_input, tr::pairing_code_hint()),
-                (&self.pair_fp_input, tr::fingerprint_hint()),
-            ] {
+            ]
+            .into_iter()
+            .chain(self.pairing.hints())
+            {
                 input.update(cx, |state, cx| state.set_placeholder(hint, window, cx));
             }
         }

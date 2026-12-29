@@ -345,8 +345,11 @@ fn main() {
                 };
                 #[cfg(windows)]
                 let quit_on_close = || true;
+                let ctrl_closed = controller.clone();
                 AppController::watch_last_window(
-                    cx, controller.read(cx).host_client.clone(), quit_on_close, quit.clone(),
+                    cx, controller.read(cx).host_client.clone(),
+                    controller.read(cx).everything_is_saved(), quit_on_close,
+                    move |cx| ctrl_closed.update(cx, AppController::last_window_closed),
                 );
             }
             cx.on_action(move |_: &QuitApp, cx| quit(cx));
@@ -357,7 +360,7 @@ fn main() {
             let quit_tray = tray.clone();
             let ctrl_app_quit = controller.clone();
             cx.on_app_quit(move |cx| {
-                let finished = ctrl_app_quit.update(cx, |c, _| c.shutdown());
+                let finished = ctrl_app_quit.update(cx, |c, _| c.finish());
                 // A Host inside this process ends with it, visitors included.
                 local_control.close_panel();
                 #[cfg(target_os = "linux")]
@@ -398,6 +401,7 @@ fn main() {
                     window,
                     cx,
                     local_host.clone(),
+                    ctrl_main.clone(),
                     panel_control,
                     tray,
                     linux_window_state,
@@ -464,10 +468,12 @@ fn main_window_options_with_focus(cx: &App, focus: bool) -> WindowOptions {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn bind_linux_main_window(
     window: &mut Window,
     cx: &mut App,
     local_host: Entity<LocalHostPanel>,
+    controller: Entity<AppController>,
     panel_control: std::sync::Arc<LocalHostControl>,
     tray: Option<std::rc::Rc<deskpane_gpui::platform::tray::Tray>>,
     window_state: deskpane_gpui::platform::tray::MainWindowTrayState,
@@ -480,7 +486,9 @@ fn bind_linux_main_window(
         }
     })
     .detach();
-    deskpane_gpui::platform::tray::bind_main_window(window, cx, local_host, tray, window_state);
+    deskpane_gpui::platform::tray::bind_main_window(
+        window, cx, local_host, controller, tray, window_state,
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -528,6 +536,7 @@ fn show_or_reopen_linux_main_window(
             window,
             cx,
             local_host.clone(),
+            controller.clone(),
             panel_control,
             tray,
             reopen_state,

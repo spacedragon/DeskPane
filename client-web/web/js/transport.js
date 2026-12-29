@@ -9,10 +9,11 @@ export const checkKey = (text) => check_key(text);
 
 /** One temporary session. What it was opened with never comes back to the page. */
 export class RelayTransport {
+  access = 'legacy';
   #client;
 
   constructor(key, name) {
-    this.#client = new Client(key, name);
+    this.#client = key instanceof Client ? key : new Client(key, name);
   }
 
   /** Ends a connection attempt that is still running. */
@@ -21,8 +22,8 @@ export class RelayTransport {
   }
 
   /** Also used to come back after the connection was lost. */
-  async open({ sound }) {
-    const session = await this.#client.open(sound);
+  async open({ sound, automatic = false }) {
+    const session = await this.#client.open(sound, automatic);
     return {
       route: 'relay',
       welcome: JSON.parse(session.welcome()),
