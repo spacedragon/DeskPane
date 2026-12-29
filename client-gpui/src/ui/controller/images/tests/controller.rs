@@ -26,6 +26,20 @@ struct Desk<'a> {
     local: Fake,
 }
 
+/// The user turns to another window. It looks again and again like a real one,
+/// because the first look can find the shared files in use for a moment.
+fn take_turn(other: &mut ClipboardOwner) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        match other.check(|| true, Some("other"), true) {
+            Turn::Taken { .. } => return,
+            Turn::Ours => panic!("this window has the clipboard already"),
+            Turn::Theirs => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    panic!("the other window did not get the clipboard");
+}
+
 impl<'a> Desk<'a> {
     fn new(app: &'a mut TestAppContext, host: &Host) -> Self {
         let joined = Arc::new(Joined {
@@ -426,7 +440,7 @@ fn another_process_takes_over(app: &mut TestAppContext) {
             }
         });
         desk.focus(false);
-        assert!(matches!(other.check(|| true, Some("other"), true), Turn::Taken { .. }));
+        take_turn(&mut other);
         desk.joined.open.send_replace(true);
         desk.settle();
         assert!(!desk.permitted());
@@ -462,7 +476,7 @@ fn an_accepted_image_stays_here_while_the_window_is_busy(app: &mut TestAppContex
         desk.focus(false);
         let mut other = ClipboardOwner::open_default();
         if taken {
-            assert!(matches!(other.check(|| true, Some("other"), true), Turn::Taken { .. }));
+            take_turn(&mut other);
         }
         desk.joined.open.send_replace(true);
         std::thread::sleep(Duration::from_millis(300));
@@ -635,7 +649,7 @@ fn fetched_files_never_replace_something_newer(app: &mut TestAppContext) {
             }
             _ => {
                 desk.focus(false);
-                assert!(matches!(other.check(|| true, Some("other"), true), Turn::Taken { .. }));
+                take_turn(&mut other);
                 if meanwhile == "there and back" {
                     desk.focus(true);
                 }
@@ -714,7 +728,7 @@ fn copied_files_move_only_while_the_offer_is_good(app: &mut TestAppContext) {
             }
             "another process" => {
                 desk.focus(false);
-                assert!(matches!(other.check(|| true, Some("other"), true), Turn::Taken { .. }));
+                take_turn(&mut other);
             }
             _ => {}
         }
@@ -842,7 +856,7 @@ fn an_offer_of_files_from_before_a_handover_is_void(app: &mut TestAppContext) {
         if taken {
             desk.focus(false);
             let mut other = ClipboardOwner::open_default();
-            assert!(matches!(other.check(|| true, Some("other"), true), Turn::Taken { .. }));
+            take_turn(&mut other);
             desk.focus(true);
         }
         desk.settle();
