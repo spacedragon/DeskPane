@@ -154,7 +154,8 @@ export async function connect(page, key) {
 
 export async function firstPicture(page) {
   const picture = page.locator('#picture.live:visible');
-  const stopped = page.locator('#cover-actions .primary:visible, #key-status:not(:empty):visible, #problem:not(:empty):visible, #host-status:not(:empty):visible');
+  const stopped = page.locator('#cover-actions .primary:visible, '
+    + ':is(#key-status, #problem, #host-status):not(:empty):visible');
   try {
     await picture.or(stopped).first().waitFor();
     if (!await picture.isVisible()) throw new Error('connection stopped before first picture');
@@ -226,7 +227,11 @@ export const acknowledge = (page) => page.evaluate(async () => {
     return {
       ...opened,
       send(type, payload) {
-        if (['rtc_offer', 'rtc_stop', 'start_stream', 'request_idr'].includes(type)) mark(type);
+        if (['rtc_offer', 'rtc_stop', 'start_stream', 'stop_stream'].includes(type)) mark(type);
+        if (type === 'request_idr') {
+          const reasons = ['decode_error', 'waiting_for_key', 'decoder_backlog', 'frame_lost', 'no_parameters'];
+          mark(reasons.includes(payload.reason) ? payload.reason : 'request_idr');
+        }
         if (type === 'video_presented' && !presented) { presented = true; mark('presented'); }
         return opened.send(type, payload);
       },
