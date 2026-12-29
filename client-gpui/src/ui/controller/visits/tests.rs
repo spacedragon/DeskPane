@@ -1851,11 +1851,12 @@ fn lose_for(seconds: u64) {
     let mut test = Loss::new();
     let app = test.owner();
     test.app.hellos();
-    let mut dials = test.app.dials();
     // While it is away: nobody notices, or the app is dialling, or that dial
     // has failed already.
-    let mut lose = |test: &mut Loss, visitor: Option<tokio::task::JoinHandle<Seen>>| {
+    let lose = |test: &mut Loss, visitor: bool| {
+        let dials = test.app.dials();
         let loss = test.cable.lose(time);
+        let visitor = visitor.then(|| test.visitor_until_answered(seconds > SILENCE));
         let seen = visitor.map(|visitor| test.app.join("the visitor", visitor));
         if seconds > SILENCE {
             test.app.until("the loss", |ctrl| !ctrl.host_link().is_connected());
@@ -1864,23 +1865,31 @@ fn lose_for(seconds: u64) {
             test.freed();
         }
         if seconds > SILENCE + 5 {
-            test.app.until("a dial without network", |ctrl| ctrl.host_client.dials() > dials);
+            test.app.until("a dial without network", |ctrl| {
+                ctrl.host_client.dials() == dials + 1 && ctrl.host_link().is_connecting()
+            });
         }
         if seconds > SILENCE + 5 + DIAL {
             test.app.until("its end", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
         }
         assert!(!loss.is_finished(), "the network came back too early");
+        if (SILENCE + 5..SILENCE + 5 + DIAL).contains(&seconds) {
+            // This dial has to find the network again.
+            test.app.until("the network", |ctrl| {
+                let failed = matches!(ctrl.host_link(), HostLink::Error(_));
+                assert!(!failed && ctrl.host_client.dials() == dials + 1, "the dial ended early");
+                loss.is_finished()
+            });
+        }
         test.app.restored(loss, time);
-        dials = test.app.dials();
         seen
     };
-    lose(&mut test, None);
+    lose(&mut test, false);
     test.returned();
     assert_eq!(test.owner(), app);
     test.app.act(|ctrl, _| assert!(!ctrl.took_over && ctrl.session_panel().is_none()));
 
-    let visitor = test.visitor_until_answered(seconds > SILENCE);
-    let seen = lose(&mut test, Some(visitor));
+    let seen = lose(&mut test, true);
     if seconds < SILENCE {
         assert_eq!(seen, Some(Seen::Refused(Refusal::InUse)));
         test.returned();
