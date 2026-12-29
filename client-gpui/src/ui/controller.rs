@@ -7,7 +7,9 @@ mod clipboard_access;
 mod images;
 #[cfg(test)]
 mod paste_tests;
+mod pairings;
 mod preview;
+pub(in crate::ui) mod visits;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "controller/tests/remote_clipboard_tests.rs"]
 mod remote_clipboard_tests;
@@ -55,6 +57,7 @@ use crate::model::store::{
     ClientPrefsData, ClientPrefsStore, ClientStoreData, NetworkAudioQuality, PairedHostRecord,
     PairingStore, SessionHistoryEntry, SessionHistoryStore,
 };
+use crate::model::pairings::{Change, Pairings};
 use crate::transport::{
     HostClientEvent, HostSessionClient, ImageProblem, PairOutcome,
     client::{Opening, TextStop},
@@ -146,6 +149,13 @@ impl PendingPair {
     }
 }
 
+/// The app has tried to remove a pairing.
+pub struct Unpaired {
+    pub host_id: String,
+    pub saved: bool,
+}
+impl EventEmitter<Unpaired> for AppController {}
+
 // Selection can change independently of an open desktop.
 #[derive(Debug, PartialEq, Eq)]
 enum DesktopAfterUnpair {
@@ -194,9 +204,14 @@ pub struct AppController {
     pub bridge: Arc<NativeBridge>,
     pub shared_video: Arc<SharedBridgeState>,
     pub host_client: Arc<HostSessionClient>,
-    pub pairing_store: PairingStore,
+    pub(crate) pairings: Arc<Pairings>,
+    _pairing_task: Task<()>,
+    #[cfg(all(test, target_os = "macos"))]
+    written: Receiver<crate::model::pairings::Written>,
+    /// The app ends. Quitting again asks what to do if it takes long.
+    quitting: Option<async_channel::Sender<super::quit_window::Answer>>,
     pub history_store: SessionHistoryStore,
-    pub prefs_store: ClientPrefsStore,
+    pub prefs_store: Arc<ClientPrefsStore>,
     pub(super) main_notice: Option<&'static str>,
     prefs: ClientPrefsData,
     pub updates: Entity<super::updates::Updater>,
@@ -229,6 +244,7 @@ pub struct AppController {
     /// Format reported by the Host for the running stream.
     pub actual_audio: Option<String>,
 
+    /// What `pairings` shows, renewed after each change.
     pub store_data: ClientStoreData,
     pub selected_host_id: Option<String>,
     pub session_history: Vec<SessionHistoryEntry>,
@@ -318,14 +334,32 @@ pub struct AppController {
     // Pairing state
     pub pairing_in_progress: bool,
     pub pairing_status: Option<Result<String, String>>,
-    pair_generation: u64,
+    pub(super) pair_generation: u64,
     pending_pair_target: Option<PendingPair>,
+    codes: crate::transport::code::Codes,
+    /// Why the last exchange with a code failed.
+    pub(super) code_failure: Option<crate::transport::code::Failure>,
+    /// The attempt that is repeated now, and when its result was first lost.
+    retried: Option<(deskpane_code::Attempt, Option<SystemTime>)>,
+    unfinished: visits::Unfinished,
+
+    // Temporary visits, and who else has the desktop
+    visits: Vec<visits::Visit>,
+    guest: Option<visits::Guest>,
+    /// Only set while the click on "Take over" is handled.
+    take_over: bool,
+    /// The present connection came from that click.
+    took_over: bool,
+    refusal: Option<visits::Refused>,
+    /// Shown in the session window as soon as the desktop is there.
+    arrival: Option<String>,
 
     // Notifications log
     pub notices: Vec<AppNotice>,
 
     // Reconnect timer tracking
     last_disconnect_at: Option<Instant>,
+    retry_clock: visits::RetryClock,
     manual_disconnect: bool,
 
     // Last applied native states to avoid redundant FFI calls
@@ -339,6 +373,7 @@ pub struct AppController {
     /// The Host of this session takes a gamepad from this device.
     pub(super) host_gamepad: bool,
     _tick_task: Task<()>,
+    _route_task: Task<()>,
 }
 
 #[derive(Default)]
@@ -527,14 +562,26 @@ impl AppController {
         let bridge = Arc::new(bridge);
         let pairing_store = PairingStore::open_default();
         let key = pairing_store.path().with_file_name("client_iroh.key");
-        let transport = crate::transport::DeskPaneTransport(crate::transport::IrohTransport::new(key));
+        let directory = Arc::new(crate::transport::directory::Directory::open_default());
+        let learned = directory.learned();
+        let device = crate::transport::IrohTransport::new(key).with_directory(directory.clone());
+        let pending = pairing_store.path().with_file_name("client_pending.json");
+        let codes = crate::transport::code::Codes::new(
+            device.clone(),
+            directory,
+            Arc::new(crate::model::pending::PendingStore::new(pending)),
+        );
+        let prefs_store = Arc::new(ClientPrefsStore::open_default());
+        let (pairings, written) =
+            Pairings::open(pairing_store, codes.pending.clone(), prefs_store.clone());
+        let transport = crate::transport::DeskPaneTransport(device);
         let (host_client, host_event_rx) = HostSessionClient::new(Arc::new(transport));
         host_client.set_media_bridge(bridge.clone());
         host_client.set_local_clipboard(NativeBridge::clipboard_supported());
         host_client.set_local_images(NativeBridge::clipboard_image_supported());
         let host_client = Arc::new(host_client);
 
-        let store_data = pairing_store.load();
+        let store_data = pairings.shown();
         let initial_host = store_data.hosts.first();
         let selected_host_id = initial_host.map(|h| h.host_id.clone());
         let selected_display_id = initial_host.and_then(|h| h.selected_display_id.clone());
@@ -548,7 +595,6 @@ impl AppController {
 
         let history_store = SessionHistoryStore::open_default();
         let session_history = history_store.load();
-        let prefs_store = ClientPrefsStore::open_default();
         let mut saved_prefs = prefs_store.load();
         if saved_prefs.initialize_profiles(&store_data.hosts, (&bridge.audio_snapshot()).into())
             && let Err(err) = prefs_store.save(&saved_prefs) {
@@ -570,12 +616,18 @@ impl AppController {
         let bridge_task = Self::spawn_bridge_events(bridge_event_rx, cx);
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
+        let route_task = Self::spawn_learned_routes(learned, cx);
+        let pairing_task = Self::spawn_written_changes(written.clone(), cx);
 
         let mut controller = Self {
             bridge,
             shared_video,
             host_client,
-            pairing_store,
+            pairings,
+            _pairing_task: pairing_task,
+            #[cfg(all(test, target_os = "macos"))]
+            written,
+            quitting: None,
             history_store,
             main_notice: prefs_store.take_recovery_notice().then(tr::preferences_recovered),
             prefs_store,
@@ -678,8 +730,19 @@ impl AppController {
             pairing_status: None,
             pair_generation: 0,
             pending_pair_target: None,
+            codes,
+            code_failure: None,
+            retried: None,
+            unfinished: Default::default(),
+            visits: Vec::new(),
+            guest: None,
+            take_over: false,
+            took_over: false,
+            refusal: None,
+            arrival: None,
             notices: Vec::new(),
             last_disconnect_at: None,
+            retry_clock: Default::default(),
             manual_disconnect: false,
             last_cursor_hidden: false,
             last_key_capture: (false, true),
@@ -689,6 +752,7 @@ impl AppController {
             gamepad_task: None,
             host_gamepad: false,
             _tick_task: tick_task,
+            _route_task: route_task,
         };
         controller.reconcile_standby_preview_for_selected_host();
         controller
@@ -797,6 +861,7 @@ impl AppController {
                     .update(cx, |ctrl, cx| {
                         let shown = ctrl.presented_frames;
                         ctrl.on_periodic_tick(ticks);
+                        ctrl.expire_unfinished(cx);
                         let pruned = ctrl.prune_preview(cx);
                         if ticks.is_multiple_of(50) {
                             ctrl.picture_cleanup.retry();
@@ -815,26 +880,19 @@ impl AppController {
     }
 
     /// GPUI notifies observers after removing the window, just before
-    /// checking whether to quit. Take over only while a desktop is draining.
+    /// checking whether to quit. Take over only while a desktop is draining
+    /// or a pairing is being saved.
     pub fn watch_last_window(
-        cx: &App, client: Arc<HostSessionClient>,
+        cx: &App, client: Arc<HostSessionClient>, saved: impl Fn() -> bool + 'static,
         quit_on_close: impl Fn() -> bool + 'static, quit: impl Fn(&mut App) + Clone + 'static,
     ) {
         cx.on_window_closed(move |cx, _| {
-            if cx.windows().is_empty() && quit_on_close() && client.has_pending_shutdown() {
+            if cx.windows().is_empty() && quit_on_close()
+                && (client.has_pending_shutdown() || !saved())
+            {
                 cx.set_quit_mode(QuitMode::Explicit);
                 cx.defer(quit.clone());
             }
-        }).detach();
-    }
-
-    /// GPUI allows only 200 ms in on_app_quit. Let the event loop run
-    /// while the connection finishes, before requesting platform shutdown.
-    pub fn quit(&mut self, cx: &mut Context<Self>) {
-        let finished = self.shutdown();
-        cx.spawn(async move |_, cx| {
-            finished.await;
-            cx.update(|cx| cx.quit());
         }).detach();
     }
 
@@ -842,6 +900,10 @@ impl AppController {
         self.preview.clear();
         self.picture_cleanup.retry();
         self.record_active_session_history();
+        // The key ends with the app, so nobody could return.
+        if self.session_host_id().is_some_and(crate::model::store::is_visit) {
+            self.host_client.end_visit_on_disconnect();
+        }
         self.finish_desktop_session("app_quit");
         self.session_window = None;
         self.session_started_at = None;
@@ -866,8 +928,7 @@ impl AppController {
     }
 
     pub fn selected_host(&self) -> Option<&PairedHostRecord> {
-        let id = self.selected_host_id.as_deref()?;
-        self.store_data.hosts.iter().find(|h| h.host_id == id)
+        self.host(self.selected_host_id.as_deref()?)
     }
 
     pub fn active_video_device_id(&self) -> Option<&str> {
@@ -1037,6 +1098,7 @@ impl AppController {
             Ok(false) => return Ok(()),
             Ok(true) => {
                 self.prefs.initialize_profiles(&self.store_data.hosts, (&self.audio_snapshot).into());
+                self.keep_visit_preferences();
                 if self.prefs_store.take_recovery_notice() {
                     self.show_main_notice(tr::preferences_recovered());
                 } else if self.main_notice == Some(tr::preferences_save_failed()) {
@@ -1431,8 +1493,7 @@ impl AppController {
     // Browsing a second device (e.g. to open its terminal) does not retarget
     // the session window or its live display / clipboard controls.
     pub(super) fn session_host(&self) -> Option<&PairedHostRecord> {
-        let id = self.session_host_id()?;
-        self.store_data.hosts.iter().find(|h| h.host_id == id)
+        self.host(self.session_host_id()?)
     }
 
     pub(super) fn displays_for(&self, host: &PairedHostRecord) -> &[DisplayInfo] {
@@ -1907,11 +1968,13 @@ impl AppController {
         }
 
         // 4. Only retry link failures, with a bounded delay between attempts.
+        self.expire_visits();
+        self.end_overdue_wait();
         self.host_update.expire(Instant::now());
         let restarting = self.host_update.restarting(self.session_host_id());
         if !self.manual_disconnect
             && let Some(seconds) = self.lifecycle.reconnect_delay(self.auto_reconnect, restarting)
-            && self.last_disconnect_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(seconds))
+            && self.last_disconnect_at.is_some_and(|t| self.retry_clock.since(t) >= Duration::from_secs(seconds))
         {
             self.last_disconnect_at = None;
             self.retry_desktop(false);
@@ -2086,14 +2149,20 @@ impl AppController {
 
     // MARK: - Host Event Handling
 
-    fn handle_host_event(&mut self, ev: HostClientEvent, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn handle_host_event(&mut self, ev: HostClientEvent, cx: &mut Context<Self>) {
+        // After a sleep an answer can come before the next tick.
+        self.end_overdue_wait();
         match ev {
             HostClientEvent::Connecting {
                 host_id,
                 address,
                 port: _,
             } => {
-                if self.session_host_id() != Some(&host_id) || !self.lifecycle.on_host_connecting(&host_id) {
+                // This dial may have been stopped before its event arrived.
+                if !self.host_link().is_connecting()
+                    || self.session_host_id() != Some(&host_id)
+                    || !self.lifecycle.on_host_connecting(&host_id)
+                {
                     return;
                 }
                 self.push_notice(NoticeLevel::Info, tr::connecting_to_host(&address));
@@ -2102,7 +2171,7 @@ impl AppController {
                 session_id,
                 host_id,
                 transport,
-                welcome,
+                mut welcome,
                 routes,
             } => {
                 if !self.host_client.is_current_session(session_id) { return; }
@@ -2122,16 +2191,21 @@ impl AppController {
                     return;
                 }
                 self.host_routes(routes);
-                adopt_unnamed_host(
-                    &self.pairing_store,
-                    &mut self.store_data,
-                    &host_id,
-                    &welcome.host_name,
-                );
-                if let Err(err) = self.pairing_store.retry_unsaved_off() {
-                    tracing::warn!(?err, "the clipboard preference is still not saved");
+                let host = self.store_data.hosts.iter().find(|host| host.host_id == host_id);
+                if let Some(name) = host.and_then(|host| missing_name(host, &welcome.host_name)) {
+                    self.change_pairings(name);
                 }
+                self.pairings.retry_off();
                 self.last_connect_error = None;
+                self.visit_connected(&host_id);
+                if crate::model::store::is_visit(&host_id) {
+                    // A visitor only sees and controls the desktop.
+                    let caps = &mut welcome.capabilities;
+                    caps.clipboard_text = false;
+                    caps.gamepad = false;
+                    caps.virtual_display = false;
+                    caps.host_update = None;
+                }
                 self.desktop_access = DesktopAccess::negotiated(&welcome.capabilities, !welcome.displays.is_empty());
                 if !self.desktop_access.input {
                     self.lifecycle.desired_control_state = ControlState::ViewOnly;
@@ -2178,10 +2252,7 @@ impl AppController {
                 }
 
                 let saved_display_id = self
-                    .store_data
-                    .hosts
-                    .iter()
-                    .find(|h| h.host_id == host_id)
+                    .host(&host_id)
                     .and_then(|h| h.selected_display_id.clone());
                 let welcome_sel_id = welcome.selected_display.as_ref().map(|d| d.id.as_str());
                 let (effective_disp, send_disp) = resolve_display_selection_on_connect(
@@ -2198,10 +2269,7 @@ impl AppController {
                 }
 
                 let saved_clip = self
-                    .store_data
-                    .hosts
-                    .iter()
-                    .find(|h| h.host_id == host_id)
+                    .host(&host_id)
                     .map(|h| h.clipboard_enabled)
                     .unwrap_or(welcome.clipboard_enabled);
 
@@ -2257,11 +2325,11 @@ impl AppController {
                     self.session_started_at = Some(Instant::now());
                 }
                 self.session_toast = None;
+                if let Some(text) = self.arrival.take() {
+                    self.push_session_toast(NoticeLevel::Success, text);
+                }
                 let path_label = self
-                    .store_data
-                    .hosts
-                    .iter()
-                    .find(|h| h.host_id == host_id)
+                    .host(&host_id)
                     .map(|h| h.connection_path_label())
                     .unwrap_or_else(|| transport.label());
                 self.push_notice(
@@ -2697,12 +2765,10 @@ impl AppController {
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
             }
-            HostClientEvent::Refused { .. } => {
-                self.lifecycle.on_host_error(true);
-                self.preview.clear();
-            }
-            HostClientEvent::CodeFinished(..) => {}
-            HostClientEvent::Disconnected { reason, .. } => {
+            HostClientEvent::Refused { session_id, why } => self.refused(session_id, why),
+            HostClientEvent::CodeFinished(id, result, saved) => self.code_finished(id, result, saved, cx),
+            HostClientEvent::Disconnected { mut reason, .. } => {
+                let explain = self.explain_end(&mut reason);
                 self.host_update.disconnected();
                 self.preview.clear();
                 self.app_scene = None;
@@ -2711,7 +2777,7 @@ impl AppController {
                 self.pending_follow_virtual_id = None;
                 self.vd_auto_apply_done = false;
                 self.record_active_session_history();
-                self.last_disconnect_at = Some(Instant::now());
+                self.last_disconnect_at = Some(self.retry_clock.now());
                 let is_manual = self.manual_disconnect;
                 self.host_supports_video_stream = false;
                 self.host_supports_audio_stream = false;
@@ -2756,7 +2822,7 @@ impl AppController {
                     return;
                 }
 
-                if self.lifecycle.on_host_disconnected(reason.clone()) {
+                if self.lifecycle.on_host_disconnected(reason.clone()) && explain {
                     let failed_host_id = self
                         .lifecycle
                         .active_host_id
@@ -2764,18 +2830,23 @@ impl AppController {
                         .or_else(|| self.media_host_id.clone());
                     let host_name = failed_host_id
                         .as_deref()
-                        .and_then(|id| self.store_data.hosts.iter().find(|h| h.host_id == id))
-                        .map(|h| h.host_name.as_str())
-                        .unwrap_or("Host");
+                        .and_then(|id| self.host(id))
+                        .map_or_else(|| "Host".to_owned(), |h| h.host_name.clone());
                     if let Some(hid) = failed_host_id {
                         self.last_connect_error = Some((hid, reason.clone()));
                     }
-                    let toast_msg = tr::connect_failed_to(host_name, &reason);
+                    let toast_msg = tr::connect_failed_to(&host_name, &reason);
                     self.push_notice(NoticeLevel::Warning, toast_msg.clone());
                     self.push_session_toast(NoticeLevel::Error, toast_msg);
                 }
                 if self.awaiting_desktop {
+                    // The main window asks about the visitor instead.
+                    let guest = self.guest.take();
                     self.exit_desktop_session("desktop_connect_failed", cx);
+                    self.guest = guest;
+                    if !explain {
+                        self.last_connect_error = None;
+                    }
                     return;
                 }
                 self.sync_native_control_hooks();
@@ -2796,7 +2867,7 @@ impl AppController {
                 }
                 self.pairing_in_progress = false;
                 match res {
-                    Ok(outcome) => self.handle_pair_outcome(outcome, cx),
+                    Ok(outcome) => self.handle_pair_outcome(outcome),
                     Err(err) => {
                         self.pairing_status = Some(Err(err.clone()));
                         self.push_notice(NoticeLevel::Error, err);
@@ -2806,7 +2877,7 @@ impl AppController {
         }
     }
 
-    fn handle_pair_outcome(&mut self, outcome: PairOutcome, cx: &mut Context<Self>) {
+    fn handle_pair_outcome(&mut self, outcome: PairOutcome) {
         if !outcome.approved {
             let reason = match outcome.reason.as_deref() {
                 Some(deskpane_iroh::approval::ROUTE_PENDING) => {
@@ -2826,7 +2897,7 @@ impl AppController {
                     tr::approval_timeout()
                 }
                 Some("pairing_approval_unavailable") => {
-                    tr::approval_unavailable()
+                    tr::approval_unsupported()
                 }
                 Some("pairing_cancelled") => tr::request_cancelled(),
                 Some("pairing_busy") => tr::pairing_busy(),
@@ -2853,41 +2924,17 @@ impl AppController {
             return;
         };
 
-        let existing = self.store_data.hosts.iter().find(|h| h.host_id == outcome.host_id);
         let record = PairedHostRecord {
-            host_id: outcome.host_id.clone(),
-            host_name: outcome.host_name.clone(),
+            host_id: outcome.host_id,
+            host_name: outcome.host_name,
             address,
             port,
             cert_fingerprint: outcome.cert_fingerprint,
             auth_token: token,
-            clipboard_enabled: existing.is_none_or(|h| h.clipboard_enabled),
-            selected_display_id: existing.and_then(|h| h.selected_display_id.clone()),
+            clipboard_enabled: true,
+            selected_display_id: None,
         };
-
-        match self.pairing_store.upsert_host(record.clone(), &self.store_data) {
-            Ok(updated) => {
-                self.store_data = updated;
-                // Its tabs would reconnect with the token this one replaces.
-                close_host_windows(&record.host_id, [&mut self.terminal_windows], cx);
-                let _ = self.prepare_preferences();
-                if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
-                    self.save_preferences();
-                }
-                self.select_host(record.host_id.clone());
-                self.last_connect_error = None;
-                let _ = self.lifecycle.on_host_paired(&record.host_id);
-                self.pairing_status = Some(Ok(tr::paired_open_desktop(&record.host_name)));
-                self.push_notice(
-                    NoticeLevel::Success,
-                    tr::paired_new_device(&record.host_name),
-                );
-            }
-            Err(e) => {
-                self.reload_pairings();
-                self.pairing_status = Some(Err(tr::pairing_store_failed(&e)));
-            }
-        }
+        self.save_pairing(record, None);
     }
 
     // MARK: - User Actions
@@ -2907,9 +2954,13 @@ impl AppController {
 
     pub fn select_host(&mut self, host_id: String) {
         if self.selected_host_id.as_ref() == Some(&host_id)
-            || !self.store_data.hosts.iter().any(|host| host.host_id == host_id)
+            || self.host(&host_id).is_none()
         {
             return;
+        }
+        if !self.is_session_open() {
+            // The main window asked about the Host that it showed before.
+            self.guest = None;
         }
         self.selected_host_id = Some(host_id);
         self.sync_selected_host_standby_prefs();
@@ -2917,10 +2968,20 @@ impl AppController {
     }
 
     fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
+        self.guest = None;
+        self.refusal = None;
+        self.took_over = std::mem::take(&mut self.take_over);
+        let Ok(transport) = self.own_transport(&record.host_id) else {
+            self.lifecycle.host_link = HostLink::Error(tr::visit_time_over().into());
+            return;
+        };
         self.gamepad_task = None;
         self.host_gamepad = false;
         self.manual_disconnect = false;
         self.lifecycle.begin_dial(explicit);
+        if explicit {
+            self.forget_wait(&record.host_id);
+        }
         self.session_toast = None;
         self.last_connect_error = None;
         self.lifecycle.active_host_id = Some(record.host_id.clone());
@@ -2940,7 +3001,8 @@ impl AppController {
                 explicit,
                 frosted_preview: self.keeps_last_picture(),
                 expected_update_host: expected,
-                ..Default::default()
+                take_over: self.took_over,
+                transport,
             },
         );
         self.host_update.set_recovery_session(recovering.then_some(session));
@@ -2951,13 +3013,7 @@ impl AppController {
     }
 
     fn connect_desktop_by_id(&mut self, host_id: &str, explicit: bool) {
-        if let Some(host) = self
-            .store_data
-            .hosts
-            .iter()
-            .find(|h| h.host_id == host_id)
-            .cloned()
-        {
+        if let Some(host) = self.host(host_id).cloned() {
             self.connect_host_record(host, explicit);
         }
     }
@@ -2989,6 +3045,7 @@ impl AppController {
     }
 
     pub fn disconnect_host(&mut self) {
+        self.visit_left();
         self.host_update = Default::default();
         self.manual_disconnect = true;
         self.stop_network_video_stream("disconnect");
@@ -3005,6 +3062,9 @@ impl AppController {
     }
 
     fn finish_desktop_session(&mut self, reason: &'static str) -> Option<SessionCommand> {
+        self.visit_left();
+        self.guest = None;
+        self.arrival = None;
         self.host_update = Default::default();
         self.manual_disconnect = true;
         let layout = self.virtual_display_layout();
@@ -3140,6 +3200,7 @@ impl AppController {
         self.pair_generation = self.pair_generation.wrapping_add(1);
         self.pairing_in_progress = false;
         self.pending_pair_target = None;
+        self.code_failure = None;
     }
 
     pub fn open_terminal_window(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
@@ -3220,6 +3281,7 @@ impl AppController {
         self.pair_generation = self.pair_generation.wrapping_add(1);
         self.pairing_in_progress = true;
         self.pairing_status = None;
+        self.code_failure = None;
         self.pending_pair_target = Some(PendingPair::new(address.clone(), port));
         self.host_client.pair(
             address,
@@ -3235,7 +3297,7 @@ impl AppController {
     /// The Host cannot confirm which folder or window lies under the pointer, so files
     /// dropped on the remote desktop wait in the transfer window for a chosen folder.
     pub fn drop_files_on_desktop(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
-        let Some(id) = self.session_host().map(|h| h.host_id.clone()) else {
+        let Some(id) = self.paired_session_host().map(|h| h.host_id.clone()) else {
             self.push_session_toast(NoticeLevel::Warning, tr::ft_drop_no_host());
             cx.notify();
             return;
@@ -3349,7 +3411,7 @@ impl AppController {
         let Some(fetch) = fetch else {
             return;
         };
-        let Some(host) = self.session_host().cloned() else {
+        let Some(host) = self.paired_session_host().cloned() else {
             return;
         };
         let client_id = self.store_data.client_id.clone();
@@ -3455,7 +3517,7 @@ impl AppController {
             self.push_session_toast(NoticeLevel::Warning, tr::ft_clipboard_ended().to_string());
             return;
         };
-        let Some(host) = self.session_host().cloned() else {
+        let Some(host) = self.paired_session_host().cloned() else {
             return;
         };
         let client_id = self.store_data.client_id.clone();
@@ -3524,38 +3586,8 @@ impl AppController {
         .detach();
     }
 
-    /// Another client may have added, removed or replaced devices meanwhile.
-    fn adopt_pairings(&mut self, updated: ClientStoreData) {
-        self.store_data = updated;
-        let _ = self.prepare_preferences();
-        if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
-            self.save_preferences();
-        }
-        if self.selected_host_id.is_some() && self.selected_host().is_none() {
-            self.selected_host_id = self.store_data.hosts.first().map(|h| h.host_id.clone());
-            self.sync_selected_host_standby_prefs();
-            self.reconcile_standby_preview_for_selected_host();
-        }
-    }
-
-    /// After a failed save, so that trying again does not start from the same
-    /// old list. Whoever asks for a confirmation has to compare the pairing.
-    fn reload_pairings(&mut self) {
-        match self.pairing_store.reload() {
-            Ok(saved) => self.adopt_pairings(saved),
-            Err(err) => tracing::warn!(?err, "failed to read the saved pairings again"),
-        }
-    }
-
-    pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) -> std::io::Result<()> {
-        // Commit first. A failed write must leave even a live session untouched.
-        let updated = self
-            .pairing_store
-            .remove_host(host_id, &self.store_data)
-            .inspect_err(|_| self.reload_pairings())?;
-        if let Some(request) = &mut self.pending_pair_target {
-            request.removed.insert(host_id.to_owned());
-        }
+    fn host_removed(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        let updated = self.pairings.shown();
         let selected = self.selected_host_id.as_deref() == Some(host_id);
         if selected {
             self.selected_host_id = updated.hosts.first().map(|h| h.host_id.clone());
@@ -3591,10 +3623,11 @@ impl AppController {
         }
         let _ = self.prepare_preferences();
         self.prefs.forget_host(host_id);
+        self.prefs_store.forgotten(host_id);
+        // A Host that was paired again by now starts with new ones.
+        self.prefs.initialize_profiles(&self.store_data.hosts, Default::default());
         self.save_preferences();
         self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
-        cx.notify();
-        Ok(())
     }
 
     pub fn audio_quality(&self) -> NetworkAudioQuality {
@@ -4060,7 +4093,7 @@ impl AppController {
     }
 
     pub fn select_remote_display(&mut self, host_id: &str, display_id: String) {
-        let Some(host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
+        let Some(host) = self.host(host_id).cloned() else {
             return;
         };
         if !self.displays_for(&host).iter().any(|d| d.id == display_id) {
@@ -4078,18 +4111,17 @@ impl AppController {
                 self.start_active_network_video_stream(start_audio);
             }
         }
-        match self.pairing_store.set_display(&host, &display_id) {
-            Ok(updated) => {
-                self.adopt_pairings(updated);
-                self.sync_selected_host_standby_prefs();
-            }
-            Err(err) => tracing::warn!(?err, "failed to save the selected display"),
+        if self.set_visit_display(host_id, &display_id) {
+            return;
         }
+        self.pairings.set_display(host_id, display_id);
+        self.store_data = self.pairings.shown();
+        self.sync_selected_host_standby_prefs();
     }
 
     /// Off here, though the file may still say on.
     pub fn clipboard_off_unsaved(&self, host_id: &str) -> bool {
-        self.pairing_store.has_unsaved_off(host_id)
+        self.pairings.store().has_unsaved_off(host_id)
             && !(self.is_host_connected_for(host_id) && self.clipboard_state.is_on())
     }
 
@@ -4098,9 +4130,9 @@ impl AppController {
     }
 
     pub fn set_clipboard_sync(&mut self, host_id: &str, mut enabled: bool) {
-        let Some(host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
+        if !self.store_data.hosts.iter().any(|h| h.host_id == host_id) {
             return;
-        };
+        }
         if self.is_host_connected_for(host_id) {
             if !self.desktop_access.clipboard {
                 return;
@@ -4126,22 +4158,8 @@ impl AppController {
                 ClipboardSyncState::Off
             };
         }
-        match self.pairing_store.set_clipboard(&host, enabled) {
-            Ok(updated) => self.adopt_pairings(updated),
-            Err(err) => {
-                tracing::warn!(?err, "failed to save the clipboard preference");
-                // Turning it off counts for later connections all the same.
-                if let Some(host) = self.store_data.hosts.iter_mut().find(|h| h.host_id == host_id) {
-                    host.clipboard_enabled &= enabled;
-                }
-                self.reload_pairings();
-                let message = if enabled { tr::clipboard_on_unsaved() } else { tr::clipboard_off_unsaved() };
-                self.push_notice(NoticeLevel::Warning, message.into());
-                if self.is_session_open() {
-                    self.push_session_toast(NoticeLevel::Warning, message);
-                }
-            }
-        }
+        self.pairings.set_clipboard(host_id, enabled);
+        self.store_data = self.pairings.shown();
         self.sync_selected_host_standby_prefs();
     }
 
@@ -4662,35 +4680,12 @@ pub fn transport_kind_for_host(host: &PairedHostRecord) -> TransportKind {
     TransportKind::infer_from_address(&host.address)
 }
 
-fn adopt_unnamed_host(
-    store: &PairingStore,
-    data: &mut ClientStoreData,
-    host_id: &str,
-    welcome_name: &str,
-) {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
-    let replacement = welcome_name.trim();
-    if replacement.is_empty() || replacement == deskpane_host::config::UNNAMED {
-        return;
-    }
-    if !data
-        .hosts
-        .iter()
-        .any(|h| h.host_id == host_id && h.host_name == deskpane_host::config::UNNAMED)
-    {
-        return;
-    }
-    match store.rename_host(host_id, replacement, data) {
-        Ok(updated) => *data = updated,
-        Err(err) => {
-            tracing::warn!(?err, "Could not persist updated Host name");
-            if let Some(host) = data.hosts.iter_mut().find(|h| h.host_id == host_id) {
-                host.host_name = replacement.to_owned();
-            }
-        }
-    }
+/// The computer name for a Host that was saved without a name.
+fn missing_name(host: &PairedHostRecord, welcome_name: &str) -> Option<Change> {
+    let name = welcome_name.trim();
+    let unnamed = |name: &str| name == deskpane_host::config::UNNAMED;
+    (cfg!(target_os = "linux") && unnamed(&host.host_name) && !name.is_empty() && !unnamed(name))
+        .then(|| Change::Name { host: host.clone(), name: name.to_owned() })
 }
 
 #[cfg(test)]
@@ -4848,16 +4843,15 @@ mod tests {
         data = store.upsert_host(make("h1", deskpane_host::config::UNNAMED), &data).unwrap();
         data = store.upsert_host(make("h2", "My Custom Box"), &data).unwrap();
 
-        super::adopt_unnamed_host(&store, &mut data, "h1", "  workstation  ");
-        super::adopt_unnamed_host(&store, &mut data, "h2", "OtherName");
-        assert_eq!(
-            data.hosts.iter().find(|h| h.host_id == "h1").unwrap().host_name,
-            if cfg!(target_os = "linux") { "workstation" } else { deskpane_host::config::UNNAMED }
-        );
-        assert_eq!(
-            data.hosts.iter().find(|h| h.host_id == "h2").unwrap().host_name,
-            "My Custom Box"
-        );
+        let names = [("h1", "  workstation  "), ("h1", " "), ("h2", "OtherName")];
+        let changes: Vec<_> = names
+            .iter()
+            .filter_map(|(id, name)| {
+                super::missing_name(data.hosts.iter().find(|h| h.host_id == *id).unwrap(), name)
+            })
+            .collect();
+        assert_eq!(changes.len(), usize::from(cfg!(target_os = "linux")));
+        store.save(Some(&data), &changes).unwrap();
         // Persisted to disk.
         let reloaded = store.load();
         assert_eq!(

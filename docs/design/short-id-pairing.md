@@ -235,11 +235,12 @@ This is a barrier against a careless moment, not against a guest who controls th
 | Paired device, opened by the user | Gets it | "In use by a guest" with **接管** | "In use", as today |
 | Paired device, automatic reconnect | Gets it | The same message. **It never takes over by itself** | "In use", retried as today |
 | Guest, opened or **重新连接** clicked | Gets it with normal control | "In use" | "In use", no way to take over |
-| Guest, automatic reconnect | Gets it, unless it was taken over | "In use" | "In use" |
+| Guest, automatic reconnect | Gets it, unless it was taken over | "In use", tried again every second for up to 12 seconds | The same |
 
 - Terminals, file transfers and other sessions without a desktop do not take the place and are not touched by a takeover.
 - The desktop is free as soon as the Host has noticed that a connection ended **and the cleanup of that session is done**. Until then it counts as in use for everybody, also if the Host ended the guest by force. There is no further grace period, as in [ADR 0001](../adr/0001-concurrent-host-sessions.md). The view-only part of that ADR is still not implemented, and this design does not change it.
 - "In use" never extends the 5 minutes of a guest.
+- **A guest can be blocked by its own last connection.** After a lost or changed network the Host notices only after up to 6 seconds that the old connection is gone. So an automatic reconnect of a guest that finds the desktop in use tries again every second, always with `automatic`. After 12 seconds it stops and leaves the rest of the 5 minutes to **重新连接**. After a click it does not repeat, and `taken_over` stops it at once.
 
 ### 5.3 Takeover
 

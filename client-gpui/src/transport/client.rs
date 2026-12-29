@@ -214,7 +214,12 @@ pub enum HostClientEvent {
     PairWaiting(u64, String),
     PairApprovalNeeded(u64),
     PairFinished(u64, Result<PairOutcome, String>),
-    CodeFinished(u64, Result<super::code::Granted, super::code::Failure>),
+    /// After a failure also with the attempts that are still on disk.
+    CodeFinished(
+        u64,
+        Result<super::code::Granted, super::code::Failure>,
+        Option<Vec<crate::model::pending::Pending>>,
+    ),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1948,7 +1953,14 @@ impl HostSessionClient {
         let event_tx = self.event_tx.clone();
         let task = shared_runtime().spawn(async move {
             let result = codes.run(request).await;
-            let _ = event_tx.send(HostClientEvent::CodeFinished(generation, result)).await;
+            let saved = match &result {
+                Ok(_) => None,
+                Err(_) => {
+                    let store = codes.pending.clone();
+                    tokio::task::spawn_blocking(move || store.list()).await.ok()
+                }
+            };
+            let _ = event_tx.send(HostClientEvent::CodeFinished(generation, result, saved)).await;
         });
         *self.pair_task.lock() = Some(task.abort_handle());
     }
