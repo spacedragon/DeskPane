@@ -163,6 +163,28 @@ pub(crate) async fn next_command<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+async fn console_access(runtime: &HostRuntime, server: Option<&IrohServer>) -> (crate::local::AccessPanel, u64) {
+    let active = runtime.active_session_client_id.lock().await.clone();
+    let elapsed = runtime.desktop_session.lock().unwrap().as_ref()
+        .map_or(0, |s| s.started.elapsed().as_secs());
+    let offline = crate::local::lan_route(1).is_none()
+        && server.is_none_or(|s| s.status().relay_url.is_none());
+    let state = runtime.state.lock().await;
+    let (panel, _, seconds) = crate::local::AccessPanel::read(
+        &mut runtime.codes(), &state, active.as_deref(), elapsed,
+        server.is_some_and(|s| s.relay_off), offline, false,
+    );
+    (panel, seconds)
+}
+
+const COMMANDS: &str = "status | ticket | pair (legacy) | code [--long-term] | code-status | code temporary audio | code-cancel | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit";
+const PAUSE_EFFECT: &str = "Paired devices can still view the desktop, except on Linux where screen sharing also stops.";
+const PAUSED: &str = "Remote control PAUSED.";
+
+fn confirm_number_change(parts: &[&str]) -> bool {
+    parts == ["change-number", "confirm"]
+}
+
 fn code_command(parts: &[&str]) -> Option<CodeCommand> {
     use deskpane_code::Purpose;
     match parts {
@@ -535,7 +557,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                 if on_demand {
                     println!("Desktop on demand: stop-share | forget-share");
                 }
-                println!("Commands: status | ticket | pair | code [--long-term] | code temporary audio | code-cancel | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                println!("Commands: {COMMANDS}\ncontrol off pauses remote input. {PAUSE_EFFECT}");
             }
 
             let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
@@ -576,6 +598,9 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                     match command {
                                         CodeCommand::Create(purpose, audio) => match runtime.try_create_code(purpose, audio).await {
                                             Ok(code) => println!("Code {} (10 minutes)", code.as_str()),
+                                            Err(_) if !runtime.state.lock().await.control_enabled => {
+                                                println!("{PAUSED} {PAUSE_EFFECT} Run control on before creating a code.");
+                                            }
                                             Err(reason) => println!("{reason}"),
                                         },
                                         CodeCommand::Cancel => match runtime.revoke_code().await {
@@ -604,16 +629,24 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             println!("Use the client_id JSON string from guests.");
                                         }
                                     }
+                                    "code-status" => {
+                                        let (panel, seconds) = console_access(&runtime, iroh.as_ref()).await;
+                                        println!("{} · {}s", panel.purpose.title(), seconds);
+                                        for line in [panel.receipt(), panel.blocker().map(str::to_owned),
+                                            panel.availability().map(str::to_owned)].into_iter().flatten() {
+                                            println!("{line}");
+                                        }
+                                    }
                                     "number" => {
-                                        let (number, stale) = {
-                                            let codes = runtime.codes();
-                                            (codes.number, codes.number_stale)
-                                        };
-                                        println!("{}", number.as_ref().map_or("Number unavailable.", |n| n.digits()));
-                                        if stale && number.is_some() { println!("The number may be temporarily unreachable."); }
+                                        let (panel, _) = console_access(&runtime, iroh.as_ref()).await;
+                                        if let Some(number) = &panel.number { println!("{number}"); }
+                                        if let Some(hint) = panel.availability() { println!("{hint}"); }
+                                        if let Some(result) = panel.result() { println!("{result}"); }
                                     }
                                     "change-number" => {
-                                        if change_reply.is_some() {
+                                        if !confirm_number_change(&parts) {
+                                            println!("The old number stops working immediately. Enter change-number confirm to continue.");
+                                        } else if change_reply.is_some() {
                                             println!("A number change is already pending.");
                                         } else if let Some(server) = &iroh {
                                             change_reply = Some(server.change_number());
@@ -629,23 +662,25 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         if code.is_empty() {
                                             let retry = runtime.codes().retry_seconds();
                                             let blocker = runtime.codes().pairing_blocker();
-                                            if let Some(reason) = blocker {
+                                            if !runtime.state.lock().await.control_enabled {
+                                                println!("{PAUSED} {PAUSE_EFFECT} Run control on before pairing.");
+                                            } else if let Some(reason) = blocker {
                                                 println!("{}", deskpane_i18n::peer_message(reason));
                                             } else if retry > 0 {
                                                 println!("{}", deskpane_i18n::code_retry(retry));
                                             } else {
-                                                println!("Remote access is off.");
+                                                println!("Could not create a pairing code. Try again.");
                                             }
                                             continue;
                                         }
                                         println!(
-                                            "New pairing code: {code} | Fingerprint: {} | Valid: {pairing_ttl_secs}s",
+                                            "Legacy six-digit code: {code} | Fingerprint: {} | Valid: {pairing_ttl_secs}s",
                                             identity.formatted_fingerprint()
                                         );
                                     }
                                     "session-key" => {
                                         let Some(secret) = runtime.offer_session().await else {
-                                            println!("Remote access is off.");
+                                            println!("{PAUSED} {PAUSE_EFFECT} Run control on before creating a session key.");
                                             continue;
                                         };
                                         match iroh.as_ref().and_then(|iroh| iroh.session_key(secret)) {
@@ -662,7 +697,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                     "session-end" => {
                                         runtime.withdraw_session_key();
                                         runtime.end_session(None).await;
-                                        println!("No browser has access any more.");
+                                        println!("Temporary visits ended. Paired browsers are unaffected.");
                                     }
                                     "approve" | "deny" => println!("No pending pairing request."),
                                     "displays" => {
@@ -692,13 +727,23 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             result = runtime.set_control_enabled(enabled) => result,
                                         };
                                         match result {
-                                            Ok(()) => println!("Remote control {}", if enabled { "ENABLED" } else { "PAUSED" }),
+                                            Ok(()) if enabled => println!("Remote control ENABLED"),
+                                            Ok(()) => println!("{PAUSED} {PAUSE_EFFECT}"),
                                             Err(e) => println!("Failed to save control policy: {e}"),
                                         }
                                     }
-                                    "devices" | "guests" => {
+                                    "guests" => {
+                                        let (panel, _) = console_access(&runtime, iroh.as_ref()).await;
+                                        let public: Vec<_> = panel.visitors.iter().map(|v| serde_json::json!({
+                                            "client_id":v.id, "client_name":v.name, "connected":v.connected,
+                                            "connected_seconds":v.connected.then_some(v.seconds),
+                                            "reconnect_seconds":(!v.connected).then_some(v.seconds),
+                                        })).collect();
+                                        println!("{}", serde_json::to_string_pretty(&public)?);
+                                    }
+                                    "devices" => {
                                         let st = runtime.state.lock().await;
-                                        let list = if parts[0]=="devices" {&st.paired_clients} else {&st.temporary};
+                                        let list = &st.paired_clients;
                                         let public: Vec<_> = list.iter().map(|c|serde_json::json!({
                                             "client_id":c.client_id,"client_name":c.client_name,"kind":c.kind
                                         })).collect();
@@ -724,7 +769,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         println!("{}", retired_grant(access, parts[2]).unwrap_or_else(|e| format!("Error: {e}")));
                                     }
                                     _ => {
-                                        println!("Unknown command. Use: status | ticket | pair | code [--long-term] | code temporary audio | code-cancel | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                                        println!("Unknown command. Use: {COMMANDS}\ncontrol off pauses remote input. {PAUSE_EFFECT}");
                                     }
                                 }
                             }
@@ -786,6 +831,14 @@ pub fn run_linux_host_if_requested() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_a_number_needs_an_explicit_confirmation() {
+        assert!(!confirm_number_change(&["change-number"]));
+        assert!(!confirm_number_change(&["change-number", "no"]));
+        assert!(!confirm_number_change(&["change-number", "confirm", "again"]));
+        assert!(confirm_number_change(&["change-number", "confirm"]));
+    }
 
     #[tokio::test]
     async fn documented_stdin_code_commands_and_aliases() {

@@ -96,6 +96,7 @@ fn private_desktop_tray_lifecycle() {
                 warning: false,
             },
             tip: "DeskPane test".into(),
+            access: deskpane_i18n::remote_access().into(),
             notice: Some(ControlNotice {
                 id: "visit".into(),
                 acquisition: 1,

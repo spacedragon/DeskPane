@@ -108,6 +108,7 @@ pub enum Update {
     Changed(Number),
     ChangeFailed,
     ChangeLimited { retry_ms: u64 },
+    DailyLimit { retry_ms: u64 },
 }
 #[derive(Default)]
 pub struct Reporter {
@@ -192,6 +193,13 @@ impl Reporter {
             || now.mono_ms < self.next
             || now.unix_ms < self.saved.put_after
     }
+    pub fn daily_limit(&mut self, now: Time) -> Option<Update> {
+        self.roll_day(now);
+        (self.saved.changes >= 3).then_some(Update::DailyLimit {
+            retry_ms: DAY - now.unix_ms % DAY,
+        })
+    }
+
     /// A false result rejects the click immediately. Poll now on success.
     pub fn change(&mut self, now: Time) -> bool {
         self.roll_day(now);
@@ -556,6 +564,8 @@ mod tests {
             r.respond(t(1), Reply::Accepted(n));
         }
         assert!(!r.change(t(DAY - 1)));
+        assert_eq!(r.daily_limit(t(DAY - 1)), Some(Update::DailyLimit { retry_ms: 1 }));
+        assert_eq!(r.daily_limit(t(DAY)), None);
         assert!(r.change(t(DAY)));
     }
     #[test]

@@ -206,10 +206,14 @@ fn main() {
             #[cfg(windows)]
             if let Some(events) = tray_events {
                 use deskpane_gpui::platform::tray::TrayEvent;
-                let (controller, control) = (controller.clone(), local_control.clone());
+                let (controller, control, panel) = (controller.clone(), local_control.clone(), local_host.clone());
                 cx.spawn(async move |cx| {
                     while let Ok(event) = events.recv().await {
                         match event {
+                            TrayEvent::Access => {
+                                controller.update(cx, |c, cx| c.focus_main_window(cx));
+                                panel.update(cx, |panel, cx| panel.manage(cx));
+                            }
                             TrayEvent::Open => {
                                 controller.update(cx, |c, cx| c.focus_main_window(cx));
                             }
@@ -246,8 +250,9 @@ fn main() {
                 );
                 cx.spawn(async move |cx| {
                     while let Ok(event) = events.recv().await {
+                        let manage = matches!(event, TrayEvent::Access(_));
                         match event {
-                            TrayEvent::Open(token) => {
+                            TrayEvent::Open(token) | TrayEvent::Access(token) => {
                                 let (ctrl, host, control, tray_ref, window_state) = (
                                     controller.clone(),
                                     local_host.clone(),
@@ -256,6 +261,7 @@ fn main() {
                                     window_state.clone(),
                                 );
                                 cx.update(|cx| {
+                                    if manage { window_state.request_access(); }
                                     show_or_reopen_linux_main_window(
                                         ctrl,
                                         host,
@@ -519,6 +525,9 @@ fn show_or_reopen_linux_main_window(
             })
             .is_ok();
         if ok {
+            if window_state.take_access() {
+                local_host.update(cx, |panel, cx| panel.manage(cx));
+            }
             if focus {
                 cx.activate(true);
             }
@@ -532,6 +541,8 @@ fn show_or_reopen_linux_main_window(
     let reopen_state = window_state.clone();
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         reopen_state.finish_reopen();
+        let manage = reopen_state.take_access();
+        local_host.update(cx, |panel, _| panel.tray_only(false));
         bind_linux_main_window(
             window,
             cx,
@@ -541,7 +552,11 @@ fn show_or_reopen_linux_main_window(
             tray,
             reopen_state,
         );
-        build_main_window(controller, local_host, window, cx)
+        let view = build_main_window(controller, local_host.clone(), window, cx);
+        if manage {
+            cx.defer(move |cx| local_host.update(cx, |panel, cx| panel.manage(cx)));
+        }
+        view
     });
     cx.spawn(async move |cx| {
         match opening.await {

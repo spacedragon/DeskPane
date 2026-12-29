@@ -5,6 +5,13 @@ pub use crate::local::*;
 
 pub fn pairing_hint(s: &crate::local::Snapshot) -> String {
     use deskpane_i18n as tr;
+    if let Some(panel) = &s.access {
+        if let Some(message) = panel.receipt().or_else(|| panel.blocker().map(str::to_owned)) {
+            return message;
+        }
+        if s.seconds > 0 { return panel.purpose.title().into(); }
+        if let Some(number) = &panel.number { return number.clone(); }
+    }
     s.retry_seconds.map(tr::code_retry).unwrap_or_else(|| {
         if s.seconds > 0 {
             tr::code_still_valid().into()
@@ -103,6 +110,63 @@ pub fn reconcile(
         Action::Spawn(id)
     } else {
         Action::Keep
+    }
+}
+
+/// Another tray already owns the mutex. Only a user's normal quit returns zero.
+pub(crate) const TRAY_ALREADY_RUNNING: u32 = 2;
+
+/// A service start gets a fresh record. Fast user switching can bring
+/// back an existing logon, and Windows may recycle its console session ID.
+pub(crate) struct TrayStarts<P> {
+    checked: Option<u32>,
+    sessions: std::collections::HashMap<u32, TrayStart<P>>,
+}
+
+struct TrayStart<P> {
+    logon: (i32, u32),
+    // None means the tray already exited cleanly for this logon.
+    process: Option<P>,
+}
+
+impl<P> TrayStarts<P> {
+    pub(crate) fn new() -> Self {
+        Self { checked: None, sessions: std::collections::HashMap::new() }
+    }
+
+    pub(crate) fn update<U>(
+        &mut self,
+        id: u32,
+        changed: bool,
+        agent: &Action,
+        user: impl FnOnce() -> Option<((i32, u32), U)>,
+        exited: impl Fn(&P) -> Option<u32>,
+        launch: impl FnOnce(U) -> Option<P>,
+    ) {
+        if id == 0 || id == u32::MAX {
+            self.checked = None;
+            return;
+        }
+        if self.checked == Some(id) && !changed && *agent != Action::Retire {
+            return;
+        }
+        self.checked = None;
+        // Keep the existing crash recovery cadence. Only reconsider a
+        // launched tray on a console change or when retiring the agent.
+        self.sessions.retain(|_, start| {
+            match start.process.as_ref().and_then(&exited) {
+                Some(0) => start.process = None,
+                Some(_) => return false,
+                None => (),
+            }
+            true
+        });
+        let Some((logon, token)) = user() else { return };
+        if self.sessions.get(&id).is_none_or(|start| start.logon != logon) {
+            let Some(process) = launch(token) else { return };
+            self.sessions.insert(id, TrayStart { logon, process: Some(process) });
+        }
+        self.checked = Some(id);
     }
 }
 
@@ -528,6 +592,127 @@ mod tests {
             );
         }
         assert_eq!(reconcile(9, None, false, false, true), Action::Keep);
+    }
+
+    type TrayProcess = std::rc::Rc<std::cell::Cell<Option<u32>>>;
+
+    #[derive(Default)]
+    struct Trays {
+        starts: Vec<(u32, u32)>,
+        processes: Vec<TrayProcess>,
+    }
+
+    impl Trays {
+        fn tick(
+            &mut self,
+            service: &mut TrayStarts<TrayProcess>,
+            id: u32,
+            logon: u32,
+            agent: Option<u32>,
+            exited: bool,
+            changed: bool,
+        ) {
+            let action = reconcile(id, agent, exited, changed, false);
+            service.update(
+                id, changed, &action,
+                || Some(((0, logon), (id, logon))),
+                |p| p.get(),
+                |token| {
+                    self.starts.push(token);
+                    let process = std::rc::Rc::new(std::cell::Cell::new(None));
+                    self.processes.push(process.clone());
+                    Some(process)
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn tray_quit_survives_two_agent_restarts_and_a_transient_detach() {
+        let mut service = TrayStarts::new();
+        let mut trays = Trays::default();
+        trays.tick(&mut service, 9, 10, None, false, false);
+        trays.processes[0].set(Some(0));
+        for _ in 0..2 {
+            trays.tick(&mut service, 9, 10, Some(9), true, false);
+            trays.tick(&mut service, 9, 10, None, false, false);
+        }
+        trays.tick(&mut service, u32::MAX, 0, Some(9), false, false);
+        trays.tick(&mut service, 9, 10, None, false, false);
+        assert_eq!(trays.starts, [(9, 10)]);
+    }
+
+    #[test]
+    fn tray_starts_for_a_new_logon_even_with_a_reused_session_id() {
+        let mut service = TrayStarts::new();
+        let mut trays = Trays::default();
+        trays.tick(&mut service, 9, 10, None, false, false);
+        trays.processes[0].set(Some(0));
+        trays.tick(&mut service, 11, 11, Some(9), false, false);
+        trays.tick(&mut service, 9, 10, Some(11), false, false);
+        assert_eq!(trays.starts, [(9, 10), (11, 11)]);
+        trays.tick(&mut service, 9, 12, None, false, true);
+        assert_eq!(trays.starts, [(9, 10), (11, 11), (9, 12)]);
+    }
+
+    #[test]
+    fn tray_retries_missing_tokens_and_failed_launches_without_an_agent_restart() {
+        let mut service = TrayStarts::new();
+        let mut trays = Trays::default();
+        service.update(9, false, &Action::Spawn(9), || None::<(_, ())>, |_| None, |_| panic!());
+        service.update(9, false, &Action::Keep, || Some(((0, 10), ())), |_| None, |_| None);
+        trays.tick(&mut service, 9, 10, Some(9), false, false);
+        assert_eq!(trays.starts, [(9, 10)]);
+    }
+
+    #[test]
+    fn tray_starts_after_service_restart_for_the_same_logon() {
+        let mut trays = Trays::default();
+        let mut service = TrayStarts::new();
+        trays.tick(&mut service, 9, 10, None, false, false);
+        trays.processes[0].set(Some(0));
+        drop(service);
+        trays.tick(&mut TrayStarts::new(), 9, 10, None, false, false);
+        assert_eq!(trays.starts, [(9, 10), (9, 10)]);
+    }
+
+    #[test]
+    fn tray_inherited_from_a_previous_service_can_be_replaced_after_a_crash() {
+        let mut trays = Trays::default();
+        trays.tick(&mut TrayStarts::new(), 9, 10, None, false, false);
+        let original = trays.processes[0].clone();
+        let mut service = TrayStarts::new();
+        trays.tick(&mut service, 9, 10, None, false, false);
+        for attempted in 2..=4 {
+            assert_eq!(trays.starts.len(), attempted);
+            trays.processes.last().unwrap().set(Some(TRAY_ALREADY_RUNNING));
+            trays.tick(&mut service, 9, 10, Some(9), false, false);
+            assert_eq!(trays.starts.len(), attempted);
+            assert_eq!(trays.processes.iter().filter(|p| p.get().is_none()).count(), 1);
+            if attempted == 4 {
+                original.set(Some(1));
+            }
+            trays.tick(&mut service, 9, 10, Some(9), true, false);
+        }
+        assert_eq!(trays.starts.len(), 5);
+        assert_eq!(trays.processes[4].get(), None);
+        trays.tick(&mut service, 9, 10, Some(9), true, false);
+        assert_eq!(trays.starts.len(), 5);
+    }
+
+    #[test]
+    fn tray_running_through_agent_restart_is_not_duplicated_but_a_crash_is_retried() {
+        let mut service = TrayStarts::new();
+        let mut trays = Trays::default();
+        trays.tick(&mut service, 9, 10, None, false, false);
+        trays.tick(&mut service, 9, 10, Some(9), true, false);
+        trays.tick(&mut service, 9, 10, None, false, false);
+        assert_eq!(trays.starts.len(), 1);
+        trays.processes[0].set(Some(1));
+        trays.tick(&mut service, 9, 10, Some(9), false, false);
+        assert_eq!(trays.starts.len(), 1);
+        trays.tick(&mut service, 9, 10, Some(9), true, false);
+        assert_eq!(trays.starts.len(), 2);
     }
 
     #[test]
@@ -1267,4 +1452,151 @@ mod tests {
         assert!(!agent_ready(4, 4, true, false));
         assert!(agent_ready(4, 4, true, true));
     }
+}
+
+/// The service may force termination only after the agent signals that it
+/// has closed admission and drained withdrawals.
+#[derive(Default)]
+pub(crate) struct Retirement(Option<std::time::Instant>);
+
+impl Retirement {
+    pub(crate) fn overdue(&mut self, ready: bool, now: std::time::Instant) -> bool {
+        ready && now.duration_since(*self.0.get_or_insert(now)) >= std::time::Duration::from_secs(5)
+    }
+}
+
+/// The retirement gate has already stopped new admissions. The save
+/// barrier stays outside this timeout, even when closing a listener hangs.
+pub(crate) async fn close_listeners(retiring: bool, close: impl std::future::Future<Output = ()>) {
+    if retiring {
+        if tokio::time::timeout(std::time::Duration::from_secs(3), close).await.is_err() {
+            tracing::warn!("Listener shutdown timed out during agent retirement");
+        }
+    } else {
+        close.await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_listener_cannot_skip_or_delay_the_withdrawal_barrier() {
+    use tokio::time::{advance, Duration};
+    let (saved, save) = tokio::sync::oneshot::channel();
+    let (waiting, barrier) = tokio::sync::oneshot::channel();
+    let retirement = tokio::spawn(async move {
+        close_listeners(true, std::future::pending()).await;
+        waiting.send(()).unwrap();
+        save.await.unwrap();
+    });
+    tokio::task::yield_now().await;
+    advance(Duration::from_secs(3)).await;
+    barrier.await.unwrap();
+    advance(Duration::from_secs(60)).await;
+    assert!(!retirement.is_finished());
+    saved.send(()).unwrap();
+    retirement.await.unwrap();
+}
+
+/// A capture task may be blocked forever in a driver. The agent owns this
+/// process and has already completed all durable work.
+pub(crate) fn exit_agent(runtime: tokio::runtime::Runtime, success: bool) -> ! {
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    std::process::exit(if success { 0 } else { 1 })
+}
+
+#[test]
+fn retirement_requires_a_signal_and_gives_the_agent_time_to_exit() {
+    use std::time::{Duration, Instant};
+    let mut retirement = Retirement::default();
+    let now = Instant::now();
+    assert!(!retirement.overdue(false, now));
+    let signal = now + Duration::from_secs(600);
+    assert!(!retirement.overdue(true, signal));
+    assert!(!retirement.overdue(true, signal + Duration::from_secs(4)));
+    assert!(retirement.overdue(true, signal + Duration::from_secs(5)));
+    assert_eq!(reconcile(3, Some(3), true, false, false), Action::Retire);
+    assert_eq!(reconcile(3, None, false, false, false), Action::Spawn(3));
+}
+
+#[test]
+fn blocked_capture_worker_does_not_keep_the_agent_process_alive() {
+    use std::{process::Command, sync::mpsc, time::Duration};
+    const CHILD: &str = "DESKPANE_TEST_AGENT_EXIT";
+    if std::env::var_os(CHILD).is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let (began, started) = mpsc::channel();
+        runtime.spawn_blocking(move || {
+            began.send(()).unwrap();
+            loop { std::thread::park(); }
+        });
+        started.recv().unwrap();
+        exit_agent(runtime, true);
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "winsvc_model::blocked_capture_worker_does_not_keep_the_agent_process_alive"])
+        .env(CHILD, "1").spawn().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("blocked worker prevented exit");
+        }
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+}
+
+/// Keep only one background query. A command invalidates the outstanding
+/// response without blocking the window on a pipe or a service timeout.
+pub(crate) struct TrayPoll<T> {
+    pending: Option<std::sync::mpsc::Receiver<T>>,
+    stale: bool,
+}
+
+impl<T: Send + 'static> TrayPoll<T> {
+    pub(crate) const fn new() -> Self {
+        Self { pending: None, stale: false }
+    }
+
+    pub(crate) fn start(&mut self, query: impl FnOnce() -> T + Send + 'static, ready: impl FnOnce() + Send + 'static) -> bool {
+        if self.pending.is_some() { return false; }
+        let (send, receive) = std::sync::mpsc::channel();
+        self.pending = Some(receive);
+        self.stale = false;
+        std::thread::spawn(move || {
+            let _ = send.send(query());
+            ready();
+        });
+        true
+    }
+
+    pub(crate) fn pending(&self) -> bool { self.pending.is_some() }
+
+    pub(crate) fn invalidate(&mut self) { self.stale = true; }
+
+    pub(crate) fn take(&mut self) -> Option<T> {
+        let reply = self.pending.take()?.try_recv().ok()?;
+        (!self.stale).then_some(reply)
+    }
+}
+
+#[test]
+fn slow_service_poll_never_overlaps_or_undoes_an_action() {
+    let mut poll = TrayPoll::new();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (done, finished) = std::sync::mpsc::channel();
+    assert!(poll.start(move || wait.recv().unwrap(), move || done.send(()).unwrap()));
+    assert!(poll.pending());
+    assert!(!poll.start(|| 2, || {}));
+    poll.invalidate();
+    release.send(1).unwrap();
+    finished.recv().unwrap();
+    assert_eq!(poll.take(), None);
+    let (done, finished) = std::sync::mpsc::channel();
+    assert!(poll.start(|| 3, move || done.send(()).unwrap()));
+    finished.recv().unwrap();
+    assert_eq!(poll.take(), Some(3));
 }

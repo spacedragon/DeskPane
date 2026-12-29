@@ -14,12 +14,14 @@ use std::time::Duration;
 use deskpane_host::display_driver::{Detection, Outcome, PINNED, fetch::Step};
 use parking_lot::Mutex;
 
-use deskpane_host::local::{Device, DisconnectTarget, Request, SharingSetup, Snapshot, SystemSharing};
+mod access;
+use deskpane_host::local::{OfferId, Use, Device, DisconnectTarget, Request, SharingSetup, Snapshot, SystemSharing};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     switch::Switch,
+    menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -40,6 +42,8 @@ const QUIET: bool = cfg!(any(windows, target_os = "linux"));
 #[derive(Clone)]
 enum Action {
     Request(fn(String) -> Request, String),
+    Create(Use, bool, OfferId),
+    Void(OfferId),
     Revoke(String),
     Disconnect(DisconnectTarget),
     Service(ServiceTask),
@@ -70,6 +74,9 @@ impl Action {
     fn run(self, control: &LocalHostControl) -> std::io::Result<()> {
         match self {
             Self::Request(make, id) => control.request(make(id)),
+            Self::Void(expected) => control.request(Request::VoidCode { expected }),
+            Self::Create(purpose, audio, expected) =>
+                control.request(Request::ReplaceCode { purpose, audio: audio && purpose == Use::Temporary, expected }),
             Self::Revoke(id) => control.revoke(id),
             Self::Disconnect(target) => control.disconnect(target),
             Self::Service(task) => control.service(task),
@@ -89,6 +96,7 @@ struct Confirm {
 }
 
 pub enum LocalHostEvent {
+    Manage,
     /// A visitor just took control of this computer.
     Controlled(String),
 }
@@ -99,6 +107,8 @@ pub struct LocalHostPanel {
     router: RoleRouter,
     busy: bool,
     error: Option<String>,
+    offer: crate::model::local_host::OfferControls,
+    tray_only: bool,
     confirm: Option<Confirm>,
     #[cfg(windows)]
     gamepad_driver: Driver,
@@ -114,6 +124,11 @@ pub struct LocalHostPanel {
 }
 
 impl EventEmitter<LocalHostEvent> for LocalHostPanel {}
+
+#[cfg(windows)]
+pub struct TrayCheck;
+#[cfg(windows)]
+impl EventEmitter<TrayCheck> for LocalHostPanel {}
 
 impl LocalHostPanel {
     pub fn new(control: Arc<LocalHostControl>, cx: &mut Context<Self>) -> Self {
@@ -136,7 +151,8 @@ impl LocalHostPanel {
                 let mut round = 0u32;
                 loop {
                     // The driver changes rarely and enumerating it costs more.
-                    let driver = round.is_multiple_of(20);
+                    let Ok((revision, hidden)) = this.update(cx, |this, _| (this.offer.revision(), this.tray_only)) else { return };
+                    let driver = !hidden && round.is_multiple_of(20);
                     round = round.wrapping_add(1);
                     let control = control.clone();
                     let (status, detection) = cx
@@ -158,6 +174,7 @@ impl LocalHostPanel {
                         return;
                     }
                     let applied = this.update(cx, |this, cx| {
+                        if !this.offer.observe(revision, status.snapshot.as_ref()) { return; }
                         if let Some(drivers) = detection {
                             this.driver = drivers.0;
                             this.driver_support = drivers.1;
@@ -171,7 +188,9 @@ impl LocalHostPanel {
                     if applied.is_err() {
                         return;
                     }
-                    cx.background_executor().timer(POLL).await;
+                    // Keep the tray live without polling driver state or
+                    // repainting a closed window twice per second.
+                    cx.background_executor().timer(if hidden { Duration::from_secs(1) } else { POLL }).await;
                 }
             })
         };
@@ -189,6 +208,8 @@ impl LocalHostPanel {
             router: RoleRouter::default(),
             busy: false,
             error: None,
+            offer: Default::default(),
+            tray_only: false,
             confirm: None,
             #[cfg(windows)]
             gamepad_driver: Driver::Unknown,
@@ -203,6 +224,8 @@ impl LocalHostPanel {
     }
 
     fn apply(&mut self, status: Status, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "linux", windows))]
+        let old_tray = self.tray_only.then(|| self.tray());
         // A Host that was stopped on purpose ends its sessions at once.
         // Only a running one can be late with an answer.
         let running = matches!(
@@ -226,7 +249,35 @@ impl LocalHostPanel {
         if status.snapshot.is_some() || !running || self.router.incoming() == Incoming::Idle {
             self.status = status;
         }
+        #[cfg(windows)]
+        if self.tray_only { cx.emit(TrayCheck); }
+        #[cfg(any(target_os = "linux", windows))]
+        if old_tray.is_some_and(|old| old == self.tray()) { return; }
         cx.notify();
+    }
+
+    pub fn leave_access(&mut self) {
+        self.offer.reset();
+        self.confirm = None;
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn window_visibility(&mut self, visible: bool, hide_minimized: impl FnOnce() -> bool) -> bool {
+        if visible {
+            self.tray_only(false);
+            false
+        } else if self.incoming() >= Incoming::Viewing && hide_minimized() {
+            self.tray_only(true);
+            true
+        } else {
+            self.tray_only
+        }
+    }
+
+    pub fn tray_only(&mut self, hidden: bool) {
+        if self.tray_only != hidden { self.offer.invalidate(); }
+        self.tray_only = hidden;
+        if hidden { self.leave_access(); }
     }
 
     pub fn supported(&self) -> bool {
@@ -260,6 +311,7 @@ impl LocalHostPanel {
             .and_then(|s| s.controller.as_deref())
             .unwrap_or_default();
         TrayState {
+            access: self.tray_access(),
             visible: self.status.owner == HostOwner::Application(true)
                 && !crate::ui::chrome::hidden(),
             look: IconLook {
@@ -313,11 +365,18 @@ impl LocalHostPanel {
                 }
             },
             disconnect: snapshot.and_then(Snapshot::disconnect_target),
-            labels: MenuLabels::current(),
+            labels: MenuLabels { access: self.tray_access(), ..MenuLabels::current() },
         }
     }
 
     /// The page for a controlled computer covers the client.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn manage(&mut self, cx: &mut Context<Self>) {
+        self.router.dismiss();
+        cx.emit(LocalHostEvent::Manage);
+        cx.notify();
+    }
+
     pub fn covers_client(&self) -> bool {
         self.router.shows_host()
     }
@@ -358,9 +417,10 @@ impl LocalHostPanel {
 
     fn run(&mut self, action: Action, cx: &mut Context<Self>) {
         // Ending a session must work even while a UAC prompt is open.
-        let urgent = matches!(&action, Action::Disconnect(_) | Action::TurnOff)
+        let urgent = matches!(&action, Action::Disconnect(_) | Action::Void(_) | Action::TurnOff)
             || matches!(&action, Action::Request(make, id)
             if matches!(make(id.clone()), Request::Disconnect {}
+                | Request::VoidCode { .. } | Request::EndVisit { .. }
                 | Request::CancelCode {}
                 | Request::WithdrawKey {}
                 | Request::EndSession {}
@@ -369,6 +429,7 @@ impl LocalHostPanel {
             return;
         }
         self.busy |= !urgent;
+        let revision = self.offer.invalidate();
         self.error = None;
         let control = self.control.clone();
         cx.spawn(async move |this, cx| {
@@ -383,6 +444,11 @@ impl LocalHostPanel {
                 if !urgent {
                     this.busy = false;
                 }
+                if !this.offer.observe(revision, status.snapshot.as_ref()) {
+                    cx.notify();
+                    return;
+                }
+                this.offer.invalidate();
                 // The user closing the UAC prompt is an answer, not an error.
                 const CANCELLED: i32 = 1223;
                 this.error = result
@@ -561,13 +627,17 @@ impl LocalHostPanel {
                     .gap(px(20.0))
                     .children(self.render_request(&s, cx))
                     .when(running, |page| {
-                        page.children(
+                        page.when_some(s.access.as_ref(), |page, access| {
+                            page.child(self.render_access(&s, access, cx))
+                                .children(self.render_visitors(access, cx))
+                        }).children(
                             s.system_sharing
                                 .as_ref()
                                 .map(|sharing| self.render_system_sharing(&s, sharing, cx)),
                         )
-                        .children(self.render_session(&s, cx))
-                        .child(self.render_pairing(&s, cx))
+                        .when(s.access.is_none(), |page| page
+                            .children(self.render_session(&s, cx))
+                            .child(self.render_pairing(&s, cx)))
                     })
                     .when(
                         running
@@ -1000,12 +1070,23 @@ impl LocalHostPanel {
             .children(
                 devices
                     .iter()
-                    .enumerate()
-                    .map(|(index, device)| self.render_device(index, device, cx)),
+                    .map(|device| self.render_device(device, device.removal_name(devices), cx)),
             )
     }
 
-    fn render_device(&self, index: usize, device: &Device, cx: &mut Context<Self>) -> Div {
+    fn device_removal(device: &Device, name: &str) -> Confirm {
+        Confirm {
+            title: tr::remove_device(name),
+            detail: tr::remove_effect().into(),
+            button: tr::remove_access(),
+            danger: true,
+            action: Action::Revoke(device.id.clone()),
+        }
+    }
+
+    fn render_device(&self, device: &Device, name: String, cx: &mut Context<Self>) -> Div {
+        let (kind, _) = device.description();
+        let handle = cx.weak_entity();
         let revoke = device.clone();
         let needs_connection_code = self.status.snapshot.as_ref()
             .and_then(|s| s.system_sharing.as_ref())
@@ -1032,28 +1113,23 @@ impl LocalHostPanel {
                             .size(px(16.0))
                             .text_color(rgb(tokens::SECONDARY_FG)),
                     )
-                    .child(div().truncate().child(device.name.clone()))
-                    .child(muted(device.short_id()))
+                    .child(div().min_w_0().child(name.clone()))
+                    .child(muted(kind))
                     .when(needs_connection_code, |el| {
                         el.child(muted(tr::desktop_needs_connection_code()))
                     }),
             )
-            .child(
-                self.button(("local-revoke", index), tr::revoke_pairing(), cx, move |this, cx| {
-                    this.ask(
-                        Confirm {
-                            title: tr::revoke_question(&revoke.name, revoke.short_id()),
-                            detail: tr::revoke_detail().into(),
-                            button: tr::revoke_pairing(),
-                            danger: true,
-                            action: Action::Revoke(revoke.id.clone()),
-                        },
-                        cx,
-                    )
-                })
-                .flex_shrink_0()
-                .disabled(self.busy),
-            )
+            .child(Button::new(SharedString::from(format!("local-device-menu:{}", device.id)))
+                .accessibility_label(tr::device_actions())
+                .label("…").small().ghost().disabled(self.busy)
+                .dropdown_menu(move |menu, _, _| {
+                    let handle = handle.clone();
+                    let revoke = revoke.clone();
+                    let name = name.clone();
+                    menu.item(PopupMenuItem::new(tr::remove_access()).on_click(move |_, _, cx| {
+                        let _ = handle.update(cx, |this, cx| this.ask(Self::device_removal(&revoke, &name), cx));
+                    }))
+                }))
     }
 
     #[cfg(not(windows))]
@@ -1674,6 +1750,48 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn minimizing_to_the_tray_resets_the_next_offer_and_preserves_withdrawal_notices() {
+        use gpui_kit::AppContext as _;
+        use deskpane_host::local::{AccessPanel, NumberChange, OfferStatus, Use};
+        crate::platform::local_host::tests::isolated_test(|| {
+            let mut app = TestAppContext::single();
+            app.update(gpui_kit::init);
+            let panel = app.new(|cx| LocalHostPanel::new(Default::default(), cx));
+            panel.update(&mut app, |panel, cx| {
+                let mut status = panel.status.clone();
+                status.owner = super::HostOwner::Application(true);
+                status.snapshot = Some(super::Snapshot {
+                    enabled: true,
+                    controller: Some("Guest".into()),
+                    access: Some(AccessPanel {
+                        change: NumberChange::Changed,
+                        number: Some("482 913 053".into()),
+                        status: OfferStatus::Withdrawing,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                panel.apply(status, cx);
+                panel.offer.purpose = Use::Pair;
+                panel.offer.audio = true;
+                let previous = panel.offer.revision();
+                assert!(!panel.window_visibility(false, || false));
+                assert_eq!(panel.offer.purpose, Use::Pair);
+                assert!(panel.window_visibility(false, || true));
+                assert!(panel.tray_only && !panel.offer.audio);
+                assert_eq!(panel.offer.purpose, Use::Temporary);
+                assert_ne!(panel.offer.revision(), previous);
+                assert!(panel.tray_access().contains(super::tr::offer_saving()));
+                panel.status.snapshot.as_mut().unwrap().access.as_mut().unwrap().status = OfferStatus::RemovalFailed;
+                assert!(panel.tray_access().contains(super::tr::offer_retry()));
+                assert!(!panel.window_visibility(true, || unreachable!()));
+                assert!(!panel.tray_only);
+            });
+        });
+    }
+
+    #[test]
     fn the_panel_can_turn_off_a_host_waiting_for_its_port() {
         use gpui_kit::AppContext as _;
         crate::platform::local_host::tests::with_busy_port(|control| {
@@ -1695,6 +1813,31 @@ mod tests {
                 assert!(!panel.switch_on());
             });
         });
+    }
+
+    #[test]
+    fn removing_a_device_by_its_visible_suffix_survives_reordering() {
+        let mut devices = ["a", "b"].map(|prefix| super::Device {
+            id: format!("iroh:{}", prefix.repeat(64)),
+            // A legacy service drops the beginning to fit the type.
+            name: format!("Browser · {}", format!("{prefix}{}", "x".repeat(47)).chars().skip(10).collect::<String>()),
+            gamepad: false,
+            terminal: false,
+            file_transfer: false,
+        }).to_vec();
+        let target = devices[0].removal_name(&devices);
+        let survivor = devices[1].id.clone();
+        assert_ne!(target, devices[1].removal_name(&devices));
+        assert!(!target.contains(&devices[0].id));
+        devices.reverse();
+        let device = devices.iter().find(|d| d.removal_name(&devices) == target).unwrap();
+        let confirm = LocalHostPanel::device_removal(device, &target);
+        assert!(confirm.title.contains(&target));
+        let Action::Revoke(id) = confirm.action else { panic!() };
+        devices.retain(|d| d.id != id);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, survivor);
+        assert_eq!(devices[0].removal_name(&devices), "x".repeat(38));
     }
 
     #[test]

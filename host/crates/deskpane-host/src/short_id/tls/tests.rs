@@ -50,6 +50,10 @@ impl Desk {
         let mut rt = HostRuntime::new(store, state, desktop, true, None);
         if managed {
             rt.system_service = true;
+            rt.service_clipboard = Some(crate::service_clipboard::ServiceClipboard::new(
+                true,
+                || true,
+            ));
             rt.service_gate = Some(tokio::sync::watch::channel(true).0);
         }
         let rt = Arc::new(rt);
@@ -286,6 +290,59 @@ async fn pairs_without_quic_and_connects_again() {
                 .await,
             MessageBody::Error(_)
         ));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn panel_copies_pairs_and_revokes_without_quic() {
+    use crate::local::{LocalHost, Reach, Request, Use};
+
+    within(async {
+        let desk = Desk::with_gate(true).await;
+        let panel = LocalHost::new(desk.rt.clone(), String::new(), None, || None);
+        let empty = panel.apply(Request::PrivateStatus {}).await.unwrap();
+        assert_eq!(empty.access.as_ref().unwrap().reach, Reach::LocalOnly);
+        assert!(!empty.allows_code(Use::Temporary));
+        let request = empty.selected_code(Use::Pair, &empty).unwrap();
+        let issued = panel.apply(request).await.unwrap();
+        let current = panel.apply(Request::PrivateStatus {}).await.unwrap();
+        let code = issued.selected_copy(&current, false, false).unwrap();
+        assert_eq!(Some(&code), current.code.as_ref());
+        assert!(issued.selected_copy(&current, true, false).is_none());
+        assert!(empty.selected_code(Use::Pair, &current).is_none());
+
+        let device = SecretKey::generate();
+        let token = desk.start(&code).await.finish(&device).await.unwrap();
+        let paired = panel.apply(Request::AccessStatus {}).await.unwrap();
+        assert_eq!(paired.devices.len(), 1);
+        let entry = &paired.devices[0];
+        assert_eq!(entry.id, id(&device));
+        assert_eq!(entry.description(), (deskpane_i18n::app_kind(), "App"));
+        assert!(!entry.over_iroh());
+        assert!(issued.selected_copy(&paired, false, false).is_none());
+        assert!(matches!(
+            desk.hello(&entry.id, &token).await,
+            MessageBody::Welcome(_)
+        ));
+
+        panel
+            .apply(Request::Revoke {
+                id: entry.id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            desk.hello(&entry.id, &token).await,
+            MessageBody::Error(e) if e.code == deskpane_protocol::ErrorCode::Unauthorized
+        ));
+        assert!(panel
+            .apply(Request::AccessStatus {})
+            .await
+            .unwrap()
+            .devices
+            .is_empty());
+        assert!(desk.saved().is_empty());
     })
     .await
 }
@@ -863,11 +920,14 @@ async fn devices_with_the_same_name_can_be_told_apart() {
             desk.pair(device).await;
         }
         let saved = desk.saved();
-        assert!(saved.iter().all(|client| client.client_name == "App"));
-        let names = [0, 1].map(|i| crate::short_id::display_name(&saved[i], &saved));
-        assert!(names[0] != names[1] && names.iter().all(|name| name.starts_with("App · ")), "{names:?}");
-        // One alone needs no more than its name.
-        assert_eq!(crate::short_id::display_name(&saved[0], &saved[..1]), "App");
+        for (client, device) in saved.iter().zip(&devices) {
+            let [a, b, c, d, ..] = key(&id(device));
+            assert_eq!(client.client_name, "App");
+            assert_eq!(
+                crate::short_id::display_name(client, &saved),
+                format!("App · {a:02x}{b:02x}{c:02x}{d:02x}")
+            );
+        }
     })
     .await
 }

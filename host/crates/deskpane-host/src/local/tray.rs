@@ -61,6 +61,7 @@ pub fn service_icon_shown() -> bool {
 }
 
 const QUIT: usize = 3;
+const ACCESS: usize = 25;
 
 /// # Safety
 /// The handle must identify the caller's main window on this thread.
@@ -98,6 +99,7 @@ pub unsafe fn restore_main(hwnd: HWND) {
 pub enum TrayEvent {
     /// The icon was clicked or the application was started again.
     Open,
+    Access,
     Disconnect(DisconnectTarget),
     Quit,
 }
@@ -115,6 +117,7 @@ pub struct TrayState {
     pub visible: bool,
     pub look: IconLook,
     pub tip: String,
+    pub access: String,
     /// Somebody can be disconnected from the menu.
     pub disconnect: Option<DisconnectTarget>,
     pub notice: Option<ControlNotice>,
@@ -332,6 +335,7 @@ unsafe fn build_menu(state: &TrayState) -> HMENU {
     AppendMenuW(menu, MF_GRAYED, 0, wide(tip).as_ptr());
     AppendMenuW(menu, 0, OPEN, wide(tr::open_app()).as_ptr());
     SetMenuDefaultItem(menu, OPEN as _, 0);
+    AppendMenuW(menu, 0, ACCESS, wide(state.access.replace('&', "&&")).as_ptr());
     if let Some(target) = &state.disconnect {
         let (id, label) = match target {
             DisconnectTarget::Desktop(_) => (DISCONNECT_DESKTOP, tr::disconnect_now()),
@@ -363,6 +367,7 @@ unsafe fn menu(hwnd: HWND) {
     DestroyMenu(menu);
     match choice as usize {
         OPEN => notify(TrayEvent::Open),
+        ACCESS => notify(TrayEvent::Access),
         DISCONNECT_DESKTOP | DISCONNECT_ALL => {
             if let Some(target) = selected_disconnect(choice as usize, state.disconnect) {
                 notify(TrayEvent::Disconnect(target));

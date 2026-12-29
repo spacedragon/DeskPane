@@ -1969,6 +1969,12 @@ async fn managed_guest_blocks_pipe_and_console() {
         .is_none());
     let reply = panel.apply(Request::Generate {}).await.unwrap();
     assert!(reply.code.is_none());
+    let rejected = panel.apply(Request::CreateCode { purpose: crate::local::Use::Pair, audio: false }).await.unwrap();
+    assert_eq!(rejected.input_error.as_deref(), Some("deskpane:pair_guest_active"));
+    assert_eq!(rejected.generation_error(), Some(deskpane_i18n::pair_guest_active()));
+    let view = panel.apply(Request::AccessStatus {}).await.unwrap().access.unwrap();
+    assert_eq!(view.blocked, Some(crate::local::Block::Guest));
+    assert!(view.visitors.iter().any(|v| v.connected));
     assert_eq!(
         reply.generation_error(),
         Some(deskpane_i18n::pair_guest_active())
@@ -2528,7 +2534,15 @@ async fn review_stalled_cleanup_is_visible() {
     f.rt.codes().cleanup = Some(wait);
     f.rt.end_session(Some(&deskpane_iroh::device_id(ep.id())))
         .await;
-    tokio::time::sleep(Duration::from_secs(17)).await;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(started) = f.rt.codes().cleanup_started.as_mut() {
+                *started -= Duration::from_secs(17);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
     let status = serde_json::to_value(f.rt.status().await).unwrap();
     assert_eq!(status["desktop_restart_required"], true);
     assert_eq!(
@@ -2801,4 +2815,105 @@ async fn rollback_cannot_promote_a_browser_and_only_its_owner_can_unpair() {
         f.desktop(&browser, &auth, false, false).await.1,
         MessageBody::Error(_)
     ));
+}
+
+#[tokio::test]
+async fn panel_withdrawal_before_rename_leaves_no_pairing_on_disk() {
+    use crate::local::{LocalHost, OfferStatus, Request, Use};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    let ep = endpoint().await;
+    let offer = panel.apply(Use::Pair.request(false)).await.unwrap();
+    let expected = offer.offer_id().unwrap();
+    let code = offer.code.unwrap();
+    let started = f.rt.store.stall_next_save();
+    let save = f.exchange(&ep, &code, None, Some(f.pass()));
+    let revoke = async {
+        let release = started.await.unwrap();
+        let pending = panel.apply(Request::VoidCode { expected }).await.unwrap();
+        assert_eq!(pending.access.unwrap().status, OfferStatus::Withdrawing);
+        assert!(f.rt.store.read_state().unwrap().paired_clients.is_empty());
+        release.send(()).unwrap();
+    };
+    let ((_, result), _) = tokio::join!(save, revoke);
+    assert!(matches!(result, Message::CodeError { .. }));
+    let done = panel.apply(Request::AccessStatus {}).await.unwrap();
+    assert_eq!(done.access.unwrap().status, OfferStatus::Withdrawn);
+    assert!(f.rt.store.load_state().unwrap().paired_clients.is_empty());
+    assert!(f.rt.state.lock().await.paired_clients.is_empty());
+}
+
+#[tokio::test]
+async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write() {
+    use crate::local::{LocalHost, OfferStatus, Request, Use};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    let ep = endpoint().await;
+    let offer = panel.apply(Use::Pair.request(false)).await.unwrap();
+    let code = offer.code.unwrap();
+    let expected = offer.access.unwrap().offer_id();
+    f.rt.codes().change = crate::local::NumberChange::Changed;
+    let generation = expected.generation;
+    let cancel = || panel.apply(Request::VoidCode { expected });
+    let (tx, started) = tokio::sync::oneshot::channel();
+    *f.rt.saves.committed.lock().unwrap() = Some(tx);
+    let save = f.exchange(&ep, &code, None, Some(f.pass()));
+    let revoke = async {
+        let release = started.await.unwrap();
+        let pending = cancel().await.unwrap();
+        let receipt = pending.access.unwrap();
+        assert_eq!(receipt.status, OfferStatus::Withdrawing);
+        assert_eq!(receipt.tray_notice().as_deref(), Some(deskpane_i18n::offer_saving()));
+        for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+            let denied = panel.apply(Request::ReplaceCode { purpose, expected, audio: false }).await.unwrap();
+            assert_eq!(denied.generation_error(), Some(deskpane_i18n::offer_pending()));
+            assert_eq!(denied.offer_id(), Some(expected));
+        }
+        assert!(panel.apply(Request::Generate {}).await.is_err());
+        assert!(pending.code.is_none());
+        f.rt.codes().fail_rollback = true;
+        release.send(()).unwrap();
+    };
+    let ((_, result), _) = tokio::join!(save, revoke);
+    assert!(matches!(result, Message::CodeError { .. }));
+    let failed = panel.apply(Request::AccessStatus {}).await.unwrap();
+    assert_eq!(failed.access.as_ref().unwrap().status, OfferStatus::RemovalFailed);
+    assert_eq!(failed.access.as_ref().unwrap().tray_notice().as_deref(), Some(deskpane_i18n::offer_retry()));
+    assert!(panel.apply(Request::Generate {}).await.is_err());
+    let refused = panel.apply(Request::ReplaceCode { purpose: Use::Legacy, expected, audio: false }).await.unwrap();
+    assert_eq!(refused.generation_error(), Some(deskpane_i18n::offer_retry()));
+    for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+        assert!(!failed.allows_code(purpose));
+        let _ = panel.apply(purpose.request(false)).await;
+        let retained = panel.apply(Request::AccessStatus {}).await.unwrap().access.unwrap();
+        assert_eq!(retained.status, OfferStatus::RemovalFailed);
+        assert_eq!(retained.generation, generation);
+    }
+    assert_eq!(f.rt.store.load_state().unwrap().paired_clients.len(), 1);
+    assert!(f.rt.state.lock().await.paired_clients.is_empty());
+    assert_eq!(cancel().await.unwrap().access.unwrap().status, OfferStatus::Withdrawn);
+    assert!(panel.apply(Request::Generate {}).await.unwrap().code.is_some());
+    assert!(f.rt.store.load_state().unwrap().paired_clients.is_empty());
+}
+
+#[tokio::test]
+async fn stale_panel_cannot_invalidate_a_replacement_of_any_purpose() {
+    use crate::local::{LocalHost, OfferStatus, Request, Use};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+        let previous = panel.apply(Use::Temporary.request(false)).await.unwrap();
+        let expected = previous.offer_id().unwrap();
+        let generation = expected.generation;
+        let replacement = panel.apply(purpose.request(false)).await.unwrap().code.unwrap();
+        let current = panel.apply(Request::VoidCode { expected }).await.unwrap();
+        let access = current.access.unwrap();
+        assert_eq!(access.purpose, purpose);
+        assert_ne!(access.generation, generation);
+        assert_eq!(access.status, OfferStatus::Open);
+        let after = panel.apply(Request::PrivateStatus {}).await.unwrap();
+        assert!(after.code.as_ref() == Some(&replacement));
+        let void = panel.apply(Request::VoidCode { expected: access.offer_id() }).await.unwrap();
+        assert_eq!(void.access.unwrap().status, OfferStatus::Withdrawn);
+    }
 }

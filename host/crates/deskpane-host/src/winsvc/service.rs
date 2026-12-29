@@ -115,7 +115,7 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     }
     let mut child: Option<Agent> = None;
     let mut retry = Instant::now();
-    let mut tray_started = false;
+    let mut trays = TrayStarts::<Handle>::new();
     loop {
         let id = WTSGetActiveConsoleSessionId();
         CONSOLE.store(id, SeqCst);
@@ -123,14 +123,20 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
         if stop {
             report(SERVICE_STOP_PENDING, 0);
         }
+        if let Some(agent) = child.as_mut() {
+            let signaled = WaitForSingleObject(agent.retiring.0, 0) == WAIT_OBJECT_0;
+            if agent.retirement.overdue(signaled, Instant::now()) {
+                terminate_agent_job(&agent._job);
+            }
+        }
         let exited = child
             .as_ref()
             .is_some_and(|a| WaitForSingleObject(a.process.0, 0) != WAIT_TIMEOUT);
         let changed = LOGON_CHANGED.swap(false, SeqCst);
-        match reconcile(id, child.as_ref().map(|a| a.id), exited, changed, stop) {
+        let action = reconcile(id, child.as_ref().map(|a| a.id), exited, changed, stop);
+        match action {
             Action::Retire => {
                 drop(child.take());
-                tray_started = false;
                 retry = Instant::now() + Duration::from_millis(if exited { 2000 } else { 0 });
             }
             Action::Spawn(id) if Instant::now() >= retry => {
@@ -164,19 +170,45 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
         // While an installer still checks this start, the update may roll
         // back. A tray opened now would outlive this service and keep the
         // single instance from the restored one, so it waits for the check.
-        if !tray_started && confirm.is_none() && id != 0 && id != u32::MAX {
-            let mut token = null_mut();
-            if WTSQueryUserToken(id, &mut token) != 0 {
-                tray_started = launch(&Handle(token), &Role::Tray.argument(), None).is_ok();
-            }
+        if confirm.is_none() {
+            trays.update(
+                id,
+                changed,
+                &action,
+                || {
+                    let mut token = null_mut();
+                    checked(WTSQueryUserToken(id, &mut token)).ok()?;
+                    let token = Handle(token);
+                    Some((ipc::logon(token.0).ok()?, token))
+                },
+                |process| tray_exit_code(process.0),
+                |token| launch(&token, &Role::Tray.argument(), None).ok(),
+            );
         }
         thread::sleep(Duration::from_millis(250));
     }
     report(SERVICE_STOPPED, 0);
 }
 
+fn tray_exit_code(process: HANDLE) -> Option<u32> {
+    unsafe {
+        if WaitForSingleObject(process, 0) != WAIT_OBJECT_0 { return None; }
+        let mut code = 0;
+        checked(GetExitCodeProcess(process, &mut code)).ok()?;
+        Some(code)
+    }
+}
+
 pub fn stop_event(id: u32) -> Vec<u16> {
     wide(format!(r"Global\DeskPaneHost.Stop.{id}"))
+}
+
+pub(super) fn retiring_event(id: u32) -> Vec<u16> {
+    wide(format!(r"Global\DeskPaneHost.Retiring.{id}"))
+}
+
+fn terminate_agent_job(job: &Handle) {
+    unsafe { TerminateJobObject(job.0, 1); }
 }
 
 pub(super) fn ready_event(id: u32) -> Vec<u16> {
@@ -188,6 +220,8 @@ struct Agent {
     process: Handle,
     stop: Handle,
     ready: Option<Handle>,
+    retiring: Handle,
+    retirement: Retirement,
     update: Option<update::Handoff>,
     _job: Handle,
 }
@@ -206,6 +240,7 @@ impl Agent {
                 Ok(h)
             };
             let stop = event(stop_event(id))?;
+            let retiring = event(retiring_event(id))?;
             let ready = checking.then(|| event(ready_event(id))).transpose()?;
             // Update events are optional. A name collision must never
             // prevent the agent from starting.
@@ -248,6 +283,8 @@ impl Agent {
                 process,
                 stop,
                 ready,
+                retiring,
+                retirement: Retirement::default(),
                 update,
                 _job: job,
             })
@@ -315,6 +352,25 @@ pub(super) fn launch(token: &Handle, role: &str, job: Option<&Handle>) -> Result
 }
 
 #[test]
+fn tray_process_distinguishes_clean_exit_and_failure() -> Result<()> {
+    use std::{os::windows::io::AsRawHandle, process::Command};
+    const EXIT: &str = "DESKPANE_TEST_TRAY_EXIT";
+    if let Ok(code) = std::env::var(EXIT) {
+        std::process::exit(code.parse().unwrap());
+    }
+    assert_eq!(tray_exit_code(unsafe { GetCurrentProcess() }), None);
+    for code in [0, 1, TRAY_ALREADY_RUNNING] {
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", "winsvc::service::tray_process_distinguishes_clean_exit_and_failure"])
+            .env(EXIT, code.to_string())
+            .spawn()?;
+        child.wait()?;
+        assert_eq!(tray_exit_code(child.as_raw_handle() as _), Some(code));
+    }
+    Ok(())
+}
+
+#[test]
 fn installer_confirmation_is_specific_to_one_start() -> Result<()> {
     let id = uuid::Uuid::new_v4();
     // Simulate both ends as the unelevated test user. Production restricts
@@ -333,5 +389,38 @@ fn installer_confirmation_is_specific_to_one_start() -> Result<()> {
         assert_eq!(WaitForSingleObject(event.0, 0), WAIT_OBJECT_0);
         assert_eq!(WaitForSingleObject(other.0, 0), WAIT_TIMEOUT);
     }
+    Ok(())
+}
+
+#[test]
+fn supervisor_ends_a_stalled_job_after_the_retirement_deadline() -> Result<()> {
+    use std::{os::windows::io::AsRawHandle, process::Command};
+    const CHILD: &str = "DESKPANE_TEST_STALLED_JOB";
+    if std::env::var_os(CHILD).is_some() {
+        loop { thread::park(); }
+    }
+    let job = Handle::new(unsafe { CreateJobObjectW(null(), null()) })?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "winsvc::service::supervisor_ends_a_stalled_job_after_the_retirement_deadline"])
+        .env(CHILD, "1").spawn()?;
+    let process = child.as_raw_handle() as _;
+    let assigned = unsafe { AssignProcessToJobObject(job.0, process) };
+    if assigned == 0 {
+        let err = io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+    let mut timer = Retirement::default();
+    let started = Instant::now();
+    assert!(!timer.overdue(true, started));
+    assert_eq!(unsafe { WaitForSingleObject(process, 0) }, WAIT_TIMEOUT);
+    if timer.overdue(true, started + Duration::from_secs(5)) {
+        terminate_agent_job(&job);
+    }
+    let result = unsafe { WaitForSingleObject(process, 5000) };
+    if result != WAIT_OBJECT_0 { let _ = child.kill(); }
+    assert!(!child.wait()?.success());
+    assert_eq!(result, WAIT_OBJECT_0);
     Ok(())
 }

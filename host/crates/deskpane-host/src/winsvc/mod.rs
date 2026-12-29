@@ -141,8 +141,21 @@ fn run(role: &Role) -> Result<()> {
             let id = uuid::Uuid::parse_str(id).map_err(|_| denied())?;
             ui::review::show(Some(id.to_string()), true)
         }
-        Role::Generate if admin() && !is_system()? && installed_program()? => {
-            ui::review::show(None, true)
+        Role::ReplaceCode(purpose, expected) if admin() && !is_system()? && installed_program()? => {
+            ui::review::show_code(*purpose, Some(*expected))
+        }
+        Role::Generate | Role::TemporaryCode | Role::PairCode
+            if admin() && !is_system()? && installed_program()? => {
+            let purpose = match role {
+                Role::TemporaryCode => Use::Temporary,
+                Role::PairCode => Use::Pair,
+                _ => Use::Legacy,
+            };
+            ui::review::show_code(purpose, None)
+        }
+        Role::ChangeNumber if admin() && !is_system()? && installed_program()? => {
+            if confirm(tr::number_effect()) { call(Request::ChangeNumber {})?; }
+            Ok(())
         }
         Role::SessionKey if admin() && !is_system()? && installed_program()? => {
             crate::local::windows::copy_session_key()
