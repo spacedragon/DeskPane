@@ -59,8 +59,8 @@ impl AppController {
             tracing::warn!(kind = ?err.kind(), "could not save a pairing change");
         }
         match change {
-            Change::Pair { record, attempt, begun, request, .. } => {
-                self.pairing_written(record, attempt, begun, request, result, cx);
+            Change::Pair { record, attempt, known, request, .. } => {
+                self.pairing_written(record, attempt, known, request, result, cx);
             }
             Change::Unpair(host) => self.unpairing_written(host.host_id, result.is_ok(), cx),
             Change::Clipboard { enabled, .. } => {
@@ -103,7 +103,7 @@ impl AppController {
         &mut self,
         record: PairedHostRecord,
         attempt: Option<deskpane_code::Attempt>,
-        begun: usize,
+        known: Vec<deskpane_code::Attempt>,
         request: u64,
         result: Result<(), Arc<std::io::Error>>,
         cx: &mut Context<Self>,
@@ -148,7 +148,7 @@ impl AppController {
             self.last_connect_error.take_if(|(id, _)| *id == host_id);
         }
         let _ = self.lifecycle.on_host_paired(&host_id);
-        self.long_term_paired(&host, attempt.as_ref(), begun, cx);
+        self.long_term_paired(&host, attempt.as_ref(), &known, cx);
         let paired = tr::paired_open_desktop(&record.host_name);
         match (attempt, wanted) {
             // There is no picture to open.

@@ -217,8 +217,8 @@ impl Unfinished {
     }
 
     /// Hides what is over at once. The disk follows.
-    fn paired(&mut self, host: &str, attempt: Option<&Attempt>, later: &[Attempt]) {
-        supersede(&mut self.saved, host, attempt, later);
+    fn paired(&mut self, host: &str, attempt: Option<&Attempt>, known: &[Attempt]) {
+        supersede(&mut self.saved, host, attempt, known);
         self.over.extend(attempt);
         self.over.extend(self.saved.iter().filter(|e| e.superseded).map(|e| e.attempt));
         self.refresh();
@@ -329,16 +329,16 @@ impl AppController {
         }
     }
 
-    /// A long-term pairing is saved. The attempts at this Host that had begun
-    /// when it was queued are over, on the disk too by now.
+    /// A long-term pairing is saved. The attempts at this Host that were
+    /// `known` when it was queued are over, on the disk too by now.
     pub(super) fn long_term_paired(
         &mut self,
         host: &str,
         attempt: Option<&Attempt>,
-        begun: usize,
+        known: &[Attempt],
         cx: &mut Context<Self>,
     ) {
-        self.unfinished.paired(host, attempt, &self.codes.pending.later(begun));
+        self.unfinished.paired(host, attempt, known);
         self.refresh_unfinished(cx);
     }
 

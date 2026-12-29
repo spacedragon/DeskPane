@@ -286,7 +286,7 @@ impl PairingStore {
     ) -> std::io::Result<ClientStoreData> {
         let known = current.hosts.iter().find(|host| host.host_id == record.host_id);
         let expected = vec![known.map(Grant::of)];
-        self.save_one(Some(current), Change::Pair { record, expected, attempt: None, begun: 0, request: 0 })
+        self.save_one(Some(current), Change::Pair { record, expected, attempt: None, known: Vec::new(), request: 0 })
     }
 
     pub fn remove_host(

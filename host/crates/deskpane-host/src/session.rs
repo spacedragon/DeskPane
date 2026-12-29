@@ -2174,6 +2174,7 @@ async fn handle_control_session<S>(
                     })).await;
                     return;
                 }
+                Refusal::Paused => (ErrorCode::ControlDisabled,diagnostic("host_paused")),
                 Refusal::Busy => (ErrorCode::SessionBusy,diagnostic("deskpane:control_busy")),
                 Refusal::Taken => (ErrorCode::SessionBusy,"taken_over".into()),
                 Refusal::Denied => (ErrorCode::Unauthorized,diagnostic("deskpane:invalid_token")),
