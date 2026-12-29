@@ -1203,7 +1203,10 @@ for (const paired of [false, true]) {
     const [before] = await read(page);
     await page.evaluate(() => window.drop());
     if (paired) await hostStatus(page, /Remote control is paused.*pairing is still valid/);
-    else await problem(page, /Remote control is paused.*remaining time/);
+    else {
+      await problem(page, /Remote control is paused.*remaining time/);
+      assert.match(await page.innerText('#problem'), /new code/);
+    }
     await until('old session released', async () => !await host('active'));
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     const [after] = await read(page);
@@ -1775,4 +1778,134 @@ test('unavailable shared storage leaves manual reconnect usable after a refresh'
   assert.equal(sockets.length, 0);
   await page.click('#resume');
   await live(page);
+});
+test('rapid foreground returns regain control with a live Host', async (t) => {
+  const { page, host } = await setup(t);
+  await enter(page, await host('code'));
+  const stage = page.locator('#stage.controlling');
+  await stage.waitFor();
+  await page.evaluate(() => {
+    for (const value of [true, false, true, false]) {
+      Object.defineProperty(document, 'hidden', { configurable: true, value });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }
+    if (document.querySelector('#stage.controlling')) throw Error('stale input');
+  });
+  await stage.waitFor();
+});
+
+for (const replace of [false, true]) {
+  test(`${replace ? 'replacement' : 'ending'} aborts a stalled end notice before releasing the lock`, async (t) => {
+    const { page, host } = await setup(t);
+    await enter(page, await host('code'));
+    await live(page);
+    await page.click('#leave');
+    await until('old desktop released', async () => !await host('active'));
+    await page.evaluate(async () => {
+      const { Client } = await import(new URL('./wasm/deskpane_web.js', document.querySelector('script[src$="main.js"]').src));
+      const { held } = await navigator.locks.query();
+      const { name } = held.find((lock) => lock.name.startsWith('deskpane-visit-'));
+      window.ownsOld = async () => (await navigator.locks.query()).held.some((lock) => lock.name === name);
+      const { retryClock } = await import(new URL('./reconnect.js', document.querySelector('script[src$="main.js"]').src));
+      const schedule = retryClock.schedule;
+      retryClock.schedule = (fn, ms) => {
+        if (ms === 5000) { window.deadline = fn; return; }
+        return schedule(fn, ms);
+      };
+      Client.prototype.end_visit = function () {
+        this.abort = () => { window.aborted = true; };
+        window.started = true;
+        return new Promise(() => {});
+      };
+    });
+    if (replace) await enter(page, await host('code'));
+    else await page.click('#end');
+    await page.waitForFunction(() => window.started);
+    assert.ok(await page.evaluate(() => window.ownsOld()));
+    assert.equal(await page.evaluate(() => typeof window.deadline), 'function');
+    await page.evaluate(() => window.deadline());
+    await page.waitForFunction(async () => window.aborted && !await window.ownsOld());
+    if (replace) {
+      await live(page);
+      await page.click('#leave');
+    } else await problem(page, /Visit removed from this tab.*could not notify the Host/);
+    assert.ok(await page.isEnabled('#submit'));
+    assert.equal((await records(page)).length, replace ? 1 : 0);
+  });
+}
+
+for (const fail of [false, true]) {
+  test(`ending preserves the local cleanup warning when notification ${fail ? 'fails' : 'succeeds'}`, async (t) => {
+    const { page, host } = await setup(t);
+    await enter(page, await host('code'));
+    await live(page);
+    await page.click('#leave');
+    await page.evaluate(async ({ storage, fail }) => {
+      const { Client } = await import(new URL('./wasm/deskpane_web.js', document.querySelector('script[src$="main.js"]').src));
+      const remove = Storage.prototype.removeItem;
+      Storage.prototype.removeItem = function (key) {
+        if (key === storage) throw Error();
+        return remove.call(this, key);
+      };
+      Client.prototype.end_visit = async () => { if (fail) throw Error(); };
+    }, { storage, fail });
+    await page.click('#end');
+    await page.waitForFunction(() => !document.querySelector('#submit').disabled);
+    const check = async () => {
+      const text = await page.innerText('#problem');
+      assert.match(text, /could not remove the visit/);
+      assert.match(text, fail ? /could not notify the Host/ : /sent to the Host/);
+      assert.doesNotMatch(text, /forgot the visit/);
+    };
+    await check();
+    await page.evaluate(() => { location.hash = 'id=482913053&key=ABCDEF'; });
+    await page.waitForFunction(() => !location.hash && document.querySelector('#code').value);
+    await check();
+  });
+}
+
+test('a directory cooldown counts down without shortening the requested wait or retrying', async (t) => {
+  const { page } = await setup(t);
+  await page.evaluate(() => {
+    let now = Date.now();
+    Date.now = () => now;
+    window.advance = (ms) => { now += ms; };
+    window.calls = 0;
+    window.fetch = async () => {
+      window.calls++;
+      return Response.json({ error: 'limited' }, { status: 429, headers: { 'Retry-After': '3661' } });
+    };
+  });
+  await enter(page, 'ABCDEF');
+  await problem(page, /Too many lookups/);
+  assert.match(await page.innerText('#problem'), /1:01:01/);
+  await page.evaluate(() => window.advance(3660999));
+  await problem(page, /0:01/);
+  await enter(page, 'ABCDEF');
+  assert.equal(await page.evaluate(() => window.calls), 1);
+  await page.evaluate(() => window.advance(1));
+  await page.waitForFunction(() => !document.querySelector('#problem').textContent.includes('0:01'));
+  assert.equal(await page.evaluate(() => window.calls), 1);
+  await enter(page, 'ABCDEF');
+  await problem(page, /1:01:01/);
+  assert.equal(await page.evaluate(() => window.calls), 2);
+});
+
+test('an interrupted guest sees when a fresh code may be needed during recovery', async (t) => {
+  const { page, host } = await setup(t);
+  await page.evaluate(async () => {
+    const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+    const { open } = RelayTransport.prototype;
+    RelayTransport.prototype.open = async function (options) {
+      if (options.automatic) return new Promise(() => {});
+      const link = await open.call(this, options);
+      const { listen } = link;
+      link.listen = (on) => { window.drop = () => on.closed(false); return listen(on); };
+      return link;
+    };
+  });
+  await enter(page, await host('code'));
+  await live(page);
+  await page.evaluate(() => window.drop());
+  assert.match(await page.innerText('#cover-text'), /remote access.*new code/);
 });

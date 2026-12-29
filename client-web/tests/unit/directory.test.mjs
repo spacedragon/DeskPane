@@ -42,7 +42,7 @@ test('only the documented responses identify a missing number or a rate limit', 
   answer = Response.json({ error: 'limited' }, { status: 429, headers: { 'Retry-After': '63' } });
   await reject('limited', 63);
   answer = Response.json({ error: 'limited' }, { status: 429, headers: { 'Retry-After': '86401' } });
-  await reject('limited', 3600);
+  await reject('limited', 86401);
   answer = Response.json({ error: 'not_found' }, { status: 503 });
   await reject('unavailable', 15);
   answer = Response.json({ error: 'not_found' }, { status: 404 });
@@ -87,4 +87,29 @@ test('a paired lookup coalesces callers and rejects another public key', async (
   assert.equal(calls, 1);
   route.host = 'b'.repeat(64);
   assert.equal(await lookup(), undefined);
+});
+
+test('a cooldown protects overlapping lookups and a pending reservation', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1 });
+  globalThis.document = { querySelector: () => ({ content: 'http://localhost' }) };
+  const dir = new Directory();
+  const pending = [];
+  t.mock.method(globalThis, 'fetch', () => new Promise((resolve) => pending.push(resolve)));
+  const limit = (seconds) => Response.json({ error: 'limited' }, {
+    status: 429, headers: { 'Retry-After': String(seconds) },
+  });
+  let resume;
+  const paired = dir.lookupHost('a'.repeat(64), () => new Promise((resolve) => { resume = resolve; }));
+  const first = dir.lookup('482913053');
+  const second = dir.lookup('482913054');
+  pending[1](limit(90));
+  await assert.rejects(second, { code: 'limited' });
+  pending[0](limit(10));
+  await assert.rejects(first, { code: 'limited' });
+  t.mock.timers.tick(10_000);
+  assert.equal(dir.waitSeconds, 80);
+  resume(true);
+  await Promise.resolve();
+  assert.equal(pending.length, 2);
+  assert.equal(await paired, undefined);
 });
