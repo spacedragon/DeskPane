@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Desktop } from '../../web/js/desktop.js';
+import { Input } from '../../web/js/input.js';
 import { LanPath, selectedPath } from '../../web/js/rtc.js';
 
 test('only the selected inbound video transport classifies a direct path', () => {
@@ -35,8 +37,7 @@ test('only the selected inbound video transport classifies a direct path', () =>
 
 // Drive the same event handlers that Chrome calls, but put a watchdog tick
 // exactly between a tag arriving and the video element showing the frame.
-async function path(t) {
-  const shown = [], failures = [];
+function peer(t) {
   let now = 0, tick, draw, pc;
   const dc = { readyState: 'open', bufferedAmount: 0, send() {} };
   const replace = (name, value) => {
@@ -50,6 +51,7 @@ async function path(t) {
     codecs: [{ mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1' }],
   }) });
   replace('MediaStream', class {});
+  replace('HTMLVideoElement', class { requestVideoFrameCallback() {} });
   replace('document', { createElement: () => ({
     requestVideoFrameCallback(fn) { draw = fn; }, async play() {},
   }) });
@@ -62,20 +64,63 @@ async function path(t) {
     async getStats() { return new Map(); }
     close() {}
   });
-  const lan = new LanPath({ drawTrack: () => true, on: { shown: (f) => shown.push(f.seq) } }, null,
-    { offer() {}, ready() {}, fallback: (reason) => failures.push(reason) });
-  t.after(() => lan.close());
-  await lan.start(false);
-  pc.ontrack({ track: { kind: 'video' }, receiver: {} });
   const message = (data) => dc.onmessage({ data });
-  message('ready');
   return {
-    shown, failures, dc, lan,
+    dc,
+    ready() {
+      pc.ontrack({ track: { kind: 'video' }, receiver: {} });
+      message('ready');
+    },
     tag: (timestamp, seq) => message(JSON.stringify([timestamp, 41, seq, false])),
     draw: (rtpTimestamp) => draw(0, { rtpTimestamp }),
     at(ms, pong = true) { now = ms; if (pong) message('pong'); tick(); },
   };
 }
+
+async function path(t) {
+  const p = peer(t);
+  const shown = [], failures = [];
+  const lan = new LanPath({ drawTrack: () => true, on: { shown: (f) => shown.push(f.seq) } }, null,
+    { offer() {}, ready() {}, fallback: (reason) => failures.push(reason) });
+  t.after(() => lan.close());
+  await lan.start(false);
+  p.ready();
+  return { ...p, shown, failures, lan };
+}
+
+test('a late direct tag cannot enable input for a frame drawn while watching', (t) => {
+  const p = peer(t);
+  const sent = [];
+  let host;
+  p.dc.send = (text) => { if (text !== 'ping') sent.push(JSON.parse(text)); };
+  const input = new Input((type, payload) => desktop.input(type, payload));
+  const picture = {
+    stop() {}, drawTrack: () => true, on: { shown: (frame) => desktop.shown(frame) },
+    accept: (frame) => desktop.shown(frame),
+  };
+  const desktop = new Desktop({
+    welcome: { displays: [{ id: 'a' }], control_enabled: true, capabilities: { video_stream: true, webrtc_lan: true } },
+    listen: (sink) => { host = sink; }, send: (type, payload) => sent.push({ type, payload }), close() {},
+  }, { picture, input, control: false, codecs: ['h264'], on: { change() {}, ended() {} } });
+  t.after(() => desktop.stop());
+  desktop.start();
+  p.ready();
+  const health = (epoch) => host.message({ type: 'video_health', payload: { epoch, input_epoch: 81, latest: 2 } });
+  health(41);
+  p.tag(10, 1); p.draw(10);
+  assert.equal(desktop.lanStats.frames, 1);
+  p.draw(20);
+  desktop.control = true;
+  p.tag(20, 2);
+  input.key('key_a', true);
+  assert.deepEqual(sent.filter(({ type, payload }) => type === 'input_event' || payload.active), []);
+  assert.equal(sent.filter(({ type }) => type === 'rtc_stop').length, 1);
+  health(42);
+  assert.ok(!input.active);
+  host.video({ epoch: 42, seq: 3, key: true });
+  input.key('key_b', true);
+  assert.deepEqual(sent.slice(-3).map(({ type }) => type), ['video_presented', 'control_state', 'input_event']);
+});
 
 test('the first update after long stillness gets a full deadline', async (t) => {
   const p = await path(t);

@@ -138,7 +138,9 @@ export class Desktop {
       this.#resumedAt = this.#now();
     }
     this.#ready = false;
-    if (!wanted && this.#lan) return this.#relay('paused');
+    // A late direct tag can describe a picture drawn before this toggle.
+    // Close that path synchronously, including when resuming from watch-only.
+    if (this.#lan) return this.#relay('paused');
     this.#announce(false);
     this.#gate();
     this.#on.change();
@@ -350,11 +352,16 @@ export class Desktop {
     }
     // The Host reports its state four times a second.
     if (this.#visible && now - this.#heard > 6000) return this.#end(true);
+    // A lost or throttled request may be the last event on a still desktop.
+    // Retry against the current Host epoch even before the first presentation.
+    if (!this.#lan && this.#streaming !== null && this.#health?.epoch != null && this.#picture.refreshPending) {
+      this.#picture.ask(this.#health.epoch, 'waiting_for_key');
+    }
     if (!this.#shown) return;
     const pending = this.#shown !== this.#acked;
     const still = this.#health?.latest === this.#shown.seq && this.#health.epoch === this.#shown.epoch;
     // An idle desktop may never send another frame without a request.
-    if (still && this.#wanted && this.hostControl && this.#shown.turn !== this.#turn
+    if (still && !this.#picture.refreshPending && this.#wanted && this.hostControl && this.#shown.turn !== this.#turn
         && !this.#picture.backlog && now - this.#resumedAt >= 400) {
       this.#picture.ask(this.#shown.epoch, 'awaiting_picture');
     }

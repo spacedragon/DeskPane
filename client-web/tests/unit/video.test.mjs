@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Desktop } from '../../web/js/desktop.js';
+import { Input } from '../../web/js/input.js';
 import { Picture } from '../../web/js/video.js';
 
-test('a recovery key bypasses the old decode queue even with identical codec parameters', (t) => {
+function mockDecoders(t) {
   const decoders = [];
   globalThis.EncodedVideoChunk = class { constructor(chunk) { Object.assign(this, chunk); } };
   globalThis.VideoDecoder = class {
@@ -13,6 +15,11 @@ test('a recovery key bypasses the old decode queue even with identical codec par
     finish() { this.output({ timestamp: this.last, displayWidth: 1, displayHeight: 1, close() {} }); }
   };
   t.after(() => { delete globalThis.VideoDecoder; delete globalThis.EncodedVideoChunk; });
+  return decoders;
+}
+
+test('a recovery key bypasses the old decode queue even with identical codec parameters', (t) => {
+  const decoders = mockDecoders(t);
   const shown = [];
   const picture = new Picture({ getContext: () => ({ drawImage() {} }) }, {
     shown: (frame) => shown.push(frame.epoch), needKey() {},
@@ -31,4 +38,115 @@ test('a recovery key bypasses the old decode queue even with identical codec par
   assert.ok(!picture.waiting, 'the first delta must not cause another recovery');
   decoders[1].finish();
   assert.deepEqual(shown, [2]);
+});
+
+function session(t) {
+  const decoders = mockDecoders(t);
+  let now = 1000, host;
+  t.mock.method(performance, 'now', () => now);
+  const requests = [];
+  const picture = new Picture({ getContext: () => ({ drawImage() {} }) }, {
+    shown: (frame) => desktop.shown(frame), rtt: () => 50,
+    needKey: (epoch, reason) => desktop.needKey(epoch, reason),
+  });
+  const desktop = new Desktop({
+    welcome: { displays: [{ id: 'a' }], control_enabled: true, capabilities: { video_stream: true } },
+    listen: (sink) => { host = sink; }, close() {},
+    send(type, payload) { if (type === 'request_idr') requests.push([now, payload.epoch]); },
+  }, { picture, input: new Input(() => {}), control: true, codecs: ['h264'], on: { change() {}, ended() {} } });
+  t.after(() => desktop.stop());
+  desktop.start();
+  const health = (epoch, latest = 32) => host.message({ type: 'video_health', payload: { epoch, input_epoch: 81, latest } });
+  const frame = (epoch, seq) => host.video({
+    epoch, seq, key: seq === 1, codec: 2, data: new Uint8Array([0, 0, 1, 7, 100, 0, 33]),
+  });
+  const advance = (ms) => { now += ms; desktop.tick(); };
+  return { desktop, picture, decoders, host, health, frame, requests, advance };
+}
+
+test('a throttled repair retries the current epoch on a silent stream until a key arrives', (t) => {
+  const { desktop, picture, decoders, host, health, frame, requests, advance } = session(t);
+  health(1);
+  frame(1, 1);
+  decoders[0].finish();
+  desktop.control = false;
+  host.gap(1);
+  desktop.control = true;
+  health(2);
+  for (let seq = 1; seq <= 32; seq++) frame(2, seq);
+  assert.ok(picture.waiting);
+  assert.equal(picture.backlog, 0);
+  advance(599);
+  assert.deepEqual(requests, [[1000, 1]]);
+  advance(1);
+  assert.deepEqual(requests, [[1000, 1], [1600, 2]]);
+  // The first request got no key and the Host has since advanced.
+  health(3);
+  advance(599);
+  assert.equal(requests.length, 2);
+  advance(1);
+  assert.deepEqual(requests.at(-1), [2200, 3]);
+  frame(3, 1);
+  advance(700);
+  assert.ok(!desktop.controlling);
+  decoders.at(-1).finish();
+  assert.ok(desktop.controlling);
+  advance(1000);
+  assert.equal(requests.length, 3, 'receipt stops retries even before presentation');
+});
+
+test('recovery does not require a previous presentation and stops with the stream', (t) => {
+  const { desktop, host, health, requests, advance } = session(t);
+  health(1);
+  host.gap(1);
+  health(2);
+  advance(600);
+  assert.deepEqual(requests, [[1000, 1], [1600, 2]]);
+  desktop.visible = false;
+  advance(600);
+  desktop.visible = true;
+  health(3);
+  advance(600);
+  assert.equal(requests.length, 2, 'no repair inherited from the old stream');
+});
+
+test('an unanswered refresh on resume follows Host health until video progresses', (t) => {
+  const { desktop, decoders, health, frame, requests, advance } = session(t);
+  health(1, 1);
+  frame(1, 1);
+  decoders[0].finish();
+  desktop.control = false;
+  desktop.control = true;
+  advance(400);
+  health(2, 1);
+  advance(600);
+  assert.deepEqual(requests, [[1400, 1], [2000, 2]]);
+  frame(2, 1);
+  decoders.at(-1).finish();
+  advance(1000);
+  assert.ok(desktop.controlling);
+  assert.equal(requests.length, 2);
+});
+
+test('a new key on resume bypasses pre-resume decodes below the backlog limit', (t) => {
+  const { desktop, picture, decoders, health, frame, requests } = session(t);
+  health(1, 1);
+  frame(1, 1);
+  decoders[0].finish();
+  desktop.control = false;
+  for (let seq = 2; seq <= 20; seq++) frame(1, seq);
+  desktop.control = true;
+  frame(1, 21);
+  assert.equal(picture.backlog, 20, 'a delta still needs its reference pictures');
+  health(2, 1);
+  frame(2, 1);
+  assert.equal(picture.backlog, 1);
+  decoders[0].finish();
+  assert.ok(!desktop.controlling, 'the abandoned decoder cannot confirm the new turn');
+  decoders[1].finish();
+  assert.ok(desktop.controlling);
+  frame(2, 2);
+  frame(3, 1);
+  assert.equal(decoders.length, 2, 'do not keep restarting within the same turn');
+  assert.deepEqual(requests, [], 'a usable replacement needs no further request');
 });
