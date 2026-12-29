@@ -5,6 +5,8 @@ use deskpane_iroh::{iroh::endpoint::presets, Endpoint, EndpointAddr, RelayMode};
 use deskpane_protocol::{code::Entry, Capabilities, MessageBody, WireMessage};
 use tokio::time::timeout;
 
+mod pair_again;
+
 struct Fixture {
     desktop: Arc<MockDesktopBackend>,
     audio: Arc<AudioProbe>,
@@ -693,8 +695,8 @@ async fn start_exchange(
     text: &str,
 ) -> (
     deskpane_iroh::Connection,
-    impl AsyncWrite + Unpin,
-    impl AsyncRead + Unpin,
+    deskpane_iroh::SendStream,
+    deskpane_iroh::RecvStream,
     deskpane_code::Verified,
 ) {
     let conn = ep.connect(f.addr.clone(), ALPN).await.unwrap();
@@ -771,6 +773,62 @@ async fn quic_retry_before_finish_and_during_disk_commit() {
     })
     .await
     .unwrap()
+}
+
+/// The Host dies right after the write, before anything could undo it.
+#[tokio::test]
+async fn quic_code_stopped_during_the_save_leaves_nothing_after_a_crash() {
+    for paired_before in [false, true] {
+        let f = Fixture::new().await;
+        let device = deskpane_iroh::SecretKey::generate();
+        let mut old = None;
+        if paired_before {
+            let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+            let ep = endpoint().await;
+            let (_conn, mut tx, mut rx, verified) = start_exchange(&f, &ep, &code).await;
+            let finish = verified.finish("App".into(), Kind::App, Some(&device));
+            write(&mut tx, finish.unwrap()).await.ok().unwrap();
+            old = Some(token(read(&mut rx).await.ok().unwrap()));
+        }
+        let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+        let ep = endpoint().await;
+        let (_conn, mut tx, mut rx, verified) = start_exchange(&f, &ep, &code).await;
+        let started = f.rt.store.stall_next_save();
+        let finish = verified.finish("App".into(), Kind::App, Some(&device));
+        write(&mut tx, finish.unwrap()).await.ok().unwrap();
+        let release = started.await.unwrap();
+        assert_eq!(
+            f.rt.revoke_code().await,
+            deskpane_host_core::Revocation::Pending
+        );
+        // Keep any rollback from finishing before the Host dies.
+        let rollback = f.rt.store.stall_next_save();
+        drop(release);
+        f.rt.saves.disk.run(|| ()).await.unwrap();
+        let saved = std::fs::read(f._dir.path().join("host_state.json")).unwrap();
+        let saved: crate::config::HostState = serde_json::from_slice(&saved).unwrap();
+        let tokens = |state: &crate::config::HostState| {
+            let clients = state.paired_clients.iter();
+            clients.map(|c| c.auth_token.clone()).collect::<Vec<_>>()
+        };
+        // Stopping the new code does not touch an earlier pairing.
+        let expected = Vec::from_iter(old);
+        assert!(tokens(&saved) == expected);
+        drop(rollback);
+        assert!(matches!(
+            read(&mut rx).await,
+            Ok(Message::CodeError {
+                reason: Reason::Refused
+            })
+        ));
+        f.rt.saves_idle().await;
+        assert!(f.rt.unsaved.lock().unwrap().is_empty());
+        assert!(tokens(&*f.rt.state.lock().await) == expected);
+        assert_eq!(
+            f.rt.revoke_code().await,
+            deskpane_host_core::Revocation::Done
+        );
+    }
 }
 
 #[tokio::test]

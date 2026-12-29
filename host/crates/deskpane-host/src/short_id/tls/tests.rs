@@ -677,6 +677,69 @@ async fn closing_the_service_ends_a_waiting_connection() {
 
 /// At the limit a known device may replace its own pairing, because it proves
 /// its key. A new one finds no room, also under the name of a known one.
+/// The panel withdraws the code between the save and its acceptance, and the
+/// removal cannot be saved at first.
+#[tokio::test]
+async fn a_stopped_replacement_leaves_the_earlier_pairing_in_use() {
+    use std::sync::atomic::Ordering;
+    within(async {
+        let desk = Desk::with_gate(true).await;
+        let device = SecretKey::generate();
+        let (code, attempt, earlier) = desk.pair(&device).await;
+        let old = desk.saved();
+        let (tx, committed) = tokio::sync::oneshot::channel();
+        *desk.rt.saves.committed.lock().unwrap() = Some(tx);
+        let second = desk.code(Purpose::LongTerm).await;
+        let Started { mut wire, verified } = desk.start(&second).await;
+        let stopped = verified.attempt();
+        wire.send(finish(verified, Some(&device))).await;
+        let resume = committed.await.unwrap();
+        assert_ne!(desk.saved(), old);
+        let admitted = async || {
+            let answer = desk.hello(&id(&device), &earlier).await;
+            matches!(answer, MessageBody::Welcome(_))
+        };
+
+        desk.rt.revoke_code().await;
+        desk.rt.store.fail_next_write();
+        // The next turn is for this test. The running Host tries again every
+        // second and has to wait.
+        let turn = desk.rt.hold_saves();
+        tokio::pin!(turn);
+        tokio::select! {
+            biased;
+            _ = &mut turn => panic!("the pairing no longer holds its turn"),
+            () = std::future::ready(()) => (),
+        }
+        resume.send(()).unwrap();
+        let turn = turn.await;
+        assert_eq!(wire.result().await, Err(Reason::Refused));
+        assert_ne!(desk.saved(), old, "the removal is not saved yet");
+        assert_eq!(desk.rt.state.lock().await.paired_clients, old);
+        let unknown = desk.retry(&second, stopped).await.err();
+        assert_eq!(unknown, Some(Reason::RetryUnknown));
+        // A verified retry of the earlier attempt waits and is not used up.
+        desk.rt.saves.impatient.store(true, Ordering::Relaxed);
+        for _ in 0..6 {
+            let retried = desk.retry(&code, attempt).await.unwrap();
+            assert_eq!(retried.finish(&device).await, Err(Reason::Busy));
+        }
+        desk.rt.saves.impatient.store(false, Ordering::Relaxed);
+        let answer = desk.retry(&code, attempt).await.unwrap().finish(&device);
+        tokio::pin!(answer);
+        tokio::select! {
+            answer = &mut answer => panic!("did not wait: {answer:?}"),
+            () = tokio::time::sleep(Duration::from_millis(200)) => (),
+        }
+        drop(turn);
+        desk.rt.synchronize().await.unwrap();
+        assert_eq!(answer.await, Ok(earlier.clone()));
+        assert_eq!(desk.saved(), old);
+        assert!(admitted().await);
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_full_host_lets_a_paired_device_pair_again() {
     within(async {
