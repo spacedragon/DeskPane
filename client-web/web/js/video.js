@@ -36,6 +36,7 @@ export class Picture {
   #config = '';
   #waiting = true;
   #asked = 0;
+  refreshPending = false;
   #inside = new Map();
   #count = 0;
   #errors = [];
@@ -68,13 +69,20 @@ export class Picture {
     if (frame.key) {
       const config = codec === 'h264' ? h264Codec(frame.data) : HEVC;
       if (!config) return this.ask(frame.epoch, 'no_parameters');
-      if (config !== this.#config || this.#decoder?.state !== 'configured') this.#open(config, codec);
+      // A fresh key can replace the entire pre-resume queue, even when
+      // it is too short to trigger backlog recovery. Deltas need that queue.
+      const stale = this.backlog > 0 && this.#inside.values().next().value.turn !== frame.turn;
+      if (stale || config !== this.#config || this.#decoder?.state !== 'configured') this.#open(config, codec);
       this.stats.keys++;
       this.#waiting = false;
     } else if (this.backlog > MAX_BACKLOG) {
+      // The next key must not queue behind the very pictures it replaces.
+      // Closing also fences late output callbacks from the discarded decoder.
+      this.#drop();
       this.lost(frame.epoch, 'decoder_backlog');
       return;
     }
+    this.refreshPending = false;
     // The timestamp only has to be unique. It finds the frame again.
     const timestamp = ++this.#count * 1000;
     this.#inside.set(timestamp, frame);
@@ -152,6 +160,9 @@ export class Picture {
    * that is on its way, so the answer to the last one gets the time it needs.
    */
   ask(epoch, reason) {
+    // Remember the need even if this request is throttled. The next
+    // decodable frame cancels retries without waiting for the decoder.
+    this.refreshPending = true;
     const now = performance.now();
     if (now - this.#asked < 500 + 2 * (this.on.rtt?.() ?? 0)) return;
     this.#asked = now;
@@ -170,6 +181,7 @@ export class Picture {
     this.#drop();
     this.#waiting = true;
     this.#asked = 0;
+    this.refreshPending = false;
     if (clear) this.context.clearRect(0, 0, this.canvas.width, this.canvas.height);
   }
 }
