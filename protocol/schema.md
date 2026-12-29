@@ -370,6 +370,26 @@ map O to 0 and I or L to 1, and reject all-digit results. Both inputs are
 limited to 64 bytes before normalization. Only a user input consisting of
 six actual digits can be considered for a legacy flow.
 
+### Meaning of a refusal
+
+The same `reason` means different things before and after `code_reply`.
+Clients have to keep the two apart and must not call a code wrong because
+of a `code_error`. Only a KE2 that fails its check says that the code is
+wrong, expired, revoked or missing.
+
+| `reason` | Before `code_reply`: the code was not looked at | After `code_finish`: the code is right |
+| --- | --- | --- |
+| `refused` | Not admitted: the path is not in the LAN, the number has changed, the pass has expired, or remote access was just turned off. A client that used a number asks the directory again before the next attempt | The Host did not complete the pairing, for example because remote access was turned off or saving failed |
+| `busy` | The Host works on too many exchanges. Try again later | The Host has no room for another device or guest. For a `retry`, the result is not available yet |
+| `code_used` | Not sent | Another client, or an earlier attempt of this one, has used the code |
+| `retry_unknown` | The attempt to repeat is unknown | The result is no longer current |
+
+A `location` without `key` means that the Host has no QUIC listener. If the
+Host answers `locate` but not the reported UDP port, the client cannot know
+the reason and names the port. A `location` without `pass` means that the
+Host has no free pass. Outside the LAN the client then stops before it
+connects and tries again later.
+
 ### Frames
 
 Use the four-byte big-endian length prefix with exactly one UTF-8 JSON

@@ -1,5 +1,7 @@
 use deskpane_i18n as tr;
 pub mod client;
+pub mod code;
+pub mod directory;
 pub mod file_transfer;
 pub mod media;
 pub mod terminal;
@@ -51,6 +53,9 @@ pub struct TransportTarget {
     pub connect_timeout: Duration,
     /// Optional QUIC stream priority override (defaults to `CONTROL_STREAM_PRIORITY`).
     pub stream_priority: Option<i32>,
+    /// A paired Host that the user wants to reach, now or by reconnecting.
+    /// Only then may the directory be asked for its present relay.
+    pub wanted: bool,
 }
 
 impl TransportTarget {
@@ -62,6 +67,7 @@ impl TransportTarget {
             lan_approval: false,
             connect_timeout: Duration::from_secs(5),
             stream_priority: None,
+            wanted: false,
         }
     }
 }

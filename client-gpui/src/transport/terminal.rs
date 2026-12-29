@@ -285,11 +285,12 @@ impl Attempt {
     }
 
     async fn dial(&self) -> Result<ConnectedTransport, Failure> {
-        let target = TransportTarget::new(
+        let mut target = TransportTarget::new(
             self.record.address.clone(),
             self.record.port,
             Some(self.record.cert_fingerprint.clone()),
         );
+        target.wanted = true;
         let connected = self
             .transport
             .connect(&target)
@@ -325,7 +326,7 @@ impl Attempt {
         // The QUIC endpoint has to outlive the stream.
         let ConnectedTransport {
             stream,
-            endpoint: _endpoint,
+            mut endpoint,
             iroh_connection: _connection,
             ..
         } = connected;
@@ -337,6 +338,9 @@ impl Attempt {
         )
         .await
         .unwrap_or_else(|_| Err(Failure::Lost(tr::terminal_reply_timeout().into())))?;
+        if let Some(guard) = &mut endpoint {
+            guard.accepted();
+        }
         // A tab closed during the handshake still has to end the new shell.
         if close_rx.try_recv().is_ok() {
             return self.end_shell(reader, writer).await;
