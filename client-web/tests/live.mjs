@@ -195,7 +195,7 @@ async function run(file, seconds, report) {
   const { browser, page, network, stop } = await start();
   const result = { browser: BROWSER, version: browser.version() };
   const covered = async () => (await page.locator('#cover').innerText()).replace(/\s+/g, ' ').trim();
-  const enter = async () => { await page.fill('#key', key); await page.click('#go'); };
+  const enter = async () => { await page.locator('#legacy').evaluate((node) => { node.open = true; }); await page.fill('#key', key); await page.click('#go'); };
   const live = async (limit) => {
     await until('the picture', async () => {
       // In one step, because the cover can go away at any moment.

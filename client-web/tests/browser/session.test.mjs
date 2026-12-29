@@ -201,8 +201,8 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const { host, page } = await connected(t, { lan: true });
     await page.click('#more');
     const details = () => page.locator('#stats').innerText();
-    await until('direct media', async () => /WebRTC · LAN/.test(await details()));
-    await until('native sound', async () => /RTP Opus\s+[1-9]\d* B/.test(await details()));
+    await until('direct media', async () => /Direct · LAN/.test(await details()));
+    await until('native sound', async () => /Audio received\s+[1-9]\d* B/.test(await details()));
     await until('Opus playback', () => page.evaluate(async () => [...(await window.peer.getStats()).values()]
       .some((r) => r.type === 'inbound-rtp' && r.kind === 'audio' && r.totalSamplesReceived > 0 && r.totalAudioEnergy > 0)));
     assert.match(await details(), /Frames shown\s+[1-9]/);
@@ -453,7 +453,8 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const { host, page, seen, site } = await setup(t);
     const key = await host('key');
     await page.locator('#home').waitFor();
-    assert.equal(await page.locator('#home input').count(), 1, 'nothing else to fill in');
+    await page.click('#legacy summary');
+    assert.equal(await page.locator('#connect input').count(), 1);
     await page.fill('#key', key);
     assert.equal(await page.locator('#key').evaluate((node) => getComputedStyle(node).webkitTextSecurity), 'disc');
     await page.keyboard.press('Enter');
@@ -483,6 +484,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const { host, page, site } = await setup(t);
     await page.locator('#home').waitFor();
     const key = await host('key');
+    await page.click('#legacy summary');
     const problem = () => page.locator('#key-status').textContent();
     for (const [text, reason] of [
       ['hello', /not a complete session key/], [key.slice(0, -1), /not a complete session key/],
@@ -980,6 +982,48 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.equal(await other.inputValue('#key'), '');
     await connect(other, await host('key'));
     assert.equal((await host('sessions')).length, 1);
+  });
+
+  it('automatically resumes a legacy session while the previous socket is closing', async (t) => {
+    const { page, host } = await setup(t);
+    await page.evaluate(async () => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      window.recovery = [];
+      RelayTransport.prototype.open = async function (options) {
+        if (options.automatic) {
+          try {
+            const next = await open.call(this, options);
+            window.recovery.push('connected');
+            return next;
+          } catch (error) {
+            window.recovery.push(error.code);
+            window.releaseOldSocket();
+            throw error;
+          }
+        }
+        const link = await open.call(this, options);
+        const { close, listen } = link;
+        // Report a local loss first, but keep the old Host slot occupied
+        // until the new Hello receives its first reply.
+        link.listen = (on) => {
+          window.loseSocket = () => on.closed(false);
+          return listen(on);
+        };
+        link.close = () => { window.releaseOldSocket = close; };
+        return link;
+      };
+    });
+    await connect(page, await host('key'));
+    await page.evaluate(() => window.loseSocket());
+    await page.waitForFunction(() => window.recovery.includes('session_busy'));
+    await page.waitForFunction(() => window.recovery.includes('connected')
+      || document.querySelectorAll('#cover-actions button').length > 1);
+    const events = await page.evaluate(() => window.recovery);
+    assert.equal(events[0], 'session_busy');
+    assert.equal(events.at(-1), 'connected');
+    await page.locator('#cover').waitFor({ state: 'hidden' });
+    await moves(page);
   });
 
   it('a session comes back by itself after the network was gone', async (t) => {

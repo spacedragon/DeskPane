@@ -254,6 +254,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Set up Rust
@@ -308,7 +309,23 @@ jobs:
       - name: Package
         run: |
           scripts/package-web.sh
-          scripts/package-web.sh --name DeskPane-Web-Loopback --relay http://127.0.0.1:3340
+          scripts/package-web.sh --name DeskPane-Web-Loopback --relay http://127.0.0.1:3340 --directory http://127.0.0.1:3341
+          test "$(grep -c 'http://127.0.0.1:3341' dist/DeskPane-Web-Loopback/index.html)" = 2
+          if grep -q 'id.deskpane.app' dist/DeskPane-Web-Loopback/index.html; then exit 1; fi
+
+      - name: Compare packaged module sizes when the browser module changes
+        if: github.event_name == 'pull_request'
+        run: |
+          # Use the checked-out merge commit's first parent, even if the base has advanced.
+          BASE=$(git rev-parse HEAD^1)
+          if git diff --quiet "$BASE" HEAD -- client-web/wasm; then exit 0; fi
+          base="$RUNNER_TEMP/base"
+          mkdir -p "$base"
+          git archive "$BASE" | tar -x -C "$base"
+          CARGO_TARGET_DIR="$PWD/client-web/target" "$base/scripts/package-web.sh"
+          for file in "$base"/dist/DeskPane-Web/assets-*/js/wasm/*.wasm dist/DeskPane-Web/assets-*/js/wasm/*.wasm; do
+            echo "$file $(wc -c < "$file") bytes, $(gzip -n -9 -c "$file" | wc -c) gzip bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Browser tests (Chrome)
         run: |
@@ -316,6 +333,14 @@ jobs:
           cd client-web/tests
           npx playwright install chrome
           WEB_BROWSER=chrome npm run browser
+
+      - name: Visit and recovery tests (Firefox and WebKit)
+        working-directory: client-web/tests
+        run: |
+          npx playwright install --with-deps firefox webkit
+          for engine in firefox webkit; do
+            WEB_BROWSER="$engine" node --test --test-timeout=90000 browser/visits.test.mjs
+          done
 
   windows:
     name: Windows (Rust Win32 Host)
