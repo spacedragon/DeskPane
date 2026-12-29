@@ -1146,8 +1146,14 @@ for (const paired of [false, true]) {
     const [after] = await read(page);
     assert.ok(before.id === after.id && before.token === after.token);
     await page.click(paired ? savedConnect : '#resume');
-    await live(page);
+    // Distinguish a second refusal from waiting for the decoder after Welcome.
+    await page.waitForFunction(() => window.attempts.length >= 3 && (
+      document.querySelector('#session:not([hidden]) #host-name:not(:empty)') ||
+      document.querySelector('#home:not([hidden]) :is(#problem, #host-status):not(:empty)')
+    ));
     assert.deepEqual(await page.evaluate(() => window.attempts), [false, true, false]);
+    assert.ok(await host('active'), 'the Host accepted a manual reconnect');
+    await live(page);
   });
 }
 
@@ -1373,8 +1379,12 @@ test('paired browser reports a saved Host even when first access is denied and c
     Client.prototype.unpair = () => new Promise(() => { window.notifying = true; });
   });
   await enter(page, await host('code', 'long'));
-  await page.locator('#saved-text').filter({ hasText: /remembers .Test Host/ }).waitFor();
-  await hostStatus(page, /Allow sharing/);
+  // Check the actual refusal first, so a failed code exchange cannot
+  // surface as a timeout waiting for an unrelated saved-name label.
+  await page.locator('#host-status:not(:empty), #problem:not(:empty)').first().waitFor();
+  assert.match(await page.innerText('#host-status'), /Allow sharing/);
+  assert.ok(await page.isVisible('#saved-text'));
+  assert.match(await page.innerText('#saved-text'), /remembers “Test Host”/);
   await page.click('#saved-unpair');
   await page.click('#host-confirm');
   await page.waitForFunction(() => window.notifying);
