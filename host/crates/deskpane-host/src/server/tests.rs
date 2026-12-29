@@ -27,10 +27,10 @@ impl Desk {
         let store = HostStore::new(dir.path()).unwrap();
         let identity = store.load_or_generate_tls("localhost").unwrap();
         let mut state = store.load_state().unwrap();
-        state.paired_clients.push(PairedClient {
+        let client = |id: &str| PairedClient {
             kind: Default::default(),
-            client_id: "paired".into(),
-            client_name: "Paired".into(),
+            client_id: id.into(),
+            client_name: id.into(),
             auth_token: "token".into(),
             clipboard_enabled: false,
             file_transfer_enabled: false,
@@ -38,8 +38,10 @@ impl Desk {
             gamepad_revision: 0,
             terminal_enabled: false,
             paired_at_unix: 1,
-        });
+        };
+        state.paired_clients.push(client("paired"));
         store.save_state(&state).unwrap();
+        state.temporary.push(client("visitor"));
         let desktop = Arc::new(MockDesktopBackend::default());
         let runtime = Arc::new(HostRuntime::new(store, state, desktop, false, None));
         Self { _dir: dir, identity, runtime, arrivals: Arrivals::default() }
@@ -75,18 +77,43 @@ impl Desk {
     }
 }
 
-/// The device signs in, and the Host lets it in.
-async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) {
+async fn say_hello<S: AsyncWrite + Unpin>(stream: &mut S, id: &str, token: &str) {
     let hello = WireMessage::v1(MessageBody::Hello(Hello {
-        client_id: "paired".into(),
-        client_name: "Paired".into(),
-        auth_token: "token".into(),
+        client_id: id.into(),
+        client_name: id.into(),
+        auth_token: token.into(),
         capabilities: Capabilities::default(),
         session: None,
     }));
     write_message(stream, &hello).await.unwrap();
+}
+
+async fn welcomed<S: AsyncRead + Unpin>(stream: &mut S) {
     let answer = read_message(stream).await.unwrap().unwrap().body;
     assert!(matches!(answer, MessageBody::Welcome(_)), "{answer:?}");
+}
+
+async fn ask_to_pair<S: AsyncWrite + Unpin>(stream: &mut S, code: String) {
+    let request = MessageBody::PairRequest(PairRequest {
+        client_id: "new".into(),
+        client_name: "New".into(),
+        pairing_code: code,
+    });
+    write_message(stream, &WireMessage::v1(request)).await.unwrap();
+}
+
+async fn ping<S: AsyncWrite + Unpin>(stream: &mut S, seq: u64) {
+    let ping = MessageBody::Ping(deskpane_protocol::Ping { seq, sent_at_ms: 0 });
+    write_message(stream, &WireMessage::v1(ping)).await.unwrap();
+}
+
+async fn pong<S: AsyncRead + Unpin>(stream: &mut S, seq: u64) {
+    loop {
+        let body = read_message(stream).await.unwrap().unwrap().body;
+        if matches!(body, MessageBody::Pong(pong) if pong.seq == seq) {
+            return;
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -114,35 +141,53 @@ async fn a_connection_that_says_nothing_gives_its_place_back() {
 /// Three seconds for every flight, in both directions.
 #[tokio::test(start_paused = true)]
 async fn a_slow_network_has_the_time_to_sign_in_and_stays() {
-    let desk = Desk::new();
-    let (far, task) = desk.arrive();
-    let (near, relay) = duplex(1 << 16);
-    let ((mut far_read, mut far_write), (mut read, mut write)) =
-        (tokio::io::split(far), tokio::io::split(relay));
-    let slow = async |from: &mut (dyn AsyncRead + Send + Unpin), to: &mut (dyn AsyncWrite + Send + Unpin)| {
+    for id in ["paired", "visitor"] {
+        let desk = Desk::new();
+        let (far, task) = desk.arrive();
+        let (near, relay) = duplex(1 << 16);
+        let ((far_read, far_write), (read, write)) =
+            (tokio::io::split(far), tokio::io::split(relay));
+        let work = async {
+            let mut stream = desk.secure(near).await;
+            assert_eq!(desk.arrivals.len(), 1);
+            say_hello(&mut stream, id, "token").await;
+            welcomed(&mut stream).await;
+            assert_eq!(desk.arrivals.len(), 0);
+            // None of the limits is left. A terminal can be open for hours.
+            for seq in 0..30 {
+                ping(&mut stream, seq).await;
+                sleep(Duration::from_secs(2)).await;
+            }
+            pong(&mut stream, 29).await;
+            assert!(!task.is_finished());
+        };
+        tokio::select! {
+            () = work => (),
+            _ = async { tokio::join!(slowly(read, far_write), slowly(far_read, write)) } => {
+                panic!("the connection ended")
+            }
+        }
+    }
+}
+
+/// Everything arrives three seconds after it was sent.
+async fn slowly(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let send = async move {
         let mut data = vec![0; 1 << 16];
         while let Ok(n @ 1..) = from.read(&mut data).await {
-            sleep(Duration::from_secs(3)).await;
-            if to.write_all(&data[..n]).await.is_err() {
+            let _ = tx.send((Instant::now() + Duration::from_secs(3), data[..n].to_vec()));
+        }
+    };
+    let deliver = async move {
+        while let Some((at, data)) = rx.recv().await {
+            tokio::time::sleep_until(at).await;
+            if to.write_all(&data).await.is_err() {
                 return;
             }
         }
     };
-    let work = async {
-        let mut stream = desk.secure(near).await;
-        assert_eq!(desk.arrivals.len(), 1);
-        sign_in(&mut stream).await;
-        assert_eq!(desk.arrivals.len(), 0);
-        // None of the limits is left. A terminal can be open for hours.
-        assert!(!task.is_finished());
-        stream
-    };
-    tokio::select! {
-        _ = work => (),
-        _ = async { tokio::join!(slow(&mut read, &mut far_write), slow(&mut far_read, &mut write)) } => {
-            panic!("the connection ended")
-        }
-    }
+    tokio::join!(send, deliver);
 }
 
 /// The Host takes minutes to finish the pairing, while others keep coming.
@@ -154,12 +199,7 @@ async fn a_pairing_under_way_is_neither_cut_off_nor_replaced() {
     *desk.runtime.saves.redeemed.lock().unwrap() = Some(tx);
     let (stream, _task) = desk.arrive();
     let mut stream = desk.secure(stream).await;
-    let request = MessageBody::PairRequest(PairRequest {
-        client_id: "new".into(),
-        client_name: "New".into(),
-        pairing_code: code,
-    });
-    write_message(&mut stream, &WireMessage::v1(request)).await.unwrap();
+    ask_to_pair(&mut stream, code).await;
     let resume = redeemed.await.unwrap();
     let crowd: Vec<_> = (0..200).map(|_| desk.arrive()).collect();
     sleep(Duration::from_secs(300)).await;
@@ -167,6 +207,62 @@ async fn a_pairing_under_way_is_neither_cut_off_nor_replaced() {
     resume.send(()).unwrap();
     let answer = read_message(&mut stream).await.unwrap().unwrap().body;
     assert!(matches!(answer, MessageBody::PairResponse(answer) if answer.approved));
+}
+
+/// A device can be back while the disk still writes its pairing.
+#[tokio::test(start_paused = true)]
+async fn a_device_that_waits_for_a_slow_disk_is_neither_cut_off_nor_replaced() {
+    let desk = Desk::new();
+    let code = desk.runtime.start_pairing_window(None, crate::pairing::CODE_TTL).await;
+    let stall = desk.runtime.store.stall_next_save();
+    let (stream, _pairing) = desk.arrive();
+    let mut pairing = desk.secure(stream).await;
+    ask_to_pair(&mut pairing, code).await;
+    let resume = stall.await.unwrap();
+    let token = desk.runtime.pending_pairings().remove(0).auth_token;
+    let (stream, task) = desk.arrive();
+    let mut stream = desk.secure(stream).await;
+    say_hello(&mut stream, "new", &token).await;
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(desk.arrivals.len(), 1, "only the pairing still counts");
+    let crowd: Vec<_> = (0..200).map(|_| desk.arrive()).collect();
+    sleep(Duration::from_secs(60)).await;
+    drop(crowd);
+    assert!(!task.is_finished());
+    drop(resume);
+    welcomed(&mut stream).await;
+}
+
+/// Its place was taken in the very moment in which its message was read.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_was_replaced_starts_nothing() {
+    for pairs in [true, false] {
+        let desk = Desk::new();
+        let code = desk.runtime.start_pairing_window(None, crate::pairing::CODE_TTL).await;
+        let (mut near, far) = duplex(1 << 16);
+        let (arrival, closed) = desk.arrivals.enter([127, 0, 0, 1].into()).unwrap();
+        if pairs {
+            ask_to_pair(&mut near, code.clone()).await;
+        } else {
+            say_hello(&mut near, "paired", "token").await;
+        }
+        let crowd: Vec<_> = (0..100)
+            .map(|_| desk.arrivals.enter([127, 0, 0, 1].into()).unwrap())
+            .collect();
+        closed.await;
+        let count = desk.arrivals.len();
+        // Without the race that would end it at the next step.
+        handle_from(far, desk.runtime.clone(), None, None, Some(&arrival)).await;
+        assert!(read_message(&mut near).await.unwrap().is_none(), "no answer");
+        assert_eq!(desk.arrivals.len(), count);
+        drop((arrival, crowd));
+        // The code was not used up.
+        let (stream, _task) = desk.arrive();
+        let mut stream = desk.secure(stream).await;
+        ask_to_pair(&mut stream, code).await;
+        let answer = read_message(&mut stream).await.unwrap().unwrap().body;
+        assert!(matches!(answer, MessageBody::PairResponse(answer) if answer.approved));
+    }
 }
 
 /// Real connections. All come from the address of the paired device.
@@ -182,7 +278,8 @@ async fn a_crowd_of_strangers_does_not_keep_a_paired_device_out() {
             crowd.push(connect().await.unwrap());
         }
         let mut device = desk.secure(connect().await.unwrap()).await;
-        sign_in(&mut device).await;
+        say_hello(&mut device, "paired", "token").await;
+        welcomed(&mut device).await;
         for _ in 0..60 {
             crowd.push(connect().await.unwrap());
         }
@@ -190,14 +287,8 @@ async fn a_crowd_of_strangers_does_not_keep_a_paired_device_out() {
         assert!(!matches!(crowd[0].read(&mut [0]).await, Ok(1..)));
         let newest = crowd.last_mut().unwrap();
         assert!(timeout(Duration::from_millis(100), newest.read(&mut [0])).await.is_err());
-        let ping = MessageBody::Ping(deskpane_protocol::Ping { seq: 7, sent_at_ms: 0 });
-        write_message(&mut device, &WireMessage::v1(ping)).await.unwrap();
-        loop {
-            let body = read_message(&mut device).await.unwrap().unwrap().body;
-            if matches!(body, MessageBody::Pong(pong) if pong.seq == 7) {
-                break;
-            }
-        }
+        ping(&mut device, 7).await;
+        pong(&mut device, 7).await;
         server.shutdown().await;
     })
     .await

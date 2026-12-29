@@ -104,17 +104,26 @@ impl List {
 }
 
 impl Arrival {
-    /// It has shown a valid token and no longer counts.
-    pub(crate) fn admitted(&self) {
-        self.list.0.lock().unwrap().waiting.retain(|w| w.id != self.id);
+    /// It has shown a valid token and no longer counts. `false` if another
+    /// already has its place. Then it must end without starting anything.
+    #[must_use]
+    pub(crate) fn admitted(&self) -> bool {
+        self.leave()
     }
 
     /// It pairs right now. It still counts, but nobody takes its place.
-    pub(crate) fn keep(&self) {
+    /// `false` as above.
+    #[must_use]
+    pub(crate) fn keep(&self) -> bool {
         let mut list = self.list.0.lock().unwrap();
-        if let Some(w) = list.waiting.iter_mut().find(|w| w.id == self.id) {
-            w.kept = true;
-        }
+        let place = list.waiting.iter_mut().find(|w| w.id == self.id);
+        place.map(|w| w.kept = true).is_some()
+    }
+
+    fn leave(&self) -> bool {
+        let mut list = self.list.0.lock().unwrap();
+        let place = list.waiting.iter().position(|w| w.id == self.id);
+        place.map(|i| list.waiting.remove(i)).is_some()
     }
 
     pub(crate) fn failed(&self, why: impl std::fmt::Display) {
@@ -126,7 +135,7 @@ impl Arrival {
 
 impl Drop for Arrival {
     fn drop(&mut self) {
-        self.admitted();
+        self.leave();
     }
 }
 
@@ -213,18 +222,21 @@ mod tests {
         let mut same: Vec<_> =
             (0..PER_SOURCE).map(|_| enter(&list, "192.0.2.2").unwrap()).collect();
         assert!(stay(&mut same).await.iter().all(|stays| *stays));
-        same[0].0.keep();
+        assert!(same[0].0.keep());
         same.push(enter(&list, "::ffff:192.0.2.2").unwrap());
         assert_eq!(list.len(), PER_SOURCE + 1);
         let gone: Vec<_> = stay(&mut same).await.into_iter().map(|stays| !stays).collect();
         assert_eq!(gone.iter().position(|gone| *gone), Some(1));
         assert_eq!(gone.iter().filter(|gone| **gone).count(), 1);
         assert_eq!(stay(&mut other).await, [true]);
-        // A connection that was closed gives nothing back a second time.
+        // Whoever was closed can neither pair nor sign in any more.
+        assert!(!same[1].0.keep() && !same[1].0.admitted());
+        assert_eq!(list.len(), PER_SOURCE + 1);
+        // It gives nothing back a second time.
         drop(same.remove(1));
         assert_eq!(list.len(), PER_SOURCE + 1);
         // One that has signed in stays, and leaves its place to others.
-        same[1].0.admitted();
+        assert!(same[1].0.admitted());
         assert_eq!(list.len(), PER_SOURCE);
         same.push(enter(&list, "192.0.2.2").unwrap());
         assert!(stay(&mut same).await.iter().all(|stays| *stays));
@@ -250,7 +262,9 @@ mod tests {
         let stays = stay(&mut crowd).await;
         assert!(stays[..10].iter().all(|stays| !stays) && stays[10..].iter().all(|stays| *stays));
         // Nobody takes the place of a device that pairs.
-        few.iter().chain(&crowd).for_each(|(arrival, _)| arrival.keep());
+        for (n, (arrival, _)) in few.iter().chain(&crowd).enumerate() {
+            assert_eq!(arrival.keep(), !(few.len()..few.len() + 10).contains(&n));
+        }
         assert!(enter(&list, "203.0.113.99").is_none());
         few.pop();
         assert!(enter(&list, "203.0.113.99").is_some());

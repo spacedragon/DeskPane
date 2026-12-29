@@ -1409,8 +1409,8 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
 
     match first_msg.body {
         MessageBody::PairRequest(req) => {
-            if let Some(arrival) = arrival {
-                arrival.keep();
+            if arrival.is_some_and(|arrival| !arrival.keep()) {
+                return;
             }
             // Only iroh proves who redeems the key.
             let secret = peer.and_then(|_| Secret::from_redeem_code(&req.pairing_code));
@@ -2083,8 +2083,8 @@ async fn handle_control_session<S>(
         let known = st.paired_clients.iter().any(matches)
             || runtime.saves.pairing(&hello.client_id, &hello.auth_token);
         // The token is right, so what follows may take its time.
-        if let Some(arrival) = arrival.filter(|_| visitor || known) {
-            arrival.admitted();
+        if (visitor || known) && arrival.is_some_and(|arrival| !arrival.admitted()) {
+            return;
         }
         let refreshed = if !visitor && known {
             drop(st);
