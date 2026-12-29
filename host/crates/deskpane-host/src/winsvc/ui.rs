@@ -538,6 +538,10 @@ fn dispatch_disconnect(hwnd: HWND, target: DisconnectTarget) -> Result<()> {
 
 unsafe fn menu(hwnd: HWND) {
     let v = view();
+    popup(hwnd, build_menu(&v), &v);
+}
+
+unsafe fn build_menu(v: &View) -> HMENU {
     let menu = CreatePopupMenu();
     let item = |id, label: &str, flags| AppendMenuW(menu, flags, id, wide(label).as_ptr());
     item(0, TITLE, MF_GRAYED);
@@ -587,8 +591,7 @@ unsafe fn menu(hwnd: HWND) {
     }
     item(OPEN, tr::open_app(), 0);
     SetMenuDefaultItem(menu, OPEN as _, 0);
-    if v.snapshot.as_ref().is_some_and(|s| s.code.is_some()
-        && s.access.as_ref().is_none_or(|a| a.purpose != Use::Legacy)) {
+    if v.snapshot.as_ref().is_some_and(|s| s.code.is_some()) {
         item(COPY_CODE, tr::copy_code(), 0);
     }
     for (id, name, _, enabled) in v.buttons() {
@@ -623,7 +626,7 @@ unsafe fn menu(hwnd: HWND) {
     }
     item(0, "", MF_SEPARATOR);
     item(EXIT, tr::quit_tray(), 0);
-    popup(hwnd, menu, &v);
+    menu
 }
 
 unsafe fn copy(hwnd: HWND, text: String, private: bool) -> Result<()> {
@@ -683,8 +686,11 @@ unsafe fn offer_action(hwnd: HWND, id: usize, original: Option<&Snapshot>) -> Re
         if payload(shown, &latest).is_none() { return Err(changed()); }
         let shown = shown.clone();
         let target = hwnd as usize;
+        let send = action_client();
+        #[cfg(test)]
+        let copy = tests::clipboard();
         background(hwnd, COPY, move || {
-            let fresh = call(panel_request())?;
+            let fresh = send(panel_request())?;
             let text = payload(&shown, &fresh)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
             copy(target as HWND, text, id != NUMBER)
@@ -1499,6 +1505,7 @@ mod tests {
 
     #[derive(Default)]
     struct Agent {
+        writes: Vec<(String, bool)>,
         requests: Vec<Request>,
         replies: std::collections::VecDeque<Result<Snapshot>>,
     }
@@ -1507,6 +1514,53 @@ mod tests {
         static AGENT: Arc<Mutex<Agent>> = Arc::default();
         static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static QUIT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn clipboard() -> impl FnOnce(HWND, String, bool) -> Result<()> + Send {
+        let agent = AGENT.with(Arc::clone);
+        move |_, text, private| {
+            agent.lock().unwrap().writes.push((text, private));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn both_service_menus_copy_legacy_digits_without_a_route() {
+        for extended in [false, true] {
+            for blank in [false, true] {
+                let mut shown = Snapshot {
+                    code: Some("123456".into()), seconds: 30,
+                    access: extended.then(|| AccessPanel { purpose: Use::Legacy, ..Default::default() }),
+                    ..Default::default()
+                };
+                if blank {
+                    shown.addresses.lan = Some("  ".into());
+                    shown.addresses.ticket = Some("\t".into());
+                }
+                VIEW.with_borrow_mut(|v| v.snapshot = Some(shown.clone()));
+                AGENT.with(|agent| agent.lock().unwrap().replies.push_back(Ok(shown.clone())));
+                // Hold the queue so the real copy worker can run synchronously.
+                OPERATIONS.with_borrow_mut(|ops| ops.running = Some(GENERATE));
+                unsafe {
+                    let menu = build_menu(&view());
+                    for id in [COPY, COPY_CODE] {
+                        assert_eq!(GetMenuState(menu, id as u32, MF_BYCOMMAND), 0);
+                    }
+                    DestroyMenu(menu);
+                    assert!(offer_action(null_mut(), COPY, Some(&shown)).is_err());
+                    assert!(OPERATIONS.with_borrow(|ops| ops.queue.is_empty()));
+                    offer_action(null_mut(), COPY_CODE, Some(&shown)).unwrap();
+                }
+                let (_, work) = OPERATIONS.with_borrow_mut(|ops| ops.queue.pop_front().unwrap());
+                work().unwrap();
+                AGENT.with(|agent| {
+                    let mut agent = agent.lock().unwrap();
+                    assert_eq!(std::mem::take(&mut agent.writes), [("123456".to_owned(), true)]);
+                });
+                OPERATIONS.with_borrow_mut(|ops| ops.running = None);
+                assert!(!OPERATIONS.with_borrow(Operations::busy));
+            }
+        }
     }
 
     pub(super) fn action_running() -> Result<Option<bool>> {
