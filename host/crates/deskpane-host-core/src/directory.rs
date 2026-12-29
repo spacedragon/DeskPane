@@ -119,6 +119,7 @@ pub struct Reporter {
     corrected: bool,
     change: bool,
     blocked_until: u64,
+    recovery_bypass: bool,
     next: u64,
     backoff: u64,
     suggestion: Option<(u64, u64)>,
@@ -259,13 +260,12 @@ impl Reporter {
         let ordinary = put_allowed
             && (!known || self.saved.force || due || (stable && (move_due || confirmation_due)));
         let change = std::mem::take(&mut self.change);
-        // Only the first due recovery can bypass a previous bad_request.
-        // After that, a rejected recovery PUT must respect its own hold.
+        // Only a hold already in effect at the time of the change can be bypassed.
         let recovery = self
             .saved
             .recover
             .as_mut()
-            .filter(|wait| now.mono_ms >= wait.end && (put_allowed || !wait.is_empty()));
+            .filter(|wait| now.mono_ms >= wait.end && (put_allowed || self.recovery_bypass));
         if !change && !ordinary && recovery.is_none() {
             return None;
         }
@@ -370,6 +370,7 @@ impl Reporter {
             Reply::Accepted(n) => return self.confirm(now, relay, n, change),
             Reply::Unavailable(delay) if change => {
                 let wait = if delay == 0 { 10_000 } else { delay.min(DAY) };
+                self.recovery_bypass = now.mono_ms < self.blocked_until;
                 self.saved.recover = Some(now.mono_ms..now.mono_ms.saturating_add(wait));
             }
             Reply::Clock(t) | Reply::Conflict(t) => {
@@ -403,6 +404,7 @@ impl Reporter {
                     } else {
                         7 * DAY + rand::thread_rng().gen_range(0..DAY)
                     };
+                    self.recovery_bypass = false;
                     self.blocked_until = now.mono_ms.saturating_add(wait);
                 }
             }
@@ -1225,6 +1227,22 @@ mod tests {
         r.respond(t(1), Reply::BadRequest);
         assert!(r.poll(t(2), &key(), true, true).is_none());
         check_recovery_schedule(r, 2);
+    }
+
+    #[test]
+    fn a_newer_bad_move_holds_the_pending_recovery() {
+        let mut r = ready();
+        r.observe(t(0), Some(OTHER), false);
+        assert!(r.change(t(0)));
+        assert!(r.poll(t(0), &key(), false, false).unwrap().change);
+        r.respond(t(0), Reply::parse(429, b"error code: 1015", Some(120)));
+        assert!(!r.poll(t(30_000), &key(), false, false).unwrap().change);
+        r.respond(t(30_000), Reply::BadRequest);
+        for time in [120_000, r.blocked_until - 1] {
+            assert!(r.poll(t(time), &key(), true, true).is_none());
+        }
+        assert!(r.usable_number().is_none());
+        assert!(!r.poll(t(r.blocked_until), &key(), false, false).unwrap().change);
     }
 
     #[test]
