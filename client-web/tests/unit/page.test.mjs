@@ -67,6 +67,7 @@ test('a lost session is retried, a refused one is not', () => {
     }
     assert.equal(retryDelay(busy, { ...state, busyElapsed: 12_000 }), null);
     assert.equal(retryDelay(busy, { ...state, automatic: false }), null);
+    assert.equal(retryDelay({ kind: 'host', code: 'control_disabled' }, { ...state, resuming: true }), null);
     assert.equal(retryDelay({ ...busy, holder: 'guest' }, state), null);
     assert.equal(retryDelay({ ...busy, message: 'taken_over' }, state), null);
   }

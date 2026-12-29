@@ -73,6 +73,14 @@ const TEXT = {
   e_move_timeout: ['The other tab did not respond. Disconnect it there and try again.', '其他标签页未响应。请在该页断开后重试。', '其他分頁未回應。請在該分頁中斷連線後重試。'],
   e_pair_moved: ['Opened in another tab. Continue there.', '已在其他标签页打开，请在那里继续。', '已在其他分頁開啟，請在該處繼續。'],
   e_pair_taken: ['A paired device took over this Host. Connect again when it disconnects.', '已配对设备接管了此主机，请在对方断开后重新连接。', '已配對裝置接管了此主機，請在對方中斷連線後重新連線。'],
+  e_pair_disabled: [
+    'Remote control is paused on the Host. Your pairing is still valid. Resume control on the Host, then reconnect.',
+    '主机已暂停“本机被控”，配对仍然有效。请在主机上重新开启后再连接。',
+    '主機已暫停「本機受控」，配對仍然有效。請在主機上重新開啟後再連線。'],
+  e_control_disabled: [
+    'Remote control is paused on the Host. Resume control on the Host, then reconnect within the remaining time.',
+    '主机已暂停“本机被控”。请在主机上重新开启，并在剩余时间内重连。',
+    '主機已暫停「本機受控」。請在主機上重新開啟，並在剩餘時間內重新連線。'],
   e_pair_busy: ['Another device is using this Host. Try again when it disconnects.', '其他设备正在使用此主机，请在对方断开后重试。', '其他裝置正在使用此主機，請在對方中斷連線後重試。'],
   e_pair_prepare: [
     'Browser pairing storage failed before confirmation. The code was not used. Allow site storage, free space or leave private browsing, then try again.',
@@ -223,7 +231,10 @@ const TEXT = {
     '主机没有响应，请确认它已开机、联网并开启“本机被控”',
     '主機沒有回應，請確認它已開機、連上網路並啟用「本機受控」'],
   e_host_timeout: ['The Host did not answer in time. Try again.', '主机未及时响应，请重试。', '主機未及時回應，請重試。'],
-  e_connection_lost: ['Connection lost. Check your network and try again.', '连接已中断，请检查网络后重试。', '連線已中斷，請檢查網路後重試。'],
+  e_connection_lost: [
+    'Connection lost. The network may be down or remote access may be off on the Host. Check both and try again.',
+    '连接已中断。可能是网络异常，或主机已关闭“本机被控”。请检查后重试。',
+    '連線已中斷。可能是網路異常，或主機已關閉「本機受控」。請檢查後重試。'],
   e_session_busy: [
     'Another device is using this Host. Disconnect it there or try again later',
     '其他设备正在使用此主机，请先断开它或稍后重试',

@@ -1115,6 +1115,42 @@ test('paired browser refuses a failed readback before proof and distinguishes lo
   assert.equal((await savedBrowsers(host)).length, 1);
 });
 
+for (const paired of [false, true]) {
+  test((paired ? 'paired browser' : 'guest') + ' keeps manual access when remote access is turned off', async (t) => {
+    const { page, host } = await setup(t);
+    await page.evaluate(async () => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      window.attempts = [];
+      RelayTransport.prototype.open = async function (options) {
+        window.attempts.push(options.automatic);
+        if (options.automatic) throw { kind: 'host', code: 'control_disabled', message: 'host_paused' };
+        const link = await open.call(this, options);
+        const { listen } = link;
+        link.listen = (on) => { window.drop = () => on.closed(false); return listen(on); };
+        return link;
+      };
+    });
+    if (paired) await pair(page, host);
+    else {
+      await enter(page, await host('code'));
+      await live(page);
+    }
+    const read = paired ? vault : records;
+    const [before] = await read(page);
+    await page.evaluate(() => window.drop());
+    if (paired) await hostStatus(page, /Remote control is paused.*pairing is still valid/);
+    else await problem(page, /Remote control is paused.*remaining time/);
+    await until('old session released', async () => !await host('active'));
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    const [after] = await read(page);
+    assert.ok(before.id === after.id && before.token === after.token);
+    await page.click(paired ? savedConnect : '#resume');
+    await live(page);
+    assert.deepEqual(await page.evaluate(() => window.attempts), [false, true, false]);
+  });
+}
+
 test('paired browser keeps authorization failures and refuses credentials after site data is cleared', async (t) => {
   const { page, host } = await setup(t);
   await pair(page, host);
