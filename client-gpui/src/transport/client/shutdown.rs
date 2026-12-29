@@ -328,12 +328,14 @@ async fn last_window_waits_for_desktop_exit() {
         }
         let budget = Duration::from_millis(if deferred.get() { 850 } else { 200 });
         let host = async {
-            tokio::time::sleep_until((start + Duration::from_millis(220)).into()).await;
             let mut payload = vec![0; frame.len() - 4];
             peer.read_exact(&mut payload).await.unwrap();
             assert_eq!(payload, frame[4..]);
             assert_eq!(read_message(&mut peer).await.unwrap(), Some(remove()));
             assert_eq!(read_message(&mut peer).await.unwrap(), None);
+            // Later than GPUI waits. The client takes 500 ms for this end, but
+            // only 250 ms for the frame above.
+            tokio::time::sleep_until((start + Duration::from_millis(220)).into()).await;
             if !silent { tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap(); }
         };
         tokio::time::timeout(budget, async {
