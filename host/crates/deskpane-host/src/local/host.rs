@@ -856,11 +856,15 @@ mod tests {
             assert!(!json.contains(&code));
             assert_eq!(json.contains("\"access\""), new);
         }
-        let mut private = host.apply(Request::PrivateStatus {}).await.unwrap();
+        host.publish_addresses(Some("192.0.2.7:39450".into()));
+        {
+            let mut codes = host.runtime.codes();
+            codes.directory = crate::directory::DirectoryAccess::Public;
+            codes.number = Some(deskpane_code::Number::parse("100000006").unwrap());
+        }
+        let private = host.apply(Request::PrivateStatus {}).await.unwrap();
         assert!(private.code.as_deref() == Some(&code));
-        let access = private.access.as_mut().unwrap();
-        access.reach = Reach::Ready;
-        access.number = Some("100 000 006".to_owned());
+        assert_eq!(private.access.as_ref().unwrap().reach, Reach::Ready);
         assert!(is_pairing_info(&private.invitation(true).unwrap()));
         assert!(is_pairing_info(&private.invitation(false).unwrap()));
         let pair = create(Use::Pair).await.unwrap();

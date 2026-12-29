@@ -3,10 +3,12 @@ use std::sync::Arc;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
+use crate::arrivals::{Arrival, Arrivals, Door, HANDSHAKE};
 use crate::config::TlsIdentity;
 use crate::session::HostRuntime;
 use crate::short_id;
@@ -73,6 +75,7 @@ pub async fn start_tls_server(
     let join_handle = tokio::spawn(async move {
         let mut policy = Box::pin(runtime.watch_state());
         let mut codes = Box::pin(short_id::maintain_without_quic(runtime.clone()));
+        let (arrivals, mut door) = (Arrivals::default(), Door::default());
         loop {
             tokio::select! {
                 () = &mut policy => unreachable!("runs until the server stops"),
@@ -87,28 +90,25 @@ pub async fn start_tls_server(
                     }
                     break;
                 }
-                accept_res = listener.accept() => {
-                    match accept_res {
-                        Ok((tcp_stream, peer_addr)) => {
-                            let _ = tcp_stream.set_nodelay(true);
-                            let acceptor = acceptor.clone();
-                            let runtime = runtime.clone();
-                            tokio::spawn(async move {
-                                match acceptor.accept(tcp_stream).await {
-                                    Ok(tls_stream) => {
-                                        tracing::debug!(%peer_addr, "TLS handshake succeeded");
-                                        short_id::tls::serve(tls_stream, runtime, peer_addr, certificate).await;
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(%peer_addr, "TLS handshake failed: {e}");
-                                    }
-                                }
-                            });
+                (tcp_stream, peer_addr) = door.next(|| listener.accept()) => {
+                    let Some((arrival, closed)) = arrivals.enter(peer_addr.ip()) else {
+                        continue;
+                    };
+                    let _ = tcp_stream.set_nodelay(true);
+                    let (acceptor, runtime) = (acceptor.clone(), runtime.clone());
+                    let work = async move {
+                        if let Some(stream) = handshake(tcp_stream, acceptor, &arrival).await {
+                            short_id::tls::serve(stream, runtime, peer_addr, certificate, &arrival)
+                                .await;
                         }
-                        Err(e) => {
-                            tracing::error!("TCP accept error: {e}");
+                    };
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            biased;
+                            () = closed => (),
+                            () = work => (),
                         }
-                    }
+                    });
                 }
             }
         }
@@ -120,3 +120,22 @@ pub async fn start_tls_server(
         join_handle,
     })
 }
+
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    acceptor: TlsAcceptor,
+    arrival: &Arrival,
+) -> Option<TlsStream<S>> {
+    match tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
+        Ok(Ok(stream)) => {
+            tracing::debug!(ip = %arrival.ip, "TLS handshake succeeded");
+            return Some(stream);
+        }
+        Ok(Err(e)) => arrival.failed(format_args!("TLS handshake failed: {e}")),
+        Err(_) => arrival.failed("TLS handshake timed out"),
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

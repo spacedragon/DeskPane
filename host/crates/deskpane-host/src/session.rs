@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc, Mutex};
 use uuid::Uuid;
 
+use crate::arrivals::Arrival;
 use crate::audio_stream::{default_audio_stream_provider, ActiveAudioStream, AudioStreamProvider};
 use crate::clipboard::{ClipboardCoordinator, WriteFailure};
 use crate::service_clipboard::LocalCopy;
@@ -1313,7 +1314,7 @@ pub(crate) async fn handle_peer<S>(
 pub(crate) async fn handle_from<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S, runtime: Arc<HostRuntime>,
     iroh_conn: Option<deskpane_iroh::Connection>, route_ticket: Option<String>,
-    ip: Option<std::net::IpAddr>,
+    arrival: Option<&Arrival>,
 ) {
     let mut closed = runtime.panel_closed.clone();
     if let Some(closed) = &mut closed {
@@ -1334,11 +1335,11 @@ pub(crate) async fn handle_from<S: AsyncRead + AsyncWrite + Unpin>(
                 biased;
                 _ = cancelled => (),
                 _ = permit.changed() => (),
-                _ = dispatch(&mut stream, runtime, iroh_conn, route_ticket, ip) => (),
+                _ = dispatch(&mut stream, runtime, iroh_conn, route_ticket, arrival) => (),
             }
         }
     } else {
-        dispatch(&mut stream, runtime, iroh_conn, route_ticket, ip).await;
+        dispatch(&mut stream, runtime, iroh_conn, route_ticket, arrival).await;
     }
 }
 
@@ -1347,7 +1348,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
     runtime: Arc<HostRuntime>,
     iroh_conn: Option<deskpane_iroh::Connection>,
     route_ticket: Option<String>,
-    ip: Option<std::net::IpAddr>,
+    arrival: Option<&Arrival>,
 ) {
     if let Some(conn) = iroh_conn
         .as_ref()
@@ -1360,13 +1361,19 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
         crate::short_id::serve(&mut stream, runtime, conn).await;
         return;
     }
+    let ip = arrival.map(|arrival| arrival.ip);
+    // Anybody can cause this over TCP as often as they like.
+    let failed = |why: &str| match arrival {
+        Some(arrival) => arrival.failed(why),
+        None => tracing::warn!("{why}"),
+    };
     // First message must be either PairRequest or Hello.
     let (first_msg,intent) =
         match tokio::time::timeout(Duration::from_secs(10), crate::short_id::initial(&mut stream,&runtime,ip,iroh_conn.as_ref().map(|c| c.remote_id()))).await {
             Ok(Ok(Some(msg))) => msg,
             Ok(Ok(None)) => return,
             Ok(Err(_)) => {
-                tracing::warn!("invalid initial message");
+                failed("invalid initial message");
                 let _ = write_message(
                     &mut stream,
                     &WireMessage::v1(MessageBody::Error(ErrorMessage {
@@ -1379,7 +1386,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 return;
             }
             Err(_) => {
-                tracing::warn!("initial handshake timed out");
+                failed("initial handshake timed out");
                 return;
             }
         };
@@ -1412,6 +1419,9 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
 
     match first_msg.body {
         MessageBody::PairRequest(req) => {
+            if arrival.is_some_and(|arrival| !arrival.keep()) {
+                return;
+            }
             // Only iroh proves who redeems the key.
             let secret = peer.and_then(|_| Secret::from_redeem_code(&req.pairing_code));
             if let Some(secret) = secret {
@@ -1484,7 +1494,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                 },
-                _ = handle_control_session(&mut stream, runtime.clone(), hello, iroh_conn, route_ticket, disconnect, intent) => (),
+                _ = handle_control_session(&mut stream, runtime.clone(), hello, iroh_conn, route_ticket, disconnect, intent, arrival) => (),
             }
         }
         _ => {
@@ -1694,21 +1704,19 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     use crate::policy::{Handoff, Nearby, PairOutcome};
     use tokio::io::AsyncReadExt;
     let full = runtime.slots_reserved(&current, &client_id);
-    let valid = || match &method {
-        Pairing::Code(_) => true,
-        Pairing::Nearby(_, check) => {
-            let idle = {
-                let codes = runtime.codes();
-                codes.live.is_none() && !codes.legacy_guest && codes.reservation.is_none()
-            };
-            idle && runtime.service_gate.as_ref().is_none_or(|g| *g.borrow()) && check()
+    let nearby_idle = || {
+        let Pairing::Nearby(_, check) = &method else { return None };
+        if !check() || runtime.service_gate.as_ref().is_some_and(|gate| !*gate.borrow()) {
+            return None;
         }
+        let codes = runtime.codes();
+        (codes.live.is_none() && !codes.legacy_guest && codes.reservation.is_none()).then_some(codes)
     };
     let retry = || runtime.retry_nearby(&client_id);
     let reason = match &method {
         Pairing::Code(code) => runtime.codes().redeem(code, full).err(),
         Pairing::Nearby(reason, _) => {
-            if !valid() {
+            if nearby_idle().is_none() {
                 if reason.is_none() {
                     retry();
                 }
@@ -1792,7 +1800,7 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             // Never hold the state lock across a disk or network wait. The
             // device is only listed once this is decided. Should it be back
             // before that, `saves.pairing` makes it wait.
-            let open = !generation.revoked() && current.control_enabled && valid();
+            let open = !generation.revoked() && current.control_enabled && nearby_idle().is_some();
             drop(current);
             // From here to the receipt nothing may await. Otherwise a request
             // cancelled in between leaves a saved pairing that nobody received,
@@ -1804,11 +1812,9 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             } else if let Err(e) = commit_here(staged) {
                 tracing::error!("failed to save paired client: {e}");
                 PairOutcome::Failed
-            } else if !valid() {
-                PairOutcome::RouteChanged
-            } else {
-                // The rename ran without the state lock. A request cancelled
-                // meanwhile must not be answered with a token.
+            } else if let Some(_idle) = nearby_idle() {
+                // Keep the desktop idle through the nonblocking write. The
+                // grant lock also excludes cancellation during that write.
                 match runtime.saves.send_if_valid(&generation, || {
                     deskpane_protocol::encode_frame(&response).is_ok_and(|bytes| {
                         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -1820,9 +1826,15 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
                     Some(true) => PairOutcome::Saved,
                     Some(false) => PairOutcome::Undelivered,
                 }
+            } else {
+                PairOutcome::RouteChanged
             };
             let _ = receipt.send(outcome);
-            saved.await
+            // Publication or rollback continues even if the peer has left.
+            tokio::select! {
+                _ = stream.read_u8() => return,
+                result = saved => result,
+            }
         }
         result = &mut saved => result,
     };
@@ -2053,6 +2065,7 @@ impl Access {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_control_session<S>(
     stream: &mut S,
     runtime: Arc<HostRuntime>,
@@ -2061,6 +2074,7 @@ async fn handle_control_session<S>(
     route_ticket: Option<String>,
     disconnect: tokio::sync::watch::Sender<()>,
     intent: crate::short_id::Intent,
+    arrival: Option<&Arrival>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -2078,8 +2092,13 @@ async fn handle_control_session<S>(
         let matches = |c: &crate::config::PairedClient| c.client_id == hello.client_id
             && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes());
         let visitor = st.temporary.iter().any(matches);
-        let refreshed = if !visitor && (st.paired_clients.iter().any(matches)
-            || runtime.saves.pairing(&hello.client_id, &hello.auth_token)) {
+        let known = st.paired_clients.iter().any(matches)
+            || runtime.saves.pairing(&hello.client_id, &hello.auth_token);
+        // The token is right, so what follows may take its time.
+        if (visitor || known) && arrival.is_some_and(|arrival| !arrival.admitted()) {
+            return;
+        }
+        let refreshed = if !visitor && known {
             drop(st);
             let result = runtime.refresh_state().await;
             st = runtime.state.lock().await;
@@ -4663,6 +4682,52 @@ async fn a_failed_nearby_response_keeps_the_slot_until_its_removal_is_saved() {
     assert!(rt.unsaved.lock().unwrap().is_empty());
     assert!(!rt.slots_reserved(&disk, "next"));
     assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
+}
+
+#[tokio::test]
+async fn nearby_rechecks_desktop_after_the_last_route_check() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    let runtime = rt.clone();
+    let checks = AtomicUsize::new(0);
+    let check = move || {
+        // A desktop starts during the route check just after the rename.
+        if checks.fetch_add(1, Ordering::Relaxed) + 1 == 5 {
+            runtime.codes().legacy_guest = true;
+        }
+        true
+    };
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(check))).await;
+    let msg = read_message(&mut peer).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert!(!response.approved && response.auth_token.is_none());
+    assert_eq!(response.reason.as_deref(), Some(deskpane_iroh::approval::ROUTE_CHANGED));
+    assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
+}
+
+#[tokio::test]
+async fn nearby_client_can_leave_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    let (tx, answered) = tokio::sync::oneshot::channel();
+    *rt.saves.answered.lock().unwrap() = Some(tx);
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    let runtime = rt.clone();
+    let pair = tokio::spawn(async move {
+        complete_pairing(&mut out, &runtime, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    });
+    let publish = answered.await.unwrap();
+    let msg = read_message(&mut peer).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert!(response.approved);
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(2), pair).await.expect("still waiting for publication").unwrap();
+    publish.send(()).unwrap();
+    rt.saves_idle().await;
+    let current = rt.state.lock().await;
+    assert_eq!(current.paired_clients[0].auth_token, response.auth_token.unwrap());
 }
 
 #[tokio::test]

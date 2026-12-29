@@ -130,6 +130,9 @@ impl Desk {
         self.rt.store.read_current().unwrap().paired_clients
     }
     async fn hello(&self, id: &str, token: &str) -> MessageBody {
+        self.open_session(id, token).await.1
+    }
+    async fn open_session(&self, id: &str, token: &str) -> (ClientStream<TcpStream>, MessageBody) {
         let mut stream = self.plain().await;
         let hello = WireMessage::v1(MessageBody::Hello(Hello {
             client_id: id.into(),
@@ -141,11 +144,12 @@ impl Desk {
         deskpane_protocol::write_message(&mut stream, &hello)
             .await
             .unwrap();
-        deskpane_protocol::read_message(&mut stream)
+        let reply = deskpane_protocol::read_message(&mut stream)
             .await
             .unwrap()
             .unwrap()
-            .body
+            .body;
+        (stream, reply)
     }
     /// Asks for a pairing in the old way, with a valid code.
     async fn six_digits(&self, name: &str) -> MessageBody {
@@ -321,10 +325,8 @@ async fn panel_copies_pairs_and_revokes_without_quic() {
         assert_eq!(entry.description(), (deskpane_i18n::app_kind(), "App"));
         assert!(!entry.over_iroh());
         assert!(issued.selected_copy(&paired, false, false).is_none());
-        assert!(matches!(
-            desk.hello(&entry.id, &token).await,
-            MessageBody::Welcome(_)
-        ));
+        let (mut session, reply) = desk.open_session(&entry.id, &token).await;
+        assert!(matches!(reply, MessageBody::Welcome(_)));
 
         panel
             .apply(Request::Revoke {
@@ -332,6 +334,16 @@ async fn panel_copies_pairs_and_revokes_without_quic() {
             })
             .await
             .unwrap();
+        // A revoked desktop can close directly or send a final error first.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(message) = deskpane_protocol::read_message(&mut session).await.unwrap() {
+                if let MessageBody::Error(e) = message.body {
+                    assert!(e.fatal && e.code == deskpane_protocol::ErrorCode::Unauthorized);
+                }
+            }
+        })
+        .await
+        .expect("the revoked TLS session stayed open");
         assert!(matches!(
             desk.hello(&entry.id, &token).await,
             MessageBody::Error(e) if e.code == deskpane_protocol::ErrorCode::Unauthorized
@@ -343,6 +355,37 @@ async fn panel_copies_pairs_and_revokes_without_quic() {
             .devices
             .is_empty());
         assert!(desk.saved().is_empty());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn void_before_tls_claim_rejects_the_finish() {
+    within(async {
+        let desk = Desk::with_gate(true).await;
+        let code = desk.code(Purpose::LongTerm).await;
+        let started = desk.start(&code).await;
+        desk.rt.revoke_code().await;
+        assert_eq!(started.finish(&SecretKey::generate()).await, Err(Reason::Refused));
+        assert!(desk.saved().is_empty());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn disconnect_stops_an_unclaimed_tls_exchange() {
+    use crate::local::{LocalHost, Request};
+
+    within(async {
+        let desk = Desk::with_gate(true).await;
+        let panel = LocalHost::new(desk.rt.clone(), String::new(), None, || None);
+        let code = desk.code(Purpose::LongTerm).await;
+        let mut started = desk.start(&code).await;
+        panel.apply(Request::Disconnect {}).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), started.wire.stream.read_u8()).await;
+        assert!(matches!(closed, Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+        assert!(desk.saved().is_empty());
+        desk.start(&code).await.finish(&SecretKey::generate()).await.unwrap();
     })
     .await
 }
@@ -1016,6 +1059,85 @@ async fn wrong_codes_over_tls_and_quic_count_together() {
         }
         assert!(desk.saved().is_empty());
         server.shutdown().await;
+    })
+    .await
+}
+
+/// Opens connections that say nothing until the first of them has to go. By
+/// then every older one that could be replaced is gone as well.
+async fn crowd(desk: &Desk) -> Vec<TcpStream> {
+    let mut crowd = Vec::new();
+    for _ in 0..100 {
+        crowd.push(TcpStream::connect(desk.server.local_addr).await.unwrap());
+    }
+    assert!(!matches!(crowd[0].read(&mut [0]).await, Ok(1..)));
+    crowd
+}
+
+#[tokio::test]
+async fn a_crowd_only_replaces_a_pairing_before_its_proof() {
+    within(async {
+        let desk = Desk::new().await;
+        let code = desk.code(Purpose::LongTerm).await;
+        let mut early = desk.start(&code).await;
+        let strangers = crowd(&desk).await;
+        assert!(read(&mut early.wire.stream).await.is_err(), "it was replaced");
+        assert!(desk.saved().is_empty());
+        drop(strangers);
+
+        // The same code still works. This time the crowd comes after the proof.
+        let stall = desk.rt.store.stall_next_save();
+        let started = desk.start(&code).await;
+        let device = SecretKey::generate();
+        let pairing = started.finish(&device);
+        tokio::pin!(pairing);
+        let resume = tokio::select! {
+            result = &mut pairing => panic!("{result:?}"),
+            resume = stall => resume.unwrap(),
+        };
+        let _strangers = crowd(&desk).await;
+        drop(resume);
+        let token = pairing.await.unwrap();
+        let answer = desk.hello(&id(&device), &token).await;
+        assert!(matches!(answer, MessageBody::Welcome(_)), "{answer:?}");
+    })
+    .await
+}
+
+/// Its place is taken while its proof is on the way. Here nothing else ends the
+/// connection, so only the check after the proof keeps the code.
+#[tokio::test]
+async fn a_proof_that_comes_after_the_replacement_uses_up_nothing() {
+    within(async {
+        let mut desk = Desk::new().await;
+        let code = desk.code(Purpose::LongTerm).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let real = std::mem::replace(
+            &mut desk.server.local_addr,
+            listener.local_addr().unwrap(),
+        );
+        let arrivals = crate::arrivals::Arrivals::default();
+        let (arrival, closed) = arrivals.enter([127, 0, 0, 1].into()).unwrap();
+        let identity = desk.rt.store.load_or_generate_tls("localhost").unwrap();
+        let acceptor = crate::server::build_tls_acceptor(&identity).unwrap();
+        let (rt, certificate) = (desk.rt.clone(), desk.certificate);
+        let host = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            serve(stream, rt, peer, certificate, &arrival).await;
+        });
+        let started = desk.start(&code).await;
+        let _crowd: Vec<_> =
+            (0..100).map(|_| arrivals.enter([127, 0, 0, 1].into()).unwrap()).collect();
+        closed.await;
+        let device = SecretKey::generate();
+        assert_eq!(started.finish(&device).await, Err(Reason::Busy));
+        host.await.unwrap();
+        assert!(desk.saved().is_empty());
+
+        desk.server.local_addr = real;
+        desk.start(&code).await.finish(&device).await.unwrap();
+        assert_eq!(desk.saved().len(), 1);
     })
     .await
 }

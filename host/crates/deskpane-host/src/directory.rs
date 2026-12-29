@@ -177,6 +177,35 @@ pub(crate) async fn run_report<F: std::future::Future<Output = bool>>(
     (update, saved && accepted)
 }
 
+pub(crate) const PUBLIC_DIRECTORY: &str = "https://id.deskpane.app";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DirectoryAccess {
+    #[default]
+    Off,
+    AppOnly,
+    Public,
+}
+
+// Use the same normalized URL for the request, its cache and link eligibility.
+pub(crate) fn report_url(base: &str, default_relay: bool) -> Option<(reqwest::Url, DirectoryAccess)> {
+    let url = format!("{}/v1/host", base.trim_end_matches('/'));
+    let mut parsed = reqwest::Url::parse(&url).ok()?;
+    parsed.set_fragment(None);
+    if parsed.scheme() != "https"
+        && !(parsed.scheme() == "http"
+            && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")))
+    {
+        return None;
+    }
+    let access = if default_relay && parsed.as_str() == format!("{PUBLIC_DIRECTORY}/v1/host") {
+        DirectoryAccess::Public
+    } else {
+        DirectoryAccess::AppOnly
+    };
+    Some((parsed, access))
+}
+
 pub(crate) struct Directory {
     change: ChangeSlot,
     task: tokio::task::JoinHandle<()>,
@@ -185,7 +214,9 @@ pub(crate) struct Directory {
 impl Drop for Directory {
     fn drop(&mut self) {
         self.task.abort();
-        self.runtime.codes().number = None;
+        let mut codes = self.runtime.codes();
+        codes.number = None;
+        codes.directory = DirectoryAccess::Off;
     }
 }
 impl Directory {
@@ -212,21 +243,15 @@ impl Directory {
         endpoint: Endpoint,
         key: SecretKey,
         base: String,
+        default_relay: bool,
     ) -> Option<Self> {
-        let url = format!("{}/v1/host", base.trim_end_matches('/'));
-        let mut parsed = reqwest::Url::parse(&url).ok()?;
-        parsed.set_fragment(None);
-        if parsed.scheme() != "https"
-            && !(parsed.scheme() == "http"
-                && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")))
-        {
-            return None;
-        }
+        let (url, access) = report_url(&base, default_relay)?;
         let client = client().ok()?;
         let path = runtime
             .store
             .dir()
-            .join(snapshot_name(endpoint.id(), &parsed));
+            .join(snapshot_name(endpoint.id(), &url));
+        runtime.codes().directory = access;
         let change = ChangeSlot::default();
         let idle = change.clone();
         let rt = runtime.clone();
@@ -298,7 +323,7 @@ impl Directory {
                     continue;
                 };
                 let click = deadline.zip(pending.as_ref()).filter(|_| report.change);
-                let send = put(&client, &url, std::mem::take(&mut report.body));
+                let send = put(&client, url.as_str(), std::mem::take(&mut report.body));
                 let (update, durable_put) = run_report(
                     &mut reporter,
                     report,

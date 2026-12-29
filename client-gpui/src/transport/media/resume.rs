@@ -134,6 +134,10 @@ pub(super) async fn gap(key: bool) -> VideoTrace {
     let (go, mut start) = tokio::sync::oneshot::channel();
     // Forward only between the two ephemeral loopback endpoints. Reorder
     // opaque packets without touching their contents. Hold retransmits too.
+    // The first ones held can be acknowledgements or probes without video, so
+    // more are kept back than there can be of those. The rest leaves a hole.
+    const HOLE: usize = 8;
+    const AFTER: usize = 3;
     let relay = tokio::spawn(async move {
         let mut client = None;
         let mut buf = [0u8; 65536];
@@ -143,9 +147,11 @@ pub(super) async fn gap(key: bool) -> VideoTrace {
         loop {
             tokio::select! {
                 _=&mut start,if phase==0=>{phase=1;at=Instant::now();}
-                _=tokio::time::sleep_until((at+Duration::from_millis(95)).into()),if phase==1=>{
-                    assert!(held.len()>=5,"insufficient flight: {}",held.len());
-                    for p in held.drain(2..5) {socket.send_to(&p,client.unwrap()).await.unwrap();}
+                // Only a key frame has a deadline that this progress moves.
+                _=tokio::time::sleep_until((at+Duration::from_millis(if key {95} else {0})).into()),
+                    if phase==1 && (key || held.len()>=HOLE+AFTER)=>{
+                    assert!(held.len()>=HOLE+AFTER,"insufficient flight: {}",held.len());
+                    for p in held.drain(HOLE..HOLE+AFTER) {socket.send_to(&p,client.unwrap()).await.unwrap();}
                     phase=2;
                 }
                 _=tokio::time::sleep_until((at+Duration::from_millis(230)).into()),if phase==2=>{

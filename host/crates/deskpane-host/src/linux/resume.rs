@@ -795,6 +795,8 @@ mod tests {
             () = next.watch_state() => unreachable!(),
             result = tokio::time::timeout(Duration::from_secs(10), swept) => result.unwrap(),
         }
+        // The file goes before the cleanup ends, which holds the lock until then.
+        next.saves_idle().await;
         assert!(a.exists());
 
         // On-demand startup recovers as well and keeps its own consent.
