@@ -29,14 +29,16 @@ pub enum Change {
     /// that it came from, `request` whatever its sender knows it by. It takes
     /// the place of what this app knows, a pairing or none (see `expected`), so
     /// it undoes neither a newer pairing nor a removal by another client. The
-    /// settings of the record are only for a new device. `known` are the
-    /// attempts at this Host at that time. Only those are over with it.
+    /// settings of the record are only for a new device, except with
+    /// `settings`. `known` are the attempts at this Host at that time. Only
+    /// those are over with it.
     Pair {
         record: PairedHostRecord,
         expected: Vec<Option<Grant>>,
         attempt: Option<Attempt>,
         known: Vec<Attempt>,
         request: u64,
+        settings: bool,
     },
     /// Only counts once it is saved.
     Unpair(PairedHostRecord),
@@ -78,7 +80,7 @@ impl Change {
             return Err(io::Error::other("Saved pairings changed"));
         }
         match self {
-            Self::Pair { record, expected, .. } => {
+            Self::Pair { record, expected, settings, .. } => {
                 if is_visit(&record.host_id) {
                     return Err(io::Error::other("a visit is never saved"));
                 }
@@ -93,12 +95,17 @@ impl Change {
                     hosts.push(new);
                     return Ok(true);
                 };
-                // Whoever changed the settings of the device last has decided.
                 let (Some(host), Some(new)) = (hosts[index].as_object_mut(), new.as_object_mut())
                 else {
                     return Err(io::Error::other("Invalid pairing"));
                 };
-                new.retain(|key, _| key != "clipboardEnabled" && key != "selectedDisplayId");
+                if *settings {
+                    // Without a choice of a screen the record has no such key.
+                    host.remove("selectedDisplayId");
+                } else {
+                    // Whoever changed them last has decided.
+                    new.retain(|key, _| key != "clipboardEnabled" && key != "selectedDisplayId");
+                }
                 host.append(new);
             }
             Self::Unpair(host) => {
@@ -281,7 +288,8 @@ impl Pairings {
         let expected = [self.shown(), self.newest()]
             .map(|list| list.hosts.iter().find(|h| h.host_id == record.host_id).map(Grant::of));
         let known = self.pending.known(&Place::of(&record));
-        self.change(Change::Pair { record, expected: expected.into(), attempt, known, request });
+        let expected = expected.into();
+        self.change(Change::Pair { record, expected, attempt, known, request, settings: false });
     }
 
     pub fn set_clipboard(self: &Arc<Self>, host_id: &str, enabled: bool) {

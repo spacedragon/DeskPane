@@ -74,6 +74,7 @@ fn pairing_store_reads_swift_client_hosts_json_compatibly() {
     let updated = store
         .upsert_host(PairedHostRecord {
             selected_display_id: Some("example-display-2".to_string()),
+            clipboard_enabled: false,
             ..host.clone()
         }, &loaded)
         .unwrap();
@@ -81,10 +82,18 @@ fn pairing_store_reads_swift_client_hosts_json_compatibly() {
         updated.hosts[0].selected_display_id.as_deref(),
         Some("example-display-2")
     );
+    let reloaded = PairingStore::new(path.clone()).load();
+    assert_eq!(reloaded.hosts[0].selected_display_id.as_deref(), Some("example-display-2"));
+    assert!(!reloaded.hosts[0].clipboard_enabled);
     let saved_text = std::fs::read_to_string(&path).unwrap();
     assert!(saved_text.contains("\"clientId\""));
     assert!(saved_text.contains("\"certFingerprint\""));
     assert!(saved_text.contains("\"selectedDisplayId\""));
+
+    // No choice of a screen is a setting too.
+    let host = PairedHostRecord { selected_display_id: None, ..updated.hosts[0].clone() };
+    store.upsert_host(host, &updated).unwrap();
+    assert_eq!(PairingStore::new(path.clone()).load().hosts[0].selected_display_id, None);
 }
 
 #[test]
