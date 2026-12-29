@@ -217,8 +217,8 @@ impl Unfinished {
     }
 
     /// Hides what is over at once. The disk follows.
-    fn paired(&mut self, host: deskpane_iroh::EndpointId, attempt: Option<&Attempt>, later: &[Attempt]) {
-        supersede(&mut self.saved, host, attempt, later);
+    fn paired(&mut self, host: deskpane_iroh::EndpointId, attempt: Option<&Attempt>, known: &[Attempt]) {
+        supersede(&mut self.saved, host, attempt, known);
         self.over.extend(attempt);
         self.over.extend(self.saved.iter().filter(|e| e.superseded).map(|e| e.attempt));
         self.refresh();
@@ -329,18 +329,18 @@ impl AppController {
         }
     }
 
-    /// A long-term pairing is saved. The attempts at this Host that had begun
-    /// when it was queued are over, on the disk too by now.
+    /// A long-term pairing is saved. The attempts at this Host that were
+    /// `known` when it was queued are over, on the disk too by now.
     pub(super) fn long_term_paired(
         &mut self,
         host_id: &str,
         attempt: Option<&Attempt>,
-        begun: usize,
+        known: &[Attempt],
         cx: &mut Context<Self>,
     ) {
         let key = host_id.strip_prefix(deskpane_iroh::PREFIX).and_then(|key| key.parse().ok());
         let Some(key) = key else { return };
-        self.unfinished.paired(key, attempt, &self.codes.pending.later(begun));
+        self.unfinished.paired(key, attempt, known);
         self.refresh_unfinished(cx);
     }
 

@@ -41,17 +41,18 @@ struct Saved {
 
 /// A long-term pairing with `host` was saved, by this attempt or without a
 /// code. It and earlier ones, which come later in the list, are not offered.
-/// `later` are those that began while the pairing waited to be saved.
+/// `known` are those that existed when the pairing was queued. Any other may be
+/// newer, also from another process, and stays until the Host answers for it.
 pub fn supersede(
     list: &mut [Pending],
     host: deskpane_iroh::EndpointId,
     attempt: Option<&Attempt>,
-    later: &[Attempt],
+    known: &[Attempt],
 ) -> bool {
     let own = list.iter().position(|entry| Some(&entry.attempt) == attempt);
     let mut changed = false;
     for entry in list.iter_mut().skip(own.unwrap_or(0)) {
-        if !entry.superseded && entry.host() == Some(host) && !later.contains(&entry.attempt) {
+        if !entry.superseded && entry.host() == Some(host) && known.contains(&entry.attempt) {
             entry.superseded = true;
             changed = true;
         }
@@ -62,8 +63,8 @@ pub fn supersede(
 pub struct PendingStore {
     path: PathBuf,
     turn: Mutex<()>,
-    /// The attempts since the start of the app, in order.
-    begun: Mutex<Vec<Attempt>>,
+    /// What this process has written or read since its start.
+    seen: Mutex<Vec<(deskpane_iroh::EndpointId, Attempt)>>,
 }
 
 fn now() -> u64 {
@@ -118,17 +119,30 @@ impl Pending {
 
 impl PendingStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, turn: Mutex::default(), begun: Mutex::default() }
+        Self { path, turn: Mutex::default(), seen: Mutex::default() }
     }
 
-    /// How many attempts have begun so far. It never waits for the disk.
-    pub fn begun(&self) -> usize {
-        self.begun.lock().len()
+    /// The attempts at this Host by now, in the file and in memory. The window
+    /// asks, so a write that is on its way is not waited for. Its attempt is in
+    /// memory, and one of another process that is missed just stays.
+    pub fn known(&self, host: deskpane_iroh::EndpointId) -> Vec<Attempt> {
+        if let Some(_turn) = self.turn.try_lock()
+            && let Ok((list, _)) = self.read()
+        {
+            self.see(&list);
+        }
+        let seen = self.seen.lock();
+        seen.iter().filter(|(of, _)| *of == host).map(|(_, attempt)| *attempt).collect()
     }
 
-    /// Those that came after the first `begun`.
-    pub fn later(&self, begun: usize) -> Vec<Attempt> {
-        self.begun.lock().get(begun..).unwrap_or_default().to_vec()
+    fn see(&self, list: &[Pending]) {
+        let mut seen = self.seen.lock();
+        for entry in list {
+            let Some(host) = entry.host() else { continue };
+            if !seen.contains(&(host, entry.attempt)) {
+                seen.push((host, entry.attempt));
+            }
+        }
     }
 
     /// The entries that can still be repeated, newest first.
@@ -141,11 +155,12 @@ impl PendingStore {
         if stale && let Err(err) = self.write(&list) {
             tracing::warn!(kind = ?err.kind(), "could not drop expired pairing attempts");
         }
+        self.see(&list);
         list
     }
 
     pub fn add(&self, entry: Pending) -> io::Result<()> {
-        self.begun.lock().push(entry.attempt);
+        self.see(std::slice::from_ref(&entry));
         let _turn = self.turn.lock();
         let (mut list, _) = self.read()?;
         list.insert(0, entry);
@@ -170,11 +185,11 @@ impl PendingStore {
         &self,
         host: deskpane_iroh::EndpointId,
         attempt: Option<&Attempt>,
-        begun: usize,
+        known: &[Attempt],
     ) -> io::Result<()> {
         let _turn = self.turn.lock();
         let (mut list, mut changed) = self.read()?;
-        changed |= supersede(&mut list, host, attempt, &self.later(begun));
+        changed |= supersede(&mut list, host, attempt, known);
         let before = list.len();
         list.retain(|entry| Some(&entry.attempt) != attempt);
         if changed || list.len() != before { self.write(&list) } else { Ok(()) }
@@ -272,19 +287,24 @@ mod tests {
         let state = || -> Vec<_> {
             PendingStore::new(store.path.clone()).list().iter().map(|e| (e.attempt[0], e.superseded)).collect()
         };
-        // All began before the pairing, except in the last step.
-        store.paired(host.host().unwrap(), Some(&[2; 16]), store.begun()).unwrap();
+        let id = host.host().unwrap();
+        store.paired(id, Some(&[2; 16]), &store.known(id)).unwrap();
         assert_eq!(state(), [(3, false), (9, false), (1, true)]);
         // Paired again without a code.
-        store.paired(host.host().unwrap(), None, store.begun()).unwrap();
+        store.paired(id, None, &store.known(id)).unwrap();
         assert_eq!(state(), [(3, true), (9, false), (1, true)]);
-        store.paired(entry(4, 0).host().unwrap(), Some(&[4; 16]), store.begun()).unwrap();
+        store.paired(entry(4, 0).host().unwrap(), Some(&[4; 16]), &store.known(id)).unwrap();
         assert_eq!(state().len(), 3);
         // The approval was slow to save, and the user began another attempt.
-        let begun = store.begun();
+        let known = store.known(id);
         store.add(at(5)).unwrap();
-        store.paired(host.host().unwrap(), None, begun).unwrap();
+        store.paired(id, None, &known).unwrap();
         assert_eq!(state(), [(5, false), (3, true), (9, false), (1, true)]);
+        // What another process has added by now is known without a `list`.
+        PendingStore::new(store.path.clone()).add(at(6)).unwrap();
+        let mut known = store.known(id);
+        known.sort();
+        assert_eq!(known, [[1; 16], [2; 16], [3; 16], [5; 16], [6; 16]]);
     }
 
     #[test]
