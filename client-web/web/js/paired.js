@@ -7,10 +7,30 @@ import { RelayTransport } from './transport.js';
 const $ = (id) => document.getElementById(id);
 const lockName = (entry) => 'deskpane-desktop-' + entry.host;
 
+// A reload may outlive its old connection. Carry a one-use hint in this
+// tab only, without storing a Host identifier or any pairing credentials.
+const CLOSING = 'deskpane.closing.v1';
+
+function afterReload() {
+  try {
+    const value = sessionStorage.getItem(CLOSING);
+    if (!value) return;
+    sessionStorage.removeItem(CLOSING);
+    if (performance.getEntriesByType('navigation')[0]?.type === 'reload') return JSON.parse(value);
+  } catch { /* An ordinary manual connection still works. */ }
+}
+
+async function pairingTag(entry) {
+  const bytes = new TextEncoder().encode(entry.id);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return new Uint8Array(digest, 0, 16).join('.');
+}
+
 // The vault belongs to the profile. Only an open desktop holds a Host lock.
 // A handoff asks the old tab to disconnect, never to send its credentials.
 export function setupPaired({ viewer, client, directory, show, render, busy, current }) {
   let live, prompt, notice, list, moving, remembered;
+  let recent = afterReload();
   const pairs = new Pairings((error) => {
     if (error) notice = error;
     else if (live && !find(live.entry)) {
@@ -115,7 +135,9 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
 
   function stop(error) {
     if (!live) return false;
-    const { entry, channel, release } = live;
+    const { entry, channel, release, connected, tag } = live;
+    if (connected && !error) recent = { tag, at: Date.now() };
+    window.removeEventListener('beforeunload', depart);
     live = null;
     $('remembered').hidden = true;
     viewer.leave();
@@ -158,8 +180,10 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
           && entry.relay === offered.relay && !candidate(entry)) {
         entry = { ...entry, candidate: offered.candidate };
       }
+      const tag = await pairingTag(entry);
+      if (!valid()) return;
       const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(lockName(entry)) : null;
-      const session = live = { entry, channel, release };
+      const session = live = { entry, channel, release, tag };
       release = null;
       if (channel) receiveMove(channel, () => {
         if (live === session) {
@@ -174,6 +198,10 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
         directory, pairs, make: (route) => new RelayTransport(client(route)), takeOverRelay,
         ready(error) {
           if (live !== session) return;
+          if (!error) {
+            session.connected = true;
+            window.addEventListener('beforeunload', depart);
+          }
           remembered = null;
           if (first || error) {
             $('remembered-text').textContent = error ? t('e_pair_storage') : t('remembered', { name: label(entry) });
@@ -182,6 +210,10 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
           }
         },
       });
+      // Keep the first click manual. Only an actual busy reply after a
+      // confirmed session may trigger bounded, non-takeover retries.
+      if (!action && recent?.tag === tag && Number.isFinite(recent.at)) transport.closedAt = recent.at;
+      recent = null;
       transport.automatic = action === 'move';
       $('end-live').hidden = true;
       show('session');
@@ -233,6 +265,16 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
   };
   $('saved-unpair').onclick = () => ask('unpair', remembered);
   $('saved-close').onclick = () => { remembered = null; render(); };
-  window.addEventListener('pagehide', () => { moving?.abort(); stop(); });
+  // Firefox can tear down the relay socket before a close queued during
+  // pagehide is sent. Start closing earlier, without prompting on exit.
+  function depart() {
+    moving?.abort();
+    if (stop()) show('home');
+    if (recent) {
+      try { sessionStorage.setItem(CLOSING, JSON.stringify(recent)); }
+      catch { /* The hint is optional. */ }
+    }
+  }
+  window.addEventListener('pagehide', depart);
   return { pairs, draw, stop, open, clear() { moving?.abort(); remembered = prompt = notice = null; } };
 }

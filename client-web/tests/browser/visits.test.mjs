@@ -874,6 +874,102 @@ async function pair(page, host) {
   return code;
 }
 
+test('a paired browser can connect immediately after reloading its live desktop', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  await page.reload();
+  await page.click(savedConnect);
+  await firstPicture(page);
+  assert.equal((await savedBrowsers(host)).length, 1);
+});
+
+test('a paired reload recovers from a late close without replaying a takeover', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  await page.reload();
+  await page.locator(savedConnect).waitFor();
+  await page.evaluate(async () => {
+    const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+    const { open } = RelayTransport.prototype;
+    window.calls = [];
+    RelayTransport.prototype.open = function (options) {
+      window.calls.push([options.automatic, options.takeOver]);
+      if (window.calls.length === 1) throw { kind: 'host', code: 'session_busy' };
+      return open.call(this, options);
+    };
+  });
+  await page.click(savedConnect);
+  await firstPicture(page);
+  const calls = await page.evaluate(() => window.calls);
+  assert.ok(calls.length >= 2);
+  assert.deepEqual(calls[0], [false, false]);
+  assert.ok(calls.slice(1).every(([automatic, takeOver]) => automatic && !takeOver));
+});
+
+test('another tab without a recent close immediately reports a busy paired device', async (t) => {
+  const { page, host, site, context } = await setup(t, { paired: true });
+  await pair(page, host);
+  await page.click('#leave');
+  await until('old desktop released', async () => !await host('active'));
+  assert.ok(await host('take'));
+  const holder = await host('active');
+  const other = await context.newPage();
+  await other.goto(site.url);
+  await other.click(savedConnect);
+  const busy = other.locator('#host-status').filter({ hasText: /Another device/ });
+  await busy.or(other.locator('#cover-title').filter({ hasText: /Reconnecting/ })).first().waitFor();
+  assert.ok(await busy.isVisible());
+  assert.ok(await host('active') === holder);
+});
+
+test('a recent paired disconnect waits briefly for its own desktop without taking over', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  await page.click('#leave');
+  await page.evaluate(async () => {
+    const url = (file) => new URL(file, document.querySelector('script[src$="main.js"]').src);
+    const { RelayTransport } = await import(url('./transport.js'));
+    const { retryClock } = await import(url('./reconnect.js'));
+    let now = performance.now();
+    retryClock.now = () => now;
+    const timers = new Map();
+    const start = now;
+    window.elapsed = () => now - start;
+    retryClock.cancel = (id) => timers.delete(id);
+    retryClock.schedule = (fn, ms) => {
+      timers.set(fn, now + ms);
+      return fn;
+    };
+    window.tick = () => {
+      const [fn, time] = [...timers].sort((a, b) => a[1] - b[1])[0];
+      timers.delete(fn);
+      now = time;
+      fn();
+    };
+    window.calls = [];
+    RelayTransport.prototype.open = async ({ automatic, takeOver }) => {
+      window.calls.push([automatic, takeOver]);
+      throw { kind: 'host', code: 'session_busy' };
+    };
+  });
+  await page.click(savedConnect);
+  const busy = page.locator('#host-status').filter({ hasText: /Another device/ });
+  const recovering = page.locator('#cover-title').filter({ hasText: /Reconnecting/ });
+  await recovering.or(busy).first().waitFor();
+  assert.ok(await recovering.isVisible());
+  for (let i = 0; i < 9 && !await busy.isVisible(); i++) await page.evaluate(() => window.tick());
+  assert.ok(await busy.isVisible());
+  const calls = await page.evaluate(() => window.calls);
+  assert.ok(calls.length > 1 && calls.length <= 8);
+  assert.ok(await page.evaluate(() => window.elapsed() > 0 && window.elapsed() <= 8000));
+  assert.deepEqual(calls[0], [false, false]);
+  assert.ok(calls.slice(1).every(([automatic, takeOver]) => automatic && !takeOver));
+  // A declined attempt cannot renew its own grace period.
+  await page.click(savedConnect);
+  await busy.waitFor();
+  assert.equal(await page.evaluate(() => window.calls.length), calls.length + 1);
+});
+
 test('paired browser holds a desktop lock only while connected and can unpair on both sides', async (t) => {
   const { page, host, context, site } = await setup(t);
   await pair(page, host);
