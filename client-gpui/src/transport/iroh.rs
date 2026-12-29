@@ -33,6 +33,9 @@ pub struct IrohTransport {
     kept: Option<Arc<SharedEndpoint>>,
     #[cfg(test)]
     v6: Arc<std::sync::atomic::AtomicBool>,
+    /// How often a saved Host was dialled. One session can need two tries.
+    #[cfg(test)]
+    pub(crate) tries: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     bind: Bind,
 }
@@ -91,6 +94,8 @@ impl IrohTransport {
             kept: None,
             #[cfg(test)]
             v6: Default::default(),
+            #[cfg(test)]
+            tries: Default::default(),
             #[cfg(test)]
             bind: Default::default(),
         }
@@ -164,7 +169,7 @@ impl IrohTransport {
         Ok(endpoint)
     }
 
-    async fn dial(&self, target: &TransportTarget, relay: Option<RelayUrl>) -> Result<ConnectedTransport, DialError> {
+    async fn dial(&self, target: &TransportTarget, relays: &[RelayUrl]) -> Result<ConnectedTransport, DialError> {
         let mut addr = parse_ticket(
             target
                 .address
@@ -178,7 +183,7 @@ impl IrohTransport {
             std::net::SocketAddr::V6(v)
         ) if v.ip().is_unicast_link_local() && v.scope_id() == 0)
         });
-        addr.addrs.extend(relay.clone().map(deskpane_iroh::iroh::TransportAddr::Relay));
+        addr.addrs.extend(relays.iter().cloned().map(deskpane_iroh::iroh::TransportAddr::Relay));
         let host_id = addr.id;
         if target.lan_approval && target.expected_fingerprint.is_none() {
             return Err(tr::reselect_discovered().into());
@@ -224,13 +229,14 @@ impl IrohTransport {
             endpoint,
             connection: conn.clone(),
             ending: Default::default(),
-            accepted: None,
+            accepted: Vec::new(),
         };
         if conn.remote_id() != host_id {
             return Err(tr::host_identity_unverified().into());
         }
-        if let (Some(directory), Some(relay)) = (&self.directory, relay) {
-            guard.accepted = confirm(directory.clone(), conn.clone(), relay);
+        if let Some(directory) = &self.directory {
+            let confirm = |relay: &RelayUrl| confirm(directory.clone(), conn.clone(), relay.clone());
+            guard.accepted = relays.iter().filter_map(confirm).collect();
         }
         let (send, recv) = conn.open_bi().await.map_err(|_| tr::network_error())?;
         let priority = target
@@ -447,11 +453,12 @@ async fn in_time<T>(
 
 /// Dials, and asks for another route in the last third of the same wait. So a
 /// dial that is answered soon asks nothing, and one without an answer does not
-/// take longer because of the question. What comes too late is not used here.
+/// take longer because of the question. `ask` tells when its answer arrived. One
+/// that came too late is for the next dial, also if both are seen at once.
 async fn dial_and_ask<T, R>(
     wait: Duration,
     dial: impl Future<Output = Result<T, DialError>>,
-    ask: impl Future<Output = Option<R>>,
+    ask: impl Future<Output = Option<(R, tokio::time::Instant)>>,
 ) -> Result<T, (Option<R>, TransportError)> {
     let end = tokio::time::Instant::now() + wait;
     let quiet = tokio::time::sleep(wait * 2 / 3);
@@ -474,7 +481,40 @@ async fn dial_and_ask<T, R>(
         Some(route) => route,
         None => tokio::time::timeout_at(end, ask).await.ok().flatten(),
     };
-    Err((route, error))
+    let in_time = route.filter(|(_, arrived)| *arrived <= end).map(|(route, _)| route);
+    Err((in_time, error))
+}
+
+/// Dials a saved Host over its saved routes. It may have moved to another relay
+/// since. The first connection that found it there tells all later ones, and
+/// the directory may name another one if the user wants this Host.
+async fn dial_routes<T, D: Future<Output = Result<T, DialError>>>(
+    wait: Duration,
+    known: &EndpointAddr,
+    directory: &Arc<Directory>,
+    wanted: bool,
+    dial: impl Fn(Vec<RelayUrl>) -> D,
+) -> Result<T, TransportError> {
+    let is_new = |relay: &RelayUrl| known.relay_urls().all(|url| url != relay);
+    let mut relays: Vec<_> = directory.route(known.id).into_iter().filter(is_new).collect();
+    // An answer that came too late for the last dial does not wait for the end
+    // of this one.
+    let named = directory.named(known.id).filter(|relay| wanted && is_new(relay));
+    relays.extend(named.filter(|relay| !relays.contains(relay)));
+    let ask = async {
+        match wanted {
+            true => directory.paired(known.id).await,
+            false => None,
+        }
+    };
+    match dial_and_ask(wait, dial(relays.clone()), ask).await {
+        Ok(done) => Ok(done),
+        Err((Some(relay), _)) if is_new(&relay) && !relays.contains(&relay) => {
+            relays.push(relay);
+            in_time(wait, dial(relays)).await.map_err(|(_, error)| error)
+        }
+        Err((_, error)) => Err(error),
+    }
 }
 
 impl HostTransport for IrohTransport {
@@ -488,23 +528,17 @@ impl HostTransport for IrohTransport {
     ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
         Box::pin(async move {
             let wait = target.connect_timeout.max(DIAL);
-            // The Host may have moved to another relay since it was saved. The
-            // first connection that found it there tells all later ones.
-            let known = target.address.strip_prefix(PREFIX).and_then(|t| parse_ticket(t).ok());
-            let known = known.as_ref();
-            let is_new = |relay: &RelayUrl| known.is_some_and(|k| k.relay_urls().all(|url| url != relay));
-            let directory = self.directory.as_ref();
-            let route = known.and_then(|k| directory?.route(k.id)).filter(is_new);
-            let ask = async {
-                let directory = directory.filter(|_| target.wanted)?;
-                directory.paired(known?.id).await
+            let dial = |relays: Vec<RelayUrl>| async move {
+                #[cfg(test)]
+                self.tries.fetch_add(1, Ordering::SeqCst);
+                self.dial(target, &relays).await
             };
-            match dial_and_ask(wait, self.dial(target, route.clone()), ask).await {
-                Ok(connected) => Ok(connected),
-                Err((Some(relay), _)) if is_new(&relay) && route.as_ref() != Some(&relay) => {
-                    in_time(wait, self.dial(target, Some(relay))).await.map_err(|(_, error)| error)
+            let known = target.address.strip_prefix(PREFIX).and_then(|t| parse_ticket(t).ok());
+            match (known, &self.directory) {
+                (Some(known), Some(directory)) => {
+                    dial_routes(wait, &known, directory, target.wanted, dial).await
                 }
-                Err((_, error)) => Err(error),
+                _ => in_time(wait, dial(Vec::new())).await.map_err(|(_, error)| error),
             }
         })
     }
@@ -535,13 +569,13 @@ pub struct EndpointGuard {
     connection: Connection,
     /// Set when the user gives up a visit, not only its connection.
     pub(super) ending: Arc<AtomicBool>,
-    accepted: Option<oneshot::Sender<()>>,
+    accepted: Vec<oneshot::Sender<()>>,
 }
 
 impl EndpointGuard {
     /// The Host has sent its Welcome on this connection.
     pub(super) fn accepted(&mut self) {
-        if let Some(accepted) = self.accepted.take() {
+        for accepted in self.accepted.drain(..) {
             let _ = accepted.send(());
         }
     }
@@ -660,13 +694,192 @@ mod tests {
                     true => std::future::pending().await,
                     false => sleep(Duration::from_secs(answer)).await,
                 }
-                Some("route")
+                Some(("route", Instant::now()))
             };
             let result = dial_and_ask(DIAL, dial, ask).await;
             let row = format!("{after} {good} {answer}");
             assert_eq!(result.is_ok(), good, "{row}");
             assert_eq!(result.err().and_then(|(route, _)| route), route, "{row}");
             assert_eq!((at.get(), start.elapsed()), (asked, Duration::from_secs(ended)), "{row}");
+        }
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// A Host that was saved with one relay and answers only over `at`.
+    struct Moved {
+        known: EndpointAddr,
+        at: RelayUrl,
+        directory: Arc<Directory>,
+        dials: std::cell::RefCell<Vec<Vec<RelayUrl>>>,
+    }
+
+    impl Moved {
+        fn new(directory: &str) -> Self {
+            let id = SecretKey::generate().public();
+            Self {
+                known: EndpointAddr::new(id).with_relay_url(relay("old")),
+                at: relay("new"),
+                directory: Arc::new(Directory::new(directory)),
+                dials: Default::default(),
+            }
+        }
+
+        async fn dial(&self, wanted: bool) -> bool {
+            let dial = |relays: Vec<RelayUrl>| async move {
+                let found = relays.contains(&self.at);
+                self.dials.borrow_mut().push(relays);
+                if found { Ok(()) } else { std::future::pending().await }
+            };
+            dial_routes(DIAL, &self.known, &self.directory, wanted, dial).await.is_ok()
+        }
+
+        /// The new relays of each dial since the last call.
+        fn dials(&self) -> Vec<Vec<RelayUrl>> {
+            self.dials.take()
+        }
+    }
+
+    fn relay(name: &str) -> RelayUrl {
+        format!("https://{name}.example.org").parse().unwrap()
+    }
+
+    /// What `dial` gives if it is polled now, however late that is.
+    async fn poll<T>(dial: std::pin::Pin<&mut impl Future<Output = T>>) -> Option<T> {
+        tokio::select! {
+            biased;
+            result = dial => Some(result),
+            () = std::future::ready(()) => None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_after_the_dial_joins_the_next_one() {
+        let host = Moved::new("off");
+        let (id, new) = (host.known.id, host.at.clone());
+        let answer = host.directory.ask_the_test(id);
+        let start = tokio::time::Instant::now();
+        assert!(!host.dial(true).await);
+        assert_eq!((start.elapsed(), host.dials()), (DIAL, vec![vec![]]));
+        answer(Some(new.clone()));
+        // Whoever does not want this Host now does not use it either.
+        assert!(!host.dial(false).await);
+        assert_eq!(host.dials(), [vec![]]);
+        let start = tokio::time::Instant::now();
+        assert!(host.dial(true).await);
+        assert_eq!((start.elapsed(), host.dials()), (Duration::ZERO, vec![vec![new.clone()]]));
+        // Only the Host itself makes it a route.
+        assert!(host.directory.route(id).is_none());
+        // It stays beside a route over which the Host has answered before.
+        host.directory.answered(id, relay("earlier"));
+        assert!(host.dial(true).await);
+        assert_eq!(host.dials(), [[relay("earlier"), new.clone()]]);
+        host.directory.answered(id, new.clone());
+        assert!(host.dial(true).await);
+        assert_eq!(host.dials(), [[new]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_in_time_makes_a_second_dial_only_for_a_new_relay() {
+        for (named, tries) in [(Some("new"), 2), (Some("elsewhere"), 2), (Some("old"), 1), (None, 1)] {
+            let host = Moved::new("off");
+            let named = named.map(relay);
+            let answer = host.directory.ask_the_test(host.known.id);
+            let start = tokio::time::Instant::now();
+            let (found, ()) = tokio::join!(host.dial(true), async {
+                tokio::time::sleep(9 * SECOND).await;
+                answer(named.clone());
+            });
+            assert_eq!(found, named == Some(relay("new")), "{named:?}");
+            assert_eq!(host.dials().len(), tries, "{named:?}");
+            let silent = if found { 1 } else { tries as u32 };
+            assert_eq!(start.elapsed(), silent * DIAL, "{named:?}");
+            // The next dial has nothing new to try after its own end.
+            let start = tokio::time::Instant::now();
+            assert_eq!(host.dial(true).await, found, "{named:?}");
+            assert_eq!(host.dials().len(), 1, "{named:?}");
+            assert_eq!(start.elapsed(), if found { Duration::ZERO } else { DIAL }, "{named:?}");
+        }
+    }
+
+    /// A busy computer looks at the dial again only after the moment that was
+    /// due, at 8 or at 12 seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_that_is_polled_late_neither_asks_nor_fails_without_need() {
+        // The Host answers at the first moment, and nobody looks before the second.
+        for (answered, polled) in [(7_900, 8_500), (11_900, 12_500), (7_900, 12_500)] {
+            // Nobody listens there. It only tells whether it would be asked.
+            let directory = Arc::new(Directory::new("http://127.0.0.1:1"));
+            let known = EndpointAddr::new(SecretKey::generate().public());
+            let dial = |_| async move {
+                tokio::time::sleep(Duration::from_millis(answered)).await;
+                Ok(())
+            };
+            let mut dial = std::pin::pin!(dial_routes(DIAL, &known, &directory, true, dial));
+            assert!(poll(dial.as_mut()).await.is_none());
+            tokio::time::advance(Duration::from_millis(polled)).await;
+            assert!(poll(dial).await.unwrap().is_ok(), "{answered} {polled}");
+            assert!(!directory.is_asking(known.id), "{answered} {polled}");
+        }
+        // The directory answers in time or too late, with or without a look
+        // after 8 seconds. Nobody looks between that and 12.5 seconds.
+        for (looks, answered, named, tries) in [
+            (true, 11_900, "new", 2),
+            (false, 11_900, "new", 2),
+            (true, 12_000, "new", 2),
+            (true, 12_100, "new", 1),
+            (false, 12_100, "new", 1),
+            (true, 11_900, "old", 1),
+            (false, 11_900, "old", 1),
+            (true, 12_100, "old", 1),
+            (false, 12_100, "old", 1),
+        ] {
+            let row = format!("{looks} {answered} {named}");
+            let host = Moved::new("off");
+            let answer = host.directory.ask_the_test(host.known.id);
+            let mut dial = Box::pin(host.dial(true));
+            assert!(poll(dial.as_mut()).await.is_none());
+            tokio::time::advance(Duration::from_millis(8_500)).await;
+            assert!(!looks || poll(dial.as_mut()).await.is_none());
+            tokio::time::advance(Duration::from_millis(answered - 8_500)).await;
+            answer(Some(relay(named)));
+            tokio::time::advance(Duration::from_millis(12_500 - answered)).await;
+            assert_eq!(poll(dial.as_mut()).await, Some(tries == 2), "{row}");
+            drop(dial);
+            assert_eq!(host.dials().len(), tries, "{row}");
+            // The next silent dial uses it, and only once.
+            let found = named == "new";
+            assert_eq!(host.dial(true).await, found, "{row}");
+            let expected = if found { vec![relay(named)] } else { vec![] };
+            assert_eq!(host.dials(), [expected], "{row}");
+        }
+        // Without an answer the late look is the end, and the question goes on.
+        let host = Moved::new("http://127.0.0.1:1");
+        let mut dial = std::pin::pin!(host.dial(true));
+        assert!(poll(dial.as_mut()).await.is_none());
+        tokio::time::advance(Duration::from_millis(12_500)).await;
+        assert_eq!(poll(dial).await, Some(false));
+        assert!(host.directory.is_asking(host.known.id));
+    }
+
+    /// The whole `connect` with its sockets, and no Host at the saved address.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_without_an_answer_ends_after_12_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mute = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        for base in ["off".to_owned(), format!("http://{}", mute.local_addr().unwrap())] {
+            let directory = Arc::new(Directory::new(&base));
+            let device = IrohTransport::new(dir.path().join("key")).with_directory(directory.clone());
+            let id = SecretKey::generate().public();
+            let gone = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 1).into());
+            let ticket = deskpane_iroh::EndpointTicket::new(gone);
+            let mut target = TransportTarget::new(format!("{PREFIX}{ticket}"), 0, Some(id.to_string()));
+            target.wanted = true;
+            let start = tokio::time::Instant::now();
+            assert!(device.connect(&target).await.is_err());
+            let lasted = start.elapsed();
+            assert!(lasted >= DIAL && lasted < DIAL + SECOND / 10, "{base} {lasted:?}");
+            assert_eq!(device.tries.load(Ordering::SeqCst), 1, "{base}");
         }
     }
 
@@ -684,20 +897,34 @@ mod tests {
                 let (route, _) = dial_and_ask(wait, silent, directory.paired(id)).await.unwrap_err();
                 assert!(route.is_none());
             };
+            let limit = Duration::from_secs(10);
             let answer = async || {
-                let (mut stream, _) = server.accept().await.unwrap();
-                let _ = stream.read(&mut [0; 2048]).await;
-                stream.write_all(limited.as_bytes()).await.unwrap();
-                stream
+                let answer = async {
+                    let (mut stream, _) = server.accept().await.unwrap();
+                    let _ = stream.read(&mut [0; 2048]).await;
+                    stream.write_all(limited.as_bytes()).await.unwrap();
+                    stream
+                };
+                tokio::time::timeout(limit, answer).await.expect("the directory was not asked")
+            };
+            // Without the header it would be 15 seconds.
+            let paused = || {
+                let left = directory.pause_left();
+                left > Duration::from_secs(590) && left <= Duration::from_secs(600)
             };
             if given_up {
                 dial(Duration::from_millis(1)).await;
                 let _stream = answer().await;
-                while !directory.is_waiting() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                tokio::time::timeout(limit, async {
+                    while !paused() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the pause was not kept");
             } else {
                 tokio::join!(dial(DIAL), answer());
+                assert!(paused(), "{:?}", directory.pause_left());
             }
             // Neither this Host nor another one is asked for now.
             for _ in 0..3 {

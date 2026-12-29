@@ -41,6 +41,9 @@ pub enum Lookup {
     Unavailable,
 }
 
+/// A relay from the directory, and when the answer was complete.
+pub(super) type Named = (RelayUrl, tokio::time::Instant);
+
 #[derive(Default)]
 struct State {
     /// Nothing is asked before this moment.
@@ -48,10 +51,10 @@ struct State {
     /// The directory itself named that moment, so it can be shown.
     limited: bool,
     failures: u32,
-    /// What the directory said about a paired Host, and when.
-    asked: HashMap<EndpointId, (Option<RelayUrl>, Instant)>,
+    /// What the directory said about a paired Host, and when it was asked.
+    asked: HashMap<EndpointId, (Option<Named>, Instant)>,
     /// Questions on their way. Every connection to the Host gets the answer.
-    asking: HashMap<EndpointId, watch::Receiver<Option<Option<RelayUrl>>>>,
+    asking: HashMap<EndpointId, watch::Receiver<Option<Option<Named>>>>,
     /// Relays over which a paired Host itself has answered since the start, and
     /// whether it has also accepted a session there.
     routes: HashMap<EndpointId, (RelayUrl, bool)>,
@@ -118,7 +121,7 @@ impl Directory {
     /// The relay that the directory names for a paired Host, for a connection
     /// that the user wants and that failed. Never call it to check who is
     /// reachable. All connections to one Host share the question and its answer.
-    pub async fn paired(self: &Arc<Self>, id: EndpointId) -> Option<RelayUrl> {
+    pub(super) async fn paired(self: &Arc<Self>, id: EndpointId) -> Option<Named> {
         let mut answer = {
             let mut state = self.state.lock();
             let now = Instant::now();
@@ -141,6 +144,7 @@ impl Directory {
                         Lookup::Found(addr) => addr.relay_urls().next().cloned(),
                         _ => None,
                     };
+                    let relay = relay.map(|relay| (relay, tokio::time::Instant::now()));
                     let mut state = this.state.lock();
                     state.asking.remove(&id);
                     // A lost or foreign answer is no reason to ask again soon.
@@ -156,9 +160,41 @@ impl Directory {
         answer.wait_for(Option::is_some).await.ok()?.clone().flatten()
     }
 
+    /// What the last question about this Host has brought, without asking. The
+    /// Host has signed it, but has not answered over that relay.
+    pub(super) fn named(&self, id: EndpointId) -> Option<RelayUrl> {
+        let state = self.state.lock();
+        let (named, at) = state.asked.get(&id)?;
+        named.as_ref().filter(|_| at.elapsed() < PER_HOST).map(|(relay, _)| relay.clone())
+    }
+
+    /// A question on its way, which the test answers.
     #[cfg(test)]
-    pub(super) fn is_waiting(&self) -> bool {
-        waiting(&self.state.lock(), Instant::now())
+    pub(super) fn ask_the_test(self: &Arc<Self>, id: EndpointId) -> impl FnOnce(Option<RelayUrl>) + Send + use<> {
+        let (tx, rx) = watch::channel(None);
+        let this = self.clone();
+        let mut state = self.state.lock();
+        state.asked.remove(&id);
+        state.asking.insert(id, rx);
+        move |relay| {
+            let relay = relay.map(|relay| (relay, tokio::time::Instant::now()));
+            let mut state = this.state.lock();
+            state.asking.remove(&id);
+            state.asked.insert(id, (relay.clone(), Instant::now()));
+            drop(state);
+            tx.send_replace(Some(relay));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_asking(&self, id: EndpointId) -> bool {
+        self.state.lock().asking.contains_key(&id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_left(&self) -> Duration {
+        let until = self.state.lock().wait;
+        until.map_or(Duration::ZERO, |until| until.saturating_duration_since(Instant::now()))
     }
 
     /// The whole answer about this key, always asked anew.
@@ -694,7 +730,10 @@ pub(crate) mod tests {
         // Everyone who asks within five minutes gets the same answer.
         let relay: RelayUrl = "https://relay.example.org/".parse().unwrap();
         let (one, two) = tokio::join!(directory.paired(key.public()), directory.paired(key.public()));
-        assert_eq!([one, two, directory.paired(key.public()).await], [Some(relay.clone()), Some(relay.clone()), Some(relay)]);
+        let one = one.unwrap();
+        assert_eq!(one.0, relay);
+        // It is one answer, also in when it arrived.
+        assert_eq!([two, directory.paired(key.public()).await], [Some(one.clone()), Some(one)]);
         assert_eq!(count.load(Ordering::SeqCst), 4);
         // The answer alone is not a route of the Host.
         assert!(directory.route(key.public()).is_none());
@@ -706,11 +745,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_paired_host_is_asked_for_once_in_five_minutes_whatever_the_answer() {
         let (id, other) = (SecretKey::generate().public(), SecretKey::generate().public());
-        // Nobody listens yet, so the directory was not asked.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Nobody listens there, so the directory was not asked. The socket keeps
+        // the port, or a server of another test could get it.
+        let silent = tokio::net::TcpSocket::new_v4().unwrap();
+        silent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = silent.local_addr().unwrap().port();
         let nowhere = Arc::new(Directory::new(&format!("http://127.0.0.1:{port}")));
         assert!(nowhere.paired(id).await.is_none());
         assert!(nowhere.state.lock().asked.is_empty());
+        drop(silent);
 
         let back = |directory: &Directory, id, time| {
             let mut state = directory.state.lock();
@@ -757,7 +800,7 @@ pub(crate) mod tests {
             stream.write_all(http(200, "", &body).as_bytes()).await.unwrap();
             second.await.unwrap().unwrap()
         };
-        let relay = tokio::time::timeout(Duration::from_secs(20), shared).await.expect("one question");
+        let (relay, _) = tokio::time::timeout(Duration::from_secs(20), shared).await.expect("one question");
         assert_eq!(relay.as_str(), "https://relay.example.org/");
         assert!(tokio::time::timeout(Duration::from_millis(100), socket.accept()).await.is_err());
 
