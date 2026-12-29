@@ -1030,6 +1030,16 @@ for (const fault of ['finish', 'result']) {
       assert.doesNotMatch(await page.locator('#problem').textContent(), /not used|unused/i);
       const [retained] = await vault(page);
       assert.ok(retained.pending && retained.secret === pending.secret && retained.attempt === pending.attempt);
+      // The original save is still settling. Busy after proof is not final.
+      await host('fixture', 'retry_busy');
+      await page.fill('#code', code);
+      await page.click('#submit');
+      await problem(page, /Host is busy/);
+      await page.reload();
+      await page.locator('#recover').waitFor();
+      const [waiting] = await vault(page);
+      assert.ok(waiting.pending && waiting.secret === pending.secret && waiting.attempt === pending.attempt);
+      await page.click('#recover');
     }
     await page.fill('#code', code);
     await page.click('#submit');
@@ -1315,6 +1325,58 @@ test('paired browser keeps a pending route refresh across consecutive wake event
   await live(page);
   assert.deepEqual(await page.evaluate(() => window.dials), [[false, false], [true, false], [true, false], [true, false]]);
   assert.equal(await page.evaluate(() => window.deadlines), 1);
+  assert.equal(lookups.filter(({ path }) => path.startsWith('/v1/keys/')).length, 1);
+});
+
+test('paired browser keeps the responding relay for one takeover after a candidate write fails', async (t) => {
+  const { page, host, lookups } = await setup(t);
+  await pair(page, host);
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  const [original] = await vault(page);
+  await page.evaluate(async () => {
+    const url = (name) => new URL(name, document.querySelector('script[src$="main.js"]').src);
+    const { Pairings } = await import(url('./pairings.js'));
+    const { Client } = await import(url('./wasm/deskpane_web.js'));
+    const pairs = new Pairings(() => {});
+    await pairs.restore();
+    const stale = 'https://127.0.0.1:1/';
+    await pairs.update(pairs.confirmed[0], { relay: stale });
+    const update = Pairings.prototype.update;
+    Pairings.prototype.update = function (entry, changes) {
+      if (changes.candidate) {
+        Pairings.prototype.update = update;
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function () {
+          IDBObjectStore.prototype.put = put;
+          throw Error();
+        };
+      }
+      return update.call(this, entry, changes);
+    };
+    window.calls = [];
+    const visit = Client.visit;
+    Client.visit = function (host, relay, ...args) {
+      const client = visit(host, relay, ...args);
+      const open = client.open.bind(client);
+      client.open = async (sound, automatic, claim) => {
+        window.calls.push([relay === stale, automatic, claim]);
+        if (relay === stale) throw { kind: 'client', code: 'host_unreachable' };
+        if (window.calls.length === 2) throw { kind: 'host', code: 'session_busy', holder: 'guest' };
+        return open(sound, automatic, claim);
+      };
+      return client;
+    };
+  });
+  await page.click(savedConnect);
+  await page.locator('#host-confirm').filter({ hasText: /Take over/ }).waitFor();
+  const [busy] = await vault(page);
+  assert.ok(busy.lookupAfter && !busy.candidate && busy.relay !== original.relay);
+  await page.click('#host-confirm');
+  await live(page);
+  await until('confirmed relay saved', async () => (await vault(page))[0].relay === original.relay);
+  assert.deepEqual(await page.evaluate(() => window.calls),
+    [[true, false, false], [false, false, false], [false, false, true]]);
   assert.equal(lookups.filter(({ path }) => path.startsWith('/v1/keys/')).length, 1);
 });
 
