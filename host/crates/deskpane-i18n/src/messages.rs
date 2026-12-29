@@ -4664,17 +4664,17 @@ message!(number_confirm,
     "更换此电脑的短号？",
     "更換此電腦的短號？");
 message!(number_effect,
-    "The old number will stop working immediately. Give new guests the new number or link. Paired devices can still connect.",
-    "旧短号将立即失效，请将新短号或网址发给访客。已配对设备仍可连接。",
-    "舊短號將立即失效，請將新短號或網址傳給訪客。已配對裝置仍可連線。");
+    "The old number will stop working immediately. Give guests the new number. Paired devices can still connect.",
+    "旧短号将立即失效，请将新短号发给访客。已配对设备仍可连接。",
+    "舊短號將立即失效，請將新短號傳給訪客。已配對裝置仍可連線。");
 message!(number_working,
     "Changing the short number…",
     "正在更换短号…",
     "正在更換短號…");
 message!(number_done(number: Display),
-    "The short number changed to {number}. Share the new number or link.",
-    "短号已更换为 {number}，请使用新短号或网址。",
-    "短號已更換為 {number}，請使用新短號或網址。");
+    "The new short number is {number}.",
+    "短号已更换为 {number}。",
+    "短號已更換為 {number}。");
 message!(number_limited(seconds: Display),
     "The number did not change. Try again in {seconds} seconds.",
     "更换过于频繁，短号未变，请在 {seconds} 秒后重试。",
@@ -4699,14 +4699,22 @@ message!(number_off,
     "Relay is off. Numbers and links are unavailable. Use the app and code on the same network.",
     "中继已关闭，短号和网址不可用。可在同一局域网内用客户端和码连接。",
     "中繼已關閉，短號和網址無法使用。可在同一區域網路內用用戶端和碼連線。");
+message!(number_directory_off,
+    "Short numbers are off. Use the address and code in the app.",
+    "短号查询已关闭。请在客户端输入地址和码。",
+    "短號查詢已關閉。請在用戶端輸入位址和碼。");
 message!(number_offline,
     "No network connection. Connect both devices to the same network to use the code in the app.",
     "未连接网络。两台设备连入同一局域网后，可用客户端和码连接。",
     "未連接網路。兩台裝置連入同一區域網路後，可用用戶端和碼連線。");
+message!(choose_pair,
+    "Select Long-term pairing to create a code.",
+    "请选择“长期配对”生成码。",
+    "請選擇「長期配對」產生碼。");
 message!(number_local,
-    "Short numbers and temporary visits are unavailable. For long-term pairing, use the address and code in the app.",
-    "短号和临时访问暂不可用。长期配对时，请在客户端输入地址和码。",
-    "短號和臨時存取暫時無法使用。長期配對時，請在用戶端輸入位址和碼。");
+    "No short numbers or temporary visits. Enter the address and code in the app.",
+    "短号和临时访问暂不可用。请在客户端输入地址和码。",
+    "短號和臨時存取暫時無法使用。請在用戶端輸入位址和碼。");
 message!(host_visits,
     "Temporary visits",
     "临时访问",
@@ -4774,9 +4782,9 @@ message!(number_fetching,
     "正在取得短號… 同一區域網路內可用用戶端連線。");
 
 message!(custom_relay_hint,
-    "Use the app with the short number and code. The public website cannot reach this relay.",
-    "请在客户端输入短号和码。官方网页无法连接此自建中继。",
-    "請在用戶端輸入短號和碼。官方網頁無法連線至此自建中繼。");
+    "Public links are unavailable. Enter the number and code in the app.",
+    "公共网址不可用。请在客户端输入短号和码。",
+    "公開網址無法使用。請在用戶端輸入短號和碼。");
 
 message!(number_daily(seconds: Display),
     "Daily number change limit reached. Try again in {seconds} seconds.",

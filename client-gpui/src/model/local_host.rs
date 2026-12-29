@@ -5,7 +5,7 @@
 //! never touched here, is what the user returns to.
 
 use deskpane_i18n as tr;
-use deskpane_host::local::{Channel, Request, Snapshot};
+use deskpane_host::local::{Channel, Reach, Request, Snapshot, Use};
 
 /// Use of this computer by others, from least to most intrusive.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -183,15 +183,20 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
 /// carry a privileged selection over to a later visit to this page.
 #[derive(Default)]
 pub struct OfferControls {
-    pub purpose: deskpane_host::local::Use,
+    pub purpose: Use,
     pub audio: bool,
     last: Option<(u64, bool)>,
     revision: u64,
 }
 
 impl OfferControls {
+    /// A disabled temporary visit must never become a long-term grant by default.
+    pub fn choice(&self, reach: Reach) -> Option<Use> {
+        (reach != Reach::LocalOnly || self.purpose != Use::Temporary).then_some(self.purpose)
+    }
+
     pub fn reset(&mut self) {
-        self.purpose = deskpane_host::local::Use::Temporary;
+        self.purpose = Use::Temporary;
         self.audio = false;
     }
 
@@ -232,6 +237,40 @@ mod tests {
             elapsed: 900,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn local_only_requires_an_explicit_pairing_choice() {
+        use deskpane_host::local::AccessPanel;
+        let mut controls = OfferControls::default();
+        let mut snapshot = Snapshot {
+            access: Some(AccessPanel { reach: Reach::LocalOnly, ..Default::default() }),
+            ..idle()
+        };
+        let observe = |controls: &mut OfferControls, snapshot: &Snapshot| {
+            assert!(controls.observe(controls.revision(), Some(snapshot)));
+            controls.choice(snapshot.access.as_ref().unwrap().reach)
+        };
+        assert_eq!(observe(&mut controls, &snapshot), None);
+        controls.purpose = Use::Pair;
+        assert_eq!(observe(&mut controls, &snapshot), Some(Use::Pair));
+        snapshot.seconds = 30;
+        snapshot.access.as_mut().unwrap().purpose = Use::Pair;
+        snapshot.code = Some("ABC-DEF".into());
+        assert_eq!(observe(&mut controls, &snapshot), Some(Use::Pair));
+        // A network change affects only the next offer.
+        snapshot.access.as_mut().unwrap().reach = Reach::Ready;
+        controls.purpose = Use::Temporary;
+        assert_eq!(observe(&mut controls, &snapshot), Some(Use::Temporary));
+        snapshot.access.as_mut().unwrap().reach = Reach::LocalOnly;
+        assert_eq!(observe(&mut controls, &snapshot), None);
+        assert_eq!(snapshot.access.as_ref().unwrap().purpose, Use::Pair);
+        assert_eq!(snapshot.code.as_deref(), Some("ABC-DEF"));
+        controls.purpose = Use::Pair;
+        snapshot.seconds = 0;
+        snapshot.code = None;
+        assert_eq!(observe(&mut controls, &snapshot), None);
+        assert_eq!(controls.choice(Reach::Ready), Some(Use::Temporary));
     }
 
     #[test]
