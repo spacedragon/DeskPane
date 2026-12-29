@@ -2249,8 +2249,19 @@ async fn review_pause_allows_paired_viewers() {
     let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
     let saved = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
     f.rt.set_control_enabled(false).await.unwrap();
-    let (_conn, reply) = f.desktop(&ep, &saved, false, false).await;
+    let (conn, reply) = f.desktop(&ep, &saved, false, true).await;
     assert!(matches!(reply, MessageBody::Welcome(w) if !w.control_enabled));
+    conn.close(0u32.into(), b"");
+    timeout(Duration::from_secs(3), async {
+        while f.rt.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.rt.set_control_enabled(true).await.unwrap();
+    let (_conn, reply) = f.desktop(&ep, &saved, false, true).await;
+    assert!(matches!(reply, MessageBody::Welcome(w) if w.control_enabled));
 }
 
 #[tokio::test]
