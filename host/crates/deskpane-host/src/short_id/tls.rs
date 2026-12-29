@@ -42,6 +42,8 @@ pub(crate) async fn serve(
     certificate: [u8; 32],
 ) {
     let ip = Some(peer.ip().to_canonical());
+    // Keep the same generation across locate and the following exchange.
+    let permit = rt.service_gate.as_ref().map(|gate| gate.subscribe());
     let asked = LOCATED
         .scope(Cell::new(false), async {
             handle_from(&mut stream, rt.clone(), None, None, ip).await;
@@ -49,13 +51,17 @@ pub(crate) async fn serve(
         })
         .await;
     if asked {
-        while_open(&rt, exchange(&mut stream, &rt, peer, certificate)).await;
+        while_open(&rt, permit, exchange(&mut stream, &rt, peer, certificate)).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), stream.shutdown()).await;
     }
 }
 
 /// End with the panel and with remote access, like every other connection.
-async fn while_open(rt: &HostRuntime, work: impl Future<Output = ()>) {
+async fn while_open(
+    rt: &HostRuntime,
+    permit: Option<tokio::sync::watch::Receiver<bool>>,
+    work: impl Future<Output = ()>,
+) {
     let closed = async {
         if let Some(mut closed) = rt.panel_closed.clone() {
             if closed.wait_for(|closed| *closed).await.is_ok() {
@@ -65,10 +71,12 @@ async fn while_open(rt: &HostRuntime, work: impl Future<Output = ()>) {
         std::future::pending().await
     };
     let revoked = async {
-        if let Some(gate) = &rt.service_gate {
-            if gate.subscribe().wait_for(|open| !*open).await.is_ok() {
-                return;
+        if let Some(mut permit) = permit {
+            // Disconnect also changes the generation while leaving access on.
+            if *permit.borrow() {
+                let _ = permit.changed().await;
             }
+            return;
         }
         std::future::pending().await
     };

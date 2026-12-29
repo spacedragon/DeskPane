@@ -130,6 +130,9 @@ impl Desk {
         self.rt.store.read_current().unwrap().paired_clients
     }
     async fn hello(&self, id: &str, token: &str) -> MessageBody {
+        self.open_session(id, token).await.1
+    }
+    async fn open_session(&self, id: &str, token: &str) -> (ClientStream<TcpStream>, MessageBody) {
         let mut stream = self.plain().await;
         let hello = WireMessage::v1(MessageBody::Hello(Hello {
             client_id: id.into(),
@@ -141,11 +144,12 @@ impl Desk {
         deskpane_protocol::write_message(&mut stream, &hello)
             .await
             .unwrap();
-        deskpane_protocol::read_message(&mut stream)
+        let reply = deskpane_protocol::read_message(&mut stream)
             .await
             .unwrap()
             .unwrap()
-            .body
+            .body;
+        (stream, reply)
     }
     /// Asks for a pairing in the old way, with a valid code.
     async fn six_digits(&self, name: &str) -> MessageBody {
@@ -321,10 +325,8 @@ async fn panel_copies_pairs_and_revokes_without_quic() {
         assert_eq!(entry.description(), (deskpane_i18n::app_kind(), "App"));
         assert!(!entry.over_iroh());
         assert!(issued.selected_copy(&paired, false, false).is_none());
-        assert!(matches!(
-            desk.hello(&entry.id, &token).await,
-            MessageBody::Welcome(_)
-        ));
+        let (mut session, reply) = desk.open_session(&entry.id, &token).await;
+        assert!(matches!(reply, MessageBody::Welcome(_)));
 
         panel
             .apply(Request::Revoke {
@@ -332,6 +334,16 @@ async fn panel_copies_pairs_and_revokes_without_quic() {
             })
             .await
             .unwrap();
+        // A revoked desktop can close directly or send a final error first.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(message) = deskpane_protocol::read_message(&mut session).await.unwrap() {
+                if let MessageBody::Error(e) = message.body {
+                    assert!(e.fatal && e.code == deskpane_protocol::ErrorCode::Unauthorized);
+                }
+            }
+        })
+        .await
+        .expect("the revoked TLS session stayed open");
         assert!(matches!(
             desk.hello(&entry.id, &token).await,
             MessageBody::Error(e) if e.code == deskpane_protocol::ErrorCode::Unauthorized
@@ -343,6 +355,37 @@ async fn panel_copies_pairs_and_revokes_without_quic() {
             .devices
             .is_empty());
         assert!(desk.saved().is_empty());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn void_before_tls_claim_rejects_the_finish() {
+    within(async {
+        let desk = Desk::with_gate(true).await;
+        let code = desk.code(Purpose::LongTerm).await;
+        let started = desk.start(&code).await;
+        desk.rt.revoke_code().await;
+        assert_eq!(started.finish(&SecretKey::generate()).await, Err(Reason::Refused));
+        assert!(desk.saved().is_empty());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn disconnect_stops_an_unclaimed_tls_exchange() {
+    use crate::local::{LocalHost, Request};
+
+    within(async {
+        let desk = Desk::with_gate(true).await;
+        let panel = LocalHost::new(desk.rt.clone(), String::new(), None, || None);
+        let code = desk.code(Purpose::LongTerm).await;
+        let mut started = desk.start(&code).await;
+        panel.apply(Request::Disconnect {}).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), started.wire.stream.read_u8()).await;
+        assert!(matches!(closed, Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+        assert!(desk.saved().is_empty());
+        desk.start(&code).await.finish(&SecretKey::generate()).await.unwrap();
     })
     .await
 }
