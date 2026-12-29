@@ -16,6 +16,8 @@ Select **Create code**. A new code invalidates the previous unused code, includi
 
 The app can use the code on the same network while the number service is unavailable or the relay is off. If a saved number may be out of date, its link might also fail. On a new installation, create a code to request a number. If you generate a code before the relay connects, the Host waits for the network and requests the number automatically. While a code is active the Host retries failed requests. A custom relay requires the app for short numbers and codes. The public web link is unavailable. If the computer is offline, reconnect both devices to the same network first.
 
+If only TCP is available, choose **Long-term pairing** and **Copy code**. Enter the Host address and code in the app. You can use the terminal and files. Temporary visits, desktop video and audio require UDP.
+
 **Change number** asks for confirmation. The old number stops working immediately on success. Share the new number or link. Existing pairings keep working. If the change is limited, wait for the displayed interval. If the result is uncertain, check the number before asking for another change.
 
 **Temporary visits** lists active guests and those who may still reconnect. **Paired devices** identifies apps and browsers separately. Use the device’s **…** menu to remove it. Removal ends its connections and requires a new pairing. Names come from clients and can repeat. Check the distinguishing suffix before removing one. If cleanup stalls, the Windows service can restart its desktop agent after pending changes are saved. An open terminal or ongoing file transfer postpones recovery. Close it or restart the Host program when prompted.
@@ -48,7 +50,7 @@ The app checks the purpose and identity of the code again after approval. If a d
 
 An older Windows service can still issue and invalidate six-digit codes. With two older interfaces open, either can invalidate the other’s newly generated six-digit code. Generate another one if this happens. On a current service, an invalidate request from an older interface only affects six-digit codes.
 
-Closing the administrator window leaves the code valid. The ordinary panel shows the time remaining and lets you **Invalidate** without revealing it. The service can store 32 devices. At the limit, a correct code prompts you to unpair one on the Host. Retry with the same code before it expires. Wrong guesses still count. A manual TLS connection needs a free slot even when re-pairing. A verified iroh peer can replace its own credential.
+Closing the administrator window leaves the code valid. The ordinary panel shows the time remaining and lets you **Invalidate** without revealing it. The service can store 32 devices. At the limit, a correct code prompts you to unpair one on the Host. Retry with the same code before it expires. Wrong guesses still count. A manual TLS connection with six digits needs a free slot even when re-pairing. A device that has proven its key, over QUIC or with a new code over TLS, can replace its own credential.
 
 ### Protect the code
 

@@ -341,7 +341,8 @@ Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabili
 ## One-time code exchange v1
 
 The Host accepts one exchange on the first bidirectional QUIC stream with
-ALPN `deskpane/code/1`. The exchange has a 30-second deadline. Never send
+ALPN `deskpane/code/1`, or on a TLS connection as described in "Exchange over
+TLS". The exchange has a 30-second deadline. Never send
 a new code in a legacy pairing request. Diagnostics must omit attempts,
 passes, codes, handshake material and tokens.
 
@@ -350,9 +351,8 @@ empty object payload. The Host replies with `location` and a payload
 containing `key` (EndpointId), `port` (actual bound UDP port) and, when
 available, `pass` (32 bytes in unpadded base64url, single use, one minute).
 Use the UDP port for the TLS peer's address family. If QUIC is not listening
-on that family, the payload is empty. Connect to the original IP.
-Authenticate the returned identity through the code exchange. There is no
-TLS code exchange in this phase.
+on that family, the payload contains only `pass`. Connect to the original IP.
+Authenticate the returned identity through the code exchange.
 
 The normal desktop Hello may set `capabilities.guest_takeover`. The Host
 echoes support in Welcome. A paired client with this capability can receive
@@ -398,13 +398,20 @@ wrong, expired, revoked or missing.
 | `refused` | Not admitted: the path is not in the LAN, the number has changed, the pass has expired, or remote access was just turned off. A client that used a number asks the directory again before the next attempt | The Host did not complete the pairing, for example because remote access was turned off or saving failed |
 | `busy` | The Host works on too many exchanges. Try again later | The Host has no room for another device or guest. For a `retry`, the result is not available yet |
 | `code_used` | Not sent | Another client, or an earlier attempt of this one, has used the code |
-| `retry_unknown` | The attempt to repeat is unknown | The result is no longer current |
+| `retry_unknown` | The attempt to repeat is unknown | The result is no longer current. Over TLS also: the finish does not prove the device of the original pairing |
+| `direct_required` | Not sent | Only over TLS: a temporary code needs a picture and therefore QUIC. The code stays valid. If this answer is missing, the client does not say so |
 
-A `location` without `key` means that the Host has no QUIC listener. If the
-Host answers `locate` but not the reported UDP port, the client cannot know
-the reason and names the port. A `location` without `pass` means that the
-Host has no free pass. Outside the LAN the client then stops before it
-connects and tries again later.
+A `location` without `key` means that the Host has no QUIC listener. The
+client then uses the exchange over TLS at once. It also uses it, on the
+connection that is still open, if it cannot open a UDP socket, or if it has no
+QUIC connection to the reported port within 3 seconds. That time includes
+listing its own networks and opening the socket. Once the client has sent
+`code_start` over QUIC, or the Host has refused, it does not change over. A Host
+that closes this connection without an answer does not know the exchange over
+TLS. The client then says that the Host has no listener, or names the port,
+because it cannot know the reason.
+A `location` without `pass` means that the Host has no free pass. Outside the
+LAN the client then stops before it connects and tries again later.
 
 ### Frames
 
@@ -428,7 +435,7 @@ invalid text. Omit absent optional fields.
 | `code_reply` | `ke2` (320) |
 | `code_finish` | `ke3` (64), `name` (text up to 128), `kind` (`browser` or `app`), optional `device` |
 | `code_result` | `host_id` and `host_name` (text up to 128 each), `token` (text up to 512) |
-| `code_error` | `reason` of `refused`, `busy`, `code_used` or `retry_unknown` |
+| `code_error` | `reason` of `refused`, `busy`, `code_used`, `retry_unknown` or `direct_required` |
 
 Draw a fresh key and a cryptographically random 16-byte `attempt` for
 every newly entered code. Set `retry` to false. Refuse an already kept
@@ -474,8 +481,8 @@ authenticated client EndpointId.
 
 ### QUIC retry
 
-Set `retry` to true and reuse the stored `attempt`. Ignore entry and use
-the empty number field, even after a number change. The identifier is
+Set `retry` to true and reuse the stored `attempt`. Over QUIC ignore `entry`
+and use the empty number field, even after a number change. The identifier is
 public. Require a current QUIC record matching **both** the attempt and
 the authenticated key before KE2. Accept the original transport key or
 the persistent device key proven in that long-term app attempt. A restarted
@@ -493,3 +500,45 @@ attempt then gets `retry_unknown`. A lost finish or failed save leaves the
 previous record valid. Removal or pairing by approval also invalidates the
 old record. Before returning a token recheck that the result is current.
 Storage, locking, counters and token issuance belong to Host integration.
+
+### Exchange over TLS
+
+Only for a long-term pairing where QUIC does not get through or the Host has
+none. After the Host has answered `locate` on a TLS 1.3 connection, it waits
+up to 30 seconds for `code_start` on the same connection. The frames are the
+same as over QUIC. TLS 1.2 and connections without `locate` never reach the
+exchange.
+
+TLS proves no client key. These parts differ from QUIC:
+
+- The OPAQUE identifiers and fields 3 and 4 of the context are the raw SHA-256
+  of the Host's DER certificate and the ASCII string `tls`. Field 6 comes from
+  the exporter of this TLS connection, with the same label and an empty but
+  present context.
+- `device` is required for every long-term finish, also in a retry. It signs
+  the context of this connection. A temporary finish omits it.
+- `entry` is checked in a retry like in a new attempt, together with the limits
+  for load. Field 5 holds the number for both. So a client asks `locate` again
+  before every retry and sends the new `pass`. Refuse before saying anything
+  about the attempt.
+- The Host then finds the kept result by `attempt` alone. If the pairing is
+  still being saved, it waits for the outcome. A result that is missing, failed,
+  superseded, exhausted or was made over QUIC returns `retry_unknown` before
+  KE2 without charging anything. A QUIC retry never finds a result made over TLS.
+- The attempt is charged before KE2 and given back only when KE3 **and** the
+  signature are valid. In a retry the signing key must also be the one of the
+  original pairing. Otherwise the answer is `retry_unknown` without token or
+  Host name, and the attempt stays used. Compare the device, give the attempt
+  back and release the result in one step under the state lock.
+- A temporary code answers `direct_required` after a valid KE3 and gives the
+  attempt back.
+
+The pairing belongs to the client ID `tls:` followed by the 64 hexadecimal
+digits of the device key. Later TLS connections send this ID in Hello with the
+token, and pin the certificate. The ID is apart from the one that the same key
+has over QUIC. The client saves the certificate only after KE2 has proven it,
+and names the Host by it, never by the `host_id` that it is told. Pairings made
+with six digits keep the client ID of the installation. A `pair_request` may not
+use an ID that starts with `tls:`, because six digits prove no device. A Host
+that is full lets a device replace its own pairing only if an exchange, or
+QUIC, has proven the key behind its ID.

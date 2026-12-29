@@ -312,8 +312,8 @@ impl Snapshot {
         }
         self.enabled && match purpose {
             Use::Legacy => self.retry_seconds.is_none() && self.access.as_ref().is_none_or(|a| a.blocked.is_none()),
-            _ => self.access.as_ref().is_some_and(|a| a.reach != Reach::LocalOnly
-                && (purpose == Use::Temporary || a.blocked.is_none())),
+            Use::Temporary => self.access.as_ref().is_some_and(|a| a.reach != Reach::LocalOnly),
+            Use::Pair => self.access.as_ref().is_some_and(|a| a.blocked.is_none()),
         }
     }
 

@@ -52,13 +52,15 @@ pub enum Kind {
     App,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     Refused,
     Busy,
     CodeUsed,
     RetryUnknown,
+    /// Only over TLS: a temporary code needs a desktop, and that needs QUIC.
+    DirectRequired,
 }
 
 /// The token is opaque text in the control protocol.

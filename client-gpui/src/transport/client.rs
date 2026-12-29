@@ -929,6 +929,7 @@ impl HostSessionClient {
     pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, opening: Opening) -> u64 {
         let Opening { explicit, take_over, frosted_preview, expected_update_host, transport } = opening;
         let transport = transport.unwrap_or_else(|| self.transport.clone());
+        let client_id = record.client_id(client_id);
         self.disconnect();
         let previous = self.wait_for_closing(Some(&record.host_id));
         let connecting = Instant::now();

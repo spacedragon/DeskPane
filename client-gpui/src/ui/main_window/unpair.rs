@@ -333,6 +333,7 @@ mod tests {
             auth_token: "fixture".into(),
             clipboard_enabled: id == "live",
             selected_display_id: Some("screen".into()),
+            client_id: None,
         };
         ClientStoreData {
             client_id: "test".into(),
@@ -454,6 +455,7 @@ mod tests {
             auth_token: "fixture".into(),
             clipboard_enabled: false,
             selected_display_id: None,
+            client_id: None,
         });
         fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
         let mut app = TestAppContext::single();

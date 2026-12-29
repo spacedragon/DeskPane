@@ -76,6 +76,7 @@ impl LoopbackHost {
             auth_token: format!("{client_id}-token"),
             clipboard_enabled: true,
             selected_display_id: None,
+            client_id: None,
         }
     }
 }

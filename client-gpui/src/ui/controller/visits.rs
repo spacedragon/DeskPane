@@ -17,7 +17,7 @@ use crate::{
         client::Refusal,
         code::{Failure, Granted, Plan, Request, Unconfirmed},
     },
-    model::pending::{Pending, supersede},
+    model::pending::{Pending, Place, supersede},
 };
 
 /// How long the Host lets a visitor return.
@@ -217,7 +217,7 @@ impl Unfinished {
     }
 
     /// Hides what is over at once. The disk follows.
-    fn paired(&mut self, host: deskpane_iroh::EndpointId, attempt: Option<&Attempt>, known: &[Attempt]) {
+    fn paired(&mut self, host: &str, attempt: Option<&Attempt>, known: &[Attempt]) {
         supersede(&mut self.saved, host, attempt, known);
         self.over.extend(attempt);
         self.over.extend(self.saved.iter().filter(|e| e.superseded).map(|e| e.attempt));
@@ -238,7 +238,7 @@ impl Unfinished {
         self.list = all
             .into_iter()
             .map(|(_, lost)| lost)
-            .filter(|lost| lost.host().is_some_and(|host| hosts.insert(host)))
+            .filter(|lost| lost.place.identity().is_some_and(|host| hosts.insert(host)))
             .collect();
     }
 
@@ -333,14 +333,12 @@ impl AppController {
     /// `known` when it was queued are over, on the disk too by now.
     pub(super) fn long_term_paired(
         &mut self,
-        host_id: &str,
+        host: &str,
         attempt: Option<&Attempt>,
         known: &[Attempt],
         cx: &mut Context<Self>,
     ) {
-        let key = host_id.strip_prefix(deskpane_iroh::PREFIX).and_then(|key| key.parse().ok());
-        let Some(key) = key else { return };
-        self.unfinished.paired(key, attempt, known);
+        self.unfinished.paired(host, attempt, known);
         self.refresh_unfinished(cx);
     }
 
@@ -393,8 +391,17 @@ impl AppController {
     }
 
     fn granted(&mut self, granted: Granted, cx: &mut Context<Self>) {
-        let Granted { attempt, record, visit } = granted;
+        let Granted { attempt, mut record, visit } = granted;
         let request = self.pending_pair_target.take();
+        if record.client_id.is_some() {
+            // An earlier pairing with the Host that has just proven this
+            // certificate is replaced, whatever ID it was saved under.
+            let place = Place::of(&record);
+            let newest = self.pairings.newest();
+            if let Some(earlier) = newest.hosts.into_iter().find(|h| Place::of(h) == place) {
+                record.host_id = earlier.host_id;
+            }
+        }
         let host_id = record.host_id.clone();
         if let Some(transport) = visit {
             self.add_visit(record, Arc::new(transport));

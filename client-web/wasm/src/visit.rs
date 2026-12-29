@@ -245,7 +245,8 @@ impl Client {
                 Reason::Busy if retry.is_some() => "exchange_busy",
                 Reason::Busy if purpose == "paired" => "exchange_busy_finish",
                 Reason::Busy => "finish_busy",
-                Reason::Refused => "finish_refused",
+                // The second one is only for TLS, which no browser uses.
+                Reason::Refused | Reason::DirectRequired => "finish_refused",
             })),
             _ => Err(lost(())),
         }

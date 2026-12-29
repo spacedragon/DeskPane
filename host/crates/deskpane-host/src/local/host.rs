@@ -100,7 +100,9 @@ fn devices_from_state(state: &HostState, pipe: bool, include_browsers: bool) -> 
                     deskpane_protocol::code::Kind::Browser => "Browser",
                     deskpane_protocol::code::Kind::App => "App",
                 };
-                if c.client_id.starts_with(deskpane_iroh::PREFIX) {
+                if c.client_id.starts_with(deskpane_iroh::PREFIX)
+                    || c.client_id.starts_with(deskpane_code::TLS_PREFIX)
+                {
                     // Compare the labels after making room for the device type.
                     let skip = (name.chars().count() + kind.len() + 3).saturating_sub(48);
                     format!("{kind} · {}", name.chars().skip(skip).collect::<String>())

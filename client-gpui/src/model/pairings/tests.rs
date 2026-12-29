@@ -81,6 +81,7 @@ pub(crate) fn host(id: &str, token: &str) -> PairedHostRecord {
         auth_token: token.into(),
         clipboard_enabled: true,
         selected_display_id: None,
+        client_id: None,
     }
 }
 
@@ -321,14 +322,21 @@ fn what_belongs_to_a_change_is_done_without_a_window() {
     let mut stale = ClientPrefsData::default();
     stale.initialize_profiles(&[record("1")], Default::default());
     files.pairings.prefs.save(&stale).unwrap();
-    let attempt = Pending::new([1; 16], address.clone());
-    files.pairings.pending.add(attempt.clone()).unwrap();
+    // The certificate names a Host that was paired over TLS, not its address.
+    let over_tls = PairedHostRecord { client_id: Some("tls:device".into()), ..host("other", "3") };
+    let elsewhere =
+        Place::Tls { host: "192.0.2.9".into(), port: 1, certificate: over_tls.cert_fingerprint.clone() };
+    let quic = Place::Quic(address.clone());
+    for (attempt, place) in [([1; 16], quic), ([2; 16], elsewhere.clone()), ([3; 16], elsewhere)] {
+        files.pairings.pending.add(Pending::new(attempt, place)).unwrap();
+    }
     files.written.close();
 
     files.pairings.disk.hold();
     files.pairings.change(Change::Unpair(record("1")));
     let new = record("2");
     files.pairings.pair(new, Some([1; 16]), 0);
+    files.pairings.pair(over_tls.clone(), Some([3; 16]), 0);
     let end = files.pairings.finish();
     files.pairings.disk.release();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -337,8 +345,10 @@ fn what_belongs_to_a_change_is_done_without_a_window() {
     files.pairings.prefs.save(&stale).unwrap();
 
     let (reopened, _) = Files::open(&files.dir);
-    assert_eq!(reopened.shown().hosts, [record("2")]);
-    assert!(reopened.pending.list().is_empty(), "still offered after a restart");
+    assert_eq!(reopened.shown().hosts, [record("2"), over_tls]);
+    let left = reopened.pending.list();
+    assert!(left.iter().all(|entry| entry.superseded), "still offered after a restart");
+    assert_eq!(left.len(), 1);
     assert!(!reopened.prefs.load().host_profiles.contains_key(&host_id), "old preferences");
     // From here on the device has new ones.
     files.pairings.prefs.forgotten(&host_id);
@@ -402,6 +412,43 @@ fn queued_pairing(removed: bool) {
     pairings.disk.release();
     pairings.wait_idle();
     check(&files, &[false, false]);
+}
+
+/// The Host knows the token of a pairing only under the name it was made for.
+#[test]
+fn a_pairing_without_a_name_of_its_own_forgets_the_earlier_one() {
+    let named = PairedHostRecord {
+        client_id: Some("tls:device".into()),
+        selected_display_id: Some("second".into()),
+        ..host("a", "1")
+    };
+    let files = Files::new(&[named.clone()]);
+    let mut json = files.json();
+    json["hosts"][0]["future"] = 1.into();
+    fs::write(files.dir.path().join("hosts"), json.to_string()).unwrap();
+    let check = |token: &str, name: Option<&str>| {
+        let list = files.other().load();
+        let wanted = PairedHostRecord {
+            auth_token: token.into(),
+            client_id: name.map(Into::into),
+            ..named.clone()
+        };
+        assert_eq!(list.hosts, [wanted]);
+        let json = files.json();
+        assert_eq!(json["hosts"][0].get("clientId").and_then(Value::as_str), name);
+        assert_eq!(json["hosts"][0]["future"], 1);
+    };
+    // With the six digits, by which the Host knows the app under its own name.
+    files.pairings.pair(host("a", "2"), None, 0);
+    files.pairings.wait_idle();
+    check("2", None);
+    files.pairings.pair(PairedHostRecord { auth_token: "3".into(), ..named.clone() }, None, 0);
+    files.pairings.wait_idle();
+    check("3", Some("tls:device"));
+    assert_eq!(files.results(), [true; 2]);
+    let record = PairedHostRecord { auth_token: "4".into(), client_id: None, ..named.clone() };
+    files.other().upsert_host(record, &files.other().load()).unwrap();
+    check("4", None);
 }
 
 /// The other client knows the same pairing, and changes only its settings.

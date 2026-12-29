@@ -2092,6 +2092,26 @@ message!(udp_silent(port: Display),
     "The Host answers at this address, but not on UDP port {port}. The network or a firewall may block it. Allow UDP {port}, or use the short number",
     "此地址的主机有响应，但 UDP 端口 {port} 没有响应，可能被网络或防火墙阻止。请允许 UDP {port}，或改用短号",
     "此位址的主機有回應，但 UDP 連接埠 {port} 沒有回應，可能被網路或防火牆阻擋。請允許 UDP {port}，或改用短號");
+message!(visit_needs_udp,
+    "The code is right, but only TCP gets through on this network, so there would be no picture. The code is still valid: use it on another network, or use a long-term code here",
+    "码正确，但此网络只允许 TCP 连接，无法显示画面。这个码仍然有效：请改用别的网络，或在此使用长期配对的码",
+    "碼正確，但此網路只允許 TCP 連線，無法顯示畫面。這個碼仍然有效：請改用其他網路，或在此使用長期配對的碼");
+message!(visit_needs_udp_unclear,
+    "The code is right, but only TCP gets through on this network, so there would be no picture. The Host did not confirm that the code can be used again: try it on another network, or create a new one. A long-term code works here",
+    "码正确，但此网络只允许 TCP 连接，无法显示画面。主机没有确认这个码能否再次使用：请换一个网络重试，或重新生成一个码。在此可以使用长期配对的码",
+    "碼正確，但此網路只允許 TCP 連線，無法顯示畫面。主機沒有確認這個碼能否再次使用：請換一個網路重試，或重新產生一個碼。在此可以使用長期配對的碼");
+message!(paired_without_picture,
+    "Paired over TCP. The Host sends no picture or sound this way, but you can use the terminal and files",
+    "已通过 TCP 配对。主机不会通过此连接发送画面和声音，可使用终端和文件",
+    "已透過 TCP 配對。主機不會透過此連線傳送畫面和聲音，可使用終端機和檔案");
+message!(tcp_only,
+    "This connection uses TCP. It has only the terminal and files, no picture or sound",
+    "此连接使用 TCP，只有终端和文件，没有画面和声音",
+    "此連線使用 TCP，只有終端機和檔案，沒有畫面和聲音");
+message!(tcp_only_picture,
+    "To see the desktop, pair again with a code on a network that allows UDP",
+    "要看到桌面，请在允许 UDP 的网络上用新码重新配对",
+    "要看到桌面，請在允許 UDP 的網路上用新碼重新配對");
 message!(host_without_endpoint,
     "The Host cannot accept codes at the moment. Restart DeskPane there, then try again",
     "主机目前无法接受码。请在主机上重新启动 DeskPane 后重试",
@@ -4684,9 +4704,9 @@ message!(number_offline,
     "未连接网络。两台设备连入同一局域网后，可用客户端和码连接。",
     "未連接網路。兩台裝置連入同一區域網路後，可用用戶端和碼連線。");
 message!(number_local,
-    "Short numbers and links are unavailable. Use the address and a legacy code with an older app.",
-    "短号和网址暂不可用。旧版客户端可用地址和旧版码配对。",
-    "短號和網址暫時無法使用。舊版用戶端可用位址和舊版碼配對。");
+    "Short numbers and temporary visits are unavailable. For long-term pairing, use the address and code in the app.",
+    "短号和临时访问暂不可用。长期配对时，请在客户端输入地址和码。",
+    "短號和臨時存取暫時無法使用。長期配對時，請在用戶端輸入位址和碼。");
 message!(host_visits,
     "Temporary visits",
     "临时访问",

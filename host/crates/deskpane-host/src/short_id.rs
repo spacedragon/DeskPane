@@ -15,6 +15,8 @@ use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
+pub(crate) mod tls;
+
 pub const ALPN: &[u8] = b"deskpane/code/1";
 
 pub fn key(id: &str) -> Key {
@@ -79,12 +81,18 @@ async fn read(stream: &mut (impl AsyncRead + Unpin)) -> Result<Message, Reason> 
 }
 async fn write(stream: &mut (impl AsyncWrite + Unpin), msg: Message) -> Result<(), Reason> {
     let bytes = msg.frame().map_err(|_| Reason::Refused)?;
-    stream.write_all(&bytes).await.map_err(|_| Reason::Refused)
+    stream
+        .write_all(&bytes)
+        .await
+        .map_err(|_| Reason::Refused)?;
+    // TLS may still hold a part of it.
+    stream.flush().await.map_err(|_| Reason::Refused)
 }
 fn reason(e: Error) -> Reason {
     match e {
         Error::Used => Reason::CodeUsed,
         Error::RetryUnknown => Reason::RetryUnknown,
+        Error::DirectRequired => Reason::DirectRequired,
         Error::Busy | Error::Full => Reason::Busy,
         _ => Reason::Refused,
     }
@@ -182,8 +190,29 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(Reason::Refused);
     }
     let admission = proof.verify(finish).ok();
+    settle(&rt, x, admission, *peer.as_bytes()).await
+}
+
+/// The name under which this device is saved.
+fn device_id(a: &deskpane_code::Admission) -> Option<String> {
+    let id = a.identity?;
+    Some(if a.over_tls() {
+        deskpane_code::tls_device_id(&id)
+    } else {
+        deskpane_iroh::device_id(id)
+    })
+}
+
+/// Admit or save after the finish. `peer` is what the exchange began with.
+async fn settle(
+    rt: &Arc<HostRuntime>,
+    x: deskpane_host_core::Exchange,
+    admission: Option<deskpane_code::Admission>,
+    peer: Key,
+) -> Result<Message, Reason> {
     let kind = admission.as_ref().map(|a| a.kind);
-    let identity = admission.as_ref().map_or(peer, |a| a.identity);
+    let id = admission.as_ref().and_then(device_id);
+    let identity = admission.as_ref().and_then(|a| a.device()).unwrap_or(peer);
     let mut outcome = None;
     let retry = x.retries();
     #[cfg(feature = "browser-tests")]
@@ -200,13 +229,13 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             // Another pairing of this device is still being saved or undone.
             let device = retry
                 .and_then(|attempt| codes.host.retry_device(attempt))
-                .unwrap_or(*identity.as_bytes());
+                .unwrap_or(identity);
             let busy = codes.writing == Some(device)
                 || codes.removing.iter().any(|(_, id)| key(id) == device);
             if !state.control_enabled
                 || (busy && retry.is_none())
                 || state.temporary.iter().any(|c| {
-                    key(&c.client_id) == *identity.as_bytes() && !codes.guests.contains(identity.as_bytes())
+                    key(&c.client_id) == identity && !codes.guests.contains(&identity)
                 })
             {
                 return Err(Reason::Refused);
@@ -224,14 +253,14 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 token,
             } = &next
             {
-                let guest = codes.host.guest(*peer.as_bytes()).ok_or(Reason::Refused)?;
-                let id = deskpane_iroh::device_id(peer);
+                let guest = codes.host.guest(peer).ok_or(Reason::Refused)?;
+                let id = id.clone().ok_or(Reason::Refused)?;
                 if !state.temporary.iter().any(|c| c.client_id == id) {
                     let mut visitor = client(id, guest.name.clone(), token, Kind::Browser);
                     visitor.kind = kind.ok_or(Reason::Refused)?;
                     state.temporary.push(visitor);
                 }
-                codes.guests.insert(*peer.as_bytes());
+                codes.guests.insert(peer);
             }
             // Register it before anybody can stop it, or a Disconnect that
             // comes right now would miss it.
@@ -239,9 +268,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 Outcome::Save {
                     kind, device, name, ..
                 } => {
-                    let id = deskpane_iroh::device_id(
-                        EndpointId::from_bytes(device).map_err(|_| Reason::Refused)?,
-                    );
+                    let id = id.clone().ok_or(Reason::Refused)?;
+                    if id.starts_with(deskpane_code::TLS_PREFIX) {
+                        codes.tls_ids.insert(*device, id.clone());
+                    }
                     let token = Token(Zeroizing::new(rand::random()));
                     let client = client(id.clone(), name.clone(), &token, *kind);
                     let grant = rt.saves.register(
@@ -427,13 +457,16 @@ pub async fn initial<S: AsyncRead + AsyncWrite + Unpin>(
             let mut loc = json!({});
             if let Some((id, port)) = codes.endpoint.and_then(|ep| ep.location(ip)) {
                 loc = json!({"key":id.to_string(),"port":port});
-                if let Ok(pass) = codes.host.issue_pass(now()) {
-                    loc["pass"] = json!(Bytes(pass))
-                }
+            }
+            // Without QUIC the client goes on over this connection.
+            if let Ok(pass) = codes.host.issue_pass(now()) {
+                loc["pass"] = json!(Bytes(pass))
             }
             loc
         };
         write_json(s, json!({"version":1,"type":"location","payload":location})).await?;
+        s.flush().await?;
+        tls::located();
         return Ok(None);
     }
     let msg: deskpane_protocol::WireMessage = serde_json::from_slice(&data)?;
@@ -628,8 +661,10 @@ impl HostRuntime {
             return Err("Remote access is off.");
         }
         let mut codes = self.codes();
-        codes.endpoint.ok_or_else(deskpane_i18n::number_local)?;
         codes.check_replacement(expected)?;
+        if purpose == Purpose::Temporary {
+            codes.endpoint.ok_or_else(deskpane_i18n::number_local)?;
+        }
         if purpose == Purpose::LongTerm {
             if let Some(reason) = codes.pairing_blocker() {
                 return Err(reason);
@@ -695,6 +730,22 @@ impl HostRuntime {
     }
 }
 
+/// What tests of the client have to see and to hold up in a real Host.
+#[cfg(feature = "test-support")]
+impl HostRuntime {
+    pub fn code_attempts(&self) -> Option<(u8, u8)> {
+        self.codes().host.attempts()
+    }
+    /// Nothing is saved until this is dropped.
+    pub fn hold_disk(&self) -> std::sync::mpsc::Sender<()> {
+        let (hold, held) = std::sync::mpsc::channel();
+        let _ = self.saves.disk.submit(move || {
+            let _ = held.recv();
+        });
+        hold
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn sleep_ms() -> u64 {
     fn ms(clock: libc::clockid_t) -> u64 {
@@ -754,11 +805,26 @@ fn sleep_sample() -> Option<u64> {
 }
 
 pub async fn maintain(rt: Arc<HostRuntime>) {
+    maintain_while(rt, |_| true).await
+}
+
+/// Codes also work while QUIC is off. The QUIC endpoint takes over when it
+/// starts.
+pub(crate) async fn maintain_without_quic(rt: Arc<HostRuntime>) {
+    maintain_while(rt, |codes| codes.endpoint.is_none()).await
+}
+
+async fn maintain_while(rt: Arc<HostRuntime>, active: fn(&PairingCodes) -> bool) {
     let mut last = now();
     let mut slept = sleep_sample();
     let mut warned = false;
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
+        if !active(&rt.codes()) {
+            last = now();
+            slept = sleep_sample();
+            continue;
+        }
         let mut state = rt.state.lock().await;
         let mut next = state.clone();
         let mut checks = vec![];
@@ -795,10 +861,11 @@ pub async fn maintain(rt: Arc<HostRuntime>) {
         for check in checks {
             let runtime = rt.clone();
             tokio::spawn(async move {
-                let Ok(public) = EndpointId::from_bytes(&check.key) else {
+                let tls = runtime.codes().tls_ids.get(&check.key).cloned();
+                let quic = || Some(deskpane_iroh::device_id(EndpointId::from_bytes(&check.key).ok()?));
+                let Some(id) = tls.or_else(quic) else {
                     return;
                 };
-                let id = deskpane_iroh::device_id(public);
                 while runtime.reconcile(&check, &id).await.is_err() {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }

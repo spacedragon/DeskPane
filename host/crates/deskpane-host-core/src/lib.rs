@@ -42,10 +42,14 @@ enum Entry {
     Lan,
     Number(Number),
     Pass([u8; 32]),
+    /// Found to be good before. A pass counts only once.
+    Checked,
 }
 pub struct Start {
     tag: Option<deskpane_code::RequestTag>,
+    /// A random value over TLS, which proves no key.
     peer: Key,
+    tls: bool,
     attempt: Attempt,
     retry: bool,
     /// Classified by the host for this connection.
@@ -53,7 +57,10 @@ pub struct Start {
     entry: Entry,
 }
 impl Start {
-    /// Extract the wire fields. Peer and path come from the authenticated QUIC connection.
+    pub fn is_retry(&self) -> bool {
+        self.retry
+    }
+    /// Extract the wire fields. Peer and path come from the authenticated connection.
     pub fn from_request(request: &deskpane_code::Request, outside: bool) -> Result<Self, Error> {
         use deskpane_protocol::code::Entry as Wire;
         let entry = match request.entry() {
@@ -63,12 +70,20 @@ impl Start {
             Some(Wire::Pass(p)) => Entry::Pass(p.0),
             None => Entry::Lan,
         };
-        let retry = request.retry_key();
+        let peer = request.peer().map_or_else(
+            || {
+                let mut unknown = [0; 32];
+                OsRng.fill_bytes(&mut unknown);
+                unknown
+            },
+            |peer| *peer.as_bytes(),
+        );
         Ok(Self {
             tag: Some(request.tag()),
-            peer: *request.peer().as_bytes(),
+            peer,
+            tls: request.over_tls(),
             attempt: request.attempt(),
-            retry: retry.is_some(),
+            retry: request.is_retry(),
             outside,
             entry,
         })
@@ -103,11 +118,16 @@ struct Claim {
     record: Arc<Record>,
     peer: Key,
     device: Key,
+    tls: bool,
     attempt: Attempt,
 }
 impl Claim {
+    /// Over TLS only the attempt can match. The device is compared after the
+    /// proof. The two kinds of connection never repeat each other's results.
     fn matches(&self, s: &Start) -> bool {
-        self.attempt == s.attempt && (self.peer == s.peer || self.device == s.peer)
+        self.attempt == s.attempt
+            && self.tls == s.tls
+            && (s.tls || self.peer == s.peer || self.device == s.peer)
     }
 }
 /// Move into the durable writer. Only saved(None) confirms that nothing
@@ -418,6 +438,45 @@ impl Host {
         self.passes.insert(pass, now);
         Ok(pass)
     }
+    fn is_busy(&mut self, now: Time, outside: bool) -> bool {
+        let gate = &mut self.gates[usize::from(outside)];
+        gate.starts
+            .retain(|t| now.mono_ms.saturating_sub(*t) < MINUTE);
+        gate.running.retain(|slot| slot.strong_count() > 0);
+        gate.running.len() >= 3 || gate.starts.len() >= 20
+    }
+
+    fn fits(&mut self, s: &Start, number: Option<Number>) -> bool {
+        match s.entry {
+            Entry::Number(n) => Some(n) == number,
+            Entry::Lan => !s.outside,
+            Entry::Pass(pass) => self.passes.remove(&pass).is_some(),
+            Entry::Checked => true,
+        }
+    }
+
+    /// Over TLS a retry has to show where it comes from, before anything tells
+    /// whether its attempt is known. Call it once, before `waiting_for_save`.
+    pub fn check_entry(
+        &mut self,
+        now: Time,
+        s: &mut Start,
+        number: Option<Number>,
+    ) -> Result<(), Error> {
+        self.tick(now);
+        if self.disabled {
+            return Err(Error::Refused);
+        }
+        if self.is_busy(now, s.outside) {
+            return Err(Error::Busy);
+        }
+        if !self.fits(s, number) {
+            return Err(Error::Refused);
+        }
+        s.entry = Entry::Checked;
+        Ok(())
+    }
+
     /// Check immediately before begin under the same lock. A matching
     /// retry must wait without consuming a handshake or starting OPAQUE.
     pub fn waiting_for_save(&self, start: &Start) -> bool {
@@ -435,16 +494,15 @@ impl Host {
             return Err(Error::Refused);
         }
         let checking = self.checking(s.peer);
-        let gate = &mut self.gates[s.outside as usize];
-        gate.starts
-            .retain(|t| now.mono_ms.saturating_sub(*t) < MINUTE);
-        gate.running.retain(|slot| slot.strong_count() > 0);
-        if gate.running.len() >= 3 || gate.starts.len() >= 20 {
+        if self.is_busy(now, s.outside) {
             return Err(Error::Busy);
         }
         let slot = Arc::new(());
         let mut retry = None;
         let record = if s.retry {
+            if s.tls && !self.fits(&s, number) {
+                return Err(Error::Refused);
+            }
             if self.pending.as_ref().is_some_and(|p| p.claim.matches(&s)) {
                 return Err(Error::WaitForSave);
             }
@@ -470,11 +528,7 @@ impl Host {
                         || p.claim.peer == s.peer
                         || p.claim.device == s.peer
                 })
-                || !match s.entry {
-                    Entry::Number(n) => Some(n) == number,
-                    Entry::Lan => !s.outside,
-                    Entry::Pass(pass) => self.passes.remove(&pass).is_some(),
-                }
+                || !self.fits(&s, number)
             {
                 return Err(Error::Refused);
             }
@@ -488,6 +542,7 @@ impl Host {
                     c.record.clone()
                 })
         };
+        let gate = &mut self.gates[usize::from(s.outside)];
         gate.running.push(Arc::downgrade(&slot));
         gate.starts.push_back(now.mono_ms);
         let original = Arc::new(());
@@ -532,10 +587,10 @@ impl Host {
                     && x.record.as_ref().is_some_and(|r| r.purpose == a.purpose)
             })
             .map(|a| Proof {
-                identity: *a.identity.as_bytes(),
+                // Without a proven key nothing can be granted to it.
+                identity: a.device().unwrap_or(x.start.peer),
                 name: a.name.clone(),
-                // Phase 3 accepts only QUIC. Phase 8 must gate TLS separately.
-                desktop_capable: true,
+                desktop_capable: !x.start.tls && !a.over_tls(),
                 admission: Some(a),
             });
         self.resolve(now, x, proof, room)
@@ -565,6 +620,9 @@ impl Host {
                 .get_mut(&s.attempt)
                 .filter(|k| k.claim.record.id == record.id && k.claim.matches(&s))
                 .ok_or(Error::RetryUnknown)?;
+            if s.tls && proof.identity != k.claim.device {
+                return Err(Error::RetryUnknown);
+            }
             k.failures -= 1;
             if proof.identity != s.peer && proof.identity != k.claim.device {
                 return Err(Error::Refused);
@@ -595,6 +653,7 @@ impl Host {
                     record,
                     peer: s.peer,
                     device: proof.identity,
+                    tls: s.tls,
                     attempt: s.attempt,
                 },
                 name: proof.name,
@@ -639,11 +698,11 @@ impl Host {
         }
         match a.record.purpose {
             Purpose::Temporary => {
-                if a.device != a.peer {
-                    return Err(Error::Refused);
-                }
                 if !v.desktop_capable {
                     return Err(Error::DirectRequired);
+                }
+                if a.device != a.peer {
+                    return Err(Error::Refused);
                 }
                 if self.guests.len() >= 4 {
                     return Err(Error::Full);

@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 default-run = "deskpane-host"
 
+[features]
+# What tests of the client need to see in a real Host. Never in a release.
+test-support = []
+browser-tests = []
+
 [dependencies]
 deskpane-code = { path = "../deskpane-code" }
 deskpane-host-core = { path = "../deskpane-host-core" }
@@ -92,6 +97,3 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.13", features = ["xfixes"] }
-
-[features]
-browser-tests = []

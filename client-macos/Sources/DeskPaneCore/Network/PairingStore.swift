@@ -11,6 +11,9 @@ public struct PairedHostRecord: Codable, Equatable, Identifiable, Sendable {
     public var authToken: String
     public var clipboardEnabled: Bool
     public var selectedDisplayId: String?
+    /// The name of this device at a Host that another client paired with a
+    /// code over TLS. Other pairings use the `clientId` of the whole store.
+    public var clientId: String?
 
     public init(
         hostId: String,
@@ -20,7 +23,8 @@ public struct PairedHostRecord: Codable, Equatable, Identifiable, Sendable {
         certFingerprint: String,
         authToken: String,
         clipboardEnabled: Bool = false,
-        selectedDisplayId: String? = nil
+        selectedDisplayId: String? = nil,
+        clientId: String? = nil
     ) {
         self.hostId = hostId
         self.hostName = hostName
@@ -30,6 +34,7 @@ public struct PairedHostRecord: Codable, Equatable, Identifiable, Sendable {
         self.authToken = authToken
         self.clipboardEnabled = clipboardEnabled
         self.selectedDisplayId = selectedDisplayId
+        self.clientId = clientId
     }
 }
 

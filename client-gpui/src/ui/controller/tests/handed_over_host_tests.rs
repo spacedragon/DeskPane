@@ -332,6 +332,7 @@ fn child() {
         auth_token: pair.auth_token.unwrap(),
         clipboard_enabled: true,
         selected_display_id: None,
+        client_id: None,
     });
     session.copy("private before the session");
     let session_start = Instant::now();

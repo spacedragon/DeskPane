@@ -1,3 +1,5 @@
+mod tls;
+
 use super::*;
 use crate::transport::{
     HostClientEvent, HostSessionClient, HostTransport,
@@ -201,7 +203,7 @@ pub(crate) enum Seen {
 }
 
 impl Desk {
-    pub(crate) fn new(transport: IrohTransport) -> Self {
+    pub(crate) fn new(transport: impl HostTransport + 'static) -> Self {
         let (client, events) = HostSessionClient::new(Arc::new(transport));
         client.set_local_clipboard(false);
         Self { client, events }
@@ -243,21 +245,14 @@ struct Peer {
     finished: Arc<AtomicUsize>,
 }
 
-fn copy(reason: &Reason) -> Reason {
-    match reason {
-        Reason::Refused => Reason::Refused,
-        Reason::Busy => Reason::Busy,
-        Reason::CodeUsed => Reason::CodeUsed,
-        Reason::RetryUnknown => Reason::RetryUnknown,
-    }
-}
-
 enum Reply {
     Accept,
     /// Before the Host looks at the code.
     RefuseEarly(Reason),
     Refuse(Reason),
     Silence,
+    /// Closes as soon as it has the first message.
+    Hangup,
     /// The first result is lost, and a repeated attempt is refused.
     LoseThenRefuse(Reason),
 }
@@ -285,9 +280,12 @@ impl Peer {
                     let bound = Bound::new(host.id(), connection.remote_id(), exporter);
                     let Some(start) = read(&mut recv).await else { return };
                     if let Reply::RefuseEarly(reason) = &*reply {
-                        write(&mut send, &Message::CodeError { reason: copy(reason) }).await.unwrap();
+                        write(&mut send, &Message::CodeError { reason: *reason }).await.unwrap();
                         connection.closed().await;
                         return;
+                    }
+                    if let Reply::Hangup = &*reply {
+                        return connection.close(0u32.into(), b"");
                     }
                     let asked = Asked::parse(bound, start).unwrap();
                     let code = Code::parse(code).unwrap();
@@ -307,10 +305,10 @@ impl Peer {
                             host_name: "Peer".into(),
                             token: deskpane_protocol::code::Token("token".into()),
                         },
-                        Reply::Refuse(reason) => Message::CodeError { reason: copy(reason) },
-                        Reply::RefuseEarly(_) => unreachable!(),
+                        Reply::Refuse(reason) => Message::CodeError { reason: *reason },
+                        Reply::RefuseEarly(_) | Reply::Hangup => unreachable!(),
                         Reply::LoseThenRefuse(reason) if retry => {
-                            Message::CodeError { reason: copy(reason) }
+                            Message::CodeError { reason: *reason }
                         }
                         Reply::LoseThenRefuse(_) => {
                             *kept.lock() = Some(admission.keep(code));
@@ -394,7 +392,7 @@ async fn a_long_term_code_uses_the_device_key_and_waits_to_be_saved() {
     assert!(granted.visit.is_none() && granted.record.host_id.starts_with(PREFIX));
     let device = load_secret(&app.dir.path().join("client_iroh.key")).unwrap();
     let paired = host.paired().await;
-    assert_eq!(paired, [(device_id(device.public()), granted.record.auth_token.clone())]);
+    assert_eq!(paired, [(deskpane_iroh::device_id(device.public()), granted.record.auth_token.clone())]);
     // Only saving the pairing completes the attempt.
     let [entry] = &app.codes.pending.list()[..] else { panic!() };
     assert_eq!(entry.attempt, granted.attempt);
@@ -462,7 +460,7 @@ async fn two_attempts_at_one_host_stay_apart() {
     app.restart(None);
     let list = app.codes.pending.list();
     let [newer, older] = &list[..] else { panic!() };
-    assert_eq!(newer.host(), older.host());
+    assert_eq!(newer.place.identity(), older.place.identity());
     let old = app.retry(older.clone(), &codes[0]).await;
     assert!(matches!(old, Err(Failure::RetryUnknown)));
     assert_eq!(app.codes.pending.list(), [newer.clone()]);
@@ -534,7 +532,7 @@ async fn a_refusal_that_follows_a_lost_result_is_final() {
             let other = elsewhere.codes.pending.list().remove(0);
             app.codes.pending.add(other.clone()).unwrap();
 
-            let reply = Reply::LoseThenRefuse(copy(&reason));
+            let reply = Reply::LoseThenRefuse(reason);
             let host = Peer::start(ALPN, None, "K7Q-2MX", purpose, reply).await;
             let refused = app.enter(host.nearby(), "K7Q2MX").await;
             match reason {
@@ -653,7 +651,9 @@ async fn a_silent_udp_port_is_named_and_not_explained() {
     let answer = format!(r#"{{"version":1,"type":"location","payload":{{"key":"{key}","port":{udp}}}}}"#);
     let (port, _task) = location("127.0.0.1", answer).await;
     let way = Way::Address { host: "127.0.0.1".into(), port };
-    let result = App::new().enter(way, "K7Q2MX").await;
+    let mut app = App::new();
+    app.codes.direct = Duration::from_secs(1);
+    let result = app.enter(way, "K7Q2MX").await;
     assert!(matches!(result, Err(Failure::UdpSilent(port)) if port == udp), "{result:?}");
 }
 
@@ -729,7 +729,11 @@ async fn old_hosts_are_recognized_without_sending_them_the_code() {
 async fn an_address_without_quic_or_without_a_host_is_told_apart() {
     let app = App::new();
     let host = Host::without_quic("Office").await;
-    assert!(matches!(app.enter(host.way(), "K7Q2MX").await, Err(Failure::NoEndpoint)));
+    // An older Host without QUIC cannot go on over TLS.
+    let answer = r#"{"version":1,"type":"location","payload":{}}"#;
+    let (port, _task) = location("127.0.0.1", answer.into()).await;
+    let way = Way::Address { host: "127.0.0.1".into(), port };
+    assert!(matches!(app.enter(way, "K7Q2MX").await, Err(Failure::NoEndpoint)));
     // Access is off, so the Host closes without an answer.
     host.rt.set_control_enabled(false).await.unwrap();
     assert!(matches!(app.enter(host.way(), "K7Q2MX").await, Err(Failure::NoAnswer)));
@@ -783,6 +787,7 @@ async fn desktop(
         auth_token: "token".into(),
         clipboard_enabled: false,
         selected_display_id: None,
+        client_id: None,
     };
     (endpoint, record, hellos)
 }
@@ -1293,7 +1298,7 @@ async fn sessions(relay: RelayUrl) -> (Endpoint, SecretKey, Arc<parking_lot::Mut
 fn moved(id: deskpane_iroh::EndpointId) -> PairedHostRecord {
     let gone = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 1).into());
     PairedHostRecord {
-        host_id: device_id(id),
+        host_id: deskpane_iroh::device_id(id),
         host_name: "Office".into(),
         address: format!("{PREFIX}{}", EndpointTicket::new(gone)),
         port: 0,
@@ -1301,6 +1306,7 @@ fn moved(id: deskpane_iroh::EndpointId) -> PairedHostRecord {
         auth_token: "token".into(),
         clipboard_enabled: false,
         selected_display_id: None,
+        client_id: None,
     }
 }
 

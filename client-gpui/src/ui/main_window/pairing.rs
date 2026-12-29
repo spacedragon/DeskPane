@@ -5,7 +5,7 @@ mod tests;
 
 use super::*;
 use crate::{
-    model::store::normalize_fingerprint,
+    model::{pending::Place, store::normalize_fingerprint},
     transport::code::{Failure, Plan, Unconfirmed, Way, is_old_code},
     ui::{controller::visits::{CodeAnswered, DialogOver}, visit_card},
 };
@@ -71,6 +71,14 @@ fn short_key(key: &str) -> String {
     }
 }
 
+/// What tells one unfinished attempt from another.
+fn place_label(place: &Place) -> String {
+    match place {
+        Place::Quic(_) => place.identity().map(|key| short_key(&key)).unwrap_or_default(),
+        Place::Tls { host, port, .. } => format!("{host}:{port}"),
+    }
+}
+
 /// `method` is `None` when an earlier attempt was repeated.
 fn explain(failure: &Failure, method: Option<Method>, unfinished: bool) -> Problem {
     let (field, text) = match failure {
@@ -80,6 +88,8 @@ fn explain(failure: &Failure, method: Option<Method>, unfinished: bool) -> Probl
         Failure::AddressUnreachable => (Field::Address, tr::address_silent()),
         Failure::UdpSilent(port) => return (Field::Address, tr::udp_silent(port)),
         Failure::NoEndpoint => (Field::Address, tr::host_without_endpoint()),
+        Failure::DirectRequired => (Field::Code, tr::visit_needs_udp()),
+        Failure::DirectUnclear => (Field::Code, tr::visit_needs_udp_unclear()),
         // Nobody has looked at the code yet.
         Failure::NotAdmitted => match method {
             Some(Method::Nearby) => (Field::General, tr::not_admitted_nearby()),
@@ -516,7 +526,7 @@ impl MainWindowView {
         list.iter()
             .enumerate()
             .map(|(index, lost)| {
-                let key = lost.host().map(|id| short_key(&id.to_string())).unwrap_or_default();
+                let key = place_label(&lost.place);
                 let lost = lost.clone();
                 div()
                     .flex()
@@ -721,8 +731,8 @@ impl MainWindowView {
             )
             .children(self.render_unfinished(busy, cx))
             .child(div().flex().gap(px(8.)).children(tabs))
-            .when_some(retry.and_then(Unconfirmed::host), |form, host| {
-                let key = short_key(&host.to_string());
+            .when_some(retry, |form, lost| {
+                let key = place_label(&lost.place);
                 form.child(hint(format!("{} · {key}", tr::last_connection_unfinished())))
             })
             .when(method == Some(Method::Nearby), |form| {

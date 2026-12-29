@@ -275,35 +275,23 @@ impl LocalHostPanel {
         }
         if !s.enabled { view = view.child(muted(tr::control_paused())); }
         if active { view = view.child(muted(tr::next_offer())); }
-        if panel.reach != Reach::LocalOnly {
-            view = view.child(
-                actions().children([Use::Temporary, Use::Pair].into_iter().enumerate().map(
-                    |(i, purpose)| {
-                        self.button(("purpose", i), purpose.title(), cx, move |this, cx| {
-                            this.offer.purpose = purpose;
-                            this.offer.audio = false;
-                            cx.notify();
-                        })
-                        .when(choice == purpose, |b| b.primary())
-                        .disabled(!s.enabled || (blocked && purpose == Use::Pair))
-                    },
-                )),
-            );
-        }
-        if panel.reach == Reach::LocalOnly && choice != Use::Legacy {
-            return view.child(
-                self.button("legacy-offer", tr::use_legacy(), cx, |this, cx| {
-                    this.offer.purpose = Use::Legacy;
-                    this.offer.audio = false;
-                    cx.notify();
-                })
-                .ghost()
-                .disabled(!s.enabled || blocked),
-            );
-        }
+        view = view.child(
+            actions().children([Use::Temporary, Use::Pair].into_iter().enumerate().map(
+                |(i, purpose)| {
+                    self.button(("purpose", i), purpose.title(), cx, move |this, cx| {
+                        this.offer.purpose = purpose;
+                        this.offer.audio = false;
+                        cx.notify();
+                    })
+                    .when(choice == purpose, |b| b.primary())
+                    .disabled(!s.enabled || (blocked && purpose == Use::Pair)
+                        || (panel.reach == Reach::LocalOnly && purpose == Use::Temporary))
+                },
+            )),
+        );
         view = view.child(muted(choice.hint()));
         #[cfg(target_os = "linux")]
-        if choice == Use::Temporary && s.system_sharing.is_some() {
+        if choice == Use::Temporary && panel.reach != Reach::LocalOnly && s.system_sharing.is_some() {
             if active { view = view.child(muted(tr::next_audio())); }
             view = view.child(
                 actions().child(
