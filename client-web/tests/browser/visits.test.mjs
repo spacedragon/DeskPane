@@ -1208,6 +1208,28 @@ for (const paired of [false, true]) {
   });
 }
 
+test('turning control off and on invalidates a guest but preserves a paired browser', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  const paired = await host('active');
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  await enter(page, await host('code'));
+  await live(page);
+  await page.click('#leave');
+  await until('guest disconnected', async () => !await host('active'));
+  assert.equal((await host('sessions')).length, 1);
+  assert.ok(await host('control', 'off'));
+  assert.equal((await host('sessions')).length, 0);
+  assert.ok(await host('control', 'on'));
+  await page.click('#resume');
+  await problem(page, /Request a new code/);
+  assert.equal((await records(page)).length, 0);
+  await page.click(savedConnect);
+  await live(page);
+  assert.ok(paired && await host('active') === paired);
+});
+
 test('paired browser keeps authorization failures and refuses credentials after site data is cleared', async (t) => {
   const { page, host } = await setup(t);
   await pair(page, host);

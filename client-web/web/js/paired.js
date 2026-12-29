@@ -106,8 +106,8 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
     }
   }
 
-  function ask(action, entry, guest) {
-    prompt = { action, entry, guest };
+  function ask(action, entry, guest, relay) {
+    prompt = { action, entry, guest, relay };
     notice = '';
     render();
     $('host-confirm').focus();
@@ -115,14 +115,14 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
 
   function stop(error) {
     if (!live) return false;
-    const { entry, channel, release, takeOver } = live;
+    const { entry, channel, release } = live;
     live = null;
     $('remembered').hidden = true;
     viewer.leave();
     channel?.close();
     release();
-    if (!takeOver && error?.code === 'session_busy' && error.holder === 'guest') {
-      ask('take_over', entry, error.guestName);
+    if (error?.busyRelay && error.code === 'session_busy' && error.holder === 'guest') {
+      ask('take_over', entry, error.guestName, error.busyRelay);
     } else if (error) {
       if (['deskpane:invalid_token', 'deskpane:revoked'].includes(error.message)) notice = 'pair_removed';
       else if (sharingNotice(error.message)) notice = sharingNotice(error.message);
@@ -135,7 +135,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
     return true;
   }
 
-  async function open(entry, action) {
+  async function open(entry, action, takeOverRelay) {
     const valid = current();
     notice = prompt = null;
     remembered = action === 'remember' ? entry : null;
@@ -151,7 +151,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
       entry = find(entry);
       if (!entry) { notice = 'pair_missing'; return; }
       const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(lockName(entry)) : null;
-      const session = live = { entry, channel, release, takeOver: action === 'take_over' };
+      const session = live = { entry, channel, release };
       release = null;
       if (channel) receiveMove(channel, () => {
         if (live === session) {
@@ -163,10 +163,9 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
       });
       let first = action === 'remember';
       const transport = new PairedTransport(entry, {
-        directory, pairs, make: (route) => new RelayTransport(client(route)), takeOver: session.takeOver,
+        directory, pairs, make: (route) => new RelayTransport(client(route)), takeOverRelay,
         ready(error) {
           if (live !== session) return;
-          session.takeOver = false;
           remembered = null;
           if (first || error) {
             $('remembered-text').textContent = error ? t('e_pair_storage') : t('remembered', { name: label(entry) });
@@ -212,10 +211,10 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
 
   $('host-cancel').onclick = () => { prompt = null; render(); };
   $('host-confirm').onclick = () => {
-    const { entry, action } = prompt;
+    const { entry, action, relay } = prompt;
     prompt = null;
     if (action === 'unpair') unpair(entry);
-    else open(entry, action);
+    else open(entry, action, relay);
   };
   $('remembered-close').onclick = () => { $('remembered').hidden = true; };
   $('unpair-live').onclick = () => {

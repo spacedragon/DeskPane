@@ -32,11 +32,11 @@ test('a busy new route survives until the next click and is saved only after Wel
     }),
     ready() {},
   };
-  const first = new PairedTransport(entry, { ...settings, takeOver: false });
+  const first = new PairedTransport(entry, settings);
   await assert.rejects(first.open({ automatic: true }), { holder: 'guest' });
   assert.equal(vault.relay, 'old');
   assert.equal(vault.candidate.relay, 'new');
-  const second = new PairedTransport(structuredClone(vault), { ...settings, takeOver: true });
+  const second = new PairedTransport(structuredClone(vault), { ...settings, takeOverRelay: 'new' });
   await second.open({ automatic: false });
   assert.equal(updates, 0);
   second.connected();
@@ -56,7 +56,7 @@ test('a single takeover click is never replayed after an uncertain failure', asy
       claims.push(takeOver);
       throw { kind: 'client', code: 'connection_lost' };
     } }),
-    takeOver: true,
+    takeOverRelay: 'old',
   });
   await assert.rejects(transport.open({ automatic: false }), { code: 'connection_lost' });
   await assert.rejects(transport.open({ automatic: false }), { code: 'connection_lost' });
@@ -139,8 +139,8 @@ for (const action of ['reconnect', 'take over', 'unpair']) {
       };
       return { open: attempt, unpair: attempt };
     };
-    const tab = (takeOver = false) => new PairedTransport(structuredClone(vault), {
-      make, takeOver, ready() {},
+    const tab = (takeOverRelay) => new PairedTransport(structuredClone(vault), {
+      make, takeOverRelay, ready() {},
       pairs: { async update(entry, changes) { Object.assign(vault, changes); } },
       directory: { async lookupHost() { lookups++; return { relay: 'new' }; } },
     });
@@ -155,7 +155,7 @@ for (const action of ['reconnect', 'take over', 'unpair']) {
     if (action === 'unpair') {
       await unpairHost(structuredClone(vault), make);
     } else {
-      const next = tab(action === 'take over');
+      const next = tab(action === 'take over' ? 'new' : undefined);
       await next.open({ automatic: action === 'reconnect' });
       assert.equal(vault.relay, 'old');
       next.connected();
@@ -166,5 +166,40 @@ for (const action of ['reconnect', 'take over', 'unpair']) {
     assert.equal(calls.at(-1)[0], 'new');
     assert.equal(calls.filter(([, take]) => take).length, action === 'take over' ? 1 : 0);
     assert.equal(lookups, 1);
+  });
+}
+
+test('a stale candidate cannot consume a takeover approved on the saved relay', async () => {
+  const entry = { relay: 'saved', candidate: { relay: 'stale', until: Date.now() + 300000 } };
+  const calls = [];
+  const make = ({ relay }) => ({ async open({ takeOver }) {
+    calls.push([relay, takeOver]);
+    if (relay === 'stale') throw { kind: 'client', code: 'host_unreachable' };
+    if (!takeOver) throw { kind: 'host', code: 'session_busy', holder: 'guest' };
+  } });
+  await assert.rejects(new PairedTransport(entry, { make }).open({ automatic: false }), { busyRelay: 'saved' });
+  const retry = new PairedTransport(entry, { make, takeOverRelay: 'saved' });
+  await retry.open({ automatic: false });
+  assert.deepEqual(calls, [['stale', false], ['saved', false], ['saved', true]]);
+});
+
+for (const change of ['expired', 'disconnected']) {
+  test('a ' + change + ' candidate requires fresh approval on the fallback relay', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+    const entry = { relay: 'saved', candidate: { relay: 'new', until: 301000 } };
+    const calls = [];
+    const make = ({ relay }) => ({ async open({ takeOver }) {
+      calls.push([relay, takeOver]);
+      if (takeOver && relay === 'new') throw { kind: 'client', code: 'host_timeout' };
+      if (!takeOver) throw { kind: 'host', code: 'session_busy', holder: 'guest' };
+    } });
+    const click = (takeOverRelay) => new PairedTransport(entry, { make, takeOverRelay }).open({ automatic: false });
+    await assert.rejects(click(), { busyRelay: 'new' });
+    if (change === 'expired') t.mock.timers.tick(300000);
+    await assert.rejects(click('new'), { busyRelay: 'saved' });
+    await click('saved');
+    const expected = [['new', false]];
+    if (change === 'disconnected') expected.push(['new', true]);
+    assert.deepEqual(calls, [...expected, ['saved', false], ['saved', true]]);
   });
 }
