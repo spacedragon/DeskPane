@@ -86,6 +86,11 @@ fn reason(e: Error) -> Reason {
         _ => Reason::Refused,
     }
 }
+/// How long a verified retry waits until its device is settled. The exchange
+/// has 30 seconds in all. A client keeps its record after `Busy`, but deletes
+/// it after `Refused`.
+const SETTLING: Duration = Duration::from_secs(10);
+
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     rt: Arc<HostRuntime>,
@@ -166,30 +171,34 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     let kind = admission.as_ref().map(|a| a.kind);
     let identity = admission.as_ref().map_or(peer, |a| a.identity);
     let mut outcome = None;
+    let retry = x.retries();
+    let mut give_up = None;
     let mut first = Some((x, admission));
     loop {
-        let next = {
+        let (next, save, busy) = {
             let mut state = rt.state.lock().await;
             let room = !rt.slots_reserved(&state, "");
             let mut codes = rt.codes();
+            // Another pairing of this device is still being saved or undone.
+            let device = retry
+                .and_then(|attempt| codes.host.retry_device(attempt))
+                .unwrap_or(*identity.as_bytes());
+            let busy = codes.writing == Some(device)
+                || codes.removing.iter().any(|(_, id)| key(id) == device);
             if !state.control_enabled
-                || codes
-                    .removing
-                    .iter()
-                    .any(|(_, id)| key(id) == *identity.as_bytes())
-                || codes.writing == Some(*identity.as_bytes())
+                || (busy && retry.is_none())
                 || state.temporary.iter().any(|c| {
                     key(&c.client_id) == *identity.as_bytes() && !codes.guests.contains(identity.as_bytes())
                 })
             {
                 return Err(Reason::Refused);
             }
-            let next = match outcome.take() {
-                Some(v) => codes.host.admit(now(), v, room),
-                None => {
-                    let (x, a) = first.take().unwrap();
-                    codes.host.finish(now(), x, a, room)
-                }
+            let next = match (outcome.take(), first.take(), retry) {
+                (Some(v), ..) => codes.host.admit(now(), v, room),
+                // Also checks the retry, and gives its attempt back.
+                (None, Some((x, a)), _) => codes.host.finish(now(), x, a, room),
+                (None, None, Some(attempt)) => codes.host.granted(now(), attempt),
+                (None, None, None) => return Err(Reason::Refused),
             }
             .map_err(reason)?;
             if let Outcome::Granted {
@@ -206,8 +215,52 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 codes.guests.insert(*peer.as_bytes());
             }
-            next
+            // Register it before anybody can stop it, or a Disconnect that
+            // comes right now would miss it.
+            let save = match &next {
+                Outcome::Save {
+                    kind, device, name, ..
+                } => {
+                    let id = deskpane_iroh::device_id(
+                        EndpointId::from_bytes(device).map_err(|_| Reason::Refused)?,
+                    );
+                    let token = Token(Zeroizing::new(rand::random()));
+                    let client = client(id.clone(), name.clone(), &token, *kind);
+                    let grant = rt.saves.register(
+                        Withdrawal::Pairing(Credential {
+                            client_id: id,
+                            auth_token: client.auth_token.clone(),
+                        }),
+                        None,
+                    );
+                    Some((client, token, grant))
+                }
+                _ => None,
+            };
+            (next, save, busy)
         };
+        if busy {
+            let limit = SETTLING;
+            #[cfg(test)]
+            let limit = if rt.saves.impatient.load(std::sync::atomic::Ordering::Relaxed) {
+                Duration::ZERO
+            } else {
+                limit
+            };
+            let now = tokio::time::Instant::now();
+            if now >= *give_up.get_or_insert(now + limit) {
+                return Err(Reason::Busy);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        #[cfg(test)]
+        if save.is_some() {
+            let claimed = rt.saves.claimed.lock().unwrap().take();
+            if let Some(claimed) = claimed {
+                claimed();
+            }
+        }
         let token = match next {
             Outcome::Wait(v) => {
                 outcome = Some(v);
@@ -215,24 +268,8 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 continue;
             }
             Outcome::Granted { token, .. } => token,
-            Outcome::Save {
-                guard,
-                kind,
-                device,
-                name,
-            } => {
-                let id = deskpane_iroh::device_id(
-                    EndpointId::from_bytes(&device).map_err(|_| Reason::Refused)?,
-                );
-                let token = Token(Zeroizing::new(rand::random()));
-                let client = client(id.clone(), name, &token, kind);
-                let grant = rt.saves.register(
-                    Withdrawal::Pairing(Credential {
-                        client_id: id,
-                        auth_token: client.auth_token.clone(),
-                    }),
-                    None,
-                );
+            Outcome::Save { guard, device, .. } => {
+                let (client, token, grant) = save.ok_or(Reason::Refused)?;
                 let host = rt.clone();
                 let saved = token.clone();
                 tokio::spawn(async move {
@@ -417,9 +454,7 @@ pub async fn acquire(
                 return Err(Refusal::Paused);
             }
             let mut codes = rt.codes();
-            if codes.checking.contains(&k)
-                || codes.removing.iter().any(|(_, id)| id == &hello.client_id)
-            {
+            if codes.checking.contains(&k) {
                 return Err(Refusal::Denied);
             }
             let visitor = codes.guests.contains(&k);
