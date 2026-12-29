@@ -99,6 +99,9 @@ impl Change {
                 else {
                     return Err(io::Error::other("Invalid pairing"));
                 };
+                // The new token may belong to another name, or to the general one
+                // of this app. Then the record has no such key.
+                host.remove("clientId");
                 if *settings {
                     // Without a choice of a screen the record has no such key.
                     host.remove("selectedDisplayId");

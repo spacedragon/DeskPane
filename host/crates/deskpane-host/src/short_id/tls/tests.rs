@@ -675,8 +675,6 @@ async fn closing_the_service_ends_a_waiting_connection() {
     .await
 }
 
-/// At the limit a known device may replace its own pairing, because it proves
-/// its key. A new one finds no room, also under the name of a known one.
 /// On one runtime thread, which the look at the network interfaces must not
 /// take. Its result still decides about a client without a pass.
 #[tokio::test]
@@ -778,6 +776,8 @@ async fn a_stopped_replacement_leaves_the_earlier_pairing_in_use() {
     .await
 }
 
+/// At the limit a known device may replace its own pairing, because it proves
+/// its key. A new one finds no room, also under the name of a known one.
 #[tokio::test]
 async fn a_full_host_lets_a_paired_device_pair_again() {
     within(async {

@@ -414,6 +414,43 @@ fn queued_pairing(removed: bool) {
     check(&files, &[false, false]);
 }
 
+/// The Host knows the token of a pairing only under the name it was made for.
+#[test]
+fn a_pairing_without_a_name_of_its_own_forgets_the_earlier_one() {
+    let named = PairedHostRecord {
+        client_id: Some("tls:device".into()),
+        selected_display_id: Some("second".into()),
+        ..host("a", "1")
+    };
+    let files = Files::new(&[named.clone()]);
+    let mut json = files.json();
+    json["hosts"][0]["future"] = 1.into();
+    fs::write(files.dir.path().join("hosts"), json.to_string()).unwrap();
+    let check = |token: &str, name: Option<&str>| {
+        let list = files.other().load();
+        let wanted = PairedHostRecord {
+            auth_token: token.into(),
+            client_id: name.map(Into::into),
+            ..named.clone()
+        };
+        assert_eq!(list.hosts, [wanted]);
+        let json = files.json();
+        assert_eq!(json["hosts"][0].get("clientId").and_then(Value::as_str), name);
+        assert_eq!(json["hosts"][0]["future"], 1);
+    };
+    // With the six digits, by which the Host knows the app under its own name.
+    files.pairings.pair(host("a", "2"), None, 0);
+    files.pairings.wait_idle();
+    check("2", None);
+    files.pairings.pair(PairedHostRecord { auth_token: "3".into(), ..named.clone() }, None, 0);
+    files.pairings.wait_idle();
+    check("3", Some("tls:device"));
+    assert_eq!(files.results(), [true; 2]);
+    let record = PairedHostRecord { auth_token: "4".into(), client_id: None, ..named.clone() };
+    files.other().upsert_host(record, &files.other().load()).unwrap();
+    check("4", None);
+}
+
 /// The other client knows the same pairing, and changes only its settings.
 #[test]
 fn a_queued_pairing_keeps_the_settings_another_client_chose_meanwhile() {
