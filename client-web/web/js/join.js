@@ -48,7 +48,12 @@ export function setupVisits({ viewer, name, show }) {
     },
   });
   const { pairs } = paired;
-  const visits = new Visits(client, (code) => { problem = code; }, pairs);
+  // A storage warning must survive navigation and the independent Host result.
+  let endWarning;
+  const visits = new Visits(client, (code) => {
+    if (code === 'end_storage') endWarning = { result: null };
+    else problem = code;
+  }, pairs);
   const attempts = () => [...visits.unfinished, ...pairs.unfinished].sort((a, b) => b.created - a.created);
 
   // Keep the same selection while updating the countdown or pruning a
@@ -68,6 +73,24 @@ export function setupVisits({ viewer, name, show }) {
       field.selectedIndex = entries.indexOf(current);
     }
     return current;
+  }
+
+  const delayed = () => problem === 'limited' || problem === 'unavailable';
+
+  function renderProblem() {
+    const warning = endWarning && [t('e_end_storage'), endWarning.result && t(endWarning.result)].filter(Boolean).join(' ');
+    const message = problem && t(known('e_' + problem) ? 'e_' + problem : 'e_connection_lost');
+    const seconds = delayed() && directory.waitSeconds;
+    let wait;
+    if (seconds) {
+      const pad = (n) => String(n).padStart(2, '0');
+      const minutes = Math.floor(seconds / 60);
+      const time = (minutes >= 60 ? Math.floor(minutes / 60) + ':' + pad(minutes % 60) : minutes) + ':' + pad(seconds % 60);
+      wait = t('lookup_wait', { time });
+    }
+    const local = problem === 'end_offline' && t('end_removed');
+    const text = [warning, local, message, wait].filter(Boolean).join(' ');
+    if ($('problem').textContent !== text) $('problem').textContent = text;
   }
 
   function render() {
@@ -92,7 +115,7 @@ export function setupVisits({ viewer, name, show }) {
     $('number').hidden = document.querySelector('label[for="number"]').hidden = !!retry;
     $('submit').textContent = t(busy || (retry ? 'recover' : 'connect'));
     $('code-hint').textContent = t(retry ? 'retry_hint' : 'code_hint');
-    $('problem').textContent = problem ? t(known('e_' + problem) ? 'e_' + problem : 'e_connection_lost') : '';
+    renderProblem();
     for (const node of document.querySelectorAll('#home button, #home input, #visit-choice, #attempt-choice')) node.disabled = busy;
   }
 
@@ -147,6 +170,7 @@ export function setupVisits({ viewer, name, show }) {
     visits.prune();
     pairs.prune();
     if ((entry && !active) || count !== visits.unfinished.length) render();
+    else if (delayed()) renderProblem();
   }
 
   function link(fragment) {
@@ -233,13 +257,18 @@ export function setupVisits({ viewer, name, show }) {
     render();
   };
   async function notifyEnd(entry, close) {
-    const notification = visits.end(entry, close);
     busy = 'ending';
     problem = '';
+    endWarning = null;
+    const notification = visits.end(entry, close);
     render();
-    try { await notification; }
-    catch { problem = 'end_offline'; }
-    finally {
+    try {
+      await notification;
+      if (endWarning) endWarning.result = 'end_sent';
+    } catch {
+      if (endWarning) endWarning.result = 'e_end_offline';
+      else problem = 'end_offline';
+    } finally {
       busy = false;
       render();
     }

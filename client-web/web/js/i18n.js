@@ -41,8 +41,9 @@ const TEXT = {
   e_code_format: ['Enter the six letters and digits shown on the Host.', '请输入主机显示的 6 位字母和数字组合。', '請輸入主機顯示的 6 位英文字母和數字組合。'],
   e_digits: ['These six digits are for older apps. Create a new code on the Host.', '这是给旧版客户端用的数字码，请在主机上重新生成。', '這是給舊版用戶端用的數字碼，請在主機上重新產生。'],
   e_not_found: ['Short number not found. Check it on the Host.', '找不到此短号，请在主机上确认。', '找不到此短號，請在主機上確認。'],
-  e_limited: ['Too many lookups. Wait a moment and try again.', '短号查询过于频繁，请稍后重试。', '短號查詢過於頻繁，請稍後重試。'],
-  e_unavailable: ['The short number service is unavailable. Check your network and try again later.', '短号查询服务暂时不可用，请检查网络并稍后重试。', '短號查詢服務暫時無法使用，請檢查網路並稍後重試。'],
+  e_limited: ['Too many lookups.', '短号查询过于频繁。', '短號查詢過於頻繁。'],
+  e_unavailable: ['The short number service is unavailable.', '短号查询服务暂时不可用。', '短號查詢服務暫時無法使用。'],
+  lookup_wait: ['Try again in {time}.', '请在 {time} 后重试。', '請在 {time} 後重試。'],
   e_entry_refused: ['The Host declined the connection. Check its current short number and try again.', '主机拒绝了连接，请确认主机当前的短号后重试。', '主機拒絕了連線，請確認主機目前的短號後重試。'],
   e_exchange_busy: ['The Host is busy. Try again later.', '主机正忙，请稍后重试。', '主機正忙，請稍後重試。'],
   e_finish_busy: ['The guest list is full. End a visit on the Host and try again.', '访客已满，请在主机上结束一个访问后再试。', '訪客已滿，請在主機上結束一個存取後再試。'],
@@ -78,9 +79,13 @@ const TEXT = {
     '主机已暂停“本机被控”，配对仍然有效。请在主机上重新开启后再连接。',
     '主機已暫停「本機受控」，配對仍然有效。請在主機上重新開啟後再連線。'],
   e_control_disabled: [
-    'Remote control is paused on the Host. Resume control on the Host, then reconnect within the remaining time.',
-    '主机已暂停“本机被控”。请在主机上重新开启，并在剩余时间内重连。',
-    '主機已暫停「本機受控」。請在主機上重新開啟，並在剩餘時間內重新連線。'],
+    'Remote control is paused on the Host. Reconnect within the remaining time once it resumes. You may need a new code.',
+    '主机已暂停“本机被控”。重新开启后请在剩余时间内重连，可能需要新码。',
+    '主機已暫停「本機受控」。重新開啟後請在剩餘時間內重新連線，可能需要新碼。'],
+  guest_restart: [
+    'If the Host turned remote access off and back on, you may need a new code.',
+    '如果主机关闭后又开启了“本机被控”，可能需要新码。',
+    '如果主機關閉後又開啟了「本機受控」，可能需要新碼。'],
   e_pair_busy: ['Another device is using this Host. Try again when it disconnects.', '其他设备正在使用此主机，请在对方断开后重试。', '其他裝置正在使用此主機，請在對方中斷連線後重試。'],
   e_pair_prepare: [
     'Browser pairing storage failed before confirmation. The code was not used. Allow site storage, free space or leave private browsing, then try again.',
@@ -108,7 +113,10 @@ const TEXT = {
   e_duplicate: ['This visit is open in another tab. Return to that tab to continue.', '此访问已在其他标签页打开，请返回原标签页继续。', '此存取已在其他分頁開啟，請返回原分頁繼續。'],
   e_expired: ['The reconnect time has passed. Request a new code from the Host.', '重新连接的时间已过，请向主机要一个新的码。', '重新連線的時間已過，請向主機取得新碼。'],
   e_ended: ['The Host no longer allows this visit. Request a new code.', '主机已结束此次访问，请获取新码。', '主機已結束此次存取，請取得新碼。'],
-  e_end_offline: ['This tab forgot the visit but could not notify the Host. The Host may keep it for five minutes after disconnection. End it there to stop access immediately.', '此标签页已清除访问凭据，但未能通知主机。主机可能在断开后保留访问 5 分钟，如需立即停止访问，请在主机上结束。', '此分頁已清除存取憑證，但未能通知主機。主機可能在中斷後保留存取 5 分鐘，如需立即停止存取，請在主機上結束。'],
+  e_end_storage: ['This tab could not remove the visit. Close the tab when done.', '此标签页未能清除访问记录。用完后请关闭标签页。', '此分頁未能清除存取記錄。用完後請關閉分頁。'],
+  end_removed: ['Visit removed from this tab.', '已从此标签页清除访问记录。', '已從此分頁清除存取記錄。'],
+  end_sent: ['End request sent to the Host.', '已向主机发送结束请求。', '已向主機傳送結束請求。'],
+  e_end_offline: ['This tab could not notify the Host. End the visit there or wait up to five minutes.', '未能通知主机。请在主机上结束访问，或等待最多 5 分钟。', '未能通知主機。請在主機上結束存取，或等候最多 5 分鐘。'],
 
   key: ['Legacy session key', '会话密钥', '工作階段金鑰'],
   key_hint: [

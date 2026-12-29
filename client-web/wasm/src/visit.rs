@@ -142,8 +142,12 @@ impl Client {
 
     /// Close a disconnected visit without requesting a desktop.
     pub async fn end_visit(&self) -> Result<(), JsValue> {
-        let endpoint = self.bind().await?;
+        let (attempt, endpoint) = self.begin().await?;
         let result = self.dial(&endpoint).await;
+        // A timed-out notice must never end a later visit after lock release.
+        let Some(endpoint) = self.endpoint.borrow_mut().finish(attempt) else {
+            return Err(refused("connection_lost"));
+        };
         if let Ok(conn) = &result {
             conn.close(
                 deskpane_protocol::session_key::END_CODE.into(),

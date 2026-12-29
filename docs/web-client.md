@@ -19,9 +19,9 @@ On a Host with a registered number, use `number` and `code` in the console. On t
 
 The Host chooses what the code allows. A temporary code admits one visitor within ten minutes. A long-term code pairs the browser. **Never enter a long-term code on a shared device.**
 
-- Reloading the tab resumes a visit. Turn sound back on with a click. **Disconnect** keeps access in this tab for up to five minutes. Each successful reconnect clears that deadline. There is no overall time limit.
+- Reloading the tab resumes a visit. Turn sound back on with a click. **Disconnect** keeps access in this tab for up to five minutes. Each successful reconnect clears that deadline. If someone turns remote access off and back on at the Host, you may need a new code. There is no overall time limit.
 - When the desktop is in use or a paired device takes it over, wait until it is free and select **Reconnect** before the countdown ends. A visitor cannot take control from another user. During automatic recovery, the page retries a busy desktop once per second for up to twelve seconds while the old connection may be closing. The twelve seconds start at the first busy reply and include network failures, pending connections, reloads and time in the background. The tab keeps the first busy time until a successful connection or a stop. Either clock can end the window. A clock reset before the first busy time also stops automatic recovery. A hidden page waits until visible and checks the deadline before dialing, including on reload. A takeover stops recovery immediately. If more than one visit is available, select one by Host and time before reconnecting or ending it.
-- **On a shared computer, select End visit before leaving.** Closing the tab normally clears its storage, but a browser may restore it from disk. If the Host was unreachable, end the guest there too for immediate revocation.
+- **On a shared computer, select End visit before leaving.** Closing the tab normally clears its storage, but a browser may restore it from disk. If the tab cannot clear its record, close the tab. A disconnected visit or a replacement gives the end request up to five seconds before releasing the old identity. If the Host was unreachable, end the guest there too for immediate revocation.
 - If confirmation was interrupted, select **Retry last connection** and enter the previous code. The tab keeps the unfinished attempt for up to 15 minutes. The Host may already have forgotten it. Entering a short number and code in the normal form always starts a new attempt. Once saved, a new confirmed visit replaces this tab’s earlier visit to the same Host and tries to end it there. Visits to other Hosts and all other unfinished attempts stay intact. If several are unfinished, choose the correct one by time.
 - If number lookup fails, check the number on the Host and check connectivity. Respect any request to wait before trying again. Session keys still work without the directory. A custom relay needs a page built for that relay.
 
@@ -119,7 +119,7 @@ This writes `dist/DeskPane-Web`, a ZIP and its SHA-256. The build includes the d
 scripts/package-web.sh --relay https://relay.example.org
 ```
 
-To use a self-hosted directory, add `--directory https://directory.example.org`. Supply one HTTPS origin without a path. This changes both the lookup address and the content security policy. Local tests may also use HTTP on loopback. The client reads up to 4,096 bytes per response and caps the lookup backoff at one hour.
+To use a self-hosted directory, add `--directory https://directory.example.org`. Supply one HTTPS origin without a path. This changes both the lookup address and the content security policy. Local tests may also use HTTP on loopback. The client reads up to 4,096 bytes per response and caps its own lookup backoff at one hour. It honors longer waits requested by the directory and shows how much time remains. Only a new click retries the lookup.
 
 The same sources and tools give the same bytes. `SHA256SUMS` in the folder lists every file.
 
