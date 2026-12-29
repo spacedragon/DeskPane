@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Desktop } from '../../web/js/desktop.js';
+import { Picture } from '../../web/js/video.js';
 import { Input } from '../../web/js/input.js';
 import { LanPath, selectedPath } from '../../web/js/rtc.js';
 
@@ -71,7 +72,7 @@ function peer(t) {
       pc.ontrack({ track: { kind: 'video' }, receiver: {} });
       message('ready');
     },
-    tag: (timestamp, seq) => message(JSON.stringify([timestamp, 41, seq, false])),
+    tag: (timestamp, seq, epoch = 41) => message(JSON.stringify([timestamp, epoch, seq, false])),
     draw: (rtpTimestamp) => draw(0, { rtpTimestamp }),
     at(ms, pong = true) { now = ms; if (pong) message('pong'); tick(); },
   };
@@ -88,16 +89,19 @@ async function path(t) {
   return { ...p, shown, failures, lan };
 }
 
-test('a late direct tag cannot enable input for a frame drawn while watching', (t) => {
+function watching(t) {
   const p = peer(t);
   const sent = [];
   let host;
   p.dc.send = (text) => { if (text !== 'ping') sent.push(JSON.parse(text)); };
   const input = new Input((type, payload) => desktop.input(type, payload));
-  const picture = {
-    stop() {}, drawTrack: () => true, on: { shown: (frame) => desktop.shown(frame) },
-    accept: (frame) => desktop.shown(frame),
-  };
+  const picture = new Picture({ getContext: () => ({ clearRect() {} }) }, {
+    shown: (frame) => desktop.shown(frame),
+    needKey: (epoch, reason) => desktop.needKey(epoch, reason),
+    rtt: () => 10,
+  });
+  picture.drawTrack = () => true;
+  picture.accept = (frame) => desktop.shown(frame);
   const desktop = new Desktop({
     welcome: { displays: [{ id: 'a' }], control_enabled: true, capabilities: { video_stream: true, webrtc_lan: true } },
     listen: (sink) => { host = sink; }, send: (type, payload) => sent.push({ type, payload }), close() {},
@@ -109,17 +113,95 @@ test('a late direct tag cannot enable input for a frame drawn while watching', (
   health(41);
   p.tag(10, 1); p.draw(10);
   assert.equal(desktop.lanStats.frames, 1);
-  p.draw(20);
+  return { p, desktop, health, sent, input, host };
+}
+
+for (const tagFirst of [true, false]) {
+  test('direct control needs a new draw and tag when the ' + (tagFirst ? 'tag' : 'draw') + ' crosses the click', (t) => {
+    const { p, desktop, health, sent, input } = watching(t);
+    const tag = () => p.tag(20, 2);
+    const draw = () => p.draw(20);
+    (tagFirst ? tag : draw)();
+    const before = sent.length;
+    desktop.control = true;
+    (tagFirst ? draw : tag)();
+    input.key('key_a', true);
+    assert.deepEqual(sent.slice(before).map((m) => m.type), ['video_presented']);
+    assert.equal(desktop.lanStats.frames, 2);
+    // Both events now follow the click, but health is still one epoch behind.
+    const freshTag = () => p.tag(30, 3, 42);
+    const freshDraw = () => p.draw(30);
+    (tagFirst ? freshTag : freshDraw)();
+    assert.ok(!input.active);
+    (tagFirst ? freshDraw : freshTag)();
+    input.key('key_a', true);
+    assert.ok(!sent.some(({ type, payload }) => type === 'input_event' || payload.active));
+    health(42);
+    input.key('key_b', true);
+    assert.deepEqual(sent.slice(-3).map(({ type }) => type), ['video_presented', 'control_state', 'input_event']);
+    assert.equal(desktop.lanStats.frames, 3);
+  });
+}
+
+test('a late direct picture from the previous Host epoch cannot cancel a refresh', (t) => {
+  const { p, desktop, sent, input, health } = watching(t);
   desktop.control = true;
-  p.tag(20, 2);
-  input.key('key_a', true);
-  assert.deepEqual(sent.filter(({ type, payload }) => type === 'input_event' || payload.active), []);
-  assert.equal(sent.filter(({ type }) => type === 'rtc_stop').length, 1);
   health(42);
+  p.tag(20, 2, 41);
+  p.draw(20);
+  p.at(600);
+  desktop.tick();
   assert.ok(!input.active);
-  host.video({ epoch: 42, seq: 3, key: true });
-  input.key('key_b', true);
-  assert.deepEqual(sent.slice(-3).map(({ type }) => type), ['video_presented', 'control_state', 'input_event']);
+  assert.deepEqual(sent.filter((m) => m.type === 'request_idr').map((m) => m.payload.epoch), [42]);
+  p.tag(30, 3, 42);
+  p.draw(30);
+  assert.ok(input.active);
+});
+
+test('a still direct picture requests a refresh and keeps the same peer', (t) => {
+  const { p, desktop, sent, input } = watching(t);
+  desktop.control = true;
+  p.at(600);
+  desktop.tick();
+  assert.equal(sent.filter((m) => m.type === 'request_idr').length, 1);
+  assert.ok(!input.active);
+  p.draw(20);
+  p.tag(20, 2);
+  assert.ok(input.active);
+  p.at(1500);
+  desktop.tick();
+  assert.equal(sent.filter((m) => m.type === 'request_idr').length, 1);
+  assert.ok(!sent.some((m) => m.type === 'rtc_stop'));
+});
+
+test('a watcher falls back once when direct draws keep missing the new Host epoch', (t) => {
+  const { p, desktop, health, sent, input, host } = watching(t);
+  desktop.control = true;
+  let epoch = 41, requests = 0;
+  for (let ms = 100; ms <= 20000; ms += 100) {
+    p.at(ms);
+    // Tags arrive immediately, draws a second later. Each repair changes
+    // the Host epoch while the previous key is still on the way.
+    p.tag(ms, ms / 100 + 1, epoch);
+    if (ms > 1000) p.draw(ms - 1000);
+    desktop.tick();
+    const count = sent.filter((m) => m.type === 'request_idr').length;
+    if (count !== requests) {
+      requests = count;
+      epoch++;
+    }
+    health(epoch);
+    assert.ok(!input.active);
+  }
+  assert.ok(requests > 0 && requests <= 7, String(requests));
+  assert.equal(sent.filter((m) => m.type === 'rtc_stop').length, 1);
+  assert.equal(desktop.lanStats, undefined);
+  assert.ok(!sent.some(({ type, payload }) => type === 'input_event' || payload.active));
+  health(epoch + 1);
+  assert.ok(!input.active);
+  host.video({ epoch: epoch + 1, seq: 1, key: true });
+  input.key('key_a', true);
+  assert.equal(sent.at(-1).type, 'input_event');
 });
 
 test('the first update after long stillness gets a full deadline', async (t) => {

@@ -56,6 +56,7 @@ export class LanPath {
   #video;
   #tags = new Map();
   #drawn = null;
+  #drawTurn;
   #pending = null;
   #flush = null;
   #timer;
@@ -210,7 +211,7 @@ export class LanPath {
     if (timestamp === this.#lastRtp || this.#tags.has(timestamp)) return;
     const arrived = performance.now();
     this.#waitingSince ??= arrived;
-    this.#tags.set(timestamp, { epoch, seq, key, arrived });
+    this.#tags.set(timestamp, { epoch, seq, key, arrived, turn: this.#on.turn?.() });
     if (this.#tags.size > 180) this.#tags.delete(this.#tags.keys().next().value);
     this.#present();
   }
@@ -226,6 +227,7 @@ export class LanPath {
       // timestamp still on the canvas, never an estimate from Host health.
       if (!this.#picture.drawTrack(video)) return;
       this.#drawn = rtpTimestamp;
+      this.#drawTurn = this.#on.turn?.();
       this.#present();
     };
     video.requestVideoFrameCallback(draw);
@@ -245,7 +247,10 @@ export class LanPath {
     this.#waitingSince = this.#tags.values().next().value?.arrived ?? null;
     clearTimeout(this.#firstFrame);
     this.stats.frames++;
-    this.#picture.on.shown({ epoch: frame.epoch, seq: frame.seq, key: frame.key });
+    // Either half can cross a control click. Acknowledge the picture but
+    // never attribute a split pair to the new control turn.
+    const turn = frame.turn === this.#drawTurn ? frame.turn : null;
+    this.#picture.on.shown({ epoch: frame.epoch, seq: frame.seq, key: frame.key, turn });
   }
 
   async #tick() {

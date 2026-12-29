@@ -89,6 +89,11 @@ const TYPES = {
   '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json',
 };
 
+export function pageFile(url, paths = path) {
+  const { pathname } = new URL(url, 'http://x');
+  return paths.join(PAGE, pathname.replace(/\/$/, '/index.html'));
+}
+
 /** Serves the package. Only the port of the relay changes in its policy. */
 export async function serve(relay, lookup, extra = []) {
   const requests = [];
@@ -96,13 +101,18 @@ export async function serve(relay, lookup, extra = []) {
   const refuse = [];
   const server = http.createServer(async (request, response) => {
     requests.push(request.url);
+    if (request.url === '/sample.txt') {
+      return response.writeHead(200, {
+        'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="sample.txt"',
+      }).end('sample');
+    }
     if (lookup && (request.url.startsWith('/v1/numbers/') || request.url.startsWith('/v1/keys/'))) return lookup(request, response);
     const refused = refuse.findIndex((end) => request.url.endsWith(end));
     if (refused >= 0) {
       refuse.splice(refused, 1);
       return response.writeHead(503).end();
     }
-    const file = path.join(PAGE, path.normalize(new URL(request.url, 'http://x').pathname).replace(/\/$/, '/index.html'));
+    const file = pageFile(request.url);
     try {
       let data = await readFile(file);
       if (file.endsWith('index.html')) data = data.toString()

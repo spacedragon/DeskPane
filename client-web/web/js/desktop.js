@@ -85,6 +85,7 @@ export class Desktop {
         candidate: (candidate) => this.#send('rtc_candidate', { candidate }),
         offer: (sdp) => this.#send('rtc_offer', { sdp }),
         ready: () => this.#startMedia(),
+        turn: () => this.#turn,
         fallback: (reason) => this.#relay(reason),
       });
       this.#lan.start(!!this.#audible, this.capabilities.webrtc_ice === true);
@@ -143,10 +144,10 @@ export class Desktop {
       this.#resumedAt = this.#now();
     }
     this.#ready = false;
-    // A late direct tag can describe a picture drawn before this toggle.
-    // Close that path synchronously, including when resuming from watch-only.
-    if (this.#lan) return this.#relay('paused');
-    this.#announce(false);
+    // The Host closes a direct peer on any inactive declaration. A watcher
+    // is already inactive. Wait for a fresh matched picture before ready.
+    if (!wanted && this.#lan) return this.#relay('paused');
+    if (!this.#lan) this.#announce(false);
     this.#gate();
     this.#on.change();
   }
@@ -371,11 +372,20 @@ export class Desktop {
     if (!this.#lan && this.#streaming !== null && this.#health?.epoch != null && this.#picture.refreshPending) {
       this.#picture.ask(this.#health.epoch, 'waiting_for_key');
     }
+    // An idle direct desktop may never send another frame. A late pair
+    // from the previous Host epoch cannot satisfy a new control request.
+    if (this.#lan?.active && this.#turn > 0 && this.#wanted && !this.#ready && this.hostControl
+        && this.#health?.epoch != null && now - this.#resumedAt >= 400
+        && (this.#shown?.turn !== this.#turn || this.#shown.epoch !== this.#health.epoch)) {
+      // Each repair can advance the Host epoch faster than a slow viewer
+      // can draw it. Start over on the relay with a fresh input gate.
+      if (now - this.#resumedAt >= 4000) return this.#relay('stalled');
+      this.#picture.ask(this.#health.epoch, 'awaiting_picture');
+    }
     if (!this.#shown) return;
     const pending = this.#shown !== this.#acked;
     const still = this.#health?.latest === this.#shown.seq && this.#health.epoch === this.#shown.epoch;
-    // An idle desktop may never send another frame without a request.
-    if (still && !this.#picture.refreshPending && this.#wanted && this.hostControl && this.#shown.turn !== this.#turn
+    if (!this.#lan && still && !this.#picture.refreshPending && this.#wanted && this.hostControl && this.#shown.turn !== this.#turn
         && !this.#picture.backlog && now - this.#resumedAt >= 400) {
       this.#picture.ask(this.#shown.epoch, 'awaiting_picture');
     }

@@ -92,6 +92,27 @@ test('lost storage cannot leave an automatic reconnect or prevent ending the vis
 });
 
 
+for (const offline of [false, true]) {
+  test('saving the other visit clears the storage warning with the ended Host ' + (offline ? 'offline' : 'online'), async (t) => {
+    const visits = setup(t, () => { if (offline) throw Error(); });
+    const keep = await visits.admit(route, '', 'success');
+    const ended = await visits.admit({ ...route, host: 'other' }, '', 'success');
+    ended.name = 'Original Host';
+    const save = sessionStorage.setItem;
+    sessionStorage.setItem = () => { throw Error('quota'); };
+    await visits.end(ended);
+    assert.equal(sessionStorage.getItem(VISITS), undefined);
+    assert.equal(visits.endWarning.local, 'end_cleared');
+    assert.equal(visits.endWarning.result, offline ? 'end_offline' : 'end_sent');
+    assert.throws(() => visits.update(keep, { until: null }), { code: 'storage' });
+    assert.equal(visits.endWarning.local, 'end_cleared');
+    sessionStorage.setItem = save;
+    visits.update(keep, { until: null });
+    assert.deepEqual(JSON.parse(sessionStorage.getItem(VISITS)).map((v) => v.id), [keep.id]);
+    assert.deepEqual(visits.endWarning, offline ? { name: 'Original Host', result: 'end_offline' } : null);
+  });
+}
+
 test('only a saved replacement retires a previous guest and notification failure is harmless', async (t) => {
   const ended = [];
   const visits = setup(t, (entry) => { ended.push(entry.id); throw Error(); });

@@ -11,6 +11,7 @@ import { View } from './view.js';
 const $ = (id) => document.getElementById(id);
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const TOUCH = matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 1;
+const CLOSE_GRACE_MS = 8000;
 const LIMITS = [null, 20, 8, 3];
 const STRIP = [
   ['Esc', 'escape'], ['Tab', 'tab'], ['Ctrl', 'control_left', true], ['Alt', 'alt_left', true],
@@ -76,7 +77,7 @@ export class Viewer {
   /** A restored visit waits for a click before enabling sound. */
   connect(transport) {
     this.leave();
-    const run = { transport, name: '', tries: 0, since: 0, resuming: false, wait: null };
+    const run = { transport, closedAt: transport.closedAt, name: '', tries: 0, since: 0, resuming: false, wait: null };
     this.#run = run;
     this.canvas.classList.remove('live');
     this.view.fit();
@@ -97,7 +98,7 @@ export class Viewer {
 
   // A reload carries only the wall time. Within a page either clock can
   // end the window, even when the other pauses during sleep.
-  #startBusy(run, error, wall) {
+  #startBusy(run, error, wall, limit = BUSY_MS) {
     const now = Date.now();
     wall ??= now;
     const age = now - wall;
@@ -107,8 +108,8 @@ export class Viewer {
       run.attempt = null;
       run.transport.abort();
       this.#stopRetry(run, error);
-    }, Math.max(0, BUSY_MS - age));
-    run.busy = { since, wall, error, timer };
+    }, Math.max(0, limit - age));
+    run.busy = { since, wall, error, timer, limit };
   }
 
   #busyElapsed(run) {
@@ -117,11 +118,15 @@ export class Viewer {
     return age < 0 ? BUSY_MS : Math.max(age, retryClock.now() - run.busy.since);
   }
 
+  #busyExpired(run) {
+    return run.busy && this.#busyElapsed(run) >= run.busy.limit;
+  }
+
   async #attempt(run) {
     retryClock.cancel(run.wait);
     run.wait = null;
     const now = retryClock.now();
-    if (this.#busyElapsed(run) >= BUSY_MS) return this.#stopRetry(run, run.busy.error);
+    if (this.#busyExpired(run)) return this.#stopRetry(run, run.busy.error);
     run.deferred = document.hidden;
     if (run.deferred) return;
     // VisitTransport checks the tab's own deadline, including after a reload.
@@ -140,7 +145,7 @@ export class Viewer {
     // Someone left while the Host was still answering.
     if (run !== this.#run || run.attempt !== attempt) return link.close({ end: run.transport.access === 'legacy' && run !== this.#run });
     // A delayed timer cannot extend consent when the page wakes up.
-    if (this.#busyElapsed(run) >= BUSY_MS) {
+    if (this.#busyExpired(run)) {
       link.close();
       return this.#stopRetry(run, run.busy.error);
     }
@@ -152,6 +157,7 @@ export class Viewer {
     }
     retryClock.cancel(run.busy?.timer);
     run.busy = null;
+    run.closedAt = null;
     // A hidden desktop can receive Welcome without ever displaying a frame.
     run.tries = 0;
     if (run.transport.access === 'paired') run.resuming = true;
@@ -188,16 +194,20 @@ export class Viewer {
   #failed(run, error) {
     const now = retryClock.now();
     if (!run.tries++) run.since = now;
-    if (this.#busyElapsed(run) >= BUSY_MS && error.message !== 'taken_over' && !over(error)) {
+    if (this.#busyExpired(run) && error.message !== 'taken_over' && !over(error)) {
       return this.#stopRetry(run, run.busy.error);
     }
-    if (error.code === 'session_busy' && error.message !== 'taken_over' && run.attempt.automatic && !run.busy) {
-      this.#startBusy(run, error);
+    if (error.code === 'session_busy' && error.message !== 'taken_over' && !run.busy) {
+      if (run.attempt.automatic) this.#startBusy(run, error);
+      else if (run.closedAt != null && error.holder !== 'guest') {
+        const age = Date.now() - run.closedAt;
+        if (age >= 0 && age < CLOSE_GRACE_MS) this.#startBusy(run, error, run.closedAt, CLOSE_GRACE_MS);
+      }
     }
     run.transport.lost?.(run.busy?.wall);
     const delay = retryDelay(error, {
       access: run.transport.access, attempt: run.tries, elapsed: now - run.since,
-      resuming: run.resuming, automatic: run.attempt.automatic, busyElapsed: this.#busyElapsed(run),
+      resuming: run.resuming, automatic: run.attempt.automatic || !!run.busy, busyElapsed: this.#busyElapsed(run),
     });
     this.render();
     if (delay === null) return this.#stopRetry(run, error);
@@ -223,11 +233,13 @@ export class Viewer {
   #hurry() {
     const run = this.#run;
     if (document.hidden || !run || run.stopped || this.#desktop) return;
-    if (this.#busyElapsed(run) >= BUSY_MS) {
+    if (this.#busyExpired(run)) {
       run.attempt = null;
       run.transport.abort();
       return this.#stopRetry(run, run.busy.error);
     }
+    // Network events must not accelerate the short wait for our own close.
+    if (run.busy && run.closedAt != null && run.wait != null) return;
     // Wake queued work only. An in-flight Hello may still own a lookup.
     if (run.wait != null || run.deferred) this.#attempt(run);
   }

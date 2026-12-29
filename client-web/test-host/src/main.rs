@@ -57,6 +57,25 @@ struct Stage {
     starts: Mutex<Vec<Value>>,
 }
 
+fn capture_desktop(input: Option<u64>, previous: &mut u32, switches: u32) -> u64 {
+    // Windows checks every input token against the actual input desktop.
+    // Simulate a boundary for one sample, then bind back to that desktop.
+    match input {
+        Some(id) if std::mem::replace(previous, switches) != switches => !id,
+        Some(id) => id,
+        None => u64::from(switches) + 1,
+    }
+}
+
+#[test]
+fn capture_matches_the_input_desktop_before_and_after_a_simulated_switch() {
+    let mut previous = 0;
+    assert_eq!(capture_desktop(Some(72), &mut previous, 0), 72);
+    assert_ne!(capture_desktop(Some(72), &mut previous, 1), 72);
+    assert_eq!(capture_desktop(Some(72), &mut previous, 1), 72);
+    assert_eq!(capture_desktop(Some(91), &mut previous, 1), 91);
+}
+
 struct Scene(Arc<Stage>);
 
 struct Handle {
@@ -116,6 +135,7 @@ impl VideoStreamProvider for Scene {
             });
             started();
             let mut tick = tokio::time::interval(Duration::from_secs(1) / fps);
+            let mut previous = stage.desktop.load(SeqCst);
             let (mut index, mut shown) = (0usize, false);
             while !stop.load(SeqCst) {
                 tick.tick().await;
@@ -150,10 +170,15 @@ impl VideoStreamProvider for Scene {
                     index = index.next_multiple_of(120) % units.len();
                 }
                 let idle = held || full || stage.still.load(SeqCst) && shown && !asked;
+                #[cfg(windows)]
+                let input = Some(deskpane_media_win::capture::dxgi::current_desktop_id()
+                    .expect("cannot identify the Windows input desktop"));
+                #[cfg(not(windows))]
+                let input = None;
                 let captured = sink.push(StreamPipelineEvent::Capture {
                     acquire: AcquireSample { ordinary: Some(true), fps, hold_skip: held, pressure_skip: full, ..Default::default() },
                     polled_at: Instant::now(),
-                    desktop_id: u64::from(stage.desktop.load(SeqCst)) + 1,
+                    desktop_id: capture_desktop(input, &mut previous, stage.desktop.load(SeqCst)),
                     idle,
                     reused: false,
                     wait_us: 0,
