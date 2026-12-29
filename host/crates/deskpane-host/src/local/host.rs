@@ -369,6 +369,11 @@ impl LocalHost {
                 } else {
                     generation_error = codes.pairing_blocker();
                 }
+                // Generate predates withdrawal reporting. An old reader
+                // would interpret an unfamiliar refusal as success.
+                if pipe && !access && matches!(generation_error, Some("deskpane:offer_pending" | "deskpane:offer_retry")) {
+                    return Err(denied());
+                }
                 if let Some(reason) = generation_error.filter(|_| !pipe) {
                     return Err(io::Error::other(deskpane_i18n::peer_message(reason)));
                 }
@@ -491,9 +496,9 @@ impl LocalHost {
             desktop,
             clipboard_allowed: clipboard.allowed(),
             clipboard_active: clipboard.generation() != 0,
-            // Earlier readers require the fixed English fallback.
+            // Legacy Generate readers recognize only the raw blocker IDs.
             input_error: if let Some(reason) = generation_error {
-                Some(deskpane_i18n::session_diagnostic(reason, diagnostics).into())
+                Some(reason.into())
             } else if pairing.restart_required() {
                 Some(deskpane_i18n::session_diagnostic("deskpane:desktop_cleanup_stalled", diagnostics).into())
             } else { (self.input_error)() },
@@ -735,6 +740,64 @@ mod tests {
         assert!(issued.generation_error().is_none());
         let current = host.apply(Request::PrivateStatus {}).await.unwrap();
         assert!(issued.selected_copy(&current, false, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn older_launcher_can_copy_after_two_polls_on_both_service_versions() {
+        for legacy in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = managed(dir.path());
+            let query = |request| {
+                if legacy {
+                    serde_json::from_slice(&wire_request(&request).unwrap()).unwrap()
+                } else { request }
+            };
+            let panel = host.apply(query(Request::AccessStatus {})).await.unwrap();
+            let request = panel.review_request(Use::Legacy, None).unwrap();
+            assert_eq!(matches!(request, Request::Generate {}), legacy);
+            let issued = host.apply(request).await.unwrap();
+            assert!(issued.code.is_some());
+            for _ in 0..2 {
+                let poll = host.apply(query(Request::PrivateStatus {})).await.unwrap();
+                assert!(issued.review_current(&poll));
+                assert!(issued.selected_copy(&poll, false, false).is_some());
+            }
+            let newer = host.apply(issued.review_request(Use::Legacy, None).unwrap()).await.unwrap();
+            assert!(newer.code.is_some());
+            assert!(!issued.review_current(&newer));
+            assert!(issued.selected_copy(&newer, false, false).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_refusals_are_understood_by_both_readers() {
+        const LANGUAGE: &str = "DESKPANE_TEST_GENERATE_LANGUAGE";
+        let Ok(language) = std::env::var(LANGUAGE) else {
+            for tag in ["en", "zh-Hans", "zh-Hant"] {
+                assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "local::host::tests::generate_refusals_are_understood_by_both_readers"])
+                    .env(LANGUAGE, tag).status().unwrap().success());
+            }
+            return;
+        };
+        deskpane_i18n::initialize(&language);
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        for (reason, elapsed) in [
+            ("deskpane:pair_guest_active", None),
+            ("deskpane:desktop_cleaning", Some(0)),
+            ("deskpane:desktop_cleanup_stalled", Some(16)),
+        ] {
+            {
+                let mut codes = host.runtime.codes();
+                codes.legacy_guest = elapsed.is_none();
+                codes.cleanup_started = elapsed.map(|seconds| Instant::now() - Duration::from_secs(seconds));
+            }
+            let reply = host.apply(Request::Generate {}).await.unwrap();
+            assert!(reply.code.is_none());
+            assert_eq!(reply.input_error.as_deref(), Some(reason));
+            assert_eq!(reply.generation_error(), Some(deskpane_i18n::peer_message(reason)));
+        }
     }
 
     #[tokio::test]
@@ -1276,13 +1339,22 @@ mod tests {
             gamepad_revision: 0,
             paired_at_unix: 1,
         }).to_vec();
-        let labels = |state: &HostState| devices_from_state(state, false).into_iter()
+        let labels = |state: &HostState| devices_from_state(state, false, true).into_iter()
             .map(|device| device.name).collect::<Vec<_>>();
         let names = labels(&state);
         assert_ne!(names[0], names[1]);
         assert!(names.iter().all(|name| name.starts_with("Browser · ") && name.chars().count() <= 48));
+        let original = devices_from_state(&state, false, true);
+        let target = original[0].removal_name(&original);
         state.paired_clients.reverse();
         assert_eq!(labels(&state), names.into_iter().rev().collect::<Vec<_>>());
+        store.save_state(&state).unwrap();
+        let reordered = saved_devices(dir.path()).unwrap();
+        let selected = reordered.iter().find(|d| d.removal_name(&reordered) == target).unwrap();
+        assert!(revoke_offline(dir.path(), &selected.id).unwrap());
+        let remaining = saved_devices(dir.path()).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, original[1].id);
     }
 
     #[test]

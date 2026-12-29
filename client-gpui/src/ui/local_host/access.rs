@@ -11,6 +11,9 @@ fn tray_seconds(seconds: u64, elapsed: bool) -> u64 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CopyItem { Number, Invitation, Link }
+
 fn actions() -> Div {
     div().flex().items_center().flex_wrap().gap(px(8.0))
 }
@@ -50,18 +53,25 @@ impl LocalHostPanel {
         parts.join(" · ")
     }
 
-    fn copy_access(&mut self, expected: OfferId, link: bool, cx: &mut Context<Self>) {
-        let shown = self.snapshot();
+    fn copy_access(&mut self, shown: Snapshot, item: CopyItem, cx: &mut Context<Self>) {
         let control = self.control.clone();
+        let revision = self.offer.revision();
         cx.spawn(async move |this, cx| {
-            let latest = cx.background_spawn(async move { control.status().snapshot }).await;
+            let status = cx.background_spawn(async move { control.status() }).await;
             let _ = this.update(cx, |this, cx| {
-                this.error = match latest.as_ref().filter(|_| shown.offer_id() == Some(expected))
-                    .and_then(|s| shown.selected_copy(s, link, false)) {
+                let latest = status.snapshot.as_ref();
+                if !this.offer.observe(revision, latest) { return; }
+                this.error = match latest.and_then(|s| match item {
+                    CopyItem::Number => shown.selected_number(s),
+                    CopyItem::Invitation => shown.selected_copy(s, false, false),
+                    CopyItem::Link => shown.selected_copy(s, true, false),
+                }) {
+                    Some(text) if matches!(item, CopyItem::Number) =>
+                        (!NativeBridge::local_clipboard_write_string(&text)).then(|| tr::copy_failed().into()),
                     Some(text) => Self::copy_private(&text).err().map(|_| tr::copy_failed().to_owned()),
                     None => Some(tr::menu_changed().to_owned()),
                 };
-                cx.notify();
+                this.apply(status, cx);
             });
         }).detach();
     }
@@ -124,9 +134,14 @@ impl LocalHostPanel {
         let active = s.seconds > 0;
         let expected = panel.offer_id();
         let generation = panel.generation;
+        // A press cannot carry over to a refreshed invitation.
+        let copy_id = |item: &str| SharedString::from(format!(
+            "copy-{item}-{generation}-{:?}-{:?}-{}", panel.number, panel.reach, panel.link_available()
+        ));
         let choice = self.offer.purpose;
         let mut view = card(tr::host_code());
         if let Some(number) = &panel.number {
+            let shown = s.clone();
             view = view.child(
                 actions()
                     .child(muted(tr::short_number()))
@@ -136,7 +151,9 @@ impl LocalHostPanel {
                             .text_size(px(20.0))
                             .child(number.clone()),
                     )
-                    .child(self.copy_value("copy-number", number, cx))
+                    .child(self.button(copy_id("number"), tr::copy(), cx, move |this, cx| {
+                        this.copy_access(shown.clone(), CopyItem::Number, cx)
+                    }))
                     .child(
                         self.button("number-change", tr::number_change(), cx, |this, cx| {
                             #[cfg(windows)]
@@ -210,15 +227,17 @@ impl LocalHostPanel {
                             } else {
                                 tr::copy_code()
                             };
-                            row.child(self.button(SharedString::from(format!("copy-invitation-{generation}")), label, cx, move |this, cx| {
-                                this.copy_access(expected, false, cx)
+                            let shown = s.clone();
+                            row.child(self.button(copy_id("invitation"), label, cx, move |this, cx| {
+                                this.copy_access(shown.clone(), CopyItem::Invitation, cx)
                             }))
                             .when(panel.link_available(), |row| {
+                                let shown = s.clone();
                                 row.child(self.button(
-                                    SharedString::from(format!("copy-link-{generation}")),
+                                    copy_id("link"),
                                     tr::copy_link(),
                                     cx,
-                                    move |this, cx| this.copy_access(expected, true, cx),
+                                    move |this, cx| this.copy_access(shown.clone(), CopyItem::Link, cx),
                                 ))
                             })
                         })

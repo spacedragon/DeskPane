@@ -2771,8 +2771,7 @@ async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write(
             assert_eq!(denied.generation_error(), Some(deskpane_i18n::offer_pending()));
             assert_eq!(denied.offer_id(), Some(expected));
         }
-        let legacy = panel.apply(Request::Generate {}).await.unwrap();
-        assert_eq!(legacy.generation_error(), Some(deskpane_i18n::offer_pending()));
+        assert!(panel.apply(Request::Generate {}).await.is_err());
         assert!(pending.code.is_none());
         f.rt.codes().fail_rollback = true;
         release.send(()).unwrap();
@@ -2782,6 +2781,9 @@ async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write(
     let failed = panel.apply(Request::AccessStatus {}).await.unwrap();
     assert_eq!(failed.access.as_ref().unwrap().status, OfferStatus::RemovalFailed);
     assert_eq!(failed.access.as_ref().unwrap().tray_notice().as_deref(), Some(deskpane_i18n::offer_retry()));
+    assert!(panel.apply(Request::Generate {}).await.is_err());
+    let refused = panel.apply(Request::ReplaceCode { purpose: Use::Legacy, expected, audio: false }).await.unwrap();
+    assert_eq!(refused.generation_error(), Some(deskpane_i18n::offer_retry()));
     for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
         assert!(!failed.allows_code(purpose));
         let _ = panel.apply(purpose.request(false)).await;
@@ -2792,6 +2794,7 @@ async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write(
     assert_eq!(f.rt.store.load_state().unwrap().paired_clients.len(), 1);
     assert!(f.rt.state.lock().await.paired_clients.is_empty());
     assert_eq!(cancel().await.unwrap().access.unwrap().status, OfferStatus::Withdrawn);
+    assert!(panel.apply(Request::Generate {}).await.unwrap().code.is_some());
     assert!(f.rt.store.load_state().unwrap().paired_clients.is_empty());
 }
 

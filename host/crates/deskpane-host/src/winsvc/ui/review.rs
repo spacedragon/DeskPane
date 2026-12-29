@@ -371,6 +371,7 @@ unsafe fn check(hwnd: HWND) {
             Some(id) if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 =>
                 Request::Review { id: id.clone() },
             None if review.snapshot.code.is_some() => Request::PrivateStatus {},
+            None => Request::AccessStatus {},
             _ => Request::Status {},
         }
     });
@@ -467,7 +468,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 let v = v.as_ref().unwrap();
                 match &v.id {
                     Some(id) => current(s, id),
-                    None => s.enabled && s.code == v.snapshot.code && s.offer_id() == v.snapshot.offer_id(),
+                    None => v.snapshot.review_current(s),
                 }
             });
             match reply {
@@ -533,9 +534,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         return 0;
                     } else {
                         CHECK.with_borrow_mut(TrayPoll::invalidate);
-                        let request = match expected {
-                            Some(expected) => Request::ReplaceCode { purpose, expected, audio: false },
-                            None => purpose.request(false),
+                        let Some(request) = shown.review_request(purpose, expected) else {
+                            error(tr::menu_changed());
+                            DestroyWindow(hwnd);
+                            return 0;
                         };
                         let s = match call(request) {
                             Ok(s) => s,
@@ -655,7 +657,9 @@ pub(in crate::winsvc) fn show(id: Option<String>, elevated: bool) -> Result<()> 
 }
 
 fn show_review(id: Option<String>, elevated: bool, purpose: Use, expected: Option<OfferId>) -> Result<()> {
-    let snapshot = call(Request::Status {})?;
+    // Older launchers supply no offer. Query the public panel before
+    // approval so the first private refresh uses the same service schema.
+    let snapshot = call(if id.is_none() { Request::AccessStatus {} } else { Request::Status {} })?;
     if !match &id {
         Some(id) => current(&snapshot, id),
         None => elevated && snapshot.enabled && snapshot.code.is_none(),
@@ -782,13 +786,18 @@ mod tests {
         }
     }
 
-    fn close_during_copy(timeout: bool) {
+    fn close_during_copy(timeout: bool, renewed: bool) {
         use std::sync::{mpsc, Arc, atomic::{AtomicUsize, Ordering}};
 
         let shown = Snapshot {
             enabled: true,
             code: Some("123456".into()),
             seconds: 30,
+            access: renewed.then(|| AccessPanel {
+                purpose: Use::Pair, status: crate::local::OfferStatus::Open,
+                reach: crate::local::Reach::Ready, number: Some("482 913 053".into()),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         CURRENT.set(Some(Review {
@@ -853,6 +862,8 @@ mod tests {
             assert_ne!(IsWindow(hwnd), 0);
             assert!(CLOSE_AFTER_COPY.get());
             assert_eq!(writes.load(Ordering::SeqCst), 0);
+            let mut shown = shown;
+            if renewed { shown.access.as_mut().unwrap().number = Some("100 000 006".into()); }
             release.send(if timeout { Err(io::ErrorKind::TimedOut.into()) } else { Ok(shown) }).unwrap();
 
             let mut message = zeroed();
@@ -861,9 +872,9 @@ mod tests {
                 assert_ne!(message.message, WM_TIMER, "missing copy completion");
                 if message.message == COPIED { break; }
             }
-            assert_eq!(message.wParam, usize::from(timeout));
+            assert_eq!(message.wParam, if renewed { 2 } else { usize::from(timeout) });
             DispatchMessageW(&message);
-            assert_eq!(writes.load(Ordering::SeqCst), usize::from(!timeout));
+            assert_eq!(writes.load(Ordering::SeqCst), usize::from(!timeout && !renewed));
             assert_eq!(IsWindow(hwnd), 0);
             assert!(!COPYING.get() && !CLOSE_AFTER_COPY.get());
         }
@@ -871,12 +882,17 @@ mod tests {
 
     #[test]
     fn close_during_slow_copy_writes_the_private_clipboard_once() {
-        close_during_copy(false);
+        close_during_copy(false, false);
     }
 
     #[test]
     fn close_during_copy_timeout_writes_nothing() {
-        close_during_copy(true);
+        close_during_copy(true, false);
+    }
+
+    #[test]
+    fn number_renewal_during_elevated_copy_writes_nothing() {
+        close_during_copy(false, true);
     }
 
     #[test]

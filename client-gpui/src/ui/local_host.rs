@@ -1070,13 +1070,22 @@ impl LocalHostPanel {
             .children(
                 devices
                     .iter()
-                    .enumerate()
-                    .map(|(index, device)| self.render_device(index, device, cx)),
+                    .map(|device| self.render_device(device, device.removal_name(devices), cx)),
             )
     }
 
-    fn render_device(&self, index: usize, device: &Device, cx: &mut Context<Self>) -> Div {
-        let (kind, name) = device.description();
+    fn device_removal(device: &Device, name: &str) -> Confirm {
+        Confirm {
+            title: tr::remove_device(name),
+            detail: tr::remove_effect().into(),
+            button: tr::remove_access(),
+            danger: true,
+            action: Action::Revoke(device.id.clone()),
+        }
+    }
+
+    fn render_device(&self, device: &Device, name: String, cx: &mut Context<Self>) -> Div {
+        let (kind, _) = device.description();
         let handle = cx.weak_entity();
         let revoke = device.clone();
         let needs_connection_code = self.status.snapshot.as_ref()
@@ -1104,26 +1113,21 @@ impl LocalHostPanel {
                             .size(px(16.0))
                             .text_color(rgb(tokens::SECONDARY_FG)),
                     )
-                    .child(div().truncate().child(name.to_owned()))
+                    .child(div().min_w_0().child(name.clone()))
                     .child(muted(kind))
                     .when(needs_connection_code, |el| {
                         el.child(muted(tr::desktop_needs_connection_code()))
                     }),
             )
-            .child(Button::new(("local-device-menu", index))
+            .child(Button::new(SharedString::from(format!("local-device-menu:{}", device.id)))
                 .accessibility_label(tr::device_actions())
                 .label("…").small().ghost().disabled(self.busy)
                 .dropdown_menu(move |menu, _, _| {
                     let handle = handle.clone();
                     let revoke = revoke.clone();
+                    let name = name.clone();
                     menu.item(PopupMenuItem::new(tr::remove_access()).on_click(move |_, _, cx| {
-                        let _ = handle.update(cx, |this, cx| this.ask(Confirm {
-                            title: tr::remove_device(revoke.description().1),
-                            detail: tr::remove_effect().into(),
-                            button: tr::remove_access(),
-                            danger: true,
-                            action: Action::Revoke(revoke.id.clone()),
-                        }, cx));
+                        let _ = handle.update(cx, |this, cx| this.ask(Self::device_removal(&revoke, &name), cx));
                     }))
                 }))
     }
@@ -1809,6 +1813,31 @@ mod tests {
                 assert!(!panel.switch_on());
             });
         });
+    }
+
+    #[test]
+    fn removing_a_device_by_its_visible_suffix_survives_reordering() {
+        let mut devices = ["a", "b"].map(|prefix| super::Device {
+            id: format!("iroh:{}", prefix.repeat(64)),
+            // A legacy service drops the beginning to fit the type.
+            name: format!("Browser · {}", format!("{prefix}{}", "x".repeat(47)).chars().skip(10).collect::<String>()),
+            gamepad: false,
+            terminal: false,
+            file_transfer: false,
+        }).to_vec();
+        let target = devices[0].removal_name(&devices);
+        let survivor = devices[1].id.clone();
+        assert_ne!(target, devices[1].removal_name(&devices));
+        assert!(!target.contains(&devices[0].id));
+        devices.reverse();
+        let device = devices.iter().find(|d| d.removal_name(&devices) == target).unwrap();
+        let confirm = LocalHostPanel::device_removal(device, &target);
+        assert!(confirm.title.contains(&target));
+        let Action::Revoke(id) = confirm.action else { panic!() };
+        devices.retain(|d| d.id != id);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, survivor);
+        assert_eq!(devices[0].removal_name(&devices), "x".repeat(38));
     }
 
     #[test]

@@ -334,11 +334,37 @@ impl Snapshot {
         self.access.as_ref().map(AccessPanel::offer_id)
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn review_request(&self, purpose: Use, expected: Option<OfferId>) -> Option<super::Request> {
+        match expected.or_else(|| self.offer_id()) {
+            Some(expected) => Some(super::Request::ReplaceCode { purpose, expected, audio: false }),
+            None if purpose == Use::Legacy => Some(super::Request::Generate {}),
+            None => None,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn review_current(&self, latest: &Self) -> bool {
+        latest.enabled && latest.code == self.code && latest.offer_id() == self.offer_id()
+    }
+
+    fn number_state(&self) -> Option<(Option<&str>, Reach)> {
+        self.access.as_ref().map(|a| (a.number.as_deref(), a.reach))
+    }
+
+    pub fn selected_number(&self, latest: &Self) -> Option<String> {
+        let (Some(number), Reach::Ready | Reach::Stale) = self.number_state()? else { return None };
+        (self.number_state() == latest.number_state()).then(|| number.to_owned())
+    }
+
     pub fn selected_copy(&self, latest: &Self, link: bool, raw: bool) -> Option<String> {
-        if self.offer_id() != latest.offer_id() || self.code != latest.code || latest.seconds == 0 {
+        if self.offer_id() != latest.offer_id() || self.code != latest.code
+            || self.seconds == 0 || latest.seconds == 0 || self.number_state() != latest.number_state() {
             return None;
         }
-        if raw { latest.code.clone() } else { latest.invitation(link) }
+        if raw { return self.code.clone(); }
+        let shown = self.invitation(link)?;
+        (shown == latest.invitation(link)?).then_some(shown)
     }
 
     pub fn selected_void(&self, latest: &Self) -> Option<super::Request> {
@@ -482,6 +508,28 @@ impl AccessPanel {
 }
 
 impl super::Device {
+    /// Older services can supply identical names after fitting the type
+    /// prefix. The unpair confirmation has no separate device type column.
+    pub fn removal_name(&self, devices: &[Self]) -> String {
+        let name = self.description().1;
+        let peers = devices.iter().filter(|d| d.description().1 == name);
+        if !peers.clone().any(|d| d.id != self.id) {
+            return name.to_owned();
+        }
+        let tag = |d: &Self| {
+            let [a, b, ..] = key(&d.id);
+            format!("{a:02x}{b:02x}")
+        };
+        let suffix = tag(self);
+        let same = peers.filter(|d| tag(d) == suffix);
+        if same.clone().nth(1).is_some() {
+            let rank = same.filter(|d| d.id < self.id).count() + 1;
+            format!("{name} · {suffix}-{rank}")
+        } else {
+            format!("{name} · {suffix}")
+        }
+    }
+
     /// Compatibility display tags on the old pipe are never used to grant access.
     pub fn description(&self) -> (&'static str, &str) {
         for (prefix, kind) in [("Browser", tr::browser_kind()), ("App", tr::app_kind())] {
@@ -507,6 +555,43 @@ mod tests {
     use super::*;
     use deskpane_code::{Number, Purpose};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn copies_keep_the_displayed_payload_or_leave_the_clipboard_untouched() {
+        let shown = Snapshot {
+            seconds: 30,
+            code: Some("ABC-DEF".into()),
+            access: Some(AccessPanel {
+                number: Some("482 913 053".into()),
+                reach: Reach::Ready,
+                status: OfferStatus::Open,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let copies = |latest: &Snapshot| [
+            shown.selected_number(latest),
+            shown.selected_copy(latest, false, false),
+            shown.selected_copy(latest, true, false),
+            shown.selected_copy(latest, false, true),
+        ];
+        let mut fresh = shown.clone();
+        fresh.seconds -= 1;
+        assert!(copies(&fresh).iter().all(Option::is_some));
+        for (number, reach) in [(Some("100 000 006"), Reach::Ready), (None, Reach::Offline)] {
+            let panel = fresh.access.as_mut().unwrap();
+            panel.number = number.map(String::from);
+            panel.reach = reach;
+            let mut clipboard = String::from("unchanged");
+            for text in copies(&fresh).into_iter().flatten() { clipboard = text; }
+            assert_eq!(clipboard, "unchanged");
+        }
+        let mut lan = shown.clone();
+        lan.access.as_mut().unwrap().status = OfferStatus::LanOnly;
+        assert!(shown.selected_copy(&lan, false, false).is_none());
+        assert!(shown.selected_copy(&lan, true, false).is_none());
+        assert!(lan.selected_copy(&shown, false, false).is_none());
+    }
 
     #[test]
     fn reachability_preserves_local_codes_and_limits_links() {

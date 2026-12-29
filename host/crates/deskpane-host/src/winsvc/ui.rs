@@ -440,7 +440,7 @@ unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
                 error(&e.to_string());
             }
         }
-        GENERATE | LEGACY | PAIR | CANCEL_CODE | COPY | COPY_CODE | LINK => {
+        GENERATE | LEGACY | PAIR | CANCEL_CODE | COPY | COPY_CODE | LINK | NUMBER => {
             if let Err(e) = offer_action(hwnd, choice, original.snapshot.as_ref()) {
                 error(&e.to_string());
             }
@@ -672,14 +672,22 @@ unsafe fn offer_action(hwnd: HWND, id: usize, original: Option<&Snapshot>) -> Re
         send_action(hwnd, id, shown.selected_void(&latest).ok_or_else(changed)?);
         return Ok(());
     }
-    if matches!(id, COPY | COPY_CODE | LINK) {
+    if matches!(id, COPY | COPY_CODE | LINK | NUMBER) {
+        let payload = move |shown: &Snapshot, fresh: &Snapshot| {
+            if id == NUMBER {
+                shown.selected_number(fresh)
+            } else {
+                shown.selected_copy(fresh, id == LINK, id == COPY_CODE)
+            }
+        };
+        if payload(shown, &latest).is_none() { return Err(changed()); }
         let shown = shown.clone();
         let target = hwnd as usize;
         background(hwnd, COPY, move || {
             let fresh = call(panel_request())?;
-            let text = shown.selected_copy(&fresh, id == LINK, id == COPY_CODE)
+            let text = payload(&shown, &fresh)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-            copy(target as HWND, text, true)
+            copy(target as HWND, text, id != NUMBER)
         });
         return Ok(());
     }
@@ -731,7 +739,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             request_exit(hwnd, || confirm(tr::quit_tray_warning()));
             return Ok(());
         }
-        GENERATE | LEGACY | PAIR | CANCEL_CODE | COPY | COPY_CODE | LINK => {
+        GENERATE | LEGACY | PAIR | CANCEL_CODE | COPY | COPY_CODE | LINK | NUMBER => {
             let shown = OFFER.take();
             return offer_action(hwnd, id, shown.as_ref().or(v.snapshot.as_ref()));
         }
@@ -739,7 +747,6 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             if admin() && !confirm(tr::number_effect()) { return Ok(()); }
             "--change-number"
         }
-        NUMBER => return copy(hwnd, s.access.and_then(|a| a.number).ok_or_else(denied)?, false),
         COLLAPSE => {
             ShowWindow(hwnd, if v.added { SW_HIDE } else { SW_SHOWMINNOACTIVE });
             return Ok(());
@@ -1436,7 +1443,7 @@ mod tests {
         latest.access = Some(AccessPanel { generation: 2, purpose: Use::Pair, ..Default::default() });
         for snapshot in [Some(latest), None] {
             VIEW.with_borrow_mut(|view| view.snapshot = snapshot);
-            for id in [COPY, COPY_CODE, LINK, CANCEL_CODE, GENERATE, PAIR, LEGACY] {
+            for id in [COPY, COPY_CODE, LINK, NUMBER, CANCEL_CODE, GENERATE, PAIR, LEGACY] {
                 let err = unsafe { offer_action(null_mut(), id, Some(&shown)) }.unwrap_err();
                 assert_eq!(err.to_string(), tr::menu_changed());
                 // The panel button path also keeps the snapshot at press time.
@@ -1447,6 +1454,32 @@ mod tests {
         }
         assert!(!OPERATIONS.with_borrow(Operations::busy));
         assert!(!view().busy);
+    }
+
+    #[test]
+    fn tray_refuses_copies_after_number_renewal_or_loss_of_reachability() {
+        use crate::local::{OfferStatus, Reach};
+        let shown = Snapshot {
+            code: Some("ABC-DEF".into()),
+            seconds: 30,
+            access: Some(AccessPanel {
+                number: Some("482 913 053".into()), reach: Reach::Ready,
+                status: OfferStatus::Open, ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (number, reach) in [(Some("100 000 006"), Reach::Ready), (None, Reach::Offline)] {
+            let mut latest = shown.clone();
+            let panel = latest.access.as_mut().unwrap();
+            panel.number = number.map(String::from);
+            panel.reach = reach;
+            VIEW.with_borrow_mut(|view| view.snapshot = Some(latest));
+            for id in [NUMBER, COPY, LINK, COPY_CODE] {
+                let err = unsafe { offer_action(null_mut(), id, Some(&shown)) }.unwrap_err();
+                assert_eq!(err.to_string(), tr::menu_changed());
+                assert!(!OPERATIONS.with_borrow(Operations::busy));
+            }
+        }
     }
 
     #[test]
