@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { BROWSER, launch, serve, startHost, until, watch } from './fixture.mjs';
+import { acknowledge, BROWSER, firstPicture, launch, serve, startHost, until, watch } from './fixture.mjs';
 
 const browser = await launch();
 after(() => browser.close());
@@ -805,8 +805,9 @@ for (const replace of [false, true]) {
   for (const fail of [false, true]) {
     test(`${replace ? 'replacement' : 'ending'} holds the old visit lock until notification ${fail ? 'fails' : 'succeeds'}`, async (t) => {
       const { page, host } = await setup(t);
+      await acknowledge(page);
       await enter(page, await host('code'));
-      await live(page);
+      await firstPicture(page);
       await page.click('#leave');
       await until('old desktop released', async () => !await host('active'));
       const start = await delayedTab(page);
@@ -834,7 +835,7 @@ for (const replace of [false, true]) {
       await page.bringToFront();
       await page.evaluate((fail) => window.settle(fail), fail);
       await page.waitForFunction(async () => !await window.ownsOld());
-      if (replace) await live(page);
+      if (replace) await firstPicture(page);
       if (!fail) await until('old visit revoked', async () => (await host('sessions')).length === Number(replace));
     });
   }
