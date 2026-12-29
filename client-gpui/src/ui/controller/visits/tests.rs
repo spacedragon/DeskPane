@@ -602,7 +602,7 @@ fn a_relay_that_any_connection_found_is_saved() {
     app.act(|ctrl, _| {
         assert!(relays(ctrl, &ctrl.store_data.hosts[0]).is_empty());
         let id = ctrl.store_data.hosts[0].cert_fingerprint.parse().unwrap();
-        ctrl.codes.directory.answered(id, relay.clone());
+        ctrl.codes.directory.accepted(id, relay.clone());
     });
     app.app.run_until_parked();
     drop(held);
@@ -633,7 +633,7 @@ impl SlowDisk {
             ctrl.exit_desktop_session("test", cx);
             ctrl.pairing_writes.slow = Some(disk.clone());
             let id = ctrl.store_data.hosts[0].cert_fingerprint.parse().unwrap();
-            ctrl.codes.directory.answered(id, "https://relay.example.org".parse().unwrap());
+            ctrl.codes.directory.accepted(id, "https://relay.example.org".parse().unwrap());
             ctrl.pairing_store.path().to_owned()
         });
         app.until("the write of the relay", |ctrl| ctrl.pairing_writes.running);

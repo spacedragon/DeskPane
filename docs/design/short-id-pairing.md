@@ -363,12 +363,13 @@ The Host accepts `device` only for the long-term purpose.
 **A retry while the first request is still running.** This applies to QUIC and TLS. `retry_unknown` makes the client delete its record, so **the Host sends it only when this attempt can no longer succeed**:
 
 - **Already in CLAIMING:** the kept record exists from the step that claims the code. The Host waits for the outcome of saving before it continues with the retry. If saving succeeds, the retry goes on with KE2 as usual. If it fails or the pairing is withdrawn, the answer is `retry_unknown`. An older pairing stays as it was.
+- **Decided, but not finished:** the Host still cleans up after a pairing of this device, or could not save its removal yet. It checks the KE3 of the retry and gives the attempt back. Then it waits up to 10 seconds and looks at the kept record again. If the device is still not settled, the answer is `busy`, and the client keeps its record.
 - **Not claimed yet**, for example because `code_finish` of the old connection is still on its way: in one step under the state lock the Host ends that exchange, so it can no longer claim anything, and answers `retry_unknown`.
 - If the client stops waiting or loses the connection, it has no answer and **keeps its record**. The user can retry again until the 15 minutes are over.
 
 **Two attempts with the same device key.** The app uses one device key for all its pairings, so a second pairing with the same Host has the same key as the first. Only `attempt` tells them apart:
 
-- **The Host accepted the second one.** Its token replaces the first. In the same locked step the kept record of the first becomes superseded, and a retry of the first gets `retry_unknown`. It never returns a token that is no longer valid. If saving the second fails, the first and its record stay as they were.
+- **The Host accepted the second one.** Its token replaces the first. In the same locked step the kept record of the first becomes superseded, and a retry of the first gets `retry_unknown`. It never returns a token that is no longer valid. If saving the second fails, the first and its record stay as they were. The same applies if the second is stopped before the Host accepted it, even when it is already in the state file: the Host puts the first back, unless the device was removed or paired again in the meantime.
 - **The second `code_finish` never arrived.** A retry of the second gets `retry_unknown`, although the Host still keeps the first result. The client deletes only the second pending entry. The first pairing keeps working, and if its own result was lost too, it can still be retried with its own `attempt` and code.
 - Any other new pairing of the same device, for example by approval, and removing the device also end its kept records.
 - After a restart the app offers the newest pending entry of a Host first, and an earlier one only when the newer one is gone.

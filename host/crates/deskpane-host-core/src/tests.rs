@@ -230,6 +230,34 @@ fn void_during_save() {
         }
     }
 }
+/// The earlier pairing stays as it was, with its retry.
+#[test]
+fn void_during_save_keeps_an_earlier_pairing() {
+    for cause in 0..3 {
+        let mut h = Host::default();
+        let first = pair(&mut h, 1, 0);
+        let _token = grant(h.saved(t(0), first, Some(Token::default())));
+        let again = pair(&mut h, 2, 0);
+        match cause {
+            0 => {
+                h.set_access(false);
+                h.set_access(true);
+            }
+            1 => {
+                h.revoke(h.current.as_ref().unwrap().record.id);
+            }
+            _ => h.withdraw_save(),
+        }
+        assert!(matches!(
+            h.saved(t(0), again, Some(Token::default())),
+            Ok(Outcome::Withdraw { stop: None, .. })
+        ));
+        assert!(h.is_paired([9; 32]));
+        let x = h.begin(t(0), retry(1, 9), None).unwrap();
+        let _token = grant(h.resolve(t(0), x, proof(9), true));
+        assert!(h.begin(t(0), retry(2, 9), None).is_err());
+    }
+}
 #[test]
 fn retry_binds_both_keys_and_attempt_until_superseded() {
     let mut h = Host::default();
@@ -260,6 +288,30 @@ fn retry_binds_both_keys_and_attempt_until_superseded() {
     ));
     h.pairing_changed([9; 32], true).unwrap();
     assert!(h.kept.is_empty());
+}
+/// The Host can wait between granting a retry and answering it.
+#[test]
+fn a_granted_retry_can_be_repeated_until_superseded() {
+    let mut h = Host::default();
+    let first = pair(&mut h, 1, 0);
+    let _token = grant(h.saved(t(0), first, Some(Token::default())));
+    let attempt = [1; 16];
+    for _ in 0..6 {
+        let x = h.begin(t(0), retry(1, 1), None).unwrap();
+        assert_eq!(x.retries(), Some(attempt));
+        let _token = grant(h.resolve(t(0), x, proof(1), true));
+        assert_eq!(h.retry_device(attempt), Some([9; 32]));
+        for _ in 0..6 {
+            let _token = grant(h.granted(t(0), attempt));
+        }
+    }
+    let next = pair(&mut h, 2, 0);
+    let _token = grant(h.saved(t(0), next, Some(Token::default())));
+    assert!(matches!(
+        h.granted(t(0), attempt),
+        Err(Error::RetryUnknown)
+    ));
+    assert_eq!(h.retry_device(attempt), None);
 }
 #[test]
 fn separate_retry_budget_and_deadlines() {

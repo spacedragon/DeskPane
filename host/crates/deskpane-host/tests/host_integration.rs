@@ -125,6 +125,7 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
         file_transfer_enabled: false,
         paired_at_unix: 1,
     });
+    state.control_enabled = false;
     let desktop = Arc::new(MockDesktopBackend::default());
     store.save_state(&state).unwrap();
     let mut rt = HostRuntime::new(store, state, desktop.clone(), false, None);
@@ -171,7 +172,24 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
             assert_eq!(error.message, deskpane_i18n::invalid_token());
         }
         rejected.await.unwrap();
+
+        let (mut paused, rejected) = connect();
+        write_message(&mut paused, &hello("token", diagnostic_ids))
+            .await
+            .unwrap();
+        let MessageBody::Error(error) = read_message(&mut paused).await.unwrap().unwrap().body else {
+            panic!("paused managed host accepted a viewer")
+        };
+        assert_eq!(error.code, ErrorCode::ControlDisabled);
+        let expected = if diagnostic_ids {
+            "host_paused"
+        } else {
+            "Remote access is off"
+        };
+        assert_eq!(error.message, expected);
+        rejected.await.unwrap();
     }
+    host.set_control_enabled(true).await.unwrap();
     assert!(desktop.recorded_inputs().is_empty());
 
     let (mut client, running) = connect();

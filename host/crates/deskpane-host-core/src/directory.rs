@@ -234,10 +234,7 @@ impl Reporter {
         {
             self.finish(now, f.id, Reply::Unavailable(0));
         }
-        if self.flight.is_some()
-            || (!self.change && now.mono_ms < self.blocked_until)
-            || self.waiting(now)
-        {
+        if self.flight.is_some() || self.waiting(now) {
             return None;
         }
         let (relay, since) = self.relay.as_ref()?;
@@ -258,15 +255,18 @@ impl Reporter {
                 .last_move
                 .is_none_or(|t| now.unix_ms.saturating_sub(t) >= MINUTE);
         let confirmation_due = !self.saved.confirmed && self.saved.recover.is_none();
-        let ordinary =
-            !known || self.saved.force || due || (stable && (move_due || confirmation_due));
+        let put_allowed = now.mono_ms >= self.blocked_until;
+        let ordinary = put_allowed
+            && (!known || self.saved.force || due || (stable && (move_due || confirmation_due)));
         let change = std::mem::take(&mut self.change);
-        let recovery_due = self
+        // Only the first due recovery can bypass a previous bad_request.
+        // After that, a rejected recovery PUT must respect its own hold.
+        let recovery = self
             .saved
             .recover
-            .as_ref()
-            .is_some_and(|wait| now.mono_ms >= wait.end);
-        if !change && !ordinary && !recovery_due {
+            .as_mut()
+            .filter(|wait| now.mono_ms >= wait.end && (put_allowed || !wait.is_empty()));
+        if !change && !ordinary && recovery.is_none() {
             return None;
         }
         self.saved.confirmed = false;
@@ -284,12 +284,13 @@ impl Reporter {
         if change {
             self.saved.recover = Some(0..0);
         } else {
-            // Only a recovery PUT inherits the edge delay. An ordinary PUT
-            // can recover the number earlier using its own retry schedule.
-            if recovery_due && !ordinary && self.backoff == 0 {
-                if let Some(wait) = &self.saved.recover {
+            if let Some(wait) = recovery {
+                // Seed once, independently of any earlier relay move.
+                if !ordinary && !wait.is_empty() {
                     self.backoff = (wait.end - wait.start).min(10 * MINUTE);
                 }
+                *wait = 0..0;
+                self.blocked_until = 0;
             }
             if let Some(n) = self.number() {
                 body["number"] = Value::from(n.digits());
@@ -368,8 +369,6 @@ impl Reporter {
         match reply {
             Reply::Accepted(n) => return self.confirm(now, relay, n, change),
             Reply::Unavailable(delay) if change => {
-                // A recovery PUT must not inherit an older malformed PUT's hold.
-                self.blocked_until = 0;
                 let wait = if delay == 0 { 10_000 } else { delay.min(DAY) };
                 self.saved.recover = Some(now.mono_ms..now.mono_ms.saturating_add(wait));
             }
@@ -1225,11 +1224,48 @@ mod tests {
         r.poll(t(1), &key(), false, false).unwrap();
         r.respond(t(1), Reply::BadRequest);
         assert!(r.poll(t(2), &key(), true, true).is_none());
-        assert!(r.change(t(2)));
-        assert!(r.poll(t(2), &key(), false, false).unwrap().change);
-        r.respond(t(2), Reply::Unavailable(0));
-        assert!(!r.change(t(3)));
-        assert!(!r.poll(t(10002), &key(), false, false).unwrap().change);
+        check_recovery_schedule(r, 2);
+    }
+
+    #[test]
+    fn bad_recovery_put_is_not_repeated() {
+        let mut r = ready();
+        assert!(r.change(t(0)));
+        r.poll(t(0), &key(), false, false).unwrap();
+        r.respond(t(0), Reply::Unavailable(0));
+        assert!(!r.poll(t(10_000), &key(), false, false).unwrap().change);
+        r.respond(t(10_000), Reply::BadRequest);
+        assert!(r.poll(t(10_001), &key(), true, true).is_none());
+        assert!(r.usable_number().is_none());
+    }
+
+    #[test]
+    fn recovery_ignores_backoff_from_a_failed_move() {
+        for delay in [10_000, 300_000] {
+            let mut r = ready();
+            r.observe(t(0), Some(OTHER), false);
+            r.poll(t(30_000), &key(), false, false).unwrap();
+            r.respond(t(30_000), Reply::Unavailable(delay));
+            r.observe(t(30_001), Some(RELAY), false);
+            check_recovery_schedule(r, 30_000 + delay);
+        }
+    }
+
+    fn check_recovery_schedule(mut r: Reporter, start: u64) {
+        let at = |ms| t(start + ms);
+        assert!(r.change(at(0)));
+        assert!(r.poll(at(0), &key(), false, false).unwrap().change);
+        for (sent, due) in [(0, 120_000), (120_000, 360_000)] {
+            r.respond(at(sent), Reply::parse(429, b"error code: 1015", Some(120)));
+            assert!(!r.change(at(sent + 1)));
+            for early in [sent + 1, sent + (due - sent) / 2, due - 1] {
+                assert!(r.poll(at(early), &key(), false, false).is_none());
+            }
+            assert!(!r.poll(at(due), &key(), false, false).unwrap().change);
+            assert!(r.poll(at(due), &key(), false, false).is_none());
+        }
+        r.respond(at(360_000), Reply::Accepted(number()));
+        assert!(r.poll(at(360_001), &key(), false, false).is_none());
     }
 
     #[test]

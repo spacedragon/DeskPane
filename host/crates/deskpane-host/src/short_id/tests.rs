@@ -5,6 +5,8 @@ use deskpane_iroh::{iroh::endpoint::presets, Endpoint, EndpointAddr, RelayMode};
 use deskpane_protocol::{code::Entry, Capabilities, MessageBody, WireMessage};
 use tokio::time::timeout;
 
+mod pair_again;
+
 struct Fixture {
     desktop: Arc<MockDesktopBackend>,
     audio: Arc<AudioProbe>,
@@ -691,8 +693,8 @@ async fn start_exchange(
     text: &str,
 ) -> (
     deskpane_iroh::Connection,
-    impl AsyncWrite + Unpin,
-    impl AsyncRead + Unpin,
+    deskpane_iroh::SendStream,
+    deskpane_iroh::RecvStream,
     deskpane_code::Verified,
 ) {
     let conn = ep.connect(f.addr.clone(), ALPN).await.unwrap();
@@ -769,6 +771,62 @@ async fn quic_retry_before_finish_and_during_disk_commit() {
     })
     .await
     .unwrap()
+}
+
+/// The Host dies right after the write, before anything could undo it.
+#[tokio::test]
+async fn quic_code_stopped_during_the_save_leaves_nothing_after_a_crash() {
+    for paired_before in [false, true] {
+        let f = Fixture::new().await;
+        let device = deskpane_iroh::SecretKey::generate();
+        let mut old = None;
+        if paired_before {
+            let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+            let ep = endpoint().await;
+            let (_conn, mut tx, mut rx, verified) = start_exchange(&f, &ep, &code).await;
+            let finish = verified.finish("App".into(), Kind::App, Some(&device));
+            write(&mut tx, finish.unwrap()).await.ok().unwrap();
+            old = Some(token(read(&mut rx).await.ok().unwrap()));
+        }
+        let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+        let ep = endpoint().await;
+        let (_conn, mut tx, mut rx, verified) = start_exchange(&f, &ep, &code).await;
+        let started = f.rt.store.stall_next_save();
+        let finish = verified.finish("App".into(), Kind::App, Some(&device));
+        write(&mut tx, finish.unwrap()).await.ok().unwrap();
+        let release = started.await.unwrap();
+        assert_eq!(
+            f.rt.revoke_code().await,
+            deskpane_host_core::Revocation::Pending
+        );
+        // Keep any rollback from finishing before the Host dies.
+        let rollback = f.rt.store.stall_next_save();
+        drop(release);
+        f.rt.saves.disk.run(|| ()).await.unwrap();
+        let saved = std::fs::read(f._dir.path().join("host_state.json")).unwrap();
+        let saved: crate::config::HostState = serde_json::from_slice(&saved).unwrap();
+        let tokens = |state: &crate::config::HostState| {
+            let clients = state.paired_clients.iter();
+            clients.map(|c| c.auth_token.clone()).collect::<Vec<_>>()
+        };
+        // Stopping the new code does not touch an earlier pairing.
+        let expected = Vec::from_iter(old);
+        assert!(tokens(&saved) == expected);
+        drop(rollback);
+        assert!(matches!(
+            read(&mut rx).await,
+            Ok(Message::CodeError {
+                reason: Reason::Refused
+            })
+        ));
+        f.rt.saves_idle().await;
+        assert!(f.rt.unsaved.lock().unwrap().is_empty());
+        assert!(tokens(&*f.rt.state.lock().await) == expected);
+        assert_eq!(
+            f.rt.revoke_code().await,
+            deskpane_host_core::Revocation::Done
+        );
+    }
 }
 
 #[tokio::test]
@@ -2258,8 +2316,19 @@ async fn review_pause_allows_paired_viewers() {
     let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
     let saved = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
     f.rt.set_control_enabled(false).await.unwrap();
-    let (_conn, reply) = f.desktop(&ep, &saved, false, false).await;
+    let (conn, reply) = f.desktop(&ep, &saved, false, true).await;
     assert!(matches!(reply, MessageBody::Welcome(w) if !w.control_enabled));
+    conn.close(0u32.into(), b"");
+    timeout(Duration::from_secs(3), async {
+        while f.rt.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.rt.set_control_enabled(true).await.unwrap();
+    let (_conn, reply) = f.desktop(&ep, &saved, false, true).await;
+    assert!(matches!(reply, MessageBody::Welcome(w) if w.control_enabled));
 }
 
 #[tokio::test]
@@ -2747,6 +2816,32 @@ async fn rollback_cannot_promote_a_browser_and_only_its_owner_can_unpair() {
 }
 
 #[tokio::test]
+async fn panel_withdrawal_before_rename_leaves_no_pairing_on_disk() {
+    use crate::local::{LocalHost, OfferStatus, Request, Use};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    let ep = endpoint().await;
+    let offer = panel.apply(Use::Pair.request(false)).await.unwrap();
+    let expected = offer.offer_id().unwrap();
+    let code = offer.code.unwrap();
+    let started = f.rt.store.stall_next_save();
+    let save = f.exchange(&ep, &code, None, Some(f.pass()));
+    let revoke = async {
+        let release = started.await.unwrap();
+        let pending = panel.apply(Request::VoidCode { expected }).await.unwrap();
+        assert_eq!(pending.access.unwrap().status, OfferStatus::Withdrawing);
+        assert!(f.rt.store.read_state().unwrap().paired_clients.is_empty());
+        release.send(()).unwrap();
+    };
+    let ((_, result), _) = tokio::join!(save, revoke);
+    assert!(matches!(result, Message::CodeError { .. }));
+    let done = panel.apply(Request::AccessStatus {}).await.unwrap();
+    assert_eq!(done.access.unwrap().status, OfferStatus::Withdrawn);
+    assert!(f.rt.store.load_state().unwrap().paired_clients.is_empty());
+    assert!(f.rt.state.lock().await.paired_clients.is_empty());
+}
+
+#[tokio::test]
 async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write() {
     use crate::local::{LocalHost, OfferStatus, Request, Use};
     let f = Fixture::configured(None, true).await;
@@ -2758,7 +2853,8 @@ async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write(
     f.rt.codes().change = crate::local::NumberChange::Changed;
     let generation = expected.generation;
     let cancel = || panel.apply(Request::VoidCode { expected });
-    let started = f.rt.store.stall_next_save();
+    let (tx, started) = tokio::sync::oneshot::channel();
+    *f.rt.saves.committed.lock().unwrap() = Some(tx);
     let save = f.exchange(&ep, &code, None, Some(f.pass()));
     let revoke = async {
         let release = started.await.unwrap();

@@ -1133,8 +1133,13 @@ async fn a_paired_host_on_another_relay_is_looked_up_only_when_wanted() {
     let (desktop, terminal) = tokio::join!(device.connect(&target), device.connect(&target));
     assert!(desktop.is_ok() && terminal.is_ok());
     assert_eq!(asked.load(Ordering::SeqCst), 1);
-    let confirmed = tokio::time::timeout(Duration::from_secs(10), learned.recv()).await;
-    assert_eq!(confirmed.unwrap().unwrap(), (host.endpoint.id(), url.clone()));
+    timeout(Duration::from_secs(10), async {
+        while directory.route(host.endpoint.id()).is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Host answers over its relay");
     assert_eq!(directory.route(host.endpoint.id()), Some(url));
     drop((desktop, terminal));
 
@@ -1145,7 +1150,170 @@ async fn a_paired_host_on_another_relay_is_looked_up_only_when_wanted() {
         assert!(device.connect(&target).await.is_ok(), "{wanted}");
     }
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // The Host has not accepted a session, so nothing is saved.
     assert!(learned.try_recv().is_err());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Session {
+    Refuse,
+    End,
+    Accept,
+}
+
+/// A Host behind this relay that answers every Hello as set here.
+async fn sessions(relay: RelayUrl) -> (Endpoint, SecretKey, Arc<parking_lot::Mutex<Session>>) {
+    use deskpane_protocol::framing::{read_message, write_message};
+    use deskpane_protocol::{
+        ErrorCode, ErrorMessage, MessageBody, TerminalWelcome, Welcome, WireMessage,
+        file_transfer::FileTransferWelcome,
+    };
+    let key = SecretKey::generate();
+    let builder = Endpoint::builder(presets::Minimal)
+        .secret_key(key.clone())
+        .alpns(vec![deskpane_iroh::ALPN_V2.to_vec()]);
+    let endpoint = deskpane_iroh::confine(builder, RelayMode::custom([relay]), 0).unwrap().bind().await.unwrap();
+    let answer = Arc::new(parking_lot::Mutex::new(Session::Refuse));
+    let (host, set) = (endpoint.clone(), answer.clone());
+    tokio::spawn(async move {
+        while let Some(incoming) = host.accept().await {
+            let set = set.clone();
+            tokio::spawn(async move {
+                let Ok(connection) = incoming.await else { return };
+                let Ok((mut send, mut recv)) = connection.accept_bi().await else { return };
+                let Ok(Some(_)) = read_message(&mut recv).await else { return };
+                let answer = *set.lock();
+                let body = match answer {
+                    Session::Refuse => MessageBody::Error(ErrorMessage {
+                        code: ErrorCode::SessionBusy,
+                        message: "busy".into(),
+                        fatal: true,
+                    }),
+                    Session::End => {
+                        let _ = send.finish();
+                        connection.closed().await;
+                        return;
+                    }
+                    Session::Accept => MessageBody::Welcome(Welcome {
+                        session_id: "session".into(),
+                        host_id: "host".into(),
+                        host_name: "Office".into(),
+                        capabilities: Default::default(),
+                        control_enabled: true,
+                        clipboard_enabled: false,
+                        selected_display: None,
+                        displays: vec![],
+                        route_ticket: None,
+                        heartbeat_interval_ms: 1000,
+                        heartbeat_timeout_ms: 60_000,
+                        file_transfer: Some(FileTransferWelcome {
+                            session_id: "files".into(),
+                            default_dir: "/".into(),
+                            max_chunk_bytes: 1024,
+                            max_concurrent_transfers: 1,
+                            supports_resume: false,
+                            platform_separator: "/".into(),
+                        }),
+                        terminal: Some(TerminalWelcome {
+                            session_id: "terminal".into(),
+                            resumed: false,
+                            cols: 80,
+                            rows: 24,
+                            retention_ms: 0,
+                            buffer_start_seq: 0,
+                            next_output_seq: 0,
+                        }),
+                    }),
+                };
+                let _ = write_message(&mut send, &WireMessage::v1(body)).await;
+                connection.closed().await;
+            });
+        }
+    });
+    (endpoint, key, answer)
+}
+
+/// Opens a desktop, a terminal or the files, and tells whether it worked.
+async fn session(kind: &str, record: &PairedHostRecord, transport: IrohTransport) -> bool {
+    use crate::transport::{file_transfer::*, terminal::*};
+    let (record, id, name) = (record.clone(), "client".to_owned(), "Client".to_owned());
+    let opened = async {
+        match kind {
+            "desktop" => {
+                let desk = Desk::new(transport);
+                let seen = desk.open(&record, Opening::default()).await;
+                seen == Seen::Connected("Office".into())
+            }
+            "terminal" => {
+                let (terminal, events) = TerminalConnection::new(record, id, name, Arc::new(transport));
+                terminal.connect((80, 24), None);
+                loop {
+                    match events.recv().await.unwrap().event {
+                        TerminalClientEvent::Ready(_) => return true,
+                        TerminalClientEvent::Disconnected { .. } => return false,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                let (files, events) =
+                    FileTransferConnection::new(record, id, name, Arc::new(transport), Default::default());
+                files.connect(None);
+                loop {
+                    match events.recv().await.unwrap().event {
+                        FileTransferClientEvent::Ready(_) => return true,
+                        FileTransferClientEvent::Disconnected { .. } => return false,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    };
+    timeout(Duration::from_secs(40), opened).await.expect("an answer")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_is_saved_once_and_only_after_an_accepted_session() {
+    let (_relay, url) = relay().await;
+    let check = async |kind: &str| {
+        let (host, key, answer) = sessions(url.clone()).await;
+        host.online().await;
+        let id = host.id();
+        let named = url.to_string().replacen("http:", "https:", 1);
+        let body = format!(r#"{{"record":"{}"}}"#, record(&key, 1, &named));
+        let (base, asked) = serve(http(200, "", &body)).await;
+        let directory = Arc::new(Directory::new(&base));
+        let learned = directory.learned();
+        let app = App::new();
+        let gone = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 1).into());
+        let record = PairedHostRecord {
+            host_id: device_id(id),
+            host_name: "Office".into(),
+            address: format!("{PREFIX}{}", EndpointTicket::new(gone)),
+            port: 0,
+            cert_fingerprint: id.to_string(),
+            auth_token: "token".into(),
+            clipboard_enabled: false,
+            selected_display_id: None,
+        };
+        for (reply, saved) in
+            [(Session::Refuse, 0), (Session::End, 0), (Session::Accept, 1), (Session::Accept, 0)]
+        {
+            *answer.lock() = reply;
+            let device = app.codes.device.clone().with_directory(directory.clone());
+            assert_eq!(session(kind, &record, device).await, reply == Session::Accept, "{kind} {reply:?}");
+            if saved == 1 {
+                let route = timeout(Duration::from_secs(10), learned.recv()).await;
+                assert_eq!(route.expect(kind).unwrap(), (id, url.clone()));
+            }
+            // The Host did answer there, so later dials know the way.
+            assert_eq!(directory.route(id), Some(url.clone()), "{kind} {reply:?}");
+            sleep(Duration::from_millis(100)).await;
+            assert!(learned.is_empty(), "{kind} {reply:?}");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    };
+    tokio::join!(check("desktop"), check("terminal"), check("files"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
