@@ -12,7 +12,7 @@ function mockDecoders(t) {
     configure() { this.state = 'configured'; }
     decode(chunk) { this.last = chunk.timestamp; }
     close() { this.state = 'closed'; }
-    finish() { this.output({ timestamp: this.last, displayWidth: 1, displayHeight: 1, close() {} }); }
+    finish(close = () => {}) { this.output({ timestamp: this.last, displayWidth: 1, displayHeight: 1, close }); }
   };
   t.after(() => { delete globalThis.VideoDecoder; delete globalThis.EncodedVideoChunk; });
   return decoders;
@@ -81,6 +81,46 @@ test('a late decoder callback cannot restore a failed stream or enable input', (
   assert.ok(!desktop.picturing && !desktop.controlling);
   decoders[1].finish();
   assert.ok(desktop.picturing && desktop.controlling);
+});
+
+test('a restart retires both the displayed epoch and a newer health epoch before drawing', (t) => {
+  const { desktop, picture, decoders, host, health, frame, advance } = session(t);
+  health(1);
+  frame(1, 1);
+  decoders[0].finish();
+  health(2);
+  host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'error' } });
+  advance(500);
+  frame(1, 1);
+  host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'stopped', reason: 'stopped_by_client' } });
+  health(2);
+  frame(2, 1);
+  decoders.at(-1).finish();
+  assert.equal(picture.stats.frames, 1);
+  assert.ok(!desktop.picturing && !desktop.controlling);
+  // The first usable key can beat its control message, even on a still screen.
+  frame(3, 1);
+  decoders.at(-1).finish();
+  assert.equal(picture.stats.frames, 1);
+  health(3);
+  assert.equal(picture.stats.frames, 2);
+  assert.ok(desktop.picturing && desktop.controlling);
+});
+
+test('only the newest decoded output waits for confirmation and closing drops it', (t) => {
+  const decoders = mockDecoders(t);
+  const picture = new Picture({ getContext: () => ({ drawImage: assert.fail }) }, {});
+  picture.stop({ waitForHealth: true });
+  const closed = [];
+  for (const seq of [1, 2]) {
+    picture.accept({ epoch: 7, seq, key: seq === 1, codec: 2, data: new Uint8Array([0, 0, 1, 7, 100, 0, 33]) });
+    decoders[0].finish(() => closed.push(seq));
+  }
+  picture.confirmHealth(6);
+  assert.deepEqual(closed, [1]);
+  picture.stop();
+  picture.confirmHealth(7);
+  assert.deepEqual(closed, [1, 2]);
 });
 
 test('a throttled repair retries the current epoch on a silent stream until a key arrives', (t) => {

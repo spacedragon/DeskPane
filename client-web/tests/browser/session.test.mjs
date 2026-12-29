@@ -398,6 +398,56 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.deepEqual({ stops, sound }, { stops: 1, sound: 1 });
   });
 
+  it('offers recovery after hiding during backoff and during manual restart', chrome, async (t) => {
+    const { host, page } = await setup(t);
+    await page.evaluate(async () => {
+      const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+      const { open } = RelayTransport.prototype;
+      RelayTransport.prototype.open = async function (...args) {
+        const link = await open.apply(this, args);
+        const { listen } = link;
+        link.listen = (on) => {
+          let stall = false;
+          window.interrupt = () => {
+            stall = true;
+            on.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'error' } });
+          };
+          window.foreground = () => {
+            window.reports = 0;
+            for (const hidden of [true, false]) {
+              Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+              document.dispatchEvent(new Event('visibilitychange'));
+            }
+          };
+          listen({
+            ...on,
+            video(frame) { if (!stall) on.video(frame); },
+            message(m) {
+              if (stall && m.type === 'video_health') window.reports++;
+              on.message(m);
+            },
+          });
+        };
+        return link;
+      };
+    });
+    await connect(page, await host('key'));
+    const restart = page.getByRole('button', { name: 'Restart video' });
+    for (const manual of [false, true]) {
+      if (manual) await restart.click();
+      await page.evaluate((manual) => {
+        if (!manual) window.interrupt();
+        window.foreground();
+      }, manual);
+      await page.getByText('Video interrupted', { exact: true }).waitFor({ timeout: 15_000 });
+      assert.ok(await restart.isVisible());
+      assert.ok(await page.locator('#cover').getByRole('button', { name: 'Disconnect' }).isVisible());
+      assert.ok(await page.evaluate(() => window.reports > 1));
+      assert.equal(await page.locator('#stage.controlling').count(), 0);
+    }
+    assert.equal((await host('sessions')).length, 1);
+  });
+
   for (const discovery of [false, true]) {
     it(`silent ICE after slow authentication still brings up the relay desktop (${discovery ? 'full' : 'local'})`,
       chrome, (t) => silent(t, discovery));

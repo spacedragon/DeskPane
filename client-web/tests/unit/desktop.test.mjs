@@ -21,7 +21,7 @@ function start(t, { welcome = {}, ...options } = {}) {
     rtt: () => 5,
     close: () => sent.push(['closed']),
   };
-  const picture = { accept() {}, stop() {}, lost() {} };
+  const picture = { accept() {}, stop() {}, lost() {}, confirmHealth() {} };
   const input = new Input((type, payload) => link.send(type, payload));
   const desktop = new Desktop(link, {
     picture, input, sound: null, codecs: ['h264', 'hevc'], control: true, policy: { game: false },
@@ -162,6 +162,63 @@ test('unsupported and explained failures wait for the user, protection stays Hos
     assert.ok(!s.log().some(([type]) => type === 'start_stream'));
   }
 });
+
+for (const path of ['backoff', 'automatic', 'manual']) {
+  test('foreground gives ' + path + ' recovery a fresh deadline even with continuing health', (t) => {
+    const s = holding(t);
+    status(s, path === 'manual' ? 'unsupported' : 'error');
+    status(s, 'stopped', 'stopped_by_client');
+    if (path === 'manual') s.desktop.retryVideo();
+    if (path !== 'backoff') s.pass(2500);
+    s.desktop.visible = false;
+    if (path !== 'backoff') status(s, 'stopped', 'stopped_by_client');
+    s.log();
+    s.pass(30_000);
+    assert.deepEqual(s.log(), []);
+    s.desktop.visible = true;
+    status(s, 'running');
+    for (const ms of [5000, 4999]) {
+      s.say('video_health', health(5, 6));
+      s.pass(ms);
+    }
+    assert.deepEqual(s.log().map(([type]) => type), ['start_stream']);
+    assert.ok(!s.desktop.videoInterrupted && !s.input.active);
+    s.pass(1);
+    assert.ok(s.desktop.videoInterrupted);
+    assert.equal(s.ended, null);
+  });
+}
+
+for (const change of ['codec', 'display']) {
+  test('replacing the ' + change + ' fences old health and input during recovery', (t) => {
+    const s = holding(t);
+    status(s, 'error');
+    status(s, 'stopped', 'stopped_by_client');
+    s.pass(500);
+    status(s, 'starting');
+    s.say('video_health', health(5, 6));
+    if (change === 'codec') s.desktop.decoderFailed('h264');
+    else {
+      s.desktop.selectDisplay('b');
+      s.say('display_state', { displays: [display('b')], selected_display_id: 'b', layout_revision: 2 });
+    }
+    s.log();
+    const epoch = change === 'codec' ? 5 : 7;
+    s.say('video_health', health(epoch, 8));
+    s.desktop.shown({ epoch, seq: 5, key: true });
+    s.input.key('key_w', true);
+    assert.deepEqual(s.log(), []);
+    assert.ok(!s.desktop.picturing && !s.input.active);
+    status(s, 'stopped', 'stopped_by_client');
+    status(s, 'starting');
+    status(s, 'running');
+    for (let i = 0; i < 10; i++) {
+      s.say('video_health', health(9, 10));
+      s.pass(1000);
+    }
+    assert.ok(s.desktop.videoInterrupted);
+  });
+}
 
 test('leaving, hiding or changing the display cancels the pending video restart', (t) => {
   for (const action of ['leave', 'hide', 'switch']) {
@@ -330,7 +387,10 @@ test('changed displays pause input until the new picture', (t) => {
   assert.ok(!s.input.active && s.desktop.hostControl);
   s.log();
   s.say('display_state', { displays: [display('b', true)], selected_display_id: 'b', layout_revision: 2 });
-  assert.deepEqual(s.log().map(([type, p]) => [type, p.target.display_id]), [['start_stream', 'b']]);
+  assert.deepEqual(s.log().map(([type, p]) => [type, p.target?.display_id]), [
+    ['stop_stream', undefined], ['start_stream', 'b'],
+  ]);
+  status(s, 'stopped', 'stopped_by_client');
   s.say('video_health', health(2));
   s.desktop.shown({ epoch: 2, seq: 0, key: true });
   assert.equal(s.input.epoch, 2);
@@ -358,7 +418,10 @@ test('a codec that cannot be decoded is not asked for again', (t) => {
   const s = start(t);
   s.log();
   s.desktop.decoderFailed('h264');
-  assert.deepEqual(s.log()[0][1].codec_prefs, ['hevc']);
+  assert.deepEqual(s.log().map(([type, p]) => [type, p.codec_prefs]), [
+    ['stop_stream', undefined], ['start_stream', ['hevc']],
+  ]);
+  status(s, 'stopped', 'stopped_by_client');
   s.desktop.decoderFailed('hevc');
   assert.deepEqual(s.log().map(([type]) => type), ['stop_stream']);
   assert.ok(s.desktop.undecodable);
@@ -421,8 +484,7 @@ test('sound is asked for on demand, and late packets of the stream before are no
 });
 
 test('a fast foreground return waits for health from the restarted stream', (t) => {
-  const frames = [];
-  const s = start(t, { picture: { stop() {}, accept: (frame) => frames.push(frame) } });
+  const s = start(t);
   s.say('video_health', health(1, 81));
   s.desktop.shown({ epoch: 1, seq: 1, key: true });
   assert.ok(s.input.active);
@@ -430,10 +492,10 @@ test('a fast foreground return waits for health from the restarted stream', (t) 
   s.desktop.visible = true;
   s.log();
   const draw = (epoch) => {
-    s.video({ epoch, seq: 2, key: true });
-    s.desktop.shown(frames.shift());
+    s.desktop.shown({ epoch, seq: 2, key: true });
     s.input.key('key_a', true);
-    assert.ok(!s.log().some(([type, p]) => type === 'input_event' || p?.reason === 'ready'));
+    assert.ok(!s.desktop.picturing);
+    assert.ok(!s.log().some(([type, p]) => type === 'input_event' || type === 'video_presented' || p?.reason === 'ready'));
   };
   draw(1);
   // Another stream may already have been started and stopped in between.
@@ -446,5 +508,7 @@ test('a fast foreground return waits for health from the restarted stream', (t) 
   stopped();
   draw(3);
   s.say('video_health', health(3, 83));
+  assert.ok(!s.input.active);
+  s.desktop.shown({ epoch: 3, seq: 2, key: true });
   assert.equal(s.input.epoch, 83);
 });
