@@ -356,6 +356,36 @@ fn what_belongs_to_a_change_is_done_without_a_window() {
     assert!(reopened.prefs.load().host_profiles.contains_key(&host_id));
 }
 
+/// The old app cleans up after a pairing, with its window or while it ends. The
+/// new one begins an attempt in the middle of that.
+#[test]
+fn an_attempt_of_another_process_survives_the_cleanup() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    for ends in [false, true] {
+        let files = Files::new(&[host("a", "1")]);
+        let paired = host("a", "2");
+        let place = Place::Tls { host: "192.0.2.9".into(), port: 1, certificate: paired.cert_fingerprint.clone() };
+        let attempt = |byte| Pending::new([byte; 16], place.clone());
+        for byte in [1, 2] {
+            files.pairings.pending.add(attempt(byte)).unwrap();
+        }
+        let other = crate::model::pending::tests::meanwhile(&files.pairings.pending, attempt(3));
+        files.pairings.pair(paired.clone(), Some([2; 16]), 0);
+        let saved = async {
+            match ends {
+                true => files.pairings.finish().await,
+                false => assert!(files.written.recv().await.unwrap().result.is_ok()),
+            }
+        };
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(20), saved).await.unwrap() });
+        other.join().unwrap();
+        let (reopened, _) = Files::open(&files.dir);
+        assert_eq!(reopened.shown().hosts, [paired]);
+        let left: Vec<_> = reopened.pending.list().iter().map(|e| (e.attempt[0], e.superseded)).collect();
+        assert_eq!(left, [(3, false), (1, true)], "{ends}");
+    }
+}
+
 #[test]
 fn a_queued_pairing_respects_what_another_client_did_meanwhile() {
     for removed in [false, true] {
