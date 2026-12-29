@@ -51,8 +51,14 @@ export class Visits {
       if (!cleanup) throw error('storage');
       // Quota or permission changes must not leave a stale automatic
       // reconnect after takeover, or block Disconnect and End visit.
-      try { sessionStorage.removeItem(VISITS); } catch { /* Storage was disabled. */ }
-      this.#warn?.(ending.length ? 'end_storage' : 'storage');
+      let cleared = false;
+      try {
+        sessionStorage.removeItem(VISITS);
+        cleared = true;
+      } catch { /* Storage was disabled. */ }
+      if (!ending.length) this.#warn?.('storage');
+      else if (!cleared) this.#warn?.('end_storage');
+      else if (entries.length) this.#warn?.('end_cleared');
     }
     for (const entry of this.#entries) {
       if (entry.visit && this.#locks.has(entry.id) && !entries.some((next) => next.visit === entry.visit)) recovery.forget(entry);

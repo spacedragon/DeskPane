@@ -51,7 +51,7 @@ export function setupVisits({ viewer, name, show }) {
   // A storage warning must survive navigation and the independent Host result.
   let endWarning;
   const visits = new Visits(client, (code) => {
-    if (code === 'end_storage') endWarning = { result: null };
+    if (code === 'end_storage' || code === 'end_cleared') endWarning = { local: 'e_' + code };
     else problem = code;
   }, pairs);
   const attempts = () => [...visits.unfinished, ...pairs.unfinished].sort((a, b) => b.created - a.created);
@@ -78,7 +78,7 @@ export function setupVisits({ viewer, name, show }) {
   const delayed = () => problem === 'limited' || problem === 'unavailable';
 
   function renderProblem() {
-    const warning = endWarning && [t('e_end_storage'), endWarning.result && t(endWarning.result)].filter(Boolean).join(' ');
+    const warning = endWarning && [t(endWarning.local), endWarning.result && t(endWarning.result)].filter(Boolean).join(' ');
     const message = problem && t(known('e_' + problem) ? 'e_' + problem : 'e_connection_lost');
     const seconds = delayed() && directory.waitSeconds;
     let wait;
@@ -88,8 +88,8 @@ export function setupVisits({ viewer, name, show }) {
       const time = (minutes >= 60 ? Math.floor(minutes / 60) + ':' + pad(minutes % 60) : minutes) + ':' + pad(seconds % 60);
       wait = t('lookup_wait', { time });
     }
-    const local = problem === 'end_offline' && t('end_removed');
-    const text = [warning, local, message, wait].filter(Boolean).join(' ');
+    $('end-dismiss').hidden = !endWarning;
+    const text = [warning, message, wait].filter(Boolean).join(' ');
     if ($('problem').textContent !== text) $('problem').textContent = text;
   }
 
@@ -266,14 +266,18 @@ export function setupVisits({ viewer, name, show }) {
       await notification;
       if (endWarning) endWarning.result = 'end_sent';
     } catch {
-      if (endWarning) endWarning.result = 'e_end_offline';
-      else problem = 'end_offline';
+      endWarning ??= { local: 'end_removed' };
+      endWarning.result = 'e_end_offline';
     } finally {
       busy = false;
       render();
     }
   }
   $('resume').onclick = () => open(selected);
+  $('end-dismiss').onclick = () => {
+    endWarning = null;
+    renderProblem();
+  };
   $('end').onclick = () => notifyEnd(selected);
   $('end-live').onclick = () => { stop(null, true); show('home'); };
   window.addEventListener('pagehide', () => {
@@ -288,6 +292,9 @@ export function setupVisits({ viewer, name, show }) {
       catch { problem = 'storage'; }
       window.addEventListener('deskpane-link', () => link(window.takeDeskPaneLink()));
       setInterval(expire, 1000);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && delayed()) renderProblem();
+      });
       const linked = link(window.takeDeskPaneLink());
       const entry = visits.automatic;
       if (!linked && entry) open(entry, true);

@@ -40,7 +40,7 @@ export class Directory {
   }
 
   get waitSeconds() {
-    return Math.max(0, Math.ceil(((this.#blocked?.until ?? 0) - Date.now()) / 1000));
+    return Math.max(0, Math.ceil(((this.#blocked?.until ?? 0) - performance.now()) / 1000));
   }
 
   async lookup(number) {
@@ -95,7 +95,7 @@ export class Directory {
     const code = limited ? 'limited' : 'unavailable';
     // The hour cap applies to our own backoff. A second pending lookup
     // cannot shorten a wait the service already requested.
-    const until = Math.min(Number.MAX_SAFE_INTEGER, Date.now() + (wait ?? this.#delay) * 1000);
+    const until = Math.min(Number.MAX_SAFE_INTEGER, performance.now() + (wait ?? this.#delay) * 1000);
     if (!this.#blocked || until >= this.#blocked.until) this.#blocked = { code, until };
     this.#delay = limited ? 15 : Math.min(MAX_WAIT, this.#delay * 2);
     throw failure(code);

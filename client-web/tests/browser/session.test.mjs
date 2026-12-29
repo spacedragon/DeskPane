@@ -208,6 +208,34 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.ok(!seen.some((s) => s.startsWith('request ') && !/^request http:\/\/127\.0\.0\.1:\d+\/[^?# ]* $/.test(s)));
   });
 
+  it('a watcher starts control without replacing direct audio or video', chrome, async (t) => {
+    const { host, page } = await setup(t, { lan: true });
+    await page.evaluate(() => localStorage.setItem('deskpane', JSON.stringify({ control: false })));
+    await page.reload();
+    await acknowledge(page);
+    await connect(page, await host('key'));
+    assert.equal(await page.locator('#stage.controlling').count(), 0);
+    await page.evaluate(() => {
+      window.original = window.peer;
+      window.received = async () => {
+        const reports = [...(await window.original.getStats()).values()].filter((r) => r.type === 'inbound-rtp');
+        return [reports.find((r) => r.kind === 'video')?.framesDecoded, reports.find((r) => r.kind === 'audio')?.totalSamplesReceived];
+      };
+    });
+    const before = await until('direct sound and picture', () => page.evaluate(async () => {
+      const counts = await window.received();
+      return counts.every((n) => n > 0) && counts;
+    }));
+    await page.click('#control');
+    await until('watcher gains control', () => page.locator('#stage.controlling').count());
+    assert.ok(await page.evaluate(() => window.original === window.peer && window.dc.readyState === 'open'));
+    await until('same tracks advance', () => page.evaluate(async (before) =>
+      (await window.received()).every((n, i) => n > before[i]), before));
+    await page.locator('#stage').focus();
+    await holdW(page, host);
+    await page.keyboard.up('KeyW');
+  });
+
   it('WebRTC carries H.264, Opus and input, then releases on fallback', chrome, async (t) => {
     const { host, page } = await connected(t, { lan: true });
     await page.click('#more');

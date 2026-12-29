@@ -4,6 +4,7 @@ import { Directory } from '../../web/js/directory.js';
 
 test('only the documented responses identify a missing number or a rate limit', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1 });
+  t.mock.method(performance, 'now', () => Date.now());
   globalThis.document = { querySelector: () => ({ content: 'http://localhost' }) };
   Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
   let calls = 0, answer;
@@ -91,6 +92,7 @@ test('a paired lookup coalesces callers and rejects another public key', async (
 
 test('a cooldown protects overlapping lookups and a pending reservation', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1 });
+  t.mock.method(performance, 'now', () => Date.now());
   globalThis.document = { querySelector: () => ({ content: 'http://localhost' }) };
   const dir = new Directory();
   const pending = [];
@@ -112,4 +114,26 @@ test('a cooldown protects overlapping lookups and a pending reservation', async 
   await Promise.resolve();
   assert.equal(pending.length, 2);
   assert.equal(await paired, undefined);
+});
+
+test('wall clock adjustments cannot end or prolong a directory wait', async (t) => {
+  globalThis.document = { querySelector: () => ({ content: 'http://localhost' }) };
+  let mono = 1000, wall = 1_000_000;
+  t.mock.method(performance, 'now', () => mono);
+  t.mock.method(Date, 'now', () => wall);
+  const fetch = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ error: 'limited' }, { status: 429, headers: { 'Retry-After': '60' } }));
+  const dir = new Directory();
+  const lookup = () => dir.lookup('482913053');
+  await assert.rejects(lookup, { code: 'limited' });
+  wall += 120_000;
+  mono += 10_000;
+  assert.equal(dir.waitSeconds, 50);
+  await assert.rejects(lookup, { code: 'limited' });
+  assert.equal(fetch.mock.callCount(), 1);
+  wall -= 240_000;
+  mono += 50_000;
+  assert.equal(dir.waitSeconds, 0);
+  await assert.rejects(lookup, { code: 'limited' });
+  assert.equal(fetch.mock.callCount(), 2);
 });

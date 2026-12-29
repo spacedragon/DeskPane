@@ -1864,11 +1864,62 @@ for (const fail of [false, true]) {
   });
 }
 
+test('ending warns when the fallback clears the entire visit list', async (t) => {
+  const second = await startHost();
+  t.after(() => second.stop());
+  await second('fixture');
+  const { page, host, route } = await setup(t, { second });
+  for (const target of [host, second]) {
+    if (target === second) {
+      route(await second('record'));
+      await page.reload();
+      await home(page);
+    }
+    await enter(page, await target('code'));
+    await live(page);
+    await page.click('#leave');
+    await until('desktop released', async () => !await target('active'));
+  }
+  assert.equal((await records(page)).length, 2);
+  await page.evaluate((key) => {
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (k === key) throw Error('quota');
+      return set.call(this, k, v);
+    };
+  }, storage);
+  await page.click('#end');
+  await page.waitForFunction(() => !document.querySelector('#submit').disabled);
+  assert.deepEqual(await records(page), []);
+  assert.match(await page.innerText('#problem'), /visit list was cleared.*other visits.*reload/i);
+  assert.match(await page.innerText('#problem'), /sent to the Host/);
+  assert.equal((await host('sessions')).length, 1);
+});
+
+test('an unanswered end notice survives a new link until dismissed', async (t) => {
+  const { page, host } = await setup(t);
+  await enter(page, await host('code'));
+  await live(page);
+  await page.click('#leave');
+  await page.evaluate(async () => {
+    const { Client } = await import(new URL('./wasm/deskpane_web.js', document.querySelector('script[src$="main.js"]').src));
+    Client.prototype.end_visit = async () => { throw Error(); };
+  });
+  await page.click('#end');
+  await problem(page, /could not notify the Host/);
+  await page.evaluate(() => { location.hash = 'id=482913053&key=ABCDEF'; });
+  await page.waitForFunction(() => !location.hash && document.querySelector('#code').value);
+  assert.match(await page.innerText('#problem'), /could not notify the Host/);
+  await page.click('#end-dismiss');
+  assert.equal(await page.textContent('#problem'), '');
+  assert.equal((await page.inputValue('#code')).replace('-', ''), 'ABCDEF');
+});
+
 test('a directory cooldown counts down without shortening the requested wait or retrying', async (t) => {
   const { page } = await setup(t);
   await page.evaluate(() => {
-    let now = Date.now();
-    Date.now = () => now;
+    let now = performance.now();
+    performance.now = () => now;
     window.advance = (ms) => { now += ms; };
     window.calls = 0;
     window.fetch = async () => {
@@ -1879,8 +1930,15 @@ test('a directory cooldown counts down without shortening the requested wait or 
   await enter(page, 'ABCDEF');
   await problem(page, /Too many lookups/);
   assert.match(await page.innerText('#problem'), /1:01:01/);
-  await page.evaluate(() => window.advance(3660999));
-  await problem(page, /0:01/);
+  const onReturn = await page.evaluate(() => {
+    const wall = Date.now();
+    Date.now = () => wall + 7_200_000;
+    window.advance(3660999);
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    return document.querySelector('#problem').textContent;
+  });
+  assert.match(onReturn, /0:01/);
   await enter(page, 'ABCDEF');
   assert.equal(await page.evaluate(() => window.calls), 1);
   await page.evaluate(() => window.advance(1));

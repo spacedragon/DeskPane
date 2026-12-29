@@ -113,6 +113,10 @@ const TEXT = {
   e_duplicate: ['This visit is open in another tab. Return to that tab to continue.', '此访问已在其他标签页打开，请返回原标签页继续。', '此存取已在其他分頁開啟，請返回原分頁繼續。'],
   e_expired: ['The reconnect time has passed. Request a new code from the Host.', '重新连接的时间已过，请向主机要一个新的码。', '重新連線的時間已過，請向主機取得新碼。'],
   e_ended: ['The Host no longer allows this visit. Request a new code.', '主机已结束此次访问，请获取新码。', '主機已結束此次存取，請取得新碼。'],
+  e_end_cleared: [
+    'The saved visit list was cleared. Other visits will be lost on reload.',
+    '已清空保存的访问列表。刷新后，其他访问也会消失。',
+    '已清空儲存的存取清單。重新載入後，其他存取也會消失。'],
   e_end_storage: ['This tab could not remove the visit. Close the tab when done.', '此标签页未能清除访问记录。用完后请关闭标签页。', '此分頁未能清除存取記錄。用完後請關閉分頁。'],
   end_removed: ['Visit removed from this tab.', '已从此标签页清除访问记录。', '已從此分頁清除存取記錄。'],
   end_sent: ['End request sent to the Host.', '已向主机发送结束请求。', '已向主機傳送結束請求。'],
