@@ -5,10 +5,13 @@ DeskPane adopts the MIT license option; `LICENSE-MIT` and `LICENSE-APACHE` are k
 
 Maintenance bounds checks and non-panicking handle cleanup:
 
+- `noq-proto/src/frame.rs`:
+  - Add `fit_ack_blocks` and `encoder_fitting` helpers to bound encoded ACK range counts to the available packet buffer.
+- `noq-proto/src/connection/ack_frequency.rs`:
+  - Add size helper used before writing `ACK_FREQUENCY` frames.
 - `noq-proto/src/connection/mod.rs`:
   - Check remaining packet space before writing `ACK`, `PATH_ACK`, `ACK_FREQUENCY`, and one-byte control frames (`HANDSHAKE_DONE`, `PING`, `IMMEDIATE_ACK`).
-  - Reserve space for a pending `CONNECTION_CLOSE` frame before writing acknowledgements, and defer acknowledgements that do not fit to the next packet.
-  - Add `fit_ack_blocks` to bound encoded ACK range counts to the available packet buffer.
+  - Reserve space for a pending `CONNECTION_CLOSE` frame before writing acknowledgements. Defer acknowledgements that do not fit to the next packet; when a single acknowledgement still exceeds the available space, truncate it to the newest ranges that fit (omitted older ranges are not proactively re-sent).
   - Regression tests in `noq-proto/src/connection/mod.rs` and `noq-proto/src/tests/multipath.rs`:
     `ack_encoder_fitting_exact_across_limits`, `due_acks_drain_across_packets_without_spinning`,
     `close_packet_reserves_space_with_many_ack_ranges`, and `full_packet_defers_control_and_ack_frequency_frames`.
@@ -24,7 +27,7 @@ Maintenance bounds checks and non-panicking handle cleanup:
 
 Remove this directory when an upstream release of `noq` and `noq-proto` includes equivalent bounds checks for ACK/frame encoding, `CONNECTION_CLOSE` space reservation, and non-panicking handle drops. If only part is included upstream, carry the remaining changes onto the newer release.
 
-1. Run the regression tests listed above against the new upstream release to verify they pass without local changes.
+1. Adapt and run the regression tests listed above against the new upstream release (they rely on local test helpers such as `test_fill_pending_acks`, `poison_for_test`, and `encoder_fitting`) to verify they pass without local changes.
 2. Remove the `noq` and `noq-proto` lines from `[patch.crates-io]` in `host/Cargo.toml`, `client-gpui/Cargo.toml`, and `client-web/Cargo.toml`.
 3. Delete `third_party/noq/` and remove its references from `.github/workflows/ci.yml`, `.github/workflows/deploy-web.yml`, and `host/crates/deskpane-host/build_info.rs`.
 4. Run `cargo update -p noq -p noq-proto` in `host`, `client-gpui`, and `client-web`, confirming each `Cargo.lock` restores `source` and `checksum` on matching versions.
@@ -33,4 +36,4 @@ Remove this directory when an upstream release of `noq` and `noq-proto` includes
 ## Maintenance Notes
 
 - Patch entries suppress newer compatible crates.io releases as long as the patched version satisfies version requirements; check upstream releases periodically.
-- If a dependency update (such as `iroh`) requires a newer semver-incompatible `noq` version, Cargo silently falls back to crates.io and records `[[patch.unused]]` in `Cargo.lock`. CI checks all three lockfiles to catch this.
+- If a dependency update (such as `iroh`) requires a newer semver-incompatible `noq` version, Cargo emits a warning and falls back to crates.io, recording `[[patch.unused]]` in `Cargo.lock`. CI checks all three lockfiles to catch this.
