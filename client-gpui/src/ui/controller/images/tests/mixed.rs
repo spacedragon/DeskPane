@@ -103,7 +103,7 @@ impl Peer {
         c.host_client.connect(PairedHostRecord {
             host_id: "host".into(), host_name: "host".into(), address: "pipe".into(), port: 1,
             cert_fingerprint: "test".into(), auth_token: "test".into(),
-            clipboard_enabled: true, selected_display_id: None,
+            clipboard_enabled: true, selected_display_id: None, client_id: None,
         }, "client".into(), "client".into());
         let mut p = Self { stream: desk.peers.recv().await.unwrap(), events: desk.events.clone(), revision: 0 };
         let MessageBody::Hello(hello) = p.next().await else { panic!("no Hello") };

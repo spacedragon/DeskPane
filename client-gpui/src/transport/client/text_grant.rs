@@ -78,7 +78,7 @@ impl HostSessionClient {
                 record: PairedHostRecord {
                     host_id: "host".into(), host_name: "host".into(), address: String::new(),
                     port: 0, cert_fingerprint: String::new(), auth_token: String::new(),
-                    clipboard_enabled: true, selected_display_id: None,
+                    clipboard_enabled: true, selected_display_id: None, client_id: None,
                 },
                 client_id: "client".into(), client_name: "client".into(),
             }),

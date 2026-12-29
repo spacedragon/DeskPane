@@ -2933,6 +2933,7 @@ impl AppController {
             auth_token: token,
             clipboard_enabled: true,
             selected_display_id: None,
+            client_id: None,
         };
         self.save_pairing(record, None);
     }
@@ -4838,6 +4839,7 @@ mod tests {
             cert_fingerprint: "aa".repeat(32),
             auth_token: "tok".into(),
             selected_display_id: None,
+            client_id: None,
             clipboard_enabled: false,
         };
         data = store.upsert_host(make("h1", deskpane_host::config::UNNAMED), &data).unwrap();

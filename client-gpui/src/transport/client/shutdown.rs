@@ -82,6 +82,7 @@ fn record(id: &str) -> PairedHostRecord {
         auth_token: "test".into(),
         clipboard_enabled: true,
         selected_display_id: None,
+        client_id: None,
     }
 }
 

@@ -82,11 +82,62 @@ enum DeviceAction {
     Settings,
 }
 
+/// What the page of a device offers most prominently if there is no picture.
+fn tcp_entries<V: 'static>(
+    cx: &mut Context<V>,
+    activate: fn(&mut V, DeviceAction, &mut Window, &mut Context<V>),
+) -> Div {
+    let entry = |id: &'static str, label: &'static str, icon, action| {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .tab_index(0)
+            .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+            .h(px(48.))
+            .px(px(24.))
+            .rounded(px(8.))
+            .bg(rgb(0xFFFFFF))
+            .text_color(rgb(tokens::FG))
+            .text_size(px(16.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .cursor_pointer()
+            .shadow_md()
+            .hover(|h| h.bg(rgb(0xF4F4F5)))
+            .on_click(cx.listener(move |view, _, window, cx| activate(view, action, window, cx)))
+            .child(Icon::new(icon).size(px(18.)))
+            .child(label)
+    };
+    let terminal =
+        entry("hero-terminal", tr::terminal(), LucideIcon::SquareTerminal, DeviceAction::Terminal);
+    let files =
+        entry("hero-files", tr::file_transfer(), LucideIcon::ArrowUpDown, DeviceAction::Files);
+    let line = |text: &'static str| {
+        div().max_w(px(560.)).px(px(18.)).text_center().text_color(rgb(0xD4D4D8)).child(text)
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(14.))
+        .child(line(tr::tcp_only()).text_size(px(14.)))
+        .child(div().flex().gap(px(12.)).child(terminal).child(files))
+        .child(line(tr::tcp_only_picture()).text_size(px(13.)))
+}
+
+/// `picture` is false if there is nothing to watch.
 fn device_actions<V: 'static>(
+    picture: bool,
     window: &mut Window,
     cx: &mut Context<V>,
     activate: fn(&mut V, DeviceAction, &mut Window, &mut Context<V>),
 ) -> Div {
+    let first = if picture { DeviceAction::Watch } else { DeviceAction::Terminal };
     let mut button = |id: &'static str,
                       label: &'static str,
                       description: &'static str,
@@ -126,7 +177,7 @@ fn device_actions<V: 'static>(
                     .on_click(cx.listener(move |view, _, window, cx| activate(view, action, window, cx)))
             })
             .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
-            .when(action == Some(DeviceAction::Watch), |b| {
+            .when(action == Some(first), |b| {
                 b.rounded_bl(px(11.))
             })
             .when(action == Some(DeviceAction::Settings), |b| {
@@ -142,7 +193,7 @@ fn device_actions<V: 'static>(
                     .when(action == Some(DeviceAction::Settings), |tip| {
                         tip.right(px(12.))
                     })
-                    .when(action == Some(DeviceAction::Watch), |tip| tip.left(px(12.)))
+                    .when(action == Some(first), |tip| tip.left(px(12.)))
                     .when(!focused, |tip| {
                         tip.invisible().group_hover(id, |s| s.visible())
                     })
@@ -164,14 +215,16 @@ fn device_actions<V: 'static>(
         .border_color(rgb(tokens::BORDER))
         .flex()
         .items_center()
-        .child(button(
-            "qa-view-only",
-            tr::view_only(),
-            tr::view_only_hint(),
-            LucideIcon::Eye,
-            Some(DeviceAction::Watch),
-        ))
-        .child(divider())
+        .when(picture, |row| {
+            row.child(button(
+                "qa-view-only",
+                tr::view_only(),
+                tr::view_only_hint(),
+                LucideIcon::Eye,
+                Some(DeviceAction::Watch),
+            ))
+            .child(divider())
+        })
         .child(button(
             "qa-terminal",
             tr::terminal(),
@@ -644,7 +697,9 @@ impl MainWindowView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let height = window.viewport_size().height;
-        let actions = device_actions(window, cx, Self::activate_device_action);
+        let no_picture = self.controller.read(cx).has_no_picture();
+        let actions = device_actions(!no_picture, window, cx, Self::activate_device_action);
+        let tcp_entries = no_picture.then(|| tcp_entries(cx, Self::activate_device_action));
         let ctrl = self.controller.read(cx);
         let selected_host = ctrl.selected_host().cloned();
         let host_link = ctrl.current_host_link_for_selected();
@@ -718,7 +773,8 @@ impl MainWindowView {
             tr::waiting_signal(&source)
         };
 
-        let picture = ctrl.local_preview();
+        // Without a capture card this could only be a camera of this computer.
+        let picture = ctrl.local_preview().filter(|_| !no_picture);
         let preview = ctrl.remote_preview();
         let empty_hint = (network_selected && selected_host.is_some() && !network_active)
             .then(tr::standby_video_hint);
@@ -855,7 +911,9 @@ impl MainWindowView {
                                             .when(empty_hint.is_some(), |el| el.bg(rgb(0x203453))),
                                     )
                                     // Center CTA: enter the desktop + display/capture subtitle
-                                    .child(
+                                    .child(if let Some(entries) = tcp_entries {
+                                        div().absolute().inset_0().child(entries)
+                                    } else {
                                         div()
                                             .absolute()
                                             .inset_0()
@@ -928,8 +986,8 @@ impl MainWindowView {
                                                     .text_size(px(13.0))
                                                     .text_color(rgb(0xD4D4D8))
                                                     .px(px(18.)).max_w_full().child(video_spec_line),
-                                            ),
-                                    ),
+                                            )
+                                    }),
                             )
                             // Whole segments are clickable, including the padding.
                             .child(actions),

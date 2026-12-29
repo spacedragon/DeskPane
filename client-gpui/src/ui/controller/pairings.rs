@@ -4,7 +4,10 @@ use super::*;
 #[cfg(all(test, target_os = "macos"))]
 use std::path::PathBuf;
 use crate::{
-    model::pairings::{Change, Written},
+    model::{
+        pairings::{Change, Written},
+        pending::Place,
+    },
     ui::quit_window::{Answer, QuitWindow},
 };
 
@@ -111,6 +114,7 @@ impl AppController {
             self.pairing_in_progress = false;
         }
         self.show_pairings();
+        let (host, over_tls) = (Place::of(&record), record.client_id.is_some());
         let host_id = record.host_id;
         if let Err(err) = result {
             let problem = tr::pairing_store_failed(&err);
@@ -127,8 +131,13 @@ impl AppController {
             }
             return;
         }
-        // Its tabs would reconnect with the token this one replaces.
-        close_host_windows(&host_id, [&mut self.terminal_windows], cx);
+        // They would reconnect with the token this one replaces.
+        close_host_windows(
+            &host_id,
+            [&mut self.terminal_windows, &mut self.file_transfer_windows],
+            cx,
+        );
+        self.file_transfer_views.remove(&host_id);
         // Later the user may be busy with another device.
         if wanted || self.selected_host_id.is_none() {
             self.select_host(host_id.clone());
@@ -139,9 +148,18 @@ impl AppController {
             self.last_connect_error.take_if(|(id, _)| *id == host_id);
         }
         let _ = self.lifecycle.on_host_paired(&host_id);
-        self.long_term_paired(&host_id, attempt.as_ref(), &known, cx);
+        self.long_term_paired(&host, attempt.as_ref(), &known, cx);
         let paired = tr::paired_open_desktop(&record.host_name);
         match (attempt, wanted) {
+            // There is no picture to open.
+            (Some(_), _) if over_tls => {
+                let text = tr::paired_without_picture();
+                self.push_notice(NoticeLevel::Success, text.into());
+                if wanted {
+                    self.pairing_status = Some(Ok(text.into()));
+                    self.code_answered(false, cx);
+                }
+            }
             (Some(_), true) => {
                 // Nothing connects while another desktop is open.
                 let open = self.is_session_open();

@@ -17,7 +17,7 @@ Each device checks the selected connection against its local interface, direct r
 
 With the Windows system service, an administrator authorizes **creating** a code or **approving** a nearby request. After Windows elevation, review the warning in the installed program. A full administrator token, including when UAC is disabled, can create the code directly. Pairing gives access across users, including the lock screen and administrator windows where system policy allows.
 
-Closing the administrator window leaves the code valid. The ordinary panel shows the time remaining and lets you **Invalidate code** without revealing it. The service can store 32 devices. At the limit, a correct code prompts you to unpair one on the Host. Retry with the same code before it expires. Wrong guesses still count. A manual TLS connection needs a free slot even when re-pairing. A verified iroh peer can replace its own credential.
+Closing the administrator window leaves the code valid. The ordinary panel shows the time remaining and lets you **Invalidate code** without revealing it. The service can store 32 devices. At the limit, a correct code prompts you to unpair one on the Host. Retry with the same code before it expires. Wrong guesses still count. A manual TLS connection with six digits needs a free slot even when re-pairing. A device that has proven its key, over QUIC or with a new code over TLS, can replace its own credential.
 
 ### Protect the code
 

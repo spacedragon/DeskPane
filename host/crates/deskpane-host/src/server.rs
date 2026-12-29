@@ -8,7 +8,8 @@ use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::TlsIdentity;
-use crate::session::{handle_from, HostRuntime};
+use crate::session::HostRuntime;
+use crate::short_id;
 
 #[allow(deprecated)]
 fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -61,6 +62,7 @@ pub async fn start_tls_server(
     runtime: Arc<HostRuntime>,
 ) -> Result<RunningHostServer, String> {
     let acceptor = build_tls_acceptor(identity)?;
+    let certificate = short_id::tls::certificate(identity);
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("bind {bind_addr} failed: {e}"))?;
@@ -70,12 +72,15 @@ pub async fn start_tls_server(
 
     let join_handle = tokio::spawn(async move {
         let mut policy = Box::pin(runtime.watch_state());
+        let mut codes = Box::pin(short_id::maintain_without_quic(runtime.clone()));
         loop {
             tokio::select! {
                 () = &mut policy => unreachable!("runs until the server stops"),
+                () = &mut codes => unreachable!("runs until the server stops"),
                 shutdown = &mut shutdown_rx => {
                     tracing::info!("TLS server shutting down");
                     drop(policy);
+                    drop(codes);
                     drop(listener);
                     if shutdown.is_ok() {
                         runtime.finish_saves().await;
@@ -92,7 +97,7 @@ pub async fn start_tls_server(
                                 match acceptor.accept(tcp_stream).await {
                                     Ok(tls_stream) => {
                                         tracing::debug!(%peer_addr, "TLS handshake succeeded");
-                                        handle_from(tls_stream, runtime, None, None, Some(peer_addr.ip().to_canonical())).await;
+                                        short_id::tls::serve(tls_stream, runtime, peer_addr, certificate).await;
                                     }
                                     Err(e) => {
                                         tracing::warn!(%peer_addr, "TLS handshake failed: {e}");
