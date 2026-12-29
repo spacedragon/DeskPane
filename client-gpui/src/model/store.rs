@@ -275,6 +275,7 @@ impl PairingStore {
         Ok(())
     }
 
+    /// Saves the whole record, with its settings.
     pub fn upsert_host(
         &self,
         record: PairedHostRecord,
@@ -282,7 +283,9 @@ impl PairingStore {
     ) -> std::io::Result<ClientStoreData> {
         let known = current.hosts.iter().find(|host| host.host_id == record.host_id);
         let expected = vec![known.map(Grant::of)];
-        self.save_one(Some(current), Change::Pair { record, expected, attempt: None, known: Vec::new(), request: 0 })
+        let (attempt, known, request) = (None, Vec::new(), 0);
+        let pair = Change::Pair { record, expected, attempt, known, request, settings: true };
+        self.save_one(Some(current), pair)
     }
 
     pub fn remove_host(
