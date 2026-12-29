@@ -130,12 +130,10 @@ pub fn media_transport_config() -> QuicTransportConfig {
     transport_config(None)
 }
 
-/// Ask for a prompt ACK of the last video packet without changing the
-/// packet threshold. Peers without ACK_FREQUENCY ignore this request.
+/// Video sender transport configuration. Leaves ACK frequency updates disabled
+/// to avoid instability in the underlying transport library.
 pub fn video_sender_transport_config() -> QuicTransportConfig {
-    let mut ack = iroh::endpoint::AckFrequencyConfig::default();
-    ack.max_ack_delay(Some(Duration::from_millis(3)));
-    transport_config(Some(ack))
+    transport_config(None)
 }
 
 const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
@@ -594,6 +592,15 @@ pub fn relay_mode(option: Option<&str>) -> Result<RelayMode, String> {
             Ok(RelayMode::custom([url]))
         }
     }
+}
+
+#[test]
+fn video_transport_config_leaves_ack_frequency_unset() {
+    let cfg = format!("{:?}", video_sender_transport_config());
+    assert!(
+        cfg.contains("ack_frequency_config: None"),
+        "expected ACK frequency config to stay unset, got: {cfg}"
+    );
 }
 
 #[test]
