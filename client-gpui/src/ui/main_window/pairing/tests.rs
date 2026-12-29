@@ -780,6 +780,45 @@ fn asking_again_does_not_give_an_attempt_more_time() {
 }
 
 #[test]
+fn an_attempt_that_the_host_refused_for_good_is_not_offered_again() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            let ctrl = view.read_with(cx, |view, _| view.controller.clone());
+            let lost = |attempt| Unconfirmed {
+                attempt: [attempt; 16],
+                purpose: deskpane_code::Purpose::Temporary,
+                address: office().address,
+                key: Some(SecretKey::generate()),
+            };
+            for (attempt, refusal, over) in [
+                (1, Failure::NotCompleted, true),
+                (2, Failure::CodeUsed, true),
+                (3, Failure::RetryUnknown, true),
+                (4, Failure::Busy, false),
+            ] {
+                let lost = lost(attempt);
+                ctrl.update(cx, |ctrl, cx| {
+                    ctrl.pairing_in_progress = true;
+                    let failure = Failure::Unfinished(Box::new(lost.clone()));
+                    ctrl.code_finished(ctrl.pair_generation, Err(failure), None, cx);
+                    assert_eq!(ctrl.unfinished().len(), 1);
+                });
+                enter(&view, Field::Code, CODE, cx);
+                assert!(sends(&view, cx, |cx| {
+                    cx.update(|window, cx| {
+                        view.update(cx, |view, cx| view.retry_pairing(lost.clone(), window, cx));
+                    });
+                }));
+                let (id, wanted) = (requests(&view, cx), explain(&refusal, None, false));
+                answer(&view, id, Err(refusal), cx);
+                assert_eq!(problem(&view, cx), Some(wanted), "{attempt}");
+                ctrl.read_with(cx, |ctrl, _| assert_eq!(ctrl.unfinished().is_empty(), over, "{attempt}"));
+            }
+        });
+    });
+}
+
+#[test]
 fn closing_the_window_cancels_like_closing_the_dialog() {
     without_host(|control| {
         dialog(control, |view, cx| {

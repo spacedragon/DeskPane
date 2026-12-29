@@ -319,8 +319,9 @@ impl Codes {
             tokio::time::sleep(Duration::from_secs(wait)).await;
             match self.again(&lost, endpoint, code, name).await {
                 Ok(message) => return Ok((attempt, address, purpose, message)),
-                Err(failure @ Failure::RetryUnknown) => return Err(failure),
-                Err(_) => {}
+                // Asking again could only hide why.
+                Err(Stop::Refused(failure)) => return Err(failure),
+                Err(Stop::Early(_) | Stop::Lost) => {}
             }
         }
         Err(Failure::Unfinished(Box::new(lost)))
@@ -337,7 +338,10 @@ impl Codes {
         let visit = lost.key.clone().map(IrohTransport::visit);
         let transport = visit.as_ref().unwrap_or(&self.device);
         let endpoint = transport.endpoint(&addr).await.map_err(Failure::Other)?;
-        let result = self.again(lost, &endpoint, code, name).await?;
+        let result = self.again(lost, &endpoint, code, name).await.map_err(|stop| match stop {
+            Stop::Early(failure) | Stop::Refused(failure) => failure,
+            Stop::Lost => Failure::Unfinished(Box::new(lost.clone())),
+        })?;
         let visit = visit.filter(|_| lost.purpose == Purpose::Temporary);
         let visit = visit.map(|visit| visit.keeping(endpoint));
         Ok(granted(lost.attempt, lost.address.clone(), result, visit))
@@ -351,24 +355,19 @@ impl Codes {
         endpoint: &SharedEndpoint,
         code: &str,
         name: &str,
-    ) -> Result<Message, Failure> {
+    ) -> Result<Message, Stop> {
         let addr = lost.address.strip_prefix(PREFIX).and_then(|t| parse_ticket(t).ok());
-        let addr = addr.ok_or(Failure::RetryUnknown)?;
-        let connection = dial(&endpoint.0, addr, DIAL).await?;
+        let addr = addr.ok_or(Stop::Refused(Failure::RetryUnknown))?;
+        let connection = dial(&endpoint.0, addr, DIAL).await.map_err(Stop::Early)?;
         let line = Line { connection: &connection, me: endpoint.0.id(), code, name };
         let result = self
             .exchange(&line, Err((lost.purpose, lost.attempt)), &lost.address, &mut None)
             .await;
         connection.close(0u32.into(), b"done");
-        match result {
-            Ok(message) => Ok(message),
-            Err(Stop::Early(failure)) => Err(failure),
-            Err(Stop::Refused(failure)) => {
-                self.forget(&lost.attempt).await;
-                Err(failure)
-            }
-            Err(Stop::Lost) => Err(Failure::Unfinished(Box::new(lost.clone()))),
+        if matches!(result, Err(Stop::Refused(_))) {
+            self.forget(&lost.attempt).await;
         }
+        result
     }
 
     async fn forget(&self, attempt: &Attempt) {

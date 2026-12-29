@@ -364,7 +364,8 @@ impl AppController {
         if let Some((attempt, _)) = retried
             && matches!(
                 result,
-                Ok(Granted { visit: Some(_), .. }) | Err(Failure::RetryUnknown)
+                Ok(Granted { visit: Some(_), .. })
+                    | Err(Failure::RetryUnknown | Failure::NotCompleted | Failure::CodeUsed)
             )
         {
             self.unfinished.drop_attempt(&attempt);
