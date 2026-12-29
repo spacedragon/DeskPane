@@ -146,8 +146,8 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await page.evaluate(async ([client, server, privatePort]) => {
       const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
       const { open } = RelayTransport.prototype;
-      const candidate = (port) => `candidate:1 1 udp 1686052607 203.0.113.10 ${port} typ srflx raddr 0.0.0.0 rport 0`;
-      const loopback = (s) => s.replace('203.0.113.10', '127.0.0.1');
+      const candidate = (port) => `candidate:1 1 udp 1686052607 8.8.8.8 ${port} typ srflx raddr 0.0.0.0 rport 0`;
+      const loopback = (s) => s.replace('8.8.8.8', '127.0.0.1');
       // Replace the mapping service and the public addresses only. Never
       // contact an external service from the isolated browser or test Host.
       window.RTCPeerConnection = class extends RTCPeerConnection {
@@ -204,7 +204,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await holdW(page, host);
     await page.keyboard.up('KeyW');
     await until('key release', async () => (await host('inputs')).some((e) => /KeyW, pressed: false/.test(e)));
-    assert.ok(!seen.some((s) => s.includes(key) || /candidate:|203\.0\.113\.10|a=ice-|a=fingerprint:|rtc_offer|rtc_answer/.test(s)));
+    assert.ok(!seen.some((s) => s.includes(key) || /candidate:|8\.8\.8\.8|a=ice-|a=fingerprint:|rtc_offer|rtc_answer/.test(s)));
     assert.ok(!seen.some((s) => s.startsWith('request ') && !/^request http:\/\/127\.0\.0\.1:\d+\/[^?# ]* $/.test(s)));
   });
 

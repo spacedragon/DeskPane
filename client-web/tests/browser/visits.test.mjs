@@ -1909,3 +1909,65 @@ test('an interrupted guest sees when a fresh code may be needed during recovery'
   await page.evaluate(() => window.drop());
   assert.match(await page.innerText('#cover-text'), /remote access.*new code/);
 });
+
+test('paired browser releases held input on WebRTC fallback and short-id visit works with STUN disabled', async (t) => {
+  if (!direct) return t.skip('direct WebRTC browser check runs on Chrome');
+  const { page, host } = await setup(t, { paired: true });
+  await page.evaluate(async () => {
+    window.iceServersSeen = [];
+    window.enableFullIce = false;
+    const Orig = window.RTCPeerConnection;
+    window.RTCPeerConnection = class extends Orig {
+      constructor(opts) {
+        super(opts);
+        window.iceServersSeen.push(opts?.iceServers ?? []);
+        window.lastPeer = this;
+      }
+    };
+    const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+    const { open } = RelayTransport.prototype;
+    RelayTransport.prototype.open = async function (...args) {
+      const link = await open.apply(this, args);
+      if (window.enableFullIce) {
+        if (link.welcome.capabilities.webrtc_ice !== false) throw new Error('expected isolated full ICE');
+        link.welcome.capabilities.webrtc_ice = true;
+      }
+      return link;
+    };
+  });
+  // 1) Paired browser upgrades to WebRTC Direct LAN, gates & releases held key on fallback, and keeps pairing intact.
+  await pair(page, host);
+  await page.click('#more');
+  await page.locator('#stats').filter({ hasText: /Direct · LAN/ }).waitFor();
+  await page.click('#more');
+  await page.locator('#stage.controlling').waitFor();
+  await page.focus('#stage');
+  await page.keyboard.down('KeyW');
+  await until('paired direct key down', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
+  await page.evaluate(() => window.lastPeer.close());
+  await until('paired key released on fallback', async () => (await host('inputs')).join().includes('KeyW, pressed: false'));
+  await page.keyboard.up('KeyW');
+  await page.locator('#stage.controlling').waitFor();
+  await page.click('#more');
+  await page.locator('#stats').filter({ hasText: /Encrypted relay/ }).waitFor();
+  await page.click('#leave');
+  await until('paired left cleanly', async () => !await host('active'));
+  assert.equal((await savedBrowsers(host)).length, 1);
+
+  // 2) Short-id temporary visit with full ICE enabled + deployment meta stun=off passes empty iceServers while preserving Direct LAN + fallback.
+  await page.evaluate(() => {
+    window.enableFullIce = true;
+    const meta = document.querySelector('meta[name="stun"]');
+    if (meta) meta.setAttribute('content', 'off');
+  });
+  await enter(page, await host('code'));
+  await live(page);
+  await page.click('#more');
+  await page.locator('#stats').filter({ hasText: /Direct · LAN/ }).waitFor();
+  await page.locator('#stats').filter({ hasText: /STUN[\s\S]*Off/ }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.iceServersSeen.at(-1)), []);
+  await page.evaluate(() => window.lastPeer.close());
+  await page.locator('#stats').filter({ hasText: /Encrypted relay/ }).waitFor();
+  await page.click('#end-live');
+  await until('guest ended cleanly', async () => !(await host('sessions')).length);
+});

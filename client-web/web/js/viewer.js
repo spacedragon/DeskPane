@@ -8,6 +8,8 @@ import { Touch } from './touch.js';
 import { Picture, videoCodecs } from './video.js';
 import { View } from './view.js';
 
+const STUN_LABEL = { default: 'stun_default', custom: 'stun_custom', off: 'stun_off' };
+
 const $ = (id) => document.getElementById(id);
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const TOUCH = matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 1;
@@ -409,7 +411,9 @@ export class Viewer {
       [t('stat_rate'), `${Math.round((frames - last.frames) / seconds)} fps · ${(Math.max(0, bytes - last.bytes) * 8 / seconds / 1e6).toFixed(1)} Mbps`],
       ...(lan ? [
         [t('stat_signal'), t('relay')],
+        [t('stat_stun'), t(STUN_LABEL[lan.stun] ?? 'stun_off')],
         [t('stat_pair'), lan.pair || '–'],
+        ...(lan.pairChanges ? [[t('stat_switches'), String(lan.pairChanges)]] : []),
         [t('stat_drawn'), String(lan.frames)],
         [t('stat_in_video'), `${lan.video} B`],
         [t('stat_in_audio'), `${lan.audio} B`],

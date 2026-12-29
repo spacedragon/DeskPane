@@ -14,6 +14,7 @@ use super::stats::Stats;
 pub(super) enum StunLookupOutcome {
     #[default]
     Pending,
+    Disabled,
     Resolved,
     Timeout,
     DnsError,
@@ -25,11 +26,128 @@ impl StunLookupOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Disabled => "disabled",
             Self::Resolved => "resolved",
             Self::Timeout => "timeout",
             Self::DnsError => "dns_error",
             Self::Empty => "empty",
             Self::NoAcceptable => "no_acceptable",
+        }
+    }
+}
+
+pub(super) const DEFAULT_STUN_HOST: &str = "stun.cloudflare.com";
+pub(super) const DEFAULT_STUN_PORT: u16 = 3478;
+
+/// Trusted Host-local STUN configuration from `iroh.json`.
+/// Never populated from remote peer messages or session links.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StunConfig {
+    #[default]
+    Default,
+    Custom { host: String, port: u16 },
+    Disabled,
+}
+
+impl StunConfig {
+    pub(crate) fn mode_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Custom { .. } => "custom",
+            Self::Disabled => "off",
+        }
+    }
+
+    fn endpoint(&self) -> Option<(&str, u16)> {
+        match self {
+            Self::Default => Some((DEFAULT_STUN_HOST, DEFAULT_STUN_PORT)),
+            Self::Custom { host, port } => Some((host.as_str(), *port)),
+            Self::Disabled => None,
+        }
+    }
+
+    pub(crate) fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(raw) = raw else {
+            return Ok(Self::Default);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("iroh.json stun_server must not be empty".into());
+        }
+        if trimmed.eq_ignore_ascii_case("off") {
+            return Ok(Self::Disabled);
+        }
+        if trimmed.len() > 265
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || matches!(b, b'@' | b'/' | b'?' | b'#'))
+        {
+            return Err("iroh.json stun_server must be host[:port], stun:host[:port], or off".into());
+        }
+        let lowered = trimmed.to_ascii_lowercase();
+        let rest = if let Some(stripped) = lowered.strip_prefix("stun:") {
+            stripped
+        } else if lowered.contains("://")
+            || lowered.starts_with("turn:")
+            || lowered.starts_with("turns:")
+        {
+            return Err("iroh.json stun_server only supports stun: UDP servers or off".into());
+        } else {
+            lowered.as_str()
+        };
+        if rest.is_empty() || rest.starts_with('[') || rest.matches(':').count() > 1 {
+            return Err(
+                "iroh.json stun_server must be a DNS hostname or public IPv4 address with optional port"
+                    .into(),
+            );
+        }
+        let (host, port) = match rest.split_once(':') {
+            Some((h, p)) => {
+                let port: u16 = p
+                    .parse()
+                    .ok()
+                    .filter(|&port| port != 0)
+                    .ok_or_else(|| "iroh.json stun_server port must be 1..=65535".to_string())?;
+                (h, port)
+            }
+            None => (rest, DEFAULT_STUN_PORT),
+        };
+        if host.is_empty() || host.len() > 253 {
+            return Err("iroh.json stun_server host is invalid".into());
+        }
+        if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            let ip: Ipv4Addr = host
+                .parse()
+                .map_err(|_| "iroh.json stun_server IPv4 address is invalid".to_string())?;
+            if !public(IpAddr::V4(ip)) {
+                return Err("iroh.json stun_server IP literal must be a public IPv4 address".into());
+            }
+        } else {
+            let mut last_label = "";
+            for label in host.split('.') {
+                if label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                {
+                    return Err("iroh.json stun_server hostname is invalid".into());
+                }
+                last_label = label;
+            }
+            if last_label.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("iroh.json stun_server hostname is invalid".into());
+            }
+        }
+        if host == DEFAULT_STUN_HOST && port == DEFAULT_STUN_PORT {
+            Ok(Self::Default)
+        } else {
+            Ok(Self::Custom {
+                host: host.to_owned(),
+                port,
+            })
         }
     }
 }
@@ -153,17 +271,23 @@ fn classify_server_lookup<I: IntoIterator<Item = SocketAddr>>(
     (selected, discovery)
 }
 
-pub(super) async fn server() -> (Option<SocketAddr>, StunDiscovery) {
+pub(super) async fn server(config: StunConfig) -> (Option<SocketAddr>, StunDiscovery) {
+    let Some((host, port)) = config.endpoint() else {
+        return (
+            None,
+            StunDiscovery {
+                outcome: StunLookupOutcome::Disabled,
+                ..Default::default()
+            },
+        );
+    };
     // Give authenticated on-link checks a head start. The caller cancels
     // this future on LAN success or session shutdown.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let started = Instant::now();
-    let result = timeout(
-        Duration::from_secs(2),
-        tokio::net::lookup_host(("stun.cloudflare.com", 3478)),
-    )
-    .await
-    .map_err(|_| ());
+    let result = timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| ());
     classify_server_lookup(result, started.elapsed().as_millis() as u64)
 }
 
@@ -361,5 +485,58 @@ mod tests {
             (d.v4_total, d.v6_total, d.v4_public, d.v4_bench, d.v4_other),
             (2, 1, 1, 1, 0)
         );
+    }
+
+    #[test]
+    fn stun_config_validates_trusted_server_and_off_and_rejects_unsafe_values() {
+        assert_eq!(StunConfig::parse(None).unwrap(), StunConfig::Default);
+        assert_eq!(
+            StunConfig::parse(Some("stun:stun.cloudflare.com:3478")).unwrap(),
+            StunConfig::Default
+        );
+        assert_eq!(StunConfig::parse(Some("off")).unwrap(), StunConfig::Disabled);
+        assert_eq!(StunConfig::parse(Some(" OFF ")).unwrap(), StunConfig::Disabled);
+        assert_eq!(
+            StunConfig::parse(Some("stun:stun.example.org:5349")).unwrap(),
+            StunConfig::Custom {
+                host: "stun.example.org".into(),
+                port: 5349,
+            }
+        );
+        assert_eq!(
+            StunConfig::parse(Some("stun.example.org")).unwrap(),
+            StunConfig::Custom {
+                host: "stun.example.org".into(),
+                port: 3478,
+            }
+        );
+        assert_eq!(
+            StunConfig::parse(Some("8.8.8.8:19302")).unwrap(),
+            StunConfig::Custom {
+                host: "8.8.8.8".into(),
+                port: 19302,
+            }
+        );
+        for bad in [
+            "",
+            "   ",
+            "turn:turn.example.org:3478",
+            "turns:turn.example.org:5349",
+            "https://stun.example.org",
+            "stun:user@stun.example.org:3478",
+            "stun:stun.example.org:0",
+            "stun:stun.example.org:70000",
+            "stun:stun.example.org/path",
+            "stun:127.0.0.1:3478",
+            "stun:192.168.1.1:3478",
+            "stun:100.64.1.1:3478",
+            "stun:198.18.0.15:3478",
+            "stun:203.0.113.10:3478",
+            "stun:[2606:4700:4700::1111]:3478",
+            "stun:-bad.example.org:3478",
+            "stun:bad..example.org:3478",
+        ] {
+            assert!(StunConfig::parse(Some(bad)).is_err(), "expected error for {bad}");
+        }
     }
 }

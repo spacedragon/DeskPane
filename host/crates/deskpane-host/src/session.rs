@@ -800,6 +800,8 @@ pub struct HostRuntime {
     pub video_pressure: crate::file_transfer::VideoQueuePressure,
     /// Optional sandbox root override for file transfer sessions (primarily for tests or restricted setups).
     pub file_transfer_root: Option<std::path::PathBuf>,
+    /// Trusted Host-local STUN server configuration from `iroh.json`.
+    pub(crate) stun_server: std::sync::Mutex<crate::webrtc::ice::StunConfig>,
 }
 
 impl HostRuntime {
@@ -873,7 +875,16 @@ impl HostRuntime {
             image_transfers: Default::default(),
             video_pressure: crate::file_transfer::VideoQueuePressure::new(),
             file_transfer_root: None,
+            stun_server: std::sync::Mutex::new(crate::webrtc::ice::StunConfig::Default),
         }
+    }
+
+    pub(crate) fn stun_server(&self) -> crate::webrtc::ice::StunConfig {
+        self.stun_server.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_stun_server(&self, stun: crate::webrtc::ice::StunConfig) {
+        *self.stun_server.lock().unwrap() = stun;
     }
 
     pub fn supports_office_chroma_444(&self) -> bool {
