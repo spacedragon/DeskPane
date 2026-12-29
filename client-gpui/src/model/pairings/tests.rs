@@ -347,16 +347,26 @@ fn what_belongs_to_a_change_is_done_without_a_window() {
 }
 
 #[test]
-fn a_queued_pairing_spares_a_newer_one_of_another_client() {
+fn a_queued_pairing_respects_what_another_client_did_meanwhile() {
+    for removed in [false, true] {
+        queued_pairing(removed);
+    }
+}
+
+fn queued_pairing(removed: bool) {
     let replace = |files: &Files| {
         let mut json = files.json();
-        json["hosts"][0]["authToken"] = "other".into();
+        match removed {
+            true => _ = json["hosts"].as_array_mut().unwrap().remove(0),
+            false => json["hosts"][0]["authToken"] = "other".into(),
+        }
         fs::write(files.dir.path().join("hosts"), json.to_string()).unwrap();
     };
     let check = |files: &Files, results: &[bool]| {
         assert_eq!(files.results(), results);
         let (reopened, _) = Files::open(&files.dir);
-        assert_eq!(reopened.shown().hosts, [host("a", "other"), host("b", "1")]);
+        let left = [host("a", "other"), host("b", "1")];
+        assert_eq!(reopened.shown().hosts, left[usize::from(removed)..]);
     };
     // The app ends before the first write, or while the file stays busy.
     for busy in [false, true] {
@@ -392,6 +402,24 @@ fn a_queued_pairing_spares_a_newer_one_of_another_client() {
     pairings.disk.release();
     pairings.wait_idle();
     check(&files, &[false, false]);
+}
+
+#[test]
+fn a_new_pairing_and_one_after_a_removal_here_are_saved_at_the_end() {
+    let files = Files::new(&[host("a", "1")]);
+    let pairings = &files.pairings;
+    pairings.disk.hold();
+    pairings.change(Change::Unpair(host("a", "1")));
+    pairings.pair(host("a", "2"), None, 0);
+    // The first of these is not saved yet when the second one replaces it.
+    pairings.pair(host("b", "1"), None, 0);
+    pairings.pair(host("b", "2"), None, 0);
+    let end = pairings.finish();
+    pairings.disk.release();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    runtime.block_on(async { tokio::time::timeout(Duration::from_secs(20), end).await.unwrap() });
+    assert_eq!(files.results(), [true; 4]);
+    assert_eq!(files.other().load().hosts, [host("a", "2"), host("b", "2")]);
 }
 
 #[test]

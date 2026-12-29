@@ -882,6 +882,55 @@ fn the_user_decides_how_long_the_app_waits_for_the_disk() {
     }
 }
 
+/// Without a tray icon the question is the last window.
+#[test]
+fn waiting_longer_keeps_the_question_away_for_20_seconds() {
+    use crate::ui::quit_window::Answer;
+    use gpui_kit::{AnyWindowHandle, Empty};
+    let mut test = SlowDisk::new();
+    let old = test.app.app.update(|cx| cx.windows());
+    let ctrl = test.app.ctrl.clone();
+    let main: AnyWindowHandle = test.app.app.add_window(|_, _| Empty).into();
+    test.app.app.update(|cx| {
+        let (client, saved) = ctrl.read_with(cx, |c, _| (c.host_client.clone(), c.everything_is_saved()));
+        let closed = ctrl.clone();
+        AppController::watch_last_window(cx, client, saved, || true, move |cx| {
+            closed.update(cx, AppController::last_window_closed)
+        });
+        for window in old.into_iter().chain([main]) {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    let pass = |test: &mut SlowDisk, seconds| {
+        test.app.app.executor().advance_clock(Duration::from_secs(seconds));
+        test.app.app.run_until_parked();
+        test.app.app.update(|cx| cx.windows().len())
+    };
+    assert_eq!(pass(&mut test, 0), 0);
+    test.app.act(|ctrl, _| assert!(ctrl.quitting.is_some()));
+    // The connections end first, in real time.
+    let start = Instant::now();
+    while pass(&mut test, 1) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "no question");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..2 {
+        test.app.act(|ctrl, _| {
+            ctrl.quitting.as_ref().unwrap().try_send(Answer::Wait).unwrap();
+        });
+        for _ in 0..19 {
+            assert_eq!(pass(&mut test, 1), 0, "asked again at once");
+        }
+        assert_eq!(pass(&mut test, 2), 1);
+    }
+    // Whoever asks to quit once more sees it at once.
+    test.app.act(|ctrl, _| ctrl.quitting.as_ref().unwrap().try_send(Answer::Wait).unwrap());
+    assert_eq!(pass(&mut test, 0), 0);
+    test.app.act(|ctrl, cx| ctrl.quit(cx));
+    assert_eq!(pass(&mut test, 0), 1);
+    test.finish();
+}
+
 #[test]
 fn a_newer_pairing_hides_only_earlier_long_term_attempts() {
     let (host, mut app) = (host("Office"), App::new());
