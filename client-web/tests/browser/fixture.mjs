@@ -101,6 +101,11 @@ export async function serve(relay, lookup, extra = []) {
   const refuse = [];
   const server = http.createServer(async (request, response) => {
     requests.push(request.url);
+    if (request.url === '/sample.txt') {
+      return response.writeHead(200, {
+        'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="sample.txt"',
+      }).end('sample');
+    }
     if (lookup && (request.url.startsWith('/v1/numbers/') || request.url.startsWith('/v1/keys/'))) return lookup(request, response);
     const refused = refuse.findIndex((end) => request.url.endsWith(end));
     if (refused >= 0) {

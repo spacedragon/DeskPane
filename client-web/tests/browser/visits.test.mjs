@@ -874,6 +874,65 @@ async function pair(page, host) {
   return code;
 }
 
+async function desktopLocked(page) {
+  return page.evaluate(async () => (await navigator.locks.query()).held
+    .some(({ name }) => name.startsWith('deskpane-desktop-')));
+}
+
+for (const action of ['a cancelled navigation', 'an attachment download']) {
+  test('a paired desktop stays connected through ' + action, async (t) => {
+    const { page, host, site } = await setup(t);
+    await pair(page, host);
+    const active = await host('active');
+    assert.ok(active);
+    await page.evaluate(() => {
+      window.departed = false;
+      window.addEventListener('pagehide', () => { window.departed = true; });
+    });
+    if (action === 'a cancelled navigation') {
+      const url = site.url + 'test-pattern.html';
+      await page.route(url, (route) => route.abort('aborted'));
+      await assert.rejects(page.goto(url));
+    } else {
+      const downloaded = page.waitForEvent('download');
+      await page.evaluate((url) => { location.href = url; }, site.url + 'sample.txt');
+      assert.equal((await downloaded).suggestedFilename(), 'sample.txt');
+    }
+    assert.equal(await page.evaluate(() => window.departed), false);
+    assert.ok(await page.isVisible('#picture.live'));
+    assert.ok(await desktopLocked(page));
+    assert.ok(await host('active') === active);
+  });
+}
+
+test('a cached paired desktop disconnects only on pagehide and can reconnect on return', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  // Automation can disable the back/forward cache. Exercise its persisted
+  // transitions explicitly, including the real reload on restoration.
+  await page.evaluate(() => window.dispatchEvent(new Event('beforeunload')));
+  assert.ok(await desktopLocked(page));
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+  assert.ok(!await desktopLocked(page));
+  assert.ok(await page.isVisible(savedConnect));
+  const restored = page.waitForEvent('load');
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+  await restored;
+  await page.click(savedConnect);
+  await firstPicture(page);
+  assert.ok(await desktopLocked(page));
+});
+
+test('a paired desktop can reconnect immediately after going back', async (t) => {
+  const { page, host, site } = await setup(t);
+  await pair(page, host);
+  await page.goto(site.url + 'test-pattern.html');
+  await page.goBack();
+  await page.click(savedConnect);
+  await firstPicture(page);
+  assert.ok(await desktopLocked(page));
+});
+
 test('a paired browser can connect immediately after reloading its live desktop', async (t) => {
   const { page, host } = await setup(t);
   await pair(page, host);

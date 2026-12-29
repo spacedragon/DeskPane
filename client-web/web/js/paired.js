@@ -7,16 +7,17 @@ import { RelayTransport } from './transport.js';
 const $ = (id) => document.getElementById(id);
 const lockName = (entry) => 'deskpane-desktop-' + entry.host;
 
-// A reload may outlive its old connection. Carry a one-use hint in this
+// A reload or history traversal can race the old close. Carry a one-use hint in this
 // tab only, without storing a Host identifier or any pairing credentials.
 const CLOSING = 'deskpane.closing.v1';
 
-function afterReload() {
+function afterReturn() {
   try {
     const value = sessionStorage.getItem(CLOSING);
     if (!value) return;
     sessionStorage.removeItem(CLOSING);
-    if (performance.getEntriesByType('navigation')[0]?.type === 'reload') return JSON.parse(value);
+    const type = performance.getEntriesByType('navigation')[0]?.type;
+    if (type === 'reload' || type === 'back_forward') return JSON.parse(value);
   } catch { /* An ordinary manual connection still works. */ }
 }
 
@@ -30,7 +31,7 @@ async function pairingTag(entry) {
 // A handoff asks the old tab to disconnect, never to send its credentials.
 export function setupPaired({ viewer, client, directory, show, render, busy, current }) {
   let live, prompt, notice, list, moving, remembered;
-  let recent = afterReload();
+  let recent = afterReturn();
   const pairs = new Pairings((error) => {
     if (error) notice = error;
     else if (live && !find(live.entry)) {
@@ -137,7 +138,6 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
     if (!live) return false;
     const { entry, channel, release, connected, tag } = live;
     if (connected && !error) recent = { tag, at: Date.now() };
-    window.removeEventListener('beforeunload', depart);
     live = null;
     $('remembered').hidden = true;
     viewer.leave();
@@ -198,10 +198,7 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
         directory, pairs, make: (route) => new RelayTransport(client(route)), takeOverRelay,
         ready(error) {
           if (live !== session) return;
-          if (!error) {
-            session.connected = true;
-            window.addEventListener('beforeunload', depart);
-          }
+          if (!error) session.connected = true;
           remembered = null;
           if (first || error) {
             $('remembered-text').textContent = error ? t('e_pair_storage') : t('remembered', { name: label(entry) });
@@ -265,16 +262,15 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
   };
   $('saved-unpair').onclick = () => ask('unpair', remembered);
   $('saved-close').onclick = () => { remembered = null; render(); };
-  // Firefox can tear down the relay socket before a close queued during
-  // pagehide is sent. Start closing earlier, without prompting on exit.
-  function depart() {
+  // A navigation can be cancelled or turn into a download. Keep the
+  // desktop and lock until the document actually leaves.
+  window.addEventListener('pagehide', () => {
     moving?.abort();
     if (stop()) show('home');
     if (recent) {
       try { sessionStorage.setItem(CLOSING, JSON.stringify(recent)); }
       catch { /* The hint is optional. */ }
     }
-  }
-  window.addEventListener('pagehide', depart);
+  });
   return { pairs, draw, stop, open, clear() { moving?.abort(); remembered = prompt = notice = null; } };
 }
