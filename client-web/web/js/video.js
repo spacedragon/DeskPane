@@ -72,6 +72,9 @@ export class Picture {
       this.stats.keys++;
       this.#waiting = false;
     } else if (this.backlog > MAX_BACKLOG) {
+      // The next key must not queue behind the very pictures it replaces.
+      // Closing also fences late output callbacks from the discarded decoder.
+      this.#drop();
       this.lost(frame.epoch, 'decoder_backlog');
       return;
     }
