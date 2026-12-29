@@ -7,12 +7,16 @@ Maintenance bounds checks and non-panicking handle cleanup:
 
 - `noq-proto/src/frame.rs`:
   - Add `fit_ack_blocks` and `encoder_fitting` helpers to bound encoded ACK range counts to the available packet buffer.
+  - Account for actual `error_code` and `frame_type` encoded widths (plus reason length varint width) in `ConnectionClose::encode` and `ApplicationClose::encode` via `fit_close_reason_len`.
+- `noq-proto/src/connection/qlog.rs`:
+  - Limit `AckEncoder` and `PathAckEncoder` qlog events to the ranges actually encoded.
 - `noq-proto/src/connection/ack_frequency.rs`:
   - Add size helper used before writing `ACK_FREQUENCY` frames.
 - `noq-proto/src/connection/mod.rs`:
   - Check remaining packet space before writing `ACK`, `PATH_ACK`, `ACK_FREQUENCY`, and one-byte control frames (`HANDSHAKE_DONE`, `PING`, `IMMEDIATE_ACK`).
   - Reserve space for a pending `CONNECTION_CLOSE` frame before writing acknowledgements. Defer acknowledgements that do not fit to the next packet; when a single acknowledgement still exceeds the available space, truncate it to the newest ranges that fit (omitted older ranges are not proactively re-sent).
-  - Regression tests in `noq-proto/src/connection/mod.rs` and `noq-proto/src/tests/multipath.rs`:
+  - Regression tests in `noq-proto/src/frame.rs`, `noq-proto/src/connection/qlog.rs`, `noq-proto/src/connection/mod.rs`, and `noq-proto/src/tests/multipath.rs`:
+    `close_frames_fit_and_decode_across_field_widths`, `truncated_ack_qlog_matches_decoded_frame`,
     `ack_encoder_fitting_exact_across_limits`, `due_acks_drain_across_packets_without_spinning`,
     `close_packet_reserves_space_with_many_ack_ranges`, and `full_packet_defers_control_and_ack_frequency_frames`.
 - `noq/src/mutex.rs`:

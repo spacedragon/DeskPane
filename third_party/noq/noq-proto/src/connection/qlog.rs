@@ -574,11 +574,16 @@ pub(crate) trait ToQlog {
 #[cfg(feature = "qlog")]
 impl<'a> ToQlog for frame::AckEncoder<'a> {
     fn to_qlog(&self) -> QuicFrame {
+        let skip = self
+            .ranges
+            .range_count()
+            .saturating_sub(1 + self.additional_blocks);
         QuicFrame::Ack {
             ack_delay: Some(self.delay as f32),
             acked_ranges: Some(
                 self.ranges
                     .iter()
+                    .skip(skip)
                     .map(|range| AckRange::new(range.start, range.end))
                     .collect(),
             ),
@@ -826,12 +831,17 @@ impl ToQlog for frame::PathAbandon {
 #[cfg(feature = "qlog")]
 impl ToQlog for frame::PathAckEncoder<'_> {
     fn to_qlog(&self) -> QuicFrame {
+        let skip = self
+            .ranges
+            .range_count()
+            .saturating_sub(1 + self.additional_blocks);
         QuicFrame::PathAck {
             path_id: self.path_id.as_u32() as u64,
             ack_delay: Some(self.delay as f32),
             acked_ranges: Some(
                 self.ranges
                     .iter()
+                    .skip(skip)
                     .map(|range| AckRange::new(range.start, range.end))
                     .collect(),
             ),
@@ -1304,6 +1314,73 @@ impl crate::address_discovery::Role {
             (true, false) => Some(AddressDiscoveryRole::SendOnly),
             (false, true) => Some(AddressDiscoveryRole::ReceiveOnly),
             (true, true) => Some(AddressDiscoveryRole::Both),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "qlog"))]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+    use crate::coding::Encodable;
+    use crate::range_set::ArrayRangeSet;
+    use bytes::Bytes;
+
+    #[test]
+    fn truncated_ack_qlog_matches_decoded_frame() {
+        let mut ranges = ArrayRangeSet::new();
+        for i in 0..16u64 {
+            ranges.insert_one(i * 10);
+        }
+
+        let ack_enc = frame::Ack::encoder_fitting(0, &ranges, None, 16).unwrap();
+        assert!(ack_enc.additional_blocks + 1 < ranges.range_count());
+        let mut buf = Vec::new();
+        ack_enc.encode(&mut buf);
+        let decoded: Vec<_> = frame::Iter::new(Bytes::from(buf))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(decoded.len(), 1);
+        let expected_ack = match &decoded[0] {
+            frame::Frame::Ack(ack) => ack
+                .ranges
+                .iter()
+                .map(|r| AckRange::new(r.start, r.end))
+                .collect::<Vec<_>>(),
+            other => panic!("expected Ack, got {other:?}"),
+        };
+        match ack_enc.to_qlog() {
+            QuicFrame::Ack { acked_ranges, .. } => {
+                assert_eq!(acked_ranges.unwrap(), expected_ack);
+            }
+            other => panic!("expected QuicFrame::Ack, got {other:?}"),
+        }
+
+        let path_enc =
+            frame::PathAck::encoder_fitting(crate::connection::PathId::ZERO, 0, &ranges, None, 16)
+                .unwrap();
+        assert!(path_enc.additional_blocks + 1 < ranges.range_count());
+        let mut buf = Vec::new();
+        path_enc.encode(&mut buf);
+        let decoded: Vec<_> = frame::Iter::new(Bytes::from(buf))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(decoded.len(), 1);
+        let expected_path_ack = match &decoded[0] {
+            frame::Frame::PathAck(ack) => ack
+                .ranges
+                .iter()
+                .map(|r| AckRange::new(r.start, r.end))
+                .collect::<Vec<_>>(),
+            other => panic!("expected PathAck, got {other:?}"),
+        };
+        match path_enc.to_qlog() {
+            QuicFrame::PathAck { acked_ranges, .. } => {
+                assert_eq!(acked_ranges.unwrap(), expected_path_ack);
+            }
+            other => panic!("expected QuicFrame::PathAck, got {other:?}"),
         }
     }
 }

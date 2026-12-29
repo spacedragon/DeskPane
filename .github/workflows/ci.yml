@@ -84,6 +84,7 @@ jobs:
         working-directory: third_party/noq
         run: |
           cargo test --locked -p noq-proto --lib
+          cargo test --locked -p noq-proto --lib --features qlog -- truncated_ack_qlog_matches_decoded_frame
           cargo test --locked -p noq --lib --no-default-features --features "runtime-tokio,rustls-ring"
           cargo test --locked -p noq --lib --no-default-features --features "runtime-tokio,rustls-ring,lock_tracking"
 

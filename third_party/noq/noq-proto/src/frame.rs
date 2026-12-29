@@ -936,14 +936,14 @@ impl FrameStruct for ConnectionClose {
 
 impl ConnectionClose {
     pub(crate) fn encode<W: BufMut>(&self, out: &mut W, max_len: usize) {
+        let error_code: VarInt = self.error_code.into();
+        let header_len =
+            FrameType::ConnectionClose.size() + error_code.size() + self.frame_type.size();
+        let actual_len =
+            fit_close_reason_len(self.reason.len(), max_len.saturating_sub(header_len));
         out.write(FrameType::ConnectionClose); // 1 byte
-        out.write(self.error_code); // <= 8 bytes
+        out.write(error_code); // <= 8 bytes
         out.write(self.frame_type); // <= 8 bytes
-        let max_len = max_len
-            - 3
-            - self.frame_type.size()
-            - VarInt::from_u64(self.reason.len() as u64).unwrap().size();
-        let actual_len = self.reason.len().min(max_len);
         out.write_var(actual_len as u64); // <= 8 bytes
         out.put_slice(&self.reason[0..actual_len]); // whatever's left
     }
@@ -980,13 +980,34 @@ impl FrameStruct for ApplicationClose {
 
 impl ApplicationClose {
     pub(crate) fn encode<W: BufMut>(&self, out: &mut W, max_len: usize) {
+        let header_len = FrameType::ApplicationClose.size() + self.error_code.size();
+        let actual_len =
+            fit_close_reason_len(self.reason.len(), max_len.saturating_sub(header_len));
         out.write(FrameType::ApplicationClose); // 1 byte
         out.write(self.error_code); // <= 8 bytes
-        let max_len = max_len - 3 - VarInt::from_u64(self.reason.len() as u64).unwrap().size();
-        let actual_len = self.reason.len().min(max_len);
         out.write_var(actual_len as u64); // <= 8 bytes
         out.put_slice(&self.reason[0..actual_len]); // whatever's left
     }
+}
+
+/// Returns the largest reason byte length `<= reason_len` such that
+/// `varint(len).size() + len <= available`, or `0` if none fits.
+fn fit_close_reason_len(reason_len: usize, available: usize) -> usize {
+    let mut best = 0;
+    for (width, max_val) in [
+        (1usize, (1 << 6) - 1),
+        (2, (1 << 14) - 1),
+        (4, (1 << 30) - 1),
+        (8, usize::MAX),
+    ] {
+        if available > width {
+            let candidate = reason_len.min(max_val).min(available - width);
+            if VarInt::from_u64(candidate as u64).unwrap().size() + candidate <= available {
+                best = best.max(candidate);
+            }
+        }
+    }
+    best
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, derive_more::Display)]
@@ -2985,6 +3006,101 @@ mod test {
         match decoded.pop().expect("non empty") {
             Frame::RemoveAddress(decoded) => assert_eq!(decoded, remove_addr),
             x => panic!("incorrect frame {x:?}"),
+        }
+    }
+
+    #[test]
+    fn close_frames_fit_and_decode_across_field_widths() {
+        let codes = [0u64, 63, 64, 16_383, 16_384, (1 << 30) - 1, 1 << 30, VarInt::MAX.0];
+        let frame_types = [
+            MaybeFrame::None,
+            MaybeFrame::Known(FrameType::Ping),
+            MaybeFrame::Known(FrameType::AckFrequency),
+            MaybeFrame::Unknown(16_384),
+            MaybeFrame::Unknown(1 << 30),
+        ];
+        let reason_lens = [0usize, 1, 63, 64, 70, 200];
+
+        for &code in &codes {
+            let code_vi = VarInt::from_u64(code).unwrap();
+            for &reason_len in &reason_lens {
+                let reason = Bytes::from(vec![b'x'; reason_len]);
+                let app = ApplicationClose {
+                    error_code: code_vi,
+                    reason: reason.clone(),
+                };
+                let app_min = FrameType::ApplicationClose.size() + code_vi.size() + 1;
+                let app_full = FrameType::ApplicationClose.size()
+                    + code_vi.size()
+                    + VarInt::from_u64(reason_len as u64).unwrap().size()
+                    + reason_len;
+                let mut limits = vec![ApplicationClose::SIZE_BOUND, app_min, app_full];
+                for offset in [0usize, 1, 2, 64, 65, 66] {
+                    limits.push(app_min + offset);
+                }
+                for max_len in limits {
+                    let mut buf = Vec::with_capacity(max_len);
+                    app.encode(&mut buf, max_len);
+                    assert!(
+                        buf.len() <= max_len,
+                        "ApplicationClose exceeded max_len={max_len} (wrote {}) for code={code}, reason_len={reason_len}",
+                        buf.len()
+                    );
+                    let mut decoded = frames(buf);
+                    assert_eq!(decoded.len(), 1);
+                    match decoded.pop().unwrap() {
+                        Frame::Close(Close::Application(got)) => {
+                            assert_eq!(got.error_code, code_vi);
+                            assert_eq!(got.reason, reason.slice(..got.reason.len()));
+                            if max_len >= app_full {
+                                assert_eq!(got.reason.len(), reason_len);
+                            }
+                        }
+                        other => panic!("unexpected frame {other:?}"),
+                    }
+                }
+
+                for &frame_type in &frame_types {
+                    let conn = ConnectionClose {
+                        error_code: TransportErrorCode::from(code_vi),
+                        frame_type,
+                        reason: reason.clone(),
+                    };
+                    let conn_min =
+                        FrameType::ConnectionClose.size() + code_vi.size() + frame_type.size() + 1;
+                    let conn_full = FrameType::ConnectionClose.size()
+                        + code_vi.size()
+                        + frame_type.size()
+                        + VarInt::from_u64(reason_len as u64).unwrap().size()
+                        + reason_len;
+                    let mut limits = vec![ConnectionClose::SIZE_BOUND, conn_min, conn_full];
+                    for offset in [0usize, 1, 2, 64, 65, 66] {
+                        limits.push(conn_min + offset);
+                    }
+                    for max_len in limits {
+                        let mut buf = Vec::with_capacity(max_len);
+                        conn.encode(&mut buf, max_len);
+                        assert!(
+                            buf.len() <= max_len,
+                            "ConnectionClose exceeded max_len={max_len} (wrote {}) for code={code}, frame_type={frame_type:?}, reason_len={reason_len}",
+                            buf.len()
+                        );
+                        let mut decoded = frames(buf);
+                        assert_eq!(decoded.len(), 1);
+                        match decoded.pop().unwrap() {
+                            Frame::Close(Close::Connection(got)) => {
+                                assert_eq!(got.error_code, TransportErrorCode::from(code_vi));
+                                assert_eq!(got.frame_type, frame_type);
+                                assert_eq!(got.reason, reason.slice(..got.reason.len()));
+                                if max_len >= conn_full {
+                                    assert_eq!(got.reason.len(), reason_len);
+                                }
+                            }
+                            other => panic!("unexpected frame {other:?}"),
+                        }
+                    }
+                }
+            }
         }
     }
 }
