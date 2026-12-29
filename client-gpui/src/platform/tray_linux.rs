@@ -41,6 +41,7 @@ const ID_DISCONNECT_DESKTOP: i32 = 3;
 const ID_SEPARATOR: i32 = 4;
 const ID_QUIT: i32 = 5;
 const ID_DISCONNECT_ALL: i32 = 6;
+const ID_ACCESS: i32 = 7;
 
 const STARTUP_WAIT: Duration = Duration::from_secs(2);
 const DBUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,6 +55,7 @@ pub enum TrayEvent {
     /// second instance asked this one to show its window. Carries an optional
     /// xdg-activation token supplied by the desktop or launcher.
     Open(Option<String>),
+    Access(Option<String>),
     Disconnect(DisconnectTarget),
     Quit,
     /// Whether a StatusNotifierWatcher with an active tray host is reachable.
@@ -76,6 +78,7 @@ pub struct IconLook {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuLabels {
     pub open: String,
+    pub access: String,
     pub disconnect_now: String,
     pub disconnect_visitors: String,
     pub quit: String,
@@ -92,6 +95,7 @@ impl MenuLabels {
         use deskpane_i18n as tr;
         Self {
             open: tr::open_app().into(),
+            access: tr::remote_access().into(),
             disconnect_now: tr::disconnect_now().into(),
             disconnect_visitors: tr::disconnect_visitors().into(),
             quit: tr::quit_app().into(),
@@ -147,6 +151,14 @@ impl SharedState {
             item_id,
             activation_token: None,
         }
+    }
+
+    fn update(&mut self, next: TrayState) -> bool {
+        let changed = self.tray.look != next.look;
+        if changed { self.icon_pixmap = icon_pixmaps(next.look); }
+        self.revision = self.revision.wrapping_add(1).max(1);
+        self.tray = next;
+        changed
     }
 
     fn take_activation_token(&mut self) -> Option<String> {
@@ -477,6 +489,14 @@ fn menu_entries(state: &TrayState) -> Vec<MenuEntry> {
             ]),
         },
         MenuEntry {
+            id: ID_ACCESS,
+            properties: HashMap::from([
+                ("label".into(), str_prop(escape_mnemonic(&state.labels.access))),
+                ("enabled".into(), bool_prop(true)),
+                ("visible".into(), bool_prop(true)),
+            ]),
+        },
+        MenuEntry {
             id: ID_SEPARATOR,
             properties: HashMap::from([
                 ("type".into(), str_prop("separator")),
@@ -530,6 +550,7 @@ fn encode_menu_node(
 /// disconnect target kind, matching the Windows tray menu guard.
 fn resolve_menu_click(id: i32, shared: &mut SharedState) -> Option<TrayEvent> {
     match id {
+        ID_ACCESS => Some(TrayEvent::Access(shared.take_activation_token())),
         ID_OPEN => Some(TrayEvent::Open(shared.take_activation_token())),
         ID_DISCONNECT_DESKTOP => match &shared.tray.disconnect {
             Some(DisconnectTarget::Desktop(visit)) => Some(TrayEvent::Disconnect(
@@ -877,17 +898,17 @@ async fn run_worker(
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Update(next)) => {
-                    let (revision, status_name) = {
+                    let (revision, status_name, changed) = {
                         let mut guard = shared.lock().unwrap();
-                        guard.icon_pixmap = icon_pixmaps(next.look);
-                        guard.revision = guard.revision.wrapping_add(1).max(1);
-                        guard.tray = next;
-                        (guard.revision, guard.status_name())
+                        let changed = guard.update(next);
+                        (guard.revision, guard.status_name(), changed)
                     };
                     if let Ok(item_ref) = conn.object_server().interface::<_, StatusNotifierItem>(ITEM_PATH).await {
                         let emitter = item_ref.signal_emitter();
-                        let _ = StatusNotifierItem::new_icon(emitter).await;
-                        let _ = StatusNotifierItem::new_status(emitter, status_name).await;
+                        if changed {
+                            let _ = StatusNotifierItem::new_icon(emitter).await;
+                            let _ = StatusNotifierItem::new_status(emitter, status_name).await;
+                        }
                         let _ = StatusNotifierItem::new_tool_tip(emitter).await;
                     }
                     if let Ok(menu_ref) = conn.object_server().interface::<_, DBusMenu>(MENU_PATH).await {
@@ -1068,6 +1089,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_countdown_update_preserves_the_icon() {
+        let mut state = SharedState::new("test".into(), TrayState::default());
+        let first = state.icon_pixmap.as_ptr();
+        let mut next = state.tray.clone();
+        next.labels.access = "1:00".to_owned();
+        assert!(!state.update(next.clone()));
+        assert_eq!(state.icon_pixmap.as_ptr(), first);
+        next.look.active = !next.look.active;
+        assert!(state.update(next));
+    }
+
+    #[test]
     fn pixmap_encodes_argb32_and_distinguishes_icon_states() {
         let pixel_at = |look: IconLook, x: usize, y: usize| -> [u8; 4] {
             let (w, h, bytes) = render_icon(32, look);
@@ -1118,7 +1151,7 @@ mod tests {
         };
 
         let entries = menu_entries(&state);
-        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.len(), 6);
         let status_label: String = entries[0]
             .properties
             .get("label")

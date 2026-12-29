@@ -55,6 +55,8 @@ pub struct MainWindowView {
     controller: Entity<AppController>,
     local_host: Entity<LocalHostPanel>,
     nav: SidebarNav,
+    #[cfg(target_os = "linux")]
+    access_title: bool,
     language_save: app_settings::LanguageSave,
     popover: OpenPopover,
     search_input: Entity<InputState>,
@@ -372,7 +374,13 @@ impl MainWindowView {
         let host_sub = cx.subscribe_in(
             &local_host,
             window,
-            |this, _, LocalHostEvent::Controlled(name), window, cx| {
+            |this, _, event, window, cx| {
+                let LocalHostEvent::Controlled(name) = event else {
+                    this.navigate(SidebarNav::LocalHost, cx);
+                    this.popover = OpenPopover::None;
+                    cx.notify();
+                    return;
+                };
                 let outgoing = this.controller.update(cx, |ctrl, cx| {
                     ctrl.push_session_toast(NoticeLevel::Warning, tr::control_started(name));
                     cx.notify();
@@ -406,6 +414,8 @@ impl MainWindowView {
             controller,
             local_host,
             nav: SidebarNav::DeviceDetail,
+            #[cfg(target_os = "linux")]
+            access_title: false,
             language_save: app_settings::LanguageSave::Idle,
             popover: OpenPopover::None,
             search_input,
@@ -422,8 +432,15 @@ impl MainWindowView {
         }
     }
 
+    fn navigate(&mut self, next: SidebarNav, cx: &mut Context<Self>) {
+        if self.nav == SidebarNav::LocalHost && next != SidebarNav::LocalHost {
+            self.local_host.update(cx, |panel, _| panel.leave_access());
+        }
+        self.nav = next;
+    }
+
     pub fn show_settings(&mut self, cx: &mut Context<Self>) {
-        self.nav = SidebarNav::AppSettings;
+        self.navigate(SidebarNav::AppSettings, cx);
         self.popover = OpenPopover::None;
         cx.notify();
     }
@@ -449,7 +466,7 @@ impl MainWindowView {
                 }
             }
             DeviceAction::Settings => {
-                self.nav = SidebarNav::DeviceSettings;
+                self.navigate(SidebarNav::DeviceSettings, cx);
                 self.popover = OpenPopover::None;
                 cx.notify();
             }
@@ -667,7 +684,7 @@ impl MainWindowView {
                         })
                         .hover(|h| h.bg(rgb(tokens::LIST_ACTIVE)))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.nav = SidebarNav::LocalHost;
+                            this.navigate(SidebarNav::LocalHost, cx);
                             this.popover = OpenPopover::None;
                             cx.notify();
                         }))
@@ -1316,7 +1333,7 @@ impl MainWindowView {
                             .small()
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.nav = SidebarNav::DeviceSettings;
+                                this.navigate(SidebarNav::DeviceSettings, cx);
                                 cx.notify();
                             })),
                     )
@@ -1810,7 +1827,7 @@ impl MainWindowView {
                             .small()
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.nav = SidebarNav::DeviceDetail;
+                                this.navigate(SidebarNav::DeviceDetail, cx);
                                 cx.notify();
                             })),
                     ),
@@ -1909,7 +1926,7 @@ impl MainWindowView {
                                             .outline()
                                             .label(tr::capture_details())
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.nav = SidebarNav::CaptureCard;
+                                                this.navigate(SidebarNav::CaptureCard, cx);
                                                 cx.notify();
                                             })),
                                     ),
@@ -2223,7 +2240,7 @@ impl MainWindowView {
     }
 
     fn select_device(&mut self, host_id: String, cx: &mut Context<Self>) {
-        self.nav = SidebarNav::DeviceDetail;
+        self.navigate(SidebarNav::DeviceDetail, cx);
         self.popover = OpenPopover::None;
         self.controller.update(cx, |ctrl, cx| {
             ctrl.select_host(host_id);
@@ -2277,6 +2294,12 @@ impl MainWindowView {
 
 impl Render for MainWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "linux")]
+        if self.access_title != (self.nav == SidebarNav::LocalHost) {
+            self.access_title = !self.access_title;
+            let title = if self.access_title { format!("DeskPane · {}", tr::remote_access()) } else { "DeskPane".into() };
+            window.set_window_title(&title);
+        }
         // Keep the selected device and any dialogs intact behind incoming control.
         if self.local_host.read(cx).covers_client() {
             return div().size_full().child(self.local_host.clone());

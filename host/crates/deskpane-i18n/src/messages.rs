@@ -2386,40 +2386,40 @@ message!(session_title,
     "在瀏覽器中開啟");
 message!(session_detail,
     "Copy a session key and paste it into the DeskPane web page. It lets one browser view and control this desktop once, without pairing, files or terminal.",
-    "复制临时连接码并粘贴到 DeskPane 网页。它只让一个浏览器查看和控制本机桌面一次，不会配对，也不含文件和终端。",
-    "複製臨時連線碼並貼到 DeskPane 網頁。它只讓一個瀏覽器檢視和控制本機桌面一次，不會配對，也不含檔案和終端機。");
+    "复制旧版临时密钥并粘贴到 DeskPane 网页。它只让一个浏览器查看和控制本机桌面一次，不会配对，也不含文件和终端。",
+    "複製舊版臨時金鑰並貼到 DeskPane 網頁。它只讓一個瀏覽器檢視和控制本機桌面一次，不會配對，也不含檔案和終端機。");
 message!(session_secret,
     "Whoever has the key gets in first. Give it only to someone you trust.",
     "谁先拿到谁就能连接，请只交给你信任的人。",
     "誰先拿到誰就能連線，請只交給你信任的人。");
 message!(session_create,
     "Create and copy session key",
-    "生成并复制临时连接码",
-    "產生並複製臨時連線碼");
+    "生成并复制旧版临时密钥",
+    "產生並複製舊版臨時金鑰");
 message!(session_audio_scope,
     "A key with sound lets this browser hear all apps playing through the default output during this session. It does not share the microphone.",
-    "带声音的连接码允许浏览器在本次会话中听到通过默认输出播放的所有应用混音。不会共享麦克风。",
-    "含聲音的連線碼允許瀏覽器在本次工作階段聽到透過預設輸出播放的所有應用程式混音。不會分享麥克風。");
+    "带声音的密钥允许浏览器在本次会话中听到通过默认输出播放的所有应用混音。不会共享麦克风。",
+    "含聲音的金鑰允許瀏覽器在本次工作階段聽到透過預設輸出播放的所有應用程式混音。不會分享麥克風。");
 message!(session_create_audio,
     "Create and copy key with sound",
-    "生成并复制带声音的临时连接码",
-    "產生並複製含聲音的臨時連線碼");
+    "生成并复制带声音的旧版临时密钥",
+    "產生並複製含聲音的舊版臨時金鑰");
 message!(session_create_again,
     "Copy a new session key",
     "重新生成并复制",
     "重新產生並複製");
 message!(session_ready(minutes: Display, seconds: Display),
     "Session key copied. It works once and expires in {minutes}:{seconds:02}.",
-    "临时连接码已复制，只能使用一次，{minutes}:{seconds:02} 后失效。",
-    "臨時連線碼已複製，只能使用一次，{minutes}:{seconds:02} 後失效。");
+    "旧版临时密钥已复制，只能使用一次，{minutes}:{seconds:02} 后失效。",
+    "舊版臨時金鑰已複製，只能使用一次，{minutes}:{seconds:02} 後失效。");
 message!(session_open(name: Display),
     "In use by {name}",
     "{name} 正在使用",
     "{name} 正在使用");
 message!(session_revoke_key,
     "Withdraw key",
-    "撤销连接码",
-    "撤銷連線碼");
+    "撤销密钥",
+    "撤銷金鑰");
 message!(session_end,
     "End all guest sessions",
     "结束所有访客会话",
@@ -4566,3 +4566,264 @@ message!(ft_drop_list_hint,
     "Drop files here to send them.",
     "将文件拖到这里即可发送。",
     "將檔案拖到這裡即可傳送。");
+
+message!(host_code,
+    "Connect to this computer",
+    "连接此电脑",
+    "連線到此電腦");
+message!(use_temporary,
+    "Temporary",
+    "临时",
+    "臨時");
+message!(use_pair,
+    "Long-term pairing",
+    "长期配对",
+    "長期配對");
+message!(use_legacy,
+    "Older apps",
+    "连接旧版客户端",
+    "連線到舊版用戶端");
+message!(use_digits,
+    "Legacy six-digit code",
+    "旧版 6 位数字码",
+    "舊版 6 位數字碼");
+message!(make_digits,
+    "Create legacy code",
+    "生成旧版码",
+    "產生舊版碼");
+message!(make_code,
+    "Create code",
+    "生成码",
+    "產生碼");
+message!(replace_offer,
+    "Creating a new code invalidates the previous one.",
+    "生成新码后，上一个码将作废。",
+    "產生新碼後，上一個碼將作廢。");
+message!(temporary_hint,
+    "One guest can use the desktop with no time limit. After 5 minutes disconnected they need a new code.",
+    "仅限一位访客使用桌面，连上后不限时长，断开超过 5 分钟需要新码。",
+    "僅限一位訪客使用桌面，連線後不限時間，中斷超過 5 分鐘需要新碼。");
+message!(pair_hint_new,
+    "One device can connect anytime until removed. Only pair a device you trust.",
+    "只能配对一台设备，配对后可随时连接，直到移除。请只配对可信设备。",
+    "只能配對一台裝置，配對後可隨時連線，直到移除。請只配對可信裝置。");
+message!(legacy_hint,
+    "Only for older DeskPane apps. Pairing lasts until removed.",
+    "仅用于尚未更新的 DeskPane 客户端，配对后可随时连接，直到移除。",
+    "僅供尚未更新的 DeskPane 用戶端使用，配對後可隨時連線，直到移除。");
+message!(visit_audio,
+    "Allow the guest to hear this computer’s sound",
+    "允许访客听到此电脑的声音",
+    "允許訪客聽到此電腦的聲音");
+message!(copy_link,
+    "Copy link",
+    "复制网址",
+    "複製網址");
+message!(copy_invite,
+    "Copy number and code",
+    "复制短号和码",
+    "複製短號和碼");
+message!(void_offer,
+    "Invalidate",
+    "作废",
+    "作廢");
+message!(offer_used(name: Display),
+    "Used by {name}",
+    "已被“{name}”使用",
+    "已由「{name}」使用");
+message!(offer_spent,
+    "Already used",
+    "已使用",
+    "已使用");
+message!(offer_expired,
+    "Expired. Create another code to continue.",
+    "已过期，请重新生成码。",
+    "已過期，請重新產生碼。");
+message!(offer_withdrawn,
+    "Code invalidated",
+    "码已作废",
+    "碼已作廢");
+message!(offer_exhausted,
+    "Too many wrong attempts. Create another code.",
+    "错误次数过多，码已作废，请重新生成。",
+    "錯誤次數過多，碼已作廢，請重新產生。");
+message!(offer_local,
+    "Too many attempts from outside. Use this code on the local network.",
+    "外网尝试过多，此码现在只能在局域网内使用。",
+    "外網嘗試過多，此碼現在只能在區域網路內使用。");
+message!(offer_guest,
+    "A guest connected. The pairing code is no longer valid.",
+    "有临时访客接入，长期配对码已作废。",
+    "有臨時訪客連入，長期配對碼已作廢。");
+message!(number_change,
+    "Change number",
+    "更换短号",
+    "更換短號");
+message!(number_confirm,
+    "Change this computer’s short number?",
+    "更换此电脑的短号？",
+    "更換此電腦的短號？");
+message!(number_effect,
+    "The old number will stop working immediately. Give new guests the new number or link. Paired devices can still connect.",
+    "旧短号将立即失效，请将新短号或网址发给访客。已配对设备仍可连接。",
+    "舊短號將立即失效，請將新短號或網址傳給訪客。已配對裝置仍可連線。");
+message!(number_working,
+    "Changing the short number…",
+    "正在更换短号…",
+    "正在更換短號…");
+message!(number_done(number: Display),
+    "The short number changed to {number}. Share the new number or link.",
+    "短号已更换为 {number}，请使用新短号或网址。",
+    "短號已更換為 {number}，請使用新短號或網址。");
+message!(number_limited(seconds: Display),
+    "The number did not change. Try again in {seconds} seconds.",
+    "更换过于频繁，短号未变，请在 {seconds} 秒后重试。",
+    "更換過於頻繁，短號未變，請在 {seconds} 秒後重試。");
+message!(number_failed,
+    "The number did not change. Check your network and try again.",
+    "短号未变，请检查网络后重试。",
+    "短號未變，請檢查網路後重試。");
+message!(number_unsure,
+    "The change could not be confirmed. Check the current number before sharing.",
+    "无法确认更换结果，请先核对当前短号再分享。",
+    "無法確認更換結果，請先核對目前短號再分享。");
+message!(number_wait,
+    "Cannot reach the short number service yet. We’ll keep trying. On the same network, use the app with the code.",
+    "暂时无法连接短号查询服务，正在自动重试。同一局域网内可用客户端和码连接。",
+    "暫時無法連線到短號查詢服務，正在自動重試。同一區域網路內可用用戶端和碼連線。");
+message!(number_stale,
+    "The number and link may not work yet. Use the app on the same network or try again later.",
+    "短号和网址可能暂时无法连接。可在同一局域网内使用客户端，或稍后重试。",
+    "短號和網址可能暫時無法連線。可在同一區域網路內使用用戶端，或稍後重試。");
+message!(number_off,
+    "Relay is off. Numbers and links are unavailable. Use the app and code on the same network.",
+    "中继已关闭，短号和网址不可用。可在同一局域网内用客户端和码连接。",
+    "中繼已關閉，短號和網址無法使用。可在同一區域網路內用用戶端和碼連線。");
+message!(number_offline,
+    "No network connection. Connect both devices to the same network to use the code in the app.",
+    "未连接网络。两台设备连入同一局域网后，可用客户端和码连接。",
+    "未連接網路。兩台裝置連入同一區域網路後，可用用戶端和碼連線。");
+message!(number_local,
+    "Short numbers and temporary visits are unavailable. For long-term pairing, use the address and code in the app.",
+    "短号和临时访问暂不可用。长期配对时，请在客户端输入地址和码。",
+    "短號和臨時存取暫時無法使用。長期配對時，請在用戶端輸入位址和碼。");
+message!(host_visits,
+    "Temporary visits",
+    "临时访问",
+    "臨時存取");
+message!(end_guest,
+    "Disconnect guest",
+    "断开访客",
+    "中斷訪客連線");
+message!(guest_in_use(time: Display),
+    "Connected · {time}",
+    "使用中 · {time}",
+    "使用中 · {time}");
+message!(guest_gap(time: Display),
+    "Disconnected · can reconnect for {time}",
+    "已断开，{time} 内可重连",
+    "已中斷，{time} 內可重新連線");
+message!(guest_idle,
+    "Disconnected",
+    "已断开",
+    "已中斷");
+message!(app_kind,
+    "App",
+    "应用",
+    "應用程式");
+message!(browser_kind,
+    "Browser",
+    "浏览器",
+    "瀏覽器");
+message!(remove_device(name: Display),
+    "Remove “{name}”?",
+    "移除“{name}”？",
+    "移除「{name}」？");
+message!(remove_effect,
+    "Current connections end immediately. A new code will be needed to reconnect.",
+    "正在进行的连接会立即断开，之后需要新的码。",
+    "進行中的連線會立即中斷，之後需要新的碼。");
+message!(remove_access,
+    "Remove",
+    "移除",
+    "移除");
+
+message!(offer_saving,
+    "Invalidating the code. Waiting for the change to be saved…",
+    "正在作废码，等待保存更改…",
+    "正在作廢碼，等待儲存變更…");
+
+message!(offer_retry,
+    "The removal could not be saved. Check disk space and retry before restarting the Host.",
+    "移除未能保存。请检查磁盘空间，在重启主机程序前重试。",
+    "移除未能儲存。請檢查磁碟空間，在重新啟動主機程式前重試。");
+
+message!(retry_offer,
+    "Retry removal",
+    "重试移除",
+    "重試移除");
+
+message!(number_idle,
+    "No short number yet. Create a code to request one.",
+    "尚未取得短号，生成码后会自动获取。",
+    "尚未取得短號，產生碼後會自動取得。");
+
+message!(number_fetching,
+    "Getting a short number… You can use the app on the same network.",
+    "正在获取短号… 同一局域网内可用客户端连接。",
+    "正在取得短號… 同一區域網路內可用用戶端連線。");
+
+message!(custom_relay_hint,
+    "Use the app with the short number and code. The public website cannot reach this relay.",
+    "请在客户端输入短号和码。官方网页无法连接此自建中继。",
+    "請在用戶端輸入短號和碼。官方網頁無法連線至此自建中繼。");
+
+message!(number_daily(seconds: Display),
+    "Daily number change limit reached. Try again in {seconds} seconds.",
+    "今天更换短号的次数已达上限，请在 {seconds} 秒后重试。",
+    "今天更換短號的次數已達上限，請在 {seconds} 秒後重試。");
+
+message!(menu_changed,
+    "The Host status changed. Reopen the menu and try again.",
+    "主机状态已变化，请重新打开菜单再试。",
+    "主機狀態已變更，請重新開啟選單再試。");
+
+message!(next_offer,
+    "Next code",
+    "下一个码",
+    "下一個碼");
+
+message!(offer_sound,
+    "Sound allowed",
+    "允许声音",
+    "允許聲音");
+
+message!(offer_silent,
+    "No sound",
+    "不允许声音",
+    "不允許聲音");
+
+message!(next_audio,
+    "Sound changes apply only to the next code.",
+    "声音设置只对下一个码生效。",
+    "聲音設定只對下一個碼生效。");
+
+message!(offer_pending,
+    "A code is being invalidated. Try again after it has been saved.",
+    "正在作废码，请等保存完成后再试。",
+    "正在作廢碼，請等儲存完成後再試。");
+
+message!(tray_exit_pending,
+    "The Host has not confirmed the operation. Quit anyway? The change might not take effect.",
+    "主机尚未确认操作。仍要退出吗？更改可能不会生效。",
+    "主機尚未確認操作。仍要結束嗎？變更可能不會生效。");
+
+message!(number_network,
+    "Waiting for the network. The short number will appear automatically once connected.",
+    "正在等待网络。连接后会自动取得短号。",
+    "正在等待網路。連線後會自動取得短號。");
+
+message!(tray_exit_unknown,
+    "DeskPane couldn't check whether anyone is still connected. Connections may stay open. Quit the tray anyway?",
+    "无法确认是否还有人在连接。退出后连接可能仍会保持。仍要退出托盘吗？",
+    "無法確認是否還有人連線。結束後連線可能仍會保持。仍要結束系統匣嗎？");

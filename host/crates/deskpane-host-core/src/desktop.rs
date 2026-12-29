@@ -150,6 +150,7 @@ impl Host {
             .as_ref()
             .is_some_and(|c| !c.used && c.record.purpose == Purpose::LongTerm)
         {
+            self.receipt = Receipt::GuestJoined;
             self.current = None;
         }
         let id = self.id();

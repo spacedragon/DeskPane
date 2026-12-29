@@ -156,6 +156,17 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
         HostOwner::Application(true) => Route::Direct,
         HostOwner::Service(true) if request.channel() != Channel::Admin => Route::Direct,
         HostOwner::Service(true) => match request {
+            Request::ReplaceCode { purpose, expected, audio: false } =>
+                Route::Elevate(deskpane_host::role::Role::ReplaceCode(*purpose, *expected).argument()),
+            Request::CreateCode { purpose, audio: false } => {
+                use deskpane_host::{local::Use, role::Role};
+                Route::Elevate(match purpose {
+                    Use::Temporary => Role::TemporaryCode,
+                    Use::Pair => Role::PairCode,
+                    Use::Legacy => return Route::Refuse,
+                }.argument())
+            }
+            Request::ChangeNumber {} => Route::Elevate(deskpane_host::role::Role::ChangeNumber.argument()),
             Request::Generate {} => Route::Elevate(deskpane_host::role::Role::Generate.argument()),
             Request::OfferSession {} => {
                 Route::Elevate(deskpane_host::role::Role::SessionKey.argument())
@@ -165,6 +176,40 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
             _ => Route::Refuse,
         },
         _ => Route::Refuse,
+    }
+}
+
+/// Choices apply only to the next offer. A terminal receipt must not
+/// carry a privileged selection over to a later visit to this page.
+#[derive(Default)]
+pub struct OfferControls {
+    pub purpose: deskpane_host::local::Use,
+    pub audio: bool,
+    last: Option<(u64, bool)>,
+    revision: u64,
+}
+
+impl OfferControls {
+    pub fn reset(&mut self) {
+        self.purpose = deskpane_host::local::Use::Temporary;
+        self.audio = false;
+    }
+
+    pub fn revision(&self) -> u64 { self.revision }
+
+    pub fn invalidate(&mut self) -> u64 {
+        self.revision = self.revision.wrapping_add(1);
+        self.revision
+    }
+
+    pub fn observe(&mut self, revision: u64, snapshot: Option<&Snapshot>) -> bool {
+        if self.revision != revision { return false; }
+        let current = snapshot.and_then(|s| s.access.as_ref().map(|a| (a.generation, s.seconds > 0)));
+        if current != self.last && current.is_none_or(|(_, active)| !active) {
+            self.reset();
+        }
+        self.last = current;
+        true
     }
 }
 
@@ -295,9 +340,23 @@ mod tests {
             Request::Approve { id: id.clone() },
             Request::Resume {},
             Request::Generate {},
+            Request::ReplaceCode {
+                purpose: deskpane_host::local::Use::Legacy,
+                audio: false,
+                expected: deskpane_host::local::OfferId {
+                    purpose: deskpane_host::local::Use::Temporary,
+                    generation: 1,
+                },
+            },
+            Request::CreateCode { purpose: deskpane_host::local::Use::Pair, audio: false },
+            Request::CreateCode { purpose: deskpane_host::local::Use::Temporary, audio: false },
+            Request::ChangeNumber {},
             Request::OfferSession {},
         ];
         let reductions = [
+            Request::AccessStatus {},
+            Request::VoidCode { expected: deskpane_host::local::OfferId { purpose: deskpane_host::local::Use::Temporary, generation: 1 } },
+            Request::EndVisit { id: id.clone() },
             Request::CancelCode {},
             Request::WithdrawKey {},
             Request::EndSession {},

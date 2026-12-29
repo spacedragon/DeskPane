@@ -29,7 +29,7 @@ pub struct Time {
     pub unix_ms: u64,
 }
 impl Time {
-    fn elapsed(self, start: Self) -> u64 {
+    pub fn elapsed(self, start: Self) -> u64 {
         self.mono_ms
             .saturating_sub(start.mono_ms)
             .max(self.unix_ms.saturating_sub(start.unix_ms))
@@ -235,8 +235,22 @@ pub enum Outcome {
     },
 }
 
+/// Public state of the last offer. Keep no code or token in the receipt.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Receipt {
+    #[default]
+    Empty,
+    Open,
+    Used(Key),
+    Expired,
+    Withdrawn,
+    GuestJoined,
+    Exhausted,
+}
+
 #[derive(Default)]
 pub struct Host {
+    receipt: Receipt,
     serial: u64,
     epoch: u64,
     disabled: bool,
@@ -344,15 +358,21 @@ impl Host {
             .is_some_and(|c| now.elapsed(c.record.born) >= LIFE)
         {
             self.current = None;
+            if self.receipt == Receipt::Open {
+                self.receipt = Receipt::Expired;
+            }
         }
     }
     // Reservations count immediately. The last valid KE3 may still refund
     // its charge, but an abandoned exchange cannot keep a spent code alive.
     fn expire_charges(&mut self) {
-        self.current.take_if(|c| {
+        let spent = self.current.take_if(|c| {
             c.outstanding.retain(|slot| slot.strong_count() > 0);
             c.total == 10 && c.outstanding.is_empty()
         });
+        if spent.is_some() && self.receipt == Receipt::Open {
+            self.receipt = Receipt::Exhausted;
+        }
     }
     pub fn create(
         &mut self,
@@ -372,6 +392,7 @@ impl Host {
             purpose,
             audio,
         });
+        self.receipt = Receipt::Open;
         let c = self.current.insert(Current {
             outstanding: Vec::new(),
             record,
@@ -385,6 +406,15 @@ impl Host {
     /// its own result and cannot restore this code on failure.
     pub fn replace_unused(&mut self) {
         self.current = None;
+    }
+    /// Read through the admission clock. The caller chooses whether the
+    /// authenticated local channel is allowed to receive the code.
+    pub fn offer(&self, now: Time) -> (Receipt, Option<(&Code, u64, bool)>) {
+        let offer = self.current.as_ref().filter(|c| !c.used).map(|c| {
+            let left = LIFE.saturating_sub(now.elapsed(c.record.born));
+            (&c.record.code, left.div_ceil(1000), c.outside >= 5)
+        });
+        (self.receipt, offer)
     }
     pub fn pending_code(&self) -> Option<Id> {
         self.pending.as_ref().map(|p| p.claim.record.id)
@@ -716,6 +746,7 @@ impl Host {
     fn grant(&mut self, now: Time, a: Claim, token: Token) -> Outcome {
         if let Some(c) = self.current.as_mut().filter(|c| c.record.id == a.record.id) {
             c.used = true;
+            self.receipt = Receipt::Used(a.device);
         }
         let purpose = a.record.purpose;
         self.kept.insert(
@@ -768,6 +799,10 @@ impl Host {
         }
         Ok(self.grant(now, p.claim, token))
     }
+    pub fn revoking(&self, id: Id) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.claim.record.id == id && p.withdrawn)
+            || self.disk_checks.iter().any(|c| c.code == id && c.withdrawn)
+    }
     pub fn revoke(&mut self, id: Id) -> (Revocation, Option<Id>) {
         self.reap_writer();
         if let Some(check) = self.disk_checks.iter_mut().find(|c| c.code == id) {
@@ -780,6 +815,7 @@ impl Host {
             status = Revocation::Pending;
         }
         if self.current.as_ref().is_some_and(|c| c.record.id == id) {
+            self.receipt = Receipt::Withdrawn;
             self.current = None;
         }
         if let Some(key) = self

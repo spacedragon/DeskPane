@@ -92,6 +92,10 @@ fn port_unavailable(kind: std::io::ErrorKind) -> bool {
     matches!(kind, std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)
 }
 
+fn bind_failure(port: u16, first: impl std::fmt::Display, fallback: impl std::fmt::Display) -> String {
+    format!("UDP port {port} failed ({first}), automatic port failed ({fallback})")
+}
+
 async fn bind_endpoint(
     secret: SecretKey,
     mode: RelayMode,
@@ -147,6 +151,7 @@ pub struct IrohServer {
     maintenance: tokio::task::JoinHandle<()>,
     runtime: Arc<HostRuntime>,
     directory: Option<crate::directory::Directory>,
+    pub(crate) relay_off: bool,
     configured_port: Option<u16>,
 }
 
@@ -192,7 +197,8 @@ impl IrohServer {
         let secret =
             load_secret(&runtime.store.dir().join("host_iroh.key")).map_err(|e| e.to_string())?;
         let mode = relay_mode(config.relay_url.as_deref())?;
-        let use_relay = !matches!(mode, RelayMode::Disabled) && !deskpane_iroh::loopback_only();
+        let relay_off = matches!(mode, RelayMode::Disabled);
+        let use_relay = !relay_off && !deskpane_iroh::loopback_only();
         #[cfg(test)]
         let use_relay = use_relay || (!matches!(mode, RelayMode::Disabled)
             && deskpane_iroh::loopback_only() && config.directory_url.starts_with("http://127.0.0.1:"));
@@ -217,7 +223,7 @@ impl IrohServer {
             Err(err) if target_port != 0 && port_unavailable(err.kind()) => {
                 let ep = bind_endpoint(secret.clone(), mode, &name, 0, approvals)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|fallback| bind_failure(target_port, &err, fallback))?;
                 (ep, Some(err))
             }
             Err(err) => return Err(err.to_string()),
@@ -238,6 +244,7 @@ impl IrohServer {
                 "fixed QUIC UDP port {target_port} unavailable, using {ports}"
             );
         }
+        runtime.codes().custom_relay = config.relay_url.is_some() && !relay_off;
         runtime.codes().endpoint =
             crate::pairing::CodeEndpoint::from_sockets(endpoint.id(), &bound_sockets);
         tracing::info!(
@@ -315,6 +322,7 @@ impl IrohServer {
             maintenance,
             runtime: owner,
             directory,
+            relay_off,
             configured_port: config.bind_port,
         })
     }
@@ -359,6 +367,10 @@ impl IrohServer {
         key.to_text()
     }
 
+    pub(crate) fn directory(&self) -> Option<&crate::directory::Directory> {
+        self.directory.as_ref()
+    }
+
     pub(crate) fn change_number(&self) -> crate::directory::ChangeReply {
         match &self.directory {
             Some(directory) => directory.change(),
@@ -382,6 +394,13 @@ impl Drop for IrohServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_fallback_keeps_the_requested_port_and_both_causes() {
+        let message = bind_failure(12345, "already in use", "unavailable");
+        assert!(message.contains("12345") && message.contains("already in use"));
+        assert!(message.contains("unavailable"));
+    }
 
     #[test]
     fn no_relay_overrides_missing_and_replaced_configuration() {

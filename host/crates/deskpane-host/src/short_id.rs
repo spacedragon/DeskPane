@@ -542,7 +542,7 @@ pub async fn acquire(
                 {
                     return Err(Refusal::Busy);
                 }
-                codes.active = None;
+                if codes.active.take().is_some() { codes.legacy_status = Some(crate::local::OfferStatus::GuestJoined); }
                 if codes.long_term {
                     codes.host.replace_unused();
                 }
@@ -582,8 +582,8 @@ pub async fn acquire(
                 Some(Open::Live(id)) => {
                     waiting.1 = None;
                     codes.reservation = None;
-                    if visitor {
-                        codes.active = None
+                    if visitor && codes.active.take().is_some() {
+                        codes.legacy_status = Some(crate::local::OfferStatus::GuestJoined);
                     }
                     *active = Some(hello.client_id.clone());
                     codes.revoked_desktop = None;
@@ -650,33 +650,67 @@ impl HostRuntime {
         purpose: Purpose,
         audio: bool,
     ) -> Result<Zeroizing<String>, &'static str> {
+        self.create_offer(purpose, audio, None).await.map_err(deskpane_i18n::peer_message)
+    }
+
+    pub(crate) async fn create_offer(
+        &self, purpose: Purpose, audio: bool, expected: Option<crate::local::OfferId>,
+    ) -> Result<Zeroizing<String>, &'static str> {
         let state = self.state.lock().await;
         if !state.control_enabled || self.service_gate.as_ref().is_some_and(|g| !*g.borrow()) {
             return Err("Remote access is off.");
         }
         let mut codes = self.codes();
+        codes.check_replacement(expected)?;
         if purpose == Purpose::Temporary {
-            codes.endpoint.ok_or("The QUIC endpoint is unavailable.")?;
+            codes.endpoint.ok_or_else(deskpane_i18n::number_local)?;
         }
         if purpose == Purpose::LongTerm {
             if let Some(reason) = codes.pairing_blocker() {
-                return Err(deskpane_i18n::peer_message(reason));
+                return Err(reason);
             }
         }
         let (id, code) = codes.host.create(now(), purpose, audio).map_err(|_| "Remote access is off.")?;
         let display = code.grouped();
         codes.active = None;
+        codes.legacy_status = None;
         codes.current = Some(id);
+        codes.offer_generation = rand::random();
+        codes.offer_audio = audio;
         codes.long_term = purpose == Purpose::LongTerm;
         codes.created = true;
         Ok(display)
     }
     pub async fn revoke_code(&self) -> deskpane_host_core::Revocation {
+        self.revoke_offer(None).await
+    }
+
+    pub(crate) async fn revoke_offer(&self, expected: Option<crate::local::OfferId>) -> deskpane_host_core::Revocation {
+        use deskpane_host_core::Revocation;
+        let retry = {
+            let codes = self.codes();
+            codes.current.filter(|id| codes.removal_failed == Some(*id))
+                .filter(|_| expected.is_none_or(|g| g == codes.offer_id()))
+                .and_then(|id| codes.removing.iter().find(|(code, _)| *code == id))
+                .map(|(_, id)| id.clone())
+        };
+        if let Some(client) = retry {
+            for withdrawal in self.unsaved_revocations(&client) {
+                if self.persist(withdrawal).await.is_err() {
+                    return Revocation::Pending;
+                }
+            }
+            return Revocation::Done;
+        }
         let mut state = self.state.lock().await;
         let mut next = state.clone();
         let result = {
             let mut codes = self.codes();
-            codes.active = None;
+            // Compare and withdraw under one lock, including legacy windows.
+            if expected.is_some_and(|g| g != codes.offer_id()) {
+                return Revocation::Done;
+            }
+            if codes.active.take().is_some() { codes.legacy_status = Some(crate::local::OfferStatus::Withdrawn); }
             let Some(id) = codes.current else {
                 return deskpane_host_core::Revocation::Done;
             };
