@@ -908,7 +908,10 @@ mod tests {
                 tokio::time::timeout(limit, answer).await.expect("the directory was not asked")
             };
             // Without the header it would be 15 seconds.
-            let paused = || directory.pause_left() > Duration::from_secs(590);
+            let paused = || {
+                let left = directory.pause_left();
+                left > Duration::from_secs(590) && left <= Duration::from_secs(600)
+            };
             if given_up {
                 dial(Duration::from_millis(1)).await;
                 let _stream = answer().await;

@@ -1945,8 +1945,7 @@ fn lose_until(back: Back) {
     let mut test = Loss::new();
     let app = test.owner();
     test.app.hellos();
-    // Returns what the visitor saw, and the dials and tries until the network
-    // came back.
+    // Returns what the visitor saw, and the dials and tries from before the loss.
     let lose = |test: &mut Loss, visitor: bool| {
         let noticed = back != Back::BeforeAnyoneNotices;
         let (dials, tries) = (test.app.dials(), test.app.tries());
@@ -1978,23 +1977,24 @@ fn lose_until(back: Back) {
             // It was only one dial, and nothing else took long.
             assert!(dial.elapsed() < Duration::from_secs(2 * DIAL - 4), "{:?}", dial.elapsed());
         }
-        let before = (test.app.dials(), test.app.tries());
-        assert_eq!(before.1 - tries, before.0 - dials, "a dial has tried two routes");
         println!("the network comes back {:?} after the loss", start.elapsed());
         test.restore();
-        (seen, before)
+        (seen, (dials, tries))
     };
     // The next dial finds the Host, or the one on its way does. A Host that is
     // reached gets one Hello, also if a visitor has the desktop.
     let found = |test: &mut Loss, (dials, tries)| {
-        let more = match back {
-            Back::BeforeAnyoneNotices | Back::DuringDial => 0..=0,
-            // The first dial may have begun just before.
-            Back::Noticed => 0..=1,
-            Back::DialFailed => 1..=1,
+        let expected = match back {
+            Back::BeforeAnyoneNotices => 0,
+            Back::Noticed | Back::DuringDial => 1,
+            Back::DialFailed => 2,
         };
-        let (dials, tries) = (test.app.dials() - dials, test.app.tries() - tries);
-        assert!(more.contains(&dials) && tries == dials, "{dials} dials, {tries} tries");
+        // A dial is counted a moment before it tries the network.
+        test.app.until("one try for each dial", |ctrl| {
+            let tried = ctrl.codes.device.tries.load(Ordering::SeqCst) - tries;
+            tried == ctrl.host_client.dials() - dials
+        });
+        assert_eq!(test.app.dials() - dials, expected, "dials since the loss");
         let hellos = if back == Back::BeforeAnyoneNotices { &[][..] } else { &[BY_ITSELF] };
         assert_eq!(test.app.hellos(), hellos);
     };
