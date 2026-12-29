@@ -337,7 +337,14 @@ jobs:
       - name: Visit and recovery tests (Firefox and WebKit)
         working-directory: client-web/tests
         run: |
-          npx playwright install --with-deps firefox webkit
+          # Keep Playwright's dependency list, but avoid upgrading libraries
+          # already on the runner and pulling in the matching compiler suite.
+          (
+            config=$(sudo mktemp /etc/apt/apt.conf.d/99browser-XXXXXXXX)
+            trap 'sudo unlink "$config"' EXIT
+            echo 'APT::Get::Upgrade "false";' | sudo tee "$config" >/dev/null
+            npx playwright install --with-deps firefox webkit
+          )
           for engine in firefox webkit; do
             WEB_BROWSER="$engine" node --test --test-timeout=90000 browser/visits.test.mjs
           done
