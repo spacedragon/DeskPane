@@ -1170,6 +1170,7 @@ test('paired browser refuses a failed readback before proof and distinguishes lo
 for (const paired of [false, true]) {
   test((paired ? 'paired browser' : 'guest') + ' keeps manual access when remote access is turned off', async (t) => {
     const { page, host } = await setup(t);
+    await acknowledge(page);
     await page.evaluate(async () => {
       const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
       const { open } = RelayTransport.prototype;
@@ -1186,7 +1187,7 @@ for (const paired of [false, true]) {
     if (paired) await pair(page, host);
     else {
       await enter(page, await host('code'));
-      await live(page);
+      await firstPicture(page);
     }
     const read = paired ? vault : records;
     const [before] = await read(page);
@@ -1205,7 +1206,7 @@ for (const paired of [false, true]) {
     ));
     assert.deepEqual(await page.evaluate(() => window.attempts), [false, true, false]);
     assert.ok(await host('active'), 'the Host accepted a manual reconnect');
-    await live(page);
+    await firstPicture(page);
   });
 }
 
