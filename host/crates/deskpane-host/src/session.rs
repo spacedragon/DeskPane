@@ -1694,21 +1694,19 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     use crate::policy::{Handoff, Nearby, PairOutcome};
     use tokio::io::AsyncReadExt;
     let full = runtime.slots_reserved(&current, &client_id);
-    let valid = || match &method {
-        Pairing::Code(_) => true,
-        Pairing::Nearby(_, check) => {
-            let idle = {
-                let codes = runtime.codes();
-                codes.live.is_none() && !codes.legacy_guest && codes.reservation.is_none()
-            };
-            idle && runtime.service_gate.as_ref().is_none_or(|g| *g.borrow()) && check()
+    let nearby_idle = || {
+        let Pairing::Nearby(_, check) = &method else { return None };
+        if !check() || runtime.service_gate.as_ref().is_some_and(|gate| !*gate.borrow()) {
+            return None;
         }
+        let codes = runtime.codes();
+        (codes.live.is_none() && !codes.legacy_guest && codes.reservation.is_none()).then_some(codes)
     };
     let retry = || runtime.retry_nearby(&client_id);
     let reason = match &method {
         Pairing::Code(code) => runtime.codes().redeem(code, full).err(),
         Pairing::Nearby(reason, _) => {
-            if !valid() {
+            if nearby_idle().is_none() {
                 if reason.is_none() {
                     retry();
                 }
@@ -1792,7 +1790,7 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             // Never hold the state lock across a disk or network wait. The
             // device is only listed once this is decided. Should it be back
             // before that, `saves.pairing` makes it wait.
-            let open = !generation.revoked() && current.control_enabled && valid();
+            let open = !generation.revoked() && current.control_enabled && nearby_idle().is_some();
             drop(current);
             // From here to the receipt nothing may await. Otherwise a request
             // cancelled in between leaves a saved pairing that nobody received,
@@ -1804,11 +1802,9 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             } else if let Err(e) = commit_here(staged) {
                 tracing::error!("failed to save paired client: {e}");
                 PairOutcome::Failed
-            } else if !valid() {
-                PairOutcome::RouteChanged
-            } else {
-                // The rename ran without the state lock. A request cancelled
-                // meanwhile must not be answered with a token.
+            } else if let Some(_idle) = nearby_idle() {
+                // Keep the desktop idle through the nonblocking write. The
+                // grant lock also excludes cancellation during that write.
                 match runtime.saves.send_if_valid(&generation, || {
                     deskpane_protocol::encode_frame(&response).is_ok_and(|bytes| {
                         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -1820,9 +1816,15 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
                     Some(true) => PairOutcome::Saved,
                     Some(false) => PairOutcome::Undelivered,
                 }
+            } else {
+                PairOutcome::RouteChanged
             };
             let _ = receipt.send(outcome);
-            saved.await
+            // Publication or rollback continues even if the peer has left.
+            tokio::select! {
+                _ = stream.read_u8() => return,
+                result = saved => result,
+            }
         }
         result = &mut saved => result,
     };
@@ -4663,6 +4665,52 @@ async fn a_failed_nearby_response_keeps_the_slot_until_its_removal_is_saved() {
     assert!(rt.unsaved.lock().unwrap().is_empty());
     assert!(!rt.slots_reserved(&disk, "next"));
     assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
+}
+
+#[tokio::test]
+async fn nearby_rechecks_desktop_after_the_last_route_check() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    let runtime = rt.clone();
+    let checks = AtomicUsize::new(0);
+    let check = move || {
+        // A desktop starts during the route check just after the rename.
+        if checks.fetch_add(1, Ordering::Relaxed) + 1 == 5 {
+            runtime.codes().legacy_guest = true;
+        }
+        true
+    };
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(check))).await;
+    let msg = read_message(&mut peer).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert!(!response.approved && response.auth_token.is_none());
+    assert_eq!(response.reason.as_deref(), Some(deskpane_iroh::approval::ROUTE_CHANGED));
+    assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
+}
+
+#[tokio::test]
+async fn nearby_client_can_leave_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    let (tx, answered) = tokio::sync::oneshot::channel();
+    *rt.saves.answered.lock().unwrap() = Some(tx);
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    let runtime = rt.clone();
+    let pair = tokio::spawn(async move {
+        complete_pairing(&mut out, &runtime, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    });
+    let publish = answered.await.unwrap();
+    let msg = read_message(&mut peer).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert!(response.approved);
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(2), pair).await.expect("still waiting for publication").unwrap();
+    publish.send(()).unwrap();
+    rt.saves_idle().await;
+    let current = rt.state.lock().await;
+    assert_eq!(current.paired_clients[0].auth_token, response.auth_token.unwrap());
 }
 
 #[tokio::test]
