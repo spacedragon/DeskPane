@@ -88,7 +88,7 @@ export class Directory {
     const limited = response?.status === 429 && body?.error === 'limited';
     const code = limited ? 'limited' : 'unavailable';
     this.#blocked = { code, until: Date.now() + Math.min(MAX_WAIT, wait ?? this.#delay) * 1000 };
-    this.#delay = limited || !response ? 15 : Math.min(MAX_WAIT, this.#delay * 2);
+    this.#delay = limited ? 15 : Math.min(MAX_WAIT, this.#delay * 2);
     throw failure(code);
   }
 }

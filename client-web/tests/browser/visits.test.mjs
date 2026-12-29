@@ -789,6 +789,57 @@ test('a hidden tab resumes after skipping a busy retry and gets a new gap after 
   assert.equal((await records(page)).length, 1);
 });
 
+test('blocked history updates stop startup with localized guidance before loading the client', async (t) => {
+  const { page, site, lookups } = await setup(t, { start: false });
+  let wasm = false;
+  page.on('request', (req) => { if (req.url().endsWith('.wasm')) wasm = true; });
+  await page.addInitScript(() => {
+    history.replaceState = () => { throw new DOMException('Blocked', 'SecurityError'); };
+  });
+  await page.goto(site.url + '#invalid');
+  await page.locator('#notice-text').filter({ hasText: /Open the link again/ }).waitFor();
+  assert.ok(!wasm && !lookups.length);
+});
+
+for (const replace of [false, true]) {
+  for (const fail of [false, true]) {
+    test(`${replace ? 'replacement' : 'ending'} holds the old visit lock until notification ${fail ? 'fails' : 'succeeds'}`, async (t) => {
+      const { page, host } = await setup(t);
+      await enter(page, await host('code'));
+      await live(page);
+      await page.click('#leave');
+      await until('old desktop released', async () => !await host('active'));
+      const start = await delayedTab(page);
+      await page.evaluate(async () => {
+        const { Client } = await import(new URL('./wasm/deskpane_web.js', document.querySelector('script[src$="main.js"]').src));
+        const { end_visit } = Client.prototype;
+        Client.prototype.end_visit = async function () {
+          const fail = await new Promise((done) => { window.settle = done; });
+          if (fail) throw Error();
+          await end_visit.call(this);
+        };
+        const { held } = await navigator.locks.query();
+        const lock = held.find(({ name }) => name.startsWith('deskpane-visit-'));
+        window.ownsOld = async () => (await navigator.locks.query()).held.some(({ name }) => name === lock.name);
+      });
+      if (replace) await enter(page, await host('code'));
+      else await page.click('#end');
+      await page.waitForFunction(() => !!window.settle);
+      assert.equal((await records(page)).length, replace ? 1 : 0);
+      const copy = await start(Date.now());
+      await problem(copy, /another tab/);
+      assert.equal((await records(copy)).length, 0);
+      assert.equal(await copy.evaluate(() => window.sockets), 0);
+      await copy.close();
+      await page.bringToFront();
+      await page.evaluate((fail) => window.settle(fail), fail);
+      await page.waitForFunction(async () => !await window.ownsOld());
+      if (replace) await live(page);
+      if (!fail) await until('old visit revoked', async () => (await host('sessions')).length === Number(replace));
+    });
+  }
+}
+
 test('ending clears access before a stalled notification and a restored tab cannot return', async (t) => {
   const { page, host } = await setup(t);
   await enter(page, await host('code'));
@@ -1156,6 +1207,28 @@ for (const paired of [false, true]) {
     await live(page);
   });
 }
+
+test('turning control off and on invalidates a guest but preserves a paired browser', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  const paired = await host('active');
+  await page.click('#leave');
+  await until('free desktop', async () => !await host('active'));
+  await enter(page, await host('code'));
+  await live(page);
+  await page.click('#leave');
+  await until('guest disconnected', async () => !await host('active'));
+  assert.equal((await host('sessions')).length, 1);
+  assert.ok(await host('control', 'off'));
+  assert.equal((await host('sessions')).length, 0);
+  assert.ok(await host('control', 'on'));
+  await page.click('#resume');
+  await problem(page, /Request a new code/);
+  assert.equal((await records(page)).length, 0);
+  await page.click(savedConnect);
+  await live(page);
+  assert.ok(paired && await host('active') === paired);
+});
 
 test('paired browser keeps authorization failures and refuses credentials after site data is cleared', async (t) => {
   const { page, host } = await setup(t);

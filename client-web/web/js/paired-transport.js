@@ -24,17 +24,17 @@ export class PairedTransport {
   #make;
   #relay;
   #transport;
-  #takeOver;
+  #takeOverRelay;
   #attempt = 0;
   #ready;
 
-  constructor(entry, { directory, pairs, make, takeOver, ready }) {
+  constructor(entry, { directory, pairs, make, takeOverRelay, ready }) {
     this.#entry = entry;
     this.#directory = directory;
     this.#pairs = pairs;
     this.#make = make;
     this.#ready = ready;
-    this.#takeOver = takeOver;
+    this.#takeOverRelay = takeOverRelay;
   }
 
   abort() {
@@ -45,13 +45,20 @@ export class PairedTransport {
   async open(options) {
     const attempt = ++this.#attempt;
     const entry = this.#entry;
-    const takeOver = this.#takeOver && !options.automatic;
-    this.#takeOver = false;
-    const dial = (relay, claim) => {
+    const approved = options.automatic ? undefined : this.#takeOverRelay;
+    this.#takeOverRelay = undefined;
+    const dial = async (relay, claim) => {
       if (attempt !== this.#attempt) throw { kind: 'client', code: 'connection_lost' };
       this.#relay = relay;
       this.#transport = this.#make({ ...entry, relay });
-      return this.#transport.open({ ...options, takeOver: claim });
+      try {
+        return await this.#transport.open({ ...options, takeOver: claim });
+      } catch (error) {
+        if (!claim && error.code === 'session_busy' && error.holder === 'guest') {
+          throw { ...error, busyRelay: relay };
+        }
+        throw error;
+      }
     };
     const lost = (error) => attempt === this.#attempt && error.kind === 'client' && unreachable.has(error.code);
     const remember = async (route) => {
@@ -60,17 +67,16 @@ export class PairedTransport {
       catch (error) { if (error.code === 'pair_missing') throw error; }
     };
     const alternate = candidate(entry);
-    if (alternate && alternate !== entry.relay) {
-      try { return await dial(alternate, takeOver); }
-      catch (error) {
-        if (!lost(error)) throw error;
-        // Both routes can be offline during the same network change.
-      }
-    }
+    // A click belongs to the relay that answered. A different relay
+    // must first answer an ordinary Hello and obtain its own confirmation.
+    const savedFirst = !!approved && approved === entry.relay;
+    const first = savedFirst ? entry.relay : alternate ?? entry.relay;
+    const other = savedFirst ? alternate : entry.relay;
     try {
-      return await dial(entry.relay, takeOver && !alternate);
+      return await dial(first, !!approved && approved === first);
     } catch (error) {
-      if (!lost(error) || alternate) throw error;
+      if (!lost(error)) throw error;
+      if (other && other !== first) return dial(other, false);
       let route;
       try {
         route = await this.#directory.lookupHost(entry.host, () => this.#pairs.reserveLookup(entry));
