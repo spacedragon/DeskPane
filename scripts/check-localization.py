@@ -5,9 +5,10 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "host/crates/deskpane-i18n/src/messages.rs"
-# Raw Unicode data used by the terminal emulator and clipboard tests.
+# Raw Unicode data used by the terminal emulator, clipboard and paste tests.
 FIXTURES = {
     "client-gpui/src/model/terminal.rs": {"你好", "你", "中文"},
+    "client-gpui/src/ui/main_window/pairing/paste.rs": {"短号", "码"},
     "host/crates/deskpane-host/src/service_clipboard.rs": {"本地"},
 }
 

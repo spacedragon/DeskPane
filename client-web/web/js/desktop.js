@@ -68,7 +68,11 @@ export class Desktop {
       gap: (epoch) => this.#streaming && this.#picture.lost(epoch, 'frame_lost'),
       // Packets of a stream that was stopped can still be on their way.
       audio: (stream, seq, data) => stream === this.#audioStream && this.#sound?.accept(seq, data),
-      closed: () => this.#end(true),
+      closed: (reason) => {
+        if (reason === 'revoked') this.#error = { code: 'unauthorized', message: 'deskpane:revoked' };
+        if (reason === 'taken_over') this.#error = { code: 'session_busy', message: 'taken_over' };
+        this.#end(true);
+      },
     });
     this.#timer = setInterval(() => this.tick(), 100);
     this.#announce(false);
@@ -400,7 +404,7 @@ export class Desktop {
     this.#lan?.close();
     this.#lan = null;
     this.#link.close({ end });
-    this.#picture.stop();
+    this.#picture.stop({ clear: true });
     this.#sound?.reset();
     this.#on.ended({ lost, error: this.#error });
   }

@@ -122,6 +122,7 @@ pub fn bind_main_window(
     window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::App,
     panel: gpui_kit::Entity<crate::ui::local_host::LocalHostPanel>,
+    controller: gpui_kit::Entity<crate::ui::controller::AppController>,
     tray: Option<std::rc::Rc<Tray>>,
     window_state: MainWindowTrayState,
 ) {
@@ -137,6 +138,7 @@ pub fn bind_main_window(
             true
         } else if visiting {
             // Closing the last window would stop the in-process Host.
+            controller.update(cx, |ctrl, cx| ctrl.main_window_hidden(cx));
             window.minimize_window();
             false
         } else {
@@ -208,16 +210,22 @@ pub fn bind_main_window(
     window.on_window_should_close(cx, move |window, cx| {
         let host = panel.read(cx);
         let visiting = host.incoming() >= Incoming::Viewing;
-        let can_restore = (!host.service_tray() || visiting) && reachable(host);
+        let service = host.service_tray();
+        let can_restore = (!service || visiting) && reachable(host);
         let outgoing = controller
             .read(cx)
             .session_window
             .is_some_and(|session| cx.windows().contains(&session));
+        let minimize = visiting && !service;
+        if can_restore || outgoing || minimize {
+            // For the user the window is closed, so its dialog is over too.
+            controller.update(cx, |ctrl, cx| ctrl.main_window_hidden(cx));
+        }
         if can_restore || outgoing {
             hidden.set(can_restore);
             chrome::hide(window);
             false
-        } else if visiting && !host.service_tray() {
+        } else if minimize {
             // Closing the last window would stop the in-process Host.
             window.minimize_window();
             false

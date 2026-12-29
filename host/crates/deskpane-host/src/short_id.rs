@@ -25,23 +25,23 @@ pub fn key(id: &str) -> Key {
         .unwrap_or_else(|| Sha256::digest(id.as_bytes()).into())
 }
 
-pub fn display_name(c: &PairedClient) -> String {
-    let Some(id) = c
-        .client_id
-        .strip_prefix(PREFIX)
-        .and_then(|id| id.parse::<EndpointId>().ok())
-    else {
-        return c.client_name.clone();
-    };
-    let kind = match c.kind {
-        Kind::Browser => "Browser",
-        Kind::App => "App",
-    };
-    format!(
-        "{kind} {} · {}",
-        &id.to_string()[..8],
-        deskpane_protocol::code::clean_name(&c.client_name)
-    )
+/// The reported name is a label, never an authorization input. Disambiguate
+/// only identical visible labels within the relevant list.
+pub fn display_name(c: &PairedClient, peers: &[PairedClient]) -> String {
+    distinguish(c, peers, |v| crate::local::label(&deskpane_protocol::code::clean_name(&v.client_name)))
+}
+
+pub(crate) fn distinguish(c: &PairedClient, peers: &[PairedClient], visible: impl Fn(&PairedClient) -> String) -> String {
+    let name = visible(c);
+    if peers.iter().any(|p| p.client_id != c.client_id && visible(p) == name) {
+        let suffix = key(&c.client_id);
+        return format!(
+            "{} · {:02x}{:02x}{:02x}{:02x}",
+            name.chars().take(37).collect::<String>(),
+            suffix[0], suffix[1], suffix[2], suffix[3]
+        );
+    }
+    name
 }
 
 impl PairingCodes {
@@ -53,6 +53,9 @@ impl PairingCodes {
     pub fn change(&mut self, key: Key, paired: bool) -> bool {
         match self.host.pairing_changed(key, paired) {
             Ok(id) => {
+                if !paired && id.is_some() {
+                    self.revoked_desktop = id;
+                }
                 self.stop(id);
                 true
             }
@@ -97,9 +100,15 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     conn: &deskpane_iroh::Connection,
 ) {
     let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        #[cfg(feature = "browser-tests")]
+        let drop_result = rt.clone();
         let result = exchange(s, rt, conn)
             .await
             .unwrap_or_else(|reason| Message::CodeError { reason });
+        #[cfg(feature = "browser-tests")]
+        if drop_result.drop_browser_frame("result") {
+            return;
+        }
         let _ = write(s, result).await;
     })
     .await;
@@ -167,11 +176,20 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             .map_err(|_| Reason::Refused)?
     };
     write(s, reply).await?;
-    let admission = proof.verify(read(s).await?).ok();
+    let finish = read(s).await?;
+    #[cfg(feature = "browser-tests")]
+    if rt.drop_browser_frame("finish") {
+        return Err(Reason::Refused);
+    }
+    let admission = proof.verify(finish).ok();
     let kind = admission.as_ref().map(|a| a.kind);
     let identity = admission.as_ref().map_or(peer, |a| a.identity);
     let mut outcome = None;
     let retry = x.retries();
+    #[cfg(feature = "browser-tests")]
+    if retry.is_some() && admission.is_some() && rt.drop_browser_frame("retry_busy") {
+        return Err(Reason::Busy);
+    }
     let mut give_up = None;
     let mut first = Some((x, admission));
     loop {
@@ -341,6 +359,7 @@ pub async fn initial<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     rt: &HostRuntime,
     ip: Option<std::net::IpAddr>,
+    peer: Option<EndpointId>,
 ) -> Result<Option<(deskpane_protocol::WireMessage, Intent)>, deskpane_protocol::FrameError> {
     use deskpane_protocol::{FrameError, MAX_FRAME_BYTES};
     use serde_json::json;
@@ -360,6 +379,29 @@ pub async fn initial<S: AsyncRead + AsyncWrite + Unpin>(
     let mut data = Zeroizing::new(vec![0; n]);
     s.read_exact(&mut data).await?;
     let raw: serde_json::Value = serde_json::from_slice(&data)?;
+    if raw["version"] == 1 && raw["type"] == "unpair_browser" {
+        // The authenticated QUIC endpoint is the only possible target.
+        // Bind removal to this exact token, even across a concurrent re-pair.
+        let Some((peer, token)) = peer.zip(raw["payload"]["auth_token"].as_str()) else {
+            return Ok(None);
+        };
+        let id = deskpane_iroh::device_id(peer);
+        let removal = {
+            let mut state = rt.state.lock().await;
+            let Some(client) = state.paired_clients.iter().find(|c|
+                c.client_id == id && c.kind == Kind::Browser
+                    && crate::pairing::constant_time_eq(c.auth_token.as_bytes(), token.as_bytes())
+            ) else {
+                return Ok(None);
+            };
+            let credential = Credential { client_id: id, auth_token: client.auth_token.clone() };
+            rt.withdraw(&mut state, Withdrawal::Pairing(credential))
+        };
+        if rt.persist(removal).await.is_ok() {
+            write_json(s, json!({"version":1,"type":"browser_unpaired","payload":{}})).await?;
+        }
+        return Ok(None);
+    }
     if let Some(ip) =
         ip.filter(|_| raw["version"] == 1 && raw["type"] == "locate" && raw["payload"] == json!({}))
     {
@@ -511,6 +553,7 @@ pub async fn acquire(
                         codes.active = None
                     }
                     *active = Some(hello.client_id.clone());
+                    codes.revoked_desktop = None;
                     codes.live = Some((id, stop, hello.client_id.clone()));
                     return Ok(Some(id));
                 }
@@ -526,7 +569,7 @@ pub async fn acquire(
                         .and_then(|(_, _, client)| {
                             state.temporary.iter().find(|c| c.client_id == *client)
                         })
-                        .map(display_name)
+                        .map(|c| display_name(c, &state.temporary))
                         .unwrap_or_default();
                     return Err(Refusal::Guest(who));
                 }
@@ -544,6 +587,28 @@ pub async fn acquire(
 }
 
 impl HostRuntime {
+    #[cfg(feature = "browser-tests")]
+    pub fn browser_fixture(&self, number: deskpane_code::Number, drop: Option<&'static str>) -> Option<(u8, u8)> {
+        assert!(deskpane_iroh::loopback_only());
+        let mut codes = self.codes();
+        codes.number = Some(number);
+        if drop.is_some() {
+            codes.drop_exchange = drop;
+        }
+        codes.host.attempts()
+    }
+
+    #[cfg(feature = "browser-tests")]
+    pub(crate) fn drop_browser_frame(&self, frame: &str) -> bool {
+        let mut codes = self.codes();
+        if codes.drop_exchange == Some(frame) {
+            codes.drop_exchange = if frame == "finish" { Some("result") } else { None };
+            true
+        } else {
+            false
+        }
+    }
+
     pub async fn create_code(&self, purpose: Purpose, audio: bool) -> Option<Zeroizing<String>> {
         self.try_create_code(purpose, audio).await.ok()
     }

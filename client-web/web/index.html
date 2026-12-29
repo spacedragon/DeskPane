@@ -2,13 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<!-- scripts/package-web.sh completes the relay list. Everything else stays on this origin. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; manifest-src 'self'; connect-src 'self' RELAYS; base-uri 'none'; form-action 'none'">
+<!-- scripts/package-web.sh completes the relay list. Only the directory may resolve numbers. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; manifest-src 'self'; connect-src 'self' https://id.deskpane.app RELAYS; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
+<meta name="directory" content="https://id.deskpane.app">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="format-detection" content="telephone=no">
 <meta name="theme-color" content="#fafafa">
 <meta name="apple-mobile-web-app-title" content="DeskPane">
+<script src="js/link.js"></script>
 <title>DeskPane</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.png">
@@ -36,6 +38,55 @@
     <label class="language"><span class="unseen" data-t="language"></span><select id="language"></select></label>
   </header>
 
+  <section id="hosts" class="card" hidden>
+    <h2 id="hosts-title" data-t="hosts"></h2>
+    <div id="host-list"></div>
+    <div id="saved-notice" hidden>
+      <p id="saved-text" role="status"></p>
+      <div class="actions">
+        <button id="saved-unpair" data-t="unpair"></button>
+        <button id="saved-close" data-t="dismiss"></button>
+      </div>
+    </div>
+    <p id="host-status" role="status"></p>
+    <div id="host-choice" hidden>
+      <p id="host-question" role="status"></p>
+      <div class="actions">
+        <button id="host-cancel" data-t="cancel"></button>
+        <button id="host-confirm" class="primary"></button>
+      </div>
+    </div>
+  </section>
+  <section id="return" class="card" hidden>
+    <select id="visit-choice" data-t-label="choose_visit" hidden></select>
+    <h2 id="reason"></h2>
+    <p id="remaining"></p>
+    <div class="actions">
+      <button id="end" data-t="end_visit"></button>
+      <button id="resume" class="primary" data-t="resume"></button>
+    </div>
+  </section>
+  <form id="join" class="card" autocomplete="off" novalidate>
+    <div id="pending" hidden>
+      <h2 data-t="unfinished"></h2>
+      <select id="attempt-choice" data-t-label="unfinished" hidden></select>
+      <button type="button" id="recover" data-t="recover"></button>
+    </div>
+    <label for="number" data-t="number"></label>
+    <input id="number" placeholder="482 913 053" inputmode="numeric" autocomplete="off" spellcheck="false">
+    <label for="code" data-t="code"></label>
+    <input id="code" class="secret" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-describedby="code-hint problem">
+    <p id="code-hint" class="hint" data-t="code_hint"></p>
+    <p class="hint" data-t="privacy"></p>
+    <p class="hint" id="iphone" data-t="iphone" hidden></p>
+    <p id="problem" class="bad" role="status"></p>
+    <div class="actions">
+      <button id="fresh" type="button" hidden data-t="cancel"></button>
+      <button id="submit" class="primary" data-t="connect"></button>
+    </div>
+  </form>
+  <details id="legacy">
+  <summary data-t="legacy"></summary>
   <form id="connect" class="card" autocomplete="off" novalidate>
     <label for="key" data-t="key"></label>
     <input id="key" class="secret" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="key-status key-hint">
@@ -44,6 +95,7 @@
     <div class="actions"><button id="go" class="primary" data-t="connect"></button></div>
   </form>
   <p class="hint" data-t="key_private"></p>
+  </details>
 </main>
 
 <main id="session" hidden>
@@ -56,6 +108,13 @@
     <p id="cover-text"></p>
     <div class="actions" id="cover-actions"></div>
   </div>
+  <div id="remembered" hidden>
+    <p id="remembered-text" role="status"></p>
+    <div class="actions">
+      <button id="unpair-live" data-t="unpair"></button>
+      <button id="remembered-close" data-t="dismiss"></button>
+    </div>
+  </div>
   <p id="banner" role="status" hidden></p>
   <button id="handle" data-t-label="show_bar" hidden><span></span></button>
 
@@ -67,6 +126,7 @@
       <button id="fit" type="button" data-t="reset_zoom"></button>
       <button id="cad" type="button" data-t="send_cad"></button>
     </div>
+    <button id="end-live" data-t="end_visit" hidden></button>
     <h3 data-t="details"></h3>
     <dl id="stats"></dl>
     <p class="hint" id="panel-help"></p>

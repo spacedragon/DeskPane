@@ -1,24 +1,21 @@
-// What to do when a connection fails or ends. Pure, for the tests.
-
-/** Attempts go on this long after the last working connection. */
-export const GIVE_UP_MS = 120_000;
-/** The Host frees a desktop at the latest 6 s after its viewer vanished. */
-const BUSY_MS = 12_000;
-
+// Session keys expire sooner than guests. The Host enforces both deadlines.
+export const GAP_MS = { legacy: 180_000, guest: 300_000, paired: Infinity };
+export const BUSY_MS = 12_000;
+export const retryClock = {
+  now: () => performance.now(),
+  schedule: (fn, ms) => setTimeout(fn, ms),
+  cancel: (timer) => clearTimeout(timer),
+};
 const TRANSIENT = new Set([
   'relay_unreachable', 'host_unreachable', 'connection_lost', 'network_unavailable', 'host_timeout',
 ]);
 
-/**
- * @param error `{kind, code}` as thrown by the transport
- * @param attempt number of failures in a row, from 1
- * @param elapsed milliseconds since the first of them
- * @param resuming whether a session was running before
- * @returns milliseconds to wait before the next attempt, or null to stop
- */
-export function retryDelay(error, { attempt, elapsed, resuming }) {
-  // Usually this browser's own earlier session, which is about to end.
-  if (error.kind === 'host' && error.code === 'session_busy') return elapsed < BUSY_MS ? 1000 : null;
-  if (!resuming || error.kind !== 'client' || !TRANSIENT.has(error.code) || elapsed >= GIVE_UP_MS) return null;
-  return Math.min(3000, 500 * 2 ** (attempt - 1));
+/** A lost socket can still own the desktop while the Host cleans it up. */
+export function retryDelay(error, { access, attempt, elapsed, resuming, automatic, busyElapsed }) {
+  if (elapsed >= GAP_MS[access] || error.message === 'taken_over' || error.holder === 'guest') return null;
+  if (error.kind === 'host' && error.code === 'session_busy') {
+    return automatic && busyElapsed < BUSY_MS ? Math.min(1000, BUSY_MS - busyElapsed) : null;
+  }
+  if ((!resuming && access !== 'guest') || error.kind !== 'client' || !TRANSIENT.has(error.code)) return null;
+  return Math.min(3000, 500 * 2 ** (attempt - 1), GAP_MS[access] - elapsed);
 }

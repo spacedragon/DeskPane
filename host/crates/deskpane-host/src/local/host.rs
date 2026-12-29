@@ -91,7 +91,18 @@ fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
         .take(if pipe { MAX_DEVICES } else { usize::MAX })
         .map(|c| Device {
             id: c.client_id.clone(),
-            name: label(&crate::short_id::display_name(c)),
+            name: crate::short_id::distinguish(c, &state.paired_clients, |c| {
+                let name = label(&deskpane_protocol::code::clean_name(&c.client_name));
+                let kind = match c.kind {
+                    deskpane_protocol::code::Kind::Browser => "Browser",
+                    deskpane_protocol::code::Kind::App => "App",
+                };
+                if c.client_id.starts_with(deskpane_iroh::PREFIX) {
+                    // Compare the labels after making room for the device type.
+                    let skip = (name.chars().count() + kind.len() + 3).saturating_sub(48);
+                    format!("{kind} · {}", name.chars().skip(skip).collect::<String>())
+                } else { name }
+            }),
             gamepad: c.gamepad_enabled,
             terminal: c.terminal_enabled,
             file_transfer: c.file_transfer_enabled,
@@ -372,13 +383,13 @@ impl LocalHost {
             let visitor = st.temporary.iter()
                 .find(|c| active.as_ref() == Some(&c.client_id))
                 .or_else(|| st.temporary.first())
-                .map(|c| label(&crate::short_id::display_name(c)));
+                .map(|c| crate::short_id::display_name(c, &st.temporary));
             let controller = active.map(|id| {
                 st.paired_clients
                     .iter()
                     .chain(&st.temporary)
                     .find(|c| c.client_id == id)
-                    .map(|c| label(&crate::short_id::display_name(c)))
+                    .map(|c| crate::short_id::display_name(c, if st.temporary.contains(c) { &st.temporary } else { &st.paired_clients }))
                     .unwrap_or_default()
             });
             let devices = devices_from_state(&st, pipe);
@@ -970,6 +981,32 @@ mod tests {
         assert!(!after.control_enabled, "offline revoke keeps remote access off");
         assert_eq!(after.paired_clients.len(), 1);
         assert_eq!(after.paired_clients[0].client_id, "mac-b");
+    }
+
+    #[test]
+    fn browser_labels_remain_distinct_after_fitting_the_device_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.paired_clients = ["a", "b"].map(|prefix| crate::config::PairedClient {
+            kind: deskpane_protocol::code::Kind::Browser,
+            client_id: format!("{}{}", deskpane_iroh::PREFIX, prefix.repeat(64)),
+            client_name: format!("{prefix}{}", "x".repeat(47)),
+            auth_token: "token".into(),
+            clipboard_enabled: false,
+            terminal_enabled: false,
+            file_transfer_enabled: false,
+            gamepad_enabled: false,
+            gamepad_revision: 0,
+            paired_at_unix: 1,
+        }).to_vec();
+        let labels = |state: &HostState| devices_from_state(state, false).into_iter()
+            .map(|device| device.name).collect::<Vec<_>>();
+        let names = labels(&state);
+        assert_ne!(names[0], names[1]);
+        assert!(names.iter().all(|name| name.starts_with("Browser · ") && name.chars().count() <= 48));
+        state.paired_clients.reverse();
+        assert_eq!(labels(&state), names.into_iter().rev().collect::<Vec<_>>());
     }
 
     #[test]

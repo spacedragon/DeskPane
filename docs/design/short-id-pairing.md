@@ -235,11 +235,12 @@ This is a barrier against a careless moment, not against a guest who controls th
 | Paired device, opened by the user | Gets it | "In use by a guest" with **接管** | "In use", as today |
 | Paired device, automatic reconnect | Gets it | The same message. **It never takes over by itself** | "In use", retried as today |
 | Guest, opened or **重新连接** clicked | Gets it with normal control | "In use" | "In use", no way to take over |
-| Guest, automatic reconnect | Gets it, unless it was taken over | "In use" | "In use" |
+| Guest, automatic reconnect | Gets it, unless it was taken over | "In use", tried again every second for up to 12 seconds | The same |
 
 - Terminals, file transfers and other sessions without a desktop do not take the place and are not touched by a takeover.
 - The desktop is free as soon as the Host has noticed that a connection ended **and the cleanup of that session is done**. Until then it counts as in use for everybody, also if the Host ended the guest by force. There is no further grace period, as in [ADR 0001](../adr/0001-concurrent-host-sessions.md). The view-only part of that ADR is still not implemented, and this design does not change it.
 - "In use" never extends the 5 minutes of a guest.
+- **A guest can be blocked by its own last connection.** After a lost or changed network the Host notices only after up to 6 seconds that the old connection is gone. So an automatic reconnect of a guest that finds the desktop in use tries again every second, always with `automatic`. After 12 seconds it stops and leaves the rest of the 5 minutes to **重新连接**. After a click it does not repeat, and `taken_over` stops it at once.
 
 ### 5.3 Takeover
 
@@ -871,7 +872,7 @@ The new code and the old six digits have the same length. These measures prevent
 
 Other points:
 
-- A Host rolled back to 0.2.3-rc.5 or earlier forgets which devices are browsers, and a later update then grants them terminal and files (`trust_pairings`, [`config.rs:93`](../../host/crates/deskpane-host/src/config.rs#L93)). Remove paired browsers before such a rollback.
+- Hosts predating browser pairing ignore the separate browser records. A configuration save in an old version can drop those records, requiring another pairing after upgrading. A browser never becomes a full-access app through a rollback.
 - The service pipe rejects unknown fields, so new data goes only into answers to new requests, as `temporary` does today. Old requests stay for old trays.
 - **Relay turned off** (`relay_url: "off"`): no report, no link, and the number is shown as unavailable. Without reports the periods in section 3 run on: an existing number is reserved for 365 days after the last report, **not without limit**. For up to 180 days others can still look it up, but the Host does not answer. When the relay is turned on again, the Host reports at once and section 3 decides whether it keeps the number. Codes work in the LAN all the time. **Own relay:** codes work in the app, but the published page cannot contact that relay.
 - **QUIC turned off** (`enabled: false` in `iroh.json`): `location` contains no key, and the client uses the TLS fallback of section 7.3 at once, without waiting for QUIC. Only long-term pairing is possible.

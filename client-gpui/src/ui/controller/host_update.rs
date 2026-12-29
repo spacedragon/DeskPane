@@ -181,22 +181,40 @@ fn explain(reason: Failure) -> &'static str {
 impl AppController {
     // A provisional ticket may supersede the only saved route back to the
     // previous program. Publish it only after this session confirms commit.
-    pub(super) fn host_routes(&mut self, routes: Option<Box<RouteRefresh>>) {
+    pub(super) fn host_routes(
+        &mut self,
+        routes: Option<Box<RouteRefresh>>,
+    ) {
         let update = &mut self.host_update;
         if update.awaiting_commit {
             update.pending_routes = routes;
             return;
         }
-        if let Some(routes) = routes
-            && let Some(host) = self
-                .store_data
-                .hosts
-                .iter_mut()
-                .find(|h| h.host_id == update.host)
-            && routes.apply(&self.pairing_store, host).is_err()
-        {
-            tracing::warn!("Could not persist updated Host routes");
-        }
+        let Some(routes) = routes.filter(|routes| routes.host_id() == update.host) else { return };
+        self.pairings.change(Change::Routes(routes));
+    }
+
+    /// A desktop, terminal or file transfer has reached a Host over a relay
+    /// that its pairing did not contain.
+    pub(super) fn spawn_learned_routes(
+        learned: async_channel::Receiver<(deskpane_iroh::EndpointId, deskpane_iroh::RelayUrl)>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Ok((id, relay)) = learned.recv().await {
+                let id = deskpane_iroh::device_id(id);
+                let done = this.update(cx, |ctrl, _| {
+                    let newest = ctrl.pairings.newest();
+                    let host = newest.hosts.iter().find(|host| host.host_id == id);
+                    if let Some(routes) = host.and_then(|host| RouteRefresh::over_relay(host, relay)) {
+                        ctrl.pairings.change(Change::Routes(Box::new(routes)));
+                    }
+                });
+                if done.is_err() {
+                    return;
+                }
+            }
+        })
     }
 
     pub(super) fn report_host_update(&mut self, status: Status) {

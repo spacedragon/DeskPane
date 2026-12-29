@@ -6,7 +6,7 @@ pub struct Key {
     /// Only leads through the relay. A browser cannot open UDP sockets.
     pub host: EndpointAddr,
     pub relay: RelayUrl,
-    pub secret: Secret,
+    pub secret: Option<Secret>,
 }
 
 pub fn parse(text: &str) -> Result<Key, &'static str> {
@@ -21,7 +21,11 @@ pub fn parse(text: &str) -> Result<Key, &'static str> {
         return Err(if six || first.starts_with("endpoint") { "pairing_info" } else { "invalid_key" });
     };
     let id = EndpointId::from_bytes(&key.host).map_err(|_| "invalid_key")?;
-    let relay: RelayUrl = key.relay.parse().map_err(|_| "invalid_key")?;
+    route(id, &key.relay, Some(key.secret))
+}
+
+pub fn route(id: EndpointId, address: &str, secret: Option<Secret>) -> Result<Key, &'static str> {
+    let relay: RelayUrl = address.parse().map_err(|_| "invalid_key")?;
     let mut url = (*relay).clone();
     let trusted = matches!(url.scheme(), "https" | "http")
         && url.username().is_empty()
@@ -36,7 +40,7 @@ pub fn parse(text: &str) -> Result<Key, &'static str> {
     }
     let relay = RelayUrl::from(url);
     let host = EndpointAddr::from_parts(id, [TransportAddr::Relay(relay.clone())]);
-    Ok(Key { host, relay, secret: key.secret })
+    Ok(Key { host, relay, secret })
 }
 
 #[cfg(test)]
@@ -57,7 +61,7 @@ mod tests {
         assert_eq!(key.host.id, id);
         assert_eq!(key.relay.to_string(), "https://relay.example.org/");
         assert_eq!(key.host.addrs.len(), 1);
-        assert!(key.secret.matches(&Secret::new([3; 16])));
+        assert!(key.secret.unwrap().matches(&Secret::new([3; 16])));
     }
 
     #[test]

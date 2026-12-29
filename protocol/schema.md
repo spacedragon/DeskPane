@@ -359,8 +359,24 @@ echoes support in Welcome. A paired client with this capability can receive
 `session_busy` with `holder` set to `guest` and a display `name`. Only a
 fresh user action sets `take_over` on one Hello. Set `automatic` for automatic
 reconnects. A displaced guest must stop automatic retries on `taken_over`.
+A guest whose automatic reconnect gets `session_busy` may meet its own last
+connection, which the Host keeps for up to one heartbeat timeout. It repeats
+the reconnect every second with `automatic`, and stops after 12 seconds.
 Both flags default to false. The reservation lasts up to five seconds and
 never allows input before the old desktop has finished cleanup.
+
+On a new authenticated QUIC control stream, a paired browser can send
+`unpair_browser` as its first frame with the usual version 1 envelope and
+`payload.auth_token`. The Host derives the only possible device ID from the
+authenticated peer, requires the matching browser credential and withdraws
+only that token. It answers `browser_unpaired` with an empty payload only
+after the removal is saved. No desktop opens. A missing acknowledgment leaves
+the Host's state unconfirmed. An older Host can reject the unknown frame.
+
+A paired browser has a paired desktop slot, including explicit guest takeover,
+and the browser media and input capabilities. Its saved kind forbids app
+services even if it advertises them. This includes terminal, file and image
+sessions, clipboard, gamepad, virtual display and Host updates.
 
 A number has the canonical form in [directory.md](directory.md). User input
 may include ASCII spaces and hyphens. Codes have six random characters from

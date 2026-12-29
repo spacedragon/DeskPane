@@ -206,10 +206,10 @@ async fn revoke(runtime: &HostRuntime, id: &str) -> Result<String, String> {
 fn retired_grant(access: DeviceAccess, client_id: &str) -> Result<String, String> {
     match access {
         DeviceAccess::Allow => Ok(format!(
-            "Nothing to do: a paired device may use the gamepad, terminals and files. {client_id} needs no permission of its own."
+            "No permission change for {client_id}. Paired apps may use the gamepad, terminals and files. Paired browsers can only use the desktop."
         )),
         DeviceAccess::Deny => Err(format!(
-            "A paired device may always use the gamepad, terminals and files. Unpair it with 'revoke {client_id}' to end its access."
+            "Only paired apps may use the gamepad, terminals and files. Use 'revoke {client_id}' to end all access."
         )),
     }
 }
@@ -909,7 +909,8 @@ mod tests {
                 };
                 let answer = retired_grant(access, &client_id);
                 assert_eq!(answer.is_ok(), done, "{feature} {word}");
-                assert!(answer.unwrap_or_else(|e| e).contains("phone"));
+                let text = answer.unwrap_or_else(|e| e);
+                assert!(text.contains("phone") && text.to_lowercase().contains("paired apps"));
             }
         }
     }

@@ -27,9 +27,10 @@ async function freePort() {
   return port;
 }
 
-export async function startHost({ size = '1280x720', codecs = ['h264'] } = {}) {
+export async function startHost({ size = '1280x720', codecs = ['h264'], paired = false } = {}) {
   const port = await freePort();
   const child = spawn(HOST, [MEDIA, size, String(port), ...codecs], {
+    env: paired ? { ...process.env, WEB_TEST_PEER: '1' } : process.env,
     stdio: ['pipe', 'pipe', process.env.WEB_TEST_LOG ? 'inherit' : 'ignore'],
   });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -89,12 +90,13 @@ const TYPES = {
 };
 
 /** Serves the package. Only the port of the relay changes in its policy. */
-export async function serve(relay) {
+export async function serve(relay, lookup, extra = []) {
   const requests = [];
   /** Ends of addresses to refuse once each. */
   const refuse = [];
   const server = http.createServer(async (request, response) => {
     requests.push(request.url);
+    if (lookup && (request.url.startsWith('/v1/numbers/') || request.url.startsWith('/v1/keys/'))) return lookup(request, response);
     const refused = refuse.findIndex((end) => request.url.endsWith(end));
     if (refused >= 0) {
       refuse.splice(refused, 1);
@@ -103,7 +105,10 @@ export async function serve(relay) {
     const file = path.join(PAGE, path.normalize(new URL(request.url, 'http://x').pathname).replace(/\/$/, '/index.html'));
     try {
       let data = await readFile(file);
-      if (file.endsWith('index.html')) data = data.toString().replaceAll(PACKAGED, relay);
+      if (file.endsWith('index.html')) data = data.toString()
+        .replaceAll('http://' + PACKAGED, [relay, ...extra].map((address) => 'http://' + address).join(' '))
+        .replaceAll('ws://' + PACKAGED, [relay, ...extra].map((address) => 'ws://' + address).join(' '))
+        .replaceAll(/https:\/\/id[.]deskpane[.]app|http:\/\/127[.]0[.]0[.]1:3341/g, `http://127.0.0.1:${server.address().port}`);
       response.writeHead(200, { 'content-type': TYPES[path.extname(file)] ?? 'text/plain' }).end(data);
     } catch {
       response.writeHead(404).end();
@@ -120,12 +125,14 @@ export async function serve(relay) {
 
 export const BROWSER = process.env.WEB_BROWSER ?? 'chrome';
 
-export async function launch(options = {}) {
+export async function launch({ profile, ...options } = {}) {
   const chromium = BROWSER === 'chrome' || BROWSER === 'chromium';
   const args = chromium ? ['--autoplay-policy=user-gesture-required'] : [];
   // Chromium without the brand has no H.264 decoder of its own on every system.
   const channel = BROWSER === 'chrome' ? { channel: 'chrome' } : {};
-  return playwright[chromium ? 'chromium' : BROWSER].launch({ args, ...channel, ...options });
+  const engine = playwright[chromium ? 'chromium' : BROWSER];
+  return profile ? engine.launchPersistentContext(profile, { args, ...channel, ...options })
+    : engine.launch({ args, ...channel, ...options });
 }
 
 /** Records everything a page could leak, to search it later. */
@@ -142,11 +149,29 @@ export function watch(page) {
 /** Pastes a session key and waits for the picture. */
 export async function connect(page, key) {
   await enter(page, key);
-  await page.locator('#picture.live').waitFor();
+  await firstPicture(page);
+}
+
+export async function firstPicture(page) {
+  const picture = page.locator('#picture.live:visible');
+  const stopped = page.locator('#cover-actions .primary:visible, '
+    + ':is(#key-status, #problem, #host-status):not(:empty):visible');
+  try {
+    await picture.or(stopped).first().waitFor();
+    if (!await picture.isVisible()) throw new Error('connection stopped before first picture');
+  } catch (error) {
+    const trace = await page.evaluate(() => ({
+      events: window.relayStartup, hidden: document.hidden,
+      session: !document.getElementById('session').hidden,
+      shown: document.getElementById('picture').classList.contains('live'),
+    })).catch(() => null);
+    throw new Error(`First picture startup (ms) ${JSON.stringify(trace)}`, { cause: error });
+  }
 }
 
 export async function enter(page, key) {
   await page.locator('#home').waitFor();
+  await page.locator('#legacy').evaluate((node) => { node.open = true; });
   await page.fill('#key', key);
   await page.click('#go');
 }
@@ -180,17 +205,46 @@ export async function until(what, check, limit = 8000) {
 export const acknowledge = (page) => page.evaluate(async () => {
   const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
   const { open } = RelayTransport.prototype;
+  // Only fixed stage names and elapsed times, never connection data or Host text.
+  const start = performance.now();
+  window.relayStartup = [];
+  const mark = (stage) => {
+    if (window.relayStartup.length < 32) window.relayStartup.push([Math.round(performance.now() - start), stage]);
+  };
   const waiting = new Map();
   let link = null;
   let marks = 1e9;
   RelayTransport.prototype.open = async function (...options) {
-    const opened = await open.apply(this, options);
+    mark('open');
+    const opened = await open.apply(this, options).catch((error) => {
+      const known = ['host_unreachable', 'relay_unreachable', 'connection_lost', 'session_busy', 'key_spent'];
+      mark(known.includes(error.code) ? error.code : 'open failed');
+      throw error;
+    });
+    mark('welcome');
     link = opened;
+    let video = false, health = false, presented = false;
     return {
       ...opened,
+      send(type, payload) {
+        if (['rtc_offer', 'rtc_stop', 'start_stream', 'stop_stream'].includes(type)) mark(type);
+        if (type === 'request_idr') {
+          const reasons = ['decode_error', 'waiting_for_key', 'decoder_backlog', 'frame_lost', 'no_parameters'];
+          mark(reasons.includes(payload.reason) ? payload.reason : 'request_idr');
+        }
+        if (type === 'video_presented' && !presented) { presented = true; mark('presented'); }
+        return opened.send(type, payload);
+      },
       listen: (handlers) => opened.listen({
         ...handlers,
+        video(...args) {
+          if (!video) { video = true; mark('video'); }
+          handlers.video(...args);
+        },
+        closed(reason) { mark('closed'); handlers.closed(reason); },
         message(message) {
+          if (message.type === 'rtc_answer') mark('answer');
+          if (!health && message.type === 'video_health') { health = true; mark('health'); }
           const done = message.type === 'pong' && waiting.get(message.payload.seq);
           if (!done) return handlers.message(message);
           waiting.delete(message.payload.seq);

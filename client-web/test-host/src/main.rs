@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod media;
+mod visits;
 
 fn now_us() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64
@@ -304,28 +305,39 @@ async fn run() {
     let relay = relay(port).await;
     let url = format!("http://{}/", relay.http_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("iroh.json"), json!({ "relay_url": url }).to_string()).unwrap();
+    std::fs::write(dir.path().join("iroh.json"), json!({ "relay_url": url, "directory_url": "off" }).to_string()).unwrap();
     let store = HostStore::new(dir.path()).unwrap();
     let mut state = store.load_state().unwrap();
     state.host_name = "Test Host".into();
     state.control_enabled = true;
+    let mut peer = visits::Peer::new();
+    if std::env::var_os("WEB_TEST_PEER").is_some() { state.paired_clients.push(peer.pairing()); }
     store.save_state(&state).unwrap();
     let desktop = Arc::new(MockDesktopBackend::with_displays(vec![
         display("DISPLAY1", 0, size),
         display("DISPLAY2", size.0 as i32, size),
     ]));
-    let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
-    runtime.video_stream_provider = Some(Arc::new(Scene(stage.clone())));
-    runtime.audio_stream_provider = None;
-    if silent.is_empty() {
-        runtime.audio_stream_provider = Some(Arc::new(Scene(stage.clone())));
-    }
-    let runtime = Arc::new(runtime);
-    let server = IrohServer::start_with_default_port(runtime.clone(), 0).await.unwrap().unwrap();
-    // Loopback does not wait for the relay by itself.
-    while server.status().relay_url.is_none() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let start = |store, state| {
+        let desktop = desktop.clone();
+        let stage = stage.clone();
+        let audio = silent.is_empty();
+        async move {
+            let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+            runtime.video_stream_provider = Some(Arc::new(Scene(stage.clone())));
+            runtime.audio_stream_provider = None;
+            if audio {
+                runtime.audio_stream_provider = Some(Arc::new(Scene(stage.clone())));
+            }
+            let runtime = Arc::new(runtime);
+            let server = IrohServer::start_with_default_port(runtime.clone(), 0).await.unwrap().unwrap();
+            // Loopback does not wait for the relay by itself.
+            while server.status().relay_url.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            (runtime, server)
+        }
+    };
+    let (mut runtime, mut server) = start(store, state).await;
     println!("{}", json!({ "relay": url }));
 
     let mut reported = 0;
@@ -361,6 +373,17 @@ async fn run() {
                 .map(|c| json!([c.client_id, c.client_name]))
                 .collect::<Vec<_>>()),
             "end" => json!(runtime.end_session(None).await),
+            "revoke-browser" => {
+                let id = runtime.active_session_client_id.lock().await.clone().unwrap();
+                json!(runtime.revoke_client(&id).await.unwrap())
+            }
+            "restart-host" => {
+                server.shutdown().await;
+                let store = HostStore::new(dir.path()).unwrap();
+                let state = store.load_state().unwrap();
+                (runtime, server) = start(store, state).await;
+                Value::Null
+            }
             "saved" => json!(std::fs::read_to_string(dir.path().join("host_state.json")).unwrap()),
             "control" => json!(runtime.set_control_enabled(argument == "on").await.is_ok()),
             "active" => json!(*runtime.active_session_client_id.lock().await),
@@ -381,6 +404,7 @@ async fn run() {
             "sent" => json!(*stage.sent.lock().unwrap()),
             "keys" => json!(stage.keys_asked.load(SeqCst)),
             "starts" => json!(*stage.starts.lock().unwrap()),
+            "fixture" | "record" | "code" | "take" | "release" => peer.command(command, argument, &runtime, &server, dir.path()).await,
             "quit" => break,
             _ => json!({ "error": "unknown command" }),
         };
