@@ -3,6 +3,7 @@
 //! device before the finish, and only an attempt or the code leads that far.
 use super::{read, reason, settle, write};
 use crate::{
+    arrivals::Arrival,
     config::TlsIdentity,
     directory::now,
     session::{handle_from, HostRuntime},
@@ -40,18 +41,23 @@ pub(crate) async fn serve(
     rt: Arc<HostRuntime>,
     peer: SocketAddr,
     certificate: [u8; 32],
+    arrival: &Arrival,
 ) {
-    let ip = Some(peer.ip().to_canonical());
     // Keep the same generation across locate and the following exchange.
     let permit = rt.service_gate.as_ref().map(|gate| gate.subscribe());
     let asked = LOCATED
         .scope(Cell::new(false), async {
-            handle_from(&mut stream, rt.clone(), None, None, ip).await;
+            handle_from(&mut stream, rt.clone(), None, None, Some(arrival)).await;
             LOCATED.with(Cell::get)
         })
         .await;
     if asked {
-        while_open(&rt, permit, exchange(&mut stream, &rt, peer, certificate)).await;
+        while_open(
+            &rt,
+            permit,
+            exchange(&mut stream, &rt, peer, certificate, arrival),
+        )
+        .await;
         let _ = tokio::time::timeout(Duration::from_secs(5), stream.shutdown()).await;
     }
 }
@@ -93,6 +99,7 @@ async fn exchange(
     rt: &Arc<HostRuntime>,
     peer: SocketAddr,
     certificate: [u8; 32],
+    arrival: &Arrival,
 ) {
     let Some(connection) = binding(s, certificate) else {
         return;
@@ -112,7 +119,7 @@ async fn exchange(
         // computers. The other sessions and the time limit must not wait.
         let near = tokio::task::spawn_blocking(move || scan(local, peer));
         let outside = !near.await.unwrap_or(false);
-        let answer = run(s, rt, connection, first, outside)
+        let answer = run(s, rt, connection, first, outside, arrival)
             .await
             .unwrap_or_else(|reason| Message::CodeError { reason });
         let _ = write(s, answer).await;
@@ -138,6 +145,7 @@ async fn run(
     connection: Connection,
     first: Message,
     outside: bool,
+    arrival: &Arrival,
 ) -> Result<Message, Reason> {
     let request = Request::parse(connection, first).map_err(|_| Reason::Refused)?;
     let start = Start::from_request(&request, outside).map_err(reason)?;
@@ -152,7 +160,14 @@ async fn run(
     write(s, reply).await?;
     match proof.verify(read(s).await?) {
         // Only a proven device can be admitted, so this stands for nobody.
-        Ok(admission) => settle(rt, x, Some(admission), [0; 32]).await,
+        Ok(admission) => {
+            // From here on nobody may take its place. If somebody already has,
+            // the code must not be used up for an answer that never leaves.
+            if !arrival.keep() {
+                return Err(Reason::Busy);
+            }
+            settle(rt, x, Some(admission), [0; 32]).await
+        }
         Err(refusal) => {
             let _ = settle(rt, x, None, [0; 32]).await;
             Err(refusal)

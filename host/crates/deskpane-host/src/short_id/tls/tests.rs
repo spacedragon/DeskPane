@@ -1062,3 +1062,82 @@ async fn wrong_codes_over_tls_and_quic_count_together() {
     })
     .await
 }
+
+/// Opens connections that say nothing until the first of them has to go. By
+/// then every older one that could be replaced is gone as well.
+async fn crowd(desk: &Desk) -> Vec<TcpStream> {
+    let mut crowd = Vec::new();
+    for _ in 0..100 {
+        crowd.push(TcpStream::connect(desk.server.local_addr).await.unwrap());
+    }
+    assert!(!matches!(crowd[0].read(&mut [0]).await, Ok(1..)));
+    crowd
+}
+
+#[tokio::test]
+async fn a_crowd_only_replaces_a_pairing_before_its_proof() {
+    within(async {
+        let desk = Desk::new().await;
+        let code = desk.code(Purpose::LongTerm).await;
+        let mut early = desk.start(&code).await;
+        let strangers = crowd(&desk).await;
+        assert!(read(&mut early.wire.stream).await.is_err(), "it was replaced");
+        assert!(desk.saved().is_empty());
+        drop(strangers);
+
+        // The same code still works. This time the crowd comes after the proof.
+        let stall = desk.rt.store.stall_next_save();
+        let started = desk.start(&code).await;
+        let device = SecretKey::generate();
+        let pairing = started.finish(&device);
+        tokio::pin!(pairing);
+        let resume = tokio::select! {
+            result = &mut pairing => panic!("{result:?}"),
+            resume = stall => resume.unwrap(),
+        };
+        let _strangers = crowd(&desk).await;
+        drop(resume);
+        let token = pairing.await.unwrap();
+        let answer = desk.hello(&id(&device), &token).await;
+        assert!(matches!(answer, MessageBody::Welcome(_)), "{answer:?}");
+    })
+    .await
+}
+
+/// Its place is taken while its proof is on the way. Here nothing else ends the
+/// connection, so only the check after the proof keeps the code.
+#[tokio::test]
+async fn a_proof_that_comes_after_the_replacement_uses_up_nothing() {
+    within(async {
+        let mut desk = Desk::new().await;
+        let code = desk.code(Purpose::LongTerm).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let real = std::mem::replace(
+            &mut desk.server.local_addr,
+            listener.local_addr().unwrap(),
+        );
+        let arrivals = crate::arrivals::Arrivals::default();
+        let (arrival, closed) = arrivals.enter([127, 0, 0, 1].into()).unwrap();
+        let identity = desk.rt.store.load_or_generate_tls("localhost").unwrap();
+        let acceptor = crate::server::build_tls_acceptor(&identity).unwrap();
+        let (rt, certificate) = (desk.rt.clone(), desk.certificate);
+        let host = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            serve(stream, rt, peer, certificate, &arrival).await;
+        });
+        let started = desk.start(&code).await;
+        let _crowd: Vec<_> =
+            (0..100).map(|_| arrivals.enter([127, 0, 0, 1].into()).unwrap()).collect();
+        closed.await;
+        let device = SecretKey::generate();
+        assert_eq!(started.finish(&device).await, Err(Reason::Busy));
+        host.await.unwrap();
+        assert!(desk.saved().is_empty());
+
+        desk.server.local_addr = real;
+        desk.start(&code).await.finish(&device).await.unwrap();
+        assert_eq!(desk.saved().len(), 1);
+    })
+    .await
+}

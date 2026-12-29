@@ -1,7 +1,7 @@
 import { unpairHost } from './paired-transport.js';
 // One tab owns each browser identity. Never open its relay endpoint before
 // acquiring the lock, even for a pending retry or an explicit End visit.
-import { GAP_MS } from './reconnect.js';
+import { GAP_MS, retryClock } from './reconnect.js';
 import * as recovery from './visit-recovery.js';
 
 export const VISITS = 'deskpane.visits.v1';
@@ -52,7 +52,7 @@ export class Visits {
       // Quota or permission changes must not leave a stale automatic
       // reconnect after takeover, or block Disconnect and End visit.
       try { sessionStorage.removeItem(VISITS); } catch { /* Storage was disabled. */ }
-      this.#warn?.('storage');
+      this.#warn?.(ending.length ? 'end_storage' : 'storage');
     }
     for (const entry of this.#entries) {
       if (entry.visit && this.#locks.has(entry.id) && !entries.some((next) => next.visit === entry.visit)) recovery.forget(entry);
@@ -73,7 +73,22 @@ export class Visits {
 
   async #notify(entry, close) {
     // A live desktop can carry the end notice on its existing connection.
-    if (!close?.()) await this.#client(entry).end_visit();
+    if (close?.()) return;
+    // Bound binding and dialing together, including replacement notices.
+    // Abort before the caller releases this identity's lock.
+    const client = this.#client(entry);
+    let timer;
+    try {
+      const deadline = new Promise((_, reject) => {
+        timer = retryClock.schedule(() => {
+          reject(error('end_offline'));
+          client.abort();
+        }, 5000);
+      });
+      await Promise.race([client.end_visit(), deadline]);
+    } finally {
+      retryClock.cancel(timer);
+    }
   }
 
   async restore() {

@@ -201,8 +201,10 @@ export class Viewer {
     });
     this.render();
     if (delay === null) return this.#stopRetry(run, error);
-    this.#cover(run.resuming || run.busy ? { title: t('reconnecting'), busy: true }
-      : { title: t('connecting'), text: this.explain(error), busy: true });
+    const hint = run.transport.access === 'guest' && !run.busy
+      && ['connection_lost', 'host_unreachable', 'host_timeout'].includes(error.code) ? t('guest_restart') : '';
+    this.#cover(run.resuming || run.busy ? { title: t('reconnecting'), text: hint, busy: true }
+      : { title: t('connecting'), text: [this.explain(error), hint].filter(Boolean).join(' '), busy: true });
     // A hidden page cannot show anything. It continues when it is back.
     run.wait = retryClock.schedule(() => {
       run.wait = null;

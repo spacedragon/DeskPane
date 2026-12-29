@@ -220,14 +220,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let fallback = sandbox_root
         .clone()
         .or_else(|| {
-            home.map(|p| {
-                let downloads = p.join("Downloads");
-                if downloads.is_dir() {
-                    downloads
-                } else {
-                    p
-                }
-            })
+            home.map(super::path_safety::downloads_or)
         })
         .unwrap_or_else(default_transfer_dir);
     let default_dir = resolve_host_browse_path(

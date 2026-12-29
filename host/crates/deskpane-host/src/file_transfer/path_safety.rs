@@ -19,15 +19,88 @@ pub fn default_transfer_dir() -> PathBuf {
         }
     }
     if let Some(home) = user_home_dir() {
-        let downloads = home.join("Downloads");
-        if downloads.is_dir() {
-            return downloads;
-        }
-        if home.is_dir() {
-            return home;
+        let dir = downloads_or(home);
+        if dir.is_dir() {
+            return dir;
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// The Downloads folder of the user this thread acts for, or their home.
+pub(super) fn downloads_or(home: PathBuf) -> PathBuf {
+    own_downloads()
+        .into_iter()
+        .chain([home.join("Downloads")])
+        .find(|dir| dir.is_dir() && check_path(dir).is_ok())
+        .unwrap_or(home)
+}
+
+/// Where the system says this user's downloads are, and the usual place in
+/// their home. Either can be a link that the user made to another drive.
+#[cfg(windows)]
+fn own_downloads() -> Vec<PathBuf> {
+    use std::os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_NO_TOKEN},
+        Security::{TOKEN_IMPERSONATE, TOKEN_QUERY},
+        System::{
+            Com::CoTaskMemFree,
+            Threading::{GetCurrentThread, OpenThreadToken},
+        },
+        UI::Shell::{FOLDERID_Downloads, FOLDERID_Profile, SHGetKnownFolderPath},
+    };
+    #[cfg(test)]
+    if let Some(own) = tests::OWN.with_borrow(Clone::clone) {
+        return own;
+    }
+    // The service acts for the signed-in user on this thread only. Never take
+    // the folders of the service account for theirs.
+    let mut token = std::ptr::null_mut();
+    let access = TOKEN_QUERY | TOKEN_IMPERSONATE;
+    let user = if unsafe { OpenThreadToken(GetCurrentThread(), access, 1, &mut token) } != 0 {
+        Some(unsafe { OwnedHandle::from_raw_handle(token.cast()) })
+    } else if unsafe { GetLastError() } == ERROR_NO_TOKEN {
+        None
+    } else {
+        return Vec::new();
+    };
+    let folder = |id| unsafe {
+        let user = user.as_ref().map_or(std::ptr::null_mut(), |user| user.as_raw_handle());
+        let mut ptr = std::ptr::null_mut();
+        let found = SHGetKnownFolderPath(id, 0, user.cast(), &mut ptr) >= 0;
+        let dir = found.then(|| {
+            let len = (0..).take_while(|&i| *ptr.add(i) != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(ptr, len)))
+        });
+        CoTaskMemFree(ptr.cast());
+        dir
+    };
+    let usual = folder(&FOLDERID_Profile).map(|home| home.join("Downloads"));
+    folder(&FOLDERID_Downloads).into_iter().chain(usual).collect()
+}
+
+#[cfg(not(windows))]
+fn own_downloads() -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Some(own) = tests::OWN.with_borrow(Clone::clone) {
+        return own;
+    }
+    user_home_dir().map(|home| home.join("Downloads")).into_iter().collect()
+}
+
+/// Whether `path` is `dir` or below it, by name only.
+fn is_within(path: &Path, dir: &Path) -> bool {
+    let mut path = path.components();
+    dir.components().all(|part| {
+        path.next().is_some_and(|other| {
+            let (part, other) = (part.as_os_str(), other.as_os_str());
+            part == other || cfg!(windows) && part.eq_ignore_ascii_case(other)
+        })
+    }) && !path.any(|part| part == Component::ParentDir)
 }
 
 pub fn user_home_dir() -> Option<PathBuf> {
@@ -72,6 +145,14 @@ fn check_path(path: &Path) -> Result<(), String> {
         }
         let meta = fs::symlink_metadata(component).map_err(|e| e.to_string())?;
         if is_link(&meta) {
+            // The user decided where their own Downloads folder is. This is the
+            // last link that can matter: all below it was checked already.
+            if own_downloads()
+                .iter()
+                .any(|own| is_within(path, own) && is_within(own, component))
+            {
+                break;
+            }
             return Err("symbolic links are not allowed in transfer paths".into());
         }
     }
@@ -545,6 +626,99 @@ pub fn modified_ms(meta: &fs::Metadata) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Stands in for the Downloads folder of the user.
+        pub(super) static OWN: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A link to a folder, made the way a user without special rights can.
+    fn link(to: &Path, at: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([at, to])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        assert!(is_link(&fs::symlink_metadata(at).unwrap()));
+    }
+
+    #[test]
+    fn a_moved_downloads_folder_is_used_but_no_link_inside_it() {
+        // home is reached through a link as well, as on some systems.
+        let dir = tempfile::tempdir().unwrap();
+        let place = |name: &str| {
+            let place = dir.path().join(name);
+            fs::create_dir(&place).unwrap();
+            place
+        };
+        let (homes, moved, outside) = (place("homes"), place("moved"), place("outside"));
+        link(&homes, &dir.path().join("Users"));
+        let home = dir.path().join("Users");
+        let own = home.join("Downloads");
+        link(&moved, &own);
+        link(&outside, &moved.join("linked"));
+        fs::write(moved.join("ours.txt"), "ours").unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+        // Nobody said that this is the Downloads folder.
+        OWN.set(Some(Vec::new()));
+        assert!(canonical_existing_dir(&own).is_err());
+        assert!(collect_source_manifest(&own.join("ours.txt"), 9).is_err());
+
+        OWN.set(Some(vec![own.clone()]));
+        assert_eq!(downloads_or(home.clone()), own);
+        let moved = fs::canonicalize(&moved).unwrap();
+        assert_eq!(canonical_existing_dir(&own).unwrap(), moved);
+        assert_eq!(resolve_host_browse_path(own.to_str(), None).unwrap(), moved);
+        assert_eq!(list_directory_safe(&own, None).unwrap().0, moved);
+        assert_eq!(resolve_safe_destination(&own, "a/b.txt").unwrap(), moved.join("a").join("b.txt"));
+        assert_eq!(ensure_safe_dir_entry(&own, "DeskPane Clipboard").unwrap(), moved.join("DeskPane Clipboard"));
+        assert_eq!(collect_source_manifest(&own.join("ours.txt"), 9).unwrap().len(), 1);
+        #[cfg(windows)]
+        assert!(canonical_existing_dir(&home.join("DOWNLOADS")).is_ok());
+
+        // No name and no link below it leads out of it.
+        for name in ["../x", "linked/x", "linked", "a/../../x"] {
+            assert!(ensure_safe_parent_dirs(&own, name).is_err(), "{name}");
+            assert!(ensure_safe_dir_entry(&own, name).is_err(), "{name}");
+        }
+        for path in [own.join("linked"), own.join("linked").join("secret.txt")] {
+            assert!(canonical_existing_dir(&path).is_err());
+            assert!(resolve_host_browse_path(path.to_str(), None).is_err());
+            assert!(collect_source_manifest(&path, 9).is_err());
+        }
+        // Nor does it open the way to anything else behind a link.
+        for path in [home.clone(), own.join("..").join("Downloads"), home.join("Downloads2")] {
+            assert!(canonical_existing_dir(&path).is_err(), "{path:?}");
+        }
+        assert!(resolve_host_browse_path(own.to_str(), Some(&outside)).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+
+        // A place that transfers cannot use, or that is gone, is passed over.
+        #[cfg(windows)]
+        OWN.set(Some(vec![r"\\server\Downloads".into(), dir.path().join("gone")]));
+        #[cfg(not(windows))]
+        OWN.set(Some(vec![dir.path().join("gone")]));
+        assert_eq!(downloads_or(outside.clone()), outside);
+        OWN.set(None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_downloads_folder_is_that_of_the_user_the_thread_acts_for() {
+        use windows_sys::Win32::Security::{ImpersonateSelf, RevertToSelf, SecurityImpersonation};
+        let own = own_downloads();
+        assert!(own.last().unwrap().ends_with("Downloads"));
+        assert_ne!(unsafe { ImpersonateSelf(SecurityImpersonation) }, 0);
+        let acting = own_downloads();
+        assert_ne!(unsafe { RevertToSelf() }, 0);
+        assert_eq!(acting, own);
+    }
 
     #[test]
     fn rejects_traversal_and_reserved_names_while_allowing_utf8() {

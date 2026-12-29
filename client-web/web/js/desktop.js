@@ -26,6 +26,7 @@ export class Desktop {
   #turn = 0;
   #resumedAt = 0;
   #visible = true;
+  #stopsPending = 0;
   #streaming = null;
   #listening;
   #audioStream = AUDIO_STREAM + 1;
@@ -235,6 +236,10 @@ export class Desktop {
       this.#input.allow(null, 'window_blur');
       this.#relay('hidden');
       this.#announce(false);
+      // Health and stop replies share the ordered control stream. A quick
+      // foreground return can race both the last health and the last key.
+      this.#health = null;
+      this.#stopsPending++;
       this.#send('stop_stream', { stream_id: 0 });
       this.#streaming = null;
       this.#picture.stop();
@@ -264,7 +269,7 @@ export class Desktop {
     this.#heard = this.#now();
     if (this.#streaming !== null) {
       frame.turn = this.#turn;
-      this.#picture.accept(frame);
+      this.#picture.accept(frame, this.#health?.epoch);
     }
   }
 
@@ -303,11 +308,16 @@ export class Desktop {
       case 'ping':
         return this.#send('pong', payload);
       case 'video_health':
+        if (this.#stopsPending) return;
         this.#health = payload;
+        if (this.#picture.refreshPending) this.#picture.confirmRefresh(payload.epoch);
         return this.#gate();
       case 'video_stream_status':
         if (payload.stream_id !== 0) return;
         if (this.#lan && ['unsupported', 'error'].includes(payload.state)) return this.#relay('codec');
+        if (this.#stopsPending && payload.state === 'stopped' && payload.reason === 'stopped_by_client') {
+          this.#stopsPending--;
+        }
         // An answer to an earlier request can arrive after a new one.
         if (payload.state === 'stopped' && this.#streaming !== null) return;
         this.video = payload;

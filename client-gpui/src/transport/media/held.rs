@@ -35,21 +35,6 @@ impl VideoStreamProvider for Mock {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn stalled_reader_cannot_let_deltas_pass_the_repair() {
-    for (size, plan) in [
-        (1_761_137, Recovery::Normal),
-        (1_060_922, Recovery::Normal),
-        (130_386, Recovery::Normal),
-        (173_435, Recovery::Ltr(3)),
-        (130_386, Recovery::Compact),
-    ] {
-        timeout(Duration::from_secs(5), run(size, plan))
-            .await
-            .unwrap();
-    }
-}
-
-async fn run(size: usize, plan: Recovery) {
-    let guarded = plan != Recovery::Normal;
     let ep = || {
         deskpane_iroh::confine(
             Endpoint::builder(presets::Minimal).alpns(vec![ALPN_V2.to_vec()]),
@@ -59,7 +44,26 @@ async fn run(size: usize, plan: Recovery) {
         .unwrap()
         .bind()
     };
+    // This asks the system for its network interfaces, which takes seconds on
+    // some Windows computers. The limits below are only for the video.
     let (server, client) = (ep().await.unwrap(), ep().await.unwrap());
+    for (size, plan) in [
+        (1_761_137, Recovery::Normal),
+        (1_060_922, Recovery::Normal),
+        (130_386, Recovery::Normal),
+        (173_435, Recovery::Ltr(3)),
+        (130_386, Recovery::Compact),
+    ] {
+        timeout(Duration::from_secs(5), run(&server, &client, size, plan))
+            .await
+            .unwrap();
+    }
+    client.close().await;
+    server.close().await;
+}
+
+async fn run(server: &Endpoint, client: &Endpoint, size: usize, plan: Recovery) {
+    let guarded = plan != Recovery::Normal;
     let port = server
         .bound_sockets()
         .into_iter()
@@ -228,8 +232,6 @@ async fn run(size: usize, plan: Recovery) {
         assert!(q.last.unwrap() > 5);
     }
     video.stop();
-    client.close().await;
-    server.close().await;
 }
 async fn start_video(
     tx: &Connection,
@@ -275,13 +277,14 @@ async fn start_video(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn live_gate_recovers_after_the_missing_delta_then_resumes_on_same_connection() {
-    timeout(Duration::from_secs(10), recovery_cycle())
+    // It binds two endpoints, which takes seconds on some Windows computers.
+    let (_server, _client, tx, rx) = super::resume::pair().await;
+    timeout(Duration::from_secs(10), recovery_cycle(tx, rx))
         .await
         .unwrap();
 }
 
-async fn recovery_cycle() {
-    let (_server, _client, tx, rx) = super::resume::pair().await;
+async fn recovery_cycle(tx: Connection, rx: Connection) {
     let (video, sink, ctrl) = start_video(&tx, true).await;
     let ctrl = ctrl.unwrap();
     let push = |seq, size, key, recovery| {

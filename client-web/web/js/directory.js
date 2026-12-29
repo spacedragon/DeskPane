@@ -39,9 +39,13 @@ export class Directory {
     this.#cache = undefined;
   }
 
+  get waitSeconds() {
+    return Math.max(0, Math.ceil(((this.#blocked?.until ?? 0) - Date.now()) / 1000));
+  }
+
   async lookup(number) {
     if (this.#cache?.number === number) return this.#cache.route;
-    if (this.#blocked?.until > Date.now()) throw failure(this.#blocked.code);
+    if (this.waitSeconds) throw failure(this.#blocked.code);
     const route = await this.#request('numbers/' + number);
     this.#cache = { number, route };
     return route;
@@ -52,7 +56,9 @@ export class Directory {
   lookupHost(host, reserve) {
     if (this.#queries.has(host)) return this.#queries.get(host);
     const query = (async () => {
-      if (!/^[0-9a-f]{64}$/.test(host) || this.#blocked?.until > Date.now() || !await reserve()) return;
+      if (!/^[0-9a-f]{64}$/.test(host) || this.waitSeconds) return;
+      // A concurrent number lookup can start a cooldown during storage I/O.
+      if (!await reserve() || this.waitSeconds) return;
       const route = await this.#request('keys/' + host);
       if (route.host === host) return route;
     })().finally(() => this.#queries.delete(host));
@@ -87,7 +93,10 @@ export class Directory {
     }
     const limited = response?.status === 429 && body?.error === 'limited';
     const code = limited ? 'limited' : 'unavailable';
-    this.#blocked = { code, until: Date.now() + Math.min(MAX_WAIT, wait ?? this.#delay) * 1000 };
+    // The hour cap applies to our own backoff. A second pending lookup
+    // cannot shorten a wait the service already requested.
+    const until = Math.min(Number.MAX_SAFE_INTEGER, Date.now() + (wait ?? this.#delay) * 1000);
+    if (!this.#blocked || until >= this.#blocked.until) this.#blocked = { code, until };
     this.#delay = limited ? 15 : Math.min(MAX_WAIT, this.#delay * 2);
     throw failure(code);
   }

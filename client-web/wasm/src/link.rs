@@ -132,14 +132,7 @@ impl Client {
     /// lost. A Linux Host may first ask someone sitting in front of it, which
     /// `abort` can end. Opening again ends an attempt that is still running.
     pub async fn open(&self, sound: bool, automatic: bool, take_over: bool) -> Result<Session, JsValue> {
-        self.abort();
-        let attempt = self.endpoint.borrow().newest();
-        let endpoint = self.bind().await?;
-        let held = self.endpoint.borrow_mut().hold(attempt, endpoint.clone());
-        if let Err(endpoint) = held {
-            release(endpoint);
-            return Err(refused("connection_lost"));
-        }
+        let (attempt, endpoint) = self.begin().await?;
         let session = self.greet(&endpoint, sound, automatic, take_over && !automatic).await;
         // Whoever began a newer attempt has already released this endpoint.
         let Some(endpoint) = self.endpoint.borrow_mut().finish(attempt) else {
@@ -153,6 +146,20 @@ impl Client {
 }
 
 impl Client {
+    /// Register the pending dial before it can use this identity. An abort
+    /// during binding also prevents a late endpoint from starting a dial.
+    pub(crate) async fn begin(&self) -> Result<(u32, Endpoint), JsValue> {
+        self.abort();
+        let attempt = self.endpoint.borrow().newest();
+        let endpoint = self.bind().await?;
+        let held = self.endpoint.borrow_mut().hold(attempt, endpoint.clone());
+        if let Err(endpoint) = held {
+            release(endpoint);
+            return Err(refused("connection_lost"));
+        }
+        Ok((attempt, endpoint))
+    }
+
     pub(crate) async fn bind(&self) -> Result<Endpoint, JsValue> {
         let transport = QuicTransportConfig::builder()
             .datagram_receive_buffer_size(Some(64 * 1024))
