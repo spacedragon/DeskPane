@@ -461,6 +461,7 @@ mod tests {
             auth_token: String::new(),
             clipboard_enabled: false,
             selected_display_id: None,
+            client_id: None,
         };
         let key = id.to_string();
         assert!(!already_paired(&key, &ticket, &[]));

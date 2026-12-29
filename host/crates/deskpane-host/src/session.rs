@@ -1362,13 +1362,18 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
     let ip = arrival.map(|arrival| arrival.ip);
+    // Anybody can cause this over TCP as often as they like.
+    let failed = |why: &str| match arrival {
+        Some(arrival) => arrival.failed(why),
+        None => tracing::warn!("{why}"),
+    };
     // First message must be either PairRequest or Hello.
     let (first_msg,intent) =
         match tokio::time::timeout(Duration::from_secs(10), crate::short_id::initial(&mut stream,&runtime,ip,iroh_conn.as_ref().map(|c| c.remote_id()))).await {
             Ok(Ok(Some(msg))) => msg,
             Ok(Ok(None)) => return,
             Ok(Err(_)) => {
-                tracing::warn!("invalid initial message");
+                failed("invalid initial message");
                 let _ = write_message(
                     &mut stream,
                     &WireMessage::v1(MessageBody::Error(ErrorMessage {
@@ -1381,7 +1386,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 return;
             }
             Err(_) => {
-                tracing::warn!("initial handshake timed out");
+                failed("initial handshake timed out");
                 return;
             }
         };
@@ -1390,7 +1395,12 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
     let diagnostic_ids = matches!(&first_msg.body,
         MessageBody::Hello(hello) if hello.capabilities.diagnostic_ids);
     let identity_ok = match &first_msg.body {
-        MessageBody::PairRequest(req) => matches_peer(peer, &req.client_id),
+        // A code of six digits proves no device, so it cannot give a name
+        // that stands for a proven one.
+        MessageBody::PairRequest(req) => {
+            matches_peer(peer, &req.client_id)
+                && !req.client_id.starts_with(deskpane_code::TLS_PREFIX)
+        }
         MessageBody::Hello(hello) => matches_peer(peer, &hello.client_id),
         _ => true,
     };

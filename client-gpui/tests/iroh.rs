@@ -87,6 +87,7 @@ async fn ticket_pair_save_reconnect_and_control() {
             auth_token: outcome.auth_token.unwrap(),
             clipboard_enabled: true,
             selected_display_id: None,
+            client_id: None,
         }, &pair_store.load())
         .unwrap();
     let record = pair_store.load().hosts.remove(0);
@@ -435,6 +436,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
             auth_token: outcome.auth_token.unwrap(),
             clipboard_enabled: false,
             selected_display_id: None,
+            client_id: None,
         },
         "legacy".into(),
         "MacMediaTest".into(),
@@ -764,6 +766,7 @@ async fn live_vm_4k_stream_probe() {
         auth_token: outcome.auth_token.unwrap(),
         clipboard_enabled: true,
         selected_display_id: None,
+        client_id: None,
     };
     if save_home.is_some() {
         let store = PairingStore::new(key_dir.join("client_hosts.json"));
@@ -1065,6 +1068,7 @@ async fn end_to_end_iroh_datagram_opus_decodes_via_native_bridge() {
         auth_token: outcome.auth_token.unwrap(),
         clipboard_enabled: false,
         selected_display_id: None,
+        client_id: None,
     };
 
     let (bridge, _shared_video, _frame_wakeup_rx, _bridge_ev_rx) = NativeBridge::decode_only();

@@ -28,6 +28,7 @@ fn record(id: &str, address: String, port: u16, fingerprint: String) -> Target {
             auth_token: "not sent by a check".into(),
             clipboard_enabled: false,
             selected_display_id: None,
+            client_id: None,
         },
         hint: None,
     }

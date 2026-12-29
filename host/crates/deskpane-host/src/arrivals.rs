@@ -128,7 +128,7 @@ impl Arrival {
 
     pub(crate) fn failed(&self, why: impl std::fmt::Display) {
         if let Some(count) = self.list.0.lock().unwrap().failed.add() {
-            tracing::warn!(ip = %self.ip, count, "TLS handshake failed: {why}");
+            tracing::warn!(ip = %self.ip, count, "TCP connection refused before signing in: {why}");
         }
     }
 }

@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     config::{HostStore, PairedClient},
     desktop::mock::MockDesktopBackend,
+    session::handle_from,
 };
 use deskpane_protocol::{
     read_message, write_message, Capabilities, Hello, MessageBody, PairRequest, WireMessage,
@@ -52,7 +53,12 @@ impl Desk {
         let (near, far) = duplex(1 << 16);
         let (arrival, closed) = self.arrivals.enter([127, 0, 0, 1].into()).unwrap();
         let acceptor = build_tls_acceptor(&self.identity).unwrap();
-        let work = serve(far, acceptor, self.runtime.clone(), arrival);
+        let runtime = self.runtime.clone();
+        let work = async move {
+            if let Some(stream) = handshake(far, acceptor, &arrival).await {
+                handle_from(stream, runtime, None, None, Some(&arrival)).await;
+            }
+        };
         let task = tokio::spawn(async move {
             tokio::select! { biased; () = closed => (), () = work => () }
         });

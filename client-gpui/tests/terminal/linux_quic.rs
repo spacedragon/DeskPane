@@ -163,6 +163,7 @@ async fn direct_echo_resume_and_revoke() {
         cert_fingerprint: paired.cert_fingerprint,
         auth_token: paired.auth_token.unwrap(),
         selected_display_id: None,
+        client_id: None,
         clipboard_enabled: false,
     };
     let open = || Tab::new(record.clone(), &client, transport.clone());

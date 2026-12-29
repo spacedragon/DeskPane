@@ -154,6 +154,7 @@ mod tests {
             auth_token: String::new(),
             clipboard_enabled: false,
             selected_display_id: None,
+            client_id: None,
         }
     }
 

@@ -110,6 +110,17 @@ impl AppController {
         self.standby_router(None)
     }
 
+    /// Over TCP a Host sends no picture. A capture card may still show it, also
+    /// one that is chosen but not connected right now.
+    pub(in crate::ui) fn has_no_picture(&self) -> bool {
+        let over_tcp = self
+            .selected_host()
+            .is_some_and(|host| transport_kind_for_host(host) != TransportKind::Iroh);
+        let card = self.video_devices.iter().any(|d| d.is_external || d.is_test_pattern);
+        let chosen = self.selected_router().preference;
+        over_tcp && !card && !matches!(chosen, VideoSourcePreference::LocalDevice { .. })
+    }
+
     fn standby_router(&self, source_override: Option<String>) -> VideoSourceRouter {
         let network_host = self.selected_host()
             .is_some_and(|h| transport_kind_for_host(h) == TransportKind::Iroh);

@@ -6,11 +6,12 @@ use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
 use crate::arrivals::{Arrival, Arrivals, Door, HANDSHAKE};
 use crate::config::TlsIdentity;
-use crate::session::{handle_from, HostRuntime};
+use crate::session::HostRuntime;
+use crate::short_id;
 
 #[allow(deprecated)]
 fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -63,6 +64,7 @@ pub async fn start_tls_server(
     runtime: Arc<HostRuntime>,
 ) -> Result<RunningHostServer, String> {
     let acceptor = build_tls_acceptor(identity)?;
+    let certificate = short_id::tls::certificate(identity);
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("bind {bind_addr} failed: {e}"))?;
@@ -72,13 +74,16 @@ pub async fn start_tls_server(
 
     let join_handle = tokio::spawn(async move {
         let mut policy = Box::pin(runtime.watch_state());
+        let mut codes = Box::pin(short_id::maintain_without_quic(runtime.clone()));
         let (arrivals, mut door) = (Arrivals::default(), Door::default());
         loop {
             tokio::select! {
                 () = &mut policy => unreachable!("runs until the server stops"),
+                () = &mut codes => unreachable!("runs until the server stops"),
                 shutdown = &mut shutdown_rx => {
                     tracing::info!("TLS server shutting down");
                     drop(policy);
+                    drop(codes);
                     drop(listener);
                     if shutdown.is_ok() {
                         runtime.finish_saves().await;
@@ -90,7 +95,13 @@ pub async fn start_tls_server(
                         continue;
                     };
                     let _ = tcp_stream.set_nodelay(true);
-                    let work = serve(tcp_stream, acceptor.clone(), runtime.clone(), arrival);
+                    let (acceptor, runtime) = (acceptor.clone(), runtime.clone());
+                    let work = async move {
+                        if let Some(stream) = handshake(tcp_stream, acceptor, &arrival).await {
+                            short_id::tls::serve(stream, runtime, peer_addr, certificate, &arrival)
+                                .await;
+                        }
+                    };
                     tokio::spawn(async move {
                         tokio::select! {
                             biased;
@@ -110,20 +121,20 @@ pub async fn start_tls_server(
     })
 }
 
-async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     acceptor: TlsAcceptor,
-    runtime: Arc<HostRuntime>,
-    arrival: Arrival,
-) {
+    arrival: &Arrival,
+) -> Option<TlsStream<S>> {
     match tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
-        Ok(Ok(tls_stream)) => {
+        Ok(Ok(stream)) => {
             tracing::debug!(ip = %arrival.ip, "TLS handshake succeeded");
-            handle_from(tls_stream, runtime, None, None, Some(&arrival)).await;
+            return Some(stream);
         }
-        Ok(Err(e)) => arrival.failed(e),
-        Err(_) => arrival.failed("no answer in time"),
+        Ok(Err(e)) => arrival.failed(format_args!("TLS handshake failed: {e}")),
+        Err(_) => arrival.failed("TLS handshake timed out"),
     }
+    None
 }
 
 #[cfg(test)]

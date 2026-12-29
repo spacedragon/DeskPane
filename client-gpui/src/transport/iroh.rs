@@ -33,6 +33,19 @@ pub struct IrohTransport {
     kept: Option<Arc<SharedEndpoint>>,
     #[cfg(test)]
     v6: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    bind: Bind,
+}
+
+/// What the system does when a test asks for sockets.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Bind {
+    #[default]
+    Works,
+    Fails,
+    /// It works, but only after this time.
+    Takes(Duration),
 }
 
 #[derive(Clone)]
@@ -78,7 +91,15 @@ impl IrohTransport {
             kept: None,
             #[cfg(test)]
             v6: Default::default(),
+            #[cfg(test)]
+            bind: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn binding(mut self, bind: Bind) -> Self {
+        self.bind = bind;
+        self
     }
 
     /// From now on this device and its clones have only an IPv6 loopback
@@ -250,6 +271,12 @@ impl IrohTransport {
         mode: RelayMode,
         lan: Option<&mut deskpane_iroh::EndpointAddr>,
     ) -> Result<Option<Endpoint>, String> {
+        #[cfg(test)]
+        match self.bind {
+            Bind::Works => {}
+            Bind::Fails => return Err(tr::network_error().into()),
+            Bind::Takes(time) => tokio::time::sleep(time).await,
+        }
         let secret = self.secret().await?;
         let builder = Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())

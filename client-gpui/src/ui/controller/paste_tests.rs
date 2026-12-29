@@ -499,6 +499,7 @@ impl Session<'_> {
             auth_token: "test".into(),
             clipboard_enabled: enabled,
             selected_display_id: None,
+            client_id: None,
         }
     }
 
