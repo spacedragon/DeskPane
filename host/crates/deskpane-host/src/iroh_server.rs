@@ -55,7 +55,7 @@ impl Default for IrohConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            directory_url: if cfg!(test) { "off" } else { "https://id.deskpane.app" }.into(),
+            directory_url: if cfg!(test) { "off" } else { crate::directory::PUBLIC_DIRECTORY }.into(),
             relay_url: None,
             bind_port: None,
         }
@@ -244,7 +244,6 @@ impl IrohServer {
                 "fixed QUIC UDP port {target_port} unavailable, using {ports}"
             );
         }
-        runtime.codes().custom_relay = config.relay_url.is_some() && !relay_off;
         runtime.codes().endpoint =
             crate::pairing::CodeEndpoint::from_sockets(endpoint.id(), &bound_sockets);
         tracing::info!(
@@ -270,7 +269,7 @@ impl IrohServer {
             }
         };
         let directory = use_relay.then(|| crate::directory::Directory::start(
-            runtime.clone(), endpoint.clone(), secret, config.directory_url,
+            runtime.clone(), endpoint.clone(), secret, config.directory_url, config.relay_url.is_none(),
         )).flatten();
         let owner = runtime.clone();
         let maintenance = tokio::spawn(crate::short_id::maintain(runtime.clone()));

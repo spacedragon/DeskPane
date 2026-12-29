@@ -678,7 +678,7 @@ impl HostRuntime {
         codes.offer_generation = rand::random();
         codes.offer_audio = audio;
         codes.long_term = purpose == Purpose::LongTerm;
-        codes.created = true;
+        codes.created = codes.directory != crate::directory::DirectoryAccess::Off;
         Ok(display)
     }
     pub async fn revoke_code(&self) -> deskpane_host_core::Revocation {
