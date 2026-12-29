@@ -27,8 +27,14 @@ const TRIES: u8 = 5;
 pub enum Change {
     /// Only counts once it is saved. `attempt` is the exchange with a code
     /// that it came from, `request` whatever its sender knows it by. It takes
-    /// the place of the pairings in `replaces` and of no newer one.
-    Pair { record: PairedHostRecord, replaces: Vec<Grant>, attempt: Option<Attempt>, request: u64 },
+    /// the place of what this app knows, a pairing or none (see `expected`), so
+    /// it undoes neither a newer pairing nor a removal by another client.
+    Pair {
+        record: PairedHostRecord,
+        expected: Vec<Option<Grant>>,
+        attempt: Option<Attempt>,
+        request: u64,
+    },
     /// Only counts once it is saved.
     Unpair(PairedHostRecord),
     /// The grants are the pairings of the Host that the user can have meant.
@@ -69,21 +75,21 @@ impl Change {
             return Err(io::Error::other("Saved pairings changed"));
         }
         match self {
-            Self::Pair { record, replaces, .. } => {
+            Self::Pair { record, expected, .. } => {
                 if is_visit(&record.host_id) {
                     return Err(io::Error::other("a visit is never saved"));
                 }
                 let new = serde_json::to_value(record)?;
-                let Some(index) = position(&saved, &record.host_id)? else {
-                    hosts.push(new);
-                    return Ok(true);
-                };
-                let found = Grant::of(&saved[index]);
+                let index = position(&saved, &record.host_id)?;
+                let found = index.map(|index| Grant::of(&saved[index]));
                 // An earlier try may have written the new one without telling.
-                if !replaces.contains(&found) && found != Grant::of(record) {
-                    return Err(io::Error::other("Another client has paired with the Host"));
+                if !expected.contains(&found) && found != Some(Grant::of(record)) {
+                    return Err(io::Error::other("Another client has changed the pairing"));
                 }
-                hosts[index] = new;
+                match index {
+                    Some(index) => hosts[index] = new,
+                    None => hosts.push(new),
+                }
             }
             Self::Unpair(host) => {
                 hosts.remove(granted(&saved, &host.host_id, &[Grant::of(host)])?);
@@ -258,8 +264,11 @@ impl Pairings {
 
     /// Saves a pairing in place of the one that this app knows by now.
     pub fn pair(self: &Arc<Self>, record: PairedHostRecord, attempt: Option<Attempt>, request: u64) {
-        let replaces = self.grants(&record.host_id);
-        self.change(Change::Pair { record, replaces, attempt, request });
+        // Before and after the changes that are not saved yet. Each of them
+        // can still fail.
+        let expected = [self.shown(), self.newest()]
+            .map(|list| list.hosts.iter().find(|h| h.host_id == record.host_id).map(Grant::of));
+        self.change(Change::Pair { record, expected: expected.into(), attempt, request });
     }
 
     pub fn set_clipboard(self: &Arc<Self>, host_id: &str, enabled: bool) {

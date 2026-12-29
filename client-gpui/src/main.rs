@@ -345,9 +345,11 @@ fn main() {
                 };
                 #[cfg(windows)]
                 let quit_on_close = || true;
+                let ctrl_closed = controller.clone();
                 AppController::watch_last_window(
                     cx, controller.read(cx).host_client.clone(),
-                    controller.read(cx).everything_is_saved(), quit_on_close, quit.clone(),
+                    controller.read(cx).everything_is_saved(), quit_on_close,
+                    move |cx| ctrl_closed.update(cx, AppController::last_window_closed),
                 );
             }
             cx.on_action(move |_: &QuitApp, cx| quit(cx));
