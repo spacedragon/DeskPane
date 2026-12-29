@@ -67,6 +67,18 @@ fn selection(snapshot: &iroh::endpoint::PathList<'_>) -> Result<SocketAddr, &'st
     selected(paths.iter().map(|(chosen, addr)| (*chosen, false, addr)))
 }
 
+/// Whether both ends of a TCP connection are in one physical network, by the
+/// same rules as a selected QUIC path.
+pub fn tcp_in_lan(local: SocketAddr, peer: SocketAddr) -> bool {
+    let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+    if !candidate(peer) {
+        return false;
+    }
+    let nets: Vec<_> = interfaces::networks().collect();
+    interfaces::source(peer, &nets, true)
+        .is_some_and(|(net, _)| local.ip().to_canonical() == IpAddr::V4(net.addr()))
+}
+
 /// Wait for selection on *this* connection. Never promote an open IP candidate
 /// to a selected path. A selected relay is a terminal failure, not a fallback.
 pub async fn wait_direct(c: &Connection) -> Result<SocketAddr, &'static str> {

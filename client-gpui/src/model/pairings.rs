@@ -13,7 +13,7 @@ use parking_lot::{Condvar, Mutex};
 use serde_json::Value;
 
 use super::{
-    pending::PendingStore,
+    pending::{PendingStore, Place},
     store::{ClientPrefsStore, ClientStoreData, Grant, PairedHostRecord, PairingStore, is_visit},
 };
 use crate::transport::RouteRefresh;
@@ -99,6 +99,9 @@ impl Change {
                 else {
                     return Err(io::Error::other("Invalid pairing"));
                 };
+                // The new token may belong to another name, or to the general one
+                // of this app. Then the record has no such key.
+                host.remove("clientId");
                 if *settings {
                     // Without a choice of a screen the record has no such key.
                     host.remove("selectedDisplayId");
@@ -287,7 +290,7 @@ impl Pairings {
         // can still fail.
         let expected = [self.shown(), self.newest()]
             .map(|list| list.hosts.iter().find(|h| h.host_id == record.host_id).map(Grant::of));
-        let known = record.endpoint_id().map(|id| self.pending.known(id)).unwrap_or_default();
+        let known = self.pending.known(&Place::of(&record));
         let expected = expected.into();
         self.change(Change::Pair { record, expected, attempt, known, request, settings: false });
     }
@@ -472,10 +475,7 @@ impl Pairings {
     fn clean_up(&self, change: &Change) {
         let result = match change {
             Change::Pair { record, attempt, known, .. } => {
-                match record.endpoint_id() {
-                    Some(id) => self.pending.paired(id, attempt.as_ref(), known),
-                    None => Ok(()),
-                }
+                self.pending.paired(&Place::of(record), attempt.as_ref(), known)
             }
             Change::Unpair(host) => self.prefs.forget(&host.host_id),
             _ => Ok(()),

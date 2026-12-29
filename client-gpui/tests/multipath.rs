@@ -23,6 +23,7 @@ fn record(addr: EndpointAddr) -> PairedHostRecord {
         auth_token: "fixture".into(),
         clipboard_enabled: false,
         selected_display_id: None,
+        client_id: None,
     }
 }
 

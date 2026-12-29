@@ -1388,7 +1388,12 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
     let diagnostic_ids = matches!(&first_msg.body,
         MessageBody::Hello(hello) if hello.capabilities.diagnostic_ids);
     let identity_ok = match &first_msg.body {
-        MessageBody::PairRequest(req) => matches_peer(peer, &req.client_id),
+        // A code of six digits proves no device, so it cannot give a name
+        // that stands for a proven one.
+        MessageBody::PairRequest(req) => {
+            matches_peer(peer, &req.client_id)
+                && !req.client_id.starts_with(deskpane_code::TLS_PREFIX)
+        }
         MessageBody::Hello(hello) => matches_peer(peer, &hello.client_id),
         _ => true,
     };

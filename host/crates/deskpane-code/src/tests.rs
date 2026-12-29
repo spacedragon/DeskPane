@@ -104,7 +104,7 @@ fn both_purposes() {
             v.finish("App".into(), Kind::App, Some(&device)).unwrap(),
         ))
         .unwrap();
-    assert!(a.identity == device.public());
+    assert!(a.identity == Some(device.public()));
 }
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -134,8 +134,8 @@ fn connection_fields() {
         let (client, mut start) = begin();
         let mut c = conn();
         match field {
-            0 => c.host = key(5).public(),
-            1 => c.client = key(5).public(),
+            0 => c.host = *key(5).public().as_bytes(),
+            1 => c.client = Some(key(5).public()),
             2 => c.exporter.0[0] ^= 1,
             _ => {
                 if let Message::CodeStart { entry, .. } = &mut start {
@@ -161,7 +161,7 @@ fn retry_and_purpose() {
             *e = entry()
         }
         let r = Request::parse(conn(), wire(start)).unwrap();
-        assert!(r.entry().is_none() && r.retry_key() == Some(conn().client));
+        assert!(r.entry().is_none() && r.retry_key() == conn().client);
         let (_, reply) = r.answer_retry(Some(&kept)).ok().unwrap();
         assert_eq!(client.check(reply).is_ok(), p == Temporary);
     }
@@ -169,7 +169,7 @@ fn retry_and_purpose() {
     let kept = h.verify(finish(v)).unwrap().keep(code());
     let (_, start) = Client::retry(conn(), code(), LongTerm, kept.attempt()).unwrap();
     let mut c = conn();
-    c.client = key(6).public();
+    c.client = Some(key(6).public());
     assert!(matches!(
         Request::parse(c, start).unwrap().answer_retry(Some(&kept)),
         Err(Reason::RetryUnknown)
@@ -187,8 +187,8 @@ fn device_proof() {
         let mut c = conn();
         let mut num = Number::canonical("482913053").unwrap();
         match field {
-            1 => c.host = key(6).public(),
-            2 => c.client = key(6).public(),
+            1 => c.host = *key(6).public().as_bytes(),
+            2 => c.client = Some(key(6).public()),
             3 => c.exporter.0[1] ^= 1,
             4 => num = Number::canonical("100000006").unwrap(),
             _ => (),
@@ -273,8 +273,8 @@ fn bounds() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn identifiers_and_domain() {
     let c = conn();
-    assert!(c.ids().server == Some(c.host.as_bytes().as_slice()));
-    assert!(c.ids().client == Some(c.client.as_bytes().as_slice()));
+    assert!(c.ids().server == Some(c.host.as_slice()));
+    assert!(c.ids().client == Some(c.client.unwrap().as_bytes().as_slice()));
     assert!(c
         .context(Temporary, None, [0; 16], false)
         .starts_with(b"\0\x0fdeskpane/code/1"));
@@ -319,7 +319,7 @@ fn app_requires_persistent_identity() {
     let a = h
         .verify(wire(v.finish("App".into(), Kind::App, None).unwrap()))
         .unwrap();
-    assert!(a.identity == key(4).public());
+    assert!(a.identity == Some(key(4).public()));
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -518,4 +518,123 @@ fn invisible_names_get_the_fallback() {
         };
         assert!(result.frame().is_err());
     }
+}
+
+fn tls() -> Connection {
+    Connection::tls([7; 32], Bytes([3; 32]))
+}
+fn pass() -> Option<Entry> {
+    Some(Entry::Pass(Bytes([5; 32])))
+}
+/// An exchange over TLS up to the finish of the client.
+fn tls_exchange(p: Purpose, kept: Option<&Kept>) -> (Host, Verified) {
+    let (client, start) = match kept {
+        None => Client::start(tls(), code(), pass()),
+        Some(kept) => Client::retry_with(tls(), code(), LongTerm, kept.attempt(), pass()),
+    }
+    .unwrap();
+    let request = Request::parse(tls(), wire(start)).unwrap();
+    assert!(request.over_tls() && request.peer().is_none() && request.retry_key().is_none());
+    // Unlike over QUIC, also a retry has to show where it comes from.
+    assert!(matches!(request.entry(), Some(Entry::Pass(_))));
+    assert_eq!(request.is_retry(), kept.is_some());
+    let (host, reply) = match kept {
+        None => request.answer(Some((&code(), p))).unwrap(),
+        Some(kept) => request.answer_retry(Some(kept)).ok().unwrap(),
+    };
+    (host, client.check(wire(reply)).unwrap())
+}
+
+#[test]
+fn tls_proves_the_device_only_with_its_signature() {
+    let (h, v) = tls_exchange(LongTerm, None);
+    let a = h.verify(finish(v)).unwrap();
+    assert!(a.over_tls() && a.identity == Some(key(4).public()));
+    // The client cannot leave it out, and the Host does not accept that.
+    let (_, v) = tls_exchange(LongTerm, None);
+    assert!(v.finish("App".into(), Kind::App, None).is_err());
+    let (h, v) = tls_exchange(LongTerm, None);
+    let mut stripped = finish(v);
+    if let Message::CodeFinish { device, .. } = &mut stripped {
+        *device = None;
+    }
+    assert_eq!(h.verify(wire(stripped)).err(), Some(Reason::Refused));
+    // A signature for another connection.
+    let (_, other) = exchange(LongTerm);
+    let Message::CodeFinish { device: copied, .. } = finish(other) else {
+        panic!()
+    };
+    let (h, v) = tls_exchange(LongTerm, None);
+    let mut stolen = finish(v);
+    if let Message::CodeFinish { device, .. } = &mut stolen {
+        *device = copied;
+    }
+    assert_eq!(h.verify(stolen).err(), Some(Reason::Refused));
+    // A temporary code proves only that the code is right.
+    let (h, v) = tls_exchange(Temporary, None);
+    let a = h.verify(finish(v)).unwrap();
+    assert!(a.identity.is_none() && a.purpose == Temporary);
+}
+
+#[test]
+fn tls_binds_certificate_exporter_and_entry() {
+    let context = tls().context(LongTerm, None, [0; 16], false);
+    let field = [&[0, 32][..], &[7; 32], &[0, 3], b"tls"].concat();
+    assert!(context.windows(field.len()).any(|part| part == field));
+    for changed in [
+        Connection::tls([8; 32], Bytes([3; 32])),
+        Connection::tls([7; 32], Bytes([4; 32])),
+        conn(),
+    ] {
+        let (client, start) = Client::start(tls(), code(), pass()).unwrap();
+        let request = Request::parse(changed, start).unwrap();
+        let (_, reply) = request.answer(Some((&code(), LongTerm))).unwrap();
+        assert!(client.check(reply).is_err());
+    }
+}
+
+#[test]
+fn tls_retry_needs_the_device_of_the_pairing() {
+    let (h, v) = tls_exchange(LongTerm, None);
+    let kept = h.verify(finish(v)).unwrap().keep(code());
+    let (h, v) = tls_exchange(LongTerm, Some(&kept));
+    let a = h.verify(finish(v)).unwrap();
+    assert!(a.identity == Some(key(4).public()) && a.attempt == kept.attempt());
+    // Another device, a missing signature and a wrong one.
+    for case in 0..3 {
+        let (h, v) = tls_exchange(LongTerm, Some(&kept));
+        let device = key(if case == 0 { 5 } else { 4 });
+        let mut message = v.finish("App".into(), Kind::App, Some(&device)).unwrap();
+        if let Message::CodeFinish { device, .. } = &mut message {
+            match case {
+                1 => *device = None,
+                2 => device.as_mut().unwrap().signature.0[0] ^= 1,
+                _ => {}
+            }
+        }
+        assert_eq!(h.verify(message).err(), Some(Reason::RetryUnknown), "{case}");
+    }
+    // The code comes first.
+    let (h, v) = tls_exchange(LongTerm, Some(&kept));
+    let mut message = finish(v);
+    if let Message::CodeFinish { ke3, .. } = &mut message {
+        ke3.0[0] ^= 1;
+    }
+    assert_eq!(h.verify(message).err(), Some(Reason::Refused));
+}
+
+#[test]
+fn a_result_is_repeated_only_over_its_own_kind_of_connection() {
+    let (h, v) = tls_exchange(LongTerm, None);
+    let over_tls = h.verify(finish(v)).unwrap().keep(code());
+    let (h, v) = exchange(LongTerm);
+    let over_quic = h.verify(finish(v)).unwrap().keep(code());
+    let device = Connection::new(key(1).public(), key(4).public(), Bytes([9; 32]));
+    let (_, start) = Client::retry(device, code(), LongTerm, over_tls.attempt()).unwrap();
+    let device = Connection::new(key(1).public(), key(4).public(), Bytes([9; 32]));
+    let request = Request::parse(device, start).unwrap();
+    assert_eq!(request.answer_retry(Some(&over_tls)).err(), Some(Reason::RetryUnknown));
+    let (_, start) = Client::retry(tls(), code(), LongTerm, over_quic.attempt()).unwrap();
+    let request = Request::parse(tls(), start).unwrap();
+    assert_eq!(request.answer_retry(Some(&over_quic)).err(), Some(Reason::RetryUnknown));
 }

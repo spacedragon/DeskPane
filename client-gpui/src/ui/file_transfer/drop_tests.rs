@@ -85,6 +85,7 @@ impl Host {
             auth_token: "token".into(),
             clipboard_enabled: false,
             selected_display_id: None,
+            client_id: None,
         };
         Self {
             tokio: Some(tokio),

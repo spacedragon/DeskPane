@@ -237,7 +237,7 @@ fn an_unfinished_connection_can_be_repeated_with_its_code() {
         let addr = EndpointAddr::new(id).with_ip_addr("127.0.0.1:1".parse().unwrap());
         let address = format!("{}{}", deskpane_iroh::PREFIX, EndpointTicket::new(addr));
         let store = pending();
-        store.add(crate::model::pending::Pending::new([7; 16], address)).unwrap();
+        store.add(crate::model::pending::Pending::new([7; 16], Place::Quic(address))).unwrap();
         dialog(control, |view, cx| {
             // The list is read without holding up the window.
             draw(cx);
@@ -321,7 +321,7 @@ fn a_pasted_link_replaces_the_attempt_that_was_chosen_before() {
                 let lost = Unconfirmed {
                     attempt: [7; 16],
                     purpose: deskpane_code::Purpose::LongTerm,
-                    address: format!("{}{}", deskpane_iroh::PREFIX, EndpointTicket::new(addr)),
+                    place: Place::Quic(format!("{}{}", deskpane_iroh::PREFIX, EndpointTicket::new(addr))),
                     key: None,
                 };
                 enter(&view, Field::Code, "", cx);
@@ -438,6 +438,7 @@ fn the_form_is_locked_until_its_answer_arrives() {
                 auth_token: "token".into(),
                 clipboard_enabled: false,
                 selected_display_id: None,
+                client_id: None,
             };
             let granted = Granted { attempt: [7; 16], record, visit: None };
             answer(&view, requests(&view, cx), Ok(granted), cx);
@@ -506,6 +507,8 @@ fn every_failure_is_shown_next_to_its_field() {
         (Failure::NoAnswer, General, tr::host_silent()),
         (Failure::AddressUnreachable, Address, tr::address_silent()),
         (Failure::NoEndpoint, Address, tr::host_without_endpoint()),
+        (Failure::DirectRequired, Code, tr::visit_needs_udp()),
+        (Failure::DirectUnclear, Code, tr::visit_needs_udp_unclear()),
         (Failure::WrongCode, Code, tr::code_wrong()),
         (Failure::WrongRetryCode, Code, tr::retry_code_wrong()),
         (Failure::CodeUsed, Code, tr::code_used()),
@@ -616,6 +619,7 @@ fn office() -> PairedHostRecord {
         auth_token: "token".into(),
         clipboard_enabled: false,
         selected_display_id: None,
+        client_id: None,
     }
 }
 
@@ -642,7 +646,7 @@ fn hiding_the_window_cancels_like_closing_it() {
             enter(&view, Field::Code, CODE, cx);
             for approval in [true, false] {
                 let record = office();
-                let lost = Pending::new([9; 16], record.address.clone());
+                let lost = Pending::new([9; 16], Place::Quic(record.address.clone()));
                 let request = ctrl.update(cx, |ctrl, _| {
                     // The Host has the code already, and its result is on the way.
                     pending().add(lost.clone()).unwrap();
@@ -698,7 +702,7 @@ fn an_open_dialog_drops_an_attempt_that_the_host_has_forgotten() {
     without_host(|control| {
         dialog(control, |view, cx| {
             let ctrl = view.read_with(cx, |view, _| view.controller.clone());
-            let lost = crate::model::pending::Pending::new([9; 16], office().address);
+            let lost = crate::model::pending::Pending::new([9; 16], Place::Quic(office().address));
             ctrl.update(cx, |ctrl, cx| {
                 pending().add(lost).unwrap();
                 ctrl.refresh_unfinished(cx);
@@ -745,7 +749,7 @@ fn asking_again_does_not_give_an_attempt_more_time() {
                 let lost = Unconfirmed {
                     attempt: [button as u8; 16],
                     purpose: deskpane_code::Purpose::Temporary,
-                    address: office().address,
+                    place: crate::model::pending::Place::Quic(office().address),
                     key: Some(SecretKey::generate()),
                 };
                 let no_answer = || Err(Failure::Unfinished(Box::new(lost.clone())));
@@ -787,7 +791,7 @@ fn an_attempt_that_the_host_refused_for_good_is_not_offered_again() {
             let lost = |attempt| Unconfirmed {
                 attempt: [attempt; 16],
                 purpose: deskpane_code::Purpose::Temporary,
-                address: office().address,
+                place: Place::Quic(office().address),
                 key: Some(SecretKey::generate()),
             };
             for (attempt, refusal, over) in [

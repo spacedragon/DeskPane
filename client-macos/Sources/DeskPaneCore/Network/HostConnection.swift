@@ -150,7 +150,7 @@ public final class HostConnection {
             port: record.port,
             expectedFingerprint: record.certFingerprint,
             initialMessage: WireMessage.v1(.hello(Hello(
-                clientId: clientId,
+                clientId: record.clientId ?? clientId,
                 clientName: clientName,
                 authToken: record.authToken,
                 capabilities: capabilities

@@ -211,6 +211,7 @@ mod tests {
             cert_fingerprint: id.to_string(),
             auth_token: "fixture".into(),
             selected_display_id: None,
+            client_id: None,
             clipboard_enabled: false,
         };
         let fresh = |id| {
