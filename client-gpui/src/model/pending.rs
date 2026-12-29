@@ -77,15 +77,22 @@ struct Saved {
 /// code. It and earlier ones, which come later in the list, are not offered.
 /// `known` are those that existed when the pairing was queued. Any other may be
 /// newer, also from another process, and stays until the Host answers for it.
+/// Some of `known` can be newer than the attempt as well. Once that is gone from
+/// the list, nothing tells which, so all stay: an old one too many does no harm,
+/// but a hidden new one could be the only way to its token.
 pub fn supersede(
     list: &mut [Pending],
     host: &str,
     attempt: Option<&Attempt>,
     known: &[Attempt],
 ) -> bool {
-    let own = list.iter().position(|entry| Some(&entry.attempt) == attempt);
+    let first = match attempt {
+        Some(attempt) => list.iter().position(|entry| entry.attempt == *attempt),
+        None => Some(0),
+    };
+    let Some(first) = first else { return false };
     let mut changed = false;
-    for entry in list.iter_mut().skip(own.unwrap_or(0)) {
+    for entry in list.iter_mut().skip(first) {
         if !entry.superseded && entry.place.identity().as_deref() == Some(host) && known.contains(&entry.attempt) {
             entry.superseded = true;
             changed = true;
@@ -104,7 +111,7 @@ pub struct PendingStore {
     /// Pairings that were saved while this file could not be changed. The next
     /// change makes up for them, and until then they count for this process.
     owed: Mutex<Vec<Paired>>,
-    /// Runs once, after the next read of a change.
+    /// Runs once, after the next read, and before the write if that is a change.
     #[cfg(test)]
     pub(crate) after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Runs once, when another process has the lock.
@@ -113,6 +120,7 @@ pub struct PendingStore {
 }
 
 /// What `supersede` needs for one saved pairing.
+#[derive(Clone)]
 struct Paired {
     host: String,
     attempt: Option<Attempt>,
@@ -270,11 +278,16 @@ impl PendingStore {
     }
 
     fn look(&self) -> Vec<Pending> {
+        // Before the read: a change that ends in between has written what it
+        // then takes from here.
+        let owed = self.owed.lock().clone();
         let (mut list, _) = self.read().unwrap_or_else(|err| {
             tracing::warn!(kind = ?err.kind(), "could not read the pairing attempts");
             (Vec::new(), false)
         });
-        for paired in self.owed.lock().iter() {
+        #[cfg(test)]
+        self.has_read();
+        for paired in &owed {
             paired.apply(&mut list);
         }
         list
@@ -322,22 +335,29 @@ impl PendingStore {
     /// changed the list. The caller holds `turn`.
     fn change(&self, edit: impl FnOnce(&mut Vec<Pending>) -> bool) -> io::Result<Vec<Pending>> {
         let _lock = self.lock()?;
-        let read = self.read();
-        #[cfg(test)]
-        if let Some(hook) = self.after_read.lock().take() {
-            hook();
-        }
-        let (mut list, mut changed) = read?;
-        let mut owed = self.owed.lock();
-        for paired in owed.iter() {
+        let (mut list, mut changed) = self.read()?;
+        // Not locked during the write, or `peek` would wait for the disk. Only
+        // whoever holds `turn` adds to it.
+        let owed = self.owed.lock().clone();
+        for paired in &owed {
             changed |= paired.apply(&mut list);
         }
         changed |= edit(&mut list);
+        #[cfg(test)]
+        self.has_read();
         if changed {
             self.write(&list)?;
         }
-        owed.clear();
+        self.owed.lock().clear();
         Ok(list)
+    }
+
+    #[cfg(test)]
+    fn has_read(&self) {
+        let hook = self.after_read.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// An unreadable file is an error, or the next entry would replace others.
@@ -530,6 +550,92 @@ pub(crate) mod tests {
             let left = state(PendingStore::new(store.path.clone()).peek());
             assert_eq!(left, [(3, false), (5, false), (1, true)], "{name}");
         }
+    }
+
+    /// The answer to attempt 2 comes when another process has begun attempt 3.
+    /// Then 2 is deleted or expires before the cleanup finds it.
+    #[test]
+    fn a_cleanup_without_its_attempt_hides_no_newer_one() {
+        for (expired, kept_out) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = PendingStore::new(dir.path().join("client_pending.json"));
+            let host = entry(1, 0);
+            let id = host.place.identity().unwrap();
+            let at = |byte: u8| Pending { attempt: [byte; 16], ..host.clone() };
+            store.write(&[at(3), at(2), at(1)]).unwrap();
+            let known = store.known(&id);
+            assert!(known.contains(&[3; 16]));
+            let state = |list: Vec<Pending>| -> Vec<_> {
+                list.iter().map(|e| (e.attempt[0], e.superseded)).collect()
+            };
+            if kept_out {
+                let _hangs = PairingLock::of(&store.path).unwrap();
+                assert!(store.paired(&id, Some(&[2; 16]), &known).is_err());
+                assert_eq!(state(store.peek()), [(3, false), (1, true)]);
+            }
+            let other = PendingStore::new(store.path.clone());
+            if expired {
+                let old = |byte| Pending { at_unix: host.at_unix - LIFE.as_secs(), ..at(byte) };
+                other.write(&[at(3), old(2), old(1)]).unwrap();
+            } else {
+                other.remove(&[2; 16]).unwrap();
+            }
+            if !kept_out {
+                store.paired(&id, Some(&[2; 16]), &known).unwrap();
+            }
+            let expected = if expired { &[(3, false)][..] } else { &[(3, false), (1, false)] };
+            let case = format!("expired: {expired}, kept out: {kept_out}");
+            assert_eq!(state(store.peek()), expected, "{case}");
+            assert_eq!(state(store.list()), expected, "{case}");
+            assert!(store.owed.lock().is_empty(), "{case}");
+            // Also after a restart its result can be fetched.
+            assert_eq!(state(PendingStore::new(store.path.clone()).list()), expected, "{case}");
+        }
+    }
+
+    /// A look neither waits for a change that is about to write, nor mixes the
+    /// file from before with what is owed after it.
+    #[test]
+    fn a_look_during_a_late_cleanup_offers_nothing_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(PendingStore::new(dir.path().join("client_pending.json")));
+        let host = entry(1, 0);
+        let id = host.place.identity().unwrap();
+        let at = |byte: u8| Pending { attempt: [byte; 16], ..host.clone() };
+        store.write(&[at(2), at(1)]).unwrap();
+        let known = store.known(&id);
+        let hangs = PairingLock::of(&store.path).unwrap();
+        assert!(store.paired(&id, Some(&[2; 16]), &known).is_err());
+        drop(hangs);
+        PendingStore::new(store.path.clone()).add(at(3)).unwrap();
+
+        let limit = Duration::from_secs(20);
+        let (tell, state) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let has_read = tell.clone();
+        *store.after_read.lock() = Some(Box::new(move || {
+            has_read.send("has read").unwrap();
+            wait.recv_timeout(limit).expect("the look waits for the change");
+        }));
+        let writer = std::thread::spawn({
+            let store = store.clone();
+            move || {
+                store.list();
+                tell.send("has written").unwrap();
+            }
+        });
+        assert_eq!(state.recv_timeout(limit), Ok("has read"));
+        let look = || store.peek().iter().map(|e| (e.attempt[0], e.superseded)).collect::<Vec<_>>();
+        let expected = [(3, false), (1, true)];
+        assert_eq!(look(), expected, "before the write");
+        *store.after_read.lock() = Some(Box::new(move || {
+            go.send(()).unwrap();
+            assert_eq!(state.recv_timeout(limit), Ok("has written"));
+        }));
+        assert_eq!(look(), expected, "around the write");
+        writer.join().unwrap();
+        assert!(store.owed.lock().is_empty());
+        assert_eq!(look(), expected, "after the write");
     }
 
     #[test]
