@@ -103,6 +103,8 @@ Starting the Host without a subcommand behaves like `serve`. To issue a code, ty
 Interactive console commands while serving
 `ticket` | `pair` | `session-key` | `session-end` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
 
+On a standalone console Host, `control off` pauses remote input. Paired devices can still view the desktop except on Linux, where screen sharing also stops. Use `control on` to resume or `quit` to stop all access. See [console commands](docs/pairing.md#console).
+
 #### One-time codes on the console Host
 
 These commands need a client that speaks [the one-time code protocol](protocol/schema.md#one-time-code-exchange-v1). For released clients, keep using `pair`, nearby approval or a session key.

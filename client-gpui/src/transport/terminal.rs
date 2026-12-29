@@ -100,8 +100,8 @@ impl TerminalConnection {
         let (event_tx, event_rx) = async_channel::bounded(256);
         (
             Self {
+                client_id: record.client_id(client_id),
                 record,
-                client_id,
                 client_name,
                 transport,
                 event_tx,

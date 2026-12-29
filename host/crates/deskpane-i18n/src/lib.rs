@@ -182,6 +182,9 @@ pub fn session_diagnostic(id: &str, supports_ids: bool) -> &str {
 impl Language {
     fn peer_message(self, message: &str) -> &str {
         match message {
+            "deskpane:menu_changed" => self.menu_changed(),
+            "deskpane:offer_pending" => self.offer_pending(),
+            "deskpane:offer_retry" => self.offer_retry(),
             "deskpane:desktop_cleaning" => self.desktop_cleaning(),
             "deskpane:pair_guest_active" => self.pair_guest_active(),
             "deskpane:desktop_cleanup_stalled" => self.desktop_cleanup_stalled(),
@@ -410,7 +413,7 @@ mod tests {
             for message in [
                 language.pair_host_first(),
                 language.pairing_save_failed(),
-                language.discover_hint(),
+                language.approval_choose(),
                 language.panel_closed(),
             ] {
                 assert!(message.contains(language.host()), "{language:?}: {message}");

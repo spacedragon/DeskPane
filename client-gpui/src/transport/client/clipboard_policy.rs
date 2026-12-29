@@ -84,6 +84,7 @@ async fn exercise() {
         auth_token: "fixture".into(),
         clipboard_enabled: true,
         selected_display_id: None,
+        client_id: None,
     };
     let (client, events) = HostSessionClient::new(Arc::new(IrohTransport::new(key)));
     let connect = async || {

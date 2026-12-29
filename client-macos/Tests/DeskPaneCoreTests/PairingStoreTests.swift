@@ -46,6 +46,36 @@ struct PairingStoreTests {
         #expect(try Data(contentsOf: url) == invalid)
     }
 
+    /// The Rust client writes the same file, and only some pairings name the
+    /// device by themselves.
+    @Test
+    func namesOfTheDeviceSurviveAChange() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("client_hosts.json")
+        let pairing = { (id: String, name: String) in
+            """
+            {"hostId": "\(id)", "hostName": "Office", "address": "192.0.2.1", "port": 1,\(name)
+             "certFingerprint": "ab", "authToken": "token", "clipboardEnabled": false}
+            """
+        }
+        let hosts = pairing("tls:ab", #""clientId": "tls:device","#) + "," + pairing("old", "")
+        let file = #"{"clientId": "app", "clientName": "Client", "hosts": ["# + hosts + "]}"
+        try Data(file.utf8).write(to: url)
+
+        let store = PairingStore(fileURL: url)
+        #expect(store.load().hosts.map(\.clientId) == ["tls:device", nil])
+        for host in store.load().hosts {
+            _ = try store.setClipboard(true, for: host)
+        }
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+        let saved = try #require(json?["hosts"] as? [[String: Any]])
+        #expect(saved.map { $0["clientId"] as? String } == ["tls:device", nil])
+        #expect(saved.allSatisfy { $0["clipboardEnabled"] as? Bool == true })
+        #expect(!saved[1].keys.contains("clientId"))
+    }
+
     @Test
     func unsavedCloseSurvivesReconnect() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

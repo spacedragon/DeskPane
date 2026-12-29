@@ -4,6 +4,22 @@
 //! roles in at `system::run`; today only Windows has any.
 
 use std::ffi::OsString;
+use crate::local::{OfferId, Use};
+
+fn offer_role(arg: &str) -> Option<Role> {
+    let mut fields = arg.strip_prefix("--replace-code=")?.split(',');
+    let mut purpose = || match fields.next()? {
+        "Temporary" => Some(Use::Temporary),
+        "Pair" => Some(Use::Pair),
+        "Legacy" => Some(Use::Legacy),
+        _ => None,
+    };
+    let next = purpose()?;
+    let expected = OfferId { purpose: purpose()?, generation: fields.next()?.parse().ok()? };
+    let role = Role::ReplaceCode(next, expected);
+    (role.argument() == arg).then_some(role)
+}
+
 
 /// Followed by the identity of a paired device. Earlier versions granted
 /// these one by one. Now pairing includes them.
@@ -43,6 +59,10 @@ pub enum Role {
     Review(String),
     /// Opens the administrator review window. Never grants from argv.
     Generate,
+    ReplaceCode(Use, OfferId),
+    TemporaryCode,
+    PairCode,
+    ChangeNumber,
     /// Copies a key for one browser session. The UAC prompt is the consent.
     SessionKey,
     /// The whole argument of a grant that no longer exists. An application of
@@ -71,10 +91,15 @@ impl Role {
             "--start" => Self::Start,
             "--stop" => Self::Stop,
             "--resume" => Self::Resume,
+            "--review-visit" => Self::TemporaryCode,
+            "--review-pair" => Self::PairCode,
+            "--change-number" => Self::ChangeNumber,
             "--review-code" => Self::Generate,
             "--session-key" => Self::SessionKey,
             _ => {
-                if let Some(id) = arg.strip_prefix(REVIEW) {
+                if let Some(role) = offer_role(arg) {
+                    role
+                } else if let Some(id) = arg.strip_prefix(REVIEW) {
                     Self::Review(id.into())
                 } else if GRANTS.iter().any(|grant| arg.starts_with(grant)) {
                     Self::Grant(arg.into())
@@ -109,6 +134,12 @@ impl Role {
             Self::Start => "--start".into(),
             Self::Stop => "--stop".into(),
             Self::Resume => "--resume".into(),
+            Self::TemporaryCode => "--review-visit".into(),
+            Self::PairCode => "--review-pair".into(),
+            Self::ChangeNumber => "--change-number".into(),
+            Self::ReplaceCode(next, expected) => format!(
+                "--replace-code={next:?},{:?},{}", expected.purpose, expected.generation
+            ),
             Self::Generate => "--review-code".into(),
             Self::SessionKey => "--session-key".into(),
             Self::Review(id) => format!("{REVIEW}{id}"),
@@ -199,6 +230,10 @@ mod tests {
             Role::Start,
             Role::Stop,
             Role::Resume,
+            Role::TemporaryCode,
+            Role::PairCode,
+            Role::ChangeNumber,
+            Role::ReplaceCode(Use::Temporary, OfferId { purpose: Use::Pair, generation: u64::MAX }),
             Role::Generate,
             Role::SessionKey,
             Role::Review(id.clone()),

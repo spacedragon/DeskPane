@@ -1,5 +1,5 @@
 use deskpane_i18n as tr;
-use super::{DeviceAction, SidebarNav, app_settings::sidebar_entry, device_actions};
+use super::{DeviceAction, SidebarNav, app_settings::sidebar_entry, device_actions, tcp_entries};
 use gpui_kit::{ParentElement, Styled, div};
 use gpui_kit::{
     Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Render, TestAppContext,
@@ -49,7 +49,7 @@ struct ActionProbe(Vec<DeviceAction>);
 
 impl Render for ActionProbe {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        device_actions(window, cx, |probe, action, _| probe.0.push(action))
+        device_actions(true, window, cx, |probe, action, _, _| probe.0.push(action))
     }
 }
 
@@ -126,5 +126,58 @@ fn named_actions_are_focusable_and_activate_with_enter_and_space() {
                 DeviceAction::Settings
             ]
         )
+    });
+}
+
+/// The card and the row of a device that sends no picture.
+#[derive(Default)]
+struct TcpProbe(Vec<DeviceAction>);
+
+impl Render for TcpProbe {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let actions = device_actions(false, window, cx, |probe: &mut Self, action, _, _| {
+            probe.0.push(action);
+        });
+        let entries = tcp_entries(cx, |probe: &mut Self, action, _, _| probe.0.push(action));
+        div().size_full().flex().flex_col().child(div().h(px(220.)).child(entries)).child(actions)
+    }
+}
+
+#[test]
+fn without_a_picture_the_page_offers_the_terminal_and_files() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| TcpProbe::default());
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+    let mut labels: Vec<_> = tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|node| node["aria"]["role"] == "Button")
+        .map(|node| node["aria"]["label"].as_str().unwrap().to_owned())
+        .collect();
+    labels.sort();
+    let (terminal, files) = (tr::terminal(), tr::file_transfer());
+    let mut expected = [terminal, terminal, files, files, tr::device_settings()];
+    expected.sort();
+    assert_eq!(labels, expected);
+    for _ in 0..5 {
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        let keystroke =
+            cx.update(|_, cx| Keystroke::parse_with_os("enter", cx.platform_info().os).unwrap());
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+    }
+    view.read_with(cx, |probe, _| {
+        use DeviceAction::*;
+        assert_eq!(probe.0, [Terminal, Files, Terminal, Files, Settings]);
     });
 }

@@ -517,7 +517,7 @@ async fn locate_uses_only_the_tls_peer_address_family() {
             )
             .await
             .unwrap();
-            assert!(initial(&mut host, &f.rt, Some(peer.ip())).await.unwrap().is_none());
+            assert!(initial(&mut host, &f.rt, Some(peer.ip()), None).await.unwrap().is_none());
             let mut data = vec![0; client.read_u32().await.unwrap() as usize];
             client.read_exact(&mut data).await.unwrap();
             let reply: serde_json::Value = serde_json::from_slice(&data).unwrap();
@@ -528,7 +528,9 @@ async fn locate_uses_only_the_tls_peer_address_family() {
                 assert_eq!(payload["port"], peer.port());
                 assert!(payload["pass"].is_string());
             } else {
-                assert_eq!(payload, &serde_json::json!({}));
+                // The client can go on over TLS.
+                assert!(payload["pass"].is_string());
+                assert_eq!(payload.as_object().unwrap().len(), 1);
             }
         }
     }
@@ -551,7 +553,7 @@ async fn locate_exhaustion_and_frame_limit() {
         .await
         .unwrap();
         assert!(
-            initial(&mut rx, &f.rt, Some(std::net::Ipv4Addr::LOCALHOST.into()))
+            initial(&mut rx, &f.rt, Some(std::net::Ipv4Addr::LOCALHOST.into()), None)
                 .await
                 .unwrap()
                 .is_none()
@@ -1967,6 +1969,12 @@ async fn managed_guest_blocks_pipe_and_console() {
         .is_none());
     let reply = panel.apply(Request::Generate {}).await.unwrap();
     assert!(reply.code.is_none());
+    let rejected = panel.apply(Request::CreateCode { purpose: crate::local::Use::Pair, audio: false }).await.unwrap();
+    assert_eq!(rejected.input_error.as_deref(), Some("deskpane:pair_guest_active"));
+    assert_eq!(rejected.generation_error(), Some(deskpane_i18n::pair_guest_active()));
+    let view = panel.apply(Request::AccessStatus {}).await.unwrap().access.unwrap();
+    assert_eq!(view.blocked, Some(crate::local::Block::Guest));
+    assert!(view.visitors.iter().any(|v| v.connected));
     assert_eq!(
         reply.generation_error(),
         Some(deskpane_i18n::pair_guest_active())
@@ -2135,7 +2143,10 @@ async fn browser_scope_and_host_diagnostics() {
         .await;
     let token = token(result);
     let saved = f.rt.store.read_current().unwrap().paired_clients.remove(0);
-    assert!(display_name(&saved).starts_with(&format!("Browser {} · ", &ep.id().to_string()[..8])));
+    assert_eq!(display_name(&saved, std::slice::from_ref(&saved)), saved.client_name);
+    let mut other = saved.clone();
+    other.client_id = "other".into();
+    assert!(display_name(&saved, &[other]).ends_with(&ep.id().to_string()[..8]));
     assert!(
         !saved.gamepad_enabled
             && !saved.clipboard_enabled
@@ -2523,7 +2534,15 @@ async fn review_stalled_cleanup_is_visible() {
     f.rt.codes().cleanup = Some(wait);
     f.rt.end_session(Some(&deskpane_iroh::device_id(ep.id())))
         .await;
-    tokio::time::sleep(Duration::from_secs(17)).await;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(started) = f.rt.codes().cleanup_started.as_mut() {
+                *started -= Duration::from_secs(17);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
     let status = serde_json::to_value(f.rt.status().await).unwrap();
     assert_eq!(status["desktop_restart_required"], true);
     assert_eq!(
@@ -2641,5 +2660,260 @@ async fn live_number_tracks_dispatch_instead_of_disk_latency() {
         .await;
         assert_eq!(sent.get(), !timeout);
         assert_eq!(writes.get(), 2);
+    }
+}
+
+#[tokio::test]
+async fn paired_browser_has_desktop_media_but_cannot_enable_app_services_or_update() {
+    use deskpane_protocol::{HostUpdate, HostUpdateStatus, UpdateFailure};
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let auth = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+    let id = deskpane_iroh::device_id(ep.id());
+    assert!(!f.rt.set_terminal_enabled(&id, true).await.unwrap());
+    assert!(!f.rt.set_file_transfer_enabled(&id, true).await.unwrap());
+    assert!(!f.rt.set_gamepad_enabled(&id, true).await.unwrap());
+    assert!(!f.rt.set_clipboard_enabled(&id, &auth, true).await.unwrap());
+
+    let conn = ep
+        .connect(f.addr.clone(), deskpane_iroh::ALPN_V2)
+        .await
+        .unwrap();
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    let caps = Capabilities {
+        host_update: Some(String::new()),
+        host_update_commit: true,
+        control_state: true,
+        gamepad: true,
+        virtual_display: true,
+        clipboard_text: true,
+        file_clipboard: true,
+        video_stream: true,
+        video_visibility: true,
+        desktop_input: true,
+        webrtc_lan: true,
+        ..Default::default()
+    };
+    write_message(
+        &mut tx,
+        &WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: id.clone(),
+            client_name: "App".into(),
+            auth_token: auth.clone(),
+            capabilities: caps,
+            session: None,
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w) = read_message(&mut rx).await.unwrap().unwrap().body else {
+        panic!("no welcome")
+    };
+    let caps = w.capabilities;
+    assert!(caps.video_stream && caps.webrtc_lan);
+    assert!(!caps.gamepad && !caps.virtual_display && !caps.clipboard_text && !caps.file_clipboard);
+    assert!(caps.host_update.is_none() && !caps.host_update_commit);
+    for action in [HostUpdate::Check, HostUpdate::Install] {
+        write_message(&mut tx, &WireMessage::v1(MessageBody::HostUpdate(action)))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let MessageBody::HostUpdateStatus(status) =
+                    read_message(&mut rx).await.unwrap().unwrap().body
+                {
+                    assert!(matches!(
+                        status,
+                        HostUpdateStatus::Failed {
+                            reason: UpdateFailure::Control
+                        }
+                    ));
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert!(f.rt.revoke_client(&id).await.unwrap());
+    timeout(Duration::from_secs(3), async {
+        while matches!(read_message(&mut rx).await, Ok(Some(_))) {}
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        f.desktop(&ep, &auth, false, false).await.1,
+        MessageBody::Error(_)
+    ));
+}
+
+#[tokio::test]
+async fn rollback_cannot_promote_a_browser_and_only_its_owner_can_unpair() {
+    let f = Fixture::new().await;
+    let browser = endpoint().await;
+    let app = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let auth = token(f.exchange(&browser, &code, None, Some(f.pass())).await.1);
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let fresh = endpoint().await;
+    let (_pair, mut tx, mut rx, verified) = start_exchange(&f, &fresh, &code).await;
+    let finish = verified
+        .finish("App".into(), Kind::App, Some(app.secret_key()))
+        .unwrap();
+    write(&mut tx, finish).await.ok().unwrap();
+    let other = token(read(&mut rx).await.ok().unwrap());
+    let disk = std::fs::read(f._dir.path().join("host_state.json")).unwrap();
+    // The old schema skips unknown fields. Even an old trust migration
+    // granting every app full rights never receives the browser token.
+    let legacy: crate::config::HostState = serde_json::from_slice(&disk).unwrap();
+    assert_eq!(legacy.paired_clients.len(), 1);
+    assert!(legacy.paired_clients[0].auth_token == other);
+    let devices = crate::local::saved_devices(f._dir.path()).unwrap();
+    assert_eq!(devices.len(), 2);
+    let snapshot = crate::local::Snapshot {
+        devices,
+        clipboard_allowed: true,
+        ..Default::default()
+    };
+    assert!(!snapshot.withholds());
+    assert!(snapshot
+        .devices
+        .iter()
+        .any(|d| d.name.starts_with("Browser ") && !d.terminal && !d.file_transfer));
+    let remove = async |ep: &Endpoint, secret: &str| {
+        let conn = ep
+            .connect(f.addr.clone(), deskpane_iroh::ALPN_V2)
+            .await
+            .unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        write_json(
+            &mut tx,
+            serde_json::json!({
+                "version":1,"type":"unpair_browser","payload":{"auth_token":secret}
+            }),
+        )
+        .await
+        .unwrap();
+        let Ok(n) = rx.read_u32().await else {
+            return false;
+        };
+        assert!(n < 512);
+        let mut bytes = vec![0; n as usize];
+        rx.read_exact(&mut bytes).await.unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["type"] == "browser_unpaired"
+    };
+    assert!(!remove(&app, &auth).await);
+    assert!(!remove(&app, &other).await);
+    assert!(!remove(&browser, &other).await);
+    assert_eq!(f.rt.store.read_current().unwrap().paired_clients.len(), 2);
+    assert!(remove(&browser, &auth).await);
+    let left = f.rt.store.read_current().unwrap().paired_clients;
+    assert_eq!(left.len(), 1);
+    assert!(left[0].auth_token == other);
+    assert!(matches!(
+        f.desktop(&browser, &auth, false, false).await.1,
+        MessageBody::Error(_)
+    ));
+}
+
+#[tokio::test]
+async fn panel_withdrawal_before_rename_leaves_no_pairing_on_disk() {
+    use crate::local::{LocalHost, OfferStatus, Request, Use};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    let ep = endpoint().await;
+    let offer = panel.apply(Use::Pair.request(false)).await.unwrap();
+    let expected = offer.offer_id().unwrap();
+    let code = offer.code.unwrap();
+    let started = f.rt.store.stall_next_save();
+    let save = f.exchange(&ep, &code, None, Some(f.pass()));
+    let revoke = async {
+        let release = started.await.unwrap();
+        let pending = panel.apply(Request::VoidCode { expected }).await.unwrap();
+        assert_eq!(pending.access.unwrap().status, OfferStatus::Withdrawing);
+        assert!(f.rt.store.read_state().unwrap().paired_clients.is_empty());
+        release.send(()).unwrap();
+    };
+    let ((_, result), _) = tokio::join!(save, revoke);
+    assert!(matches!(result, Message::CodeError { .. }));
+    let done = panel.apply(Request::AccessStatus {}).await.unwrap();
+    assert_eq!(done.access.unwrap().status, OfferStatus::Withdrawn);
+    assert!(f.rt.store.load_state().unwrap().paired_clients.is_empty());
+    assert!(f.rt.state.lock().await.paired_clients.is_empty());
+}
+
+#[tokio::test]
+async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write() {
+    use crate::local::{LocalHost, OfferStatus, Request, Use};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    let ep = endpoint().await;
+    let offer = panel.apply(Use::Pair.request(false)).await.unwrap();
+    let code = offer.code.unwrap();
+    let expected = offer.access.unwrap().offer_id();
+    f.rt.codes().change = crate::local::NumberChange::Changed;
+    let generation = expected.generation;
+    let cancel = || panel.apply(Request::VoidCode { expected });
+    let (tx, started) = tokio::sync::oneshot::channel();
+    *f.rt.saves.committed.lock().unwrap() = Some(tx);
+    let save = f.exchange(&ep, &code, None, Some(f.pass()));
+    let revoke = async {
+        let release = started.await.unwrap();
+        let pending = cancel().await.unwrap();
+        let receipt = pending.access.unwrap();
+        assert_eq!(receipt.status, OfferStatus::Withdrawing);
+        assert_eq!(receipt.tray_notice().as_deref(), Some(deskpane_i18n::offer_saving()));
+        for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+            let denied = panel.apply(Request::ReplaceCode { purpose, expected, audio: false }).await.unwrap();
+            assert_eq!(denied.generation_error(), Some(deskpane_i18n::offer_pending()));
+            assert_eq!(denied.offer_id(), Some(expected));
+        }
+        assert!(panel.apply(Request::Generate {}).await.is_err());
+        assert!(pending.code.is_none());
+        f.rt.codes().fail_rollback = true;
+        release.send(()).unwrap();
+    };
+    let ((_, result), _) = tokio::join!(save, revoke);
+    assert!(matches!(result, Message::CodeError { .. }));
+    let failed = panel.apply(Request::AccessStatus {}).await.unwrap();
+    assert_eq!(failed.access.as_ref().unwrap().status, OfferStatus::RemovalFailed);
+    assert_eq!(failed.access.as_ref().unwrap().tray_notice().as_deref(), Some(deskpane_i18n::offer_retry()));
+    assert!(panel.apply(Request::Generate {}).await.is_err());
+    let refused = panel.apply(Request::ReplaceCode { purpose: Use::Legacy, expected, audio: false }).await.unwrap();
+    assert_eq!(refused.generation_error(), Some(deskpane_i18n::offer_retry()));
+    for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+        assert!(!failed.allows_code(purpose));
+        let _ = panel.apply(purpose.request(false)).await;
+        let retained = panel.apply(Request::AccessStatus {}).await.unwrap().access.unwrap();
+        assert_eq!(retained.status, OfferStatus::RemovalFailed);
+        assert_eq!(retained.generation, generation);
+    }
+    assert_eq!(f.rt.store.load_state().unwrap().paired_clients.len(), 1);
+    assert!(f.rt.state.lock().await.paired_clients.is_empty());
+    assert_eq!(cancel().await.unwrap().access.unwrap().status, OfferStatus::Withdrawn);
+    assert!(panel.apply(Request::Generate {}).await.unwrap().code.is_some());
+    assert!(f.rt.store.load_state().unwrap().paired_clients.is_empty());
+}
+
+#[tokio::test]
+async fn stale_panel_cannot_invalidate_a_replacement_of_any_purpose() {
+    use crate::local::{LocalHost, OfferStatus, Request, Use};
+    let f = Fixture::configured(None, true).await;
+    let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
+    for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+        let previous = panel.apply(Use::Temporary.request(false)).await.unwrap();
+        let expected = previous.offer_id().unwrap();
+        let generation = expected.generation;
+        let replacement = panel.apply(purpose.request(false)).await.unwrap().code.unwrap();
+        let current = panel.apply(Request::VoidCode { expected }).await.unwrap();
+        let access = current.access.unwrap();
+        assert_eq!(access.purpose, purpose);
+        assert_ne!(access.generation, generation);
+        assert_eq!(access.status, OfferStatus::Open);
+        let after = panel.apply(Request::PrivateStatus {}).await.unwrap();
+        assert!(after.code.as_ref() == Some(&replacement));
+        let void = panel.apply(Request::VoidCode { expected: access.offer_id() }).await.unwrap();
+        assert_eq!(void.access.unwrap().status, OfferStatus::Withdrawn);
     }
 }

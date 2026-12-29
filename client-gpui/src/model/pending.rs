@@ -15,29 +15,86 @@ use serde::{Deserialize, Serialize};
 /// How long the Host keeps the result.
 const LIFE: Duration = Duration::from_secs(15 * 60);
 
+/// Where an attempt was made. The Host repeats a result only over the kind of
+/// connection that made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// `iroh:` and the routes that were used, with the public key of the Host.
+    Quic(String),
+    /// The address, and the SHA-256 of the certificate that the Host proved.
+    Tls { host: String, port: u16, certificate: String },
+}
+
+impl Place {
+    /// What names this Host for good.
+    pub fn identity(&self) -> Option<String> {
+        match self {
+            Self::Quic(address) => {
+                let ticket = address.strip_prefix(deskpane_iroh::PREFIX)?;
+                Some(deskpane_iroh::parse_ticket(ticket).ok()?.id.to_string())
+            }
+            Self::Tls { certificate, .. } => Some(format!("tls:{certificate}")),
+        }
+    }
+
+    /// The same for a saved pairing.
+    pub fn of(record: &super::store::PairedHostRecord) -> String {
+        match record.address.starts_with(deskpane_iroh::PREFIX) {
+            true => record.cert_fingerprint.clone(),
+            false => format!("tls:{}", super::store::normalize_fingerprint(&record.cert_fingerprint)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
     pub attempt: Attempt,
-    /// `iroh:` and the routes that were used, with the public key of the Host.
-    pub address: String,
+    pub place: Place,
     pub at_unix: u64,
+    /// A newer pairing with the Host was saved, so this one is not offered.
+    pub superseded: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
     attempt: Bytes<16>,
-    /// The hexadecimal public key of the Host.
+    /// The hexadecimal public key of the Host, or the hash of its certificate.
     host: String,
     address: String,
-    /// A result can only be repeated over the kind of connection that made it.
+    /// `quic` or `tls`.
     transport: String,
     purpose: String,
     at_unix: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    superseded: bool,
+}
+
+/// A long-term pairing with `host` was saved, by this attempt or without a
+/// code. It and earlier ones, which come later in the list, are not offered.
+/// `known` are those that existed when the pairing was queued. Any other may be
+/// newer, also from another process, and stays until the Host answers for it.
+pub fn supersede(
+    list: &mut [Pending],
+    host: &str,
+    attempt: Option<&Attempt>,
+    known: &[Attempt],
+) -> bool {
+    let own = list.iter().position(|entry| Some(&entry.attempt) == attempt);
+    let mut changed = false;
+    for entry in list.iter_mut().skip(own.unwrap_or(0)) {
+        if !entry.superseded && entry.place.identity().as_deref() == Some(host) && known.contains(&entry.attempt) {
+            entry.superseded = true;
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub struct PendingStore {
     path: PathBuf,
     turn: Mutex<()>,
+    /// What this process has written or read since its start.
+    seen: Mutex<Vec<(String, Attempt)>>,
 }
 
 fn now() -> u64 {
@@ -50,42 +107,82 @@ fn alive(at: u64, now: u64) -> bool {
 }
 
 impl Pending {
-    pub fn new(attempt: Attempt, address: String) -> Self {
-        Self { attempt, address, at_unix: now() }
+    pub fn new(attempt: Attempt, place: Place) -> Self {
+        Self { attempt, place, at_unix: now(), superseded: false }
     }
 
-    pub fn host(&self) -> Option<deskpane_iroh::EndpointId> {
-        let ticket = self.address.strip_prefix(deskpane_iroh::PREFIX)?;
-        Some(deskpane_iroh::parse_ticket(ticket).ok()?.id)
+    /// Whether the Host may still keep the result.
+    pub fn alive(&self, now: SystemTime) -> bool {
+        alive(self.at_unix, now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
     }
 
     fn save(&self) -> Option<Saved> {
+        let (transport, host, address) = match &self.place {
+            Place::Quic(address) => ("quic", self.place.identity()?, address.clone()),
+            Place::Tls { host, port, certificate } => {
+                ("tls", certificate.clone(), format!("{host}:{port}"))
+            }
+        };
         Some(Saved {
             attempt: Bytes(self.attempt),
-            host: self.host()?.to_string(),
-            address: self.address.clone(),
-            transport: "quic".into(),
+            host,
+            address,
+            transport: transport.into(),
             purpose: "long_term".into(),
             at_unix: self.at_unix,
+            superseded: self.superseded,
         })
     }
 
     fn load(saved: Saved) -> Option<Self> {
-        let entry = Self {
-            attempt: saved.attempt.0,
-            address: saved.address,
-            at_unix: saved.at_unix,
+        let place = match saved.transport.as_str() {
+            "quic" => {
+                let place = Place::Quic(saved.address);
+                (place.identity()? == saved.host).then_some(place)?
+            }
+            "tls" => {
+                // An IPv6 address has more colons, but the port comes last.
+                let (host, port) = saved.address.rsplit_once(':')?;
+                Place::Tls { host: host.into(), port: port.parse().ok()?, certificate: saved.host }
+            }
+            _ => return None,
         };
-        (saved.transport == "quic"
-            && saved.purpose == "long_term"
-            && entry.host()?.to_string() == saved.host)
-            .then_some(entry)
+        (saved.purpose == "long_term").then_some(Self {
+            attempt: saved.attempt.0,
+            place,
+            at_unix: saved.at_unix,
+            superseded: saved.superseded,
+        })
     }
 }
 
 impl PendingStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, turn: Mutex::default() }
+        Self { path, turn: Mutex::default(), seen: Mutex::default() }
+    }
+
+    /// The attempts at this Host by now, in the file and in memory. The window
+    /// asks, so a write that is on its way is not waited for. Its attempt is in
+    /// memory, and one of another process that is missed just stays.
+    pub fn known(&self, host: &str) -> Vec<Attempt> {
+        if let Some(_turn) = self.turn.try_lock()
+            && let Ok((list, _)) = self.read()
+        {
+            self.see(&list);
+        }
+        let seen = self.seen.lock();
+        seen.iter().filter(|(of, _)| of == host).map(|(_, attempt)| *attempt).collect()
+    }
+
+    fn see(&self, list: &[Pending]) {
+        let mut seen = self.seen.lock();
+        for entry in list {
+            let Some(host) = entry.place.identity() else { continue };
+            let entry = (host, entry.attempt);
+            if !seen.contains(&entry) {
+                seen.push(entry);
+            }
+        }
     }
 
     /// The entries that can still be repeated, newest first.
@@ -98,10 +195,12 @@ impl PendingStore {
         if stale && let Err(err) = self.write(&list) {
             tracing::warn!(kind = ?err.kind(), "could not drop expired pairing attempts");
         }
+        self.see(&list);
         list
     }
 
     pub fn add(&self, entry: Pending) -> io::Result<()> {
+        self.see(std::slice::from_ref(&entry));
         let _turn = self.turn.lock();
         let (mut list, _) = self.read()?;
         list.insert(0, entry);
@@ -118,6 +217,22 @@ impl PendingStore {
             self.write(&list)?;
         }
         Ok(())
+    }
+
+    /// See `supersede`. It deletes only the entry of this attempt. Earlier ones
+    /// of the same Host could only return an older token, so they are kept.
+    pub fn paired(
+        &self,
+        host: &str,
+        attempt: Option<&Attempt>,
+        known: &[Attempt],
+    ) -> io::Result<()> {
+        let _turn = self.turn.lock();
+        let (mut list, mut changed) = self.read()?;
+        changed |= supersede(&mut list, host, attempt, known);
+        let before = list.len();
+        list.retain(|entry| Some(&entry.attempt) != attempt);
+        if changed || list.len() != before { self.write(&list) } else { Ok(()) }
     }
 
     /// An unreadable file is an error, or the next entry would replace others.
@@ -176,7 +291,7 @@ mod tests {
     fn entry(byte: u8, age: u64) -> Pending {
         let addr = EndpointAddr::new(SecretKey::generate().public())
             .with_ip_addr("192.0.2.20:39450".parse().unwrap());
-        let mut entry = Pending::new([byte; 16], format!("iroh:{}", EndpointTicket::new(addr)));
+        let mut entry = Pending::new([byte; 16], Place::Quic(format!("iroh:{}", EndpointTicket::new(addr))));
         entry.at_unix -= age;
         entry
     }
@@ -200,6 +315,39 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_pairing_hides_only_earlier_entries_of_its_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PendingStore::new(dir.path().join("client_pending.json"));
+        let other = entry(9, 0);
+        let host = entry(1, 0);
+        let at = |byte: u8| Pending { attempt: [byte; 16], ..host.clone() };
+        for entry in [at(1), other.clone(), at(2), at(3)] {
+            store.add(entry).unwrap();
+        }
+        let state = || -> Vec<_> {
+            PendingStore::new(store.path.clone()).list().iter().map(|e| (e.attempt[0], e.superseded)).collect()
+        };
+        let id = &host.place.identity().unwrap()[..];
+        store.paired(id, Some(&[2; 16]), &store.known(id)).unwrap();
+        assert_eq!(state(), [(3, false), (9, false), (1, true)]);
+        // Paired again without a code.
+        store.paired(id, None, &store.known(id)).unwrap();
+        assert_eq!(state(), [(3, true), (9, false), (1, true)]);
+        store.paired(&entry(4, 0).place.identity().unwrap(), Some(&[4; 16]), &store.known(id)).unwrap();
+        assert_eq!(state().len(), 3);
+        // The approval was slow to save, and the user began another attempt.
+        let known = store.known(id);
+        store.add(at(5)).unwrap();
+        store.paired(id, None, &known).unwrap();
+        assert_eq!(state(), [(5, false), (3, true), (9, false), (1, true)]);
+        // What another process has added by now is known without a `list`.
+        PendingStore::new(store.path.clone()).add(at(6)).unwrap();
+        let mut known = store.known(id);
+        known.sort();
+        assert_eq!(known, [[1; 16], [2; 16], [3; 16], [5; 16], [6; 16]]);
+    }
+
+    #[test]
     fn drops_entries_after_fifteen_minutes_and_unknown_ones() {
         let dir = tempfile::tempdir().unwrap();
         let store = PendingStore::new(dir.path().join("client_pending.json"));
@@ -213,8 +361,28 @@ mod tests {
         let text = fs::read_to_string(&store.path).unwrap();
         assert_eq!(text.matches("attempt").count(), 1);
         // A later version may add another kind of connection.
-        fs::write(&store.path, text.replace("quic", "tls")).unwrap();
+        fs::write(&store.path, text.replace("quic", "other")).unwrap();
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn an_attempt_over_tls_keeps_its_address_and_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PendingStore::new(dir.path().join("client_pending.json"));
+        let at = |byte: u8, host: &str, certificate: &str| {
+            let (host, certificate) = (host.into(), certificate.repeat(32));
+            Pending::new([byte; 16], Place::Tls { host, port: 39450, certificate })
+        };
+        let (old, other, new) = (at(1, "fe80::1", "ab"), at(2, "desk.lan", "cd"), at(3, "192.0.2.1", "ab"));
+        for entry in [&old, &other, &new] {
+            store.add(entry.clone()).unwrap();
+        }
+        assert_eq!(PendingStore::new(store.path.clone()).list(), [new.clone(), other.clone(), old]);
+        // The certificate names the Host, not the address.
+        let host = new.place.identity().unwrap();
+        store.paired(&host, Some(&new.attempt), &store.known(&host)).unwrap();
+        let left: Vec<_> = store.list().iter().map(|e| (e.attempt[0], e.superseded)).collect();
+        assert_eq!(left, [(2, false), (1, true)]);
     }
 
     #[test]

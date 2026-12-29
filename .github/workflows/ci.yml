@@ -254,6 +254,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Set up Rust
@@ -308,7 +309,23 @@ jobs:
       - name: Package
         run: |
           scripts/package-web.sh
-          scripts/package-web.sh --name DeskPane-Web-Loopback --relay http://127.0.0.1:3340
+          scripts/package-web.sh --name DeskPane-Web-Loopback --relay http://127.0.0.1:3340 --directory http://127.0.0.1:3341
+          test "$(grep -c 'http://127.0.0.1:3341' dist/DeskPane-Web-Loopback/index.html)" = 2
+          if grep -q 'id.deskpane.app' dist/DeskPane-Web-Loopback/index.html; then exit 1; fi
+
+      - name: Compare packaged module sizes when the browser module changes
+        if: github.event_name == 'pull_request'
+        run: |
+          # Use the checked-out merge commit's first parent, even if the base has advanced.
+          BASE=$(git rev-parse HEAD^1)
+          if git diff --quiet "$BASE" HEAD -- client-web/wasm; then exit 0; fi
+          base="$RUNNER_TEMP/base"
+          mkdir -p "$base"
+          git archive "$BASE" | tar -x -C "$base"
+          CARGO_TARGET_DIR="$PWD/client-web/target" "$base/scripts/package-web.sh"
+          for file in "$base"/dist/DeskPane-Web/assets-*/js/wasm/*.wasm dist/DeskPane-Web/assets-*/js/wasm/*.wasm; do
+            echo "$file $(wc -c < "$file") bytes, $(gzip -n -9 -c "$file" | wc -c) gzip bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Browser tests (Chrome)
         run: |
@@ -316,6 +333,14 @@ jobs:
           cd client-web/tests
           npx playwright install chrome
           WEB_BROWSER=chrome npm run browser
+
+      - name: Visit and recovery tests (Firefox and WebKit)
+        working-directory: client-web/tests
+        run: |
+          npx playwright install --with-deps firefox webkit
+          for engine in firefox webkit; do
+            WEB_BROWSER="$engine" node --test --test-timeout=90000 browser/visits.test.mjs
+          done
 
   windows:
     name: Windows (Rust Win32 Host)
@@ -396,7 +421,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-client0 libxkbcommon0 libxcb1 libxkbcommon-x11-0 xvfb xauth mesa-vulkan-drivers
+          sudo apt-get install -y libwayland-client0 libxkbcommon0 libxcb1 libxkbcommon-x11-0 dbus-x11 xvfb xauth mesa-vulkan-drivers
 
       # Also builds the application, with the features that the tests need.
       - name: Build the client and its tests
@@ -426,6 +451,27 @@ jobs:
           --skip transport::media::resume::missing_delta_expires_even_with_a_buffered_suffix
           ${{ matrix.skip }}
 
+      - name: Set up Node.js for the local directory
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      # Cargo reads the build settings of the client only in its own folder.
+      - name: Client with an isolated directory
+        if: runner.os == 'Linux'
+        working-directory: client-gpui
+        env:
+          DESKPANE_LOOPBACK_ONLY: "1"
+          DESKPANE_PROFILE_DIR: ${{ runner.temp }}/deskpane-profile
+        run: |
+          set -euo pipefail
+          npm ci --prefix ../deploy/directory --ignore-scripts
+          tests=$(cargo test --locked --lib --no-run --message-format=json |
+            jq -r 'select(.reason=="compiler-artifact" and .profile.test and .executable!=null) | .executable')
+          test -x "$tests"
+          node ../deploy/directory/tests/client-loopback.mjs "$tests"
+
       # Moves the real pointer from Finder to the transfer window. The runner's
       # desktop is disposable. Never set this variable on a computer in use.
       - name: Drag a file from Finder
@@ -452,3 +498,10 @@ jobs:
         run: >-
           xvfb-run -a cargo test --locked --test linux_display --
           --ignored --exact headless_variables_decide_whether_a_window_appears
+
+      - name: Reopen Remote access from the Linux tray
+        if: runner.os == 'Linux'
+        working-directory: client-gpui
+        run: >-
+          xvfb-run -a cargo test --locked --test linux_tray --
+          --ignored --exact access_reopens_the_host_panel_after_close_to_tray

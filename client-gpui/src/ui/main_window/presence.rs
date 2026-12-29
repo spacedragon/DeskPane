@@ -225,8 +225,8 @@ impl MainWindowView {
 
     fn forget_nearby(&mut self, id: deskpane_iroh::EndpointId) {
         self.lan_hosts.remove(&id);
-        if self.lan_selection == Some(id) {
-            self.lan_selection = None;
+        if self.pairing.nearby == Some(id) {
+            self.pairing.nearby = None;
         }
     }
 
@@ -359,9 +359,9 @@ impl MainWindowView {
                 .gap(px(10.0))
                 .cursor_pointer()
                 .hover(|h| h.bg(rgb(tokens::LIST_ACTIVE)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_pair_modal(cx);
-                    this.lan_selection = Some(id);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_pair_modal(window, cx);
+                    this.pairing.nearby = Some(id);
                 }))
                 .child(
                     Icon::new(LucideIcon::MonitorSmartphone)
@@ -461,6 +461,7 @@ mod tests {
             auth_token: String::new(),
             clipboard_enabled: false,
             selected_display_id: None,
+            client_id: None,
         };
         let key = id.to_string();
         assert!(!already_paired(&key, &ticket, &[]));

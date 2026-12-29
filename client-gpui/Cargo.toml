@@ -93,6 +93,9 @@ zbus = { version = "5", default-features = false, features = ["async-io"] }
 futures-core = "0.3"
 
 [dev-dependencies]
+deskpane-host = { path = "../host/crates/deskpane-host", features = ["test-support"] }
+# Tests of time limits stop the clock.
+tokio = { version = "1", features = ["test-util"] }
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 noq = { version = "1.7", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"

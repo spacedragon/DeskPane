@@ -185,7 +185,7 @@ impl<H> Session<'_, H> {
 
     pub fn save(&mut self, record: &PairedHostRecord) {
         self.ctrl.update(self.app, |ctrl, _| {
-            ctrl.store_data = ctrl.pairing_store.upsert_host(record.clone(), &ctrl.pairing_store.load()).unwrap();
+            ctrl.pair_now(record.clone());
             ctrl.prefs.initialize_profiles(&ctrl.store_data.hosts, Default::default());
         });
     }
@@ -261,6 +261,7 @@ fn child() {
         auth_token: pair.auth_token.unwrap(),
         clipboard_enabled: true,
         selected_display_id: None,
+        client_id: None,
     };
     let mut session = Session { app: &mut app, ctrl, host };
     session.save(&record);

@@ -1,4 +1,5 @@
-// Starts the page and takes the session key.
+// Starts the page and preserves legacy session keys.
+import { setupVisits } from './join.js';
 import { LANGUAGES, known, language, pick, setLanguage, t, translate } from './i18n.js';
 import { checkKey, hostMessage, load, RelayTransport } from './transport.js';
 import { Viewer } from './viewer.js';
@@ -6,7 +7,7 @@ import { Viewer } from './viewer.js';
 const $ = (id) => document.getElementById(id);
 const SETTINGS = 'deskpane';
 const settings = { language: '', control: true, muted: false, direct: false, limit: null };
-let viewer = null;
+let viewer = null, join;
 
 function show(screen) {
   for (const id of ['home', 'session', 'notice']) $(id).hidden = id !== screen;
@@ -31,9 +32,10 @@ function toast(text) {
 function browserName() {
   const agent = navigator.userAgent;
   const name = [['Edg', 'Edge'], ['Firefox', 'Firefox'], ['FxiOS', 'Firefox'], ['CriOS', 'Chrome'], ['Chrome', 'Chrome'], ['Safari', 'Safari']]
-    .find(([mark]) => agent.includes(mark))?.[1] ?? 'Browser';
+    .find(([mark]) => agent.includes(mark))?.[1];
   const system = [['iPhone', 'iPhone'], ['iPad', 'iPad'], ['Android', 'Android'], ['Windows', 'Windows'], ['Mac', 'Mac'], ['CrOS', 'ChromeOS'], ['Linux', 'Linux']]
     .find(([mark]) => agent.includes(mark))?.[1];
+  if (!name) return t('browser');
   return system ? `${name} · ${system}` : name;
 }
 
@@ -85,13 +87,14 @@ function connect(event) {
   $('key').value = '';
   status();
   show('session');
+  $('end-live').hidden = true;
   viewer.connect(transport);
 }
 
-function exit() {
-  viewer.leave();
+function exit(error) {
+  join.stop(error);
   show('home');
-  $('key').focus();
+  if ($('legacy').open) $('key').focus();
 }
 
 function render() {
@@ -100,16 +103,27 @@ function render() {
   first.textContent = t('follow_system');
   if ($('key-status').dataset.code) status($('key-status').dataset.code);
   viewer?.render();
+  join?.render();
 }
 
 const applyLanguage = () => setLanguage(settings.language || pick(navigator.languages ?? [navigator.language]));
 
 async function start() {
+  const failed = !window.takeDeskPaneLink || location.hash;
+  if (failed) {
+    const clear = () => {
+      try { history.replaceState(null, '', location.pathname); }
+      catch { /* Stay on the local safety notice if history is blocked. */ }
+    };
+    window.addEventListener('hashchange', clear);
+    clear();
+  }
   restore();
   applyLanguage();
   $('language').append(new Option('', ''), ...Object.entries(LANGUAGES).map(([tag, name]) => new Option(name, tag)));
   $('language').value = settings.language;
   render();
+  if (failed) return notice(t('e_link_load'));
   notice(t('loading'));
   if (!window.isSecureContext) return notice(t('e_insecure'));
   if (typeof WebAssembly === 'undefined' || typeof VideoDecoder === 'undefined') return notice(t('e_unsupported'));
@@ -122,8 +136,10 @@ async function start() {
   await viewer.prepare();
   // Before a key is spent on a picture that never appears.
   if (!viewer.codecs.length) return notice(t('e_undecodable'));
+  $('iphone').hidden = !/iPhone/.test(navigator.userAgent);
+  join = setupVisits({ viewer, name: browserName, show });
   render();
-  show('home');
+  await join.start();
 }
 
 $('language').onchange = (event) => {

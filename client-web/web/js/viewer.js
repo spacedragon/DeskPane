@@ -3,7 +3,7 @@ import { audioFormat, Sound } from './audio.js';
 import { Desktop } from './desktop.js';
 import { Input, keyName, Wheel } from './input.js';
 import { known, label, t } from './i18n.js';
-import { retryDelay } from './reconnect.js';
+import { BUSY_MS, GAP_MS, retryClock, retryDelay } from './reconnect.js';
 import { Touch } from './touch.js';
 import { Picture, videoCodecs } from './video.js';
 import { View } from './view.js';
@@ -34,6 +34,7 @@ export class Viewer {
   #toast;
   #rate = null;
   #wakeLock = null;
+  #waitForSound = false;
   #fullscreen = false;
 
   /** `message(text)` translates what a Host said, `exit()` leaves. */
@@ -72,7 +73,7 @@ export class Viewer {
     return this.#run !== null;
   }
 
-  /** Must be called from a click, which also allows sound. */
+  /** A restored visit waits for a click before enabling sound. */
   connect(transport) {
     this.leave();
     const run = { transport, name: '', tries: 0, since: 0, resuming: false, wait: null };
@@ -80,28 +81,80 @@ export class Viewer {
     this.canvas.classList.remove('live');
     this.view.fit();
     this.input.release('disconnect');
-    this.#startSound();
-    this.sound.muted = this.#settings.muted;
+    this.#waitForSound = !!transport.automatic;
+    if (!this.#waitForSound) this.#startSound();
+    this.sound.muted = this.#waitForSound || this.#settings.muted;
     $('host-name').textContent = '';
     this.#openPanel(false);
     this.#cover({ title: t('connecting'), text: t('connecting_hint'), busy: true });
     this.render();
+    if (transport.busySince != null) {
+      this.#startBusy(run, { kind: 'host', code: 'session_busy' }, transport.busySince);
+    }
     this.#attempt(run);
     this.#stayAwake();
   }
 
+  // A reload carries only the wall time. Within a page either clock can
+  // end the window, even when the other pauses during sleep.
+  #startBusy(run, error, wall) {
+    const now = Date.now();
+    wall ??= now;
+    const age = now - wall;
+    const since = retryClock.now() - age;
+    const timer = retryClock.schedule(() => {
+      if (run !== this.#run || run.busy?.timer !== timer) return;
+      run.attempt = null;
+      run.transport.abort();
+      this.#stopRetry(run, error);
+    }, Math.max(0, BUSY_MS - age));
+    run.busy = { since, wall, error, timer };
+  }
+
+  #busyElapsed(run) {
+    if (!run.busy) return 0;
+    const age = Date.now() - run.busy.wall;
+    return age < 0 ? BUSY_MS : Math.max(age, retryClock.now() - run.busy.since);
+  }
+
   async #attempt(run) {
-    clearTimeout(run.wait);
-    const attempt = run.attempt = {};
+    retryClock.cancel(run.wait);
+    run.wait = null;
+    const now = retryClock.now();
+    if (this.#busyElapsed(run) >= BUSY_MS) return this.#stopRetry(run, run.busy.error);
+    run.deferred = document.hidden;
+    if (run.deferred) return;
+    // VisitTransport checks the tab's own deadline, including after a reload.
+    if (run.transport.access === 'legacy' && run.tries && now - run.since >= GAP_MS.legacy) {
+      return this.#stopRetry(run, { kind: 'client', code: 'key_spent' });
+    }
+    const attempt = run.attempt = { automatic: !!run.transport.automatic || run.tries > 0 };
     let link;
     try {
-      link = await run.transport.open({ sound: this.sound.format !== null });
+      link = await run.transport.open({ sound: this.sound.format !== null,
+        automatic: attempt.automatic });
     } catch (error) {
       if (run === this.#run && run.attempt === attempt) this.#failed(run, error);
       return;
     }
     // Someone left while the Host was still answering.
-    if (run !== this.#run || run.attempt !== attempt) return link.close({ end: run !== this.#run });
+    if (run !== this.#run || run.attempt !== attempt) return link.close({ end: run.transport.access === 'legacy' && run !== this.#run });
+    // A delayed timer cannot extend consent when the page wakes up.
+    if (this.#busyElapsed(run) >= BUSY_MS) {
+      link.close();
+      return this.#stopRetry(run, run.busy.error);
+    }
+    try {
+      run.transport.connected?.();
+    } catch (error) {
+      link.close();
+      return this.#exit(error);
+    }
+    retryClock.cancel(run.busy?.timer);
+    run.busy = null;
+    // A hidden desktop can receive Welcome without ever displaying a frame.
+    run.tries = 0;
+    if (run.transport.access === 'paired') run.resuming = true;
     this.#link = link;
     const desktop = new Desktop(link, {
       picture: this.picture,
@@ -133,23 +186,48 @@ export class Viewer {
   }
 
   #failed(run, error) {
-    const now = performance.now();
+    const now = retryClock.now();
     if (!run.tries++) run.since = now;
-    const delay = retryDelay(error, { attempt: run.tries, elapsed: now - run.since, resuming: run.resuming });
+    if (this.#busyElapsed(run) >= BUSY_MS && error.message !== 'taken_over' && !over(error)) {
+      return this.#stopRetry(run, run.busy.error);
+    }
+    if (error.code === 'session_busy' && error.message !== 'taken_over' && run.attempt.automatic && !run.busy) {
+      this.#startBusy(run, error);
+    }
+    run.transport.lost?.(run.busy?.wall);
+    const delay = retryDelay(error, {
+      access: run.transport.access, attempt: run.tries, elapsed: now - run.since,
+      resuming: run.resuming, automatic: run.attempt.automatic, busyElapsed: this.#busyElapsed(run),
+    });
     this.render();
-    if (delay === null) return this.#stopped(error);
-    this.#cover(run.resuming ? { title: t('reconnecting'), busy: true }
+    if (delay === null) return this.#stopRetry(run, error);
+    this.#cover(run.resuming || run.busy ? { title: t('reconnecting'), busy: true }
       : { title: t('connecting'), text: this.explain(error), busy: true });
     // A hidden page cannot show anything. It continues when it is back.
-    run.wait = setTimeout(() => { if (!document.hidden) this.#attempt(run); }, delay);
+    run.wait = retryClock.schedule(() => {
+      run.wait = null;
+      if (run !== this.#run) return;
+      this.#attempt(run);
+    }, delay);
+  }
+
+  #stopRetry(run, error) {
+    retryClock.cancel(run.wait);
+    retryClock.cancel(run.busy?.timer);
+    return run.transport.access === 'legacy' ? this.#stopped(error) : this.#exit(error);
   }
 
   /** The page or the network is back, so waiting longer makes no sense. */
   #hurry() {
     const run = this.#run;
-    if (!run || run.stopped || this.#desktop || !run.tries) return;
-    run.transport.abort();
-    this.#attempt(run);
+    if (document.hidden || !run || run.stopped || this.#desktop) return;
+    if (this.#busyElapsed(run) >= BUSY_MS) {
+      run.attempt = null;
+      run.transport.abort();
+      return this.#stopRetry(run, run.busy.error);
+    }
+    // Wake queued work only. An in-flight Hello may still own a lookup.
+    if (run.wait != null || run.deferred) this.#attempt(run);
   }
 
   #stopped(error) {
@@ -177,23 +255,26 @@ export class Viewer {
   }
 
   /** Ends the session, or gives up connecting. */
-  leave() {
+  leave(end = this.#run?.transport.access === 'legacy') {
     const run = this.#run;
     if (!run) return;
     this.#run = null;
-    clearTimeout(run.wait);
-    this.#desktop?.stop({ end: true });
+    retryClock.cancel(run.wait);
+    retryClock.cancel(run.busy?.timer);
+    const notified = end && !!this.#desktop;
+    this.#desktop?.stop({ end });
     run.transport.abort();
     this.picture.stop({ clear: true });
     this.sound.close();
     this.#typing(false);
     this.#exitFullscreen();
     this.#sleep();
+    return notified;
   }
 
   /** What the user wants and the browser can do. */
   get #listening() {
-    return !this.#settings.muted && !this.sound.failed;
+    return !this.#waitForSound && !this.#settings.muted && !this.sound.failed;
   }
 
   async #startSound() {
@@ -217,10 +298,7 @@ export class Viewer {
       this.view.layout();
     }
     this.canvas.classList.add('live');
-    if (this.#run) {
-      this.#run.resuming = true;
-      this.#run.tries = 0;
-    }
+    if (this.#run) this.#run.resuming = true;
     this.#desktop?.shown(frame);
   }
 
@@ -328,11 +406,11 @@ export class Viewer {
       [t('stat_video'), desktop.picturing ? `${width} × ${height} ${{ h264: 'H.264', hevc: 'HEVC' }[codec] ?? ''}` : '–'],
       [t('stat_rate'), `${Math.round((frames - last.frames) / seconds)} fps · ${(Math.max(0, bytes - last.bytes) * 8 / seconds / 1e6).toFixed(1)} Mbps`],
       ...(lan ? [
-        [t('stat_signal'), 'iroh · ' + t('relay')],
-        ['ICE', lan.pair || '–'],
+        [t('stat_signal'), t('relay')],
+        [t('stat_pair'), lan.pair || '–'],
         [t('stat_drawn'), String(lan.frames)],
-        ['RTP H.264', `${lan.video} B`],
-        ['RTP Opus', `${lan.audio} B`],
+        [t('stat_in_video'), `${lan.video} B`],
+        [t('stat_in_audio'), `${lan.audio} B`],
         [t('stat_input'), `${lan.inputs} · ${lan.bytes} B`],
       ] : desktop.fallback ? [[t('stat_fallback'), desktop.fallback]] : []),
       ...(lan ? [] : this.#noSound() ? [[t('stat_no_sound'), t(this.#noSound())]] : this.sound.running ? [[t('stat_sound'), `${this.sound.buffered} ms`]] : []),
@@ -513,6 +591,7 @@ export class Viewer {
     };
     $('sound').onclick = () => {
       const muted = this.#listening;
+      this.#waitForSound = false;
       this.sound.muted = muted;
       if (!muted) this.#startSound();
       store({ muted });
@@ -601,7 +680,7 @@ export class Viewer {
       if (!document.fullscreenElement && this.#fullscreen) this.#exitFullscreen();
     });
     // The Host lets go of keys at once if this still gets out.
-    window.addEventListener('pagehide', () => this.#desktop?.stop({ end: true }));
+    window.addEventListener('pagehide', () => this.leave());
     // The keyboard of a phone covers the page instead of resizing it.
     const viewport = window.visualViewport;
     const resize = () => {

@@ -83,15 +83,31 @@ pub(crate) fn label(name: &str) -> String {
         .collect()
 }
 
-fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
+fn devices_from_state(state: &HostState, pipe: bool, include_browsers: bool) -> Vec<Device> {
     // Only service replies cross a bounded pipe. In-process callers must be
     // able to revoke every saved credential, including legacy TLS identities.
     state.paired_clients.iter()
+        // A legacy tray interprets a restricted device as an outdated
+        // service. Only the new status request understands browser access.
+        .filter(|c| include_browsers || c.kind == deskpane_protocol::code::Kind::App)
         .filter(|c| !pipe || valid_device_id(&c.client_id))
         .take(if pipe { MAX_DEVICES } else { usize::MAX })
         .map(|c| Device {
             id: c.client_id.clone(),
-            name: label(&crate::short_id::display_name(c)),
+            name: crate::short_id::distinguish(c, &state.paired_clients, |c| {
+                let name = label(&deskpane_protocol::code::clean_name(&c.client_name));
+                let kind = match c.kind {
+                    deskpane_protocol::code::Kind::Browser => "Browser",
+                    deskpane_protocol::code::Kind::App => "App",
+                };
+                if c.client_id.starts_with(deskpane_iroh::PREFIX)
+                    || c.client_id.starts_with(deskpane_code::TLS_PREFIX)
+                {
+                    // Compare the labels after making room for the device type.
+                    let skip = (name.chars().count() + kind.len() + 3).saturating_sub(48);
+                    format!("{kind} · {}", name.chars().skip(skip).collect::<String>())
+                } else { name }
+            }),
             gamepad: c.gamepad_enabled,
             terminal: c.terminal_enabled,
             file_transfer: c.file_transfer_enabled,
@@ -103,7 +119,7 @@ fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
 /// listening socket. Missing state returns an empty list without creating an identity.
 pub fn saved_devices(dir: &Path) -> Result<Vec<Device>> {
     let state = HostStore::read_if_present(dir).map_err(io::Error::other)?;
-    Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
+    Ok(state.map(|s| devices_from_state(&s, false, true)).unwrap_or_default())
 }
 
 /// Inspect a second identity without writing a lock or creating files there.
@@ -111,7 +127,7 @@ pub fn saved_devices(dir: &Path) -> Result<Vec<Device>> {
 #[cfg(target_os = "linux")]
 pub fn earlier_devices(dir: &Path) -> Result<Vec<Device>> {
     let state = HostStore::inspect(dir).map_err(io::Error::other)?;
-    Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
+    Ok(state.map(|s| devices_from_state(&s, false, true)).unwrap_or_default())
 }
 
 /// Revokes a paired device directly in `dir` while no foreground Host is
@@ -156,6 +172,31 @@ impl LocalHost {
             iroh,
             pending: Mutex::new(None),
         }
+    }
+
+    /// The service supervisor restarts an exited agent. Close admission under
+    /// the state lock and let the normal shutdown path drain the old agent.
+    /// A failed withdrawal must never be lost to an automatic restart.
+    #[cfg(any(windows, test))]
+    pub(crate) async fn retire_stalled_agent(&self) -> bool {
+        let rt = &self.runtime;
+        if !rt.system_service || !rt.codes().restart_required() {
+            return false;
+        }
+        let _state = rt.state.lock().await;
+        let codes = rt.codes();
+        if !codes.restart_required() || !rt.unsaved.lock().unwrap().is_empty()
+            || !rt.pending_pairings().is_empty() || codes.writing.is_some()
+            || !codes.checking.is_empty() || !codes.removing.is_empty()
+            || codes.host.pending_code().is_some() || !codes.checks.is_empty()
+            || rt.terminals.running_count() != 0 || rt.file_transfers.active_count() != 0
+            || codes.change == NumberChange::Waiting
+        {
+            return false;
+        }
+        let Some(gate) = &rt.service_gate else { return false };
+        gate.send_replace(false);
+        true
     }
 
     /// Cancels every session and shell, then closes the QUIC endpoint.
@@ -219,6 +260,13 @@ impl LocalHost {
             rt.terminals.close_all();
             rt.end_session(None).await;
         }
+        let expected = match req {
+            Request::ReplaceCode { expected, .. } => Some(expected),
+            _ => None,
+        };
+        let access = matches!(req, Request::ReplaceCode { .. } | Request::AccessStatus {} | Request::PrivateStatus {}
+            | Request::CreateCode { .. } | Request::VoidCode { .. } | Request::ChangeNumber {} | Request::EndVisit { .. });
+        let private = !pipe || matches!(req, Request::PrivateStatus {} | Request::ReplaceCode { .. } | Request::CreateCode { .. });
         let mut pending = self.pending.lock().await;
         expire(&mut pending, Instant::now());
         #[cfg(target_os = "linux")]
@@ -238,7 +286,7 @@ impl LocalHost {
                 | Request::EndSession {}
         );
         let mut session_key = None;
-        let panel = matches!(
+        let panel = access || matches!(
             req,
             Request::PanelStatus {} | Request::CodeStatus {} | Request::SessionStatus {}
         );
@@ -277,23 +325,64 @@ impl LocalHost {
                 }).await.map_err(io::Error::other)??;
                 drop(request);
             }
-            Request::Generate {} if *gate.borrow() => {
-                if !rt
-                    .start_pairing_window(None, crate::pairing::CODE_TTL)
-                    .await
-                    .is_empty()
-                {
-                    clear(&mut pending, Decision::Cancelled);
-                } else {
-                    let codes = rt.codes();
-                    generation_error = codes.pairing_blocker();
-                    if let Some(reason) = generation_error.filter(|_| !pipe) {
+            Request::AccessStatus {} | Request::PrivateStatus {} => (),
+            Request::ReplaceCode { purpose, audio, .. } | Request::CreateCode { purpose, audio } if *gate.borrow() && purpose != Use::Legacy => {
+                if audio && (pipe || !cfg!(target_os = "linux") || purpose != Use::Temporary) {
+                    return Err(denied());
+                }
+                let purpose = match purpose {
+                    Use::Pair => deskpane_code::Purpose::LongTerm,
+                    _ => deskpane_code::Purpose::Temporary,
+                };
+                if let Err(reason) = rt.create_offer(purpose, audio, expected).await {
+                    if !pipe || !reason.starts_with("deskpane:") {
                         return Err(io::Error::other(deskpane_i18n::peer_message(reason)));
                     }
+                    generation_error = Some(reason);
+                }
+            }
+            Request::VoidCode { expected } => { rt.revoke_offer(Some(expected)).await; }
+            Request::EndVisit { ref id } if valid_device_id(id) => rt.end_session(Some(id)).await,
+            Request::ChangeNumber {} if *gate.borrow() => {
+                let directory = self.live_quic().and_then(IrohServer::directory).ok_or_else(denied)?;
+                let mut codes = rt.codes();
+                if codes.number_change().blocked() || codes.number.is_none() {
+                    return Err(denied());
+                }
+                let reply = directory.change_update();
+                codes.change = NumberChange::Waiting;
+                let rt = rt.clone();
+                tokio::spawn(async move {
+                    let result = reply.await;
+                    let mut codes = rt.codes();
+                    codes.change_at = Some(Instant::now());
+                    codes.change = result.into();
+                });
+            }
+            Request::Generate {} | Request::ReplaceCode { purpose: Use::Legacy, audio: false, .. }
+                if *gate.borrow() => {
+                let state = rt.state.lock().await;
+                if !state.control_enabled { return Err(denied()); }
+                let mut codes = rt.codes();
+                if let Err(reason) = codes.check_replacement(expected) {
+                    generation_error = Some(reason);
+                } else if codes.open(None, crate::pairing::CODE_TTL).is_some() {
+                    clear(&mut pending, Decision::Cancelled);
+                } else {
+                    generation_error = codes.pairing_blocker();
+                }
+                // Generate predates withdrawal reporting. An old reader
+                // would interpret an unfamiliar refusal as success.
+                if pipe && !access && matches!(generation_error, Some("deskpane:offer_pending" | "deskpane:offer_retry")) {
+                    return Err(denied());
+                }
+                if let Some(reason) = generation_error.filter(|_| !pipe) {
+                    return Err(io::Error::other(deskpane_i18n::peer_message(reason)));
                 }
             }
             Request::CancelCode {} => {
-                rt.codes().active = None;
+                let mut codes = rt.codes();
+                if codes.legacy_status.is_some() && codes.active.take().is_some() { codes.legacy_status = Some(OfferStatus::Withdrawn); }
             }
             Request::OfferSession {} if *gate.borrow() => {
                 let unreachable = || io::Error::other(deskpane_i18n::session_needs_relay());
@@ -367,41 +456,53 @@ impl LocalHost {
             });
             (active.clone(), elapsed, viewing, desktop)
         };
-        let (host, controller, devices, visitor) = {
+        let (addresses, iroh) = self.current_addresses();
+        let (host, controller, devices, visitor, details) = {
             let st = rt.state.lock().await;
             let visitor = st.temporary.iter()
                 .find(|c| active.as_ref() == Some(&c.client_id))
                 .or_else(|| st.temporary.first())
-                .map(|c| label(&crate::short_id::display_name(c)));
+                .map(|c| crate::short_id::display_name(c, &st.temporary));
+            let details = access.then(|| AccessPanel::read(
+                &mut rt.codes(), &st, active.as_deref(), elapsed,
+                self.iroh.as_ref().is_some_and(|q| q.relay_off),
+                addresses.lan.is_none() && iroh.as_ref().is_none_or(|q| q.relay_url.is_none()), private,
+            ));
             let controller = active.map(|id| {
                 st.paired_clients
                     .iter()
                     .chain(&st.temporary)
                     .find(|c| c.client_id == id)
-                    .map(|c| label(&crate::short_id::display_name(c)))
+                    .map(|c| crate::short_id::display_name(c, if st.temporary.contains(c) { &st.temporary } else { &st.paired_clients }))
                     .unwrap_or_default()
             });
-            let devices = devices_from_state(&st, pipe);
-            (label(&st.host_name), controller, devices, visitor)
+            let devices = devices_from_state(&st, pipe, !pipe || access);
+            (label(&st.host_name), controller, devices, visitor, details)
         };
         let pairing = rt.codes();
         let win = pairing
             .active
             .as_ref()
             .filter(|w| (panel || show_code) && w.remaining_secs() > 0);
-        let (addresses, iroh) = self.current_addresses();
+        let (access, mut code, seconds) = match details {
+            Some((access, text, seconds)) => (Some(access), text, seconds),
+            None => (None, win.filter(|_| show_code).map(|w| w.code.clone()), win.map_or(0, |w| w.remaining_secs())),
+        };
+        // A rejected replacement must never return the other window's code.
+        if generation_error.is_some() { code = None; }
+        let diagnostics = access.is_some();
         Ok(Snapshot {
+            access,
             foreground: None,
             elapsed,
             desktop,
             clipboard_allowed: clipboard.allowed(),
             clipboard_active: clipboard.generation() != 0,
-            // Preserve the strict legacy pipe schema. Only Generate returns
-            // its refusal in this slot, decoded by the requesting UI.
+            // Legacy Generate readers recognize only the raw blocker IDs.
             input_error: if let Some(reason) = generation_error {
                 Some(reason.into())
             } else if pairing.restart_required() {
-                Some("deskpane:desktop_cleanup_stalled".into())
+                Some(deskpane_i18n::session_diagnostic("deskpane:desktop_cleanup_stalled", diagnostics).into())
             } else { (self.input_error)() },
             host,
             controller,
@@ -416,9 +517,9 @@ impl LocalHost {
                 .as_ref()
                 .filter(|(at, _)| panel && at.elapsed() < Duration::from_secs(5))
                 .map(|(_, name)| name.clone()),
-            code: win.filter(|_| show_code).map(|w| w.code.clone()),
+            code,
             retry_seconds: (panel || show_code).then(|| pairing.retry_seconds()).filter(|n| *n > 0),
-            seconds: win.map_or(0, |w| w.remaining_secs()),
+            seconds,
             approval_seconds: pending.as_ref().map_or(0, |p| {
                 p.until
                     .saturating_duration_since(Instant::now())
@@ -523,6 +624,259 @@ mod tests {
             || true,
         ));
         LocalHost::new(Arc::new(rt), String::new(), None, || None)
+    }
+
+    #[tokio::test]
+    async fn stalled_service_defers_retirement_until_withdrawals_are_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let rt = &host.runtime;
+        assert!(!host.retire_stalled_agent().await);
+        rt.codes().cleanup_started = Some(Instant::now() - Duration::from_secs(16));
+        rt.unsaved.lock().unwrap().push(Arc::new(crate::policy::Withdrawal::Control));
+        assert!(!host.retire_stalled_agent().await);
+        assert!(*rt.service_gate.as_ref().unwrap().borrow());
+        rt.unsaved.lock().unwrap().clear();
+        assert!(host.retire_stalled_agent().await);
+        assert!(!*rt.service_gate.as_ref().unwrap().borrow());
+        assert!(host.apply(Request::Generate {}).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_trays_never_mistake_browsers_for_incomplete_app_pairings() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let id = deskpane_iroh::device_id(deskpane_iroh::SecretKey::generate().public());
+        host.runtime.state.lock().await.paired_clients.push(crate::config::PairedClient {
+            client_id: id.clone(),
+            client_name: "Example".into(),
+            kind: deskpane_protocol::code::Kind::Browser,
+            auth_token: String::new(),
+            terminal_enabled: false,
+            file_transfer_enabled: false,
+            clipboard_enabled: false,
+            gamepad_enabled: false,
+            gamepad_revision: 0,
+            paired_at_unix: 1,
+        });
+        for req in [Request::Status {}, Request::PanelStatus {}, Request::TrayStatus {}] {
+            let previous = host.apply(req).await.unwrap();
+            assert!(previous.devices.is_empty());
+            assert!(!previous.withholds());
+        }
+        let current = host.apply(Request::AccessStatus {}).await.unwrap();
+        assert_eq!(current.devices.len(), 1);
+        let device = &current.devices[0];
+        assert_eq!(device.id, id);
+        assert_eq!(device.description(), (deskpane_i18n::browser_kind(), "Example"));
+        assert!(!device.terminal && !device.gamepad && !device.file_transfer);
+    }
+
+    #[tokio::test]
+    async fn a_menu_cannot_reinterpret_a_temporary_choice_after_a_slow_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        host.runtime.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
+            deskpane_iroh::SecretKey::generate().public(), &["127.0.0.1:32123".parse().unwrap()]);
+        let shown = host.apply(Request::PrivateStatus {}).await.unwrap();
+        let legacy = host.apply(Request::CodeStatus {}).await.unwrap();
+        let fallback = legacy;
+        assert!(shown.selected_code(Use::Temporary, &fallback).is_none());
+        assert!(fallback.selected_code(Use::Legacy, &shown).is_none());
+        assert!(host.runtime.codes().active.is_none());
+        let refreshed = host.apply(Request::PrivateStatus {}).await.unwrap();
+        let request = shown.selected_code(Use::Temporary, &refreshed).unwrap();
+        let issued = host.apply(request).await.unwrap();
+        assert_eq!(issued.access.as_ref().unwrap().purpose, Use::Temporary);
+        assert!(shown.selected_code(Use::Temporary, &issued).is_none());
+        assert!(host.runtime.codes().active.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_delayed_approval_cannot_copy_cancel_or_replace_a_different_offer() {
+        use crate::role::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        host.runtime.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
+            deskpane_iroh::SecretKey::generate().public(), &["127.0.0.1:32123".parse().unwrap()]);
+        let empty = host.apply(Request::PrivateStatus {}).await.unwrap();
+        let first = host.apply(empty.selected_code(Use::Temporary, &empty).unwrap()).await.unwrap();
+        let cancel = first.selected_void(&first).unwrap();
+        let second = host.apply(first.selected_code(Use::Pair, &first).unwrap()).await.unwrap();
+        assert!(first.selected_copy(&second, false, true).is_none());
+        assert!(first.selected_copy(&second, false, false).is_none());
+        assert!(first.selected_copy(&second, true, false).is_none());
+        assert!(first.selected_void(&second).is_none());
+        host.apply(cancel).await.unwrap();
+        host.apply(Request::CancelCode {}).await.unwrap();
+        for original in [&empty, &first] {
+            for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+                let request = original.selected_code(purpose, original).unwrap();
+                let Request::ReplaceCode { expected, .. } = request else { panic!() };
+                let argument = Role::ReplaceCode(purpose, expected).argument();
+                let Role::ReplaceCode(purpose, expected) = Role::parse(Some(&argument)) else { panic!() };
+                let denied = host.apply(Request::ReplaceCode { purpose, expected, audio: false }).await.unwrap();
+                assert_eq!(denied.generation_error(), Some(deskpane_i18n::menu_changed()));
+                assert!(denied.code.is_none());
+                assert_eq!(denied.offer_id(), second.offer_id());
+            }
+        }
+        let latest = host.apply(Request::PrivateStatus {}).await.unwrap();
+        assert!(second.selected_copy(&latest, false, true).is_some());
+        let legacy = host.apply(latest.selected_code(Use::Legacy, &latest).unwrap()).await.unwrap();
+        assert!(legacy.code.is_some());
+        host.apply(Request::CancelCode {}).await.unwrap();
+        assert!(host.apply(Request::PrivateStatus {}).await.unwrap().code.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_warning_does_not_hide_a_successfully_created_temporary_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        host.runtime.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
+            deskpane_iroh::SecretKey::generate().public(), &["127.0.0.1:32123".parse().unwrap()]);
+        let menu = host.apply(Request::PrivateStatus {}).await.unwrap();
+        host.runtime.codes().cleanup_started = Some(Instant::now() - Duration::from_secs(16));
+        let issued = host.apply(menu.selected_code(Use::Temporary, &menu).unwrap()).await.unwrap();
+        assert!(issued.code.is_some() && issued.input_error.is_some());
+        assert!(issued.generation_error().is_none());
+        let current = host.apply(Request::PrivateStatus {}).await.unwrap();
+        assert!(issued.selected_copy(&current, false, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn older_launcher_can_copy_after_two_polls_on_both_service_versions() {
+        for legacy in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = managed(dir.path());
+            host.publish_addresses(Some("192.0.2.7:39450".into()));
+            let query = |request| {
+                if legacy {
+                    serde_json::from_slice(&wire_request(&request).unwrap()).unwrap()
+                } else { request }
+            };
+            let panel = host.apply(query(Request::AccessStatus {})).await.unwrap();
+            let request = panel.review_request(Use::Legacy, None).unwrap();
+            assert_eq!(matches!(request, Request::Generate {}), legacy);
+            let issued = host.apply(request).await.unwrap();
+            assert!(issued.code.is_some());
+            for _ in 0..2 {
+                let poll = host.apply(query(Request::PrivateStatus {})).await.unwrap();
+                assert!(issued.review_current(&poll));
+                assert!(issued.selected_copy(&poll, false, false).is_some());
+            }
+            let newer = host.apply(issued.review_request(Use::Legacy, None).unwrap()).await.unwrap();
+            assert!(newer.code.is_some());
+            assert!(!issued.review_current(&newer));
+            assert!(issued.selected_copy(&newer, false, false).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_refusals_are_understood_by_both_readers() {
+        const LANGUAGE: &str = "DESKPANE_TEST_GENERATE_LANGUAGE";
+        let Ok(language) = std::env::var(LANGUAGE) else {
+            for tag in ["en", "zh-Hans", "zh-Hant"] {
+                assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "local::host::tests::generate_refusals_are_understood_by_both_readers"])
+                    .env(LANGUAGE, tag).status().unwrap().success());
+            }
+            return;
+        };
+        deskpane_i18n::initialize(&language);
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        for (reason, elapsed) in [
+            ("deskpane:pair_guest_active", None),
+            ("deskpane:desktop_cleaning", Some(0)),
+            ("deskpane:desktop_cleanup_stalled", Some(16)),
+        ] {
+            {
+                let mut codes = host.runtime.codes();
+                codes.legacy_guest = elapsed.is_none();
+                codes.cleanup_started = elapsed.map(|seconds| Instant::now() - Duration::from_secs(seconds));
+            }
+            let reply = host.apply(Request::Generate {}).await.unwrap();
+            assert!(reply.code.is_none());
+            assert_eq!(reply.input_error.as_deref(), Some(reason));
+            assert_eq!(reply.generation_error(), Some(deskpane_i18n::peer_message(reason)));
+        }
+    }
+
+    #[tokio::test]
+    async fn older_service_returns_legacy_digits_only_to_the_private_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        host.publish_addresses(Some("192.0.2.7:39450".into()));
+        let issued = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        let public = host.apply(Request::PanelStatus {}).await.unwrap();
+        let private = host.apply(Request::CodeStatus {}).await.unwrap();
+        let old = |request| serde_json::from_slice::<Request>(&wire_request(&request).unwrap()).unwrap();
+        let admin = host.apply(old(Request::PrivateStatus {})).await.unwrap();
+        assert!(admin.code == private.code && admin.access.is_none());
+        assert!(admin.code.as_ref() == Some(&issued));
+        assert!(admin.invitation(false).is_some_and(|text| text.lines().next() == Some(issued.as_str())));
+        assert!(admin.invitation(true).is_none());
+        let public_request = old(Request::AccessStatus {});
+        assert_ne!(public_request.channel(), Channel::Admin);
+        let user = host.apply(public_request).await.unwrap();
+        assert!(user.code == public.code && user.access.is_none());
+        for query in [Request::PrivateStatus {}, Request::AccessStatus {}] {
+            let wire = wire_request(&query).unwrap();
+            let request = authorize(&wire, query.channel(), Some(1), 1, true).unwrap();
+            assert_eq!(query, request);
+            let panel = host.apply(request).await.unwrap();
+            assert!(panel.access.is_some());
+            assert_eq!(panel.code.is_some(), query.channel() == Channel::Admin);
+        }
+        let private = wire_request(&Request::PrivateStatus {}).unwrap();
+        assert!(authorize(&private, Channel::Admin, Some(1), 1, false).is_none());
+        assert!(authorize(&private, Channel::Status, Some(1), 1, true).is_none());
+        assert!(user.code.is_none());
+        assert!(user.invitation(false).is_none());
+    }
+
+    #[tokio::test]
+    async fn code_is_private_and_replacement_respects_legacy_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        host.runtime.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
+            deskpane_iroh::SecretKey::generate().public(), &["127.0.0.1:32123".parse().unwrap()]);
+        let create = |purpose| host.apply(Request::CreateCode { purpose, audio: false });
+        let first = create(Use::Temporary).await.unwrap();
+        let code = first.code.unwrap();
+        assert!(is_pairing_info(&code));
+        assert_eq!(first.access.unwrap().status, OfferStatus::Open);
+        for req in [Request::AccessStatus {}, Request::Status {}, Request::PanelStatus {},
+                    Request::TrayStatus {}, Request::SessionStatus {}] {
+            let new = matches!(req, Request::AccessStatus {});
+            let snap = host.apply(req).await.unwrap();
+            assert!(snap.code.is_none());
+            let json = serde_json::to_string(&snap).unwrap();
+            assert!(!json.contains(&code));
+            assert_eq!(json.contains("\"access\""), new);
+        }
+        let mut private = host.apply(Request::PrivateStatus {}).await.unwrap();
+        assert!(private.code.as_deref() == Some(&code));
+        let access = private.access.as_mut().unwrap();
+        access.reach = Reach::Ready;
+        access.number = Some("100 000 006".to_owned());
+        assert!(is_pairing_info(&private.invitation(true).unwrap()));
+        assert!(is_pairing_info(&private.invitation(false).unwrap()));
+        let pair = create(Use::Pair).await.unwrap();
+        assert!(pair.code.is_some_and(|c| c != code));
+        assert_eq!(pair.access.unwrap().purpose, Use::Pair);
+        let legacy = host.apply(Request::Generate {}).await.unwrap();
+        assert!(legacy.code.is_some());
+        assert!(host.runtime.codes().host.attempts().is_none());
+        let pair = create(Use::Pair).await.unwrap();
+        assert!(pair.invitation(true).is_none());
+        assert!(host.apply(Request::CodeStatus {}).await.unwrap().code.is_none());
+        let expected = pair.offer_id().unwrap();
+        host.apply(Request::VoidCode { expected }).await.unwrap();
+        let status = host.apply(Request::PrivateStatus {}).await.unwrap();
+        assert!(status.code.is_none());
+        assert_eq!(status.access.unwrap().status, OfferStatus::Withdrawn);
     }
 
     #[tokio::test]
@@ -973,6 +1327,41 @@ mod tests {
     }
 
     #[test]
+    fn browser_labels_remain_distinct_after_fitting_the_device_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.paired_clients = ["a", "b"].map(|prefix| crate::config::PairedClient {
+            kind: deskpane_protocol::code::Kind::Browser,
+            client_id: format!("{}{}", deskpane_iroh::PREFIX, prefix.repeat(64)),
+            client_name: format!("{prefix}{}", "x".repeat(47)),
+            auth_token: "token".into(),
+            clipboard_enabled: false,
+            terminal_enabled: false,
+            file_transfer_enabled: false,
+            gamepad_enabled: false,
+            gamepad_revision: 0,
+            paired_at_unix: 1,
+        }).to_vec();
+        let labels = |state: &HostState| devices_from_state(state, false, true).into_iter()
+            .map(|device| device.name).collect::<Vec<_>>();
+        let names = labels(&state);
+        assert_ne!(names[0], names[1]);
+        assert!(names.iter().all(|name| name.starts_with("Browser · ") && name.chars().count() <= 48));
+        let original = devices_from_state(&state, false, true);
+        let target = original[0].removal_name(&original);
+        state.paired_clients.reverse();
+        assert_eq!(labels(&state), names.into_iter().rev().collect::<Vec<_>>());
+        store.save_state(&state).unwrap();
+        let reordered = saved_devices(dir.path()).unwrap();
+        let selected = reordered.iter().find(|d| d.removal_name(&reordered) == target).unwrap();
+        assert!(revoke_offline(dir.path(), &selected.id).unwrap());
+        let remaining = saved_devices(dir.path()).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, original[1].id);
+    }
+
+    #[test]
     fn only_pipe_replies_limit_the_list_and_filter_legacy_ids() {
         let dir = tempfile::tempdir().unwrap();
         let store = HostStore::new(dir.path()).unwrap();
@@ -996,7 +1385,7 @@ mod tests {
             .collect();
         store.save_state(&state).unwrap();
 
-        let pipe = devices_from_state(&state, true);
+        let pipe = devices_from_state(&state, true, true);
         assert_eq!(pipe.len(), MAX_DEVICES);
         assert_eq!(pipe[0].id, "client-1");
         let local = saved_devices(dir.path()).unwrap();

@@ -87,9 +87,14 @@ pub(crate) fn snapshot_name(endpoint: deskpane_iroh::EndpointId, url: &reqwest::
 
 pub(crate) const DISABLED: &str = "directory-relay-disabled";
 
-fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update) {
+fn finish_change(pending: &mut Option<oneshot::Sender<Update>>, update: Update) {
     let Some(tx) = pending.take() else { return };
-    let message = match update {
+    let _ = tx.send(update);
+}
+
+fn change_message(update: Update) -> String {
+    match update {
+        Update::DailyLimit { retry_ms } => deskpane_i18n::number_daily(retry_ms.div_ceil(1000)),
         Update::ChangeLimited { retry_ms } => format!(
             "Change limited. Retry in {} seconds.",
             retry_ms.div_ceil(1000)
@@ -97,19 +102,18 @@ fn finish_change(pending: &mut Option<oneshot::Sender<String>>, update: Update) 
         Update::Changed(number) => format!("New number {}", number.digits()),
         Update::ChangeFailed => "Number unchanged. Please wait a moment and try again.".into(),
         Update::None => "Change unconfirmed. Check the current number.".into(),
-    };
-    let _ = tx.send(message);
+    }
 }
 
 pub(crate) type ChangeReply = std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>;
-type Click = (tokio::time::Instant, oneshot::Sender<String>);
+type Click = (tokio::time::Instant, oneshot::Sender<Update>);
 type ChangeSlot = Arc<std::sync::Mutex<Option<oneshot::Sender<Click>>>>;
 
 // Snapshot writes run to completion. Check the click again at the last
 // boundary before polling HTTP. Ordinary PUTs have no interactive deadline.
 async fn send_after_save(
     save: impl std::future::Future<Output = bool>,
-    click: Option<(tokio::time::Instant, &oneshot::Sender<String>)>,
+    click: Option<(tokio::time::Instant, &oneshot::Sender<Update>)>,
     send: impl std::future::Future<Output = Result<Reply, reqwest::Error>>,
 ) -> Reply {
     let saved = save.await;
@@ -126,29 +130,46 @@ async fn send_after_save(
     send.await.unwrap_or(Reply::Unavailable(0))
 }
 
+// A creation on LAN stays pending until the first connected report.
+fn take_creation(codes: &mut crate::pairing::PairingCodes, connected: bool) -> bool {
+    codes.waiting_for_relay = !connected;
+    connected && std::mem::take(&mut codes.created)
+}
+
+// An ordinary renewal can assign a different number after a long absence.
+// Publish the same notice as for a completed local request.
+fn publish_number(codes: &mut crate::pairing::PairingCodes, reporter: &Reporter, update: &Update) {
+    codes.number = reporter.usable_number();
+    codes.number_stale = reporter.stale();
+    if matches!(update, Update::Changed(_)) && codes.change != crate::local::NumberChange::Waiting {
+        codes.change = crate::local::NumberChange::Changed;
+    }
+}
+
 pub(crate) async fn run_report<F: std::future::Future<Output = bool>>(
     reporter: &mut Reporter,
     report: Report,
-    click: Option<(tokio::time::Instant, &oneshot::Sender<String>)>,
+    click: Option<(tokio::time::Instant, &oneshot::Sender<Update>)>,
     persist: impl Fn(Vec<u8>) -> F,
     send: impl std::future::Future<Output = Result<Reply, reqwest::Error>>,
     rt: &HostRuntime,
 ) -> (Update, bool) {
-    let publish = |r: &Reporter| {
-        let mut codes = rt.codes();
-        codes.number = r.usable_number();
-        codes.number_stale = r.stale();
-    };
     // The durable snapshot must anticipate a crash after dispatch. The live
     // number only becomes uncertain once the HTTP request can actually run.
+    rt.codes().number_fetching = true;
     let reply = send_after_save(persist(reporter.snapshot()), click, async {
-        publish(reporter);
+        publish_number(&mut rt.codes(), reporter, &Update::None);
         send.await
     })
     .await;
     let accepted = !report.change && matches!(reply, Reply::Accepted(_));
     let update = reporter.complete(now(), report, reply);
-    publish(reporter);
+    {
+        let mut codes = rt.codes();
+        codes.number_fetching = false;
+        codes.number_failed = !accepted;
+        publish_number(&mut codes, reporter, &update);
+    }
     let saved = persist(reporter.snapshot()).await;
     if !saved {
         tracing::warn!("Could not save directory status");
@@ -169,6 +190,10 @@ impl Drop for Directory {
 }
 impl Directory {
     pub fn change(&self) -> ChangeReply {
+        let reply = self.change_update();
+        Box::pin(async move { change_message(reply.await) })
+    }
+    pub fn change_update(&self) -> impl std::future::Future<Output = Update> + Send + 'static {
         let (tx, rx) = oneshot::channel();
         let until = tokio::time::Instant::now() + Duration::from_secs(45);
         let idle = self.change.lock().unwrap().take();
@@ -179,7 +204,7 @@ impl Directory {
                     return answer;
                 }
             }
-            "Number change unavailable. Check the current number.".into()
+            Update::None
         })
     }
     pub fn start(
@@ -247,21 +272,24 @@ impl Directory {
                 let (active, created) = {
                     let mut codes = rt.codes();
                     codes.host.tick(now());
-                    codes.number = reporter.usable_number();
-                    codes.number_stale = reporter.stale();
+                    publish_number(&mut codes, &reporter, &Update::None);
                     (
                         codes.host.attempts().is_some(),
-                        std::mem::take(&mut codes.created),
+                        take_creation(&mut codes, relay.is_some()),
                     )
                 };
                 let time = now();
                 let deadline = request.as_ref().map(|(until, _)| *until);
                 if let Some((until, tx)) = request {
+                    if let Some(limit) = reporter.daily_limit(time) {
+                        let _ = tx.send(limit);
+                        continue;
+                    }
                     if tx.is_closed()
                         || tokio::time::Instant::now() >= until
                         || !reporter.change(time)
                     {
-                        let _ = tx.send("Cannot change number now.".into());
+                        let _ = tx.send(Update::ChangeFailed);
                         continue;
                     }
                     pending = Some(tx);
@@ -306,6 +334,20 @@ mod tests {
             unix_ms: ms,
         }
     }
+    #[test]
+    fn creating_on_lan_preserves_the_first_report_until_the_relay_connects() {
+        let mut codes = crate::pairing::PairingCodes::default();
+        codes.created = true;
+        let key = SecretKey::generate();
+        let mut reporter = Reporter::default();
+        assert!(!take_creation(&mut codes, false));
+        assert!(codes.created && codes.waiting_for_relay);
+        reporter.observe(t(1000), Some(RELAY), false);
+        let created = take_creation(&mut codes, true);
+        assert!(reporter.poll(t(1000), &key, false, created).is_some());
+        assert!(!take_creation(&mut codes, true));
+    }
+
     #[test]
     fn snapshot_scope_uses_normalized_request_url_and_endpoint() {
         let id = SecretKey::generate().public();
@@ -398,11 +440,41 @@ mod tests {
             assert!(r.change(t(1)));
             let report = r.poll(t(1), &key, false, false).unwrap();
             finish_change(&mut pending, r.complete(t(1), report, reply));
-            assert_eq!(rx.try_recv().unwrap(), expected);
+            assert_eq!(change_message(rx.try_recv().unwrap()), expected);
             assert!(pending.is_none());
             assert!(r.poll(t(1001), &key, false, false).is_none());
         }
     }
+    #[test]
+    fn renewal_after_a_long_absence_shows_only_an_actual_number_change() {
+        for days in [179u64, 181, 364, 366] {
+            for reallocated in [false, true] {
+                let key = SecretKey::generate();
+                let mut reporter = Reporter::restore(&ready(&key).snapshot()).unwrap();
+                let time = t(days * 86_400_000);
+                reporter.observe(time, Some(RELAY), false);
+                let report = reporter.poll(time, &key, true, true).unwrap();
+                assert!(!report.change);
+                let changed = days >= 365 && reallocated;
+                let result =
+                    Number::canonical(if changed { "100000006" } else { "482913053" }).unwrap();
+                let update = reporter.complete(time, report, Reply::Accepted(result));
+                let mut codes = crate::pairing::PairingCodes::default();
+                publish_number(&mut codes, &reporter, &update);
+                assert_eq!(codes.number, Some(result));
+                let panel = crate::local::AccessPanel {
+                    number: Some(result.grouped()),
+                    change: codes.number_change(),
+                    ..Default::default()
+                };
+                assert_eq!(panel.result().is_some(), changed);
+                if changed {
+                    assert!(panel.result().unwrap().contains(&result.grouped()));
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_explicit_reenable_reports_again() {
         let key = SecretKey::generate();
@@ -419,7 +491,7 @@ mod tests {
     #[tokio::test]
     async fn slow_snapshot_cancels_unsent_click_but_not_put() {
         for mode in ["deadline", "closed", "put"] {
-            let (tx, rx) = oneshot::channel::<String>();
+            let (tx, rx) = oneshot::channel::<Update>();
             let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
             let (release, wait) = oneshot::channel();
             let sent = std::cell::Cell::new(false);

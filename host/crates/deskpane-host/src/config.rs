@@ -44,7 +44,7 @@ pub struct PairedClient {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostState {
-    /// Every paired device may use everything this Host offers. Missing in
+    /// Every paired app may use everything this Host offers. Missing in
     /// files of earlier versions, whose switches `read_state` then ignores.
     /// Those versions drop it when they save, so it is never out of date.
     #[serde(default)]
@@ -67,6 +67,17 @@ pub struct HostState {
     /// Whoever redeemed a session key. Never saved, see `temporary.rs`.
     #[serde(skip)]
     pub temporary: Vec<PairedClient>,
+}
+
+// Earlier Hosts grant app rights to all entries in paired_clients when
+// migrating an old file. Never expose a browser credential in that array.
+// A rollback can drop browser pairings on save, but cannot upgrade one.
+#[derive(Serialize, Deserialize)]
+struct StoredState {
+    #[serde(flatten)]
+    state: HostState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paired_browsers: Vec<PairedClient>,
 }
 
 /// What earlier versions called a computer whose name they did not find, which
@@ -425,7 +436,12 @@ impl HostStore {
     }
 
     pub(crate) fn read_state(&self) -> Result<HostState, ConfigError> {
-        let mut state: HostState = serde_json::from_str(&fs::read_to_string(self.state_path())?)?;
+        let StoredState { mut state, paired_browsers } =
+            serde_json::from_str(&fs::read_to_string(self.state_path())?)?;
+        state.paired_clients.extend(paired_browsers.into_iter().map(|mut c| {
+            c.kind = deskpane_protocol::code::Kind::Browser;
+            c
+        }));
         state.trust_pairings();
         #[cfg(target_os = "linux")]
         if state.host_name == UNNAMED {
@@ -451,7 +467,11 @@ impl HostStore {
         if self.fail_write.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Err(std::io::Error::other("injected state write failure").into());
         }
-        let json = serde_json::to_string_pretty(state)?;
+        let mut state = state.clone();
+        let paired_browsers = state.paired_clients.extract_if(.., |c|
+            c.kind == deskpane_protocol::code::Kind::Browser
+        ).collect();
+        let json = serde_json::to_string_pretty(&StoredState { state, paired_browsers })?;
         let mut tmp = tempfile::Builder::new()
             .prefix(TEMP_PREFIX).suffix(TEMP_SUFFIX).rand_bytes(6)
             .tempfile_in(&self.dir)?;

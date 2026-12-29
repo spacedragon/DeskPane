@@ -23,6 +23,8 @@ export class Desktop {
   #ackedAt = 0;
   #ready = false;
   #wanted;
+  #turn = 0;
+  #resumedAt = 0;
   #visible = true;
   #streaming = null;
   #listening;
@@ -68,7 +70,11 @@ export class Desktop {
       gap: (epoch) => this.#streaming && this.#picture.lost(epoch, 'frame_lost'),
       // Packets of a stream that was stopped can still be on their way.
       audio: (stream, seq, data) => stream === this.#audioStream && this.#sound?.accept(seq, data),
-      closed: () => this.#end(true),
+      closed: (reason) => {
+        if (reason === 'revoked') this.#error = { code: 'unauthorized', message: 'deskpane:revoked' };
+        if (reason === 'taken_over') this.#error = { code: 'session_busy', message: 'taken_over' };
+        this.#end(true);
+      },
     });
     this.#timer = setInterval(() => this.tick(), 100);
     this.#announce(false);
@@ -129,9 +135,17 @@ export class Desktop {
     if (wanted === this.#wanted) return;
     this.#wanted = wanted;
     if (!wanted) this.#input.allow(null, 'control_paused');
+    else {
+      // A queued decode or a repeated acknowledgement of the old picture
+      // must not re-enable input after a pause.
+      this.#turn++;
+      this.#resumedAt = this.#now();
+    }
     this.#ready = false;
-    if (!wanted && this.#lan) return this.#relay('paused');
-    if (!wanted || !this.#confirmed()) this.#announce(false);
+    // A late direct tag can describe a picture drawn before this toggle.
+    // Close that path synchronously, including when resuming from watch-only.
+    if (this.#lan) return this.#relay('paused');
+    this.#announce(false);
     this.#gate();
     this.#on.change();
   }
@@ -150,7 +164,7 @@ export class Desktop {
   #confirmed() {
     const epoch = this.#health?.input_epoch ?? null;
     if (!this.#visible || !this.#wanted || !this.hostControl || this.#streaming === null
-        || epoch === null || this.#health.epoch == null || !this.#acked) return null;
+        || epoch === null || this.#health.epoch == null || this.#acked?.turn !== this.#turn) return null;
     // As in the native client, a new video epoch can repair the same
     // confirmed desktop. Keep its input token so a physical key-up can
     // arrive during the gap. Never acquire a token through this exception.
@@ -248,14 +262,17 @@ export class Desktop {
 
   #frame(frame) {
     this.#heard = this.#now();
-    if (this.#streaming !== null) this.#picture.accept(frame);
+    if (this.#streaming !== null) {
+      frame.turn = this.#turn;
+      this.#picture.accept(frame);
+    }
   }
 
   /** Called once the canvas holds the frame. */
-  shown({ epoch, seq, key }) {
+  shown({ epoch, seq, key, turn = this.#turn }) {
     const first = this.#shown === null;
-    const urgent = key || this.#acked?.epoch !== epoch;
-    this.#shown = { epoch, seq };
+    const urgent = key || this.#acked?.epoch !== epoch || this.#acked.turn !== turn;
+    this.#shown = { epoch, seq, turn };
     if (urgent || this.#now() - this.#ackedAt >= 100) this.#ack();
     if (first) this.#on.change();
   }
@@ -339,9 +356,19 @@ export class Desktop {
     }
     // The Host reports its state four times a second.
     if (this.#visible && now - this.#heard > 6000) return this.#end(true);
+    // A lost or throttled request may be the last event on a still desktop.
+    // Retry against the current Host epoch even before the first presentation.
+    if (!this.#lan && this.#streaming !== null && this.#health?.epoch != null && this.#picture.refreshPending) {
+      this.#picture.ask(this.#health.epoch, 'waiting_for_key');
+    }
     if (!this.#shown) return;
     const pending = this.#shown !== this.#acked;
     const still = this.#health?.latest === this.#shown.seq && this.#health.epoch === this.#shown.epoch;
+    // An idle desktop may never send another frame without a request.
+    if (still && !this.#picture.refreshPending && this.#wanted && this.hostControl && this.#shown.turn !== this.#turn
+        && !this.#picture.backlog && now - this.#resumedAt >= 400) {
+      this.#picture.ask(this.#shown.epoch, 'awaiting_picture');
+    }
     if (now - this.#ackedAt >= (pending ? 100 : 400) && (pending || still)) this.#ack();
   }
 
@@ -400,7 +427,7 @@ export class Desktop {
     this.#lan?.close();
     this.#lan = null;
     this.#link.close({ end });
-    this.#picture.stop();
+    this.#picture.stop({ clear: true });
     this.#sound?.reset();
     this.#on.ended({ lost, error: this.#error });
   }

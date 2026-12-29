@@ -170,6 +170,8 @@ pub(super) struct UnpairDialog {
     target: UnpairTarget,
     label: String,
     error: Option<UnpairError>,
+    /// Confirmed, and not saved yet.
+    removing: bool,
 }
 
 impl UnpairDialog {
@@ -179,23 +181,31 @@ impl UnpairDialog {
             target: UnpairTarget::new(host),
             label: device_label(host, hosts),
             error: None,
+            removing: false,
         })
     }
 
-    pub(super) fn finish(
-        dialog: &mut Option<Self>,
-        target: &UnpairTarget,
-        current: bool,
-        remove: impl FnOnce() -> std::io::Result<()>,
-    ) {
-        if let Some(open) = dialog.as_mut().filter(|open| &open.target == target) {
-            if open.error == Some(UnpairError::Changed) || !current {
-                open.error = Some(UnpairError::Changed);
-            } else if remove().is_ok() {
-                *dialog = None;
-            } else {
-                open.error = Some(UnpairError::Save);
-            }
+    /// True if the device has to be removed now. `finish` has to follow.
+    pub(super) fn confirm(dialog: &mut Option<Self>, target: &UnpairTarget, current: bool) -> bool {
+        let open = dialog.as_mut().filter(|open| &open.target == target && !open.removing);
+        let Some(open) = open else { return false };
+        if open.error == Some(UnpairError::Changed) || !current {
+            open.error = Some(UnpairError::Changed);
+            return false;
+        }
+        open.error = None;
+        open.removing = true;
+        true
+    }
+
+    pub(super) fn finish(dialog: &mut Option<Self>, host_id: &str, saved: bool) {
+        let open = dialog.as_mut().filter(|open| open.host_id() == host_id && open.removing);
+        let Some(open) = open else { return };
+        if saved {
+            *dialog = None;
+        } else {
+            open.removing = false;
+            open.error = Some(UnpairError::Save);
         }
     }
 
@@ -291,7 +301,7 @@ impl UnpairDialog {
                                 Button::new("btn-confirm-unpair")
                                     .label(tr::do_unpair())
                                     .danger()
-                                    .disabled(self.error == Some(UnpairError::Changed))
+                                    .disabled(self.removing || self.error == Some(UnpairError::Changed))
                                     .small()
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         confirm(view, &target, cx)
@@ -323,6 +333,7 @@ mod tests {
             auth_token: "fixture".into(),
             clipboard_enabled: id == "live",
             selected_display_id: Some("screen".into()),
+            client_id: None,
         };
         ClientStoreData {
             client_id: "test".into(),
@@ -412,13 +423,14 @@ mod tests {
                         },
                         |p, target, cx| {
                             let current = target.matches(&p.data.hosts);
-                            UnpairDialog::finish(&mut p.dialog, target, current, || {
-                                let removed = p.store.remove_host(&target.host_id, &p.data);
-                                if let Some(data) = removed.as_ref().ok().cloned().or_else(|| p.store.reload().ok()) {
+                            if UnpairDialog::confirm(&mut p.dialog, target, current) {
+                                let removed = p.store.remove_host(&target.host_id, &p.data).ok();
+                                let saved = removed.is_some();
+                                if let Some(data) = removed.or_else(|| p.store.reload().ok()) {
                                     p.data = data;
                                 }
-                                removed.map(|_| ())
-                            });
+                                UnpairDialog::finish(&mut p.dialog, &target.host_id, saved);
+                            }
                             if let Some(dialog) = &mut p.dialog {
                                 dialog.refresh(&p.data.hosts);
                             }
@@ -443,6 +455,7 @@ mod tests {
             auth_token: "fixture".into(),
             clipboard_enabled: false,
             selected_display_id: None,
+            client_id: None,
         });
         fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
         let mut app = TestAppContext::single();
@@ -580,7 +593,11 @@ mod tests {
         view.update(cx, |p, cx| {
             p.selected = "live".into();
             let other = UnpairTarget::new(&p.data.hosts[1]);
-            UnpairDialog::finish(&mut p.dialog, &other, true, || panic!("wrong target"));
+            assert!(!UnpairDialog::confirm(&mut p.dialog, &other, true), "wrong target");
+            for id in ["live", "idle"] {
+                UnpairDialog::finish(&mut p.dialog, id, true);
+                assert!(p.dialog.is_some(), "not confirmed");
+            }
             cx.notify();
         });
         fs::write(&path, b"{").unwrap();

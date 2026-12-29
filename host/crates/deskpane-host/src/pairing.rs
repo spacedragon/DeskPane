@@ -47,13 +47,22 @@ impl CodeEndpoint {
 #[derive(Default)]
 pub(crate) struct PairingCodes {
     pub host: deskpane_host_core::Host,
+    #[cfg(feature = "browser-tests")]
+    pub drop_exchange: Option<&'static str>,
     pub checks: Vec<deskpane_host_core::DiskCheck>,
     pub checking: std::collections::HashSet<[u8; 32]>,
     pub locates: std::collections::HashMap<std::net::IpAddr, VecDeque<Instant>>,
     pub endpoint: Option<CodeEndpoint>,
     pub before_save: std::collections::HashMap<[u8; 32], crate::config::PairedClient>,
+    /// The client ID behind the key of every device that has paired over TLS
+    /// since the start. That key is only a hash. A check of the disk needs the
+    /// ID, however many pairings of the device have been saved meanwhile.
+    pub tls_ids: std::collections::HashMap<[u8; 32], String>,
     pub writer_epoch: u64,
     pub writing: Option<[u8; 32]>,
+    /// Instead of `tcp_in_lan`.
+    #[cfg(test)]
+    pub scan: Option<fn(std::net::SocketAddr, std::net::SocketAddr) -> bool>,
     #[cfg(test)]
     pub tracked: usize,
     #[cfg(test)]
@@ -61,6 +70,7 @@ pub(crate) struct PairingCodes {
     #[cfg(test)]
     pub cleanup: Option<oneshot::Receiver<()>>,
     pub reservation: Option<deskpane_host_core::Id>,
+    pub revoked_desktop: Option<deskpane_host_core::Id>,
     pub live: Option<(
         deskpane_host_core::Id,
         tokio::sync::watch::Sender<()>,
@@ -69,10 +79,22 @@ pub(crate) struct PairingCodes {
     pub guests: std::collections::HashSet<[u8; 32]>,
     pub number: Option<deskpane_code::Number>,
     pub number_stale: bool,
+    pub number_fetching: bool,
+    pub waiting_for_relay: bool,
+    pub number_failed: bool,
+    pub custom_relay: bool,
+    pub change: crate::local::NumberChange,
+    pub change_at: Option<Instant>,
+    pub legacy_status: Option<crate::local::OfferStatus>,
     pub created: bool,
     pub legacy_guest: bool,
     pub cleanup_started: Option<Instant>,
     pub long_term: bool,
+    pub offer_generation: u64,
+    pub offer_audio: bool,
+    pub removal_failed: Option<deskpane_host_core::Id>,
+    #[cfg(test)]
+    pub fail_rollback: bool,
     pub current: Option<deskpane_host_core::Id>,
     pub removing: Vec<(deskpane_host_core::Id, String)>,
     pub active: Option<ActivePairingWindow>,
@@ -81,6 +103,11 @@ pub(crate) struct PairingCodes {
 }
 
 impl PairingCodes {
+    pub fn withdrawing(&self) -> bool {
+        self.current.is_some_and(|id| self.host.revoking(id)
+            || self.removing.iter().any(|(code, _)| *code == id))
+    }
+
     pub fn pairing_blocker(&self) -> Option<&'static str> {
         if self.restart_required() {
             Some("deskpane:desktop_cleanup_stalled")
@@ -111,7 +138,7 @@ impl PairingCodes {
     }
 
     pub fn open(&mut self, code: Option<String>, ttl: Duration) -> Option<String> {
-        if self.pairing_blocker().is_some() {
+        if self.withdrawing() || self.pairing_blocker().is_some() {
             return None;
         }
         self.prune_failures(Instant::now());
@@ -132,6 +159,9 @@ impl PairingCodes {
         self.host.replace_unused();
         self.current = None;
         self.long_term = false;
+        self.offer_generation = rand::random();
+        self.offer_audio = false;
+        self.legacy_status = Some(crate::local::OfferStatus::Open);
         self.last = Some(window.code.clone());
         self.active = Some(window);
         self.last.clone()
@@ -149,9 +179,14 @@ impl PairingCodes {
                 self.active = Some(window);
                 return Err("pairing_device_limit");
             }
+            self.legacy_status = Some(crate::local::OfferStatus::Used(String::new()));
             return Ok(());
         }
-        if window.remaining_secs() > 0 {
+        if window.remaining_secs() == 0 {
+            self.legacy_status = Some(crate::local::OfferStatus::Expired);
+            return Err(INVALID);
+        }
+        {
             let now = Instant::now();
             self.prune_failures(now);
             self.failures.push_back(now);
@@ -159,6 +194,9 @@ impl PairingCodes {
             if window.attempts_left > 0 && self.failures.len() < 10 {
                 self.active = Some(window);
             }
+        }
+        if self.active.is_none() {
+            self.legacy_status = Some(crate::local::OfferStatus::Exhausted);
         }
         Err(INVALID)
     }
@@ -285,4 +323,13 @@ impl crate::session::HostRuntime {
         codes.drain_checks();
         codes
     }
+}
+
+#[test]
+fn expired_digits_do_not_spend_the_attempt_budget() {
+    let mut codes = PairingCodes::default();
+    let digits = codes.open(None, Duration::ZERO).unwrap();
+    assert!(codes.redeem(&digits, false).is_err());
+    assert_eq!(codes.legacy_status, Some(crate::local::OfferStatus::Expired));
+    assert!(codes.failures.is_empty());
 }

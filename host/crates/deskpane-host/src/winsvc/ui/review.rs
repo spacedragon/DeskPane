@@ -18,6 +18,8 @@ const BUTTON_BOTTOM: i32 = 22;
 struct Review {
     // None is an elevated request to issue a new code.
     id: Option<String>,
+    purpose: Use,
+    expected: Option<OfferId>,
     snapshot: Snapshot,
     admin: bool,
     started: Instant,
@@ -268,11 +270,17 @@ unsafe fn content(dc: HDC, review: &Review, scale: i32, draw: bool) -> i32 {
         paragraph(dc, bounds(top, height), value, px(size), color, bold, draw)
     };
     if review.id.is_none() {
-        let mut y = row(px(16), 32, tr::pair_new_device(), 20, INK, true);
-        y = row(y + px(12), 48, tr::service_code_warning(), 16, RED, true);
-        y = row(y + px(8), 24, tr::code_secret(), 15, INK, false);
-        if let Some(code) = &s.code {
-            y = row(y + px(8), 44, code, 30, BLUE, true);
+        let mut y = row(px(16), 32, review.purpose.title(), 20, INK, true);
+        let warning = if review.purpose == Use::Temporary { tr::temporary_hint() } else { tr::service_code_warning() };
+        y = row(y + px(12), 48, warning, 16, RED, true);
+        if s.code.is_none() {
+            y = row(y + px(8), 24, tr::replace_offer(), 15, INK, false);
+        }
+        if let Some(code) = s.display_code() {
+            if let Some(number) = s.access.as_ref().and_then(|a| a.number.as_deref()) {
+                y = row(y + px(4), 24, number, 18, INK, false);
+            }
+            y = row(y + px(8), 44, &code, 30, BLUE, true);
             y = row(
                 y,
                 24,
@@ -337,12 +345,80 @@ fn button_text(allow: bool) -> &'static str {
         match (v.id.is_some(), allow) {
             (false, false) => tr::close(),
             (false, true) if v.snapshot.code.is_some() => tr::copy_pairing_info(),
-            (false, true) => tr::generate_code(),
+            (false, true) if v.purpose == Use::Legacy => tr::make_digits(),
+            (false, true) => tr::make_code(),
             (true, false) => tr::deny(),
             (true, true) if v.admin => tr::allow_pairing(),
             (true, true) => tr::review_admin(),
         }
     })
+}
+
+const CHECKED: u32 = WM_APP + 30;
+const COPIED: u32 = WM_APP + 31;
+thread_local! {
+    static CHECK: RefCell<TrayPoll<Result<Snapshot>>> = const { RefCell::new(TrayPoll::new()) };
+    static CLOSE_AFTER_COPY: Cell<bool> = const { Cell::new(false) };
+    static COPYING: Cell<bool> = const { Cell::new(false) };
+    static ATTENTION: Cell<bool> = const { Cell::new(false) };
+}
+
+unsafe fn check(hwnd: HWND) {
+    if COPYING.get() || CHECK.with_borrow(TrayPoll::pending) { return; }
+    let request = CURRENT.with_borrow(|review| {
+        let review = review.as_ref().unwrap();
+        match &review.id {
+            Some(id) if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 =>
+                Request::Review { id: id.clone() },
+            None if review.snapshot.code.is_some() => Request::PrivateStatus {},
+            None => Request::AccessStatus {},
+            _ => Request::Status {},
+        }
+    });
+    let target = hwnd as usize;
+    CHECK.with_borrow_mut(|poll| poll.start(move || call(request), move || {
+        PostMessageW(target as HWND, CHECKED, 0, 0);
+    }));
+}
+
+unsafe fn copy_displayed(hwnd: HWND, shown: Snapshot) {
+    copy_displayed_with(hwnd, shown, call, |owner, text, private| copy(owner, text, private));
+}
+
+unsafe fn copy_displayed_with(
+    hwnd: HWND,
+    shown: Snapshot,
+    query: impl FnOnce(Request) -> Result<Snapshot> + Send + 'static,
+    write: impl FnOnce(HWND, String, bool) -> Result<()> + Send + 'static,
+) {
+    if COPYING.get() { return; }
+    let mut link = false;
+    if shown.access.as_ref().is_some_and(AccessPanel::link_available) {
+        let menu = CreatePopupMenu();
+        AppendMenuW(menu, 0, 1, wide(tr::copy_invite()).as_ptr());
+        AppendMenuW(menu, 0, 2, wide(tr::copy_link()).as_ptr());
+        let mut point = zeroed();
+        GetCursorPos(&mut point);
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY,
+            point.x, point.y, 0, hwnd, null());
+        DestroyMenu(menu);
+        if choice == 0 || IsWindow(hwnd) == 0 { return; }
+        link = choice == 2;
+    }
+    COPYING.set(true);
+    CHECK.with_borrow_mut(TrayPoll::invalidate);
+    EnableWindow(GetDlgItem(hwnd, APPROVE as _), 0);
+    let target = hwnd as usize;
+    std::thread::spawn(move || {
+        let status = match query(Request::PrivateStatus {}) {
+            Ok(latest) => match shown.selected_copy(&latest, link, false) {
+                Some(text) => usize::from(write(target as HWND, text, true).is_err()),
+                None => 2,
+            },
+            Err(_) => 1,
+        };
+        PostMessageW(target as HWND, COPIED, status, 0);
+    });
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -371,27 +447,31 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             return 1;
         }
         WM_TIMER => {
-            let id = CURRENT.with_borrow(|v| v.as_ref().unwrap().id.clone());
-            let requested = CURRENT.with_borrow(|v| {
-                v.as_ref()
-                    .unwrap()
-                    .attention
-                    .as_ref()
-                    .is_some_and(|e| WaitForSingleObject(e.0, 0) == WAIT_OBJECT_0)
-            });
-            let displayed = CURRENT.with_borrow(|v| v.as_ref().unwrap().snapshot.code.clone());
-            let request = match &id {
-                Some(id) if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 => {
-                    Request::Review { id: id.clone() }
+            let attention = CURRENT.with_borrow(|v| v.as_ref().unwrap().attention.as_ref()
+                .is_some_and(|e| WaitForSingleObject(e.0, 0) == WAIT_OBJECT_0));
+            if attention { ATTENTION.set(true); }
+            check(hwnd);
+        }
+        COPIED => {
+            COPYING.set(false);
+            if CLOSE_AFTER_COPY.take() {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if w != 0 { error(if w == 2 { tr::menu_changed() } else { tr::copy_failed() }); }
+            check(hwnd);
+        }
+        CHECKED => {
+            let Some(reply) = CHECK.with_borrow_mut(TrayPoll::take) else { return 0 };
+            let requested = ATTENTION.take();
+            let live = |s: &Snapshot| CURRENT.with_borrow(|v| {
+                let v = v.as_ref().unwrap();
+                match &v.id {
+                    Some(id) => current(s, id),
+                    None => v.snapshot.review_current(s),
                 }
-                None if displayed.is_some() => Request::CodeStatus {},
-                _ => Request::Status {},
-            };
-            let live = |s: &Snapshot| match &id {
-                Some(id) => current(s, id),
-                None => s.enabled && s.code == displayed,
-            };
-            match call(request) {
+            });
+            match reply {
                 Ok(s) if live(&s) => {
                     let ready = CURRENT.with_borrow_mut(|v| {
                         let v = v.as_mut().unwrap();
@@ -420,6 +500,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             {
                 return 0;
             }
+            if COPYING.get() {
+                if msg == WM_CLOSE || action == DENY { CLOSE_AFTER_COPY.set(true); }
+                return 0;
+            }
             let (id, admin, ready) = CURRENT.with_borrow(|v| {
                 let v = v.as_ref().unwrap();
                 (
@@ -441,19 +525,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
             let Some(id) = id else {
                 if allow && admin {
-                    let code = CURRENT.with_borrow(|v| v.as_ref().unwrap().snapshot.code.clone());
-                    if let Some(code) = code {
-                        if let Ok(s) = call(Request::CodeStatus {}) {
-                            if s.code.as_ref() == Some(&code) {
-                                if let Err(message) = s.copy_pairing_info(|text| copy(hwnd, text, true)) {
-                                    error(message);
-                                }
-                                return 0;
-                            }
-                        }
-                        error(tr::copy_failed());
+                    let (shown, purpose, expected) = CURRENT.with_borrow(|v| {
+                        let v = v.as_ref().unwrap();
+                        (v.snapshot.clone(), v.purpose, v.expected)
+                    });
+                    if shown.code.is_some() {
+                        copy_displayed(hwnd, shown);
+                        return 0;
                     } else {
-                        let s = match call(Request::Generate {}) {
+                        CHECK.with_borrow_mut(TrayPoll::invalidate);
+                        let Some(request) = shown.review_request(purpose, expected) else {
+                            error(tr::menu_changed());
+                            DestroyWindow(hwnd);
+                            return 0;
+                        };
+                        let s = match call(request) {
                             Ok(s) => s,
                             Err(e) => {
                                 if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -465,7 +551,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                                 return 0;
                             }
                         };
-                        if let Some(seconds) = s.retry_seconds {
+                        if let Some(seconds) = s.retry_seconds.filter(|_| purpose == Use::Legacy) {
                             error(&tr::code_retry(seconds));
                             DestroyWindow(hwnd);
                             return 0;
@@ -562,8 +648,18 @@ unsafe fn create() -> Result<HWND> {
     Ok(hwnd)
 }
 
+pub(in crate::winsvc) fn show_code(purpose: Use, expected: Option<OfferId>) -> Result<()> {
+    show_review(None, true, purpose, expected)
+}
+
 pub(in crate::winsvc) fn show(id: Option<String>, elevated: bool) -> Result<()> {
-    let snapshot = call(Request::Status {})?;
+    show_review(id, elevated, Use::Legacy, None)
+}
+
+fn show_review(id: Option<String>, elevated: bool, purpose: Use, expected: Option<OfferId>) -> Result<()> {
+    // Older launchers supply no offer. Query the public panel before
+    // approval so the first private refresh uses the same service schema.
+    let snapshot = call(if id.is_none() { Request::AccessStatus {} } else { Request::Status {} })?;
     if !match &id {
         Some(id) => current(&snapshot, id),
         None => elevated && snapshot.enabled && snapshot.code.is_none(),
@@ -573,6 +669,8 @@ pub(in crate::winsvc) fn show(id: Option<String>, elevated: bool) -> Result<()> 
     CURRENT.with_borrow_mut(|v| {
         *v = Some(Review {
             id: id.clone(),
+            purpose,
+            expected,
             snapshot,
             admin: elevated,
             started: Instant::now(),
@@ -688,6 +786,144 @@ mod tests {
         }
     }
 
+    fn copy_offer(renewed: bool) -> Snapshot {
+        Snapshot {
+            addresses: crate::session::HostAddresses {
+                lan: Some("192.0.2.7:39450".into()), ticket: None,
+            },
+            enabled: true,
+            code: Some("123456".into()),
+            seconds: 30,
+            access: renewed.then(|| AccessPanel {
+                purpose: Use::Pair, status: crate::local::OfferStatus::Open,
+                reach: crate::local::Reach::Ready, number: Some("482 913 053".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn close_during_copy(shown: Snapshot, timeout: bool, renewed: bool, expected_writes: usize) {
+        use std::sync::{mpsc, Arc, atomic::{AtomicUsize, Ordering}};
+
+        CURRENT.set(Some(Review {
+            id: None,
+            purpose: Use::Legacy,
+            expected: None,
+            snapshot: shown.clone(),
+            admin: true,
+            started: Instant::now(),
+            attention: None,
+            scale: 96,
+            elevate: false,
+        }));
+        let (started, queried) = mpsc::channel();
+        let (release, delayed) = mpsc::channel();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let written = writes.clone();
+        let expected = shown.pairing_info();
+        unsafe {
+            let hwnd = create().unwrap();
+            let owner = hwnd as usize;
+            assert_ne!(SetTimer(hwnd, 1, 10_000, None), 0);
+            copy_displayed_with(
+                hwnd,
+                shown.clone(),
+                move |request| {
+                    assert_eq!(request, Request::PrivateStatus {});
+                    started.send(()).unwrap();
+                    delayed.recv().unwrap()
+                },
+                move |target, text, private| {
+                    assert!(private && target as usize == owner && text == expected);
+                    written.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+            queried.recv_timeout(Duration::from_secs(5)).unwrap();
+            // A second click while the read is outstanding must do nothing.
+            let (second, duplicate) = mpsc::channel();
+            let again = writes.clone();
+            copy_displayed_with(
+                hwnd,
+                shown.clone(),
+                move |_| {
+                    second.send(()).unwrap();
+                    Err(io::ErrorKind::TimedOut.into())
+                },
+                move |_, _, _| {
+                    again.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+            assert_eq!(duplicate.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            let close = GetDlgItem(hwnd, DENY as _);
+            SendMessageW(hwnd, WM_COMMAND, DENY, 0);
+            assert!(!CLOSE_AFTER_COPY.get());
+            if timeout {
+                SendMessageW(hwnd, WM_COMMAND, DENY, close as _);
+            } else {
+                SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            assert_ne!(IsWindow(hwnd), 0);
+            assert!(CLOSE_AFTER_COPY.get());
+            assert_eq!(writes.load(Ordering::SeqCst), 0);
+            let mut shown = shown;
+            if renewed { shown.access.as_mut().unwrap().number = Some("100 000 006".into()); }
+            release.send(if timeout { Err(io::ErrorKind::TimedOut.into()) } else { Ok(shown) }).unwrap();
+
+            let mut message = zeroed();
+            loop {
+                assert!(GetMessageW(&mut message, hwnd, WM_TIMER, COPIED) > 0);
+                assert_ne!(message.message, WM_TIMER, "missing copy completion");
+                if message.message == COPIED { break; }
+            }
+            assert_eq!(message.wParam, if timeout { 1 } else if expected_writes == 0 { 2 } else { 0 });
+            DispatchMessageW(&message);
+            assert_eq!(writes.load(Ordering::SeqCst), expected_writes);
+            assert_eq!(IsWindow(hwnd), 0);
+            // Each destroyed review posts a quit message for its own loop.
+            PeekMessageW(&mut message, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE);
+            assert!(!COPYING.get() && !CLOSE_AFTER_COPY.get());
+        }
+    }
+
+    #[test]
+    fn close_during_slow_copy_writes_the_private_clipboard_once() {
+        close_during_copy(copy_offer(false), false, false, 1);
+    }
+
+    #[test]
+    fn close_during_copy_timeout_writes_nothing() {
+        close_during_copy(copy_offer(false), true, false, 0);
+    }
+
+    #[test]
+    fn number_renewal_during_elevated_copy_writes_nothing() {
+        close_during_copy(copy_offer(true), false, true, 0);
+    }
+
+    #[test]
+    fn elevated_legacy_copy_requires_a_route_on_both_service_versions() {
+        for extended in [false, true] {
+            let mut shown = copy_offer(false);
+            if extended {
+                shown.access = Some(AccessPanel { purpose: Use::Legacy, ..Default::default() });
+            }
+            close_during_copy(shown.clone(), false, false, 1);
+            shown.addresses.lan = None;
+            close_during_copy(shown.clone(), false, false, 0);
+            shown.addresses.lan = Some("  ".into());
+            shown.addresses.ticket = Some("\t".into());
+            close_during_copy(shown.clone(), false, false, 0);
+            shown.addresses.lan = None;
+            let id = deskpane_iroh::SecretKey::generate().public();
+            let addr = deskpane_iroh::EndpointAddr::new(id).with_ip_addr("127.0.0.1:39450".parse().unwrap());
+            shown.addresses.ticket = Some(deskpane_iroh::EndpointTicket::new(addr).to_string());
+            close_during_copy(shown, false, false, 1);
+        }
+    }
+
     #[test]
     fn hidden_review_geometry_and_stale_requests() {
         let s = Snapshot {
@@ -716,6 +952,8 @@ mod tests {
         CURRENT.with_borrow_mut(|v| {
             *v = Some(Review {
                 id: Some("fake".into()),
+                purpose: Use::Legacy,
+                expected: None,
                 snapshot: s,
                 admin: true,
                 started: Instant::now(),

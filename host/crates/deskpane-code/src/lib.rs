@@ -1,7 +1,8 @@
-//! One exchange on a QUIC connection. Callers own admission, attempt accounting,
-//! storage and transport. Each state is consumed at its next transition.
+//! One exchange on a QUIC connection, or on a TLS 1.3 connection if only TCP
+//! works. Callers own admission, attempt accounting, storage and transport.
+//! Each state is consumed at its next transition.
 mod input;
-use deskpane_protocol::code::{Bytes, Device, Entry, Kind, Message};
+use deskpane_protocol::code::{Bytes, Device, Entry, Kind, Message, Reason};
 pub use input::{Code, Number};
 use iroh_base::{EndpointId, SecretKey, Signature};
 use opaque_ke::*;
@@ -26,10 +27,14 @@ impl CipherSuite for Suite {
 
 pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-deskpane-code-1";
 const DOMAIN: &[u8] = b"deskpane/code/1";
+/// Stands for the client, which proves no key before its finish.
+const TLS: &[u8] = b"tls";
 
 pub struct Connection {
-    host: EndpointId,
-    client: EndpointId,
+    /// The key of the Host, or the SHA-256 of its certificate over TLS.
+    host: [u8; 32],
+    /// `None` over TLS.
+    client: Option<EndpointId>,
     exporter: Bytes<32>,
 }
 
@@ -37,15 +42,27 @@ impl Connection {
     /// IDs must come from the authenticated transport in role order.
     pub fn new(host: EndpointId, client: EndpointId, exporter: Bytes<32>) -> Self {
         Self {
-            host,
-            client,
+            host: *host.as_bytes(),
+            client: Some(client),
             exporter,
         }
     }
+    /// `certificate` is the SHA-256 of what the Host presented in this TLS 1.3
+    /// connection. TLS 1.2 has no exporter that binds the handshake.
+    pub fn tls(certificate: [u8; 32], exporter: Bytes<32>) -> Self {
+        Self {
+            host: certificate,
+            client: None,
+            exporter,
+        }
+    }
+    fn client_id(&self) -> &[u8] {
+        self.client.as_ref().map_or(TLS, |id| id.as_bytes())
+    }
     fn ids(&self) -> Identifiers<'_> {
         Identifiers {
-            client: Some(self.client.as_bytes()),
-            server: Some(self.host.as_bytes()),
+            client: Some(self.client_id()),
+            server: Some(&self.host),
         }
     }
     fn context(
@@ -63,8 +80,8 @@ impl Connection {
         for field in [
             DOMAIN,
             role,
-            self.host.as_bytes(),
-            self.client.as_bytes(),
+            &self.host,
+            self.client_id(),
             number.as_ref().map_or("", Number::digits).as_bytes(),
             &self.exporter.0,
             &attempt,
@@ -113,6 +130,18 @@ impl Client {
         attempt: Attempt,
     ) -> Result<(Self, Message), Invalid> {
         Self::begin(connection, code, None, Some(stored), attempt)
+    }
+    /// Over TLS the Host checks the entry of a retry like that of a new
+    /// attempt. Over QUIC the key has proven who asks, so it is left out.
+    pub fn retry_with(
+        connection: Connection,
+        code: Code,
+        stored: Purpose,
+        attempt: Attempt,
+        entry: Option<Entry>,
+    ) -> Result<(Self, Message), Invalid> {
+        let entry = entry.filter(|_| connection.client.is_none());
+        Self::begin(connection, code, entry, Some(stored), attempt)
     }
     fn begin(
         connection: Connection,
@@ -188,7 +217,7 @@ impl Client {
 pub struct Verified {
     attempt: Attempt,
     retry: bool,
-    client: EndpointId,
+    client: Option<EndpointId>,
     purpose: Purpose,
     context: Zeroizing<Vec<u8>>,
     ke3: Bytes<64>,
@@ -206,8 +235,8 @@ impl Verified {
         kind: Kind,
         key: Option<&SecretKey>,
     ) -> Result<Message, Invalid> {
-        if key.is_some() != needs_device(self.purpose, kind, self.retry)
-            || key.is_some_and(|k| k.public() == self.client)
+        if key.is_some() != needs_device(self.purpose, kind, self.retry, self.client.is_none())
+            || key.is_some_and(|k| Some(k.public()) == self.client)
         {
             return Err(Invalid);
         }
@@ -224,7 +253,7 @@ impl Verified {
     }
 }
 
-/// Local, unforgeable link between a parsed QUIC request and its KE3 result.
+/// Local, unforgeable link between a parsed request and its KE3 result.
 pub struct RequestTag(std::sync::Arc<()>);
 /// Validate the start before selecting a record or charging an attempt.
 pub struct Request {
@@ -240,8 +269,15 @@ impl Request {
     pub fn tag(&self) -> RequestTag {
         RequestTag(self.tag.0.clone())
     }
-    pub fn peer(&self) -> EndpointId {
+    /// The key that the transport has proven. TLS proves none.
+    pub fn peer(&self) -> Option<EndpointId> {
         self.connection.client
+    }
+    pub fn over_tls(&self) -> bool {
+        self.connection.client.is_none()
+    }
+    pub fn is_retry(&self) -> bool {
+        self.retry
     }
     pub fn parse(connection: Connection, start: Message) -> Result<Self, Invalid> {
         let Message::CodeStart {
@@ -254,7 +290,7 @@ impl Request {
         else {
             return Err(Invalid);
         };
-        let entry = if retry { None } else { entry };
+        let entry = entry.filter(|_| !retry || connection.client.is_none());
         Ok(Self {
             tag: RequestTag(std::sync::Arc::new(())),
             connection,
@@ -272,7 +308,7 @@ impl Request {
         self.entry.as_ref()
     }
     pub fn retry_key(&self) -> Option<EndpointId> {
-        self.retry.then_some(self.connection.client)
+        self.connection.client.filter(|_| self.retry)
     }
     /// Fresh attempts only. None uses opaque-ke's unknown-user path.
     pub fn answer(self, record: Option<(&Code, Purpose)>) -> Result<(Host, Message), Invalid> {
@@ -287,8 +323,7 @@ impl Request {
     pub fn answer_retry(
         self,
         kept: Option<&Kept>,
-    ) -> Result<(Host, Message), deskpane_protocol::code::Reason> {
-        use deskpane_protocol::code::Reason;
+    ) -> Result<(Host, Message), Reason> {
         if !self.retry {
             return Err(Reason::Refused);
         }
@@ -378,10 +413,11 @@ pub struct Host {
     purpose: Option<Purpose>,
 }
 
-// On retry the transport key selects the kept result. Never let a retry
-// substitute another identity for the original pairing.
-fn needs_device(purpose: Purpose, kind: Kind, retry: bool) -> bool {
-    !retry && purpose == Purpose::LongTerm && kind == Kind::App
+// On retry over QUIC the transport key selects the kept result. Over TLS only
+// this signature tells who asks. Never let a retry substitute another identity
+// for the original pairing.
+fn needs_device(purpose: Purpose, kind: Kind, retry: bool, tls: bool) -> bool {
+    purpose == Purpose::LongTerm && (tls || (!retry && kind == Kind::App))
 }
 
 /// One active result. Replace this value only after a successful save for
@@ -396,7 +432,13 @@ impl Kept {
         request.retry
             && a.attempt == request.attempt
             && a.host == request.connection.host
-            && (a.transport == request.connection.client || a.identity == request.connection.client)
+            // The result of one kind of connection is never repeated over the
+            // other one. Over TLS the finish has to prove the device.
+            && match request.connection.client {
+                Some(_) => a.transport.is_some()
+                    && (a.transport == request.connection.client || a.identity == request.connection.client),
+                None => a.transport.is_none(),
+            }
     }
     pub fn attempt(&self) -> Attempt {
         self.original.attempt
@@ -406,15 +448,37 @@ impl Kept {
 #[derive(Clone)]
 pub struct Admission {
     tag: std::sync::Arc<()>,
-    host: EndpointId,
-    transport: EndpointId,
+    host: [u8; 32],
+    transport: Option<EndpointId>,
     pub attempt: Attempt,
     pub purpose: Purpose,
-    pub identity: EndpointId,
+    /// `None` only for a temporary code over TLS, which nobody can use.
+    pub identity: Option<EndpointId>,
     pub kind: Kind,
     pub name: String,
 }
+/// What every such name begins with. Nobody else may use one.
+pub const TLS_PREFIX: &str = "tls:";
+/// The name of a device that proved its key in an exchange over TLS. It is
+/// apart from the name that the same key has over QUIC, because later TLS
+/// connections prove only the token.
+pub fn tls_device_id(device: &EndpointId) -> String {
+    format!("{TLS_PREFIX}{device}")
+}
+
 impl Admission {
+    /// Where the pairing of this device is kept.
+    pub fn device(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let id = self.identity?;
+        Some(match self.over_tls() {
+            true => Sha256::digest(tls_device_id(&id)).into(),
+            false => *id.as_bytes(),
+        })
+    }
+    pub fn over_tls(&self) -> bool {
+        self.transport.is_none()
+    }
     pub fn belongs_to(&self, tag: &RequestTag) -> bool {
         std::sync::Arc::ptr_eq(&self.tag, &tag.0)
     }
@@ -427,7 +491,9 @@ impl Admission {
 }
 
 impl Host {
-    pub fn verify(self, finish: Message) -> Result<Admission, Invalid> {
+    /// `RetryUnknown` means that a retry over TLS knew the code but did not
+    /// prove the device of the original pairing. Everything else is `Refused`.
+    pub fn verify(self, finish: Message) -> Result<Admission, Reason> {
         let Message::CodeFinish {
             ke3,
             kind,
@@ -435,47 +501,57 @@ impl Host {
             device,
         } = finish
         else {
-            return Err(Invalid);
+            return Err(Reason::Refused);
         };
-        let message = CredentialFinalization::deserialize(&ke3.0).map_err(|_| Invalid)?;
+        let message = CredentialFinalization::deserialize(&ke3.0).map_err(|_| Reason::Refused)?;
         let params = ServerLoginParameters {
             context: Some(&self.context),
             identifiers: self.connection.ids(),
         };
         self.state
             .finish(message, params)
-            .map_err(|_| Invalid)?
+            .map_err(|_| Reason::Refused)?
             .session_key
             .zeroize();
-        let purpose = self.purpose.ok_or(Invalid)?;
-        if device.is_some() != needs_device(purpose, kind, self.original.is_some()) {
-            return Err(Invalid);
+        let purpose = self.purpose.ok_or(Reason::Refused)?;
+        let tls = self.connection.client.is_none();
+        let failed = match &self.original {
+            Some(_) if tls => Reason::RetryUnknown,
+            _ => Reason::Refused,
+        };
+        // Whatever comes with a temporary code over TLS, the answer is the same.
+        if !(tls && purpose == Purpose::Temporary)
+            && device.is_some() != needs_device(purpose, kind, self.original.is_some(), tls)
+        {
+            return Err(failed);
         }
+        let proven = match device {
+            _ if tls && purpose == Purpose::Temporary => None,
+            None => self.connection.client,
+            Some(device) => {
+                let id = EndpointId::from_bytes(&device.key.0).map_err(|_| failed)?;
+                if Some(id) == self.connection.client {
+                    return Err(failed);
+                }
+                id.verify(&self.context, &Signature::from_bytes(&device.signature.0))
+                    .map_err(|_| failed)?;
+                Some(id)
+            }
+        };
         if let Some(mut original) = self.original {
-            if kind != original.kind {
-                return Err(Invalid);
+            if kind != original.kind || (tls && proven != original.identity) {
+                return Err(failed);
             }
             original.tag = self.tag.0;
             return Ok(original);
         }
-        let identity = if let Some(device) = device {
-            let id = EndpointId::from_bytes(&device.key.0).map_err(|_| Invalid)?;
-            if id == self.connection.client {
-                return Err(Invalid);
-            }
-            id.verify(&self.context, &Signature::from_bytes(&device.signature.0))
-                .map_err(|_| Invalid)?;
-            id
-        } else {
-            self.connection.client
-        };
         Ok(Admission {
             tag: self.tag.0,
             attempt: self.attempt,
             host: self.connection.host,
             transport: self.connection.client,
             purpose,
-            identity,
+            identity: proven,
             kind,
             name,
         })

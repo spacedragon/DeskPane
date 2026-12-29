@@ -171,20 +171,18 @@ impl LocalHostControl {
         )
         .then(|| {
             // Older services reject new request types. Never infer a desktop ID.
-            let query = Request::PanelStatus {};
+            let query = Request::AccessStatus {};
             #[cfg(windows)]
             let query = if matches!(owner, HostOwner::Service(_)) {
                 deskpane_host::local::windows::panel_request()
             } else {
                 query
             };
-            self.direct(owner, query).ok().or_else(|| {
-                upgrade
-                    .then(|| self.direct(owner, Request::Status {}).ok())
-                    .flatten()
-            }).map(|mut snapshot| {
+            // A single negotiated query. A failed exchange cannot select
+            // the legacy buttons, even during a service upgrade.
+            self.direct(owner, query).ok().map(|mut snapshot| {
                 // An older service rejects the question.
-                if matches!(owner, HostOwner::Service(_)) && !upgrade {
+                if snapshot.access.is_none() && matches!(owner, HostOwner::Service(_)) && !upgrade {
                     let session = self.direct(owner, Request::SessionStatus {});
                     snapshot.temporary = session.ok().and_then(|s| s.temporary);
                 }
@@ -818,7 +816,7 @@ mod linux_tests {
         let status = restarted.status();
         assert_eq!(status.owner, HostOwner::Application(false));
         assert!(status.saved_devices.is_empty());
-        assert_eq!(status.earlier.unwrap().names(), "App aaaaaaaa · a");
+        assert_eq!(status.earlier.unwrap().names(), "App · a");
     }
 
     #[test]
@@ -831,7 +829,7 @@ mod linux_tests {
             control.start_by_default().unwrap();
             control.turn_off().unwrap();
             let device = control.status().saved_devices.remove(0);
-            assert_eq!(device.name, "App bbbbbbbb · b");
+            assert_eq!(device.name, "App · b");
             control.revoke(device.id).unwrap();
             control.close_panel();
             confirm_still_off();
@@ -874,7 +872,7 @@ mod linux_tests {
             let now = status.snapshot.unwrap();
             assert_eq!(now.fingerprint, online.fingerprint);
             assert!(now.devices.is_empty());
-            assert_eq!(status.earlier.unwrap().names(), "App aaaaaaaa · a");
+            assert_eq!(status.earlier.unwrap().names(), "App · a");
             restarted.close_panel();
         });
     }
@@ -885,7 +883,7 @@ mod linux_tests {
             let first = LocalHostControl::default();
             first.start_by_default().unwrap();
             let legacy = first.status().snapshot.unwrap();
-            assert_eq!(legacy.devices[0].name, "App aaaaaaaa · a");
+            assert_eq!(legacy.devices[0].name, "App · a");
             first.close_panel();
             let old = std::fs::read(root.join("host_state.json")).unwrap();
 
@@ -909,7 +907,7 @@ mod linux_tests {
             };
             assert_ne!(online.fingerprint, legacy.fingerprint);
             assert_eq!(online.devices.len(), 1);
-            assert_eq!(online.devices[0].name, "App bbbbbbbb · b");
+            assert_eq!(online.devices[0].name, "App · b");
             upgraded.close_panel();
 
             let restarted = LocalHostControl::default();
@@ -918,7 +916,7 @@ mod linux_tests {
             let now = status.snapshot.unwrap();
             assert_eq!(now.fingerprint, online.fingerprint);
             assert_eq!(now.devices, online.devices);
-            assert_eq!(status.earlier.unwrap().names(), "App aaaaaaaa · a");
+            assert_eq!(status.earlier.unwrap().names(), "App · a");
             assert_eq!(std::fs::read(root.join("host_state.json")).unwrap(), old);
             restarted.close_panel();
         });
@@ -941,7 +939,7 @@ mod linux_tests {
             let control = LocalHostControl::default();
             control.start_by_default().unwrap();
             let status = control.status();
-            assert_eq!(status.snapshot.unwrap().devices[0].name, "App aaaaaaaa · a");
+            assert_eq!(status.snapshot.unwrap().devices[0].name, "App · a");
             assert!(status.earlier.is_none());
             assert!(!root.join("Host/host_state.json").exists());
             control.close_panel();
@@ -989,7 +987,7 @@ mod linux_tests {
             if let Some(left) = left {
                 assert_eq!(
                     (left.dir.as_path(), left.names().as_str()),
-                    (root.as_path(), "App aaaaaaaa · a")
+                    (root.as_path(), "App · a")
                 );
                 let mut snapshot = Snapshot::default();
                 assert_eq!(left.unknown_to(&snapshot.devices), Some(left.clone()));
@@ -1019,7 +1017,7 @@ pub(crate) mod tests {
 
     // Isolate the whole process, including threads started by the Host. No
     // test in the shared harness may see a changed profile or a mock desktop.
-    fn isolated_test(test: impl FnOnce()) {
+    pub(crate) fn isolated_test(test: impl FnOnce()) {
         const CHILD: &str = "DESKPANE_LOCAL_HOST_TEST";
         let thread = std::thread::current();
         let name = thread.name().unwrap();
@@ -1069,6 +1067,15 @@ pub(crate) mod tests {
             assert_eq!(attempts, 2);
             assert!(start.elapsed() >= delay);
             assert!(!control.status().starting);
+        });
+    }
+
+    /// For tests of windows that need the panel but no Host.
+    pub(crate) fn without_host(test: impl FnOnce(std::sync::Arc<LocalHostControl>)) {
+        isolated_test(|| {
+            let control = std::sync::Arc::new(LocalHostControl::default());
+            control.auto_start.lock().suppressed += 1;
+            test(control);
         });
     }
 

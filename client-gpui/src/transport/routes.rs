@@ -1,17 +1,23 @@
 //! Only a connection that the pinned key protects may teach us new persistent
 //! routes, and only after a Welcome. A relay must also carry that connection.
-use std::{
-    fs,
-    io::{self, Write},
-    net::SocketAddr,
-};
+use std::{io, net::SocketAddr};
 
-use crate::model::store::{PairedHostRecord, PairingStore};
+use crate::model::{
+    pairings::Change,
+    store::{PairedHostRecord, PairingStore},
+};
 use deskpane_iroh::{
     Connection, EndpointAddr, EndpointTicket, PREFIX, RelayUrl, device_id,
     iroh::TransportAddr,
     parse_ticket, public_routes,
 };
+
+/// Every relay is asked at each connection, so only the last ones that
+/// answered are kept.
+const RELAYS: usize = 3;
+/// Next to the address in the saved list, newest first. Older versions of the
+/// app and other clients ignore it.
+const RECENT: &str = "recentRelays";
 
 #[derive(Clone)]
 pub struct RouteRefresh {
@@ -49,10 +55,11 @@ impl RouteRefresh {
         Self::merge(record, direct, ticket)
     }
 
-    /// The paired Host has accepted a session over this relay.
+    /// The paired Host has accepted a session over this relay. It is recorded
+    /// as the newest one even if the address contains it already.
     pub fn over_relay(record: &PairedHostRecord, relay: RelayUrl) -> Option<Self> {
         let old = parse_ticket(record.address.strip_prefix(PREFIX)?).ok()?;
-        Self::refresh(record, EndpointAddr::new(old.id).with_relay_url(relay))
+        Self::same_host(record, EndpointAddr::new(old.id).with_relay_url(relay))
     }
 
     fn merge(
@@ -78,16 +85,35 @@ impl RouteRefresh {
     }
 
     fn refresh(record: &PairedHostRecord, fresh: EndpointAddr) -> Option<Self> {
-        if record.host_id != device_id(fresh.id) || record.cert_fingerprint != fresh.id.to_string() {
-            return None;
+        Self::same_host(record, fresh).filter(|new| new.address(&record.address, &[]).is_some())
+    }
+
+    fn same_host(record: &PairedHostRecord, fresh: EndpointAddr) -> Option<Self> {
+        (record.host_id == device_id(fresh.id) && record.cert_fingerprint == fresh.id.to_string())
+            .then(|| Self { original: record.clone(), fresh })
+    }
+
+    pub fn host_id(&self) -> &str {
+        &self.original.host_id
+    }
+
+    /// The relays to keep of this address, newest first. `recent` is what was
+    /// recorded before, and it may know less than the address.
+    fn relays(&self, old: &EndpointAddr, recent: &[RelayUrl]) -> Vec<RelayUrl> {
+        let mut relays: Vec<_> = self.fresh.relay_urls().cloned().collect();
+        let known = recent.iter().filter(|url| old.relay_urls().any(|known| known == *url));
+        for url in known.chain(old.relay_urls()) {
+            if !relays.contains(url) {
+                relays.push(url.clone());
+            }
         }
-        let refresh = Self { original: record.clone(), fresh };
-        refresh.address(&record.address).map(|_| refresh)
+        relays.truncate(RELAYS);
+        relays
     }
 
     /// The saved address with the new routes, or `None` if it has them all.
     /// Another connection may have added a route since this one began.
-    fn address(&self, saved: &str) -> Option<String> {
+    fn address(&self, saved: &str, recent: &[RelayUrl]) -> Option<String> {
         let old = parse_ticket(saved.strip_prefix(PREFIX)?).ok()?;
         if old.id != self.fresh.id {
             return None;
@@ -101,6 +127,8 @@ impl RouteRefresh {
                 .filter(|a| !matches!(a, TransportAddr::Ip(sa) if fresh.contains(&sa.ip())))
                 .cloned(),
         );
+        let relays = self.relays(&old, recent);
+        next.addrs.retain(|a| !matches!(a, TransportAddr::Relay(url) if !relays.contains(url)));
         if next == old {
             return None;
         }
@@ -109,56 +137,56 @@ impl RouteRefresh {
         Some(format!("{PREFIX}{ticket}"))
     }
 
-    /// Apply only to the same pairing that initiated the dial. Preserve unknown Swift fields,
-    /// changes to display/clipboard preferences, and file permissions.
-    pub fn apply(&self, store: &PairingStore, current: &mut PairedHostRecord) -> io::Result<bool> {
-        let matches = |h: &PairedHostRecord| {
-            h.host_id == self.original.host_id
-                && h.cert_fingerprint == self.original.cert_fingerprint
-                && h.auth_token == self.original.auth_token
-        };
-        if !matches(current) {
-            return Ok(false);
+    /// Changes one entry of the pairing file, and tells whether it had
+    /// anything to add. Only the pairing that initiated the dial takes them.
+    /// Fields that other clients wrote stay.
+    pub(crate) fn merge_into(
+        &self,
+        saved: &PairedHostRecord,
+        host: &mut serde_json::Value,
+    ) -> io::Result<bool> {
+        if saved.host_id != self.original.host_id
+            || saved.cert_fingerprint != self.original.cert_fingerprint
+            || saved.auth_token != self.original.auth_token
+        {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "The pairing was replaced"));
         }
-        let Some(address) = self.address(&current.address) else {
-            return Ok(false);
-        };
-        let _lock = store.lock()?;
-        let path = store.path();
-        let meta = path.symlink_metadata()?;
-        if !meta.is_file() {
-            return Ok(false);
-        }
-        let bytes = fs::read(path)?;
-        let mut json: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let Some(hosts) = json["hosts"].as_array_mut() else {
+        let recent: Vec<RelayUrl> = host[RECENT]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|url| url.as_str()?.parse().ok())
+            .collect();
+        let Some(old) = saved.address.strip_prefix(PREFIX).and_then(|t| parse_ticket(t).ok()) else {
             return Ok(false);
         };
-        let mut matching = hosts.iter_mut().filter(|h| h["hostId"] == current.host_id);
-        let Some(host) = matching.next() else {
-            return Ok(false);
-        };
-        if matching.next().is_some() {
+        let relays = self.relays(&old, &recent);
+        let address = self.address(&saved.address, &recent);
+        if address.is_none() && (relays.len() < 2 || relays == recent) {
             return Ok(false);
         }
-        let mut saved: PairedHostRecord = serde_json::from_value(host.clone())?;
-        saved.cert_fingerprint =
-            crate::model::store::normalize_fingerprint(&saved.cert_fingerprint);
-        if !matches(&saved) || saved.address != current.address {
-            return Ok(false);
+        if let Some(address) = address {
+            host["address"] = address.into();
         }
-        host["address"] = address.clone().into();
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
-        tmp.write_all(&serde_json::to_vec_pretty(&json)?)?;
-        tmp.as_file().set_permissions(meta.permissions())?;
-        tmp.as_file().sync_all()?;
-        if fs::read(path)? != bytes {
-            return Ok(false);
+        // The order matters only between several.
+        if relays.len() > 1 {
+            host[RECENT] = relays.iter().map(RelayUrl::to_string).collect::<Vec<_>>().into();
         }
-        tmp.persist(path).map_err(|e| e.error)?;
-        current.address = address;
         Ok(true)
+    }
+
+    /// Saves the routes at once and updates `current`.
+    pub fn apply(&self, store: &PairingStore, current: &mut PairedHostRecord) -> io::Result<bool> {
+        let mut saved = store.save(None, &[Change::Routes(Box::new(self.clone()))])?;
+        let changed = match saved.results.remove(0) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            result => result?,
+        };
+        let host = saved.data.hosts.into_iter().find(|host| host.host_id == current.host_id);
+        if changed && let Some(host) = host {
+            current.address = host.address;
+        }
+        Ok(changed)
     }
 }
 
@@ -166,6 +194,7 @@ impl RouteRefresh {
 mod tests {
     use super::*;
     use deskpane_iroh::SecretKey;
+    use std::fs;
 
     #[test]
     fn authenticated_refresh_preserves_fallback_and_rejects_stale_pairing() {
@@ -182,6 +211,7 @@ mod tests {
             cert_fingerprint: id.to_string(),
             auth_token: "fixture".into(),
             selected_display_id: None,
+            client_id: None,
             clipboard_enabled: false,
         };
         let fresh = |id| {
@@ -202,7 +232,7 @@ mod tests {
         )
         .unwrap();
         let routes = |address: &str| parse_ticket(address.strip_prefix(PREFIX).unwrap()).unwrap();
-        let addr = routes(&update.address(&paired.address).unwrap());
+        let addr = routes(&update.address(&paired.address, &[]).unwrap());
         assert_eq!(addr.relay_urls().count(), 2);
         assert_eq!(addr.ip_addrs().count(), 2);
         assert!(addr.ip_addrs().all(|a| a.port() == 39450));
@@ -220,7 +250,8 @@ mod tests {
             serde_json::from_slice(&fs::read(pairs.path()).unwrap()).unwrap();
         json["hosts"][0]["futureField"] = true.into();
         fs::write(pairs.path(), serde_json::to_vec(&json).unwrap()).unwrap();
-        let held = pairs.lock().unwrap();
+        let other = PairingStore::new(pairs.path().to_owned());
+        let held = other.lock().unwrap();
         assert!(matches!(
             update.apply(&pairs, &mut paired),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock
@@ -229,16 +260,38 @@ mod tests {
         drop(held);
         // Neither of two connections undoes what the other one learned.
         assert!(moved.apply(&pairs, &mut paired).unwrap());
-        assert!(RouteRefresh::over_relay(&paired, named.clone()).is_none());
         assert!(!moved.apply(&pairs, &mut paired).unwrap());
         assert!(update.apply(&pairs, &mut paired).unwrap());
         assert!(routes(&paired.address).relay_urls().any(|url| *url == named));
         assert_eq!(routes(&paired.address).relay_urls().count(), 3);
-        json["hosts"][0]["address"] = paired.address.into();
-        assert!(
-            serde_json::from_slice::<serde_json::Value>(&fs::read(pairs.path()).unwrap()).unwrap()
-                == json
-        );
+        json["hosts"][0]["address"] = paired.address.clone().into();
+        let recent = |relays: [&str; 3]| -> serde_json::Value {
+            relays.map(|name| format!("https://{name}.example.org/")).to_vec().into()
+        };
+        json["hosts"][0][RECENT] = recent(["trusted", "named", "prior"]);
+        let saved = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(pairs.path()).unwrap()).unwrap()
+        };
+        assert_eq!(saved(), json);
+
+        // Only the last relays that answered are kept, whatever their names.
+        let answer = |paired: &mut PairedHostRecord, name: &str| {
+            let relay = format!("https://{name}.example.org").parse().unwrap();
+            RouteRefresh::over_relay(paired, relay).unwrap().apply(&pairs, paired).unwrap()
+        };
+        assert!(answer(&mut paired, "prior") && !answer(&mut paired, "prior"));
+        assert_eq!(saved()["hosts"][0][RECENT], recent(["prior", "trusted", "named"]));
+        assert_eq!(saved()["hosts"][0]["address"], json["hosts"][0]["address"]);
+        let shown = pairs.load();
+        assert!(answer(&mut paired, "zone"));
+        assert_eq!(saved()["hosts"][0][RECENT], recent(["zone", "prior", "trusted"]));
+        assert_eq!(routes(&paired.address).relay_urls().count(), 3);
+        assert_eq!(routes(&paired.address).ip_addrs().count(), 2);
+        assert!(!routes(&paired.address).relay_urls().any(|url| *url == named));
+        assert_eq!(saved()["hosts"][0]["futureField"], true);
+        // A change of the user counts although the list has a new route by now.
+        let named = pairs.rename_host(&paired.host_id, "Office", &shown).unwrap();
+        assert_eq!(named.hosts[0].address, paired.address);
         let mut delayed = update.original.clone();
         pairs.remove_host(&delayed.host_id, &pairs.load()).unwrap();
         assert!(!update.apply(&pairs, &mut delayed).unwrap());

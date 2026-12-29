@@ -615,13 +615,13 @@ impl HostRuntime {
         ids.len() >= crate::local::MAX_DEVICES
     }
 
-    pub(crate) fn device_limit_reached(&self, state: &HostState, id: &str) -> bool {
+    /// `proven` if the device has just shown that the ID is its own.
+    fn device_limit_reached(&self, state: &HostState, id: &str, proven: bool) -> bool {
         if !self.system_service || state.paired_clients.len() < crate::local::MAX_DEVICES {
             return false;
         }
-        // matches_peer reserves this namespace for authenticated QUIC peers.
         // Never look up a self-reported TLS ID to decide whether there is room.
-        !id.starts_with(deskpane_iroh::PREFIX)
+        !proven
             || state.paired_clients.iter().filter(|c| c.client_id != id).count()
                 >= crate::local::MAX_DEVICES
     }
@@ -680,7 +680,10 @@ impl HostRuntime {
         // receiver is cancelled. Only a returned error proves that the
         // final atomic rename did not happen.
         let writing = pending.take();
+        // An exchange with a code proves the key of the device over either kind
+        // of connection. QUIC always does, and matches_peer reserves its IDs.
         let guarded = writing.is_some();
+        let proven = guarded || client.client_id.starts_with(deskpane_iroh::PREFIX);
         let (returned, result) = self.saves.disk.run(move || {
             let write = move || {
                 #[cfg(target_os = "linux")]
@@ -697,7 +700,7 @@ impl HostRuntime {
                     if !latest.control_enabled {
                         return None;
                     }
-                    if !crate::local::valid_device_id(&id) || host.device_limit_reached(latest, &id) {
+                    if !crate::local::valid_device_id(&id) || host.device_limit_reached(latest, &id, proven) {
                         return None;
                     }
                     if Credential::of(latest, &id).is_some() {
@@ -808,7 +811,16 @@ impl HostRuntime {
             drop(staged);
             let withdrawal = self.refuse(&mut current, candidate, replaced);
             drop(current);
-            self.persist_in_turn(withdrawal, turn, lock).await?;
+            #[cfg(test)]
+            if self.codes().fail_rollback {
+                self.store.fail_next_write();
+            }
+            if let Err(error) = self.persist_in_turn(withdrawal, turn, lock).await {
+                let mut codes = self.codes();
+                codes.removal_failed = codes.removing.iter()
+                    .find(|(_, id)| id == &candidate.client_id).map(|(code, _)| *code);
+                return Err(error);
+            }
             return Ok(PairOutcome::Failed);
         }
         if let (Some(lan), Some(staged)) = (nearby, staged) {
@@ -876,6 +888,13 @@ impl HostRuntime {
             let _turn = self.saves.turn.lock().await;
             self.saves.disk.run(|| ()).await.unwrap();
         }).await.expect("the saves are stuck");
+    }
+
+    /// Waits for the saves that have asked before the first poll of this, and
+    /// holds back all later ones.
+    #[cfg(test)]
+    pub(crate) async fn hold_saves(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.saves.turn.clone().lock_owned().await
     }
 
     /// For tests that look at the result. A write can take longer than
