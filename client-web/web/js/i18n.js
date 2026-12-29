@@ -86,6 +86,11 @@ const TEXT = {
     'If the Host turned remote access off and back on, you may need a new code.',
     '如果主机关闭后又开启了“本机被控”，可能需要新码。',
     '如果主機關閉後又開啟了「本機受控」，可能需要新碼。'],
+  e_pair_closing: [
+    'The previous connection may still be closing, or the Host may be in use. Try again shortly.',
+    '上次连接可能还在关闭，或主机正在使用。请稍后重试。',
+    '上次連線可能還在關閉，或主機正在使用。請稍後再試。',
+  ],
   e_pair_busy: ['Another device is using this Host. Try again when it disconnects.', '其他设备正在使用此主机，请在对方断开后重试。', '其他裝置正在使用此主機，請在對方中斷連線後重試。'],
   e_pair_prepare: [
     'Browser pairing storage failed before confirmation. The code was not used. Allow site storage, free space or leave private browsing, then try again.',

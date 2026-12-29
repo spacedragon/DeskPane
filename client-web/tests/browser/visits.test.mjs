@@ -928,8 +928,7 @@ test('a paired desktop can reconnect immediately after going back', async (t) =>
   await pair(page, host);
   await page.goto(site.url + 'test-pattern.html');
   await page.goBack();
-  await page.click(savedConnect);
-  await firstPicture(page);
+  await connectAfterBusy(page);
   assert.ok(await desktopLocked(page));
 });
 
@@ -942,10 +941,7 @@ test('a paired browser can connect immediately after reloading its live desktop'
   assert.equal((await savedBrowsers(host)).length, 1);
 });
 
-test('a paired reload recovers from a late close without replaying a takeover', async (t) => {
-  const { page, host } = await setup(t);
-  await pair(page, host);
-  await page.reload();
+async function connectAfterBusy(page) {
   await page.locator(savedConnect).waitFor();
   await page.evaluate(async () => {
     const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
@@ -963,6 +959,13 @@ test('a paired reload recovers from a late close without replaying a takeover', 
   assert.ok(calls.length >= 2);
   assert.deepEqual(calls[0], [false, false]);
   assert.ok(calls.slice(1).every(([automatic, takeOver]) => automatic && !takeOver));
+}
+
+test('a paired reload recovers from a late close without replaying a takeover', async (t) => {
+  const { page, host } = await setup(t);
+  await pair(page, host);
+  await page.reload();
+  await connectAfterBusy(page);
 });
 
 test('another tab without a recent close immediately reports a busy paired device', async (t) => {
@@ -984,16 +987,19 @@ test('another tab without a recent close immediately reports a busy paired devic
 test('a recent paired disconnect waits briefly for its own desktop without taking over', async (t) => {
   const { page, host } = await setup(t);
   await pair(page, host);
+  await page.evaluate(() => {
+    const wall = Date.now();
+    Date.now = () => wall;
+  });
   await page.click('#leave');
   await page.evaluate(async () => {
     const url = (file) => new URL(file, document.querySelector('script[src$="main.js"]').src);
     const { RelayTransport } = await import(url('./transport.js'));
     const { retryClock } = await import(url('./reconnect.js'));
-    let now = performance.now();
+    let now = 0;
     retryClock.now = () => now;
     const timers = new Map();
-    const start = now;
-    window.elapsed = () => now - start;
+    window.elapsed = () => now;
     retryClock.cancel = (id) => timers.delete(id);
     retryClock.schedule = (fn, ms) => {
       timers.set(fn, now + ms);
@@ -1016,11 +1022,15 @@ test('a recent paired disconnect waits briefly for its own desktop without takin
   const recovering = page.locator('#cover-title').filter({ hasText: /Reconnecting/ });
   await recovering.or(busy).first().waitFor();
   assert.ok(await recovering.isVisible());
-  for (let i = 0; i < 9 && !await busy.isVisible(); i++) await page.evaluate(() => window.tick());
-  assert.ok(await busy.isVisible());
+  for (let i = 0; i < 9; i++) {
+    await page.evaluate(() => window.tick());
+    assert.ok(await recovering.isVisible());
+  }
+  await page.evaluate(() => window.tick());
+  assert.equal(await page.evaluate(() => window.elapsed()), 10_000);
+  assert.match(await page.innerText('#host-status'), /previous connection may still be closing/i);
   const calls = await page.evaluate(() => window.calls);
-  assert.ok(calls.length > 1 && calls.length <= 8);
-  assert.ok(await page.evaluate(() => window.elapsed() > 0 && window.elapsed() <= 8000));
+  assert.equal(calls.length, 10);
   assert.deepEqual(calls[0], [false, false]);
   assert.ok(calls.slice(1).every(([automatic, takeOver]) => automatic && !takeOver));
   // A declined attempt cannot renew its own grace period.
@@ -1293,7 +1303,7 @@ test('paired browser automatic recovery waits for an explicit takeover of a gues
   await until('free desktop', async () => !await host('active'));
   assert.equal(await host('take'), true);
   await page.click(savedConnect);
-  await hostStatus(page, /Another device/);
+  await hostStatus(page, /previous connection may still be closing/i);
   assert.equal(await takeover.isVisible(), false);
   await host('release');
 });
