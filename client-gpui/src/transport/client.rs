@@ -867,9 +867,19 @@ pub struct HostSessionClient {
     pub(crate) image_selection: Arc<dyn Fn() -> Option<(u64, i64)> + Send + Sync>,
     session_seq: AtomicU64,
     active_session_id: Arc<AtomicU64>,
+    /// Every Hello that was sent: whether it was automatic, and whether it
+    /// asked to take over from a visitor.
+    #[cfg(test)]
+    pub(crate) hellos: Arc<Mutex<Vec<(bool, bool)>>>,
 }
 
 impl HostSessionClient {
+    /// How often a desktop was dialled, with or without an answer.
+    #[cfg(test)]
+    pub(crate) fn dials(&self) -> u64 {
+        self.session_seq.load(Ordering::SeqCst)
+    }
+
     pub fn new(transport: Arc<dyn HostTransport>) -> (Self, Receiver<HostClientEvent>) {
         let (event_tx, event_rx) = async_channel::unbounded();
         (
@@ -886,6 +896,8 @@ impl HostSessionClient {
                 image_selection: Arc::new(NativeBridge::clipboard_image_selection),
                 session_seq: AtomicU64::new(0),
                 active_session_id: Arc::new(AtomicU64::new(0)),
+                #[cfg(test)]
+                hellos: Arc::default(),
             },
             event_rx,
         )
@@ -945,6 +957,8 @@ impl HostSessionClient {
             cancel_tx,
         });
 
+        #[cfg(test)]
+        let hellos = self.hellos.clone();
         let event_tx = self.event_tx.clone();
         let active_session_id = self.active_session_id.clone();
         let media_bridge = self.media_bridge.lock().clone();
@@ -1068,6 +1082,10 @@ impl HostSessionClient {
                 _ = cancel_rx.recv() => return,
                 res = write_hello(&mut writer, &hello, explicit, take_over) => res,
             };
+            #[cfg(test)]
+            if write_res.is_ok() {
+                hellos.lock().push((!explicit, explicit && take_over));
+            }
             if let Err(e) = write_res {
                 if was_taken_over(iroh_conn.as_ref()) {
                     emit(HostClientEvent::Refused { session_id, why: Refusal::TakenOver }).await;
@@ -1365,7 +1383,7 @@ impl HostSessionClient {
                         if outbound.lock().delivery.stalled(heartbeat_timeout) {
                             break Err(tr::send_failed("desktop clipboard withdrawal timed out"));
                         }
-                        if last_rx.elapsed() > heartbeat_timeout {
+                        if is_silent(last_rx, Instant::now(), heartbeat_timeout) {
                             break Err(tr::heartbeat_timeout().to_string());
                         }
                     }
@@ -2365,6 +2383,20 @@ async fn only_quic_desktops_wait_for_portal_heartbeats() {
         let received = desktop_reply(&mut bytes.as_slice(), over_iroh, &mut None).await.unwrap().unwrap();
         assert_eq!(received, Some(expected));
     }
+}
+
+/// Whether a Host that was last heard at `last` counts as lost.
+fn is_silent(last: Instant, now: Instant, timeout: Duration) -> bool {
+    now.saturating_duration_since(last) > timeout
+}
+
+/// The scenarios with a lost network wait for the real loss. This is the limit.
+#[test]
+fn a_host_is_lost_after_6_seconds_of_silence() {
+    let timeout = Duration::from_millis(deskpane_protocol::DEFAULT_HEARTBEAT_TIMEOUT_MS.into());
+    let last = Instant::now();
+    let after = |ms| is_silent(last, last + Duration::from_millis(ms), timeout);
+    assert_eq!([0, 3_000, 6_000, 6_001].map(after), [false, false, false, true]);
 }
 
 #[cfg(test)]
