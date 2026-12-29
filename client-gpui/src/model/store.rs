@@ -11,6 +11,14 @@ use uuid::Uuid;
 use crate::model::state::{TransportKind, VideoSourcePreference};
 use crate::sync::SyncModePolicy;
 
+/// Marks the record of a temporary visit. Nothing with this mark is written
+/// to disk, and it never replaces a pairing with the same Host.
+pub const VISIT: &str = "visit:";
+
+pub fn is_visit(host_id: &str) -> bool {
+    host_id.starts_with(VISIT)
+}
+
 /// 100% schema-compatible with Swift `DeskPaneCore.PairedHostRecord` in `~/.deskpane/client_hosts.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -240,6 +248,9 @@ impl PairingStore {
         mut record: PairedHostRecord,
         current: &ClientStoreData,
     ) -> std::io::Result<ClientStoreData> {
+        if is_visit(&record.host_id) {
+            return Err(std::io::Error::other("a visit is never saved"));
+        }
         record.cert_fingerprint = normalize_fingerprint(&record.cert_fingerprint);
         let replacement = serde_json::to_value(&record)?;
         self.edit_hosts(Some(current), Some(&record.host_id), |hosts, saved| {
@@ -671,6 +682,9 @@ impl SessionHistoryStore {
     }
 
     pub fn record(&self, entry: SessionHistoryEntry) {
+        if is_visit(&entry.host_id) {
+            return;
+        }
         let mut list = self.load();
         list.insert(0, entry);
         list.truncate(50);
@@ -1367,6 +1381,17 @@ impl ClientPrefsData {
         host_profiles.remove(host_id);
     }
 
+    fn hosts_with_choices(&self) -> impl Iterator<Item = &String> {
+        self.video_limits_mbps
+            .keys()
+            .chain(self.video_start_mbps.keys())
+            .chain(self.frame_rates.keys())
+            .chain(self.frame_rate_caps.keys())
+            .chain(self.virtual_display_layouts.keys())
+            .chain(self.virtual_displays.keys())
+            .chain(self.host_profiles.keys())
+    }
+
     /// Reads the saved per-host frame rate cap, migrating legacy `frameRates`
     /// automatically when no newer `frameRateCaps` entry is present.
     pub fn frame_rate(&self, host_id: &str) -> super::frame_rate::FrameRate {
@@ -1565,7 +1590,12 @@ impl ClientPrefsStore {
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(data)
+        let mut kept = std::borrow::Cow::Borrowed(data);
+        let visits: Vec<_> = data.hosts_with_choices().filter(|id| is_visit(id)).cloned().collect();
+        for id in &visits {
+            kept.to_mut().forget_host(id);
+        }
+        let json = serde_json::to_string_pretty(&*kept)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         use std::io::Write;
         let parent = self.file_path.parent().unwrap_or(Path::new("."));
@@ -1637,4 +1667,50 @@ pub fn constant_time_fingerprint_eq(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[test]
+fn a_temporary_visit_is_never_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = format!("{VISIT}key");
+    let host = PairedHostRecord {
+        host_id: id.clone(),
+        host_name: "Guest room".into(),
+        address: "iroh:ticket".into(),
+        port: 0,
+        cert_fingerprint: "key".into(),
+        auth_token: "secret".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+    };
+    let pairs = PairingStore::new(dir.path().join("client_hosts.json"));
+    assert!(pairs.upsert_host(host, &pairs.load()).is_err());
+
+    let history = SessionHistoryStore::new(dir.path().join("client_sessions.json"));
+    history.record(SessionHistoryEntry {
+        host_id: id.clone(),
+        host_name: "Guest room".into(),
+        started_at_unix: 1,
+        duration_secs: 60,
+        mode_label: "control".into(),
+    });
+    assert!(history.load().is_empty());
+
+    let prefs = ClientPrefsStore::new(dir.path().join("client_prefs.json"));
+    let mut data = ClientPrefsData::default();
+    data.initialize_profiles(&[], Default::default());
+    data.host_profiles.insert(id.clone(), DevicePreferences::default());
+    data.host_profiles.insert("paired".into(), DevicePreferences::default());
+    data.video_limits_mbps.insert(id.clone(), 20);
+    data.video_start_mbps.insert(id.clone(), 20);
+    data.frame_rate_caps.insert(id.clone(), Default::default());
+    prefs.save(&data).unwrap();
+    assert!(data.host_profiles.contains_key(&id), "the open visit keeps its choices");
+    let saved = prefs.load();
+    assert!(saved.host_profiles.contains_key("paired"));
+    assert_eq!(saved.hosts_with_choices().count(), 1);
+    for file in fs::read_dir(dir.path()).unwrap() {
+        let text = fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(!text.contains(VISIT) && !text.contains("Guest room") && !text.contains("secret"));
+    }
 }

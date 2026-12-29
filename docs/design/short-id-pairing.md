@@ -370,6 +370,7 @@ The Host accepts `device` only for the long-term purpose.
 - **The second `code_finish` never arrived.** A retry of the second gets `retry_unknown`, although the Host still keeps the first result. The client deletes only the second pending entry. The first pairing keeps working, and if its own result was lost too, it can still be retried with its own `attempt` and code.
 - Any other new pairing of the same device, for example by approval, and removing the device also end its kept records.
 - After a restart the app offers the newest pending entry of a Host first, and an earlier one only when the newer one is gone.
+- **Once a newer long-term pairing with the Host is saved, no earlier long-term entry of that Host is offered any more.** Its token could only be an older one. The success does not delete the entry. It ends by itself after 15 minutes.
 
 **What an attempt owns.** Cleaning up after `retry_unknown`, a refusal or the end of the 15 minutes deletes only this:
 
@@ -572,12 +573,13 @@ For both purposes the page writes the record after KE2 and before KE3. At this p
 
 - `code_result` adds token and Host name and removes the mark in one write.
 - An unconfirmed record is not listed as a paired Host, and the page never connects with it by itself.
-- Every attempt has its own record. An unconfirmed one stands next to earlier records of the same Host and replaces them only when it is confirmed. A failed attempt therefore damages neither a working pairing nor an earlier attempt that can still be retried.
+- Every attempt has its own record. An unconfirmed one stands next to earlier records of the same Host. When it is confirmed, it replaces the confirmed record of the same purpose, but it never deletes the unconfirmed record of another attempt (section 6.2). A failed attempt therefore damages neither a working pairing nor an earlier attempt that can still be retried.
 - **After a reload** the page shows the normal form and above it 「上次连接未完成」 with two choices:
   - **重试上次连接** asks for the code of that connection, because the page does not store codes. It sends `retry: true` with the stored `attempt` and key to the stored public key and relay. If the code is wrong, the page says 「请输入上次使用的码，或用新码重新连接」 and keeps the record. On `retry_unknown` it says 「上次连接已无法恢复，请重新输入短号和码」.
   - **The normal form** always starts a new attempt with a fresh key, also for the same Host. It never reads the unconfirmed record. If the answer is `code_used`, the page points to **重试上次连接**.
 - While the page is open and still has the code in memory, it may retry by itself after a lost connection, also only with `retry: true` and the same `attempt`.
-- Only the record of this attempt is deleted: after 15 minutes, on `retry_unknown`, when the Host refuses the client after KE3, or when another attempt for the same Host is confirmed. A lost connection does not delete it. If it outlives a temporary visit, it is useless: the Host has forgotten the guest and answers `retry_unknown`.
+- Only the record of this attempt is deleted: after 15 minutes, on `retry_unknown`, or when the Host refuses the client after KE3. A lost connection does not delete it. If it outlives a temporary visit, it is useless: the Host has forgotten the guest and answers `retry_unknown`.
+- **The success of another attempt deletes no record.** Once a newer long-term pairing with the same Host is confirmed, the page no longer offers earlier unconfirmed long-term records of that Host. They end by themselves after 15 minutes. Temporary and long-term records do not affect each other.
 
 ## 9. Directory
 
