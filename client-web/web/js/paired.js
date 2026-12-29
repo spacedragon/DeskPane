@@ -1,7 +1,7 @@
 import { claim, receiveMove } from './handoff.js';
 import { known, sharingNotice, t } from './i18n.js';
 import { Pairings } from './pairings.js';
-import { PairedTransport, unpairHost } from './paired-transport.js';
+import { candidate, PairedTransport, unpairHost } from './paired-transport.js';
 import { RelayTransport } from './transport.js';
 
 const $ = (id) => document.getElementById(id);
@@ -148,8 +148,16 @@ export function setupPaired({ viewer, client, directory, show, render, busy, cur
       if (!release) return ask('move', entry);
       await pairs.restore();
       if (!valid()) return;
-      entry = find(entry);
+      const offered = entry;
+      entry = find(offered);
       if (!entry) { notice = 'pair_missing'; return; }
+      // The lookup reservation may have succeeded even if the next write
+      // failed. Keep the responding candidate for this click only, with its
+      // original expiry. Never override a newer route from another tab.
+      if (takeOverRelay && candidate(offered) === takeOverRelay
+          && entry.relay === offered.relay && !candidate(entry)) {
+        entry = { ...entry, candidate: offered.candidate };
+      }
       const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(lockName(entry)) : null;
       const session = live = { entry, channel, release };
       release = null;

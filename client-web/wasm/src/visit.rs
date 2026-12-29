@@ -240,6 +240,9 @@ impl Client {
             Message::CodeError { reason } => Err(refused(match reason {
                 Reason::CodeUsed => "code_used",
                 Reason::RetryUnknown => "retry_unknown",
+                // A verified retry may still be waiting for the original save.
+                // Keep its identity just as for Busy before the proof.
+                Reason::Busy if retry.is_some() => "exchange_busy",
                 Reason::Busy if purpose == "paired" => "exchange_busy_finish",
                 Reason::Busy => "finish_busy",
                 Reason::Refused => "finish_refused",

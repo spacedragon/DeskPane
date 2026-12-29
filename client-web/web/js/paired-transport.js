@@ -1,6 +1,6 @@
 // A signed directory record is only a candidate. Keep it with this
 // pairing in the encrypted vault until Welcome confirms the route.
-function candidate(entry) {
+export function candidate(entry) {
   const remaining = entry.candidate?.until - Date.now();
   if (remaining > 0 && remaining <= 300_000) return entry.candidate.relay;
 }

@@ -186,6 +186,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     let identity = admission.as_ref().map_or(peer, |a| a.identity);
     let mut outcome = None;
     let retry = x.retries();
+    #[cfg(feature = "browser-tests")]
+    if retry.is_some() && admission.is_some() && rt.drop_browser_frame("retry_busy") {
+        return Err(Reason::Busy);
+    }
     let mut give_up = None;
     let mut first = Some((x, admission));
     loop {
