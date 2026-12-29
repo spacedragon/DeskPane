@@ -441,6 +441,11 @@ fn the_form_is_locked_until_its_answer_arrives() {
             };
             let granted = Granted { attempt: [7; 16], record, visit: None };
             answer(&view, requests(&view, cx), Ok(granted), cx);
+            let start = std::time::Instant::now();
+            while busy(&view, cx) {
+                assert!(start.elapsed().as_secs() < 20, "the pairing was never saved");
+                draw(cx);
+            }
             view.read_with(cx, |view, cx| {
                 assert!(!view.pairing.open);
                 let ctrl = view.controller.read(cx);
@@ -671,7 +676,7 @@ fn hiding_the_window_cancels_like_closing_it() {
                     ctrl.handle_host_event(event, cx);
                     assert!(ctrl.store_data.hosts.is_empty());
                     assert_eq!(*ctrl.host_link(), HostLink::Disconnected);
-                    assert!(ctrl.pairing_store.load().hosts.is_empty());
+                    assert!(ctrl.pairings.store().load().hosts.is_empty());
                 });
                 // What the Host has accepted can still be finished.
                 cx.update(|window, cx| {
@@ -699,7 +704,9 @@ fn an_open_dialog_drops_an_attempt_that_the_host_has_forgotten() {
                 ctrl.refresh_unfinished(cx);
             });
             // It is read in the background.
+            let start = std::time::Instant::now();
             while ctrl.read_with(cx, |ctrl, _| ctrl.unfinished().is_empty()) {
+                assert!(start.elapsed().as_secs() < 20, "the attempt was never read");
                 cx.run_until_parked();
                 std::thread::yield_now();
             }
@@ -724,6 +731,89 @@ fn an_open_dialog_drops_an_attempt_that_the_host_has_forgotten() {
                 assert!(view.controller.read(cx).unfinished().is_empty());
             });
             assert_eq!(problem(&view, cx), at(Field::General, tr::retry_unknown()));
+        });
+    });
+}
+
+#[test]
+fn asking_again_does_not_give_an_attempt_more_time() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            let ctrl = view.read_with(cx, |view, _| view.controller.clone());
+            let minutes = |minutes: u64| std::time::Duration::from_secs(60 * minutes);
+            for button in [false, true] {
+                let lost = Unconfirmed {
+                    attempt: [button as u8; 16],
+                    purpose: deskpane_code::Purpose::Temporary,
+                    address: office().address,
+                    key: Some(SecretKey::generate()),
+                };
+                let no_answer = || Err(Failure::Unfinished(Box::new(lost.clone())));
+                ctrl.update(cx, |ctrl, cx| {
+                    ctrl.age_unfinished(minutes(0));
+                    ctrl.pairing_in_progress = true;
+                    ctrl.code_finished(ctrl.pair_generation, no_answer(), None, cx);
+                });
+                enter(&view, Field::Code, CODE, cx);
+                // The answer gets lost again shortly before the end.
+                ctrl.update(cx, |ctrl, _| ctrl.age_unfinished(minutes(14)));
+                let repeat = |cx: &mut VisualTestContext| {
+                    cx.update(|window, cx| {
+                        view.update(cx, |view, cx| view.retry_pairing(lost.clone(), window, cx));
+                    });
+                };
+                assert!(sends(&view, cx, repeat), "{button}");
+                let id = requests(&view, cx);
+                answer(&view, id, no_answer(), cx);
+                assert!(!busy(&view, cx) && view.read_with(cx, |view, _| view.pairing.retry.is_some()));
+                // The list has not been looked at since then.
+                ctrl.update(cx, |ctrl, _| ctrl.age_unfinished(minutes(15)));
+                assert!(!sends(&view, cx, |cx| submit(&view, button, cx)), "{button}");
+                assert!(!busy(&view, cx));
+                assert_eq!(problem(&view, cx), at(Field::General, tr::retry_unknown()));
+                // Neither does an entry that was still on the screen.
+                assert!(!sends(&view, cx, repeat), "{button}");
+                assert_eq!(problem(&view, cx), at(Field::General, tr::retry_unknown()));
+            }
+        });
+    });
+}
+
+#[test]
+fn an_attempt_that_the_host_refused_for_good_is_not_offered_again() {
+    without_host(|control| {
+        dialog(control, |view, cx| {
+            let ctrl = view.read_with(cx, |view, _| view.controller.clone());
+            let lost = |attempt| Unconfirmed {
+                attempt: [attempt; 16],
+                purpose: deskpane_code::Purpose::Temporary,
+                address: office().address,
+                key: Some(SecretKey::generate()),
+            };
+            for (attempt, refusal, over) in [
+                (1, Failure::NotCompleted, true),
+                (2, Failure::CodeUsed, true),
+                (3, Failure::RetryUnknown, true),
+                (4, Failure::Busy, false),
+            ] {
+                let lost = lost(attempt);
+                ctrl.update(cx, |ctrl, cx| {
+                    ctrl.pairing_in_progress = true;
+                    let failure = Failure::Unfinished(Box::new(lost.clone()));
+                    ctrl.code_finished(ctrl.pair_generation, Err(failure), None, cx);
+                    assert_eq!(ctrl.unfinished().len(), 1);
+                });
+                enter(&view, Field::Code, CODE, cx);
+                assert!(sends(&view, cx, |cx| {
+                    cx.update(|window, cx| {
+                        view.update(cx, |view, cx| view.retry_pairing(lost.clone(), window, cx));
+                    });
+                }));
+                let (id, wanted) = (requests(&view, cx), explain(&refusal, None, false));
+                answer(&view, id, Err(refusal), cx);
+                assert_eq!(problem(&view, cx), Some(wanted), "{attempt}");
+                ctrl.read_with(cx, |ctrl, _| assert_eq!(ctrl.unfinished().is_empty(), over, "{attempt}"));
+            }
         });
     });
 }

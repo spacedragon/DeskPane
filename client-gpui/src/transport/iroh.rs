@@ -17,6 +17,9 @@ use super::{
 };
 use crate::model::state::TransportKind;
 
+/// How long a dial may take that nobody answers.
+const DIAL: Duration = Duration::from_secs(12);
+
 /// Every session gets its own QUIC connection, but connections that are open at
 /// the same time share one endpoint. Two endpoints using the same key would
 /// compete for this device's single slot on a relay and cut each other off.
@@ -398,6 +401,23 @@ async fn dial_lan_first(endpoint: &Endpoint, addr: &deskpane_iroh::EndpointAddr)
     .ok()?
 }
 
+/// Ends a dial that nobody answers. The flag tells whether to try another way.
+async fn in_time<T>(
+    wait: Duration,
+    dial: impl Future<Output = Result<T, DialError>>,
+) -> Result<T, (bool, TransportError)> {
+    match tokio::time::timeout(wait, dial).await {
+        Err(_) => Err((true, TransportError::Timeout {
+            endpoint: tr::remote_host().into(),
+            timeout_secs: wait.as_secs(),
+        })),
+        Ok(result) => result.map_err(|err| match err {
+            DialError::Silent => (true, TransportError::Iroh(tr::network_error().into())),
+            DialError::Other(reason) => (false, TransportError::Iroh(reason)),
+        }),
+    }
+}
+
 impl HostTransport for IrohTransport {
     fn name(&self) -> &'static str {
         "QUIC"
@@ -408,19 +428,8 @@ impl HostTransport for IrohTransport {
         target: &'a TransportTarget,
     ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
         Box::pin(async move {
-            let wait = target.connect_timeout.max(Duration::from_secs(12));
-            let dial = async |relay| {
-                tokio::time::timeout(wait, self.dial(target, relay))
-                    .await
-                    .map_err(|_| (true, TransportError::Timeout {
-                        endpoint: tr::remote_host().into(),
-                        timeout_secs: wait.as_secs(),
-                    }))?
-                    .map_err(|e| match e {
-                        DialError::Silent => (true, TransportError::Iroh(tr::network_error().into())),
-                        DialError::Other(reason) => (false, TransportError::Iroh(reason)),
-                    })
-            };
+            let wait = target.connect_timeout.max(DIAL);
+            let dial = async |relay| in_time(wait, self.dial(target, relay)).await;
             // The Host may have moved to another relay since it was saved. The
             // first connection that found it there tells all later ones.
             let known = target.address.strip_prefix(PREFIX).and_then(|t| parse_ticket(t).ok());
@@ -540,6 +549,21 @@ pub fn discover() -> async_channel::Receiver<DiscoveryUpdate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scenarios with a lost network wait for the real end of a dial. This
+    /// is when that is, to the millisecond.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_without_an_answer_ends_after_12_seconds() {
+        let start = tokio::time::Instant::now();
+        let silent = in_time(DIAL, std::future::pending::<Result<(), DialError>>()).await;
+        assert!(matches!(silent, Err((true, TransportError::Timeout { timeout_secs: 12, .. }))));
+        assert_eq!(start.elapsed(), Duration::from_secs(12));
+        let late = async {
+            tokio::time::sleep(DIAL - Duration::from_millis(1)).await;
+            Ok(())
+        };
+        assert!(in_time(DIAL, late).await.is_ok());
+    }
 
     #[tokio::test]
     async fn a_relay_is_saved_after_its_path_and_a_welcome_in_any_order() {
