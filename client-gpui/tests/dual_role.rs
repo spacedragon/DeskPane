@@ -115,7 +115,8 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     let outgoing = visit(&runtime, dir.path(), "me", remote_status, |r| {
         remote.call(r).unwrap();
     });
-    until("outgoing session", || remote_status().controller);
+    let outgoing_name = until("outgoing session", || remote_status().controller);
+    assert_eq!(outgoing_name, remote_status().devices[0].name);
 
     // 4. A visitor watches first and is announced only on taking control.
     let visitor = visit(&runtime, dir.path(), "visitor", snapshot, |r| {
@@ -208,7 +209,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     );
     assert!(snapshot().enabled);
     assert!(!outgoing.left());
-    assert_eq!(remote_status().controller.as_deref(), Some("me"));
+    assert_eq!(remote_status().controller.as_ref(), Some(&outgoing_name));
 
     // 8. The saved pairing reconnects. It includes everything.
     visitor.connect("visitor");
@@ -258,7 +259,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     control.start_by_default().unwrap();
     assert!(snapshot().enabled);
     assert!(!outgoing.left());
-    assert_eq!(remote_status().controller.as_deref(), Some("me"));
+    assert_eq!(remote_status().controller.as_ref(), Some(&outgoing_name));
     outgoing.client.disconnect();
     visitor.client.disconnect();
     control.stop_application();

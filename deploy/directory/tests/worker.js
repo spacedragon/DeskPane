@@ -37,7 +37,20 @@ export class Directory extends Real {
     return draws.shift() ?? super.draw();
   }
 
+  async report(record, address) {
+    if (this.readOnly) {
+      this.refusals++;
+      return { error: "unavailable" };
+    }
+    return super.report(record, address);
+  }
+
   async control(request) {
+    if ("readOnly" in request) {
+      this.readOnly = request.readOnly;
+      this.refusals = 0;
+    }
+    if (request.refusals) return { count: this.refusals };
     if ("now" in request) clock = request.now;
     if (request.draws) draws = request.draws;
     if (request.restart) this.ctx.abort();

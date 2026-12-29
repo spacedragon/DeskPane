@@ -338,11 +338,29 @@ Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabili
   - Outbound control queue priority order: `Control` (including `file_transfer_cancel`) > `Input` > `Clipboard` > `FileTransfer`.
   - Bulk file transfer chunks stay strictly bounded (`8..=48 KiB`) and dynamically reduce chunk size and send rate (with AIMD recovery) whenever active video queueing delay rises or a keyframe (IDR) is in flight. Cancelling a transfer or dropping a file-transfer connection does not affect desktop control, video, audio, terminals, or other transfers.
 
-## One-time code exchange v1 (library only)
+## One-time code exchange v1
 
-The proposed QUIC stream uses one exchange per connection. No listener or
-ALPN is enabled in this phase. These messages are separate from control
-messages. Never send a new code in a legacy pairing request.
+The Host accepts one exchange on the first bidirectional QUIC stream with
+ALPN `deskpane/code/1`. The exchange has a 30-second deadline. Never send
+a new code in a legacy pairing request. Diagnostics must omit attempts,
+passes, codes, handshake material and tokens.
+
+Manual IP starts with the version 1 TLS control frame `locate` and an
+empty object payload. The Host replies with `location` and a payload
+containing `key` (EndpointId), `port` (actual bound UDP port) and, when
+available, `pass` (32 bytes in unpadded base64url, single use, one minute).
+Use the UDP port for the TLS peer's address family. If QUIC is not listening
+on that family, the payload is empty. Connect to the original IP.
+Authenticate the returned identity through the code exchange. There is no
+TLS code exchange in this phase.
+
+The normal desktop Hello may set `capabilities.guest_takeover`. The Host
+echoes support in Welcome. A paired client with this capability can receive
+`session_busy` with `holder` set to `guest` and a display `name`. Only a
+fresh user action sets `take_over` on one Hello. Set `automatic` for automatic
+reconnects. A displaced guest must stop automatic retries on `taken_over`.
+Both flags default to false. The reservation lasts up to five seconds and
+never allows input before the old desktop has finished cleanup.
 
 A number has the canonical form in [directory.md](directory.md). User input
 may include ASCII spaces and hyphens. Codes have six random characters from

@@ -574,9 +574,9 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                 }
                                 if let Some(command) = code_command(&parts) {
                                     match command {
-                                        CodeCommand::Create(purpose, audio) => match runtime.create_code(purpose, audio).await {
-                                            Some(code) => println!("Code {} (10 minutes)", code.as_str()),
-                                            None => println!("Cannot create that code now."),
+                                        CodeCommand::Create(purpose, audio) => match runtime.try_create_code(purpose, audio).await {
+                                            Ok(code) => println!("Code {} (10 minutes)", code.as_str()),
+                                            Err(reason) => println!("{reason}"),
                                         },
                                         CodeCommand::Cancel => match runtime.revoke_code().await {
                                             deskpane_host_core::Revocation::Done => println!("Code revoked. Use revoke to remove an already paired device."),
@@ -606,7 +606,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                     }
                                     "number" => {
                                         let (number, stale) = {
-                                            let codes = runtime.pairing_codes.lock().unwrap();
+                                            let codes = runtime.codes();
                                             (codes.number, codes.number_stale)
                                         };
                                         println!("{}", number.as_ref().map_or("Number unavailable.", |n| n.digits()));
@@ -627,8 +627,11 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             .start_pairing_window(None, Duration::from_secs(pairing_ttl_secs))
                                             .await;
                                         if code.is_empty() {
-                                            let retry = runtime.pairing_codes.lock().unwrap().retry_seconds();
-                                            if retry > 0 {
+                                            let retry = runtime.codes().retry_seconds();
+                                            let blocker = runtime.codes().pairing_blocker();
+                                            if let Some(reason) = blocker {
+                                                println!("{}", deskpane_i18n::peer_message(reason));
+                                            } else if retry > 0 {
                                                 println!("{}", deskpane_i18n::code_retry(retry));
                                             } else {
                                                 println!("Remote access is off.");

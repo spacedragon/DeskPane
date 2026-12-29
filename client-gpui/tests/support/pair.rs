@@ -47,7 +47,10 @@ pub fn pair(
     assert!(outcome.approved);
     let paired = status();
     assert!(paired.pending.is_none() && paired.code.is_none());
-    assert!(paired.devices.iter().any(|d| d.name == name));
+    assert!(paired.devices.iter().any(|d| {
+        d.id.strip_prefix("iroh:").and_then(|id| id.get(..8))
+            .is_some_and(|prefix| d.name == format!("App {prefix} · {name}"))
+    }));
     let record = PairedHostRecord {
         host_id: outcome.host_id,
         host_name: outcome.host_name,

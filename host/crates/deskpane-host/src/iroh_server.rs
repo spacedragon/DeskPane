@@ -193,6 +193,9 @@ impl IrohServer {
             load_secret(&runtime.store.dir().join("host_iroh.key")).map_err(|e| e.to_string())?;
         let mode = relay_mode(config.relay_url.as_deref())?;
         let use_relay = !matches!(mode, RelayMode::Disabled) && !deskpane_iroh::loopback_only();
+        #[cfg(test)]
+        let use_relay = use_relay || (!matches!(mode, RelayMode::Disabled)
+            && deskpane_iroh::loopback_only() && config.directory_url.starts_with("http://127.0.0.1:"));
         if matches!(mode, RelayMode::Disabled) {
             let marker = runtime.store.dir().join(crate::directory::DISABLED);
             let _ = tokio::fs::write(marker, b"off").await;
@@ -235,7 +238,7 @@ impl IrohServer {
                 "fixed QUIC UDP port {target_port} unavailable, using {ports}"
             );
         }
-        runtime.pairing_codes.lock().unwrap().endpoint =
+        runtime.codes().endpoint =
             crate::pairing::CodeEndpoint::from_sockets(endpoint.id(), &bound_sockets);
         tracing::info!(
             requested_port = target_port,
@@ -366,7 +369,7 @@ impl Drop for IrohServer {
     fn drop(&mut self) {
         self.listener.abort();
         self.maintenance.abort();
-        self.runtime.pairing_codes.lock().unwrap().endpoint = None;
+        self.runtime.codes().endpoint = None;
     }
 }
 

@@ -135,7 +135,7 @@ pub(crate) async fn run_report<F: std::future::Future<Output = bool>>(
     rt: &HostRuntime,
 ) -> (Update, bool) {
     let publish = |r: &Reporter| {
-        let mut codes = rt.pairing_codes.lock().unwrap();
+        let mut codes = rt.codes();
         codes.number = r.usable_number();
         codes.number_stale = r.stale();
     };
@@ -164,7 +164,7 @@ pub(crate) struct Directory {
 impl Drop for Directory {
     fn drop(&mut self) {
         self.task.abort();
-        self.runtime.pairing_codes.lock().unwrap().number = None;
+        self.runtime.codes().number = None;
     }
 }
 impl Directory {
@@ -230,6 +230,10 @@ impl Directory {
                     result = &mut rx => result.ok(),
                 };
                 let relay = endpoint.addr().relay_urls().next().map(ToString::to_string);
+                // The isolated test relay speaks HTTP. The directory only
+                // accepts HTTPS records. Keep the actual port and key.
+                #[cfg(test)]
+                let relay = relay.map(|r| r.replacen("http://127.0.0.1:", "https://127.0.0.1:", 1));
                 let resumed = std::mem::take(&mut reenabled);
                 let observed = reporter.observe(now(), relay.as_deref(), resumed);
                 if resumed || observed != Update::None {
@@ -241,7 +245,7 @@ impl Directory {
                     }
                 }
                 let (active, created) = {
-                    let mut codes = rt.pairing_codes.lock().unwrap();
+                    let mut codes = rt.codes();
                     codes.host.tick(now());
                     codes.number = reporter.usable_number();
                     codes.number_stale = reporter.stale();

@@ -103,6 +103,23 @@ Starting the Host without a subcommand behaves like `serve`. To issue a code, ty
 Interactive console commands while serving
 `ticket` | `pair` | `session-key` | `session-end` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
 
+#### One-time codes on the console Host
+
+These commands need a client that speaks [the one-time code protocol](protocol/schema.md#one-time-code-exchange-v1). For released clients, keep using `pair`, nearby approval or a session key.
+
+| Command | Effect |
+| --- | --- |
+| `code temporary` or `code temporary audio` | Allow one guest to view and control the desktop. Add `audio` to allow system sound when available. |
+| `code long-term` | Pair one device. Paired browsers have desktop access only. |
+| `code-revoke` | Withdraw the current code. A pending withdrawal still needs a disk check or save. |
+| `guests` and `guest-end <id>` | List visits and end a visit including its reconnect permission. |
+| `devices` and `revoke <id>` | List saved devices and remove a pairing. |
+| `number` and `change-number` | Show the confirmed short number or request a replacement once. If the result is uncertain, check the number again before sharing it. |
+
+A new code lasts ten minutes. Generating another code, including a legacy six-digit code, replaces the unused one. Short number, nearby discovery and manual IP share the same code and attempt counts. A guest can reconnect for five minutes after disconnecting. Only one desktop can be open. A paired device can explicitly take over from a guest. Automatic reconnect cannot take over. Wait for guest cleanup before creating a long-term code.
+
+The Host reports its public key and home relay to `https://id.deskpane.app` when registering or maintaining a number. Configure `directory_url` in `iroh.json` and restart to use another HTTPS service. Set it to `"off"` to disable reporting. Disabling the relay also stops reporting. LAN pairing remains available during directory outages. Remove paired browsers before downgrading to a version that discards device types.
+
 #### GPUI pairing over iroh or TLS
 
 The Windows Host also runs an iroh listener by default. In DeskPane, click **+** to add a Host. Choose **Discover** (自动发现) to select a nearby Host and compare its EndpointId with the Host console, **Connection code** (连接码) to paste an `endpoint…` string received through a trusted channel, or **Manual IP** (手动 IP) to use the existing TLS address, port and optional certificate pin. On macOS, allow local network access for discovery.
@@ -143,10 +160,12 @@ On Windows, **User Interface Privilege Isolation (UIPI)** prevents standard (Med
   .\deskpane-host.exe serve --listen 0.0.0.0:39450 --no-elevate
   ```
   When running non-elevated, DeskPane Host logs rate-limited `WARN` diagnostics if the foreground window belongs to an elevated/protected process blocked by UIPI.
-- **Foreground mode only**. To manually open TCP `39450` for this executable on Private networks, run in an Administrator PowerShell in its folder. The service installer manages its own program-specific Private rule.
+- **Foreground mode only**. To manually open TCP and UDP `39450` for this executable on Private networks, run in an Administrator PowerShell in its folder. The service installer manages its own program-specific Private rule.
   ```powershell
   New-NetFirewallRule -DisplayName "DeskPane Foreground (TCP 39450)" -Program (Resolve-Path .\deskpane-host.exe).Path -Direction Inbound -Protocol TCP -LocalPort 39450 -Action Allow -Profile Private
+  New-NetFirewallRule -DisplayName "DeskPane Foreground (UDP 39450)" -Program (Resolve-Path .\deskpane-host.exe).Path -Direction Inbound -Protocol UDP -LocalPort 39450 -Action Allow -Profile Private
   ```
+  If UDP `39450` is busy or the system denies it, check the startup warning for the replacement IPv4 and IPv6 ports, which can differ. On Private networks, allow UDP for this program by omitting `-LocalPort 39450` from the UDP rule or specify the actual ports shown in the warning.
 
 ### 2. Build & Test the macOS Client
 

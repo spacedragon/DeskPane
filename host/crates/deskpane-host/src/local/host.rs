@@ -91,7 +91,7 @@ fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
         .take(if pipe { MAX_DEVICES } else { usize::MAX })
         .map(|c| Device {
             id: c.client_id.clone(),
-            name: label(&c.client_name),
+            name: label(&crate::short_id::display_name(c)),
             gamepad: c.gamepad_enabled,
             terminal: c.terminal_enabled,
             file_transfer: c.file_transfer_enabled,
@@ -186,7 +186,7 @@ impl LocalHost {
         self.apply_request(req, true).await
     }
 
-    pub(super) async fn apply_request(&self, req: Request, pipe: bool) -> Result<Snapshot> {
+    pub(crate) async fn apply_request(&self, req: Request, pipe: bool) -> Result<Snapshot> {
         let rt = &self.runtime;
         let gate = rt.service_gate.as_ref().expect("managed agent");
         let clipboard = rt.service_clipboard.as_ref().expect("managed clipboard");
@@ -243,6 +243,7 @@ impl LocalHost {
             Request::PanelStatus {} | Request::CodeStatus {} | Request::SessionStatus {}
         );
         let tray = panel || matches!(req, Request::TrayStatus {});
+        let mut generation_error = None;
         let show_code = !pipe || matches!(req, Request::Generate {} | Request::CodeStatus {});
         match req {
             Request::Disconnect {} | Request::DisconnectDesktop { .. } => (),
@@ -283,10 +284,16 @@ impl LocalHost {
                     .is_empty()
                 {
                     clear(&mut pending, Decision::Cancelled);
+                } else {
+                    let codes = rt.codes();
+                    generation_error = codes.pairing_blocker();
+                    if let Some(reason) = generation_error.filter(|_| !pipe) {
+                        return Err(io::Error::other(deskpane_i18n::peer_message(reason)));
+                    }
                 }
             }
             Request::CancelCode {} => {
-                rt.pairing_codes.lock().unwrap().active = None;
+                rt.codes().active = None;
             }
             Request::OfferSession {} if *gate.borrow() => {
                 let unreachable = || io::Error::other(deskpane_i18n::session_needs_relay());
@@ -362,19 +369,22 @@ impl LocalHost {
         };
         let (host, controller, devices, visitor) = {
             let st = rt.state.lock().await;
+            let visitor = st.temporary.iter()
+                .find(|c| active.as_ref() == Some(&c.client_id))
+                .or_else(|| st.temporary.first())
+                .map(|c| label(&crate::short_id::display_name(c)));
             let controller = active.map(|id| {
                 st.paired_clients
                     .iter()
                     .chain(&st.temporary)
                     .find(|c| c.client_id == id)
-                    .map(|c| label(&c.client_name))
+                    .map(|c| label(&crate::short_id::display_name(c)))
                     .unwrap_or_default()
             });
             let devices = devices_from_state(&st, pipe);
-            let visitor = st.temporary.first().map(|c| label(&c.client_name));
             (label(&st.host_name), controller, devices, visitor)
         };
-        let pairing = rt.pairing_codes.lock().unwrap();
+        let pairing = rt.codes();
         let win = pairing
             .active
             .as_ref()
@@ -386,7 +396,13 @@ impl LocalHost {
             desktop,
             clipboard_allowed: clipboard.allowed(),
             clipboard_active: clipboard.generation() != 0,
-            input_error: (self.input_error)(),
+            // Preserve the strict legacy pipe schema. Only Generate returns
+            // its refusal in this slot, decoded by the requesting UI.
+            input_error: if let Some(reason) = generation_error {
+                Some(reason.into())
+            } else if pairing.restart_required() {
+                Some("deskpane:desktop_cleanup_stalled".into())
+            } else { (self.input_error)() },
             host,
             controller,
             viewing,

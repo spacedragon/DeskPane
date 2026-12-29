@@ -160,6 +160,10 @@ impl<T> Backlog<T> {
 }
 
 impl ActiveAudioStream {
+    pub(crate) fn completion(&self) -> tokio::task::AbortHandle {
+        self.sender_task.abort_handle()
+    }
+
     /// `approved` is the verified LAN address. It must not be looked up again here,
     /// because the path can change between the check and the start.
     pub fn start(

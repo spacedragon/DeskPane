@@ -884,9 +884,7 @@ impl HostRuntime {
     }
 
     fn code_active(&self) -> bool {
-        self.pairing_codes
-            .lock()
-            .unwrap()
+        self.codes()
             .active
             .as_ref()
             .is_some_and(|w| w.remaining_secs() > 0)
@@ -898,9 +896,7 @@ impl HostRuntime {
         if !state.control_enabled {
             return String::new();
         }
-        self.pairing_codes
-            .lock()
-            .unwrap()
+        self.codes()
             .open(code, ttl)
             .unwrap_or_default()
     }
@@ -911,6 +907,13 @@ impl HostRuntime {
         let mut revocations = self.unsaved_revocations(client_id);
         {
             let mut st = self.state.lock().await;
+            {
+                let key = crate::short_id::key(client_id);
+                let mut codes = self.codes();
+                if codes.checking.contains(&key) {
+                    codes.change(key, false);
+                }
+            }
             let mut devices = self.pending_pairings();
             devices.retain(|c| c.client_id == client_id);
             if let Some(device) = Credential::of(&st, client_id) {
@@ -1409,11 +1412,10 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 let answer = match answer {
                     Ok(answer) => answer,
                     Err(reason) => {
-                        let state = runtime.state.lock().await;
                         deskpane_protocol::PairResponse {
                             approved: false,
-                            host_id: state.host_id.clone(),
-                            host_name: state.host_name.clone(),
+                            host_id: String::new(),
+                            host_name: String::new(),
                             auth_token: None,
                             reason: Some(reason.into()),
                         }
@@ -1442,12 +1444,26 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
+            let transport = iroh_conn.clone();
+            let lost = async {
+                match &transport {
+                    Some(conn) => { conn.closed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             // Drop the whole session future, even during a blocked write. The
             // slot guard releases held input and stops both media streams.
             tokio::select! {
                 biased;
-                _ = stop.changed(), if !independent_session => (),
-                _ = handle_control_session(&mut stream, runtime, hello, iroh_conn, route_ticket, disconnect, intent) => (),
+                _ = lost, if !independent_session => (),
+                _ = stop.changed(), if !independent_session => {
+                    if let Some(c) = &transport {
+                        let taken = runtime.codes().host
+                            .guest(*c.remote_id().as_bytes()).is_some_and(|g| g.taken_over());
+                        if taken { c.close(0u32.into(), b"taken_over"); }
+                    }
+                },
+                _ = handle_control_session(&mut stream, runtime.clone(), hello, iroh_conn, route_ticket, disconnect, intent) => (),
             }
         }
         _ => {
@@ -1647,11 +1663,17 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     let full = runtime.slots_reserved(&current, &client_id);
     let valid = || match &method {
         Pairing::Code(_) => true,
-        Pairing::Nearby(_, check) => runtime.service_gate.as_ref().is_none_or(|g| *g.borrow()) && check(),
+        Pairing::Nearby(_, check) => {
+            let idle = {
+                let codes = runtime.codes();
+                codes.live.is_none() && !codes.legacy_guest && codes.reservation.is_none()
+            };
+            idle && runtime.service_gate.as_ref().is_none_or(|g| *g.borrow()) && check()
+        }
     };
     let retry = || runtime.retry_nearby(&client_id);
     let reason = match &method {
-        Pairing::Code(code) => runtime.pairing_codes.lock().unwrap().redeem(code, full).err(),
+        Pairing::Code(code) => runtime.codes().redeem(code, full).err(),
         Pairing::Nearby(reason, _) => {
             if !valid() {
                 if reason.is_none() {
@@ -1669,8 +1691,8 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             stream,
             &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
                 approved: false,
-                host_id,
-                host_name,
+                host_id: String::new(),
+                host_name: String::new(),
                 auth_token: None,
                 reason: Some(reason.into()),
             })),
@@ -1713,8 +1735,8 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let response = WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
         approved: true,
-        host_id: host_id.clone(),
-        host_name: host_name.clone(),
+        host_id,
+        host_name,
         auth_token: Some(token),
         reason: None,
     }));
@@ -1787,8 +1809,8 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
                 stream,
                 &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
                     approved: false,
-                    host_id,
-                    host_name,
+                    host_id: String::new(),
+                    host_name: String::new(),
                     auth_token: None,
                     reason: Some("pairing_save_failed".into()),
                 })),
@@ -1983,11 +2005,24 @@ async fn handle_control_session<S>(
     // another process may have changed. Subscribe under the same lock: every
     // later revocation is seen, and none that led to this pairing.
     let verified = {
-        let refreshed = runtime.refresh_state().await;
+        // A guest is never on disk. A pending device write must not
+        // postpone a guest reconnect until that write completes.
+        // Only a credential already authenticated in memory may queue a
+        // disk refresh. External additions arrive via the policy watcher.
         let mut st = runtime.state.lock().await;
+        let matches = |c: &crate::config::PairedClient| c.client_id == hello.client_id
+            && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes());
+        let visitor = st.temporary.iter().any(matches);
+        let refreshed = if !visitor && st.paired_clients.iter().any(matches) {
+            drop(st);
+            let result = runtime.refresh_state().await;
+            st = runtime.state.lock().await;
+            result
+        } else { Ok(()) };
+        let checking = runtime.codes().checking.contains(&crate::short_id::key(&hello.client_id));
         let client_flags =
-            paired(&mut st, &hello).and_then(|c| {
-                let browser = c.kind == deskpane_protocol::code::Kind::Browser;
+            paired(&mut st, &hello).filter(|_| !checking).and_then(|c| {
+                let browser = visitor || c.kind == deskpane_protocol::code::Kind::Browser;
                 (!browser || matches!(hello.session, None | Some(deskpane_protocol::SessionRequest::Desktop)))
                     .then_some((c.clipboard_enabled, c.file_transfer_enabled, browser))
             });
@@ -2159,6 +2194,7 @@ async fn handle_control_session<S>(
     // Guard to always clear active session slot and stop video/audio streaming on exit.
     struct SessionSlotGuard {
         lease: Option<deskpane_host_core::Id>,
+        senders: Vec<tokio::task::AbortHandle>,
         runtime: Arc<HostRuntime>,
         desktop: Arc<dyn DesktopBackend>,
         held: InputStateTracker,
@@ -2169,12 +2205,19 @@ async fn handle_control_session<S>(
         active_video: Option<ActiveVideoStream>,
         active_audio: Option<ActiveAudioStream>,
     }
+    impl SessionSlotGuard {
+        fn begin_cleanup(&self) {
+            let mut codes = self.runtime.codes();
+            codes.cleanup_started.get_or_insert_with(Instant::now);
+            if let Some(id) = self.lease {
+                codes.host.disconnected(crate::directory::now(), id);
+            }
+        }
+    }
     impl Drop for SessionSlotGuard {
         fn drop(&mut self) {
             let lease = self.lease;
-            if let Some(id) = lease {
-                self.runtime.pairing_codes.lock().unwrap().host.disconnected(crate::directory::now(), id);
-            }
+            self.begin_cleanup();
             if let Some(video) = self.active_video.take() {
                 video.stop();
             }
@@ -2194,12 +2237,27 @@ async fn handle_control_session<S>(
             #[cfg(target_os = "linux")]
             self.runtime.end_linux_share(None);
             let rt = self.runtime.clone();
+            let mut senders = std::mem::take(&mut self.senders);
             tokio::spawn(async move {
+                // abort() requests cancellation. The old pump must have
+                // actually exited before the desktop changes hands.
+                while senders.iter().any(|task| !task.is_finished()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    senders.retain(|task| !task.is_finished());
+                }
+                #[cfg(test)]
+                {
+                    let cleanup = rt.codes().cleanup.take();
+                    if let Some(wait) = cleanup { let _ = wait.await; }
+                }
                 let mut active = rt.active_session_client_id.lock().await;
+                let mut codes = rt.codes();
+                if codes.live.as_ref().map(|(id,..)| *id) != lease {return}
                 *rt.desktop_session.lock().unwrap() = None;
                 *active = None;
+                codes.legacy_guest = false;
+                codes.cleanup_started = None;
                 if let Some(id) = lease {
-                    let mut codes = rt.pairing_codes.lock().unwrap();
                     codes.live = None;
                     if let Some(next) = codes.host.closed(crate::directory::now(), id) {
                         if codes.reservation != Some(next) {
@@ -2211,6 +2269,13 @@ async fn handle_control_session<S>(
         }
     }
     impl SessionSlotGuard {
+        fn track(&mut self, task: tokio::task::AbortHandle) {
+            self.senders.retain(|sender| !sender.is_finished());
+            self.senders.push(task);
+            #[cfg(test)]
+            { self.runtime.codes().tracked = self.senders.len(); }
+        }
+
         /// Accepts a token. Nothing held under an earlier one carries over.
         fn hold(&mut self, epoch: Option<u32>) {
             if self.input_epoch != epoch {
@@ -2244,6 +2309,7 @@ async fn handle_control_session<S>(
     }
     let mut slot_guard = SessionSlotGuard {
         lease,
+        senders: Vec::new(),
         runtime: runtime.clone(),
         desktop: runtime.desktop.clone(),
         held: InputStateTracker::default(),
@@ -2307,7 +2373,7 @@ async fn handle_control_session<S>(
     };
     let (video_provider, audio_provider) = providers;
     let audio_provider = audio_provider.filter(|_| {
-        runtime.pairing_codes.lock().unwrap().host.guest(crate::short_id::key(&hello.client_id)).is_none_or(|g| g.audio)
+        runtime.codes().host.guest(crate::short_id::key(&hello.client_id)).is_none_or(|g| g.audio)
     });
     let desktop = slot_guard.desktop.clone();
     let mut displays = desktop.list_displays().unwrap_or_default();
@@ -2926,6 +2992,7 @@ async fn handle_control_session<S>(
                 {
                     continue;
                 }
+                slot_guard.begin_cleanup();
                 tracing::info!("session write failed: {e}");
                 slot_guard.release_input();
                 return;
@@ -3113,6 +3180,7 @@ async fn handle_control_session<S>(
                                     &sdp, &hello.client_id, &session_id, &runtime, conn.clone(), full_ice,
                                 ).await {
                                     Some((peer, sdp)) => {
+                                        slot_guard.track(peer.completion());
                                         rtc = Some(peer);
                                         MessageBody::RtcAnswer { sdp }
                                     }
@@ -3311,6 +3379,7 @@ async fn handle_control_session<S>(
                                 let next = report.state.zip(permit).map(|(state, permit)| {
                                     crate::gamepad::Snapshot { state, received: last_activity, permit }
                                 });
+                                if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id)) { continue; }
                                 runtime.gamepad.lock().unwrap().update(claim, next);
                             }
                             MessageBody::InputEvent(ev) => {
@@ -3356,8 +3425,12 @@ async fn handle_control_session<S>(
                                                 slot_guard.release_input();
                                                 continue;
                                             };
-                                        let codes = runtime.pairing_codes.lock().unwrap();
-                                        if lease.is_some_and(|id| !codes.host.accepts_input(id)) {continue}
+                                        #[cfg(test)]
+                                        {
+                                            let before = runtime.codes().before_input.take();
+                                            if let Some(before) = before { before(); }
+                                        }
+                                        if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id)) { continue; }
                                         if host_scene { detector.input(&ev.event); }
                                         slot_guard.held.apply_event(
                                             &ev.event, target, &displays, desktop.as_ref(),
@@ -3585,6 +3658,7 @@ async fn handle_control_session<S>(
                                                     }));
                                                 }
                                             }
+                                            slot_guard.track(active.completion());
                                             slot_guard.active_video = Some(active);
                                         }
                                         Err(reason) => {
@@ -3756,6 +3830,7 @@ async fn handle_control_session<S>(
                                             if let Some(video) = &slot_guard.active_video {
                                                 video.set_pcm(active.pcm);
                                             }
+                                            slot_guard.track(active.completion());
                                             slot_guard.active_audio = Some(active);
                                         }
                                         Err(reason) => {
@@ -4185,6 +4260,13 @@ async fn handle_control_session<S>(
                 // Keep the periodic refresh from winning the controlled race.
                 #[cfg(test)]
                 if first.is_some() { continue; }
+                // A delayed tick can expire both the heartbeat and video lease.
+                // Start the disconnect clocks before any synchronous release.
+                if last_activity.elapsed() > runtime.heartbeat_timeout {
+                    slot_guard.begin_cleanup();
+                    tracing::warn!(session_id = %session_id, "heartbeat timeout; releasing inputs and closing session");
+                    break;
+                }
                 check_files = true;
                 #[cfg(target_os = "linux")]
                 if linux_share.as_ref().is_some_and(|share| !share.live()) {
@@ -4202,14 +4284,13 @@ async fn handle_control_session<S>(
                     }
                 }
                 if expired { slot_guard.release_input(); }
-                if last_activity.elapsed() > runtime.heartbeat_timeout {
-                    tracing::warn!(session_id = %session_id, "heartbeat timeout; releasing inputs and closing session");
-                    break;
-                }
             }
         }
     }
 
+    // EOF and heartbeat expiry take this path. Stopping the producer can
+    // block synchronously, so start both clocks before touching the driver.
+    slot_guard.begin_cleanup();
     if let Some(video) = slot_guard.active_video.take() {
         video.stop();
     }
@@ -4297,6 +4378,22 @@ async fn approval_must_survive_store_commit_and_credential_handoff() {
         assert!(rt.state.lock().await.paired_clients.is_empty());
         assert_eq!(rt.lan_prompts.lock().unwrap().retry.as_deref(), Some("peer"));
     }
+}
+
+#[tokio::test]
+async fn nearby_approval_keeps_unused_short_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    rt.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
+        deskpane_iroh::SecretKey::generate().public(),
+        &[(std::net::Ipv4Addr::LOCALHOST, 1).into()],
+    );
+    let _code = rt.create_code(deskpane_code::Purpose::Temporary, false).await.unwrap();
+    assert!(!rt.code_active());
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    assert!(matches!(read_message(&mut peer).await.unwrap().unwrap().body, MessageBody::PairResponse(r) if r.approved));
+    assert_eq!(rt.codes().host.attempts(), Some((0, 0)));
 }
 
 #[cfg(test)]

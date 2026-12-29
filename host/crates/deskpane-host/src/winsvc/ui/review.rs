@@ -452,7 +452,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                             }
                         }
                         error(tr::copy_failed());
-                    } else if let Ok(s) = call(Request::Generate {}) {
+                    } else {
+                        let s = match call(Request::Generate {}) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                if e.kind() == std::io::ErrorKind::WouldBlock {
+                                    error(&e.to_string());
+                                } else {
+                                    error(tr::code_unavailable());
+                                }
+                                DestroyWindow(hwnd);
+                                return 0;
+                            }
+                        };
                         if let Some(seconds) = s.retry_seconds {
                             error(&tr::code_retry(seconds));
                             DestroyWindow(hwnd);
@@ -463,8 +475,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         // A second click must not accidentally copy the secret.
                         present(hwnd, true);
                         return 0;
-                    } else {
-                        error(tr::code_unavailable());
                     }
                 }
                 DestroyWindow(hwnd);

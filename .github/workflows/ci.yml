@@ -85,6 +85,24 @@ jobs:
         working-directory: host
         run: cargo test --locked -p deskpane-host --lib --test host_integration
 
+      - name: Set up Node.js for the local directory
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Isolated WebRTC handoff and directory pairing
+        env:
+          DESKPANE_LOOPBACK_ONLY: "1"
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set -euo pipefail
+          npm ci --prefix deploy/directory --ignore-scripts
+          cargo build --locked --manifest-path client-web/Cargo.toml -p web-test-host --example local-relay --target-dir "$PWD/host/target"
+          tests=$(cargo test --locked --manifest-path host/Cargo.toml -p deskpane-host --lib --no-run --message-format=json |
+            jq -r 'select(.reason=="compiler-artifact" and .target.name=="deskpane_host" and .profile.test and .executable!=null) | .executable')
+          test -x "$tests"
+          node deploy/directory/tests/host-loopback.mjs "$PWD/host/target/debug/examples/local-relay" "$tests"
+
       # Neither needs a desktop. The first talks to a mock portal on a private
       # bus, the second sends test pictures and sound over loopback. Tests with
       # the real portal of KDE are run by hand, see docs/linux-host.md.

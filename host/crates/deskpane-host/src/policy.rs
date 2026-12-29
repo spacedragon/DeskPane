@@ -16,6 +16,8 @@ mod disk;
 #[derive(Default)]
 pub(crate) struct Saves {
     #[cfg(test)]
+    pub(crate) lose_result: AtomicBool,
+    #[cfg(test)]
     pub(crate) redeemed: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
     // Pass ownership to the disk worker and back. Dropping a waiter must
     // not let more transactions pile up behind a stalled file operation.
@@ -324,6 +326,13 @@ impl HostRuntime {
         self.saves.invalidate(&withdrawal);
         let mut next = current.clone();
         withdrawal.apply(&mut next);
+        // A failed credential handoff can be present in core before its
+        // publication in HostState. Do not retire a replacement credential.
+        if let Withdrawal::Pairing(c) = &withdrawal {
+            if Credential::of(&next, &c.client_id).is_none() {
+                self.codes().change(crate::short_id::key(&c.client_id), false);
+            }
+        }
         let withdrawal = Arc::new(withdrawal);
         {
             let mut pending = self.unsaved.lock().unwrap();
@@ -354,9 +363,12 @@ impl HostRuntime {
         turn: tokio::sync::OwnedMutexGuard<()>,
         pairing_lock: Option<crate::config::FileLock>,
     ) -> Result<(), String> {
-        if !self.unsaved.lock().unwrap().contains(&withdrawal) {
+        // A duplicate withdrawal can supersede the original while it
+        // waits. Persist the current identical operation (including token).
+        let Some(withdrawal) = self.unsaved.lock().unwrap().iter()
+            .find(|w| **w == withdrawal).cloned() else {
             return Ok(());
-        }
+        };
         let store = self.store.clone();
         let save = withdrawal.clone();
         #[cfg(target_os = "linux")]
@@ -379,6 +391,9 @@ impl HostRuntime {
             Ok::<_, String>((turn, latest))
         }).await??;
         self.publish(latest, Some(&withdrawal)).await;
+        if let Withdrawal::Pairing(c) = withdrawal.as_ref() {
+            self.codes().removing.retain(|(_, id)| id != &c.client_id);
+        }
         Ok(())
     }
 
@@ -386,6 +401,37 @@ impl HostRuntime {
         self.unsaved.lock().unwrap().iter()
             .filter(|w| matches!(w.as_ref(), Withdrawal::Pairing(c) if c.client_id == client_id))
             .cloned().collect()
+    }
+
+    // A check keeps the key locked across retries. Compare under the same
+    // serial turn as writes, then let the core veto a concurrent withdrawal.
+    pub(crate) async fn reconcile(&self, check: &deskpane_host_core::DiskCheck, id: &str) -> Result<(), String> {
+        use deskpane_host_core::DiskResult;
+        let turn = self.saves.turn.clone().lock_owned().await;
+        let store = self.store.clone();
+        let latest = self.saves.disk.run(move || store.read_current()).await?
+            .map_err(|e| e.to_string())?;
+        {
+            let mut current = self.state.lock().await;
+            let mut codes = self.codes();
+            let same = codes.before_save.get(&check.key).is_some_and(|old|
+                latest.paired_clients.contains(old) && self.unsaved_revocations(id).is_empty());
+            if same && latest.control_enabled && current.control_enabled
+                && codes.host.finish_disk_check(check, DiskResult::Restored).is_ok() {
+                codes.before_save.remove(&check.key);
+                codes.checking.remove(&check.key);
+                drop(codes);
+                self.publish_locked(&mut current, latest, None);
+                return Ok(());
+            }
+        }
+        drop(turn);
+        self.revoke_client(id).await?;
+        let mut codes = self.codes();
+        codes.host.finish_disk_check(check, DiskResult::Removed).map_err(|_| "Disk check expired")?;
+        codes.before_save.remove(&check.key);
+        codes.checking.remove(&check.key);
+        Ok(())
     }
 
     pub(crate) async fn include_saved_pairing(
@@ -477,85 +523,116 @@ impl HostRuntime {
         let key = crate::short_id::key(&client.client_id);
         // The disk turn serializes all pairings. Exclude guest admission for
         // this key until publication or durable rollback, including on error.
-        struct Writing<'a>(&'a HostRuntime);
+        struct Writing<'a>(&'a HostRuntime, u64);
         impl Drop for Writing<'_> {
             fn drop(&mut self) {
-                self.0.pairing_codes.lock().unwrap().writing = None;
+                let mut codes = self.0.codes();
+                if codes.writer_epoch == self.1 {
+                    codes.writing = None;
+                }
             }
         }
-        {
-            let mut codes = self.pairing_codes.lock().unwrap();
-            if codes.host.check_pairing(key).is_err() {
+        let _writing = {
+            let mut codes = self.codes();
+            if codes.host.check_pairing(key).is_err() || codes.removing.iter().any(|(_,id)| id==&client.client_id) {
                 return Ok(PairOutcome::Failed);
             }
             codes.writing = Some(key);
-        }
-        let _writing = Writing(self);
+            codes.writer_epoch = codes.writer_epoch.wrapping_add(1);
+            Writing(self, codes.writer_epoch)
+        };
         let host = self.clone();
         let check = generation.clone();
         let route = nearby.as_ref().map(|lan| lan.check.clone());
-        let (turn, lock, latest, saved) = self.saves.disk.run(move || {
-            #[cfg(target_os = "linux")]
-            let lock = if route.is_some() { Ok(host.lock_pairings()?) } else { host.lock_pairings() };
-            let changed = std::cell::Cell::new(false);
-            let id = client.client_id.clone();
-            // A device whose revocation is not saved yet is no longer paired.
-            let revoked = host.unsaved_revocations(&id);
-            let failure = std::cell::OnceCell::<String>::new();
-            let (latest, saved) = host.store.update_if(|latest| {
-                // Recheck under the store lock. A new service credential must
-                // always fit in the panel and have an ID the pipe can revoke.
-                if !latest.control_enabled {
-                    return None;
-                }
-                if !crate::local::valid_device_id(&id) || host.device_limit_reached(latest, &id) {
-                    return None;
-                }
-                if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
-                    if route.is_some() && !revoked.iter().any(|w| **w == old) {
-                        return None;
-                    }
-                    #[cfg(target_os = "linux")]
-                    if let Err(e) = lock
-                        .as_ref()
-                        .map_or_else(|refused| Err(refused.clone()), |_| host.store.forget_consent(&id))
-                    {
-                        let _ = failure.set(e);
-                        return None;
-                    }
-                }
-                latest.paired_clients.retain(|c| c.client_id != id);
+        // The guard travels with the blocking write even if the async
+        // receiver is cancelled. Only a returned error proves that the
+        // final atomic rename did not happen.
+        let writing = pending.take();
+        let guarded = writing.is_some();
+        let (returned, result) = self.saves.disk.run(move || {
+            let write = move || {
                 #[cfg(target_os = "linux")]
-                latest.device_clipboard_revisions.remove(&id);
-                latest.paired_clients.push(client);
-                Some(())
-            }, || {
-                changed.set(route.as_ref().is_some_and(|valid| {
-                    host.service_gate.as_ref().is_some_and(|g| !*g.borrow()) || !valid()
-                }));
-                !changed.get() && check.valid()
-            }).map_err(|e| e.to_string())?;
-            if let Some(e) = failure.into_inner() {
-                return Err(e);
-            }
-            #[cfg(target_os = "linux")]
-            let lock = lock.ok().flatten();
-            #[cfg(not(target_os = "linux"))]
-            let lock = None;
-            let failure = if changed.get() { PairOutcome::RouteChanged } else { PairOutcome::Failed };
-            Ok::<_, String>((turn, lock, latest, saved.ok_or(failure)))
-        }).await??;
+                let lock = if route.is_some() { Ok(host.lock_pairings()?) } else { host.lock_pairings() };
+                let changed = std::cell::Cell::new(false);
+                let id = client.client_id.clone();
+                // A device whose revocation is not saved yet is no longer paired.
+                let revoked = host.unsaved_revocations(&id);
+                let failure = std::cell::OnceCell::<String>::new();
+                let (latest, saved) = host.store.update_if(|latest| {
+                    // Recheck under the store lock. A new service credential must
+                    // always fit in the panel and have an ID the pipe can revoke.
+                    if !latest.control_enabled {
+                        return None;
+                    }
+                    if !crate::local::valid_device_id(&id) || host.device_limit_reached(latest, &id) {
+                        return None;
+                    }
+                    if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
+                        if route.is_some() && !revoked.iter().any(|w| **w == old) {
+                            return None;
+                        }
+                        #[cfg(target_os = "linux")]
+                        if let Err(e) = lock
+                            .as_ref()
+                            .map_or_else(|refused| Err(refused.clone()), |_| host.store.forget_consent(&id))
+                        {
+                            let _ = failure.set(e);
+                            return None;
+                        }
+                    }
+                    if guarded {
+                        let mut codes = host.codes();
+                        codes.before_save.remove(&key);
+                        if let Some(old) = latest.paired_clients.iter().find(|c| c.client_id == id) {
+                            codes.before_save.insert(key, old.clone());
+                        }
+                    }
+                    latest.paired_clients.retain(|c| c.client_id != id);
+                    #[cfg(target_os = "linux")]
+                    latest.device_clipboard_revisions.remove(&id);
+                    latest.paired_clients.push(client);
+                    Some(())
+                }, || {
+                    changed.set(route.as_ref().is_some_and(|valid| {
+                        host.service_gate.as_ref().is_some_and(|g| !*g.borrow()) || !valid()
+                    }));
+                    !changed.get() && check.valid()
+                }).map_err(|e| e.to_string())?;
+                if let Some(e) = failure.into_inner() {
+                    return Err(e);
+                }
+                #[cfg(target_os = "linux")]
+                let lock = lock.ok().flatten();
+                #[cfg(not(target_os = "linux"))]
+                let lock = None;
+                let failure = if changed.get() { PairOutcome::RouteChanged } else { PairOutcome::Failed };
+                Ok::<_, String>((turn, lock, latest, saved.ok_or(failure)))
+            };
+            (writing, write())
+        }).await?;
+        #[cfg(test)]
+        if self.saves.lose_result.swap(false, Ordering::Relaxed) {
+            drop(returned);
+            return Err("injected lost commit result".into());
+        }
+        *pending = returned;
+        let (turn, lock, latest, saved) = result?;
         if let Err(failure) = saved {
             self.publish(latest, None).await;
             return Ok(failure);
         }
         let accepted = {
             use deskpane_host_core::Outcome;
-            let mut codes = self.pairing_codes.lock().unwrap();
+            let mut codes = self.codes();
             if let Some((guard, token)) = pending.take() {
+                codes.before_save.remove(&key);
+                let code = codes.host.pending_code();
                 match codes.host.saved(crate::directory::now(), guard, Some(token)) {
                     Ok(Outcome::Granted { .. }) => true,
                     Ok(Outcome::Withdraw { stop, .. }) => {
+                        if let Some(id) = code {
+                            codes.removing.push((id, candidate.client_id.clone()));
+                        }
                         codes.stop(stop);
                         false
                     }
@@ -601,7 +678,7 @@ impl HostRuntime {
         })
     }
 
-    async fn synchronize(&self) -> Result<(), String> {
+    pub(crate) async fn synchronize(&self) -> Result<(), String> {
         let unsaved = self.unsaved.lock().unwrap().clone();
         let mut result = self.refresh_state().await;
         for withdrawal in unsaved {
@@ -663,7 +740,8 @@ impl HostRuntime {
         ));
         {
             use crate::short_id::key;
-            let mut codes = self.pairing_codes.lock().unwrap();
+            let mut codes = self.codes();
+            next.paired_clients.retain(|c| !codes.checking.contains(&key(&c.client_id)) && !codes.removing.iter().any(|(_,id)|id==&c.client_id));
             if current.control_enabled != next.control_enabled {
                 let stop = if self.service_gate.is_none() && !next.control_enabled {
                     codes.host.pause_input()
@@ -675,7 +753,10 @@ impl HostRuntime {
             }
             for old in &current.paired_clients {
                 if !next.paired_clients.iter().any(|c| c.client_id == old.client_id) {
-                    codes.change(key(&old.client_id), false);
+                    let k = key(&old.client_id);
+                    if !codes.checking.contains(&k) {
+                        codes.change(k, false);
+                    }
                 }
             }
             for old in &current.temporary {
@@ -694,7 +775,7 @@ impl HostRuntime {
             }
         }
         if current.control_enabled && !next.control_enabled {
-            self.pairing_codes.lock().unwrap().active = None;
+            self.codes().active = None;
             self.temporary.lock().unwrap().withdraw();
             next.temporary.clear();
             self.revoke_text_control();
@@ -850,6 +931,18 @@ pub(crate) mod tests {
     use super::*;
     use crate::{config::HostStore, desktop::mock::MockDesktopBackend};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn review_repeated_withdrawal_waits_for_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let state = store.load_state().unwrap();
+        let host = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+        let first = host.withdraw(&mut *host.state.lock().await, Withdrawal::Control);
+        let _second = host.withdraw(&mut *host.state.lock().await, Withdrawal::Control);
+        host.persist(first).await.unwrap();
+        assert!(!host.store.read_current().unwrap().control_enabled);
+    }
 
     #[tokio::test]
     async fn replacing_a_waiter_keeps_the_disk_queue_bounded() {

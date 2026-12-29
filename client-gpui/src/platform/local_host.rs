@@ -818,7 +818,7 @@ mod linux_tests {
         let status = restarted.status();
         assert_eq!(status.owner, HostOwner::Application(false));
         assert!(status.saved_devices.is_empty());
-        assert_eq!(status.earlier.unwrap().names(), "a");
+        assert_eq!(status.earlier.unwrap().names(), "App aaaaaaaa · a");
     }
 
     #[test]
@@ -831,7 +831,7 @@ mod linux_tests {
             control.start_by_default().unwrap();
             control.turn_off().unwrap();
             let device = control.status().saved_devices.remove(0);
-            assert_eq!(device.name, "b");
+            assert_eq!(device.name, "App bbbbbbbb · b");
             control.revoke(device.id).unwrap();
             control.close_panel();
             confirm_still_off();
@@ -874,7 +874,7 @@ mod linux_tests {
             let now = status.snapshot.unwrap();
             assert_eq!(now.fingerprint, online.fingerprint);
             assert!(now.devices.is_empty());
-            assert_eq!(status.earlier.unwrap().names(), "a");
+            assert_eq!(status.earlier.unwrap().names(), "App aaaaaaaa · a");
             restarted.close_panel();
         });
     }
@@ -885,7 +885,7 @@ mod linux_tests {
             let first = LocalHostControl::default();
             first.start_by_default().unwrap();
             let legacy = first.status().snapshot.unwrap();
-            assert_eq!(legacy.devices[0].name, "a");
+            assert_eq!(legacy.devices[0].name, "App aaaaaaaa · a");
             first.close_panel();
             let old = std::fs::read(root.join("host_state.json")).unwrap();
 
@@ -909,7 +909,7 @@ mod linux_tests {
             };
             assert_ne!(online.fingerprint, legacy.fingerprint);
             assert_eq!(online.devices.len(), 1);
-            assert_eq!(online.devices[0].name, "b");
+            assert_eq!(online.devices[0].name, "App bbbbbbbb · b");
             upgraded.close_panel();
 
             let restarted = LocalHostControl::default();
@@ -918,7 +918,7 @@ mod linux_tests {
             let now = status.snapshot.unwrap();
             assert_eq!(now.fingerprint, online.fingerprint);
             assert_eq!(now.devices, online.devices);
-            assert_eq!(status.earlier.unwrap().names(), "a");
+            assert_eq!(status.earlier.unwrap().names(), "App aaaaaaaa · a");
             assert_eq!(std::fs::read(root.join("host_state.json")).unwrap(), old);
             restarted.close_panel();
         });
@@ -941,7 +941,7 @@ mod linux_tests {
             let control = LocalHostControl::default();
             control.start_by_default().unwrap();
             let status = control.status();
-            assert_eq!(status.snapshot.unwrap().devices[0].name, "a");
+            assert_eq!(status.snapshot.unwrap().devices[0].name, "App aaaaaaaa · a");
             assert!(status.earlier.is_none());
             assert!(!root.join("Host/host_state.json").exists());
             control.close_panel();
@@ -989,7 +989,7 @@ mod linux_tests {
             if let Some(left) = left {
                 assert_eq!(
                     (left.dir.as_path(), left.names().as_str()),
-                    (root.as_path(), "a")
+                    (root.as_path(), "App aaaaaaaa · a")
                 );
                 let mut snapshot = Snapshot::default();
                 assert_eq!(left.unknown_to(&snapshot.devices), Some(left.clone()));

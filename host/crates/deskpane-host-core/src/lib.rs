@@ -337,7 +337,7 @@ impl Host {
         audio: bool,
     ) -> Result<(Id, &Code), Error> {
         self.tick(now);
-        if self.disabled || (purpose == Purpose::LongTerm && self.guest_open()) {
+        if self.disabled || (purpose == Purpose::LongTerm && (self.guest_open() || self.cleaning())) {
             return Err(Error::Refused);
         }
         let id = self.id();
@@ -356,6 +356,14 @@ impl Host {
             used: false,
         });
         Ok((id, &c.record.code))
+    }
+    /// Replace the unused code with a legacy code. A claimed grant keeps
+    /// its own result and cannot restore this code on failure.
+    pub fn replace_unused(&mut self) {
+        self.current = None;
+    }
+    pub fn pending_code(&self) -> Option<Id> {
+        self.pending.as_ref().map(|p| p.claim.record.id)
     }
     pub fn attempts(&self) -> Option<(u8, u8)> {
         self.current

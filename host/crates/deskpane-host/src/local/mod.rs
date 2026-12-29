@@ -207,6 +207,15 @@ pub fn is_pairing_info(text: &str) -> bool {
 }
 
 impl Snapshot {
+    #[cfg(any(windows, test))]
+    pub(crate) fn generation_error(&self) -> Option<&str> {
+        match self.input_error.as_deref()? {
+            id @ ("deskpane:pair_guest_active" | "deskpane:desktop_cleaning" | "deskpane:desktop_cleanup_stalled") =>
+                Some(deskpane_i18n::peer_message(id)),
+            _ => None,
+        }
+    }
+
     /// The client accepts this block in one paste. Preserve the ticket and
     /// certificate pin alongside the code so neither has to be retyped.
     pub fn pairing_info(&self) -> String {

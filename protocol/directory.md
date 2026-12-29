@@ -48,7 +48,8 @@ Errors are `{ "error": "…" }`:
 | `limited` | 429 | Too many requests. The header `Retry-After` says how many seconds to wait. Allowed pages can read it |
 | `unavailable` | 503 | Read-only mode or an internal error |
 
-- `time` is a suggestion for the next record, in milliseconds: the time of the server, or one millisecond after the last record if that is later. **Wait one second, then sign with it.** The wait matters if the last record was almost 10 minutes ahead of the server. The suggested time can then be just outside the 10 minutes, and an immediate request would get `clock`. Later records add the time that has passed since.
+- `time` is a suggestion for the next record, in milliseconds: the time of the server, or one millisecond after the last record if that is later. For an ordinary put that receives `clock` or `conflict`, **wait one second, then sign once more with the suggested time.** The wait matters if the last record was almost 10 minutes ahead of the server. The suggested time can then be just outside the 10 minutes, and an immediate request would get `clock`. Later records add the time that has passed since.
+- **Send at most one change per click.** Never automatically sign and resend a change, even after `clock` or `conflict`. Report a rejection and ask the user to click again after any required wait.
 - **If the answer to a change is lost, send a put.** It returns the current number. Repeating the change would replace the number again. A put is refused with `limited` for one minute after any accepted put or change of the key, so this put normally gets a 429 first. Wait for `Retry-After`, sign a new record and send the put again. The same applies if the answer to the first registration is lost.
 - The number is never part of an error. Records are public, so whoever repeats the record of a Host must not learn its number.
 

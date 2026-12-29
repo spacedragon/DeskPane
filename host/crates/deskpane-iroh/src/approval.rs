@@ -112,8 +112,15 @@ pub fn verified_path(c: &Connection) -> Option<VerifiedPath> {
     probe(c, true)
 }
 
+fn candidate(peer: SocketAddr) -> bool {
+    matches!(peer.ip(), IpAddr::V4(ip) if ip.is_private())
+}
+
 fn probe(c: &Connection, neighbor: bool) -> Option<VerifiedPath> {
     let (peer, local, path) = current(c)?;
+    if !candidate(peer) {
+        return None;
+    }
     let nets: Vec<_> = interfaces::networks().collect();
     let (net, index) = interfaces::source(peer, &nets, neighbor)?;
     if local.to_canonical() != IpAddr::V4(net.addr())
@@ -178,19 +185,27 @@ const GRACE: Duration = Duration::from_secs(3);
 pub async fn wait_lan(c: &Connection) -> Result<SocketAddr, &'static str> {
     let mut paths = c.paths_stream();
     let mut reason = ROUTE_PENDING;
+    let mut next_probe = tokio::time::Instant::now();
     tokio::time::timeout(RESPONSE_DRAIN + Duration::from_secs(1), async {
         loop {
+            match selection(&c.paths()) {
+                Err(ROUTE_PENDING) => {}
+                Ok(peer) if candidate(peer) => {
+                    reason = ROUTE_INVALID;
+                    if tokio::time::Instant::now() >= next_probe {
+                        if let Some(peer) = verified(c) {
+                            return Ok(peer);
+                        }
+                        next_probe = tokio::time::Instant::now() + Duration::from_millis(250);
+                    }
+                }
+                _ => return Err(ROUTE_INVALID),
+            }
             // Neighbour resolution can finish without a new QUIC path event.
             tokio::select! {
                 _ = c.closed() => return Err(ROUTE_CHANGED),
                 snapshot = paths.next() => if snapshot.is_none() { return Err(ROUTE_CHANGED); },
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-            }
-            if let Some(peer) = verified(c) {
-                return Ok(peer);
-            }
-            if c.paths().iter().any(|p| p.is_selected()) {
-                reason = ROUTE_INVALID;
             }
         }
     })
@@ -617,6 +632,7 @@ mod tests {
             "::",
         ] {
             let peer = SocketAddr::new(ip.parse().unwrap(), 42);
+            assert!(!candidate(peer));
             assert!(
                 interfaces::source(peer, &[("192.168.10.4/24".parse().unwrap(), 7)], false)
                     .is_none()
