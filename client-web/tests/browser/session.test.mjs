@@ -842,13 +842,37 @@ describe(BROWSER, { concurrency: 4 }, () => {
       const { page, host } = await setup(t, { lan });
       await page.evaluate(async () => {
         const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
+        // Record fixed milestones only. Never log a key, SDP, URL or Host text.
+        const started = performance.now();
+        window.startup = [];
+        const mark = (name) => window.startup.push([Math.round(performance.now() - started), name]);
+        const picture = document.getElementById('picture');
+        const shown = new MutationObserver(() => {
+          if (!picture.classList.contains('live')) return;
+          shown.disconnect();
+          mark('first picture');
+        });
+        shown.observe(picture, { attributeFilter: ['class'] });
         const { open } = RelayTransport.prototype;
         RelayTransport.prototype.open = async function (...args) {
-          const link = await open.apply(this, args);
-          const { listen } = link;
+          mark('open');
+          const link = await open.apply(this, args).catch((error) => {
+            const known = ['host_unreachable', 'relay_unreachable', 'connection_lost', 'session_busy', 'key_spent'];
+            mark(known.includes(error.code) ? error.code : 'open failed');
+            throw error;
+          });
+          mark('welcome');
+          const { listen, send } = link;
+          link.send = (type, payload) => {
+            if (['rtc_offer', 'rtc_stop', 'start_stream', 'request_idr'].includes(type)) mark(type);
+            if (type === 'rtc_offer') window.dc?.addEventListener('open', () => mark('channel open'), { once: true });
+            return send(type, payload);
+          };
           link.listen = (on) => listen({
             ...on,
             message(msg) {
+              if (msg.type === 'rtc_answer') mark('answer');
+              if (msg.type === 'video_health' && !window.health) mark('first health');
               on.message(msg);
               if (msg.type === 'video_health') {
                 const { epoch, input_epoch, latest } = msg.payload;
@@ -859,8 +883,27 @@ describe(BROWSER, { concurrency: 4 }, () => {
           return link;
         };
       });
-      await connect(page, await host('key'));
-      await until('control', () => page.locator('#stage.controlling').count());
+      await enter(page, await host('key'));
+      try {
+        // A rejected connection cannot produce a frame. Stop on the viewer's
+        // terminal actions instead of reporting a misleading picture timeout.
+        const picture = page.locator('#picture.live:visible');
+        const stopped = page.locator('#cover-actions .primary:visible, #key-status:not(:empty):visible');
+        await picture.or(stopped).first().waitFor();
+        assert.ok(await picture.isVisible(), 'connection stopped before first picture');
+        await until('control', () => page.locator('#stage.controlling').count());
+      } finally {
+        const startup = await page.evaluate(async () => {
+          const reports = await window.peer?.getStats().catch(() => null);
+          const video = reports && [...reports.values()].find((r) => r.type === 'inbound-rtp' && r.kind === 'video');
+          return {
+            events: window.startup, hidden: document.hidden, channel: window.dc?.readyState,
+            received: video?.framesReceived, decoded: video?.framesDecoded,
+            shown: document.getElementById('picture').classList.contains('live'),
+          };
+        }).catch(() => 'page unavailable');
+        t.diagnostic(`Media startup (ms) ${JSON.stringify(startup)}`);
+      }
       const current = () => page.evaluate(() => window.health);
       const before = await current();
       await holdW(page, host);
