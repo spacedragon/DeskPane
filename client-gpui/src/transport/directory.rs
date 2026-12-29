@@ -745,11 +745,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_paired_host_is_asked_for_once_in_five_minutes_whatever_the_answer() {
         let (id, other) = (SecretKey::generate().public(), SecretKey::generate().public());
-        // Nobody listens yet, so the directory was not asked.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Nobody listens there, so the directory was not asked. The socket keeps
+        // the port, or a server of another test could get it.
+        let silent = tokio::net::TcpSocket::new_v4().unwrap();
+        silent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = silent.local_addr().unwrap().port();
         let nowhere = Arc::new(Directory::new(&format!("http://127.0.0.1:{port}")));
         assert!(nowhere.paired(id).await.is_none());
         assert!(nowhere.state.lock().asked.is_empty());
+        drop(silent);
 
         let back = |directory: &Directory, id, time| {
             let mut state = directory.state.lock();
