@@ -470,6 +470,7 @@ mod tests {
         let mut state = HostState::default();
         for id in ["iroh:a", "iroh:b"] {
             state.paired_clients.push(PairedClient {
+                kind: Default::default(),
                 client_id: id.into(),
                 client_name: "fixture".into(),
                 auth_token: "test".into(),
@@ -768,6 +769,7 @@ mod tests {
         let mut state = rt.store.load_state().unwrap();
         for id in ["iroh:a", "iroh:b"] {
             state.paired_clients.push(PairedClient {
+                kind: Default::default(),
                 client_id: id.into(),
                 client_name: "fixture".into(),
                 auth_token: "newer".into(),
@@ -827,6 +829,7 @@ mod tests {
         // Another process pairs one again and gets its consent, while this one
         // still knows it as revoked. Neither cleanup may touch that.
         state.paired_clients.push(PairedClient {
+            kind: Default::default(),
             auth_token: "newer".into(),
             ..devices[0].clone()
         });

@@ -31,6 +31,7 @@ impl Visit {
         let mut state = store.load_state().unwrap();
         state.control_enabled = enabled;
         state.paired_clients.push(PairedClient {
+            kind: Default::default(),
             client_id: "client".into(), client_name: "client".into(), auth_token: "fixture".into(),
             clipboard_enabled: true, file_transfer_enabled: false, gamepad_enabled: false,
             gamepad_revision: 0, terminal_enabled: false, paired_at_unix: 1,

@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::TlsIdentity;
-use crate::session::{handle_connection, HostRuntime};
+use crate::session::{handle_from, HostRuntime};
 
 #[allow(deprecated)]
 fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -92,7 +92,7 @@ pub async fn start_tls_server(
                                 match acceptor.accept(tcp_stream).await {
                                     Ok(tls_stream) => {
                                         tracing::debug!(%peer_addr, "TLS handshake succeeded");
-                                        handle_connection(tls_stream, runtime).await;
+                                        handle_from(tls_stream, runtime, None, None, Some(peer_addr.ip().to_canonical())).await;
                                     }
                                     Err(e) => {
                                         tracing::warn!(%peer_addr, "TLS handshake failed: {e}");

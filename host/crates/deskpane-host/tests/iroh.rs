@@ -398,6 +398,7 @@ async fn service_gate_cancels_active_iroh_session_and_rejects_while_paused() {
     state
         .paired_clients
         .push(deskpane_host::config::PairedClient {
+            kind: Default::default(),
             client_id: device_id(mac.id()),
             client_name: "ServiceTestMac".into(),
             auth_token: "service-iroh-token".into(),
@@ -652,6 +653,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     state
         .paired_clients
         .push(deskpane_host::config::PairedClient {
+            kind: Default::default(),
             client_id: device_id(mac.id()),
             client_name: "VideoTestMac".into(),
             auth_token: "video-token".into(),

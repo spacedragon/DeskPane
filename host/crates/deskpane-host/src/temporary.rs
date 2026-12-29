@@ -125,6 +125,7 @@ impl HostRuntime {
         let answer = response(&token);
         let mut next = state.clone();
         next.temporary = vec![PairedClient {
+            kind: Default::default(),
             client_id: client_id.into(),
             client_name: client_name.into(),
             auth_token: token.clone(),

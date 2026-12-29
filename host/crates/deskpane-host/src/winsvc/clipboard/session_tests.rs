@@ -366,6 +366,7 @@ fn service_child() {
     let store = HostStore::new(dir.path().join("host")).unwrap();
     let mut state = store.load_state().unwrap();
     state.paired_clients = vec![PairedClient {
+        kind: Default::default(),
         client_id: "mac".into(),
         client_name: "mac".into(),
         auth_token: "token".into(),

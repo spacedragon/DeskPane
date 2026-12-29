@@ -131,7 +131,9 @@ impl Credential {
     }
 
     pub(crate) fn grant_clipboard(&self, state: &mut HostState, _revision: u64) -> Option<()> {
-        self.find(state)?.clipboard_enabled = true;
+        let client = self.find(state)?;
+        if client.kind == deskpane_protocol::code::Kind::Browser { return None; }
+        client.clipboard_enabled = true;
         // Preserve a withdrawal that took effect before a failed save.
         #[cfg(target_os = "linux")]
         if _revision > state.device_clipboard_revision(&self.client_id) {
@@ -457,11 +459,38 @@ impl HostRuntime {
         nearby: Option<Nearby>,
         generation: Arc<Grant>,
     ) -> Result<PairOutcome, String> {
+        self.pair_inner(client, nearby, generation, &mut None).await
+    }
+
+    pub(crate) async fn pair_inner(
+        self: &Arc<Self>,
+        client: PairedClient,
+        nearby: Option<Nearby>,
+        generation: Arc<Grant>,
+        pending: &mut Option<(deskpane_host_core::SaveGuard, deskpane_host_core::Token)>,
+    ) -> Result<PairOutcome, String> {
         let Withdrawal::Pairing(candidate) = &generation.permission else { unreachable!() };
         let turn = self.saves.turn.clone().lock_owned().await;
         if !self.state.lock().await.control_enabled {
             return Ok(PairOutcome::Failed);
         }
+        let key = crate::short_id::key(&client.client_id);
+        // The disk turn serializes all pairings. Exclude guest admission for
+        // this key until publication or durable rollback, including on error.
+        struct Writing<'a>(&'a HostRuntime);
+        impl Drop for Writing<'_> {
+            fn drop(&mut self) {
+                self.0.pairing_codes.lock().unwrap().writing = None;
+            }
+        }
+        {
+            let mut codes = self.pairing_codes.lock().unwrap();
+            if codes.host.check_pairing(key).is_err() {
+                return Ok(PairOutcome::Failed);
+            }
+            codes.writing = Some(key);
+        }
+        let _writing = Writing(self);
         let host = self.clone();
         let check = generation.clone();
         let route = nearby.as_ref().map(|lan| lan.check.clone());
@@ -519,6 +548,30 @@ impl HostRuntime {
         if let Err(failure) = saved {
             self.publish(latest, None).await;
             return Ok(failure);
+        }
+        let accepted = {
+            use deskpane_host_core::Outcome;
+            let mut codes = self.pairing_codes.lock().unwrap();
+            if let Some((guard, token)) = pending.take() {
+                match codes.host.saved(crate::directory::now(), guard, Some(token)) {
+                    Ok(Outcome::Granted { .. }) => true,
+                    Ok(Outcome::Withdraw { stop, .. }) => {
+                        codes.stop(stop);
+                        false
+                    }
+                    _ => false,
+                }
+            } else {
+                codes.change(key, true)
+            }
+        };
+        if !accepted {
+            let withdrawal = {
+                let mut state = self.state.lock().await;
+                self.withdraw(&mut state, generation.permission.clone())
+            };
+            self.persist_in_turn(withdrawal, turn, lock).await?;
+            return Ok(PairOutcome::Failed);
         }
         if let Some(lan) = nearby {
             // The session borrows the stream. Its cancellation drops the
@@ -608,6 +661,38 @@ impl HostRuntime {
         next.temporary.retain(|guest| !next.paired_clients.iter().any(|c|
             c.client_id == guest.client_id && c.auth_token != guest.auth_token
         ));
+        {
+            use crate::short_id::key;
+            let mut codes = self.pairing_codes.lock().unwrap();
+            if current.control_enabled != next.control_enabled {
+                let stop = if self.service_gate.is_none() && !next.control_enabled {
+                    codes.host.pause_input()
+                } else {
+                    codes.host.set_access(next.control_enabled)
+                };
+                codes.stop(stop);
+                if !next.control_enabled { codes.guests.clear(); }
+            }
+            for old in &current.paired_clients {
+                if !next.paired_clients.iter().any(|c| c.client_id == old.client_id) {
+                    codes.change(key(&old.client_id), false);
+                }
+            }
+            for old in &current.temporary {
+                let k = key(&old.client_id);
+                if !next.temporary.iter().any(|c| c.auth_token == old.auth_token) && codes.guests.remove(&k) {
+                    let stop = codes.host.end_guest(k);
+                    codes.stop(stop);
+                }
+            }
+            for c in &next.paired_clients {
+                let k = key(&c.client_id);
+                if codes.writing != Some(k) && (!codes.host.is_paired(k)
+                    || !current.paired_clients.iter().any(|old| old.client_id == c.client_id && old.auth_token == c.auth_token)) {
+                    codes.change(k, true);
+                }
+            }
+        }
         if current.control_enabled && !next.control_enabled {
             self.pairing_codes.lock().unwrap().active = None;
             self.temporary.lock().unwrap().withdraw();
@@ -1166,6 +1251,7 @@ pub(crate) mod tests {
         let mut state = store.load_state().unwrap();
         for id in ["one", "two"] {
             state.paired_clients.push(PairedClient {
+                kind: Default::default(),
                 client_id: id.into(),
                 client_name: id.into(),
                 auth_token: "token".into(),

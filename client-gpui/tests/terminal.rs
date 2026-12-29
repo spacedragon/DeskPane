@@ -53,6 +53,7 @@ impl Fixture {
             .fingerprint_sha256;
         state.paired_clients = [("mac", true), ("denied", false)]
             .map(|(id, terminal_enabled)| PairedClient {
+                kind: Default::default(),
                 client_id: id.into(),
                 client_name: id.into(),
                 auth_token: format!("{id}-token"),

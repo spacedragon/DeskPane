@@ -40,6 +40,7 @@ async fn exercise() {
     let store = HostStore::new(dir.path()).unwrap();
     let mut state = store.load_state().unwrap();
     state.paired_clients.push(PairedClient {
+        kind: Default::default(),
         client_id: deskpane_iroh::device_id(deskpane_iroh::load_secret(&key).unwrap().public()),
         client_name: "fixture".into(),
         auth_token: "fixture".into(),

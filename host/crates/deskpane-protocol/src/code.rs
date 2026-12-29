@@ -45,8 +45,10 @@ pub struct Device {
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[derive(Debug, Default)]
 pub enum Kind {
     Browser,
+    #[default]
     App,
 }
 

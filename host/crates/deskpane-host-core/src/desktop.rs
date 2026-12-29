@@ -43,6 +43,9 @@ pub enum Open {
 }
 
 impl Host {
+    pub fn is_paired(&self, key: Key) -> bool {
+        self.paired.contains(&key)
+    }
     pub fn guest(&self, key: Key) -> Option<&Guest> {
         self.guests.get(&key)
     }
@@ -157,21 +160,31 @@ impl Host {
         };
         Open::Live(id)
     }
+    /// The standalone console can pause input while retaining paired viewing.
+    /// No takeover or guest access is available through this path.
+    pub fn open_viewer(&mut self, key: Key) -> Open {
+        if !self.paired.contains(&key) {
+            return Open::Denied;
+        }
+        if !matches!(self.desktop, Desktop::Free) {
+            return Open::Busy;
+        }
+        let id = self.id();
+        self.desktop = Desktop::Live {
+            id,
+            key,
+            guest: false,
+        };
+        Open::Live(id)
+    }
+
     /// The transport has already authenticated this paired token.
     pub fn open_paired(&mut self, now: Time, key: Key, automatic: bool, take_over: bool) -> Open {
         if self.disabled || !self.paired.contains(&key) {
             return Open::Denied;
         }
         match self.desktop {
-            Desktop::Free => {
-                let id = self.id();
-                self.desktop = Desktop::Live {
-                    id,
-                    key,
-                    guest: false,
-                };
-                Open::Live(id)
-            }
+            Desktop::Free => self.open_viewer(key),
             Desktop::Live {
                 id: old,
                 key: guest,

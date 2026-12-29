@@ -33,7 +33,10 @@ pub enum Reply {
 }
 impl Reply {
     pub fn parse(status: u16, body: &[u8], retry_seconds: Option<u64>) -> Self {
-        let delay = retry_seconds.unwrap_or_default().saturating_mul(1000);
+        let delay = retry_seconds
+            .unwrap_or_default()
+            .saturating_mul(1000)
+            .min(DAY);
         let v: Value = serde_json::from_slice(body).unwrap_or_default();
         match (status, v["error"].as_str(), v["time"].as_u64()) {
             (200, None, _) => v["number"]
@@ -90,6 +93,7 @@ mod recovery {
 /// A single HTTP attempt. Disable transparent retries, especially for change.
 pub struct Report {
     pub body: Vec<u8>,
+    pub change: bool,
     id: u64,
 }
 struct Flight {
@@ -113,7 +117,7 @@ pub struct Reporter {
     serial: u64,
     corrected: bool,
     change: bool,
-    blocked: bool,
+    blocked_until: u64,
     next: u64,
     backoff: u64,
     suggestion: Option<(u64, u64)>,
@@ -138,6 +142,14 @@ impl Reporter {
     pub fn number(&self) -> Option<Number> {
         Number::canonical(self.saved.number.as_deref()?).ok()
     }
+    /// Only an unresolved rotation invalidates the last acknowledged number.
+    pub fn usable_number(&self) -> Option<Number> {
+        self.saved
+            .recover
+            .is_none()
+            .then(|| self.number())
+            .flatten()
+    }
     pub fn stale(&self) -> bool {
         self.relay
             .as_ref()
@@ -150,7 +162,7 @@ impl Reporter {
         let relay = relay.filter(|r| valid(r));
         if relay != self.relay.as_ref().map(|(r, _)| r.as_str()) {
             self.relay = relay.map(|s| (s.to_owned(), now.mono_ms));
-            self.blocked = false;
+            self.blocked_until = 0;
         }
         self.saved.force |= reenabled && self.number().is_some();
         if relay.is_none() && std::mem::take(&mut self.change) {
@@ -190,7 +202,6 @@ impl Reporter {
             || self.change
             || self.saved.recover.is_some()
             || self.saved.changes >= 3
-            || self.blocked
         {
             return false;
         }
@@ -215,7 +226,7 @@ impl Reporter {
         {
             self.finish(now, f.id, Reply::Unavailable(0));
         }
-        if self.flight.is_some() || self.blocked || self.waiting(now) {
+        if self.flight.is_some() || self.waiting(now) {
             return None;
         }
         let (relay, since) = self.relay.as_ref()?;
@@ -236,15 +247,18 @@ impl Reporter {
                 .last_move
                 .is_none_or(|t| now.unix_ms.saturating_sub(t) >= MINUTE);
         let confirmation_due = !self.saved.confirmed && self.saved.recover.is_none();
-        let ordinary =
-            !known || self.saved.force || due || (stable && (move_due || confirmation_due));
+        let put_allowed = now.mono_ms >= self.blocked_until;
+        let ordinary = put_allowed
+            && (!known || self.saved.force || due || (stable && (move_due || confirmation_due)));
         let change = std::mem::take(&mut self.change);
-        let recovery_due = self
+        // Only the first due recovery can bypass a previous bad_request.
+        // After that, a rejected recovery PUT must respect its own hold.
+        let recovery = self
             .saved
             .recover
-            .as_ref()
-            .is_some_and(|wait| now.mono_ms >= wait.end);
-        if !change && !ordinary && !recovery_due {
+            .as_mut()
+            .filter(|wait| now.mono_ms >= wait.end && (put_allowed || !wait.is_empty()));
+        if !change && !ordinary && recovery.is_none() {
             return None;
         }
         self.saved.confirmed = false;
@@ -262,12 +276,13 @@ impl Reporter {
         if change {
             self.saved.recover = Some(0..0);
         } else {
-            // Only a recovery PUT inherits the edge delay. An ordinary PUT
-            // can recover the number earlier using its own retry schedule.
-            if recovery_due && !ordinary && self.backoff == 0 {
-                if let Some(wait) = &self.saved.recover {
+            if let Some(wait) = recovery {
+                // Seed once, independently of any earlier relay move.
+                if !ordinary && !wait.is_empty() {
                     self.backoff = (wait.end - wait.start).min(10 * MINUTE);
                 }
+                *wait = 0..0;
+                self.blocked_until = 0;
             }
             if let Some(n) = self.number() {
                 body["number"] = Value::from(n.digits());
@@ -281,6 +296,7 @@ impl Reporter {
             started: now.mono_ms,
         });
         Some(Report {
+            change,
             body: serde_json::to_vec(&body).unwrap(),
             id: self.serial,
         })
@@ -345,7 +361,7 @@ impl Reporter {
         match reply {
             Reply::Accepted(n) => return self.confirm(now, relay, n, change),
             Reply::Unavailable(delay) if change => {
-                let wait = if delay == 0 { 10_000 } else { delay };
+                let wait = if delay == 0 { 10_000 } else { delay.min(DAY) };
                 self.saved.recover = Some(now.mono_ms..now.mono_ms.saturating_add(wait));
             }
             Reply::Clock(t) | Reply::Conflict(t) => {
@@ -366,13 +382,24 @@ impl Reporter {
                 if change {
                     return Update::ChangeFailed;
                 }
-                self.blocked = self
+                if self
                     .relay
                     .as_ref()
-                    .is_some_and(|(current, _)| *current == relay);
+                    .is_some_and(|(current, _)| *current == relay)
+                {
+                    // Do not repeat a malformed report. Allow a fresh one
+                    // at the next weekly renewal even on a stable relay.
+                    let remaining = self.saved.due.saturating_sub(now.unix_ms);
+                    let wait = if (1..=8 * DAY).contains(&remaining) {
+                        remaining
+                    } else {
+                        7 * DAY + rand::thread_rng().gen_range(0..DAY)
+                    };
+                    self.blocked_until = now.mono_ms.saturating_add(wait);
+                }
             }
             Reply::Limited(delay) => {
-                let wait = if delay == 0 { MINUTE } else { delay };
+                let wait = if delay == 0 { MINUTE } else { delay.min(DAY) };
                 if change {
                     return Update::ChangeLimited { retry_ms: wait };
                 }
@@ -380,7 +407,7 @@ impl Reporter {
                 self.next = now.mono_ms.saturating_add(wait);
                 self.saved.force = true;
             }
-            Reply::Unavailable(delay) => self.unavailable(now, delay),
+            Reply::Unavailable(delay) => self.unavailable(now, delay.min(DAY)),
         }
         Update::None
     }
@@ -1156,6 +1183,104 @@ mod tests {
             }
             assert!(!r.stale());
             assert_eq!((r.number().unwrap(), current), server);
+        }
+    }
+    #[test]
+    fn review_renewal_keeps_last_number() {
+        let mut r = ready();
+        let due = r.saved.due;
+        r.poll(t(due), &key(), false, false).unwrap();
+        assert_eq!(r.usable_number(), Some(number()));
+        r.respond(t(due), Reply::Unavailable(0));
+        assert!(r.stale());
+        assert_eq!(r.usable_number(), Some(number()));
+        let now = t(due + 10_000);
+        r.poll(now, &key(), false, false).unwrap();
+        r.respond(now, Reply::Accepted(number()));
+        assert!(r.change(now));
+        r.poll(now, &key(), false, false).unwrap();
+        r.respond(now, Reply::Unavailable(0));
+        assert_eq!(r.usable_number(), None);
+        assert_eq!(
+            Reporter::restore(&r.snapshot()).unwrap().usable_number(),
+            None
+        );
+    }
+
+    #[test]
+    fn bad_put_allows_click_and_recovery() {
+        let mut r = ready();
+        r.observe(t(1), Some(RELAY), true);
+        r.poll(t(1), &key(), false, false).unwrap();
+        r.respond(t(1), Reply::BadRequest);
+        assert!(r.poll(t(2), &key(), true, true).is_none());
+        check_recovery_schedule(r, 2);
+    }
+
+    #[test]
+    fn bad_recovery_put_is_not_repeated() {
+        let mut r = ready();
+        assert!(r.change(t(0)));
+        r.poll(t(0), &key(), false, false).unwrap();
+        r.respond(t(0), Reply::Unavailable(0));
+        assert!(!r.poll(t(10_000), &key(), false, false).unwrap().change);
+        r.respond(t(10_000), Reply::BadRequest);
+        assert!(r.poll(t(10_001), &key(), true, true).is_none());
+        assert!(r.usable_number().is_none());
+    }
+
+    #[test]
+    fn recovery_ignores_backoff_from_a_failed_move() {
+        for delay in [10_000, 300_000] {
+            let mut r = ready();
+            r.observe(t(0), Some(OTHER), false);
+            r.poll(t(30_000), &key(), false, false).unwrap();
+            r.respond(t(30_000), Reply::Unavailable(delay));
+            r.observe(t(30_001), Some(RELAY), false);
+            check_recovery_schedule(r, 30_000 + delay);
+        }
+    }
+
+    fn check_recovery_schedule(mut r: Reporter, start: u64) {
+        let at = |ms| t(start + ms);
+        assert!(r.change(at(0)));
+        assert!(r.poll(at(0), &key(), false, false).unwrap().change);
+        for (sent, due) in [(0, 120_000), (120_000, 360_000)] {
+            r.respond(at(sent), Reply::parse(429, b"error code: 1015", Some(120)));
+            assert!(!r.change(at(sent + 1)));
+            for early in [sent + 1, sent + (due - sent) / 2, due - 1] {
+                assert!(r.poll(at(early), &key(), false, false).is_none());
+            }
+            assert!(!r.poll(at(due), &key(), false, false).unwrap().change);
+            assert!(r.poll(at(due), &key(), false, false).is_none());
+        }
+        r.respond(at(360_000), Reply::Accepted(number()));
+        assert!(r.poll(at(360_001), &key(), false, false).is_none());
+    }
+
+    #[test]
+    fn review_bad_request_expires_at_renewal() {
+        let mut r = ready();
+        let due = r.saved.due;
+        r.observe(t(1), Some(RELAY), true);
+        r.poll(t(1), &key(), false, false).unwrap();
+        r.respond(t(1), Reply::BadRequest);
+        assert!(r.poll(t(due - 1), &key(), true, true).is_none());
+        r.poll(t(due), &key(), false, false).unwrap();
+        r.respond(t(due), Reply::BadRequest);
+        assert!(r.poll(t(due + DAY), &key(), true, true).is_none());
+        assert!(r.poll(t(due + 8 * DAY), &key(), false, false).is_some());
+    }
+
+    #[test]
+    fn review_retry_after_is_bounded() {
+        for reply in [Reply::Limited(u64::MAX), Reply::Unavailable(u64::MAX)] {
+            let mut r = ready();
+            r.observe(t(0), Some(RELAY), true);
+            r.poll(t(0), &key(), false, false).unwrap();
+            r.respond(t(0), reply);
+            assert!(r.poll(t(DAY - 1), &key(), true, true).is_none());
+            assert!(r.poll(t(DAY), &key(), true, true).is_some());
         }
     }
 }

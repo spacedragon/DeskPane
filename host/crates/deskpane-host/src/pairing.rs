@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
@@ -17,10 +18,45 @@ pub struct PairingInfo {
 
 pub const CODE_TTL: Duration = Duration::from_secs(300);
 
+/// The OS can assign different UDP ports to the two address families.
+#[derive(Clone, Copy)]
+pub(crate) struct CodeEndpoint {
+    pub id: deskpane_iroh::EndpointId,
+    ipv4: Option<u16>,
+    ipv6: Option<u16>,
+}
+
+impl CodeEndpoint {
+    pub fn from_sockets(id: deskpane_iroh::EndpointId, sockets: &[SocketAddr]) -> Option<Self> {
+        let ipv4 = sockets.iter().find(|a| a.is_ipv4()).map(SocketAddr::port);
+        let ipv6 = sockets.iter().find(|a| a.is_ipv6()).map(SocketAddr::port);
+        (ipv4.is_some() || ipv6.is_some()).then_some(Self { id, ipv4, ipv6 })
+    }
+
+    pub fn location(self, peer: IpAddr) -> Option<(deskpane_iroh::EndpointId, u16)> {
+        let port = match peer {
+            IpAddr::V4(_) => self.ipv4,
+            IpAddr::V6(_) => self.ipv6,
+        }?;
+        Some((self.id, port))
+    }
+}
+
 /// Shared by TLS and iroh. Only a local action opens a window. Neither
 /// regeneration nor changing peer identities resets the failure budget.
 #[derive(Default)]
 pub(crate) struct PairingCodes {
+    pub host: deskpane_host_core::Host,
+    pub locates: std::collections::HashMap<std::net::IpAddr, VecDeque<Instant>>,
+    pub endpoint: Option<CodeEndpoint>,
+    pub writing: Option<[u8;32]>,
+    pub reservation: Option<deskpane_host_core::Id>,
+    pub live: Option<(deskpane_host_core::Id, tokio::sync::watch::Sender<()>, String)>,
+    pub guests: std::collections::HashSet<[u8;32]>,
+    pub number: Option<deskpane_code::Number>,
+    pub number_stale: bool,
+    pub created: bool,
+    pub current: Option<deskpane_host_core::Id>,
     pub active: Option<ActivePairingWindow>,
     last: Option<String>,
     failures: VecDeque<Instant>,
@@ -41,6 +77,7 @@ impl PairingCodes {
     }
 
     pub fn open(&mut self, code: Option<String>, ttl: Duration) -> Option<String> {
+        if self.host.guest_open() { return None; }
         self.prune_failures(Instant::now());
         if self.failures.len() >= 10 {
             return None;
@@ -54,6 +91,11 @@ impl PairingCodes {
                 }
             },
         };
+        // Cancellation now targets the new window, even if the previous
+        // code has already established a reconnectable visit.
+        if let Some(id) = self.current.take() {
+            if self.host.attempts().is_some() { self.host.revoke(id); }
+        }
         self.last = Some(window.code.clone());
         self.active = Some(window);
         self.last.clone()

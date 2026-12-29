@@ -140,8 +140,43 @@ fn default_command() -> Commands {
     Cli::parse_from(["deskpane-host", "serve"]).command.unwrap()
 }
 
-fn revoke_id(line: &str) -> Option<String> {
-    let id = line.trim().strip_prefix("revoke")?.trim_start();
+#[derive(Debug, PartialEq, Eq)]
+enum CodeCommand {
+    Create(deskpane_code::Purpose, bool),
+    Cancel,
+}
+
+pub(crate) async fn next_command<R: tokio::io::AsyncBufRead + Unpin>(
+    lines: &mut tokio::io::Lines<R>,
+    open: bool,
+    pending: &mut Option<crate::directory::ChangeReply>,
+) -> std::io::Result<Option<String>> {
+    loop {
+        tokio::select! {
+            answer = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
+                *pending = None;
+                println!("{answer}");
+            }
+            line = lines.next_line(), if open => return line,
+            else => return std::future::pending().await,
+        }
+    }
+}
+
+fn code_command(parts: &[&str]) -> Option<CodeCommand> {
+    use deskpane_code::Purpose;
+    match parts {
+        ["code"] | ["code", "temporary"] => Some(CodeCommand::Create(Purpose::Temporary, false)),
+        ["code", "temporary", "audio"] => Some(CodeCommand::Create(Purpose::Temporary, true)),
+        ["code", "--long-term" | "long-term"] => Some(CodeCommand::Create(Purpose::LongTerm, false)),
+        ["code-cancel" | "code-revoke"] => Some(CodeCommand::Cancel),
+        _ => None,
+    }
+}
+
+pub(crate) fn revoke_id(line: &str) -> Option<String> {
+    let line = line.trim();
+    let id = line.strip_prefix("revoke").or_else(|| line.strip_prefix("guest-end"))?.trim_start();
     if id.starts_with('"') {
         // Accept the exact JSON string from "devices", including escaped whitespace.
         serde_json::from_str(id).ok()
@@ -219,7 +254,10 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
             let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
             let store = HostStore::new(state_dir)?;
             let state = store.load_state()?;
-            println!("{}", serde_json::to_string_pretty(&state.paired_clients)?);
+            let devices: Vec<_> = state.paired_clients.iter().map(|c|serde_json::json!({
+                "client_id":c.client_id,"client_name":c.client_name,"kind":c.kind
+            })).collect();
+            println!("{}", serde_json::to_string_pretty(&devices)?);
         }
         Commands::Revoke { client_id } => {
             let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
@@ -497,11 +535,12 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                 if on_demand {
                     println!("Desktop on demand: stop-share | forget-share");
                 }
-                println!("Commands: status | ticket | pair | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                println!("Commands: status | ticket | pair | code [--long-term] | code temporary audio | code-cancel | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
             }
 
             let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
             let mut stdin_open = true;
+            let mut change_reply = None;
             #[cfg(unix)]
             let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let shutdown = async {
@@ -526,11 +565,24 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                             eprintln!("{}", deskpane_i18n::paired_with(name));
                         }
                     }
-                    line_res = stdin_lines.next_line(), if stdin_open => {
+                    line_res = next_command(&mut stdin_lines, stdin_open, &mut change_reply) => {
                         match line_res {
                             Ok(Some(line)) => {
                                 let parts: Vec<&str> = line.split_whitespace().collect();
                                 if parts.is_empty() {
+                                    continue;
+                                }
+                                if let Some(command) = code_command(&parts) {
+                                    match command {
+                                        CodeCommand::Create(purpose, audio) => match runtime.create_code(purpose, audio).await {
+                                            Some(code) => println!("Code {} (10 minutes)", code.as_str()),
+                                            None => println!("Cannot create that code now."),
+                                        },
+                                        CodeCommand::Cancel => match runtime.revoke_code().await {
+                                            deskpane_host_core::Revocation::Done => println!("Code revoked. Use revoke to remove an already paired device."),
+                                            _ => println!("Withdrawal pending. Check devices after the save."),
+                                        },
+                                    }
                                     continue;
                                 }
                                 match parts[0] {
@@ -544,6 +596,28 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             Ok(()) => println!("Desktop disabled until Host restart."),
                                             Err(e) => println!("Error: {e}"),
                                         }
+                                    }
+                                    "guest-end" => {
+                                        if let Some(id) = revoke_id(&line) {
+                                            runtime.end_session(Some(&id)).await;
+                                        } else {
+                                            println!("Use the client_id JSON string from guests.");
+                                        }
+                                    }
+                                    "number" => {
+                                        let (number, stale) = {
+                                            let codes = runtime.pairing_codes.lock().unwrap();
+                                            (codes.number, codes.number_stale)
+                                        };
+                                        println!("{}", number.as_ref().map_or("Number unavailable.", |n| n.digits()));
+                                        if stale && number.is_some() { println!("The number may be temporarily unreachable."); }
+                                    }
+                                    "change-number" => {
+                                        if change_reply.is_some() {
+                                            println!("A number change is already pending.");
+                                        } else if let Some(server) = &iroh {
+                                            change_reply = Some(server.change_number());
+                                        } else { println!("Directory unavailable."); }
                                     }
                                     "ticket" => {
                                         println!("{}", serde_json::to_string(&iroh.as_ref().map(IrohServer::status))?);
@@ -619,9 +693,13 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             Err(e) => println!("Failed to save control policy: {e}"),
                                         }
                                     }
-                                    "devices" => {
+                                    "devices" | "guests" => {
                                         let st = runtime.state.lock().await;
-                                        println!("{}", serde_json::to_string_pretty(&st.paired_clients)?);
+                                        let list = if parts[0]=="devices" {&st.paired_clients} else {&st.temporary};
+                                        let public: Vec<_> = list.iter().map(|c|serde_json::json!({
+                                            "client_id":c.client_id,"client_name":c.client_name,"kind":c.kind
+                                        })).collect();
+                                        println!("{}", serde_json::to_string_pretty(&public)?);
                                     }
                                     "revoke" if parts.len() >= 2 => {
                                         let Some(id) = revoke_id(&line) else {
@@ -643,7 +721,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         println!("{}", retired_grant(access, parts[2]).unwrap_or_else(|e| format!("Error: {e}")));
                                     }
                                     _ => {
-                                        println!("Unknown command. Use: status | ticket | pair | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                                        println!("Unknown command. Use: status | ticket | pair | code [--long-term] | code temporary audio | code-cancel | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
                                     }
                                 }
                             }
@@ -706,6 +784,18 @@ pub fn run_linux_host_if_requested() {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn documented_stdin_code_commands_and_aliases() {
+        use deskpane_code::Purpose::*;
+        use CodeCommand::*;
+        let mut input = BufReader::new(&b"code\ncode --long-term\ncode-cancel\ncode temporary audio\ncode long-term\ncode-revoke\ncode wrong\n"[..]).lines();
+        for expected in [Some(Create(Temporary, false)), Some(Create(LongTerm, false)), Some(Cancel),
+            Some(Create(Temporary, true)), Some(Create(LongTerm, false)), Some(Cancel), None] {
+            let line = input.next_line().await.unwrap().unwrap();
+            assert_eq!(code_command(&line.split_whitespace().collect::<Vec<_>>()), expected);
+        }
+    }
+
     #[test]
     fn pairing_requires_an_explicit_action_even_without_a_subcommand() {
         for args in [vec!["deskpane-host"], vec!["deskpane-host", "serve"]] {
@@ -732,6 +822,8 @@ mod tests {
         assert_eq!(revoke_id("revoke abc def").as_deref(), Some("abc def"));
         for id in ["abc", "abc def", " abc ", "a\nb", "", "\"quoted\""] {
             let line = format!("revoke {}", serde_json::to_string(id).unwrap());
+            assert_eq!(revoke_id(&line).as_deref(), Some(id));
+            let line = format!("guest-end {}", serde_json::to_string(id).unwrap());
             assert_eq!(revoke_id(&line).as_deref(), Some(id));
         }
     }

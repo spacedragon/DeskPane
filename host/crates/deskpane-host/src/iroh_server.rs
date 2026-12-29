@@ -25,6 +25,7 @@ use crate::session::{handle_peer, HostRuntime};
 #[serde(default)]
 pub struct IrohConfig {
     pub enabled: bool,
+    pub directory_url: String,
     /// Absent uses the public relay pool, "off" is LAN only.
     pub relay_url: Option<String>,
     /// Optional fixed QUIC UDP bind port.
@@ -54,6 +55,7 @@ impl Default for IrohConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            directory_url: if cfg!(test) { "off" } else { "https://id.deskpane.app" }.into(),
             relay_url: None,
             bind_port: None,
         }
@@ -98,6 +100,7 @@ async fn bind_endpoint(
     approvals: bool,
 ) -> std::io::Result<Endpoint> {
     let mut alpns = vec![ALPN_V2.to_vec(), ALPN.to_vec()];
+    alpns.push(crate::short_id::ALPN.to_vec());
     if approvals {
         alpns.push(deskpane_iroh::approval::ALPN.to_vec());
     }
@@ -141,6 +144,9 @@ pub struct IrohServer {
     mdns: bool,
     _publisher: Option<deskpane_iroh::LanPublisher>,
     listener: tokio::task::JoinHandle<()>,
+    maintenance: tokio::task::JoinHandle<()>,
+    runtime: Arc<HostRuntime>,
+    directory: Option<crate::directory::Directory>,
     configured_port: Option<u16>,
 }
 
@@ -187,11 +193,15 @@ impl IrohServer {
             load_secret(&runtime.store.dir().join("host_iroh.key")).map_err(|e| e.to_string())?;
         let mode = relay_mode(config.relay_url.as_deref())?;
         let use_relay = !matches!(mode, RelayMode::Disabled) && !deskpane_iroh::loopback_only();
+        if matches!(mode, RelayMode::Disabled) {
+            let marker = runtime.store.dir().join(crate::directory::DISABLED);
+            let _ = tokio::fs::write(marker, b"off").await;
+        }
         let name = runtime.state.lock().await.host_name.clone();
         let approvals = runtime.service_gate.is_some()
             && runtime.approval_tx.is_some()
             && !runtime.auto_approve_pairing;
-        let endpoint = match bind_endpoint(
+        let (endpoint, fallback) = match bind_endpoint(
             secret.clone(),
             mode.clone(),
             &name,
@@ -200,20 +210,33 @@ impl IrohServer {
         )
         .await
         {
-            Ok(ep) => ep,
+            Ok(ep) => (ep, None),
             Err(err) if target_port != 0 && port_unavailable(err.kind()) => {
-                tracing::warn!(
-                    port = target_port,
-                    error = %err,
-                    "fixed QUIC UDP port {target_port} is not available; falling back to ephemeral UDP port 0"
-                );
-                bind_endpoint(secret, mode, &name, 0, approvals)
+                let ep = bind_endpoint(secret.clone(), mode, &name, 0, approvals)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                (ep, Some(err))
             }
             Err(err) => return Err(err.to_string()),
         };
         let bound_sockets = endpoint.bound_sockets();
+        if let Some(err) = fallback {
+            let ports = bound_sockets
+                .iter()
+                .map(|addr| {
+                    let family = if addr.is_ipv4() { "IPv4" } else { "IPv6" };
+                    format!("{family} UDP {}", addr.port())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::warn!(
+                port = target_port,
+                error = %err,
+                "fixed QUIC UDP port {target_port} unavailable, using {ports}"
+            );
+        }
+        runtime.pairing_codes.lock().unwrap().endpoint =
+            crate::pairing::CodeEndpoint::from_sockets(endpoint.id(), &bound_sockets);
         tracing::info!(
             requested_port = target_port,
             ?bound_sockets,
@@ -236,6 +259,11 @@ impl IrohServer {
                 false
             }
         };
+        let directory = use_relay.then(|| crate::directory::Directory::start(
+            runtime.clone(), endpoint.clone(), secret, config.directory_url,
+        )).flatten();
+        let owner = runtime.clone();
+        let maintenance = tokio::spawn(crate::short_id::maintain(runtime.clone()));
         let acceptor = endpoint.clone();
         let listener = tokio::spawn(async move {
             while let Some(incoming) = acceptor.accept().await {
@@ -275,6 +303,9 @@ impl IrohServer {
             mdns: advertising || publisher.is_some(),
             _publisher: publisher,
             listener,
+            maintenance,
+            runtime: owner,
+            directory,
             configured_port: config.bind_port,
         })
     }
@@ -319,6 +350,13 @@ impl IrohServer {
         key.to_text()
     }
 
+    pub(crate) fn change_number(&self) -> crate::directory::ChangeReply {
+        match &self.directory {
+            Some(directory) => directory.change(),
+            None => Box::pin(async { "Directory unavailable.".into() }),
+        }
+    }
+
     pub async fn shutdown(self) {
         self.endpoint.close().await;
     }
@@ -327,6 +365,8 @@ impl IrohServer {
 impl Drop for IrohServer {
     fn drop(&mut self) {
         self.listener.abort();
+        self.maintenance.abort();
+        self.runtime.pairing_codes.lock().unwrap().endpoint = None;
     }
 }
 

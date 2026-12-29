@@ -774,6 +774,7 @@ mod linux_tests {
     fn pair(dir: &Path, name: &str) {
         let mut state = HostStore::new(dir).unwrap().load_state().unwrap();
         state.paired_clients.push(PairedClient {
+            kind: Default::default(),
             client_id: format!("iroh:{}", name.repeat(64)),
             client_name: name.into(),
             auth_token: "test".into(),
@@ -1190,6 +1191,7 @@ pub(crate) mod tests {
             state
                 .paired_clients
                 .push(deskpane_host::config::PairedClient {
+                    kind: Default::default(),
                     client_id: "legacy visitor/old".into(),
                     client_name: "Visitor".into(),
                     auth_token: "tok".into(),
@@ -1208,6 +1210,7 @@ pub(crate) mod tests {
                 state
                     .paired_clients
                     .push(deskpane_host::config::PairedClient {
+                        kind: Default::default(),
                         client_id: format!("visitor-{n}"),
                         auth_token: format!("token-{n}"),
                         ..other.clone()
