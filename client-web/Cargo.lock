@@ -1058,6 +1058,8 @@ dependencies = [
 name = "deskpane-web"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "deskpane-code",
  "deskpane-i18n",
  "deskpane-protocol",
  "futures-util",
@@ -1066,6 +1068,7 @@ dependencies = [
  "n0-future",
  "serde_json",
  "tokio",
+ "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]
@@ -5344,7 +5347,9 @@ dependencies = [
 name = "web-test-host"
 version = "0.1.0"
 dependencies = [
+ "deskpane-code",
  "deskpane-host",
+ "deskpane-host-core",
  "deskpane-iroh",
  "deskpane-media-win",
  "deskpane-protocol",

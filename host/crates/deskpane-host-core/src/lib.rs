@@ -172,6 +172,10 @@ impl Exchange {
     pub fn retry_credential(&self) -> Option<&deskpane_code::Kept> {
         self.retry.as_deref()
     }
+    /// The attempt whose result this asks for again.
+    pub fn retries(&self) -> Option<Attempt> {
+        self.start.retry.then_some(self.start.attempt)
+    }
     pub fn credential(&self) -> Option<(&Code, Purpose)> {
         self.record.as_ref().map(|r| (&r.code, r.purpose))
     }
@@ -469,6 +473,20 @@ impl Host {
             record,
         })
     }
+    /// The device a kept result belongs to. Another key can ask for it.
+    pub fn retry_device(&self, attempt: Attempt) -> Option<Key> {
+        self.kept.get(&attempt).map(|k| k.claim.device)
+    }
+    /// The result of a retry that `finish` granted before, in case the Host had
+    /// to wait since. It can be superseded by now. This counts nothing.
+    pub fn granted(&mut self, now: Time, attempt: Attempt) -> Result<Outcome, Error> {
+        self.tick(now);
+        let k = self.kept.get(&attempt).ok_or(Error::RetryUnknown)?;
+        Ok(Outcome::Granted {
+            purpose: k.claim.record.purpose,
+            token: k.token.clone(),
+        })
+    }
     /// None includes timeout, cancellation and invalid proof.
     pub fn finish(
         &mut self,
@@ -652,6 +670,18 @@ impl Host {
         );
         Outcome::Granted { purpose, token }
     }
+    /// Check directly before committing. `saved` would only report it later,
+    /// when the pairing is already on disk.
+    pub fn save_withdrawn(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.withdrawn)
+    }
+    /// The Host stopped this pairing without voiding its code, for example by
+    /// ending all connections.
+    pub fn withdraw_save(&mut self) {
+        if let Some(p) = &mut self.pending {
+            p.withdrawn = true;
+        }
+    }
     pub fn saved(
         &mut self,
         now: Time,
@@ -667,7 +697,13 @@ impl Host {
             return Err(Error::Refused);
         };
         let key = p.claim.device;
-        let stop = self.pairing_changed(key, !p.withdrawn)?;
+        // Pairing again was stopped. The device keeps its earlier one, with the
+        // desktop and the answer kept for a retry.
+        let stop = if p.withdrawn && self.paired.contains(&key) {
+            None
+        } else {
+            self.pairing_changed(key, !p.withdrawn)?
+        };
         if p.withdrawn {
             return Ok(Outcome::Withdraw { key, stop });
         }

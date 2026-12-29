@@ -921,18 +921,21 @@ mod tests {
         drop(running);
         assert!(rt.revoke_client("new").await.unwrap());
 
-        // Refused while the old consent cannot be removed.
-        fs::remove_file(&consent).unwrap();
-        fs::create_dir(&consent).unwrap();
+        // One that cannot be saved does not cost the old one its consent.
+        rt.store.fail_next_write();
         assert!(pair(&rt, "tls").await.is_none());
-        assert_eq!(tokens(), before);
-        fs::remove_dir(&consent).unwrap();
-        fs::write(&consent, "consent").unwrap();
+        assert!(tokens() == before && consent.exists());
 
         let token = pair(&rt, "tls").await.unwrap();
         assert_ne!(token, before[0].1);
         assert_eq!(tokens(), [("tls".to_string(), token.clone())]);
         assert!(!consent.exists());
+
+        // A leftover is useless without its credential, so it is no reason to
+        // refuse a pairing that is already saved.
+        fs::create_dir(&consent).unwrap();
+        assert!(pair(&rt, "tls").await.is_some());
+        fs::remove_dir(&consent).unwrap();
 
         // Consent given to the new pairing survives a later cleanup.
         let mut state = rt.store.load_state().unwrap();
