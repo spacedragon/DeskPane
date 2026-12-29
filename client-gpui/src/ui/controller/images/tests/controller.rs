@@ -231,11 +231,14 @@ fn the_controller_carries_images() {
     let profile = temp.path();
     #[cfg(deskpane_isolated_tests)]
     let profile = crate::platform::profile_dir();
+    // Received files must never end up in the real Downloads folder.
+    let downloads = tempfile::tempdir().unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "ui::controller::images::tests::controller::child", "--ignored", "--nocapture"])
         .env(CHILD, "1")
         .env(crate::platform::PROFILE_VAR, &profile)
         .env("HOME", &profile)
+        .env("DESKPANE_FILE_TRANSFER_DIR", downloads.path())
         .env("DESKPANE_LOOPBACK_ONLY", "1")
         .env_remove("DESKPANE_PASTEBOARD")
         .env(crate::platform::local_host::MOCK_VAR, "1")
