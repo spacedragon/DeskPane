@@ -30,7 +30,7 @@ function start(t, { welcome = {}, ...options } = {}) {
   desktop.start();
   t.after(() => desktop.stop());
   return {
-    desktop, input,
+    desktop, input, video: (frame) => host.video(frame),
     say: (type, payload) => host.message({ type, payload }),
     audio: (stream, seq) => host.audio(stream, seq, null),
     closed: () => host.closed(),
@@ -148,12 +148,42 @@ test('watching sends no input and says so', (t) => {
   s.desktop.shown({ epoch: 1, seq: 0, key: true });
   assert.ok(s.log().every(([type, p]) => type !== 'control_state' || (!p.active && p.reason === 'user_toggle')));
   s.desktop.control = true;
+  assert.ok(!s.input.active);
+  s.desktop.shown({ epoch: 1, seq: 1, key: false });
   assert.ok(s.input.active);
   s.input.button('left', true);
   s.log();
   s.desktop.control = false;
   assert.deepEqual(s.log(), [
     ['release_all_input', { reason: 'control_paused' }], ['control_state', { active: false, reason: 'user_toggle' }]]);
+});
+
+test('resuming needs a new frame even with the same input token and a late decode', (t) => {
+  const queued = [];
+  const requests = [];
+  const s = start(t, {
+    picture: { stop() {}, accept: (frame) => queued.push(frame), ask: (...args) => requests.push(args) },
+  });
+  s.say('video_health', health(1, 81, 2));
+  s.desktop.shown({ epoch: 1, seq: 1, key: true });
+  s.desktop.control = false;
+  s.video({ epoch: 1, seq: 2, key: false });
+  s.desktop.control = true;
+  s.pass(100);
+  s.desktop.shown(queued.shift());
+  s.pass(400);
+  assert.deepEqual(requests, [[1, 'awaiting_picture']], 'ask for a picture if the desktop is still');
+  s.input.key('key_a', true);
+  assert.ok(!s.input.active);
+  assert.ok(!s.log().some(([type]) => type === 'input_event'));
+  s.say('video_health', health(2, 81, 4));
+  s.video({ epoch: 1, seq: 3, key: true });
+  s.desktop.shown(queued.shift());
+  assert.ok(!s.input.active, 'a new frame from an outdated epoch grants no control');
+  s.video({ epoch: 2, seq: 4, key: true });
+  assert.ok(!s.input.active, 'receipt is not presentation');
+  s.desktop.shown(queued.shift());
+  assert.equal(s.input.epoch, 81);
 });
 
 test('the Host can pause control and give it back', (t) => {
