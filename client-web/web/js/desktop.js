@@ -377,6 +377,9 @@ export class Desktop {
     if (this.#lan?.active && this.#turn > 0 && this.#wanted && !this.#ready && this.hostControl
         && this.#health?.epoch != null && now - this.#resumedAt >= 400
         && (this.#shown?.turn !== this.#turn || this.#shown.epoch !== this.#health.epoch)) {
+      // Each repair can advance the Host epoch faster than a slow viewer
+      // can draw it. Start over on the relay with a fresh input gate.
+      if (now - this.#resumedAt >= 4000) return this.#relay('stalled');
       this.#picture.ask(this.#health.epoch, 'awaiting_picture');
     }
     if (!this.#shown) return;

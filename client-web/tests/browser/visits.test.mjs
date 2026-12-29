@@ -1864,37 +1864,60 @@ for (const fail of [false, true]) {
   });
 }
 
-test('ending warns when the fallback clears the entire visit list', async (t) => {
-  const second = await startHost();
-  t.after(() => second.stop());
-  await second('fixture');
-  const { page, host, route } = await setup(t, { second });
-  for (const target of [host, second]) {
-    if (target === second) {
-      route(await second('record'));
-      await page.reload();
-      await home(page);
+for (const offline of [false, true]) {
+  test('ending warns when the fallback clears the entire visit list with the Host ' + (offline ? 'offline' : 'online'), async (t) => {
+    const second = await startHost();
+    t.after(() => second.stop());
+    await second('fixture');
+    const { page, host, route } = await setup(t, { second });
+    for (const target of [host, second]) {
+      if (target === second) {
+        await page.evaluate((key) => {
+          const saved = JSON.parse(sessionStorage.getItem(key));
+          saved[0].name = 'Remaining Host';
+          sessionStorage.setItem(key, JSON.stringify(saved));
+        }, storage);
+        route(await second('record'));
+        await page.reload();
+        await home(page);
+      }
+      await enter(page, await target('code'));
+      await live(page);
+      await page.click('#leave');
+      await until('desktop released', async () => !await target('active'));
     }
-    await enter(page, await target('code'));
+    assert.equal((await records(page)).length, 2);
+    await page.evaluate(async ({ key, offline }) => {
+      if (offline) {
+        const { Client } = await import(new URL('./wasm/deskpane_web.js', document.querySelector('script[src$="main.js"]').src));
+        Client.prototype.end_visit = async () => { throw Error(); };
+      }
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) {
+        if (k === key) {
+          Storage.prototype.setItem = set;
+          throw Error('quota');
+        }
+        return set.call(this, k, v);
+      };
+    }, { key: storage, offline });
+    await page.click('#end');
+    await page.waitForFunction(() => !document.querySelector('#submit').disabled);
+    assert.deepEqual(await records(page), []);
+    assert.match(await page.innerText('#problem'), /visit list was cleared.*other visits.*reload/i);
+    assert.match(await page.innerText('#problem'), offline ? /could not notify the Host/ : /sent to the Host/);
+    assert.equal((await host('sessions')).length, 1);
+    await page.click('#resume');
     await live(page);
     await page.click('#leave');
-    await until('desktop released', async () => !await target('active'));
-  }
-  assert.equal((await records(page)).length, 2);
-  await page.evaluate((key) => {
-    const set = Storage.prototype.setItem;
-    Storage.prototype.setItem = function (k, v) {
-      if (k === key) throw Error('quota');
-      return set.call(this, k, v);
-    };
-  }, storage);
-  await page.click('#end');
-  await page.waitForFunction(() => !document.querySelector('#submit').disabled);
-  assert.deepEqual(await records(page), []);
-  assert.match(await page.innerText('#problem'), /visit list was cleared.*other visits.*reload/i);
-  assert.match(await page.innerText('#problem'), /sent to the Host/);
-  assert.equal((await host('sessions')).length, 1);
-});
+    assert.equal((await records(page))[0].name, 'Remaining Host');
+    const text = await page.innerText('#problem');
+    if (offline) {
+      assert.match(text, /could not notify the Host.*Test Host/);
+      assert.doesNotMatch(text, /Remaining Host|reload|cleared|removed/i);
+    } else assert.equal(text, '');
+  });
+}
 
 test('an unanswered end notice survives a new link until dismissed', async (t) => {
   const { page, host } = await setup(t);
@@ -1918,7 +1941,7 @@ test('an unanswered end notice survives a new link until dismissed', async (t) =
 test('a directory cooldown counts down without shortening the requested wait or retrying', async (t) => {
   const { page } = await setup(t);
   await page.evaluate(() => {
-    let now = performance.now();
+    let now = 4500;
     performance.now = () => now;
     window.advance = (ms) => { now += ms; };
     window.calls = 0;

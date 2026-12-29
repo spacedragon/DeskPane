@@ -120,7 +120,7 @@ const TEXT = {
   e_end_storage: ['This tab could not remove the visit. Close the tab when done.', '此标签页未能清除访问记录。用完后请关闭标签页。', '此分頁未能清除存取記錄。用完後請關閉分頁。'],
   end_removed: ['Visit removed from this tab.', '已从此标签页清除访问记录。', '已從此分頁清除存取記錄。'],
   end_sent: ['End request sent to the Host.', '已向主机发送结束请求。', '已向主機傳送結束請求。'],
-  e_end_offline: ['This tab could not notify the Host. End the visit there or wait up to five minutes.', '未能通知主机。请在主机上结束访问，或等待最多 5 分钟。', '未能通知主機。請在主機上結束存取，或等候最多 5 分鐘。'],
+  e_end_offline: ['This tab could not notify the Host ({name}). End the visit there or wait up to five minutes.', '未能通知主机“{name}”。请在主机上结束访问，或等待最多 5 分钟。', '未能通知主機「{name}」。請在主機上結束存取，或等候最多 5 分鐘。'],
 
   key: ['Legacy session key', '会话密钥', '工作階段金鑰'],
   key_hint: [

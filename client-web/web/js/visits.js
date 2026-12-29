@@ -33,6 +33,7 @@ export class Visits {
   #client;
   #warn;
   #pairs;
+  endWarning = null;
 
   constructor(client, warn, pairs) {
     this.#pairs = pairs;
@@ -47,6 +48,12 @@ export class Visits {
         sessionStorage.setItem(VISITS, data);
         if (sessionStorage.getItem(VISITS) !== data) throw error('storage');
       } else sessionStorage.removeItem(VISITS);
+      // A verified rewrite resolves the local warning independently of
+      // whether the previous Host could be notified.
+      if (this.endWarning?.local) {
+        this.endWarning = this.endWarning.result === 'end_offline'
+          ? { name: this.endWarning.name, result: 'end_offline' } : null;
+      }
     } catch {
       if (!cleanup) throw error('storage');
       // Quota or permission changes must not leave a stale automatic
@@ -57,8 +64,8 @@ export class Visits {
         cleared = true;
       } catch { /* Storage was disabled. */ }
       if (!ending.length) this.#warn?.('storage');
-      else if (!cleared) this.#warn?.('end_storage');
-      else if (entries.length) this.#warn?.('end_cleared');
+      else if (!cleared) this.endWarning = { local: 'end_storage' };
+      else if (entries.length) this.endWarning = { local: 'end_cleared' };
     }
     for (const entry of this.#entries) {
       if (entry.visit && this.#locks.has(entry.id) && !entries.some((next) => next.visit === entry.visit)) recovery.forget(entry);
@@ -167,8 +174,14 @@ export class Visits {
     this.#save(this.#entries.filter((other) => other !== entry), { cleanup: true });
   }
 
-  end(entry, close) {
-    return this.#save(this.#entries.filter((other) => other !== entry), { cleanup: true, ending: [entry], close });
+  async end(entry, close) {
+    this.endWarning = null;
+    try {
+      await this.#save(this.#entries.filter((other) => other !== entry), { cleanup: true, ending: [entry], close });
+      if (this.endWarning) this.endWarning.result = 'end_sent';
+    } catch {
+      this.endWarning = { local: this.endWarning?.local ?? 'end_removed', name: entry.name, result: 'end_offline' };
+    }
   }
 
   prune() {

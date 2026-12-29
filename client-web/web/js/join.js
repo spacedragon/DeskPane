@@ -48,12 +48,7 @@ export function setupVisits({ viewer, name, show }) {
     },
   });
   const { pairs } = paired;
-  // A storage warning must survive navigation and the independent Host result.
-  let endWarning;
-  const visits = new Visits(client, (code) => {
-    if (code === 'end_storage' || code === 'end_cleared') endWarning = { local: 'e_' + code };
-    else problem = code;
-  }, pairs);
+  const visits = new Visits(client, (code) => { problem = code; }, pairs);
   const attempts = () => [...visits.unfinished, ...pairs.unfinished].sort((a, b) => b.created - a.created);
 
   // Keep the same selection while updating the countdown or pruning a
@@ -78,7 +73,9 @@ export function setupVisits({ viewer, name, show }) {
   const delayed = () => problem === 'limited' || problem === 'unavailable';
 
   function renderProblem() {
-    const warning = endWarning && [t(endWarning.local), endWarning.result && t(endWarning.result)].filter(Boolean).join(' ');
+    const { local, result, name } = visits.endWarning ?? {};
+    const warning = local && t(local === 'end_removed' ? local : 'e_' + local);
+    const notice = result === 'end_offline' ? t('e_end_offline', { name }) : result && t(result);
     const message = problem && t(known('e_' + problem) ? 'e_' + problem : 'e_connection_lost');
     const seconds = delayed() && directory.waitSeconds;
     let wait;
@@ -88,8 +85,8 @@ export function setupVisits({ viewer, name, show }) {
       const time = (minutes >= 60 ? Math.floor(minutes / 60) + ':' + pad(minutes % 60) : minutes) + ':' + pad(seconds % 60);
       wait = t('lookup_wait', { time });
     }
-    $('end-dismiss').hidden = !endWarning;
-    const text = [warning, message, wait].filter(Boolean).join(' ');
+    $('end-dismiss').hidden = !visits.endWarning;
+    const text = [warning, notice, message, wait].filter(Boolean).join(' ');
     if ($('problem').textContent !== text) $('problem').textContent = text;
   }
 
@@ -259,15 +256,10 @@ export function setupVisits({ viewer, name, show }) {
   async function notifyEnd(entry, close) {
     busy = 'ending';
     problem = '';
-    endWarning = null;
     const notification = visits.end(entry, close);
     render();
     try {
       await notification;
-      if (endWarning) endWarning.result = 'end_sent';
-    } catch {
-      endWarning ??= { local: 'end_removed' };
-      endWarning.result = 'e_end_offline';
     } finally {
       busy = false;
       render();
@@ -275,7 +267,7 @@ export function setupVisits({ viewer, name, show }) {
   }
   $('resume').onclick = () => open(selected);
   $('end-dismiss').onclick = () => {
-    endWarning = null;
+    visits.endWarning = null;
     renderProblem();
   };
   $('end').onclick = () => notifyEnd(selected);

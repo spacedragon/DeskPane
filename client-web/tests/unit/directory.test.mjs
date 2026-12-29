@@ -137,3 +137,31 @@ test('wall clock adjustments cannot end or prolong a directory wait', async (t) 
   await assert.rejects(lookup, { code: 'limited' });
   assert.equal(fetch.mock.callCount(), 2);
 });
+
+test('a fractional clock keeps the full deadline without displaying an extra second', async (t) => {
+  globalThis.document = { querySelector: () => ({ content: 'http://localhost' }) };
+  let now = 4500.4;
+  t.mock.method(performance, 'now', () => now);
+  const fetch = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ error: 'limited' }, { status: 429, headers: { 'Retry-After': '3661' } }));
+  const dir = new Directory();
+  const lookup = () => assert.rejects(dir.lookup('482913053'), { code: 'limited' });
+  await lookup();
+  assert.equal(dir.waitSeconds, 3661);
+  now += 3660999;
+  assert.equal(dir.waitSeconds, 1);
+  now += 1;
+  await lookup();
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(dir.waitSeconds, 3661);
+  const deadline = now + 3661000;
+  now += 1000;
+  assert.equal(dir.waitSeconds, 3660);
+  now = deadline - 0.000001;
+  assert.equal(dir.waitSeconds, 1);
+  await lookup();
+  assert.equal(fetch.mock.callCount(), 2);
+  now = deadline;
+  await lookup();
+  assert.equal(fetch.mock.callCount(), 3);
+});

@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "unit": "node --test 'unit/*.test.mjs'",
+    "prebrowser": "cargo test --locked --release -p web-test-host",
     "browser": "node --test --test-concurrency=1 --test-timeout=60000 'browser/*.test.mjs'"
   },
   "devDependencies": {
