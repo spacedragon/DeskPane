@@ -268,6 +268,10 @@ impl Snapshot {
         .join("\r\n")
     }
 
+    fn has_pairing_address(&self) -> bool {
+        self.addresses.lan.iter().chain(&self.addresses.ticket).any(|s| !s.trim().is_empty())
+    }
+
     /// Use only the private writer. A failed or stale copy must never look
     /// successful or fall back to publishing an unmarked secret.
     pub fn copy_pairing_info<E>(
@@ -275,7 +279,7 @@ impl Snapshot {
         write_private: impl FnOnce(String) -> Result<(), E>,
     ) -> Result<(), &'static str> {
         self.code.as_ref().ok_or_else(deskpane_i18n::copy_failed)?;
-        if self.addresses.lan.iter().chain(&self.addresses.ticket).all(|s| s.trim().is_empty()) {
+        if !self.has_pairing_address() {
             return Err(deskpane_i18n::pairing_no_address());
         }
         write_private(self.pairing_info()).map_err(|_| deskpane_i18n::copy_failed())

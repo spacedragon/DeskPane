@@ -140,6 +140,28 @@ mod pairing_tests {
         let quic = pasted_pairing(&s.pairing_info()).unwrap();
         assert_eq!(quic.pin, id.to_string());
         assert_eq!(quic.address, format!("iroh:{ticket}"));
+        for extended in [false, true] {
+            use deskpane_host::local::{AccessPanel, Use};
+            s.seconds = 30;
+            s.access = extended.then(|| AccessPanel { purpose: Use::Legacy, ..Default::default() });
+            s.addresses.lan = None;
+            s.addresses.ticket = None;
+            assert!(s.selected_copy(&s, false, false).is_none());
+            assert_eq!(s.selected_copy(&s, false, true), s.code);
+            s.addresses.lan = Some("  ".into());
+            s.addresses.ticket = Some("\t".into());
+            assert!(s.selected_copy(&s, false, false).is_none());
+            assert_eq!(s.selected_copy(&s, false, true), s.code);
+            s.addresses.lan = Some("192.0.2.7:39450".into());
+            s.addresses.ticket = None;
+            let copied = s.selected_copy(&s, false, false).unwrap();
+            assert_eq!(pasted_pairing(&copied).unwrap().pin, s.fingerprint);
+            s.addresses.lan = None;
+            s.addresses.ticket = Some(ticket.clone());
+            let copied = s.selected_copy(&s, false, false).unwrap();
+            assert_eq!(pasted_pairing(&copied).unwrap().pin, id.to_string());
+        }
+        s.addresses.lan = Some("192.0.2.7:39450".into());
         s.addresses.ticket = Some("broken".into());
         assert!(pasted_pairing(&s.pairing_info()).is_none());
     }

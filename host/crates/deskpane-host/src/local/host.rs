@@ -747,6 +747,7 @@ mod tests {
         for legacy in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let host = managed(dir.path());
+            host.publish_addresses(Some("192.0.2.7:39450".into()));
             let query = |request| {
                 if legacy {
                     serde_json::from_slice(&wire_request(&request).unwrap()).unwrap()
@@ -804,6 +805,7 @@ mod tests {
     async fn older_service_returns_legacy_digits_only_to_the_private_panel() {
         let dir = tempfile::tempdir().unwrap();
         let host = managed(dir.path());
+        host.publish_addresses(Some("192.0.2.7:39450".into()));
         let issued = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
         let public = host.apply(Request::PanelStatus {}).await.unwrap();
         let private = host.apply(Request::CodeStatus {}).await.unwrap();

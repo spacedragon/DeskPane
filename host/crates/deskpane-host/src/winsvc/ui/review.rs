@@ -786,10 +786,11 @@ mod tests {
         }
     }
 
-    fn close_during_copy(timeout: bool, renewed: bool) {
-        use std::sync::{mpsc, Arc, atomic::{AtomicUsize, Ordering}};
-
-        let shown = Snapshot {
+    fn copy_offer(renewed: bool) -> Snapshot {
+        Snapshot {
+            addresses: crate::session::HostAddresses {
+                lan: Some("192.0.2.7:39450".into()), ticket: None,
+            },
             enabled: true,
             code: Some("123456".into()),
             seconds: 30,
@@ -799,7 +800,12 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
-        };
+        }
+    }
+
+    fn close_during_copy(shown: Snapshot, timeout: bool, renewed: bool, expected_writes: usize) {
+        use std::sync::{mpsc, Arc, atomic::{AtomicUsize, Ordering}};
+
         CURRENT.set(Some(Review {
             id: None,
             purpose: Use::Legacy,
@@ -872,27 +878,50 @@ mod tests {
                 assert_ne!(message.message, WM_TIMER, "missing copy completion");
                 if message.message == COPIED { break; }
             }
-            assert_eq!(message.wParam, if renewed { 2 } else { usize::from(timeout) });
+            assert_eq!(message.wParam, if timeout { 1 } else if expected_writes == 0 { 2 } else { 0 });
             DispatchMessageW(&message);
-            assert_eq!(writes.load(Ordering::SeqCst), usize::from(!timeout && !renewed));
+            assert_eq!(writes.load(Ordering::SeqCst), expected_writes);
             assert_eq!(IsWindow(hwnd), 0);
+            // Each destroyed review posts a quit message for its own loop.
+            PeekMessageW(&mut message, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE);
             assert!(!COPYING.get() && !CLOSE_AFTER_COPY.get());
         }
     }
 
     #[test]
     fn close_during_slow_copy_writes_the_private_clipboard_once() {
-        close_during_copy(false, false);
+        close_during_copy(copy_offer(false), false, false, 1);
     }
 
     #[test]
     fn close_during_copy_timeout_writes_nothing() {
-        close_during_copy(true, false);
+        close_during_copy(copy_offer(false), true, false, 0);
     }
 
     #[test]
     fn number_renewal_during_elevated_copy_writes_nothing() {
-        close_during_copy(false, true);
+        close_during_copy(copy_offer(true), false, true, 0);
+    }
+
+    #[test]
+    fn elevated_legacy_copy_requires_a_route_on_both_service_versions() {
+        for extended in [false, true] {
+            let mut shown = copy_offer(false);
+            if extended {
+                shown.access = Some(AccessPanel { purpose: Use::Legacy, ..Default::default() });
+            }
+            close_during_copy(shown.clone(), false, false, 1);
+            shown.addresses.lan = None;
+            close_during_copy(shown.clone(), false, false, 0);
+            shown.addresses.lan = Some("  ".into());
+            shown.addresses.ticket = Some("\t".into());
+            close_during_copy(shown.clone(), false, false, 0);
+            shown.addresses.lan = None;
+            let id = deskpane_iroh::SecretKey::generate().public();
+            let addr = deskpane_iroh::EndpointAddr::new(id).with_ip_addr("127.0.0.1:39450".parse().unwrap());
+            shown.addresses.ticket = Some(deskpane_iroh::EndpointTicket::new(addr).to_string());
+            close_during_copy(shown, false, false, 1);
+        }
     }
 
     #[test]

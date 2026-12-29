@@ -388,7 +388,7 @@ impl Snapshot {
         let code = self.code.as_ref()?;
         let Some(panel) = self.access.as_ref().filter(|a| a.purpose != Use::Legacy) else {
             // An older service only supplies the original pairing block.
-            return (!link).then(|| self.pairing_info());
+            return (!link && self.has_pairing_address()).then(|| self.pairing_info());
         };
         if link {
             if !panel.link_available() {
