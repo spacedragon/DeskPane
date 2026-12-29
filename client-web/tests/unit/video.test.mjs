@@ -161,10 +161,14 @@ test('an old key cannot cancel a repair after the Host advances', (t) => {
   assert.ok(!desktop.controlling);
   advance(600);
   assert.deepEqual(requests, [[1000, 1], [1600, 2]]);
+  // A delta cannot vouch for an overdue replacement key either.
+  frame(2, 2);
+  advance(600);
+  assert.deepEqual(requests.at(-1), [2200, 2]);
   frame(3, 1);
   health(3);
   advance(600);
-  assert.equal(requests.length, 2, 'a matching report can also arrive after the key');
+  assert.equal(requests.length, 3, 'a matching report can also arrive after the key');
   decoders.at(-1).finish();
   assert.ok(desktop.controlling);
 });
