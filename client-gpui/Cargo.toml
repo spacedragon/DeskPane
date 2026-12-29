@@ -22,6 +22,9 @@ deskpane-host = { path = "../host/crates/deskpane-host" }
 deskpane-media-win = { path = "../host/crates/deskpane-media-win" }
 gpui-kit = "=1.0.0"
 deskpane-protocol = { path = "../host/crates/deskpane-protocol" }
+deskpane-code = { path = "../host/crates/deskpane-code" }
+base64 = "0.22"
+zeroize = "1"
 async-channel = "2.5"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }

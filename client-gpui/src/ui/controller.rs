@@ -56,7 +56,8 @@ use crate::model::store::{
     PairingStore, SessionHistoryEntry, SessionHistoryStore,
 };
 use crate::transport::{
-    HostClientEvent, HostSessionClient, ImageProblem, PairOutcome, client::TextStop,
+    HostClientEvent, HostSessionClient, ImageProblem, PairOutcome,
+    client::{Opening, TextStop},
 };
 use clipboard_access::{Access, AccessState, GuardedClipboard, TextEvents};
 use images::{Sent, SessionImages};
@@ -2685,6 +2686,7 @@ impl AppController {
             }
             // This session has been left or replaced since.
             HostClientEvent::HostError { session_id, .. }
+            | HostClientEvent::Refused { session_id, .. }
             | HostClientEvent::Disconnected { session_id, .. }
                 if !self.host_client.is_current_session(session_id) => {}
             // If fatal, `Disconnected` is next and offers the retry. Until
@@ -2695,6 +2697,11 @@ impl AppController {
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
             }
+            HostClientEvent::Refused { .. } => {
+                self.lifecycle.on_host_error(true);
+                self.preview.clear();
+            }
+            HostClientEvent::CodeFinished(..) => {}
             HostClientEvent::Disconnected { reason, .. } => {
                 self.host_update.disconnected();
                 self.preview.clear();
@@ -2929,9 +2936,12 @@ impl AppController {
             record,
             self.store_data.client_id.clone(),
             self.store_data.client_name.clone(),
-            explicit,
-            self.keeps_last_picture(),
-            expected,
+            Opening {
+                explicit,
+                frosted_preview: self.keeps_last_picture(),
+                expected_update_host: expected,
+                ..Default::default()
+            },
         );
         self.host_update.set_recovery_session(recovering.then_some(session));
     }

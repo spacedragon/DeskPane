@@ -423,6 +423,7 @@ impl Drop for Reservation<'_> {
 }
 
 pub enum Refusal {
+    Paused,
     Busy,
     Guest(String),
     Taken,
@@ -441,15 +442,18 @@ pub async fn acquire(
         {
             let mut active = rt.active_session_client_id.lock().await;
             let mut state = rt.state.lock().await;
-            if rt.service_gate.as_ref().is_some_and(|gate| !*gate.borrow())
-                || crate::session::paired(&mut state, hello).is_none()
-            {
+            if crate::session::paired(&mut state, hello).is_none() {
                 return Err(Refusal::Denied);
             }
             let temporary = state
                 .temporary
                 .iter()
                 .any(|c| c.client_id == hello.client_id);
+            if rt.service_gate.as_ref().is_some_and(|gate| !*gate.borrow())
+                || (!state.control_enabled && (rt.service_gate.is_some() || temporary))
+            {
+                return Err(Refusal::Paused);
+            }
             let mut codes = rt.codes();
             if codes.checking.contains(&k)
                 || codes.removing.iter().any(|(_, id)| id == &hello.client_id)
@@ -473,9 +477,6 @@ pub async fn acquire(
                 codes.legacy_guest = true;
                 *active = Some(hello.client_id.clone());
                 return Ok(None);
-            }
-            if !state.control_enabled && (rt.service_gate.is_some() || temporary) {
-                return Err(Refusal::Denied);
             }
             if active.is_some() && codes.live.is_none() {
                 return Err(Refusal::Busy);

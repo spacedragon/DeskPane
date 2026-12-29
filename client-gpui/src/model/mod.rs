@@ -10,6 +10,7 @@ pub mod paste;
 pub(crate) mod last_picture;
 pub mod link;
 pub mod local_host;
+pub mod pending;
 pub mod state;
 pub mod stats_overlay;
 pub mod store;
