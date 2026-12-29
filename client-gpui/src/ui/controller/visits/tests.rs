@@ -976,6 +976,31 @@ fn a_slow_approval_spares_an_attempt_that_began_after_it() {
     assert_eq!(test.app.act(offered), [2]);
 }
 
+/// While an update replaces the app, both processes run for a moment.
+#[test]
+fn a_slow_approval_spares_an_attempt_of_another_process() {
+    let mut test = SlowDisk::new();
+    let office = test.app.act(|ctrl, _| ctrl.store_data.hosts[0].clone());
+    let lost = |attempt| Pending::new([attempt; 16], office.address.clone());
+    let newer = crate::model::pending::PendingStore::new(test.app.profile.path().join("client_pending.json"));
+    // The old process has not read the first one either, but it was there.
+    newer.add(lost(1)).unwrap();
+    test.app.act(|ctrl, _| {
+        ctrl.save_pairing(PairedHostRecord { auth_token: "approved".into(), ..office.clone() }, None);
+    });
+    // The new process loses the network after a code.
+    newer.add(lost(2)).unwrap();
+    test.finish();
+    let state: Vec<_> = newer.list().iter().map(|entry| (entry.attempt[0], entry.superseded)).collect();
+    assert_eq!(state, [(2, false), (1, true)]);
+    test.app.restart();
+    test.app.act(|ctrl, cx| ctrl.refresh_unfinished(cx));
+    test.app.until("the later attempt", |ctrl| !ctrl.unfinished().is_empty());
+    test.app.act(|ctrl, _| {
+        assert_eq!(ctrl.unfinished().iter().map(|lost| lost.attempt[0]).collect::<Vec<_>>(), [2]);
+    });
+}
+
 #[test]
 fn a_newer_pairing_hides_only_earlier_long_term_attempts() {
     let (host, mut app) = (host("Office"), App::new());
@@ -1019,7 +1044,7 @@ fn what_was_read_before_a_pairing_brings_no_attempt_back() {
     let early = list.next_revision();
     let answer = list.next_revision();
     list.read(answer, vec![lost(2), lost(1)]);
-    list.paired(host, Some(&[2; 16]), &[]);
+    list.paired(host, Some(&[2; 16]), &[[1; 16], [2; 16]]);
     assert!(offered(&list).is_empty());
     let cleanup = list.next_revision();
     list.read(early, vec![lost(1)]);
@@ -1037,7 +1062,7 @@ fn what_was_read_before_a_pairing_brings_no_attempt_back() {
     let next = list.next_revision();
     list.read(next, vec![lost(5), lost(4)]);
     list.drop_attempt(&[4; 16]);
-    list.paired(host, Some(&[4; 16]), &[]);
+    list.paired(host, Some(&[4; 16]), &[[4; 16], [5; 16]]);
     assert_eq!(offered(&list), [5]);
 }
 

@@ -29,13 +29,13 @@ pub enum Change {
     /// that it came from, `request` whatever its sender knows it by. It takes
     /// the place of what this app knows, a pairing or none (see `expected`), so
     /// it undoes neither a newer pairing nor a removal by another client. The
-    /// settings of the record are only for a new device. `begun` counts the
-    /// attempts of this app at that time, see `PendingStore::later`.
+    /// settings of the record are only for a new device. `known` are the
+    /// attempts at this Host at that time. Only those are over with it.
     Pair {
         record: PairedHostRecord,
         expected: Vec<Option<Grant>>,
         attempt: Option<Attempt>,
-        begun: usize,
+        known: Vec<Attempt>,
         request: u64,
     },
     /// Only counts once it is saved.
@@ -280,8 +280,8 @@ impl Pairings {
         // can still fail.
         let expected = [self.shown(), self.newest()]
             .map(|list| list.hosts.iter().find(|h| h.host_id == record.host_id).map(Grant::of));
-        let (expected, begun) = (expected.into(), self.pending.begun());
-        self.change(Change::Pair { record, expected, attempt, begun, request });
+        let known = record.endpoint_id().map(|id| self.pending.known(id)).unwrap_or_default();
+        self.change(Change::Pair { record, expected: expected.into(), attempt, known, request });
     }
 
     pub fn set_clipboard(self: &Arc<Self>, host_id: &str, enabled: bool) {
@@ -463,10 +463,9 @@ impl Pairings {
     /// because the window may be gone by now.
     fn clean_up(&self, change: &Change) {
         let result = match change {
-            Change::Pair { record, attempt, begun, .. } => {
-                let key = record.host_id.strip_prefix(deskpane_iroh::PREFIX);
-                match key.and_then(|key| key.parse().ok()) {
-                    Some(key) => self.pending.paired(key, attempt.as_ref(), *begun),
+            Change::Pair { record, attempt, known, .. } => {
+                match record.endpoint_id() {
+                    Some(id) => self.pending.paired(id, attempt.as_ref(), known),
                     None => Ok(()),
                 }
             }
