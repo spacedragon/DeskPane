@@ -1,5 +1,6 @@
 import { Directory } from './directory.js';
-import { known, language, t } from './i18n.js';
+import { known, language, sharingNotice, t } from './i18n.js';
+import { setupPaired } from './paired.js';
 import { RelayTransport } from './transport.js';
 import { Visits } from './visits.js';
 import { Client, directory_route, short_number, visit_code } from './wasm/deskpane_web.js';
@@ -35,17 +36,27 @@ class VisitTransport extends RelayTransport {
 }
 
 export function setupVisits({ viewer, name, show }) {
-  const client = ({ host, relay, secret, token }) => Client.visit(host, relay, name, secret, token);
+  const client = ({ host, relay, secret, token }) => Client.visit(host, relay, name(), secret, token);
   let active, retry, selected, unfinished, busy = false, problem = '', generation = 0;
 
-  const visits = new Visits(client, (code) => { problem = code; });
+  const paired = setupPaired({
+    viewer, client, directory, show, render,
+    busy(value) { busy = value; render(); },
+    current() {
+      const start = generation;
+      return () => start === generation;
+    },
+  });
+  const { pairs } = paired;
+  const visits = new Visits(client, (code) => { problem = code; }, pairs);
+  const attempts = () => [...visits.unfinished, ...pairs.unfinished].sort((a, b) => b.created - a.created);
 
   // Keep the same selection while updating the countdown or pruning a
   // different entry. Option values are positions, never credentials.
   function choose(id, entries, current) {
     const field = $(id);
     field.hidden = entries.length < 2;
-    if (!entries.includes(current)) current = entries[0];
+    current = entries.find((item) => item.id === current?.id) ?? entries[0];
     if (!field.hidden) {
       const labels = entries.map((entry, i) => {
         const time = new Date(entry.created).toLocaleTimeString(language());
@@ -61,7 +72,13 @@ export function setupVisits({ viewer, name, show }) {
 
   function render() {
     selected = choose('visit-choice', visits.available, selected);
-    unfinished = choose('attempt-choice', visits.unfinished, unfinished);
+    paired.draw();
+    const pending = attempts();
+    unfinished = choose('attempt-choice', pending, unfinished);
+    if (retry && !pending.some((item) => item.id === retry.id)) {
+      retry = null;
+      $('code').value = '';
+    }
     const entry = selected;
     $('return').hidden = !entry || !!active;
     if (entry && !active) {
@@ -70,7 +87,7 @@ export function setupVisits({ viewer, name, show }) {
       $('reason').textContent = t(entry.reason || 'disconnected', { name: entry.name });
       $('remaining').textContent = t(['busy', 'taken_over'].includes(entry.reason) ? 'remaining' : 'reconnect_time', { time });
     }
-    $('pending').hidden = !visits.pending || !!retry;
+    $('pending').hidden = !pending.length || !!retry;
     $('fresh').hidden = !retry;
     $('number').hidden = document.querySelector('label[for="number"]').hidden = !!retry;
     $('submit').textContent = t(busy || (retry ? 'recover' : 'connect'));
@@ -80,6 +97,7 @@ export function setupVisits({ viewer, name, show }) {
   }
 
   function stop(error, end = false) {
+    if (paired.stop(error)) return;
     const entry = active;
     active = null;
     if (end && entry) return notifyEnd(entry, () => viewer.leave(true));
@@ -94,7 +112,7 @@ export function setupVisits({ viewer, name, show }) {
         : error?.code === 'session_busy' ? 'busy' : 'disconnected';
       visits.disconnected(entry, reason);
       if (error && error.code !== 'manual' && reason === 'disconnected') {
-        problem = error.message === 'deskpane:sharing_required' ? 'sharing' : error.code;
+        problem = sharingNotice(error.message) ?? error.code;
       }
     }
     render();
@@ -104,6 +122,8 @@ export function setupVisits({ viewer, name, show }) {
     if (!entry || visits.expired(entry)) return expire();
     problem = '';
     retry = null;
+    paired.clear();
+    if (entry.purpose === 'paired') return paired.open(entry, 'remember');
     selected = active = entry;
     const transport = new VisitTransport(client(entry), visits, entry, automatic);
     $('end-live').hidden = false;
@@ -125,12 +145,14 @@ export function setupVisits({ viewer, name, show }) {
     }
     const count = visits.unfinished.length;
     visits.prune();
+    pairs.prune();
     if ((entry && !active) || count !== visits.unfinished.length) render();
   }
 
   function link(fragment) {
     if (fragment === undefined) return false;
     generation++;
+    paired.clear();
     const params = new URLSearchParams(fragment);
     $('number').value = $('code').value = '';
     retry = null;
@@ -165,6 +187,7 @@ export function setupVisits({ viewer, name, show }) {
       return;
     }
     $('code').value = problem = '';
+    paired.clear();
     busy = 'connecting';
     render();
     try {
@@ -172,17 +195,17 @@ export function setupVisits({ viewer, name, show }) {
       if (current !== generation) return;
       const entry = await visits.admit(route, number ?? '', code, previous);
       if (current !== generation) {
-        visits.disconnected(entry, 'disconnected');
+        if (entry.purpose !== 'paired') visits.disconnected(entry, 'disconnected');
         return;
       }
       $('number').value = '';
-      open(entry);
+      await open(entry);
     } catch (error) {
       if (current !== generation) return;
       problem = error.code ?? 'connection_lost';
       if (!previous && problem !== 'wrong_code') directory.forget();
-      if (problem === 'code_used' && visits.pending) problem = 'used_retry';
-      if (previous && !visits.unfinished.includes(previous)) retry = null;
+      if (problem === 'code_used' && attempts().length) problem = 'used_retry';
+      if (previous && !attempts().some((item) => item.id === previous.id)) retry = null;
     } finally {
       busy = false;
       render();
@@ -196,7 +219,7 @@ export function setupVisits({ viewer, name, show }) {
     render();
   };
   $('attempt-choice').onchange = (event) => {
-    unfinished = visits.unfinished[event.target.selectedIndex];
+    unfinished = attempts()[event.target.selectedIndex];
   };
   $('recover').onclick = () => {
     retry = unfinished;
@@ -231,6 +254,7 @@ export function setupVisits({ viewer, name, show }) {
   return {
     render, stop,
     async start() {
+      pairs.restore().then(render, () => { problem = 'pair_storage'; render(); });
       try { problem = await visits.restore(); }
       catch { problem = 'storage'; }
       window.addEventListener('deskpane-link', () => link(window.takeDeskPaneLink()));

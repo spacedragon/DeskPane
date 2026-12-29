@@ -1,3 +1,4 @@
+import { unpairHost } from './paired-transport.js';
 // One tab owns each browser identity. Never open its relay endpoint before
 // acquiring the lock, even for a pending retry or an explicit End visit.
 import { GAP_MS } from './reconnect.js';
@@ -31,8 +32,10 @@ export class Visits {
   #locks = new Map();
   #client;
   #warn;
+  #pairs;
 
-  constructor(client, warn) {
+  constructor(client, warn, pairs) {
+    this.#pairs = pairs;
     this.#client = client;
     this.#warn = warn;
   }
@@ -170,16 +173,28 @@ export class Visits {
 
   async admit(route, number, code, previous) {
     if (previous && this.expired(previous)) {
-      this.remove(previous);
+      if (previous.purpose === 'paired') await this.#pairs.remove(previous);
+      else this.remove(previous);
       throw error('retry_unknown');
     }
     const client = this.#client(previous ?? route);
     const id = client.public_key();
-    let pending = previous;
-    const release = previous ? null : await lock(id);
+    let pending = previous, paired = previous?.purpose === 'paired';
+    // A pending pairing can be offered in several tabs. One tab at a
+    // time may retry its exchange, before any desktop lock is needed.
+    const release = previous && !paired ? null : await lock(id);
     try {
       const result = await client.exchange(number, code, previous?.attempt, async (attempt, secret, purpose) => {
-        if (purpose !== 'temporary' || (previous && purpose !== previous.purpose)) throw error('storage');
+        if (previous && purpose !== previous.purpose) throw error('storage');
+        if (purpose === 'paired') {
+          paired = true;
+          const entry = previous ?? { ...route, id, attempt, secret, created: Date.now(), pending: true,
+            purpose, transport: 'quic' };
+          await this.#pairs.prepare(entry, !!previous);
+          pending = entry;
+          return;
+        }
+        if (purpose !== 'temporary') throw error('storage');
         if (previous) {
           if (!this.#entries.includes(previous) || this.expired(previous)) throw error('retry_unknown');
           this.#save(this.#entries);
@@ -190,7 +205,8 @@ export class Visits {
         this.#save([entry, ...this.#entries]);
         this.#locks.set(id, release);
         pending = entry;
-      });
+      }, previous?.purpose);
+      if (paired) return await this.#pairs.confirm(pending, JSON.parse(result), (old) => unpairHost(old, this.#client));
       // Publish name and token together, replacing only this attempt.
       if (!this.#entries.includes(pending)) throw error('retry_unknown');
       const confirmed = { ...pending, ...JSON.parse(result), until: Date.now() + GAP };
@@ -208,11 +224,15 @@ export class Visits {
       }
       return confirmed;
     } catch (e) {
-      if (pending && ['retry_unknown', 'finish_refused', 'finish_busy', 'code_used'].includes(e.code)) {
-        this.remove(pending);
+      if (pending && ['retry_unknown', 'finish_refused', 'finish_busy', 'exchange_busy_finish', 'code_used'].includes(e.code)) {
+        if (paired) await this.#pairs.remove(pending);
+        else this.remove(pending);
       }
-      if (!pending) release?.();
+      if (e.code === 'exchange_busy_finish') throw error('exchange_busy');
+      if (paired && e.code === 'storage') throw error(previous ? 'pair_storage' : 'pair_prepare');
       throw e;
+    } finally {
+      if (paired || !pending) release?.();
     }
   }
 }

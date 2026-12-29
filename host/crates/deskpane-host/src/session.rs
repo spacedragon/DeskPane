@@ -956,7 +956,9 @@ impl HostRuntime {
             st = self.state.lock().await;
         }
         let Some(device) = Credential::of(&st, id).filter(|c| {
-            token.is_none_or(|t| constant_time_eq(c.auth_token.as_bytes(), t.as_bytes()))
+            (!enabled || st.paired_clients.iter().any(|client| c.matches(client)
+                && client.kind == deskpane_protocol::code::Kind::App))
+                && token.is_none_or(|t| constant_time_eq(c.auth_token.as_bytes(), t.as_bytes()))
         }) else {
             return Ok(false);
         };
@@ -1070,7 +1072,7 @@ impl HostRuntime {
                 "remote control is paused on this Host".into(),
             ));
         }
-        if !client.terminal_enabled {
+        if client.kind != deskpane_protocol::code::Kind::App || !client.terminal_enabled {
             return Err((
                 ErrorCode::TerminalPermissionDenied,
                 "terminal permission has not been granted to this device on the Host".into(),
@@ -1106,7 +1108,7 @@ impl HostRuntime {
                 "remote control is paused on this Host".into(),
             ));
         }
-        if !client.file_transfer_enabled {
+        if client.kind != deskpane_protocol::code::Kind::App || !client.file_transfer_enabled {
             return Err((
                 ErrorCode::FileTransferPermissionDenied,
                 "file transfer permission has not been granted to this device on the Host".into(),
@@ -1360,7 +1362,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
     }
     // First message must be either PairRequest or Hello.
     let (first_msg,intent) =
-        match tokio::time::timeout(Duration::from_secs(10), crate::short_id::initial(&mut stream,&runtime,ip)).await {
+        match tokio::time::timeout(Duration::from_secs(10), crate::short_id::initial(&mut stream,&runtime,ip,iroh_conn.as_ref().map(|c| c.remote_id()))).await {
             Ok(Ok(Some(msg))) => msg,
             Ok(Ok(None)) => return,
             Ok(Err(_)) => {
@@ -1435,6 +1437,15 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
         }
         MessageBody::Hello(hello) => {
+            #[cfg(feature = "browser-tests")]
+            if let Some(conn) = &iroh_conn {
+                for reason in ["revoked", "taken_over"] {
+                    if runtime.drop_browser_frame(reason) {
+                        conn.close(0u32.into(), reason.as_bytes());
+                        return;
+                    }
+                }
+            }
             let independent_session = matches!(
                 hello.session,
                 Some(
@@ -1458,9 +1469,14 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 _ = lost, if !independent_session => (),
                 _ = stop.changed(), if !independent_session => {
                     if let Some(c) = &transport {
-                        let taken = runtime.codes().host
-                            .guest(*c.remote_id().as_bytes()).is_some_and(|g| g.taken_over());
-                        if taken { c.close(0u32.into(), b"taken_over"); }
+                        let codes = runtime.codes();
+                        let revoked = codes.live.as_ref().is_some_and(|(id, _, _)|
+                            codes.revoked_desktop == Some(*id));
+                        if revoked {
+                            c.close(0u32.into(), b"revoked");
+                        } else if codes.host.guest(*c.remote_id().as_bytes()).is_some_and(|g| g.taken_over()) {
+                            c.close(0u32.into(), b"taken_over");
+                        }
                     }
                 },
                 _ = handle_control_session(&mut stream, runtime.clone(), hello, iroh_conn, route_ticket, disconnect, intent) => (),
@@ -2010,6 +2026,28 @@ async fn start_save(
     rx
 }
 
+/// Chosen only after authenticating the credential against Host state.
+/// A paired browser owns a normal paired desktop slot, with browser media
+/// and input limits. It never gains app services through Hello flags.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Guest,
+    Browser,
+    App,
+}
+
+impl Access {
+    fn authenticated(temporary: bool, client: &PairedClient) -> Self {
+        if temporary {
+            Self::Guest
+        } else if client.kind == deskpane_protocol::code::Kind::Browser {
+            Self::Browser
+        } else {
+            Self::App
+        }
+    }
+}
+
 async fn handle_control_session<S>(
     stream: &mut S,
     runtime: Arc<HostRuntime>,
@@ -2045,9 +2083,10 @@ async fn handle_control_session<S>(
         let checking = runtime.codes().checking.contains(&crate::short_id::key(&hello.client_id));
         let client_flags =
             paired(&mut st, &hello).filter(|_| !checking).and_then(|c| {
-                let browser = visitor || c.kind == deskpane_protocol::code::Kind::Browser;
-                (!browser || matches!(hello.session, None | Some(deskpane_protocol::SessionRequest::Desktop)))
-                    .then_some((c.clipboard_enabled, c.file_transfer_enabled, browser))
+                let access = Access::authenticated(visitor, c);
+                (access == Access::App || matches!(hello.session, None | Some(deskpane_protocol::SessionRequest::Desktop)))
+                    .then_some((access == Access::App && c.clipboard_enabled,
+                        access == Access::App && c.file_transfer_enabled, access))
             });
         match (refreshed, client_flags) {
             (Err(e), _) => {
@@ -2055,7 +2094,7 @@ async fn handle_control_session<S>(
                 Err("deskpane:pairing_verification_failed")
             }
             (Ok(()), None) => Err("deskpane:invalid_token"),
-            (Ok(()), Some((clipboard_enabled, file_transfer_enabled, browser))) => Ok((
+            (Ok(()), Some((clipboard_enabled, file_transfer_enabled, access))) => Ok((
                 runtime.control_tx.subscribe(),
                 *runtime.text_epoch.borrow(),
                 st.host_id.clone(),
@@ -2064,8 +2103,7 @@ async fn handle_control_session<S>(
                 clipboard_enabled,
                 file_transfer_enabled,
                 st.selected_display_id.clone(),
-                browser || st.temporary.iter().any(|c| c.client_id == hello.client_id
-                    && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes())),
+                access,
             )),
         }
     };
@@ -2078,7 +2116,7 @@ async fn handle_control_session<S>(
         mut clipboard_enabled,
         mut file_transfer_enabled,
         preferred_display_id,
-        guest,
+        access,
     ) = match verified {
         Ok(verified) => verified,
         Err(message) => {
@@ -2140,7 +2178,9 @@ async fn handle_control_session<S>(
     let sharing_refused = |id| {
         WireMessage::v1(MessageBody::Error(ErrorMessage {
             code: ErrorCode::Unauthorized,
-            message: deskpane_i18n::plain_diagnostic(id).into(),
+            // Older apps can recognize other diagnostics but still expect
+            // this refusal as plain English. Browsers translate the IDs.
+            message: session_diagnostic(id, diagnostic_ids && access != Access::App).into(),
             fatal: true,
         }))
     };
@@ -2407,7 +2447,7 @@ async fn handle_control_session<S>(
     let session_id = Uuid::new_v4().to_string();
     let bridge = runtime.service_clipboard.as_ref();
     let supports_desktop_input = desktop.desktop_control_supported();
-    let supports_clipboard = !guest && desktop.clipboard_supported()
+    let supports_clipboard = access == Access::App && desktop.clipboard_supported()
         && (runtime.service_gate.is_none()
             || (hello.capabilities.clipboard_text && bridge.is_some()));
     #[cfg(target_os = "linux")]
@@ -2439,11 +2479,11 @@ async fn handle_control_session<S>(
     let pcm =
         hello.capabilities.pcm_s16le && hello.capabilities.audio_stream && supports_audio_stream;
     let host_scene =
-        !guest && hello.capabilities.host_scene && video_policy && runtime.scene_source.is_some();
+        access == Access::App && hello.capabilities.host_scene && video_policy && runtime.scene_source.is_some();
     let virtual_display = runtime
         .virtual_display
         .clone()
-        .filter(|_| !guest && hello.capabilities.virtual_display && supports_desktop_input);
+        .filter(|_| access == Access::App && hello.capabilities.virtual_display && supports_desktop_input);
     let mut preferences = if host_scene && hello.capabilities.app_scene {
         let store = runtime.store.clone();
         let id = hello.client_id.clone();
@@ -2464,7 +2504,7 @@ async fn handle_control_session<S>(
     slot_guard.gamepad = {
         let mut st = runtime.state.lock().await;
         let allowed = independent
-            && !guest && hello.capabilities.gamepad
+            && access == Access::App && hello.capabilities.gamepad
             && paired(&mut st, &hello).is_some_and(|c| c.gamepad_enabled);
         match &runtime.gamepad_source {
             Some(open) if allowed => {
@@ -2533,11 +2573,11 @@ async fn handle_control_session<S>(
     // `paired` also accepts a temporary session, which must not replace the Host.
     let updates = hello.capabilities.host_update.as_deref() == Some("")
         && hello.capabilities.control_state
-        && !guest;
+        && access == Access::App;
     let mut update = crate::update::Visit::default();
     let mut confirm_update = updates && hello.capabilities.host_update_commit;
     let mut committed = runtime.update_committed.clone();
-    let webrtc_lan = guest && hello.capabilities.webrtc_lan && independent && host_control_enabled
+    let webrtc_lan = access != Access::App && hello.capabilities.webrtc_lan && independent && host_control_enabled
         && hello.capabilities.video_stream && hello.capabilities.control_state;
     let full_ice = webrtc_lan && hello.capabilities.webrtc_ice == Some(true);
     let negotiated_caps = Capabilities {
@@ -3241,6 +3281,9 @@ async fn handle_control_session<S>(
                                 let status = update.request(runtime.updater, request, allowed);
                                 outbound.push(WireMessage::v1(MessageBody::HostUpdateStatus(status)));
                             }
+                            MessageBody::HostUpdate(_) if access != Access::App => {
+                                outbound.push(WireMessage::v1(denied_update()));
+                            }
                             MessageBody::Pong(pong) => update.pong(pong),
                             MessageBody::SelectDisplay(sel) => {
                                 if let Some(found) = displays.iter().find(|d| d.id == sel.display_id) {
@@ -3406,10 +3449,10 @@ async fn handle_control_session<S>(
                                 runtime.gamepad.lock().unwrap().update(claim, next);
                             }
                             MessageBody::InputEvent(ev) => {
-                                if direct != rtc.is_some() || (guest && !network_selected) { continue; }
-                                // Serialize guest input with replacement and revocation,
+                                if direct != rtc.is_some() || (access != Access::App && !network_selected) { continue; }
+                                // Serialize browser and guest input with replacement and revocation,
                                 // including commands that were buffered in SCTP.
-                                let _grant = if guest {
+                                let _grant = if access != Access::App {
                                     let mut state = runtime.state.lock().await;
                                     if !state.control_enabled || paired(&mut state, &hello).is_none() {
                                         slot_guard.release_input();

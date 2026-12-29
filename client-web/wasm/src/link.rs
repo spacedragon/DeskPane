@@ -42,7 +42,7 @@ const REDEEM_LIMIT: Duration = Duration::from_secs(20);
 /// Frames read at the same time. A relay path can hold many at 60 fps.
 const READS: usize = 32;
 
-/// Session keys remain memory-only. Code visits can restore a tab identity.
+/// Session keys remain memory-only. Each code identity belongs to one Host.
 #[wasm_bindgen]
 pub struct Client {
     pub(crate) identity: SecretKey,
@@ -55,6 +55,31 @@ pub struct Client {
 
 pub(crate) fn release(endpoint: Endpoint) {
     spawn_local(async move { endpoint.close().await });
+}
+
+async fn reply(recv: &mut RecvStream, max: usize) -> Option<Vec<u8>> {
+    let mut head = [0; 4];
+    recv.read_exact(&mut head).await.ok()?;
+    let length = u32::from_be_bytes(head) as usize;
+    if !(1..=max).contains(&length) {
+        return None;
+    }
+    let mut bytes = vec![0; length];
+    recv.read_exact(&mut bytes).await.ok()?;
+    Some(bytes)
+}
+
+// Only read the application close from this authenticated Host connection.
+// Never promote a transport diagnostic or an arbitrary peer string to a reason.
+fn close_reason(conn: &Connection) -> &'static str {
+    match conn.close_reason() {
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => match close.reason.as_ref() {
+            b"taken_over" => "taken_over",
+            b"revoked" => "revoked",
+            _ => "",
+        },
+        _ => "",
+    }
 }
 
 fn rtt(conn: &Connection) -> Option<Duration> {
@@ -76,6 +101,26 @@ impl Client {
         })
     }
 
+    /// Only a durable acknowledgment permits the page to claim removal
+    /// on both sides. Never open a desktop or fall back to a legacy request.
+    pub async fn unpair(&self) -> Result<(), JsValue> {
+        let token = self.token.borrow().clone().ok_or_else(|| refused("storage"))?;
+        let endpoint = self.bind().await?;
+        let acknowledged = timeout(HOST_LIMIT, async {
+            let conn = self.dial(&endpoint).await.ok()?;
+            let (mut tx, mut rx) = conn.open_bi().await.ok()?;
+            let body = serde_json::to_vec(&serde_json::json!({
+                "version":1, "type":"unpair_browser", "payload":{"auth_token":token}
+            })).ok()?;
+            tx.write_all(&(body.len() as u32).to_be_bytes()).await.ok()?;
+            tx.write_all(&body).await.ok()?;
+            let raw: serde_json::Value = serde_json::from_slice(&reply(&mut rx, 512).await?).ok()?;
+            (raw["version"] == 1 && raw["type"] == "browser_unpaired").then_some(())
+        }).await;
+        release(endpoint);
+        acknowledged.ok().flatten().ok_or_else(|| refused("unpair_offline"))
+    }
+
     /// Ends the current attempt, if any.
     pub fn abort(&self) {
         if let Some(endpoint) = self.endpoint.borrow_mut().abort() {
@@ -86,7 +131,7 @@ impl Client {
     /// Opens a desktop session, or opens it again after the connection was
     /// lost. A Linux Host may first ask someone sitting in front of it, which
     /// `abort` can end. Opening again ends an attempt that is still running.
-    pub async fn open(&self, sound: bool, automatic: bool) -> Result<Session, JsValue> {
+    pub async fn open(&self, sound: bool, automatic: bool, take_over: bool) -> Result<Session, JsValue> {
         self.abort();
         let attempt = self.endpoint.borrow().newest();
         let endpoint = self.bind().await?;
@@ -95,7 +140,7 @@ impl Client {
             release(endpoint);
             return Err(refused("connection_lost"));
         }
-        let session = self.greet(&endpoint, sound, automatic).await;
+        let session = self.greet(&endpoint, sound, automatic, take_over && !automatic).await;
         // Whoever began a newer attempt has already released this endpoint.
         let Some(endpoint) = self.endpoint.borrow_mut().finish(attempt) else {
             return Err(refused("connection_lost"));
@@ -123,7 +168,7 @@ impl Client {
         Ok(endpoint)
     }
 
-    async fn greet(&self, endpoint: &Endpoint, sound: bool, automatic: bool) -> Result<Session, JsValue> {
+    async fn greet(&self, endpoint: &Endpoint, sound: bool, automatic: bool, take_over: bool) -> Result<Session, JsValue> {
         if timeout(RELAY_LIMIT, endpoint.online()).await.is_err() {
             return Err(refused("relay_unreachable"));
         }
@@ -150,27 +195,50 @@ impl Client {
                 let mut wire = serde_json::to_value(hello).ok()?;
                 wire["payload"]["capabilities"]["guest_takeover"] = true.into();
                 wire["payload"]["automatic"] = automatic.into();
+                if take_over {
+                    wire["payload"]["take_over"] = true.into();
+                }
                 let data = serde_json::to_vec(&wire).ok()?;
                 send.write_all(&(data.len() as u32).to_be_bytes()).await.ok()?;
                 send.write_all(&data).await.ok()?;
             }
             loop {
-                match read_message(&mut recv).await.ok()??.body {
+                let bytes = reply(&mut recv, deskpane_protocol::MAX_FRAME_BYTES).await?;
+                let message: WireMessage = serde_json::from_slice(&bytes).ok()?;
+                message.validate().ok()?;
+                match message.body {
                     // Sent while the Host waits for consent. It takes any
                     // answer before `welcome` for a cancellation.
                     MessageBody::Ping(_) => {}
-                    body => return Some((send, recv, body)),
+                    body => return Some((send, recv, body, bytes)),
                 }
             }
         }
         .await;
         match greeting {
-            Some((send, recv, MessageBody::Welcome(welcome))) => {
+            Some((send, recv, MessageBody::Welcome(welcome), _)) => {
                 let welcome = serde_json::to_string(&welcome).expect("a welcome is valid JSON");
                 Ok(Session::start(endpoint.clone(), conn, send, recv, welcome))
             }
-            Some((.., MessageBody::Error(e))) => Err(host_error(&e)),
-            _ => Err(refused("connection_lost")),
+            Some((.., MessageBody::Error(e), bytes)) => {
+                let error = host_error(&e);
+                if e.code == deskpane_protocol::ErrorCode::SessionBusy {
+                    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        let payload = &raw["payload"];
+                        if payload["holder"] == "guest" {
+                            let name = deskpane_protocol::code::clean_name(payload["name"].as_str().unwrap_or_default());
+                            let _ = js_sys::Reflect::set(&error, &"holder".into(), &"guest".into());
+                            let _ = js_sys::Reflect::set(&error, &"guestName".into(), &name.into());
+                        }
+                    }
+                }
+                Err(error)
+            }
+            _ => Err(match close_reason(&conn) {
+                "revoked" => failure("host", "unauthorized", "deskpane:revoked"),
+                "taken_over" => failure("host", "session_busy", "taken_over"),
+                _ => refused("connection_lost"),
+            }),
         }
     }
 
@@ -279,7 +347,7 @@ impl Session {
 
     /// Starts delivery. The callbacks get `message(json)`,
     /// `video(epoch, seq, key, codec, capture_us, bytes)`, `gap(epoch, why)`,
-    /// `audio(stream, seq, bytes)` and once `closed()`.
+    /// `audio(stream, seq, bytes)` and once `closed(reason)`.
     pub fn listen(
         &self,
         message: Function,
@@ -303,11 +371,9 @@ impl Session {
                 }
             }
             shared.stop();
-            let taken = matches!(shared.conn.close_reason(),
-                Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
-                    if close.reason.as_ref() == b"taken_over");
+            let reason = close_reason(&shared.conn);
             shared.conn.close(0u32.into(), b"session ended");
-            let _ = closed.call1(&JsValue::NULL, &taken.into());
+            let _ = closed.call1(&JsValue::NULL, &reason.into());
         });
     }
 

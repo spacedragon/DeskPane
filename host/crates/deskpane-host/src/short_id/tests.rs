@@ -517,7 +517,7 @@ async fn locate_uses_only_the_tls_peer_address_family() {
             )
             .await
             .unwrap();
-            assert!(initial(&mut host, &f.rt, Some(peer.ip())).await.unwrap().is_none());
+            assert!(initial(&mut host, &f.rt, Some(peer.ip()), None).await.unwrap().is_none());
             let mut data = vec![0; client.read_u32().await.unwrap() as usize];
             client.read_exact(&mut data).await.unwrap();
             let reply: serde_json::Value = serde_json::from_slice(&data).unwrap();
@@ -551,7 +551,7 @@ async fn locate_exhaustion_and_frame_limit() {
         .await
         .unwrap();
         assert!(
-            initial(&mut rx, &f.rt, Some(std::net::Ipv4Addr::LOCALHOST.into()))
+            initial(&mut rx, &f.rt, Some(std::net::Ipv4Addr::LOCALHOST.into()), None)
                 .await
                 .unwrap()
                 .is_none()
@@ -2135,7 +2135,10 @@ async fn browser_scope_and_host_diagnostics() {
         .await;
     let token = token(result);
     let saved = f.rt.store.read_current().unwrap().paired_clients.remove(0);
-    assert!(display_name(&saved).starts_with(&format!("Browser {} · ", &ep.id().to_string()[..8])));
+    assert_eq!(display_name(&saved, std::slice::from_ref(&saved)), saved.client_name);
+    let mut other = saved.clone();
+    other.client_id = "other".into();
+    assert!(display_name(&saved, &[other]).ends_with(&ep.id().to_string()[..8]));
     assert!(
         !saved.gamepad_enabled
             && !saved.clipboard_enabled
@@ -2642,4 +2645,158 @@ async fn live_number_tracks_dispatch_instead_of_disk_latency() {
         assert_eq!(sent.get(), !timeout);
         assert_eq!(writes.get(), 2);
     }
+}
+
+#[tokio::test]
+async fn paired_browser_has_desktop_media_but_cannot_enable_app_services_or_update() {
+    use deskpane_protocol::{HostUpdate, HostUpdateStatus, UpdateFailure};
+    let f = Fixture::new().await;
+    let ep = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let auth = token(f.exchange(&ep, &code, None, Some(f.pass())).await.1);
+    let id = deskpane_iroh::device_id(ep.id());
+    assert!(!f.rt.set_terminal_enabled(&id, true).await.unwrap());
+    assert!(!f.rt.set_file_transfer_enabled(&id, true).await.unwrap());
+    assert!(!f.rt.set_gamepad_enabled(&id, true).await.unwrap());
+    assert!(!f.rt.set_clipboard_enabled(&id, &auth, true).await.unwrap());
+
+    let conn = ep
+        .connect(f.addr.clone(), deskpane_iroh::ALPN_V2)
+        .await
+        .unwrap();
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    let caps = Capabilities {
+        host_update: Some(String::new()),
+        host_update_commit: true,
+        control_state: true,
+        gamepad: true,
+        virtual_display: true,
+        clipboard_text: true,
+        file_clipboard: true,
+        video_stream: true,
+        video_visibility: true,
+        desktop_input: true,
+        webrtc_lan: true,
+        ..Default::default()
+    };
+    write_message(
+        &mut tx,
+        &WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: id.clone(),
+            client_name: "App".into(),
+            auth_token: auth.clone(),
+            capabilities: caps,
+            session: None,
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w) = read_message(&mut rx).await.unwrap().unwrap().body else {
+        panic!("no welcome")
+    };
+    let caps = w.capabilities;
+    assert!(caps.video_stream && caps.webrtc_lan);
+    assert!(!caps.gamepad && !caps.virtual_display && !caps.clipboard_text && !caps.file_clipboard);
+    assert!(caps.host_update.is_none() && !caps.host_update_commit);
+    for action in [HostUpdate::Check, HostUpdate::Install] {
+        write_message(&mut tx, &WireMessage::v1(MessageBody::HostUpdate(action)))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let MessageBody::HostUpdateStatus(status) =
+                    read_message(&mut rx).await.unwrap().unwrap().body
+                {
+                    assert!(matches!(
+                        status,
+                        HostUpdateStatus::Failed {
+                            reason: UpdateFailure::Control
+                        }
+                    ));
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert!(f.rt.revoke_client(&id).await.unwrap());
+    timeout(Duration::from_secs(3), async {
+        while matches!(read_message(&mut rx).await, Ok(Some(_))) {}
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        f.desktop(&ep, &auth, false, false).await.1,
+        MessageBody::Error(_)
+    ));
+}
+
+#[tokio::test]
+async fn rollback_cannot_promote_a_browser_and_only_its_owner_can_unpair() {
+    let f = Fixture::new().await;
+    let browser = endpoint().await;
+    let app = endpoint().await;
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let auth = token(f.exchange(&browser, &code, None, Some(f.pass())).await.1);
+    let code = f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
+    let fresh = endpoint().await;
+    let (_pair, mut tx, mut rx, verified) = start_exchange(&f, &fresh, &code).await;
+    let finish = verified
+        .finish("App".into(), Kind::App, Some(app.secret_key()))
+        .unwrap();
+    write(&mut tx, finish).await.ok().unwrap();
+    let other = token(read(&mut rx).await.ok().unwrap());
+    let disk = std::fs::read(f._dir.path().join("host_state.json")).unwrap();
+    // The old schema skips unknown fields. Even an old trust migration
+    // granting every app full rights never receives the browser token.
+    let legacy: crate::config::HostState = serde_json::from_slice(&disk).unwrap();
+    assert_eq!(legacy.paired_clients.len(), 1);
+    assert!(legacy.paired_clients[0].auth_token == other);
+    let devices = crate::local::saved_devices(f._dir.path()).unwrap();
+    assert_eq!(devices.len(), 2);
+    let snapshot = crate::local::Snapshot {
+        devices,
+        clipboard_allowed: true,
+        ..Default::default()
+    };
+    assert!(!snapshot.withholds());
+    assert!(snapshot
+        .devices
+        .iter()
+        .any(|d| d.name.starts_with("Browser ") && !d.terminal && !d.file_transfer));
+    let remove = async |ep: &Endpoint, secret: &str| {
+        let conn = ep
+            .connect(f.addr.clone(), deskpane_iroh::ALPN_V2)
+            .await
+            .unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        write_json(
+            &mut tx,
+            serde_json::json!({
+                "version":1,"type":"unpair_browser","payload":{"auth_token":secret}
+            }),
+        )
+        .await
+        .unwrap();
+        let Ok(n) = rx.read_u32().await else {
+            return false;
+        };
+        assert!(n < 512);
+        let mut bytes = vec![0; n as usize];
+        rx.read_exact(&mut bytes).await.unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["type"] == "browser_unpaired"
+    };
+    assert!(!remove(&app, &auth).await);
+    assert!(!remove(&app, &other).await);
+    assert!(!remove(&browser, &other).await);
+    assert_eq!(f.rt.store.read_current().unwrap().paired_clients.len(), 2);
+    assert!(remove(&browser, &auth).await);
+    let left = f.rt.store.read_current().unwrap().paired_clients;
+    assert_eq!(left.len(), 1);
+    assert!(left[0].auth_token == other);
+    assert!(matches!(
+        f.desktop(&browser, &auth, false, false).await.1,
+        MessageBody::Error(_)
+    ));
 }
