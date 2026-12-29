@@ -14,10 +14,12 @@ const TEXT = {
   number: ['Short number', '短号', '短號'],
   code: ['Code', '码', '碼'],
   code_hint: [
-    'Enter the six characters from the Host. Uppercase and lowercase both work. On a shared computer, end your visit before you leave.',
-    '输入主机上的 6 位码，不分大小写。在公用电脑上，请在离开前结束访问。',
-    '輸入主機上的 6 位碼，不分大小寫。在公用電腦上，請在離開前結束存取。'],
-  legacy: ['Use an older session key', '使用旧版临时连接码', '使用舊版臨時連線碼'],
+    'Enter the six-character code on the Host. Uppercase and lowercase both work.',
+    '输入主机上的 6 位码，不分大小写。',
+    '輸入主機上的 6 位碼，不分大小寫。'],
+  browser: ['Browser', '浏览器', '瀏覽器'],
+  host_more: ['More options for {name}', '“{name}”的更多选项', '「{name}」的更多選項'],
+  legacy: ['Use a legacy session key', '使用旧版会话密钥', '使用舊版工作階段金鑰'],
   choose_visit: ['Choose a visit', '选择访问', '選擇存取'],
   unfinished: ['Your last connection did not finish', '上次连接未完成', '上次連線未完成'],
   recover: ['Retry last connection', '重试上次连接', '重試上次連線'],
@@ -46,16 +48,61 @@ const TEXT = {
   e_finish_busy: ['The guest list is full. End a visit on the Host and try again.', '访客已满，请在主机上结束一个访问后再试。', '訪客已滿，請在主機上結束一個存取後再試。'],
   e_finish_refused: ['The Host declined the visit. Check remote access and request a new code.', '主机拒绝了访问，请确认已开启本机被控并获取新码。', '主機拒絕了存取，請確認已啟用本機受控並取得新碼。'],
   e_wrong_code: ['The code is incorrect, expired or withdrawn. Check it or create another on the Host.', '码不正确、已过期或已撤销，请在主机上确认或重新生成。', '碼不正確、已過期或已撤銷，請在主機上確認或重新產生。'],
-  e_long_term: [
-    'Browser pairing is not available yet. This counted as one attempt. The code remains valid. Request a temporary code for this browser.',
-    '浏览器暂不支持长期配对。本次计一次尝试，码仍然有效。请向主机获取临时使用的码。',
-    '瀏覽器暫不支援長期配對。本次計一次嘗試，碼仍然有效。請向主機取得臨時使用的碼。'],
+  hosts: ['My Hosts', '我的主机', '我的主機'],
+  privacy: [
+    'On a shared computer, use a temporary code and end your visit before leaving.',
+    '公用电脑上请勿长期配对，离开前请结束访问。',
+    '公用電腦上請勿長期配對，離開前請結束存取。'],
+  iphone: ['On iPhone, add this site to your Home Screen.', '建议将此网站添加到 iPhone 主屏幕。', '建議將此網站加入 iPhone 主畫面。'],
+  remembered: [
+    'This browser remembers “{name}”. Clearing site data or closing a private window can erase the pairing.',
+    '此浏览器已记住“{name}”。清除网站数据或关闭隐私窗口可能会丢失配对。',
+    '此瀏覽器已記住「{name}」。清除網站資料或關閉私密視窗可能會遺失配對。'],
+  dismiss: ['Got it', '知道了', '知道了'],
+  unpair: ['Unpair', '取消配对', '取消配對'],
+  unpairing: ['Unpairing…', '正在取消配对…', '正在取消配對…'],
+  unpair_question: ['Unpair this browser from “{name}”? You will need a new code to connect.', '取消此浏览器与“{name}”的配对？之后需要新码才能连接。', '取消此瀏覽器與「{name}」的配對？之後需要新碼才能連線。'],
+  e_unpaired: ['Pairing removed from this browser and the Host.', '已在此浏览器和主机两端取消配对。', '已在此瀏覽器和主機兩端取消配對。'],
+  e_unpair_offline: ['Removed from this browser. The Host did not confirm removal. Check its device list and remove this browser there if it remains.', '此浏览器已取消配对，主机未确认移除。请检查主机设备列表，如仍有此浏览器，请将其移除。', '此瀏覽器已取消配對，主機未確認移除。請檢查主機裝置清單，如仍有此瀏覽器，請將其移除。'],
+  e_unpair_storage: ['Could not clear the browser record. Allow site storage, retry and check the Host’s device list.', '无法清除此浏览器的配对记录，请允许网站存储后重试，并检查主机设备列表。', '無法清除此瀏覽器的配對記錄，請允許網站儲存資料後重試，並檢查主機裝置清單。'],
+  take_over: ['Take over', '接管', '接管'],
+  visitor: ['Guest', '访客', '訪客'],
+  take_over_question: ['Guest “{guest}” is using “{name}”. Taking over will disconnect them.', '临时访客“{guest}”正在使用“{name}”。接管后，对方会断开。', '臨時訪客「{guest}」正在使用「{name}」。接管後，對方會中斷連線。'],
+  move: ['Open in this tab', '在此标签页中打开', '在此分頁中開啟'],
+  move_question: ['“{name}” is open in another tab. Disconnect that tab and open here?', '“{name}”已在其他标签页打开。断开那里的连接，在此打开？', '「{name}」已在其他分頁開啟。中斷該分頁的連線，在此開啟？'],
+  e_move_timeout: ['The other tab did not respond. Disconnect it there and try again.', '其他标签页未响应。请在该页断开后重试。', '其他分頁未回應。請在該分頁中斷連線後重試。'],
+  e_pair_moved: ['Opened in another tab. Continue there.', '已在其他标签页打开，请在那里继续。', '已在其他分頁開啟，請在該處繼續。'],
+  e_pair_taken: ['A paired device took over this Host. Connect again when it disconnects.', '已配对设备接管了此主机，请在对方断开后重新连接。', '已配對裝置接管了此主機，請在對方中斷連線後重新連線。'],
+  e_pair_disabled: [
+    'Remote control is paused on the Host. Your pairing is still valid. Resume control on the Host, then reconnect.',
+    '主机已暂停“本机被控”，配对仍然有效。请在主机上重新开启后再连接。',
+    '主機已暫停「本機受控」，配對仍然有效。請在主機上重新開啟後再連線。'],
+  e_control_disabled: [
+    'Remote control is paused on the Host. Resume control on the Host, then reconnect within the remaining time.',
+    '主机已暂停“本机被控”。请在主机上重新开启，并在剩余时间内重连。',
+    '主機已暫停「本機受控」。請在主機上重新開啟，並在剩餘時間內重新連線。'],
+  e_pair_busy: ['Another device is using this Host. Try again when it disconnects.', '其他设备正在使用此主机，请在对方断开后重试。', '其他裝置正在使用此主機，請在對方中斷連線後重試。'],
+  e_pair_prepare: [
+    'Browser pairing storage failed before confirmation. The code was not used. Allow site storage, free space or leave private browsing, then try again.',
+    '浏览器未能保存配对，尚未使用此码。请允许网站存储、释放空间或退出隐私浏览后重试。',
+    '瀏覽器未能儲存配對，尚未使用此碼。請允許網站儲存資料、釋出空間或退出私密瀏覽後重試。'],
+  e_pair_storage: [
+    'Browser pairing storage is unavailable or full. Allow site storage, free space or leave private browsing, then retry the last connection if shown.',
+    '浏览器无法保存或读取配对，可能空间已满。请允许网站存储、释放空间或退出隐私浏览。如有未完成的连接，请重试。',
+    '瀏覽器無法儲存或讀取配對，可能空間已滿。請允許網站儲存資料、釋出空間或退出私密瀏覽。如有未完成的連線，請重試。'],
+  e_pair_missing: ['The saved pairing is gone. Pair again and remove the old browser from the Host’s device list.', '已保存的配对已丢失。请重新配对，并在主机设备列表移除旧浏览器。', '已儲存的配對已遺失。請重新配對，並在主機裝置清單移除舊瀏覽器。'],
+  e_pair_changed: ['The pairing changed in another tab. Check My Hosts before reconnecting.', '其他标签页已更改配对，请在“我的主机”中确认后重新连接。', '其他分頁已更改配對，請在「我的主機」中確認後重新連線。'],
+  e_pair_removed: ['The Host no longer recognizes this browser. Pair again with a new code or unpair to remove the saved record.', '主机已不再认可此浏览器。请用新码重新配对，或取消配对以移除本地记录。', '主機已不再認可此瀏覽器。請用新碼重新配對，或取消配對以移除本機記錄。'],
   e_code_used: ['This code was already used. Create another on the Host.', '此码已被使用，请在主机上重新生成。', '此碼已被使用，請在主機上重新產生。'],
   e_used_retry: ['This code was used. Select Retry last connection or request a new code.', '此码已被使用，请选择“重试上次连接”或获取新码。', '此碼已被使用，請選擇「重試上次連線」或取得新碼。'],
   e_retry_unknown: ['Your last connection cannot be recovered. Enter the short number and code again.', '上次连接已无法恢复，请重新输入短号和码。', '上次連線已無法恢復，請重新輸入短號和碼。'],
   e_retry_code: ['Enter the previous code, or cancel and connect with a new code.', '请输入上次使用的码，或取消后用新码重新连接。', '請輸入上次使用的碼，或取消後用新碼重新連線。'],
   e_storage: ['This tab could not keep your visit. Allow site storage or try another browser.', '此标签页无法保存访问凭据，请允许网站存储或换用其他浏览器。', '此分頁無法儲存存取憑證，請允許網站儲存資料或改用其他瀏覽器。'],
-  e_sharing: ['The Host needs permission to share its desktop. Allow sharing on the Host, then reconnect.', '主机尚未获准共享桌面，请在主机上允许共享后重新连接。', '主機尚未獲准分享桌面，請在主機上允許分享後重新連線。'],
+  e_sharing_denied: [
+    'The system declined desktop sharing. Open remote access on the Host, allow sharing in system settings and reconnect.',
+    '系统拒绝了桌面共享。请在主机打开“本机被控”，在系统设置中允许共享后重连。',
+    '系統拒絕了桌面分享。請在主機開啟「本機受控」，在系統設定中允許分享後重新連線。'],
+  e_sharing: ['The Host needs permission to share its desktop. Allow sharing under remote access on the Host, then reconnect.', '主机尚未获准共享桌面，请在主机“本机被控”中允许共享后重新连接。', '主機尚未獲准分享桌面，請在主機「本機受控」中允許分享後重新連線。'],
   e_unauthorized: ['The Host declined access. Check its remote access settings and reconnect.', '主机未允许访问，请检查主机的本机被控设置后重新连接。', '主機未允許存取，請檢查主機的本機受控設定後重新連線。'],
   e_lock_timeout: ['The previous page is still closing. Wait a moment and reload this tab.', '上一页仍在关闭，请稍后刷新此标签页。', '上一頁仍在關閉，請稍後重新整理此分頁。'],
   e_duplicate: ['This visit is open in another tab. Return to that tab to continue.', '此访问已在其他标签页打开，请返回原标签页继续。', '此存取已在其他分頁開啟，請返回原分頁繼續。'],
@@ -63,17 +110,17 @@ const TEXT = {
   e_ended: ['The Host no longer allows this visit. Request a new code.', '主机已结束此次访问，请获取新码。', '主機已結束此次存取，請取得新碼。'],
   e_end_offline: ['This tab forgot the visit but could not notify the Host. The Host may keep it for five minutes after disconnection. End it there to stop access immediately.', '此标签页已清除访问凭据，但未能通知主机。主机可能在断开后保留访问 5 分钟，如需立即停止访问，请在主机上结束。', '此分頁已清除存取憑證，但未能通知主機。主機可能在中斷後保留存取 5 分鐘，如需立即停止存取，請在主機上結束。'],
 
-  key: ['Session key', '临时连接码', '臨時連線碼'],
+  key: ['Legacy session key', '会话密钥', '工作階段金鑰'],
   key_hint: [
-    'On the computer you want to reach, open DeskPane, turn on remote access and choose “Create and copy session key”.',
-    '在要访问的电脑上打开 DeskPane，开启“本机被控”，然后选择“生成并复制临时连接码”。',
-    '在要存取的電腦上開啟 DeskPane，啟用「本機受控」，然後選擇「產生並複製臨時連線碼」。'],
+    'On the computer you want to reach, open DeskPane, turn on remote access and copy the session key for browsers.',
+    '在要访问的电脑上打开 DeskPane，开启“本机被控”，然后复制供浏览器使用的会话密钥。',
+    '在要存取的電腦上開啟 DeskPane，啟用「本機受控」，然後複製供瀏覽器使用的工作階段金鑰。'],
   key_private: [
-    'This session key works once. Closing or reloading the page ends this session.',
-    '旧版临时连接码只能使用一次，关闭或刷新页面即结束此次会话。',
-    '舊版臨時連線碼只能使用一次，關閉或重新整理頁面即結束此次工作階段。'],
+    'This legacy session key works once. Closing or reloading the page ends this session.',
+    '旧版会话密钥只能使用一次，关闭或刷新页面即结束此次会话。',
+    '舊版工作階段金鑰只能使用一次，關閉或重新整理頁面即結束此次工作階段。'],
   connect: ['Connect', '连接', '連線'],
-  new_key: ['Enter a new key', '输入新的连接码', '輸入新的連線碼'],
+  new_key: ['Enter a new key', '输入新的会话密钥', '輸入新的工作階段金鑰'],
 
   connecting: ['Connecting…', '正在连接…', '正在連線…'],
   connecting_hint: [
@@ -161,19 +208,19 @@ const TEXT = {
   e_load: ['The page could not be loaded completely. Reload it', '页面未能完整加载，请刷新', '頁面未能完整載入，請重新整理'],
   e_undecodable: ['This browser cannot decode the Host’s picture', '此浏览器无法解码主机的画面', '此瀏覽器無法解碼主機的畫面'],
   e_no_video: ['This Host does not offer network video', '此主机不提供网络视频', '此主機不提供網路視訊'],
-  e_empty: ['Paste the session key first', '请先粘贴临时连接码', '請先貼上臨時連線碼'],
+  e_empty: ['Paste the session key first', '请先粘贴会话密钥', '請先貼上工作階段金鑰'],
   e_invalid_key: [
     'This is not a complete session key. Copy it again on the Host',
-    '这不是完整的临时连接码，请在主机上重新复制',
-    '這不是完整的臨時連線碼，請在主機上重新複製'],
+    '这不是完整的会话密钥，请在主机上重新复制',
+    '這不是完整的工作階段金鑰，請在主機上重新複製'],
   e_pairing_info: [
     'This is for pairing the DeskPane app. For a browser, create a session key on the Host',
-    '这是用于配对 DeskPane 应用的信息。在浏览器中使用时，请在主机上生成临时连接码',
-    '這是用於配對 DeskPane 應用程式的資訊。在瀏覽器中使用時，請在主機上產生臨時連線碼'],
+    '这是用于配对 DeskPane 应用的信息。在浏览器中使用时，请在主机上生成会话密钥',
+    '這是用於配對 DeskPane 應用程式的資訊。在瀏覽器中使用時，請在主機上產生工作階段金鑰'],
   e_key_spent: [
     'This key was used, withdrawn or has expired. Create a new one on the Host',
-    '此连接码已使用、已撤销或已过期，请在主机上重新生成',
-    '此連線碼已使用、已撤銷或已過期，請在主機上重新產生'],
+    '此会话密钥已使用、已撤销或已过期，请在主机上重新生成',
+    '此工作階段金鑰已使用、已撤銷或已過期，請在主機上重新產生'],
   e_network_unavailable: ['You are offline. Reconnect to the network and try again.', '网络已断开，请联网后重试。', '網路已中斷，請連上網路後重試。'],
   e_relay_unreachable: [
     'The relay cannot be reached. Check the network, a proxy or a content blocker',
@@ -184,7 +231,10 @@ const TEXT = {
     '主机没有响应，请确认它已开机、联网并开启“本机被控”',
     '主機沒有回應，請確認它已開機、連上網路並啟用「本機受控」'],
   e_host_timeout: ['The Host did not answer in time. Try again.', '主机未及时响应，请重试。', '主機未及時回應，請重試。'],
-  e_connection_lost: ['Connection lost. Check your network and try again.', '连接已中断，请检查网络后重试。', '連線已中斷，請檢查網路後重試。'],
+  e_connection_lost: [
+    'Connection lost. The network may be down or remote access may be off on the Host. Check both and try again.',
+    '连接已中断。可能是网络异常，或主机已关闭“本机被控”。请检查后重试。',
+    '連線已中斷。可能是網路異常，或主機已關閉「本機受控」。請檢查後重試。'],
   e_session_busy: [
     'Another device is using this Host. Disconnect it there or try again later',
     '其他设备正在使用此主机，请先断开它或稍后重试',
@@ -233,3 +283,10 @@ export function label(node, text) {
 }
 
 export const all = TEXT;
+
+export function sharingNotice(reason) {
+  if (['deskpane:system_sharing_required', 'deskpane:sharing_required'].includes(reason)) return 'sharing';
+  if (['deskpane:kde_denied', 'deskpane:system_sharing_failed', 'deskpane:sharing_identity_error'].includes(reason)) {
+    return 'sharing_denied';
+  }
+}

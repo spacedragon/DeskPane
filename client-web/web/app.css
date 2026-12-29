@@ -141,3 +141,17 @@ body:has(#session:not([hidden])) { background: var(--chrome); }
 #remaining { font-variant-numeric: tabular-nums; }
 #legacy summary { color: var(--muted); cursor: pointer; padding: 6px 0; }
 #legacy > .hint { margin-top: 8px; }
+
+#host-list, #host-choice { display: grid; gap: 12px; }
+#host-list:empty, #host-status:empty { display: none; }
+#host-list > div { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#host-list > div > div { position: relative; }
+#host-list .unpair { position: absolute; top: 100%; right: 0; z-index: 2; white-space: nowrap; box-shadow: 0 3px 12px #0003; }
+#host-list bdi { flex: 1 1 96px; }
+#hosts, #remembered { overflow-wrap: anywhere; }
+#remembered {
+  position: absolute; z-index: 4; top: 56px; left: 50%; translate: -50%;
+  width: min(440px, calc(100% - 24px)); max-height: calc(100% - 68px); overflow: auto;
+  background: var(--card); color: var(--text); border-radius: 12px; padding: 14px;
+  box-shadow: 0 12px 40px #0008; display: grid; gap: 10px;
+}

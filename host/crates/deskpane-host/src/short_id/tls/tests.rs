@@ -863,11 +863,11 @@ async fn devices_with_the_same_name_can_be_told_apart() {
             desk.pair(device).await;
         }
         let saved = desk.saved();
-        for (client, device) in saved.iter().zip(&devices) {
-            let key = &device.public().to_string()[..8];
-            assert_eq!(client.client_name, "App");
-            assert_eq!(crate::short_id::display_name(client), format!("App {key} · App"));
-        }
+        assert!(saved.iter().all(|client| client.client_name == "App"));
+        let names = [0, 1].map(|i| crate::short_id::display_name(&saved[i], &saved));
+        assert!(names[0] != names[1] && names.iter().all(|name| name.starts_with("App · ")), "{names:?}");
+        // One alone needs no more than its name.
+        assert_eq!(crate::short_id::display_name(&saved[0], &saved[..1]), "App");
     })
     .await
 }

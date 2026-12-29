@@ -77,6 +77,9 @@ impl Peer {
                 let fault = match arg {
                     "finish" => Some("finish"),
                     "result" => Some("result"),
+                    "retry_busy" => Some("retry_busy"),
+                    "taken_over" => Some("taken_over"),
+                    "revoked" => Some("revoked"),
                     _ => None,
                 };
                 json!(rt.browser_fixture(Number::canonical("482913053").unwrap(), fault))

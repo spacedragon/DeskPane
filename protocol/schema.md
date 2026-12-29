@@ -365,6 +365,19 @@ the reconnect every second with `automatic`, and stops after 12 seconds.
 Both flags default to false. The reservation lasts up to five seconds and
 never allows input before the old desktop has finished cleanup.
 
+On a new authenticated QUIC control stream, a paired browser can send
+`unpair_browser` as its first frame with the usual version 1 envelope and
+`payload.auth_token`. The Host derives the only possible device ID from the
+authenticated peer, requires the matching browser credential and withdraws
+only that token. It answers `browser_unpaired` with an empty payload only
+after the removal is saved. No desktop opens. A missing acknowledgment leaves
+the Host's state unconfirmed. An older Host can reject the unknown frame.
+
+A paired browser has a paired desktop slot, including explicit guest takeover,
+and the browser media and input capabilities. Its saved kind forbids app
+services even if it advertises them. This includes terminal, file and image
+sessions, clipboard, gamepad, virtual display and Host updates.
+
 A number has the canonical form in [directory.md](directory.md). User input
 may include ASCII spaces and hyphens. Codes have six random characters from
 `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, displayed as two groups of three.

@@ -1,8 +1,8 @@
 # Browser client
 
-DeskPane for browsers is a preview. It opens a Host in Chrome, Edge, Safari or Firefox on a computer or phone, without installing or pairing anything there. Use a short number and a temporary code, a temporary link, or an older session key.
+DeskPane for browsers is a preview. It opens a Host in Chrome, Edge, Safari or Firefox on a computer or phone, without installing an app there. Use a short number and code, a temporary link, a saved pairing or an older session key.
 
-The page serves its own static assets and collects no analytics. Short numbers require the directory and a relay. A session key or a reconnect uses the relay directly.
+The page serves its own static assets and collects no analytics. Short numbers require the directory and a relay. A session key uses the relay directly. A saved pairing can use its last working relay without a directory lookup.
 
 ## Try it
 
@@ -17,7 +17,7 @@ You need the ZIP or a build of your own, Python 3 for the local server and a Hos
 
 On a Host with a registered number, use `number` and `code` in the console. On the page, enter the nine-digit number and the six-character code. Spaces and hyphens are optional and letter case does not matter. Select **Connect**. A temporary link opens the same form with both fields filled in. Opening the link alone does not use the code.
 
-The Host chooses what the code allows. A temporary code admits one visitor within ten minutes. The browser stops before completing a long-term pairing. This counts as one attempt and leaves the code available within its normal time and attempt limits. Ask for a temporary code to use this page.
+The Host chooses what the code allows. A temporary code admits one visitor within ten minutes. A long-term code pairs the browser. **Never enter a long-term code on a shared device.**
 
 - Reloading the tab resumes a visit. Turn sound back on with a click. **Disconnect** keeps access in this tab for up to five minutes. Each successful reconnect clears that deadline. There is no overall time limit.
 - When the desktop is in use or a paired device takes it over, wait until it is free and select **Reconnect** before the countdown ends. A visitor cannot take control from another user. During automatic recovery, the page retries a busy desktop once per second for up to twelve seconds while the old connection may be closing. The twelve seconds start at the first busy reply and include network failures, pending connections, reloads and time in the background. The tab keeps the first busy time until a successful connection or a stop. Either clock can end the window. A clock reset before the first busy time also stops automatic recovery. A hidden page waits until visible and checks the deadline before dialing, including on reload. A takeover stops recovery immediately. If more than one visit is available, select one by Host and time before reconnecting or ending it.
@@ -25,11 +25,22 @@ The Host chooses what the code allows. A temporary code admits one visitor withi
 - If confirmation was interrupted, select **Retry last connection** and enter the previous code. The tab keeps the unfinished attempt for up to 15 minutes. The Host may already have forgotten it. Entering a short number and code in the normal form always starts a new attempt. Once saved, a new confirmed visit replaces this tab’s earlier visit to the same Host and tries to end it there. Visits to other Hosts and all other unfinished attempts stay intact. If several are unfinished, choose the correct one by time.
 - If number lookup fails, check the number on the Host and check connectivity. Respect any request to wait before trying again. Session keys still work without the directory. A custom relay needs a page built for that relay.
 
+### Pair this browser
+
+On your own device, ask the Host operator for a long-term code (console command `code long-term`). A guest must leave the desktop before the Host can create one. Enter it in the usual form. After connecting, check the Host name. The browser remembers the Host in **My Hosts**. Select **Connect** there next time. Disconnecting or restarting either side keeps the pairing.
+
+- A guest may already be connected. Check the visitor name before selecting **Take over**. This disconnects that guest. Automatic retries always wait for your decision. Another paired device must disconnect before you can use the desktop.
+- You can use different Hosts in separate tabs. For the same Host, **Open in this tab** asks the other tab to disconnect first.
+- **Unpair** clears the local record first, then asks the Host to revoke this browser. Look for confirmation that both sides were cleared. If the Host did not confirm, check its device list and remove this browser there. Removing the browser on the Host ends a live session. The local record stays until you choose to remove it or pair again.
+- If a pairing was interrupted, use **Retry last connection** with the original code within 15 minutes. Every attempt is separate. A confirmed new pairing replaces the saved pairing for that Host and hides older unfinished pairings for it. Review the Host’s device list for obsolete browser entries.
+- If you clear site data, switch browser profiles or close a private window, you may lose access. Remove any remaining entry on the Host and pair again. Allow site storage and free space before retrying a failed save. The browser requests persistent storage, which may be denied. Safari can evict unused site data. On iPhone, add the page to your Home Screen and pair there.
+- An older Host can reject the removal request. When downgrading, earlier Hosts ignore the separate browser list and may discard it on their next save. Check both device lists after upgrading again. Re-pair if needed.
+
 ### Session key
 
-On the Host, under **Open in a browser**, select **Create and copy session key**. On the page, expand **Use an older session key**, paste the key and select **Connect**.
+On the Host, under **Open in a browser**, select **Create and copy session key**. On the page, expand **Use a legacy session key**, paste the key and select **Connect**.
 
-The key works for one browser and for 5 minutes. The app never shows it, only copies it. A Host without the app offers `session-key` and `session-end` in its console. `revoke` is for paired devices and does not end a browser session.
+The key works for one browser and for 5 minutes. The app never shows it, only copies it. A Host without the app offers `session-key` and `session-end` in its console. `revoke` is for paired devices and does not end a legacy session.
 
 A key without a relay is not given out, because a browser cannot connect without one. Wait until the Host is online and try again.
 
@@ -46,11 +57,12 @@ Slide to move the pointer and tap to click. Two fingers scroll, a pinch zooms, a
 ## Security
 
 - **Temporary links are sensitive.** Use the fragment format `#id=…&key=…` only. A query string would send both values to the page server. The page clears the fragment immediately, before starting any request. The browser can fetch same-origin static assets in parallel and may have already recorded the link in history. Anyone handling the message that carried the link can read it.
-- **The directory sees the short number and source address.** Only the number is queried, without a referrer, cookies or code. A signed record identifies a public key and relay. The encrypted code exchange authenticates the Host. Neither the code nor the short number is kept in browser storage.
+- **The directory sees the short number and source address.** A lookup sends the number without a referrer, cookies or code. If a paired Host becomes unreachable the browser may query its public key once per five minutes to find a new relay. Tabs share a candidate for up to five minutes. During an outage both the candidate and the saved relay remain available for subsequent attempts, including removal. A takeover click applies to a single dial. Only an accepted desktop connection replaces the saved relay. A signed record identifies a public key and relay. The encrypted code exchange authenticates the Host. Neither the code nor the short number is kept in browser storage.
+- **Long-term pairings use IndexedDB.** The page creates a different device key for each Host. Before sending the final proof it commits and reads back the encrypted device key, attempt, purpose and route. Only a successful result adds the verified Host name and token. The wrapping key is a non-exportable AES-GCM key stored in the same database. This keeps raw credentials out of simple dumps. It cannot protect against same-origin scripts or anyone with access to the browser profile. The connection library uses the raw device key in memory.
 - **One tab owns each visit.** Before sending its final proof the page writes a temporary identity and attempt, Host public key and relay to `sessionStorage`. Confirmation adds the verified Host name and token together. An exclusive Web Lock prevents a copied tab from using the same identity. A copy that cannot obtain the lock drops its own record. A delayed copy that can obtain it checks the current recovery window before connecting. Shared storage contains only random visit and round IDs, the first busy time, a stop flag and an expiry. A stopped round, a different round or unavailable state requires a click. Ending the visit removes this metadata. The page also clears expired records on startup. If a reload waits two seconds without acquiring the lock, it keeps the record for a later reload and opens no connection. Scripts on the page origin and anyone with access to the browser profile could read this storage. Only open a page you trust.
 - **A session key works once.** The first browser that uses it gets the session, also if several try at the same moment. Creating another key withdraws an unused one.
 - **For session keys only.** The Host keeps it in memory only and does not list a paired device. After a lost connection the same page can come back within 3 minutes. **Disconnect**, closing or reloading the page, a new key that is used, **End browser session** and pausing remote access on the Host all end it for good.
-- **The rights are limited.** The session can see the screen, hear the sound if the Host shares it, and use the pointer and keyboard. The Host refuses it the terminal, files, the clipboard and gamepads.
+- **The rights are limited.** The session can see the screen, hear the sound if the Host shares it, and use the pointer and keyboard. The Host refuses it the terminal, files, the clipboard, gamepads and Host updates.
 - **The Host is verified.** The session key contains its public key, and the connection fails if the other side cannot prove that it owns it. The connection is encrypted from the browser to the Host. A relay forwards it without being able to read it.
 - **Session keys stay in memory.** The page makes up an identity for each legacy session and keeps it and the session key in memory only. Neither appears in the address, the log or a request to the web server, and the field is emptied at once. Only settings such as the bandwidth limit stay.
 - Whoever has an unused key can control the computer. Send it only over a way that you trust, and withdraw it if it went astray. Whoever can change the files on the web server could take it as well, so use the page only from an address that you trust.
@@ -63,14 +75,14 @@ Slide to move the pointer and tap to click. Two fingers scroll, a pinch zooms, a
 | Path | Signalling and authorization require a relay. The browser prefers direct WebRTC on the LAN, then tries public IPv4 or native IPv6. If either end lacks support, or UDP is unavailable, the relay carries the desktop. |
 | Keyboard | Physical keys only, in the US arrangement. For Chinese and other input methods, use the one on the Host. Outside full screen the browser keeps shortcuts such as Ctrl+W. In full screen, Chrome and Edge pass them on. |
 | Not included | Clipboard, files, terminal, gamepad, relative mouse movement for games, and virtual displays |
-| Tabs | One tab per temporary identity. Return to the original tab to continue. |
+| Tabs | One tab per temporary identity. One open desktop per paired Host in a browser profile. |
 | Background | A hidden page stops the picture and releases all keys. It continues when it is shown again. |
 | iPhone | Safari has no full screen for pages. The button hides the bar. Add the page to the Home Screen for more room. |
 | Sound | Needs Safari 26, Chrome, Edge or Firefox. Older browsers show the picture without sound. On a slow connection parts of the sound are left out rather than played late. |
 
 ## Direct sessions
 
-After temporary authentication, both peers negotiate `webrtc_lan` and optionally `webrtc_ice` over encrypted iroh. Without the latter the Host stays on [ICE Lite](https://www.rfc-editor.org/rfc/rfc8445.html#section-2.5) and private IPv4. With full ICE, the browser gives private Host candidates a 250 ms head start after applying the answer. The Host binds physical Ethernet and Wi-Fi sockets. It learns on-link private peers from authenticated checks without resolving browser mDNS names. Public host or server-reflexive candidates allow both ends to send checks. Native IPv6 requires global unicast connectivity and a permitted UDP path. Neither side requires port forwarding. Some NATs allocate a different mapping for each destination, and restrictive networks may block UDP. In those cases the existing relay remains available. There is no TURN service.
+After browser authentication, both peers negotiate `webrtc_lan` and optionally `webrtc_ice` over encrypted iroh. Without the latter the Host stays on [ICE Lite](https://www.rfc-editor.org/rfc/rfc8445.html#section-2.5) and private IPv4. With full ICE, the browser gives private Host candidates a 250 ms head start after applying the answer. The Host binds physical Ethernet and Wi-Fi sockets. It learns on-link private peers from authenticated checks without resolving browser mDNS names. Public host or server-reflexive candidates allow both ends to send checks. Native IPv6 requires global unicast connectivity and a permitted UDP path. Neither side requires port forwarding. Some NATs allocate a different mapping for each destination, and restrictive networks may block UDP. In those cases the existing relay remains available. There is no TURN service.
 
 **External dependency and privacy.** A static page load makes no ICE requests. After authentication with full ICE, either endpoint can query [Cloudflare's public STUN service](https://developers.cloudflare.com/realtime/turn/faq/) at `stun.cloudflare.com:3478` over UDP. This can happen on a LAN too. The resolver sees the service name. STUN sees the source IP, port and timing, with no DeskPane session key, SDP, input or media. Peers learn each other's connection addresses. The Host obtains IPv4 mappings on the same sockets used for traffic. DNS or STUN failure does not prevent LAN checks. The isolated test Host disables external discovery.
 
@@ -80,7 +92,7 @@ The existing encoders supply H.264 and Opus to native WebRTC tracks. One reliabl
 
 - The browser allows 5.5 seconds with Internet discovery or 3.5 seconds otherwise from starting negotiation to channel readiness (`timeout`), then 5 seconds for the first matched picture (`picture`). Once displaying, it allows 3 seconds for a pending update (`stalled`). An unchanged screen needs no new picture. Missing pongs for over 2.2 seconds also trigger fallback (`pong`).
 - The Host independently abandons an unready peer after 8 seconds and expires it 3 seconds after the last ping. Losing just WebRTC releases held input and starts relay streams in the existing session. Input resumes on a new picture. Events are never replayed.
-- Losing iroh ends the direct peer even if media still flows. The same page may reconnect under the existing temporary session rules after network loss. Explicit withdrawal or ending the visit closes the session and prevents return.
+- Losing iroh ends the direct peer even if media still flows. The same page may reconnect under the rules for its access type after network loss. Explicit withdrawal or ending the visit closes the session and prevents return.
 - A video restart can change the video epoch while the Host still confirms the same input desktop. An already active browser keeps that input token so a physical release during the gap reaches the Host. A missing or changed token, loss of control or a path switch still releases held input. A new desktop requires a matching picture.
 
 ### Checking the selected path
@@ -118,7 +130,7 @@ cd client-web && cargo test                     # key, frame order, input queue
 cd tests && npm ci && npm run unit              # page logic
 ```
 
-The browser tests need FFmpeg, Chrome and the browsers of Playwright. They run the real Host session code with a simulated desktop, a temporary identity and a relay on `127.0.0.1`. Nothing is captured or injected. For short number tests the local server replaces the directory origin with its own and serves a record signed by the test Host. The browser fixture maps its verified relay to a loopback socket. The Host can discard a finish or a result and a paired test peer can take over the desktop. These fixtures are only enabled in the test build.
+The browser tests need FFmpeg, Chrome and the browsers of Playwright. They run the real Host session code with a simulated desktop, a temporary identity and a relay on `127.0.0.1`. Nothing is captured or injected. For short number tests the local server replaces the directory origin with its own and serves a record signed by the test Host. The browser fixture maps its verified relay to a loopback socket. The Host can discard a finish or a result, revoke a live pairing and reload its saved state. A paired test peer can take over the desktop. The restart test closes and reopens a temporary browser profile. These fixtures are only enabled in the test build.
 
 ```bash
 scripts/package-web.sh --name DeskPane-Web-Loopback --relay http://127.0.0.1:3340

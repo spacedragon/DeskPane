@@ -58,7 +58,8 @@ test('a lost session is retried, a refused one is not', () => {
   for (const error of [{ kind: 'host', code: 'unauthorized' }, { kind: 'client', code: 'key_spent' }]) {
     assert.equal(retryDelay(error, { attempt: 1, elapsed: 0, resuming: true }), null);
   }
-  for (const access of ['legacy', 'guest']) {
+  assert.equal(at(12, 600_000, 'paired'), 3000);
+  for (const access of ['legacy', 'guest', 'paired']) {
     const busy = { kind: 'host', code: 'session_busy' };
     const state = { access, attempt: 1, elapsed: 20_000, automatic: true, busyElapsed: 0 };
     for (const busyElapsed of [0, 1000, 2000, 11_000]) {
@@ -66,6 +67,8 @@ test('a lost session is retried, a refused one is not', () => {
     }
     assert.equal(retryDelay(busy, { ...state, busyElapsed: 12_000 }), null);
     assert.equal(retryDelay(busy, { ...state, automatic: false }), null);
+    assert.equal(retryDelay({ kind: 'host', code: 'control_disabled' }, { ...state, resuming: true }), null);
+    assert.equal(retryDelay({ ...busy, holder: 'guest' }, state), null);
     assert.equal(retryDelay({ ...busy, message: 'taken_over' }, state), null);
   }
 });
