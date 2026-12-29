@@ -855,12 +855,17 @@ fn the_user_decides_how_long_the_app_waits_for_the_disk() {
     }
 }
 
-/// Without a tray icon the question is the last window.
-#[test]
-fn waiting_longer_keeps_the_question_away_for_20_seconds() {
-    use crate::ui::quit_window::Answer;
+/// How many windows are open after this time.
+fn pass(test: &mut SlowDisk, seconds: u64) -> usize {
+    test.app.app.executor().advance_clock(Duration::from_secs(seconds));
+    test.app.app.run_until_parked();
+    test.app.app.update(|cx| cx.windows().len())
+}
+
+/// The user closes the main window, and without a tray icon that quits. Waits
+/// until the app asks what to do.
+fn quit_by_closing_the_window(test: &mut SlowDisk) {
     use gpui_kit::{AnyWindowHandle, Empty};
-    let mut test = SlowDisk::new();
     let old = test.app.app.update(|cx| cx.windows());
     let ctrl = test.app.ctrl.clone();
     let main: AnyWindowHandle = test.app.app.add_window(|_, _| Empty).into();
@@ -874,19 +879,22 @@ fn waiting_longer_keeps_the_question_away_for_20_seconds() {
             let _ = window.update(cx, |_, window, _| window.remove_window());
         }
     });
-    let pass = |test: &mut SlowDisk, seconds| {
-        test.app.app.executor().advance_clock(Duration::from_secs(seconds));
-        test.app.app.run_until_parked();
-        test.app.app.update(|cx| cx.windows().len())
-    };
-    assert_eq!(pass(&mut test, 0), 0);
+    assert_eq!(pass(test, 0), 0);
     test.app.act(|ctrl, _| assert!(ctrl.quitting.is_some()));
     // The connections end first, in real time.
     let start = Instant::now();
-    while pass(&mut test, 1) == 0 {
+    while pass(test, 1) == 0 {
         assert!(start.elapsed() < Duration::from_secs(20), "no question");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Without a tray icon the question is the last window.
+#[test]
+fn waiting_longer_keeps_the_question_away_for_20_seconds() {
+    use crate::ui::quit_window::Answer;
+    let mut test = SlowDisk::new();
+    quit_by_closing_the_window(&mut test);
     for _ in 0..2 {
         test.app.act(|ctrl, _| {
             ctrl.quitting.as_ref().unwrap().try_send(Answer::Wait).unwrap();
@@ -902,6 +910,70 @@ fn waiting_longer_keeps_the_question_away_for_20_seconds() {
     test.app.act(|ctrl, cx| ctrl.quit(cx));
     assert_eq!(pass(&mut test, 0), 1);
     test.finish();
+}
+
+#[test]
+fn a_screen_that_could_not_be_saved_before_is_not_lost_when_the_app_quits() {
+    let mut test = SlowDisk::new();
+    let id = test.app.act(|ctrl, _| ctrl.store_data.hosts[0].host_id.clone());
+    // Another program keeps the file busy, and all tries fail.
+    test.app.act(|ctrl, _| {
+        let screen = ctrl.cached_displays_by_host[&id][0].clone();
+        let display = |name: &str| DisplayInfo { id: name.into(), ..screen.clone() };
+        let displays = vec![display("first"), display("second")];
+        ctrl.cached_displays_by_host.insert(id.clone(), displays);
+        ctrl.select_remote_display(&id, "second".into());
+        ctrl.pairings.disk.release();
+        ctrl.pairings.wait_idle();
+    });
+    let chosen = |hosts: &[PairedHostRecord]| hosts[0].selected_display_id.clone();
+    test.app.act(|ctrl, _| {
+        assert_eq!(chosen(&ctrl.store_data.hosts).as_deref(), Some("second"));
+        assert!(!ctrl.everything_is_saved()());
+    });
+    assert_eq!(chosen(&test.store.load().hosts), None);
+    quit_by_closing_the_window(&mut test);
+    // Saving works again while the question is there.
+    test.finish();
+    assert_eq!(chosen(&test.store.load().hosts).as_deref(), Some("second"));
+}
+
+#[test]
+fn a_slow_approval_spares_an_attempt_that_began_after_it() {
+    let mut test = SlowDisk::new();
+    let office = test.app.act(|ctrl, _| ctrl.store_data.hosts[0].clone());
+    let lost = |attempt| Pending::new([attempt; 16], office.address.clone());
+    test.app.act(|ctrl, cx| {
+        ctrl.codes.pending.add(lost(1)).unwrap();
+        ctrl.refresh_unfinished(cx);
+    });
+    test.app.until("the earlier attempt", |ctrl| ctrl.unfinished().len() == 1);
+    test.app.act(|ctrl, cx| {
+        // The owner approves, and the user leaves the dialog meanwhile.
+        ctrl.save_pairing(PairedHostRecord { auth_token: "approved".into(), ..office.clone() }, None);
+        ctrl.cancel_pairing();
+        // A long-term code follows, and its answer is lost.
+        ctrl.pair_generation += 1;
+        ctrl.pairing_in_progress = true;
+        ctrl.codes.pending.add(lost(2)).unwrap();
+        let (failure, saved) = (Failure::Unfinished(Box::new(lost(2).into())), ctrl.codes.pending.list());
+        ctrl.code_finished(ctrl.pair_generation, Err(failure), Some(saved), cx);
+        assert_eq!(ctrl.unfinished()[0].attempt, [2; 16]);
+    });
+    test.finish();
+    let offered = |ctrl: &mut AppController, _: &mut Context<_>| -> Vec<_> {
+        assert_eq!(ctrl.store_data.hosts[0].auth_token, "approved");
+        let on_disk = ctrl.codes.pending.list();
+        let left: Vec<_> = on_disk.iter().map(|entry| (entry.attempt[0], entry.superseded)).collect();
+        assert_eq!(left, [(2, false), (1, true)]);
+        ctrl.unfinished().iter().map(|lost| lost.attempt[0]).collect()
+    };
+    assert_eq!(test.app.act(offered), [2]);
+    // It can still be repeated after a restart.
+    test.app.restart();
+    test.app.act(|ctrl, cx| ctrl.refresh_unfinished(cx));
+    test.app.until("the later attempt", |ctrl| !ctrl.unfinished().is_empty());
+    assert_eq!(test.app.act(offered), [2]);
 }
 
 #[test]
@@ -947,7 +1019,7 @@ fn what_was_read_before_a_pairing_brings_no_attempt_back() {
     let early = list.next_revision();
     let answer = list.next_revision();
     list.read(answer, vec![lost(2), lost(1)]);
-    list.paired(host, Some(&[2; 16]));
+    list.paired(host, Some(&[2; 16]), &[]);
     assert!(offered(&list).is_empty());
     let cleanup = list.next_revision();
     list.read(early, vec![lost(1)]);
@@ -965,7 +1037,7 @@ fn what_was_read_before_a_pairing_brings_no_attempt_back() {
     let next = list.next_revision();
     list.read(next, vec![lost(5), lost(4)]);
     list.drop_attempt(&[4; 16]);
-    list.paired(host, Some(&[4; 16]));
+    list.paired(host, Some(&[4; 16]), &[]);
     assert_eq!(offered(&list), [5]);
 }
 

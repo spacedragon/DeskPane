@@ -404,6 +404,106 @@ fn queued_pairing(removed: bool) {
     check(&files, &[false, false]);
 }
 
+/// The other client knows the same pairing, and changes only its settings.
+#[test]
+fn a_queued_pairing_keeps_the_settings_another_client_chose_meanwhile() {
+    let choose = |files: &Files| {
+        let mut json = files.json();
+        json["hosts"][0]["clipboardEnabled"] = false.into();
+        json["hosts"][0]["selectedDisplayId"] = "theirs".into();
+        fs::write(files.dir.path().join("hosts"), json.to_string()).unwrap();
+    };
+    let check = |files: &Files| {
+        assert!(files.results().iter().all(|saved| *saved));
+        let mut wanted = serde_json::to_value(host("a", "2")).unwrap();
+        wanted["clipboardEnabled"] = false.into();
+        wanted["selectedDisplayId"] = "theirs".into();
+        wanted["future"] = true.into();
+        assert_eq!(files.json()["hosts"], serde_json::json!([wanted]));
+    };
+    // The app ends before the first write, or while the file stays busy.
+    for busy in [false, true] {
+        let files = Files::new(&[host("a", "1")]);
+        let pairings = &files.pairings;
+        pairings.disk.hold();
+        pairings.pair(host("a", "2"), None, 0);
+        let lock = busy.then(|| files.other().lock().unwrap());
+        let end = pairings.finish();
+        if busy {
+            pairings.disk.release();
+            pairings.wait("a second try", |state| state.changes.iter().any(|entry| entry.tries > 1));
+        }
+        choose(&files);
+        drop(lock);
+        pairings.disk.release();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(20), end).await.unwrap() });
+        check(&files);
+    }
+    // The app goes on, and an earlier write has seen the choice.
+    let files = Files::new(&[host("a", "1")]);
+    let pairings = &files.pairings;
+    pairings.disk.hold();
+    pairings.set_display("a", "ours".into());
+    pairings.wait_asked(1);
+    pairings.pair(host("a", "2"), None, 0);
+    let lock = files.other().lock().unwrap();
+    choose(&files);
+    // What was chosen here before the pairing still counts, and goes first.
+    pairings.disk.allow(1);
+    pairings.wait_asked(2);
+    drop(lock);
+    pairings.disk.release();
+    pairings.wait_idle();
+    assert_eq!(files.results(), [true, true]);
+    let saved = &files.other().load().hosts[0];
+    assert!(saved.auth_token == "2" && !saved.clipboard_enabled);
+    assert_eq!(saved.selected_display_id.as_deref(), Some("ours"));
+}
+
+#[test]
+fn a_screen_that_cannot_be_saved_waits_for_the_next_write_or_the_end() {
+    for end in [false, true] {
+        let files = Files::new(&[host("a", "1"), host("b", "1")]);
+        let pairings = &files.pairings;
+        let busy = files.other().lock().unwrap();
+        for display in ["first", "last"] {
+            pairings.set_display("a", display.into());
+        }
+        pairings.set_display("b", "b".into());
+        // It is tried a few times, and does not keep the disk busy after that.
+        pairings.wait_idle();
+        let tries = pairings.disk.writes();
+        assert!((TRIES.into()..=2 * usize::from(TRIES)).contains(&tries), "{tries}");
+        assert!(files.results().is_empty(), "given up");
+        assert!(!pairings.is_saved() && pairings.problem().is_some());
+        assert_eq!(pairings.shown().hosts[0].selected_display_id.as_deref(), Some("last"));
+        drop(busy);
+        if end {
+            files.end();
+        } else {
+            pairings.set_clipboard("b", false);
+            pairings.wait_idle();
+        }
+        assert!(pairings.is_saved() && pairings.problem().is_none());
+        let saved = files.other().load().hosts;
+        assert_eq!(saved[0].selected_display_id.as_deref(), Some("last"));
+        assert_eq!(saved[1].selected_display_id.as_deref(), Some("b"));
+    }
+    // A pairing that another client has replaced meanwhile gets no old choice.
+    let files = Files::new(&[host("a", "1")]);
+    let busy = files.other().lock().unwrap();
+    files.pairings.set_display("a", "old".into());
+    files.pairings.wait_idle();
+    let mut json = files.json();
+    json["hosts"][0]["authToken"] = "other".into();
+    fs::write(files.dir.path().join("hosts"), json.to_string()).unwrap();
+    drop(busy);
+    files.end();
+    assert_eq!(files.results(), [false]);
+    assert_eq!(files.json(), json);
+}
+
 #[test]
 fn a_new_pairing_and_one_after_a_removal_here_are_saved_at_the_end() {
     let files = Files::new(&[host("a", "1")]);
