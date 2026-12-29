@@ -1976,7 +1976,7 @@ impl HostSessionClient {
                 Ok(_) => None,
                 Err(_) => {
                     let store = codes.pending.clone();
-                    tokio::task::spawn_blocking(move || store.list()).await.ok()
+                    tokio::task::spawn_blocking(move || store.peek()).await.ok()
                 }
             };
             let _ = event_tx.send(HostClientEvent::CodeFinished(generation, result, saved)).await;

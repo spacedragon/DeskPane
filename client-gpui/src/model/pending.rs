@@ -101,9 +101,31 @@ pub struct PendingStore {
     turn: Mutex<()>,
     /// What this process has written or read since its start.
     seen: Mutex<Vec<(String, Attempt)>>,
+    /// Pairings that were saved while this file could not be changed. The next
+    /// change makes up for them, and until then they count for this process.
+    owed: Mutex<Vec<Paired>>,
     /// Runs once, after the next read of a change.
     #[cfg(test)]
     pub(crate) after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once, when another process has the lock.
+    #[cfg(test)]
+    on_busy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// What `supersede` needs for one saved pairing.
+struct Paired {
+    host: String,
+    attempt: Option<Attempt>,
+    known: Vec<Attempt>,
+}
+
+impl Paired {
+    fn apply(&self, list: &mut Vec<Pending>) -> bool {
+        let changed = supersede(list, &self.host, self.attempt.as_ref(), &self.known);
+        let before = list.len();
+        list.retain(|entry| Some(entry.attempt) != self.attempt);
+        changed || list.len() != before
+    }
 }
 
 fn now() -> u64 {
@@ -171,8 +193,11 @@ impl PendingStore {
             path,
             turn: Mutex::default(),
             seen: Mutex::default(),
+            owed: Mutex::default(),
             #[cfg(test)]
             after_read: Mutex::default(),
+            #[cfg(test)]
+            on_busy: Mutex::default(),
         }
     }
 
@@ -182,6 +207,10 @@ impl PendingStore {
         loop {
             match PairingLock::of(&self.path) {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < end => {
+                    #[cfg(test)]
+                    if let Some(hook) = self.on_busy.lock().take() {
+                        hook();
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 result => return result,
@@ -222,38 +251,53 @@ impl PendingStore {
         if matches!(self.path.try_exists(), Ok(false)) {
             return Vec::new();
         }
-        let lock = self.lock();
-        let (list, stale) = self.read_to_change().unwrap_or_else(|err| {
+        let list = self.change(|_| false).unwrap_or_else(|err| {
+            tracing::warn!(kind = ?err.kind(), "could not tidy the pairing attempts");
+            self.look()
+        });
+        self.see(&list);
+        list
+    }
+
+    /// The same without waiting for anyone, and without changing the file. For
+    /// a user who has waited for the lock already.
+    pub fn peek(&self) -> Vec<Pending> {
+        let _turn = self.turn.try_lock();
+        let _lock = self.path.exists().then(|| PairingLock::of(&self.path));
+        let list = self.look();
+        self.see(&list);
+        list
+    }
+
+    fn look(&self) -> Vec<Pending> {
+        let (mut list, _) = self.read().unwrap_or_else(|err| {
             tracing::warn!(kind = ?err.kind(), "could not read the pairing attempts");
             (Vec::new(), false)
         });
-        // Without the lock they stay in the file until the next time.
-        if stale && let Err(err) = lock.and_then(|_lock| self.write(&list)) {
-            tracing::warn!(kind = ?err.kind(), "could not drop expired pairing attempts");
+        for paired in self.owed.lock().iter() {
+            paired.apply(&mut list);
         }
-        self.see(&list);
         list
     }
 
     pub fn add(&self, entry: Pending) -> io::Result<()> {
         self.see(std::slice::from_ref(&entry));
         let _turn = self.turn.lock();
-        let _lock = self.lock()?;
-        let (mut list, _) = self.read_to_change()?;
-        list.insert(0, entry);
-        self.write(&list)
+        self.change(|list| {
+            list.insert(0, entry);
+            true
+        })?;
+        Ok(())
     }
 
     /// Deletes only the entry of this attempt.
     pub fn remove(&self, attempt: &Attempt) -> io::Result<()> {
         let _turn = self.turn.lock();
-        let _lock = self.lock()?;
-        let (mut list, stale) = self.read_to_change()?;
-        let before = list.len();
-        list.retain(|entry| entry.attempt != *attempt);
-        if stale || list.len() != before {
-            self.write(&list)?;
-        }
+        self.change(|list| {
+            let before = list.len();
+            list.retain(|entry| entry.attempt != *attempt);
+            list.len() != before
+        })?;
         Ok(())
     }
 
@@ -265,23 +309,35 @@ impl PendingStore {
         attempt: Option<&Attempt>,
         known: &[Attempt],
     ) -> io::Result<()> {
+        let paired = Paired { host: host.into(), attempt: attempt.copied(), known: known.into() };
         let _turn = self.turn.lock();
-        let _lock = self.lock()?;
-        let (mut list, mut changed) = self.read_to_change()?;
-        changed |= supersede(&mut list, host, attempt, known);
-        let before = list.len();
-        list.retain(|entry| Some(&entry.attempt) != attempt);
-        if changed || list.len() != before { self.write(&list) } else { Ok(()) }
+        let result = self.change(|list| paired.apply(list));
+        if result.is_err() {
+            self.owed.lock().push(paired);
+        }
+        result.map(drop)
     }
 
-    /// Like `read`, for a caller that holds the lock and may write next.
-    fn read_to_change(&self) -> io::Result<(Vec<Pending>, bool)> {
-        let result = self.read();
+    /// Reads, changes and writes under the lock. `edit` tells whether it has
+    /// changed the list. The caller holds `turn`.
+    fn change(&self, edit: impl FnOnce(&mut Vec<Pending>) -> bool) -> io::Result<Vec<Pending>> {
+        let _lock = self.lock()?;
+        let read = self.read();
         #[cfg(test)]
         if let Some(hook) = self.after_read.lock().take() {
             hook();
         }
-        result
+        let (mut list, mut changed) = read?;
+        let mut owed = self.owed.lock();
+        for paired in owed.iter() {
+            changed |= paired.apply(&mut list);
+        }
+        changed |= edit(&mut list);
+        if changed {
+            self.write(&list)?;
+        }
+        owed.clear();
+        Ok(list)
     }
 
     /// An unreadable file is an error, or the next entry would replace others.
@@ -370,17 +426,18 @@ pub(crate) mod tests {
     pub(crate) fn meanwhile(store: &PendingStore, entry: Pending) -> std::thread::JoinHandle<()> {
         let other = PendingStore::new(store.path.clone());
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        let (done, added) = std::sync::mpsc::channel();
+        let (tell, state) = std::sync::mpsc::channel();
+        let busy = tell.clone();
+        *other.on_busy.lock() = Some(Box::new(move || busy.send("waits").unwrap()));
         let thread = std::thread::spawn(move || {
             wait.recv().unwrap();
             other.add(entry).unwrap();
-            let _ = done.send(());
+            let _ = tell.send("has written");
         });
         *store.after_read.lock() = Some(Box::new(move || {
             go.send(()).unwrap();
-            // Without a lock it is written by now, and lost right after.
-            let early = added.recv_timeout(Duration::from_millis(300));
-            assert!(early.is_err(), "nothing kept the other process out");
+            // Without a lock it would write now, and lose that right after.
+            assert_eq!(state.recv_timeout(Duration::from_secs(20)), Ok("waits"));
         }));
         thread
     }
@@ -432,9 +489,47 @@ pub(crate) mod tests {
         assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
         assert!(start.elapsed() >= 2 * LOCK_WAIT);
         assert_eq!(fs::read(&store.path).unwrap(), before);
+        // The user hears of that at once, and not after the same wait again.
+        let start = Instant::now();
+        assert_eq!(store.peek().len(), 1);
+        assert!(start.elapsed() < LOCK_WAIT);
         drop(hangs);
         store.add(entry(2, 0)).unwrap();
         assert_eq!(store.list().len(), 2);
+    }
+
+    #[test]
+    fn a_cleanup_that_was_kept_out_is_made_up_for_by_the_next_change() {
+        type Change = fn(&PendingStore);
+        let changes: [(&str, Change); 3] = [
+            ("list", |store| assert_eq!(store.list().len(), 3)),
+            ("add", |store| store.add(entry(8, 0)).unwrap()),
+            ("remove", |store| store.remove(&[7; 16]).unwrap()),
+        ];
+        for (name, change) in changes {
+            let dir = tempfile::tempdir().unwrap();
+            let store = PendingStore::new(dir.path().join("client_pending.json"));
+            let host = entry(1, 0);
+            let id = host.place.identity().unwrap();
+            let at = |byte: u8| Pending { attempt: [byte; 16], ..host.clone() };
+            store.write(&[at(2), entry(5, 0), host.clone()]).unwrap();
+            let known = store.known(&id);
+            let hangs = PairingLock::of(&store.path).unwrap();
+            assert!(store.paired(&id, Some(&[2; 16]), &known).is_err());
+            // This process does not offer them even now.
+            let state = |list: Vec<Pending>| -> Vec<_> {
+                list.iter().filter(|e| e.attempt[0] < 8).map(|e| (e.attempt[0], e.superseded)).collect()
+            };
+            assert_eq!(state(store.peek()), [(5, false), (1, true)], "{name}");
+            drop(hangs);
+            // One that begins after the pairing is not one of its attempts.
+            let other = PendingStore::new(store.path.clone());
+            other.add(at(3)).unwrap();
+            change(&store);
+            assert!(store.owed.lock().is_empty(), "{name}");
+            let left = state(PendingStore::new(store.path.clone()).peek());
+            assert_eq!(left, [(3, false), (5, false), (1, true)], "{name}");
+        }
     }
 
     #[test]
