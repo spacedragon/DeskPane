@@ -153,6 +153,12 @@ impl Directory {
         answer.wait_for(Option::is_some).await.ok()?.clone().flatten()
     }
 
+    /// The whole answer about this key, always asked anew.
+    #[cfg(test)]
+    pub(super) async fn key(&self, id: EndpointId) -> Lookup {
+        self.ask(&format!("keys/{id}"), Some(id)).await.0
+    }
+
     /// The relay over which this paired Host has answered.
     pub fn route(&self, id: EndpointId) -> Option<RelayUrl> {
         self.state.lock().routes.get(&id).map(|(relay, _)| relay.clone())
