@@ -44,13 +44,16 @@ pub enum Lookup {
 struct State {
     /// Nothing is asked before this moment.
     wait: Option<Instant>,
+    /// The directory itself named that moment, so it can be shown.
+    limited: bool,
     failures: u32,
     /// What the directory said about a paired Host, and when.
     asked: HashMap<EndpointId, (Option<RelayUrl>, Instant)>,
     /// Questions on their way. Every connection to the Host gets the answer.
     asking: HashMap<EndpointId, watch::Receiver<Option<Option<RelayUrl>>>>,
-    /// Relays over which a paired Host itself has answered since the start.
-    routes: HashMap<EndpointId, RelayUrl>,
+    /// Relays over which a paired Host itself has answered since the start, and
+    /// whether it has also accepted a session there.
+    routes: HashMap<EndpointId, (RelayUrl, bool)>,
     learned: Option<async_channel::Sender<(EndpointId, RelayUrl)>>,
     /// The last number that was found. A wrong code does not ask again.
     found: Option<(String, EndpointAddr, Instant)>,
@@ -150,22 +153,42 @@ impl Directory {
         answer.wait_for(Option::is_some).await.ok()?.clone().flatten()
     }
 
+    /// The whole answer about this key, always asked anew.
+    #[cfg(test)]
+    pub(super) async fn key(&self, id: EndpointId) -> Lookup {
+        self.ask(&format!("keys/{id}"), Some(id)).await.0
+    }
+
     /// The relay over which this paired Host has answered.
     pub fn route(&self, id: EndpointId) -> Option<RelayUrl> {
-        self.state.lock().routes.get(&id).cloned()
+        self.state.lock().routes.get(&id).map(|(relay, _)| relay.clone())
     }
 
     /// Only the Host itself can confirm a route, by answering with its key.
+    /// Later dials try it, also if the Host refused this session.
     pub(crate) fn answered(&self, id: EndpointId, relay: RelayUrl) {
         let mut state = self.state.lock();
-        if state.routes.insert(id, relay.clone()).as_ref() != Some(&relay)
+        if state.routes.get(&id).is_none_or(|(known, _)| *known != relay) {
+            state.routes.insert(id, (relay, false));
+        }
+    }
+
+    /// The Host has also accepted a session on a connection over this relay.
+    pub(crate) fn accepted(&self, id: EndpointId, relay: RelayUrl) {
+        let mut state = self.state.lock();
+        let route = (relay.clone(), true);
+        if state.routes.insert(id, route.clone()).as_ref() != Some(&route)
             && let Some(learned) = &state.learned
         {
             let _ = learned.try_send((id, relay));
         }
     }
 
-    /// Every newly confirmed route, from any kind of connection, to be saved.
+    pub(super) fn is_accepted(&self, id: EndpointId, relay: &RelayUrl) -> bool {
+        self.state.lock().routes.get(&id).is_some_and(|(known, accepted)| *accepted && known == relay)
+    }
+
+    /// Every new route of an accepted session, of any kind, to be saved.
     pub fn learned(&self) -> async_channel::Receiver<(EndpointId, RelayUrl)> {
         let (tx, rx) = async_channel::unbounded();
         self.state.lock().learned = Some(tx);
@@ -182,27 +205,29 @@ impl Directory {
             let now = Instant::now();
             if waiting(&state, now) {
                 // Only a limit of the directory itself has a time to name.
-                let result = match state.failures {
-                    0 => Lookup::Limited(state.wait.unwrap() - now),
-                    _ => Lookup::Unavailable,
+                let result = match state.limited {
+                    true => Lookup::Limited(state.wait.unwrap() - now),
+                    false => Lookup::Unavailable,
                 };
                 return (result, false);
             }
         }
-        let answer = fetch(&format!("{base}/v1/{path}")).await;
+        let answer = fetch(&format!("{base}/v1/{path}"), |retry| self.pause(retry)).await;
         let (result, retry) = match &answer {
             Ok((status, retry, body)) => (parse(*status, *retry, body, expected), *retry),
             Err(_) => (Lookup::Unavailable, None),
         };
         let mut state = self.state.lock();
         let now = Instant::now();
-        // Another request may have ended with a pause in the meantime. The
-        // longest pause counts, and an earlier question does not end it.
+        // This answer may have named a pause in its head, or another request
+        // did meanwhile. The longest counts, and no other answer ends it.
         let paused = state.wait.filter(|until| now < *until);
         match &result {
             Lookup::Limited(wait) => {
                 state.failures = 0;
-                state.wait = paused.max(Some(now + *wait));
+                state.limited = true;
+                // The head already set the pause that it named.
+                state.wait = paused.max(retry.is_none().then(|| now + *wait));
             }
             _ if answer.is_err() || !matches!(result, Lookup::Unavailable) => {
                 // A user can press the button again at once after a lost
@@ -214,14 +239,24 @@ impl Directory {
             }
             _ => {
                 let wait = FIRST_WAIT.saturating_mul(1 << state.failures.min(8)).min(LONGEST_WAIT);
-                let wait = retry.map_or(wait, |s| Duration::from_secs(s).max(wait));
-                // Whoever sent it must not stop all other lookups for longer.
-                let wait = wait.min(LONGEST_WAIT);
                 state.wait = paused.max(Some(now + wait));
+                state.limited = false;
                 state.failures = state.failures.saturating_add(1);
             }
         }
         (result, !matches!(answer, Err(NoAnswer { sent: false })))
+    }
+
+    /// The head of an answer asks for a pause. It counts at once, because the
+    /// body can take long or the lookup can be given up before it arrives.
+    fn pause(&self, seconds: u64) {
+        // Whoever sent it must not stop all other lookups for longer.
+        let until = Instant::now() + Duration::from_secs(seconds).min(LONGEST_WAIT);
+        let mut state = self.state.lock();
+        if state.wait.is_none_or(|wait| wait < until) {
+            state.wait = Some(until);
+            state.limited = false;
+        }
     }
 }
 
@@ -234,7 +269,7 @@ struct NoAnswer {
     sent: bool,
 }
 
-async fn fetch(url: &str) -> Result<(u16, Option<u64>, Vec<u8>), NoAnswer> {
+async fn fetch(url: &str, pause: impl FnOnce(u64)) -> Result<(u16, Option<u64>, Vec<u8>), NoAnswer> {
     let end = tokio::time::Instant::now() + TIMEOUT;
     let client = || {
         // As in the updater: ring, without changing the process default.
@@ -267,6 +302,9 @@ async fn fetch(url: &str) -> Result<(u16, Option<u64>, Vec<u8>), NoAnswer> {
         .headers()
         .get("retry-after")
         .and_then(|value| value.to_str().ok()?.parse().ok());
+    if let Some(seconds) = retry {
+        pause(seconds);
+    }
     let mut body = Vec::new();
     loop {
         match tokio::time::timeout_at(end, response.chunk()).await {
@@ -274,7 +312,7 @@ async fn fetch(url: &str) -> Result<(u16, Option<u64>, Vec<u8>), NoAnswer> {
                 body.extend_from_slice(&chunk);
             }
             Ok(Ok(None)) => return Ok((status, retry, body)),
-            // Not an answer of the directory, but its pause still counts.
+            // Not an answer of the directory.
             _ => return Ok((status, retry, Vec::new())),
         }
     }
@@ -499,21 +537,44 @@ pub(crate) mod tests {
                 open.push(stream);
             }
         });
-        for _ in 0..2 {
+        let left = || {
+            let until = directory.state.lock().wait.expect("a pause");
+            until.saturating_duration_since(Instant::now())
+        };
+        for (asked, give_up) in [(1, true), (2, false)] {
+            let mut lookup = Box::pin(directory.number(&number));
+            tokio::select! {
+                result = &mut lookup => panic!("{result:?} without a body"),
+                () = async {
+                    while directory.state.lock().wait.is_none_or(|until| until <= Instant::now()) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            // The head has arrived and the body has not.
+            assert!(left() > Duration::from_secs(80));
             assert_eq!(directory.number(&number).await, Lookup::Unavailable);
+            if give_up {
+                drop(lookup);
+            } else {
+                assert_eq!(lookup.await, Lookup::Unavailable);
+            }
+            assert!(left() > Duration::from_secs(80));
+            assert_eq!(directory.number(&number).await, Lookup::Unavailable);
+            assert_eq!(count.load(Ordering::SeqCst), asked);
+            // The pause is over, so the next lookup is sent.
+            directory.state.lock().wait = Some(Instant::now());
         }
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        let left = directory.state.lock().wait.unwrap() - Instant::now();
-        assert!(left > Duration::from_secs(80), "{left:?}");
     }
 
     #[tokio::test]
     async fn a_late_answer_does_not_end_the_pause_of_another_request() {
         let limited = http(429, "Retry-After: 40\r\n", r#"{"error":"limited"}"#);
         let short = http(429, "Retry-After: 5\r\n", r#"{"error":"limited"}"#);
+        let cut = "HTTP/1.1 429 X\r\nRetry-After: 5\r\nContent-Length: 20\r\n\r\n".to_owned();
         let missing = http(404, "", r#"{"error":"not_found"}"#);
         let foreign = http(429, "", "error code: 1015");
-        for late in [missing, short, foreign, String::new()] {
+        for late in [missing, short, cut, foreign, String::new()] {
             let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let directory = Directory::new(&format!("http://{}", socket.local_addr().unwrap()));
             let number = Number::parse("482913053").unwrap();
@@ -621,17 +682,27 @@ pub(crate) mod tests {
             tokio::spawn(async move { directory.paired(id).await })
         };
         let first = ask(&directory);
-        let (mut stream, _) = socket.accept().await.unwrap();
-        first.abort();
-        let _ = first.await;
-        let second = ask(&directory);
-        let _ = stream.read(&mut [0; 2048]).await;
-        stream.write_all(http(200, "", &body).as_bytes()).await.unwrap();
-        assert_eq!(second.await.unwrap().unwrap().as_str(), "https://relay.example.org/");
+        let shared = async {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            first.abort();
+            let _ = first.await;
+            let second = ask(&directory);
+            let _ = stream.read(&mut [0; 2048]).await;
+            stream.write_all(http(200, "", &body).as_bytes()).await.unwrap();
+            second.await.unwrap().unwrap()
+        };
+        let relay = tokio::time::timeout(Duration::from_secs(20), shared).await.expect("one question");
+        assert_eq!(relay.as_str(), "https://relay.example.org/");
         assert!(tokio::time::timeout(Duration::from_millis(100), socket.accept()).await.is_err());
 
         let learned = directory.learned();
         for relay in ["https://one.example.org", "https://one.example.org", "https://two.example.org"] {
+            directory.answered(id, relay.parse().unwrap());
+            assert_eq!(directory.route(id), Some(relay.parse().unwrap()));
+        }
+        assert!(learned.try_recv().is_err());
+        for relay in ["https://one.example.org", "https://one.example.org", "https://two.example.org"] {
+            directory.accepted(id, relay.parse().unwrap());
             directory.answered(id, relay.parse().unwrap());
         }
         let urls: Vec<RelayUrl> = std::iter::from_fn(|| learned.try_recv().ok()).map(|(_, url)| url).collect();

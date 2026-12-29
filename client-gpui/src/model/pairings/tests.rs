@@ -57,6 +57,11 @@ impl Pairings {
         self.wait("the writer", |state| !state.writing);
     }
 
+    /// Until this many writes have reached `Disk`.
+    fn wait_asked(&self, writes: usize) {
+        self.wait("a write", |_| self.disk.asked.load(SeqCst) == writes);
+    }
+
     fn wait(&self, what: &str, done: impl Fn(&State) -> bool) {
         let start = Instant::now();
         while !done(&self.state.lock()) {
@@ -129,9 +134,6 @@ impl Files {
     }
 }
 
-fn pair(record: PairedHostRecord) -> Change {
-    Change::Pair { record, attempt: None, request: 0 }
-}
 
 #[test]
 fn changes_during_a_slow_write_are_merged_into_the_next_one() {
@@ -140,13 +142,13 @@ fn changes_during_a_slow_write_are_merged_into_the_next_one() {
     pairings.disk.hold();
     pairings.set_display("a", "first".into());
     // The first write is on its way with nothing but that.
-    pairings.wait("the first write", |_| pairings.disk.asked.load(SeqCst) == 1);
+    pairings.wait_asked(1);
     for enabled in [false, true, false] {
         pairings.set_clipboard("a", enabled);
         assert_eq!(pairings.shown().hosts[0].clipboard_enabled, enabled, "counts at once");
     }
     pairings.set_display("a", "second".into());
-    pairings.change(pair(host("c", "1")));
+    pairings.pair(host("c", "1"), None, 0);
     pairings.change(Change::Unpair(host("b", "1")));
     // These count only once they are saved.
     let ids = |data: ClientStoreData| -> Vec<_> { data.hosts.into_iter().map(|h| h.host_id).collect() };
@@ -175,7 +177,7 @@ fn settings_belong_to_the_pairing_that_takes_the_place_of_another() {
     let files = Files::new(&[host("a", "1")]);
     let pairings = &files.pairings;
     pairings.disk.hold();
-    pairings.change(pair(host("a", "2")));
+    pairings.pair(host("a", "2"), None, 0);
     // The user still sees the old one, and means the device.
     pairings.set_clipboard("a", false);
     pairings.set_display("a", "screen".into());
@@ -194,7 +196,7 @@ fn settings_belong_to_the_pairing_that_takes_the_place_of_another() {
     extra.hosts.push(host("b", "1"));
     fs::write(files.dir.path().join("hosts"), serde_json::to_vec(&extra).unwrap()).unwrap();
     pairings.disk.hold();
-    pairings.change(pair(host("a", "3")));
+    pairings.pair(host("a", "3"), None, 0);
     pairings.set_clipboard("a", true);
     pairings.disk.release();
     pairings.wait_idle();
@@ -209,8 +211,11 @@ fn a_failed_write_is_reported_and_can_be_repeated() {
     let pairings = &files.pairings;
     let before = files.json();
     let busy = files.other().lock().unwrap();
-    for change in [pair(host("c", "1")), Change::Unpair(host("a", "1"))] {
-        pairings.change(change);
+    for unpair in [false, true] {
+        match unpair {
+            true => pairings.change(Change::Unpair(host("a", "1"))),
+            false => pairings.pair(host("c", "1"), None, 0),
+        }
         pairings.wait_idle();
         assert_eq!(files.results(), [false]);
         assert!(pairings.problem().is_some());
@@ -226,7 +231,7 @@ fn a_failed_write_is_reported_and_can_be_repeated() {
     // It is off for as long as the app runs, and the file may still say on.
     assert!(!pairings.shown().hosts[0].clipboard_enabled && !pairings.is_saved());
     drop(busy);
-    pairings.change(pair(host("c", "1")));
+    pairings.pair(host("c", "1"), None, 0);
     pairings.wait_idle();
     assert!(files.results() == [true] && pairings.is_saved() && pairings.problem().is_none());
     let saved = files.json();
@@ -247,7 +252,7 @@ fn the_end_waits_for_every_change_however_long_the_file_is_busy() {
     pairings.disk.hold();
     pairings.change(Change::Unpair(host("a", "1")));
     let end = pairings.finish();
-    pairings.change(pair(host("c", "1")));
+    pairings.pair(host("c", "1"), None, 0);
     pairings.disk.release();
     // Several tries fail, one of them after another program's change.
     pairings.wait("a second try", |state| {
@@ -330,9 +335,8 @@ fn what_belongs_to_a_change_is_done_without_a_window() {
     files.pairings.disk.hold();
     files.pairings.change(Change::Unpair(record("1")));
     let new = record("2");
-    files.pairings.change(Change::Pair { record: new, attempt: Some([1; 16]), request: 0 });
-    let new = over_tls.clone();
-    files.pairings.change(Change::Pair { record: new, attempt: Some([3; 16]), request: 0 });
+    files.pairings.pair(new, Some([1; 16]), 0);
+    files.pairings.pair(over_tls.clone(), Some([3; 16]), 0);
     let end = files.pairings.finish();
     files.pairings.disk.release();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -350,4 +354,70 @@ fn what_belongs_to_a_change_is_done_without_a_window() {
     files.pairings.prefs.forgotten(&host_id);
     files.pairings.prefs.save(&stale).unwrap();
     assert!(reopened.prefs.load().host_profiles.contains_key(&host_id));
+}
+
+#[test]
+fn a_queued_pairing_spares_a_newer_one_of_another_client() {
+    let replace = |files: &Files| {
+        let mut json = files.json();
+        json["hosts"][0]["authToken"] = "other".into();
+        fs::write(files.dir.path().join("hosts"), json.to_string()).unwrap();
+    };
+    let check = |files: &Files, results: &[bool]| {
+        assert_eq!(files.results(), results);
+        let (reopened, _) = Files::open(&files.dir);
+        assert_eq!(reopened.shown().hosts, [host("a", "other"), host("b", "1")]);
+    };
+    // The app ends before the first write, or while the file stays busy.
+    for busy in [false, true] {
+        let files = Files::new(&[host("a", "1"), host("b", "1")]);
+        let pairings = &files.pairings;
+        pairings.disk.hold();
+        pairings.pair(host("a", "2"), None, 0);
+        let lock = busy.then(|| files.other().lock().unwrap());
+        let end = pairings.finish();
+        if busy {
+            pairings.disk.release();
+            pairings.wait("a second try", |state| state.changes.iter().any(|entry| entry.tries > 1));
+        }
+        replace(&files);
+        drop(lock);
+        pairings.disk.release();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(20), end).await.unwrap() });
+        check(&files, &[false]);
+    }
+    // An earlier write fails, and the writer reads the new list before it.
+    let files = Files::new(&[host("a", "1"), host("b", "1")]);
+    let pairings = &files.pairings;
+    pairings.disk.hold();
+    pairings.set_clipboard("b", true);
+    pairings.wait_asked(1);
+    pairings.pair(host("a", "2"), None, 0);
+    let lock = files.other().lock().unwrap();
+    replace(&files);
+    pairings.disk.allow(1);
+    pairings.wait_asked(2);
+    drop(lock);
+    pairings.disk.release();
+    pairings.wait_idle();
+    check(&files, &[false, false]);
+}
+
+#[test]
+fn a_pairing_is_saved_even_if_its_attempt_cannot_be_cleared() {
+    let id = deskpane_iroh::SecretKey::generate().public();
+    let record =
+        PairedHostRecord { cert_fingerprint: id.to_string(), ..host(&deskpane_iroh::device_id(id), "1") };
+    let files = Files::new(&[]);
+    fs::create_dir(files.dir.path().join("pending")).unwrap();
+    files.pairings.pair(record.clone(), Some([1; 16]), 0);
+    files.pairings.wait_idle();
+    assert_eq!(files.results(), [true]);
+    // The same for the preferences of a removed device.
+    fs::create_dir(files.dir.path().join("prefs")).unwrap();
+    files.pairings.change(Change::Unpair(record));
+    files.end();
+    assert_eq!(files.results(), [true]);
+    assert_eq!(files.other().load().hosts, []);
 }

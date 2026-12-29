@@ -191,6 +191,18 @@ impl Unfinished {
         self.over.insert(*attempt);
     }
 
+    /// When the result of a temporary attempt was first lost.
+    fn lost_at(&self, attempt: &Attempt) -> Option<SystemTime> {
+        self.memory.iter().find(|(_, lost)| lost.attempt == *attempt).map(|(at, _)| *at)
+    }
+
+    /// Remembers a temporary attempt. The Host does not keep its result for
+    /// longer because somebody asked for it again.
+    fn lost(&mut self, lost: Unconfirmed, first: Option<SystemTime>) {
+        self.memory.retain(|(_, old)| old.attempt != lost.attempt);
+        self.memory.push((first.unwrap_or_else(|| self.now()), lost));
+    }
+
     fn next_revision(&mut self) -> u64 {
         self.revision += 1;
         self.revision
@@ -255,7 +267,7 @@ impl AppController {
         self.code_failure = None;
         self.pending_pair_target = Some(PendingPair::new(String::new(), 0));
         self.retried = match &plan {
-            Plan::Retry(lost) => Some(lost.attempt),
+            Plan::Retry(lost) => Some((lost.attempt, self.unfinished.lost_at(&lost.attempt))),
             Plan::New(_) => None,
         };
         let name = self.store_data.client_name.clone();
@@ -292,7 +304,7 @@ impl AppController {
     }
 
     /// Nobody can repeat an attempt after the Host has dropped its result.
-    pub(super) fn expire_unfinished(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn expire_unfinished(&mut self, cx: &mut Context<Self>) {
         // An answer that is on its way says more.
         if !self.pairing_in_progress && self.unfinished.expire() {
             cx.emit(DialogOver::AttemptExpired);
@@ -345,7 +357,8 @@ impl AppController {
             self.unfinished.read(revision, saved);
         }
         // A long-term one is over only when its pairing is saved here too.
-        if let Some(attempt) = self.retried.take()
+        let retried = self.retried.take();
+        if let Some((attempt, _)) = retried
             && matches!(
                 result,
                 Ok(Granted { visit: Some(_), .. }) | Err(Failure::RetryUnknown)
@@ -359,8 +372,8 @@ impl AppController {
                 if let Failure::Unfinished(lost) = &failure
                     && lost.purpose == Purpose::Temporary
                 {
-                    self.unfinished.drop_attempt(&lost.attempt);
-                    self.unfinished.memory.push((SystemTime::now(), (**lost).clone()));
+                    let first = retried.filter(|(attempt, _)| *attempt == lost.attempt);
+                    self.unfinished.lost((**lost).clone(), first.and_then(|(_, at)| at));
                 }
                 self.pending_pair_target = None;
                 self.code_failure = Some(failure);

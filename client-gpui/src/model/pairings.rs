@@ -26,8 +26,9 @@ const TRIES: u8 = 5;
 #[derive(Clone)]
 pub enum Change {
     /// Only counts once it is saved. `attempt` is the exchange with a code
-    /// that it came from, `request` whatever its sender knows it by.
-    Pair { record: PairedHostRecord, attempt: Option<Attempt>, request: u64 },
+    /// that it came from, `request` whatever its sender knows it by. It takes
+    /// the place of the pairings in `replaces` and of no newer one.
+    Pair { record: PairedHostRecord, replaces: Vec<Grant>, attempt: Option<Attempt>, request: u64 },
     /// Only counts once it is saved.
     Unpair(PairedHostRecord),
     /// The grants are the pairings of the Host that the user can have meant.
@@ -68,15 +69,21 @@ impl Change {
             return Err(io::Error::other("Saved pairings changed"));
         }
         match self {
-            Self::Pair { record, .. } => {
+            Self::Pair { record, replaces, .. } => {
                 if is_visit(&record.host_id) {
                     return Err(io::Error::other("a visit is never saved"));
                 }
                 let new = serde_json::to_value(record)?;
-                match position(&saved, &record.host_id)? {
-                    Some(index) => hosts[index] = new,
-                    None => hosts.push(new),
+                let Some(index) = position(&saved, &record.host_id)? else {
+                    hosts.push(new);
+                    return Ok(true);
+                };
+                let found = Grant::of(&saved[index]);
+                // An earlier try may have written the new one without telling.
+                if !replaces.contains(&found) && found != Grant::of(record) {
+                    return Err(io::Error::other("Another client has paired with the Host"));
                 }
+                hosts[index] = new;
             }
             Self::Unpair(host) => {
                 hosts.remove(granted(&saved, &host.host_id, &[Grant::of(host)])?);
@@ -249,6 +256,12 @@ impl Pairings {
         grants
     }
 
+    /// Saves a pairing in place of the one that this app knows by now.
+    pub fn pair(self: &Arc<Self>, record: PairedHostRecord, attempt: Option<Attempt>, request: u64) {
+        let replaces = self.grants(&record.host_id);
+        self.change(Change::Pair { record, replaces, attempt, request });
+    }
+
     pub fn set_clipboard(self: &Arc<Self>, host_id: &str, enabled: bool) {
         let grants = self.grants(host_id);
         self.change(Change::Clipboard { host_id: host_id.to_owned(), grants, enabled });
@@ -389,7 +402,7 @@ impl Pairings {
                 state.off_unsaved = self.store.has_any_unsaved_off();
                 state.problem = Some(err.clone());
                 for mut entry in entries {
-                    entry.tries += 1;
+                    entry.tries = entry.tries.saturating_add(1);
                     let patient = matches!(entry.change, Change::Routes(_) | Change::Name { .. });
                     if state.ending || (patient && entry.tries < TRIES) {
                         kept.push(entry);

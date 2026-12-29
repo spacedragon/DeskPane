@@ -1170,6 +1170,9 @@ impl HostSessionClient {
                 return;
             }
 
+            if let Some(guard) = &mut connected.endpoint {
+                guard.accepted();
+            }
             let app_scene = welcome.capabilities.app_scene;
             let host_scene = welcome.capabilities.host_scene;
             let pcm = welcome.capabilities.pcm_s16le;

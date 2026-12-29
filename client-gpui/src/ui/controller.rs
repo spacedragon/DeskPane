@@ -339,7 +339,8 @@ pub struct AppController {
     codes: crate::transport::code::Codes,
     /// Why the last exchange with a code failed.
     pub(super) code_failure: Option<crate::transport::code::Failure>,
-    retried: Option<deskpane_code::Attempt>,
+    /// The attempt that is repeated now, and when its result was first lost.
+    retried: Option<(deskpane_code::Attempt, Option<SystemTime>)>,
     unfinished: visits::Unfinished,
 
     // Temporary visits, and who else has the desktop

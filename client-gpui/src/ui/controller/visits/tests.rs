@@ -603,9 +603,17 @@ fn a_relay_that_any_connection_found_is_saved() {
     app.act(|ctrl, _| {
         assert!(relays(ctrl, &ctrl.store_data.hosts[0]).is_empty());
         let id = ctrl.store_data.hosts[0].cert_fingerprint.parse().unwrap();
+        // An answer alone is not saved, because the Host can still refuse.
         ctrl.codes.directory.answered(id, relay.clone());
     });
     app.app.run_until_parked();
+    app.act(|ctrl, _| {
+        assert!(ctrl.pairings.is_saved());
+        let id = ctrl.store_data.hosts[0].cert_fingerprint.parse().unwrap();
+        ctrl.codes.directory.accepted(id, relay.clone());
+    });
+    app.app.run_until_parked();
+    app.act(|ctrl, _| assert!(!ctrl.pairings.is_saved()));
     drop(held);
     app.until("the saved relay", |ctrl| {
         let saved = ctrl.pairings.store().load().hosts;
@@ -633,7 +641,7 @@ impl SlowDisk {
             ctrl.exit_desktop_session("test", cx);
             ctrl.pairings.disk.hold();
             let id = ctrl.store_data.hosts[0].cert_fingerprint.parse().unwrap();
-            ctrl.codes.directory.answered(id, "https://relay.example.org".parse().unwrap());
+            ctrl.codes.directory.accepted(id, "https://relay.example.org".parse().unwrap());
             ctrl.pairings.store().path().to_owned()
         });
         app.until("the write of the relay", |ctrl| !ctrl.pairings.is_saved());
@@ -1217,7 +1225,7 @@ fn a_repeated_pairing_that_cannot_be_saved_stays_unfinished() {
     let answer = |ctrl: &mut AppController, cx: &mut Context<_>| {
         ctrl.pair_generation += 1;
         ctrl.pairing_in_progress = true;
-        ctrl.retried = Some(entry.attempt);
+        ctrl.retried = Some((entry.attempt, None));
         ctrl.pending_pair_target = Some(PendingPair::new(String::new(), 0));
         let granted = Granted { attempt: entry.attempt, record: paired.clone(), visit: None };
         ctrl.code_finished(ctrl.pair_generation, Ok(granted), None, cx);
@@ -1430,6 +1438,18 @@ impl Cable {
     fn set(&self, cut: bool) {
         self.cut.store(cut, Ordering::SeqCst);
     }
+
+    /// Cuts now and restores at this moment in real time, whatever the app and
+    /// the test do meanwhile. Returns how long it was cut.
+    fn lose(&self, time: Duration) -> std::thread::JoinHandle<Duration> {
+        self.set(true);
+        let (start, cut) = (Instant::now(), self.cut.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(time.saturating_sub(start.elapsed()));
+            cut.store(false, Ordering::SeqCst);
+            start.elapsed()
+        })
+    }
 }
 
 impl App {
@@ -1443,14 +1463,26 @@ impl App {
         self.until("the free desktop", |_| owner(&host.rt).is_none());
     }
 
-    fn restore(&mut self, cable: &Cable) {
-        // Nothing measured before counts as an answer after the loss.
+    /// Nothing measured before counts as an answer after the loss.
+    fn forget_quality(&mut self) {
         self.act(|ctrl, _| {
             if let HostLink::Connected { quality, .. } = &mut ctrl.lifecycle.host_link {
                 *quality = Default::default();
             }
         });
+    }
+
+    fn restore(&mut self, cable: &Cable) {
+        self.forget_quality();
         cable.set(false);
+    }
+
+    /// Waits for the end of a loss that has to last this long in real time.
+    fn restored(&mut self, loss: std::thread::JoinHandle<Duration>, time: Duration) {
+        self.until("the network", |_| loss.is_finished());
+        let lasted = loss.join().unwrap();
+        assert!(lasted >= time && lasted < time + Duration::from_secs(1), "{lasted:?}");
+        self.forget_quality();
     }
 
     /// The app has the desktop, and the Host answered its heartbeat. After a
@@ -1508,6 +1540,20 @@ impl Loss {
         }
     }
 
+    /// Asks from now on, and with `patient` until the desktop is free.
+    fn visitor_until_answered(&self, patient: bool) -> tokio::task::JoinHandle<Seen> {
+        let (guest, record) = (self.guest.clone(), self.record.clone());
+        shared_runtime().spawn(async move {
+            loop {
+                let seen = guest.open(&record, Opening::default()).await;
+                if !patient || seen != Seen::Refused(Refusal::InUse) {
+                    return seen;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    }
+
     fn owner(&self) -> Option<String> {
         owner(&self.host.rt)
     }
@@ -1560,10 +1606,10 @@ enum Step {
     Question,
 }
 
-/// Takes the network away for exactly this time and goes on for a minute after
-/// it. Time passes second by second, and only here. What needs real time, like
-/// a dial, comes to its end within the second in which it is due. The exact
-/// limits of these two have tests of their own beside the code.
+/// The timetable of the app around a loss, in simulated time: it passes second
+/// by second, and only here. What needs real time, like a dial, comes to its end
+/// within the second in which it is due. The cable is cut in between, but not
+/// for this long. `lose_for` is about the real time.
 fn without_network(
     app: &mut App,
     (host, cable): (&Host, &Cable),
@@ -1751,6 +1797,113 @@ fn a_paired_app_asks_after_25_seconds_when_a_visitor_was_faster() {
     ]);
 }
 
+/// The network is away for this long in real time, and every wait of the app
+/// and the Host runs in real time too.
+fn lose_for(seconds: u64) {
+    let time = Duration::from_secs(seconds);
+    let mut test = Loss::new();
+    let app = test.owner();
+    test.app.hellos();
+    let mut dials = test.app.dials();
+    // While it is away: nobody notices, or the app is dialling, or that dial
+    // has failed already.
+    let mut lose = |test: &mut Loss, visitor: Option<tokio::task::JoinHandle<Seen>>| {
+        let loss = test.cable.lose(time);
+        let seen = visitor.map(|visitor| test.app.join("the visitor", visitor));
+        if seconds > SILENCE {
+            test.app.until("the loss", |ctrl| !ctrl.host_link().is_connected());
+        }
+        if seen.is_none() && seconds > SILENCE {
+            test.freed();
+        }
+        if seconds > SILENCE + 5 {
+            test.app.until("a dial without network", |ctrl| ctrl.host_client.dials() > dials);
+        }
+        if seconds > SILENCE + 5 + DIAL {
+            test.app.until("its end", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
+        }
+        assert!(!loss.is_finished(), "the network came back too early");
+        test.app.restored(loss, time);
+        dials = test.app.dials();
+        seen
+    };
+    lose(&mut test, None);
+    test.returned();
+    assert_eq!(test.owner(), app);
+    test.app.act(|ctrl, _| assert!(!ctrl.took_over && ctrl.session_panel().is_none()));
+
+    let visitor = test.visitor_until_answered(seconds > SILENCE);
+    let seen = lose(&mut test, Some(visitor));
+    if seconds < SILENCE {
+        assert_eq!(seen, Some(Seen::Refused(Refusal::InUse)));
+        test.returned();
+        assert_eq!(test.owner(), app);
+    } else {
+        assert_eq!(seen, Some(Seen::Connected("Office".into())));
+        test.app.until("the question", |ctrl| {
+            matches!(ctrl.session_panel(), Some(Panel::TakeOver { .. }))
+        });
+        assert_ne!(test.owner(), app);
+    }
+    // Whatever the app did by itself, it never asked for a takeover.
+    let hellos = test.app.hellos();
+    assert!(hellos.iter().all(|hello| *hello == BY_ITSELF), "{hellos:?}");
+    test.app.act(|ctrl, _| assert!(!ctrl.took_over));
+    if seconds > SILENCE {
+        test.app.take_over();
+        test.returned();
+        assert_eq!(test.owner(), app);
+        assert_eq!(test.app.hellos(), [TAKEOVER]);
+    }
+}
+
+#[test]
+fn a_real_loss_of_3_seconds() {
+    lose_for(3);
+}
+
+#[test]
+fn a_real_loss_of_8_seconds() {
+    lose_for(8);
+}
+
+#[test]
+fn a_real_loss_of_20_seconds() {
+    lose_for(20);
+}
+
+#[test]
+fn a_real_loss_of_25_seconds() {
+    lose_for(25);
+}
+
+/// A visitor whose app is stuck before it can ask holds up nothing: the network
+/// returns in time, and so does the app.
+#[test]
+fn a_real_loss_with_a_visitor_who_is_held_up() {
+    let mut test = Loss::new();
+    let app = test.owner();
+    test.app.hellos();
+    let (go, held) = tokio::sync::oneshot::channel();
+    let (guest, record) = (test.guest.clone(), test.record.clone());
+    let visitor = shared_runtime().spawn(async move {
+        held.await.unwrap();
+        guest.open(&record, Opening::default()).await
+    });
+    let time = Duration::from_secs(8);
+    let loss = test.cable.lose(time);
+    test.freed();
+    test.app.restored(loss, time);
+    test.returned();
+    assert!(!visitor.is_finished());
+    go.send(()).unwrap();
+    assert_eq!(test.app.join("the visitor", visitor), Seen::Refused(Refusal::InUse));
+    assert_eq!(test.owner(), app);
+    let hellos = test.app.hellos();
+    assert!(!hellos.is_empty() && hellos.iter().all(|hello| *hello == BY_ITSELF), "{hellos:?}");
+    test.app.act(|ctrl, _| assert!(!ctrl.took_over && ctrl.session_panel().is_none()));
+}
+
 /// The first connection to a Host with another relay finds the new route. All
 /// later ones use it, without asking the directory again.
 #[test]
@@ -1779,7 +1932,7 @@ fn a_new_relay_serves_files_then_the_question_and_the_takeover() {
     app.act(|ctrl, cx| {
         ctrl.exit_desktop_session("test", cx);
         let known = PairedHostRecord { address: ticket(&old), ..ctrl.store_data.hosts[0].clone() };
-        ctrl.change_pairings(Change::Pair { record: known, attempt: None, request: 0 });
+        ctrl.pairings.pair(known, None, 0);
     });
     crate::transport::client::host_runtime().block_on(host.use_relay(&new));
     drop(old_server);
