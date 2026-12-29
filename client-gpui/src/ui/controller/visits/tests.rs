@@ -133,6 +133,11 @@ impl App {
         self.act(|ctrl, _| ctrl.host_client.dials())
     }
 
+    /// How often the network was tried for that. One dial can need two routes.
+    fn tries(&mut self) -> u64 {
+        self.act(|ctrl, _| ctrl.codes.device.tries.load(Ordering::SeqCst))
+    }
+
     /// The Hellos since the last call: automatic, and with a takeover.
     fn hellos(&mut self) -> Vec<(bool, bool)> {
         self.act(|ctrl, _| std::mem::take(&mut *ctrl.host_client.hellos.lock()))
@@ -1940,10 +1945,11 @@ fn lose_until(back: Back) {
     let mut test = Loss::new();
     let app = test.owner();
     test.app.hellos();
-    // Returns what the visitor saw, and the dials until the network came back.
+    // Returns what the visitor saw, and the dials and tries until the network
+    // came back.
     let lose = |test: &mut Loss, visitor: bool| {
         let noticed = back != Back::BeforeAnyoneNotices;
-        let dials = test.app.dials();
+        let (dials, tries) = (test.app.dials(), test.app.tries());
         let start = Instant::now();
         test.cable.set(true);
         let visitor = visitor.then(|| test.visitor_until_answered(noticed));
@@ -1972,21 +1978,33 @@ fn lose_until(back: Back) {
             // It was only one dial, and nothing else took long.
             assert!(dial.elapsed() < Duration::from_secs(2 * DIAL - 4), "{:?}", dial.elapsed());
         }
-        let dials = test.app.dials();
+        let before = (test.app.dials(), test.app.tries());
+        assert_eq!(before.1 - tries, before.0 - dials, "a dial has tried two routes");
         println!("the network comes back {:?} after the loss", start.elapsed());
         test.restore();
-        (seen, dials)
+        (seen, before)
     };
-    let (_, dials) = lose(&mut test, false);
+    // The next dial finds the Host, or the one on its way does. A Host that is
+    // reached gets one Hello, also if a visitor has the desktop.
+    let found = |test: &mut Loss, (dials, tries)| {
+        let more = match back {
+            Back::BeforeAnyoneNotices | Back::DuringDial => 0..=0,
+            // The first dial may have begun just before.
+            Back::Noticed => 0..=1,
+            Back::DialFailed => 1..=1,
+        };
+        let (dials, tries) = (test.app.dials() - dials, test.app.tries() - tries);
+        assert!(more.contains(&dials) && tries == dials, "{dials} dials, {tries} tries");
+        let hellos = if back == Back::BeforeAnyoneNotices { &[][..] } else { &[BY_ITSELF] };
+        assert_eq!(test.app.hellos(), hellos);
+    };
+    let (_, before) = lose(&mut test, false);
     test.returned();
     assert_eq!(test.owner(), app);
     test.app.act(|ctrl, _| assert!(!ctrl.took_over && ctrl.session_panel().is_none()));
-    if back == Back::DuringDial {
-        // This dial has found the network again.
-        assert_eq!(test.app.dials(), dials);
-    }
+    found(&mut test, before);
 
-    let (seen, dials) = lose(&mut test, true);
+    let (seen, before) = lose(&mut test, true);
     if back == Back::BeforeAnyoneNotices {
         assert_eq!(seen, Some(Seen::Refused(Refusal::InUse)));
         test.returned();
@@ -1997,13 +2015,9 @@ fn lose_until(back: Back) {
             matches!(ctrl.session_panel(), Some(Panel::TakeOver { .. }))
         });
         assert_ne!(test.owner(), app);
-        if back == Back::DuringDial {
-            assert_eq!(test.app.dials(), dials);
-        }
     }
     // Whatever the app did by itself, it never asked for a takeover.
-    let hellos = test.app.hellos();
-    assert!(hellos.iter().all(|hello| *hello == BY_ITSELF), "{hellos:?}");
+    found(&mut test, before);
     test.app.act(|ctrl, _| assert!(!ctrl.took_over));
     if back != Back::BeforeAnyoneNotices {
         test.app.take_over();
