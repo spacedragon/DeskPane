@@ -221,6 +221,14 @@ impl AppController {
         }
     }
 
+    /// Like `quit`, but closing a window is no reason to ask again. It can be
+    /// the question itself, after the user chose to wait.
+    pub fn last_window_closed(&mut self, cx: &mut Context<Self>) {
+        if self.quitting.is_none() {
+            self.quit(cx);
+        }
+    }
+
     /// GPUI allows only 200 ms in on_app_quit. Let the event loop run while
     /// the connection finishes and the last changes are saved, before
     /// requesting platform shutdown. If saving takes long or fails, the user
