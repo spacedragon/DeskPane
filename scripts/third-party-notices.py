@@ -48,9 +48,10 @@ user. None of them are distributed with DeskPane. The Swift packages in this
 repository have no third-party dependencies, and no fonts are included.
 
 Modified components: gpui_platform_apple, gpui_renderer_d3d11, gpui_platform_linux and gpui_renderer_wgpu
-(Apache-2.0, from Zed) and xkbcommon (MIT) were
-changed for DeskPane. The sources and the list of changes are in
-client-gpui/vendor. All other crates are used unmodified.
+(Apache-2.0, from Zed) and xkbcommon (MIT) were changed for DeskPane; their sources
+and lists of changes are in client-gpui/vendor. noq and noq-proto (MIT, from
+n0-computer) were also changed for DeskPane; their sources and list of changes
+are in third_party/noq. All other crates are used unmodified.
 
 Source code of MPL-2.0 components: every crate listed below is available at
 https://crates.io/crates/<name>/<version>. This includes option-ext, which is

@@ -18,6 +18,7 @@ pub const SOURCES: &[&str] = &[
     "client-gpui/Cargo.lock",
     "client-gpui/swift-bridge/Sources",
     "client-macos/Sources/DeskPaneCore",
+    "third_party/noq",
 ];
 
 #[derive(Debug, Default, PartialEq, Eq)]
