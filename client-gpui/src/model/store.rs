@@ -164,6 +164,23 @@ pub(crate) struct Saved {
 // allow a second process to lock a different file during the same transaction.
 pub(crate) struct PairingLock(fs::File);
 
+impl PairingLock {
+    /// Locks this file against other processes, in a second file beside it.
+    pub(super) fn of(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut options = fs::File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(path.with_added_extension("lock"))?;
+        // Report contention, as another writer may stall for good.
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
 impl Drop for PairingLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -206,17 +223,7 @@ impl PairingStore {
     }
 
     pub(crate) fn lock(&self) -> std::io::Result<PairingLock> {
-        if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut options = fs::File::options();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(self.file_path.with_added_extension("lock"))?;
-        // Report contention, as another writer may stall for good.
-        file.try_lock()?;
-        Ok(PairingLock(file))
+        PairingLock::of(&self.file_path)
     }
 
     fn parse(&self, bytes: &[u8]) -> std::io::Result<ClientStoreData> {

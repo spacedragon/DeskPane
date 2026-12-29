@@ -443,7 +443,7 @@ async fn a_restart_repeats_only_its_own_attempt_and_touches_no_other_pairing() {
     let desk = Desk::new(app.codes.device.clone());
     let seen = desk.open(&first.record, automatic()).await;
     assert_eq!(seen, Seen::Connected("A".into()));
-    assert_eq!(app.files(), ["client_iroh.key"]);
+    assert_eq!(app.files(), ["client_iroh.key", "client_pending.json.lock"]);
     // The other code still works.
     app.enter(b.way(), &other).await.unwrap();
 }
