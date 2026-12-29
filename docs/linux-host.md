@@ -85,7 +85,7 @@ revoke <client-id>
 quit
 ```
 
-`revoke` immediately ends all terminals of that device, both connected and retained after a disconnect. `control off` pauses remote control and closes all terminals. After control is enabled again, existing terminals do not come back by themselves. The client has to create new ones or reconnect.
+`revoke` immediately ends all terminals of that device, both connected and retained after a disconnect. `control off` pauses remote input and closes all terminals. Unlike other console Hosts, Linux also stops screen sharing, so even paired devices lose the picture. After control is enabled again, existing terminals do not come back by themselves. The client has to create new ones or reconnect.
 
 `revoke` is for paired devices. A browser that uses a [session key](web-client.md) is not paired. `session-end` ends its access, and so does `control off`.
 

@@ -22,6 +22,8 @@ The app can use the code on the same network while the number service is unavail
 
 ### Console
 
+The service and desktop app disconnect everyone when you turn off remote access. The standalone console command `control off` pauses input and ends guest visits, terminals and file transfers. **Paired devices can still view the desktop** unless the Host runs Linux, where screen sharing also stops. Run `control on` to resume control and issue new codes or session keys. To stop all viewing, quit the console Host.
+
 | Command | Action |
 | --- | --- |
 | `number`, `code-status` | Show the short number, availability or current code state without repeating the code |

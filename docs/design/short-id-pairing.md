@@ -221,7 +221,8 @@ This is a barrier against a careless moment, not against a guest who controls th
 | Host disconnects a guest, or revokes its used code | The guest loses its right to reconnect at once | Ends at once |
 | A paired device takes over from a guest | The guest keeps its right to reconnect for 5 minutes | The guest's desktop connection ends |
 | A guest connects or reconnects | An unused long-term code becomes invalid | Not affected |
-| Turn off remote access | The code and all guests end. Completed pairings stay but cannot connect. One that is still being saved is withdrawn | All end |
+| Turn off remote access in the service or desktop app | The code and all guests end. Completed pairings stay but cannot connect. One that is still being saved is withdrawn | All end |
+| Run `control off` on a standalone console Host | Remote input pauses. Paired devices can still connect to view the desktop. Linux also stops screen sharing | Guests, terminals and file transfers end |
 | Restart the Host | The code and all guests end. Pairings stay | All end, paired devices can return |
 
 - If saving a removal fails, the device stays locked out and the Host retries, as today.

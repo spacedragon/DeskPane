@@ -177,6 +177,10 @@ async fn console_access(runtime: &HostRuntime, server: Option<&IrohServer>) -> (
     (panel, seconds)
 }
 
+const COMMANDS: &str = "status | ticket | pair (legacy) | code [--long-term] | code-status | code temporary audio | code-cancel | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit";
+const PAUSE_EFFECT: &str = "Paired devices can still view the desktop, except on Linux where screen sharing also stops.";
+const PAUSED: &str = "Remote control PAUSED.";
+
 fn confirm_number_change(parts: &[&str]) -> bool {
     parts == ["change-number", "confirm"]
 }
@@ -553,7 +557,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                 if on_demand {
                     println!("Desktop on demand: stop-share | forget-share");
                 }
-                println!("Commands: status | ticket | pair (legacy) | code [--long-term] | code-status | code temporary audio | code-cancel | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                println!("Commands: {COMMANDS}\ncontrol off pauses remote input. {PAUSE_EFFECT}");
             }
 
             let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
@@ -594,6 +598,9 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                     match command {
                                         CodeCommand::Create(purpose, audio) => match runtime.try_create_code(purpose, audio).await {
                                             Ok(code) => println!("Code {} (10 minutes)", code.as_str()),
+                                            Err(_) if !runtime.state.lock().await.control_enabled => {
+                                                println!("{PAUSED} {PAUSE_EFFECT} Run control on before creating a code.");
+                                            }
                                             Err(reason) => println!("{reason}"),
                                         },
                                         CodeCommand::Cancel => match runtime.revoke_code().await {
@@ -655,12 +662,14 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         if code.is_empty() {
                                             let retry = runtime.codes().retry_seconds();
                                             let blocker = runtime.codes().pairing_blocker();
-                                            if let Some(reason) = blocker {
+                                            if !runtime.state.lock().await.control_enabled {
+                                                println!("{PAUSED} {PAUSE_EFFECT} Run control on before pairing.");
+                                            } else if let Some(reason) = blocker {
                                                 println!("{}", deskpane_i18n::peer_message(reason));
                                             } else if retry > 0 {
                                                 println!("{}", deskpane_i18n::code_retry(retry));
                                             } else {
-                                                println!("Remote access is off.");
+                                                println!("Could not create a pairing code. Try again.");
                                             }
                                             continue;
                                         }
@@ -671,7 +680,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                     }
                                     "session-key" => {
                                         let Some(secret) = runtime.offer_session().await else {
-                                            println!("Remote access is off.");
+                                            println!("{PAUSED} {PAUSE_EFFECT} Run control on before creating a session key.");
                                             continue;
                                         };
                                         match iroh.as_ref().and_then(|iroh| iroh.session_key(secret)) {
@@ -688,7 +697,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                     "session-end" => {
                                         runtime.withdraw_session_key();
                                         runtime.end_session(None).await;
-                                        println!("No browser has access any more.");
+                                        println!("Temporary visits ended. Paired browsers are unaffected.");
                                     }
                                     "approve" | "deny" => println!("No pending pairing request."),
                                     "displays" => {
@@ -718,7 +727,8 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                             result = runtime.set_control_enabled(enabled) => result,
                                         };
                                         match result {
-                                            Ok(()) => println!("Remote control {}", if enabled { "ENABLED" } else { "PAUSED" }),
+                                            Ok(()) if enabled => println!("Remote control ENABLED"),
+                                            Ok(()) => println!("{PAUSED} {PAUSE_EFFECT}"),
                                             Err(e) => println!("Failed to save control policy: {e}"),
                                         }
                                     }
@@ -759,7 +769,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                                         println!("{}", retired_grant(access, parts[2]).unwrap_or_else(|e| format!("Error: {e}")));
                                     }
                                     _ => {
-                                        println!("Unknown command. Use: status | ticket | pair (legacy) | code [--long-term] | code-status | code temporary audio | code-cancel | number | change-number | guests | guest-end <id> | session-key | session-end | displays | select <id> | control on|off | devices | revoke <id> | quit");
+                                        println!("Unknown command. Use: {COMMANDS}\ncontrol off pauses remote input. {PAUSE_EFFECT}");
                                     }
                                 }
                             }

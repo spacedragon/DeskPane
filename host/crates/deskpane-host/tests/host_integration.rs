@@ -903,6 +903,21 @@ mod processes {
     }
 
     #[tokio::test]
+    async fn console_pause_explains_read_only_viewing_and_preserves_pairing() {
+        let dir = state_dir(&["paired"]);
+        let mut cmd = command(&dir);
+        cmd.args(["--mock-desktop", "serve"]);
+        let mut host = Host::start(cmd).await;
+        let notice = "Remote control PAUSED. Paired devices can still view the desktop, except on Linux where screen sharing also stops.";
+        for command in ["control off", "pair", "session-key", "code", "code --long-term"] {
+            host.console(command, notice).await;
+        }
+        assert_eq!(devices(&dir), ["paired"]);
+        host.console("control on", "Remote control ENABLED").await;
+        host.quit().await;
+    }
+
+    #[tokio::test]
     async fn console_revokes_the_exact_legacy_id_and_disconnects_only_its_session() {
         let dir = state_dir(&["a", "a old"]);
         let mut cmd = command(&dir);
