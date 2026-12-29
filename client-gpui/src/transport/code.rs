@@ -11,7 +11,10 @@ use deskpane_iroh::{
 };
 use deskpane_protocol::code::{Bytes, Entry, Kind, MAX_PAYLOAD, Message, Reason};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time::Instant,
+};
 use zeroize::Zeroizing;
 
 use super::{
@@ -196,6 +199,9 @@ pub struct Codes {
     pub direct: Duration,
     #[cfg(test)]
     pub(super) bind: super::iroh::Bind,
+    /// Instead of `tcp_in_lan`.
+    #[cfg(test)]
+    scan: fn(SocketAddr, SocketAddr) -> bool,
 }
 
 /// Why an exchange ended without a result.
@@ -211,8 +217,8 @@ enum Stop {
 struct Found {
     addr: EndpointAddr,
     entry: Option<Entry>,
-    /// The port that a manual address reported.
-    udp: Option<u16>,
+    /// The port that a manual address reported, and when it has to answer.
+    udp: Option<(u16, Instant)>,
 }
 
 /// A connection over QUIC on which nothing about the code was sent yet.
@@ -232,8 +238,8 @@ struct Direct {
 struct Located {
     stream: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
     place: Place,
-    /// Whether the Host will find this connection in the LAN too.
-    lan: bool,
+    /// The local and the remote address.
+    ends: (SocketAddr, SocketAddr),
     pass: Option<Bytes<32>>,
     /// The key and the addresses, unless the Host has no QUIC.
     quic: Option<(EndpointAddr, u16)>,
@@ -271,6 +277,8 @@ impl Codes {
             direct: Duration::from_secs(15),
             #[cfg(test)]
             bind: Default::default(),
+            #[cfg(test)]
+            scan: deskpane_iroh::approval::tcp_in_lan,
         }
     }
 
@@ -292,8 +300,10 @@ impl Codes {
             return self.over_quic(&way, direct, code, name).await;
         };
         let mut located = locate(host, *port, None).await?;
+        let end = self.direct_end();
+        let admitted = self.admitted(&located, end);
         let Some((addr, udp)) = located.quic.take() else {
-            return self.over_tls(located, Failure::NoEndpoint, code, name).await;
+            return self.over_tls(located, admitted.await, Failure::NoEndpoint, code, name).await;
         };
         #[cfg(test)]
         let (addr, udp) = match self.silent_udp {
@@ -303,12 +313,43 @@ impl Codes {
             None => (addr, udp),
         };
         let entry = located.pass().map(Entry::Pass);
-        match self.open(&way, Found { addr, entry, udp: Some(udp) }).await {
+        match self.open(&way, Found { addr, entry, udp: Some((udp, end)) }).await {
             Ok(direct) => self.over_quic(&way, direct, code, name).await,
             // The Host has refused.
             Err(failure @ (Failure::OldHost | Failure::Busy)) => Err(failure),
             // Nothing has used the pass yet.
-            Err(failure) => self.over_tls(located, failure, code, name).await,
+            Err(failure) => self.over_tls(located, admitted.await, failure, code, name).await,
+        }
+    }
+
+    /// When an address that was found now has to answer over QUIC.
+    fn direct_end(&self) -> Instant {
+        #[cfg(not(test))]
+        let wait = DIRECT;
+        #[cfg(test)]
+        let wait = self.direct;
+        Instant::now() + wait
+    }
+
+    /// Whether the Host takes an exchange over this TCP connection. It does so
+    /// for its own pass. Otherwise it asks whether the connection is in the
+    /// LAN, and so does this, from now on and until `end`. That can take
+    /// seconds on some Windows computers, so it has a thread of its own.
+    fn admitted(&self, located: &Located, end: Instant) -> impl Future<Output = bool> + use<> {
+        #[cfg(not(test))]
+        let scan = deskpane_iroh::approval::tcp_in_lan;
+        #[cfg(test)]
+        let scan = self.scan;
+        let (local, peer) = located.ends;
+        let found = located
+            .pass
+            .is_none()
+            .then(|| tokio::task::spawn_blocking(move || scan(local, peer)));
+        async move {
+            match found {
+                None => true,
+                Some(found) => matches!(tokio::time::timeout_at(end, found).await, Ok(Ok(true))),
+            }
         }
     }
 
@@ -318,24 +359,20 @@ impl Codes {
         let work = self.connect(way, found);
         let result = match udp {
             None => work.await,
-            Some(_) => {
-                #[cfg(not(test))]
-                let wait = DIRECT;
-                #[cfg(test)]
-                let wait = self.direct;
-                tokio::time::timeout(wait, work).await.unwrap_or(Err(Failure::NoAnswer))
+            Some((_, end)) => {
+                tokio::time::timeout_at(end, work).await.unwrap_or(Err(Failure::NoAnswer))
             }
         };
         let (direct, lan) = result.map_err(|failure| match (failure, udp) {
-            (Failure::NoAnswer, Some(port)) => Failure::UdpSilent(port),
+            (Failure::NoAnswer, Some((port, _))) => Failure::UdpSilent(port),
             (failure, _) => failure,
         })?;
         // The Host admits an exchange without number or pass only on a path
         // that both sides know to be local. It would call the code wrong.
         if lan
-            && !deskpane_iroh::loopback_only()
-            && deskpane_iroh::approval::wait_lan(&direct.connection).await.is_err()
             && direct.entry.is_none()
+            && !deskpane_iroh::loopback_only()
+            && !is_local(&direct.connection).await
         {
             return Err(match way {
                 Way::Address { .. } => Failure::Busy,
@@ -395,12 +432,13 @@ impl Codes {
     async fn over_tls(
         &self,
         located: Located,
+        admitted: bool,
         silent: Failure,
         code: &str,
         name: &str,
     ) -> Result<Granted, Failure> {
         // An older Host without QUIC gives no pass either.
-        if !located.lan && located.pass.is_none() {
+        if !admitted {
             return Err(silent);
         }
         let place = located.place.clone();
@@ -506,7 +544,7 @@ impl Codes {
             // a new pass, but only from the Host that proved the code before.
             Place::Tls { host, port, certificate } => {
                 let located = locate(host, *port, Some(certificate)).await?;
-                if !located.lan && located.pass.is_none() {
+                if !self.admitted(&located, Instant::now() + DIRECT).await {
                     return Err(Failure::Busy);
                 }
                 let entry = located.pass().map(Entry::Pass);
@@ -550,19 +588,19 @@ impl Codes {
         }
     }
 
-    /// `proven` is set as soon as the Host has proven that it knows the code.
+    /// `proven` is set as soon as the Host has proven that it knows the code
+    /// and the client is about to answer.
     async fn exchange(
         &self,
         line: Line<'_>,
         start: Start,
         proven: &mut Option<(Attempt, Purpose)>,
     ) -> Result<Message, Stop> {
-        let mut sent = false;
-        let work = self.messages(line, start, proven, &mut sent);
+        let mut late = Stop::Early(Failure::NoAnswer);
+        let work = self.messages(line, start, proven, &mut late);
         match tokio::time::timeout(EXCHANGE, work).await {
             Ok(result) => result,
-            Err(_) if sent => Err(Stop::Lost),
-            Err(_) => Err(Stop::Early(Failure::NoAnswer)),
+            Err(_) => Err(late),
         }
     }
 
@@ -571,8 +609,9 @@ impl Codes {
         line: Line<'_>,
         start: Start,
         proven: &mut Option<(Attempt, Purpose)>,
-        sent: &mut bool,
+        late: &mut Stop,
     ) -> Result<Message, Stop> {
+        // `late` is what it means if the time is over at this point.
         let early = |failure| Stop::Early(failure);
         let Line { mut stream, bound, tls, place, code, name } = line;
         // Only now is it known whether the Host understands this exchange.
@@ -603,6 +642,7 @@ impl Codes {
             // The Host can only refuse this. It hears that the code was right,
             // so that the attempt does not count. Without its answer nobody
             // knows whether it heard that.
+            *late = early(Failure::DirectUnclear);
             let finish = verified.finish(name.to_owned(), Kind::App, None).ok();
             let refusal = tokio::time::timeout(REFUSAL, async {
                 write(&mut stream, &finish?).await?;
@@ -616,6 +656,8 @@ impl Codes {
                 _ => Failure::DirectUnclear,
             }));
         }
+        // The Host knows the code, so nothing is wrong with the way to it.
+        *late = early(Failure::Other(tr::pairing_save_failed().into()));
         let mut device = None;
         if purpose == Purpose::LongTerm && (tls || !retry) {
             device = Some(self.device.secret().await.map_err(|e| early(Failure::Other(e)))?);
@@ -631,7 +673,7 @@ impl Codes {
                 .ok_or_else(|| early(Failure::Other(tr::pairing_save_failed().into())))?;
         }
         *proven = Some((attempt, purpose));
-        *sent = true;
+        *late = Stop::Lost;
         let finish = verified
             .finish(name.to_owned(), Kind::App, device.as_ref())
             .map_err(|_| Stop::Refused(Failure::NoAnswer))?;
@@ -776,6 +818,14 @@ impl Located {
     }
 }
 
+/// Whether both sides know the path to be local. Reading the network interfaces
+/// can block, so this has a thread of its own.
+async fn is_local(connection: &Connection) -> bool {
+    let (runtime, connection) = (tokio::runtime::Handle::current(), connection.clone());
+    let wait = move || runtime.block_on(deskpane_iroh::approval::wait_lan(&connection)).is_ok();
+    tokio::task::spawn_blocking(wait).await.unwrap_or(false)
+}
+
 async fn dial(endpoint: &Endpoint, addr: EndpointAddr, wait: Duration) -> Result<Connection, Failure> {
     match tokio::time::timeout(wait, endpoint.connect(addr, ALPN)).await {
         Ok(Ok(connection)) => Ok(connection),
@@ -858,7 +908,7 @@ async fn locate(host: &str, port: u16, certificate: Option<&String>) -> Result<L
     Ok(Located {
         stream,
         place: Place::Tls { host: host.into(), port, certificate },
-        lan: deskpane_iroh::approval::tcp_in_lan(local, peer),
+        ends: (local, peer),
         pass,
         quic,
     })

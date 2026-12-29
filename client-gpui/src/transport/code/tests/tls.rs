@@ -140,10 +140,95 @@ async fn binding_and_dialing_share_three_seconds() {
         let addr = EndpointAddr::new(SecretKey::generate().public())
             .with_ip_addr(([127, 0, 0, 1], port).into());
         let start = tokio::time::Instant::now();
-        let result = app.codes.open(&way, Found { addr, entry: None, udp: Some(port) }).await;
+        let udp = Some((port, app.codes.direct_end()));
+        let result = app.codes.open(&way, Found { addr, entry: None, udp }).await;
         assert!(matches!(result, Err(Failure::UdpSilent(silent)) if silent == port), "{bind:?}");
         let took = start.elapsed();
         assert!((3000..3050).contains(&took.as_millis()), "{bind:?}: {took:?}");
+    }
+}
+
+static SCANS: AtomicUsize = AtomicUsize::new(0);
+
+/// Lists the network interfaces like a slow Windows computer.
+fn slow_scan(_: SocketAddr, _: SocketAddr) -> bool {
+    SCANS.fetch_add(1, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(4));
+    true
+}
+
+/// On one runtime thread, which the slow computer must not take. A pass makes
+/// the look at the network needless. Without one it ends with the time that
+/// all of this has.
+#[tokio::test]
+async fn a_slow_look_at_the_network_never_delays_the_fallback() {
+    let (_socket, udp) = silent().await;
+    let key = SecretKey::generate().public();
+    for pass in [true, false] {
+        let (used, mut uses) = mpsc::unbounded_channel();
+        let quic = Some((key, udp));
+        let (way, ..) = false_host_with(quic, pass, move |mut client| {
+            let used = used.clone();
+            async move {
+                if read(&mut client).await.is_some() {
+                    let _ = used.send(());
+                }
+            }
+        })
+        .await;
+        let mut app = App::new();
+        (app.codes.scan, app.codes.direct) = (slow_scan, Duration::from_millis(1000));
+        let start = std::time::Instant::now();
+        let failure = app.enter(way, "K7Q-2MX").await.unwrap_err();
+        let took = start.elapsed();
+        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(3), "{pass} {took:?}");
+        assert!(matches!(failure, Failure::UdpSilent(port) if port == udp), "{pass} {failure:?}");
+        // Only with the pass is it certain that the Host takes it over TCP.
+        assert_eq!(uses.try_recv().is_ok(), pass);
+        assert_eq!(SCANS.load(Ordering::SeqCst), usize::from(!pass));
+    }
+}
+
+/// The Host proves the code after 28 of the 30 seconds and then says nothing.
+#[tokio::test(start_paused = true)]
+async fn a_late_proof_leaves_it_unclear_what_became_of_the_code() {
+    for (purpose, expected) in
+        [(Purpose::Temporary, "DirectUnclear"), (Purpose::LongTerm, "Unfinished")]
+    {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let bound = || Bound::tls([3; 32], Bytes([4; 32]));
+        let host = tokio::spawn(async move {
+            let asked = Asked::parse(bound(), read(&mut far).await.unwrap()).unwrap();
+            sleep(Duration::from_secs(28)).await;
+            let code = Code::parse("K7Q-2MX").unwrap();
+            let (_, reply) = asked.answer(Some((&code, purpose))).unwrap();
+            write(&mut far, &reply).await.unwrap();
+            assert!(matches!(read(&mut far).await, Some(Message::CodeFinish { .. })));
+            sleep(Duration::from_secs(60)).await;
+        });
+        let app = App::new();
+        let certificate = "03".repeat(32);
+        let place = Place::Tls { host: "127.0.0.1".into(), port: 1, certificate };
+        let line = Line {
+            stream: Box::new(near),
+            bound: bound(),
+            tls: true,
+            place: &place,
+            code: "K7Q-2MX",
+            name: "Client",
+        };
+        let start = tokio::time::Instant::now();
+        let mut proven = None;
+        let stop = app.codes.exchange(line, Start { entry: None, retry: None }, &mut proven).await;
+        let took = start.elapsed().as_secs_f32();
+        assert!((29.9..30.1).contains(&took), "{purpose:?} {took}");
+        let said = match stop {
+            Err(Stop::Early(failure)) => format!("{failure:?}"),
+            Err(Stop::Lost) => "Unfinished".into(),
+            _ => panic!("{purpose:?}"),
+        };
+        assert_eq!(said, expected);
+        host.abort();
     }
 }
 
@@ -215,7 +300,38 @@ async fn only_a_refusal_promises_that_the_code_stays_valid() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_without_quic_can_be_paired() {
     let (host, mut app) = (Host::without_quic("Office").await, App::new());
-    pairs_and_connects(&host, &mut app).await;
+    let record = pairs_and_connects(&host, &mut app).await;
+    // The token belongs to the proven device. Without its name in the Hello,
+    // the general one of the app is somebody else.
+    let unnamed = PairedHostRecord { client_id: None, ..record.clone() };
+    let seen = app.desk().open(&unnamed, Opening::default()).await;
+    assert!(matches!(seen, Seen::Error(_)), "{seen:?}");
+    connects(&host, &app, &record).await;
+}
+
+/// Two devices enter the same code at the same time, over the same way or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_of_two_devices_gets_a_code() {
+    let host = Host::start("Office").await;
+    for (a, b) in [(Bind::Fails, Bind::Fails), (Bind::Fails, Bind::Works)] {
+        let before = host.paired().await;
+        let code = host.code(Purpose::LongTerm).await;
+        let enter = async |bind| {
+            let mut app = App::new();
+            app.codes.bind = bind;
+            app.enter(host.way(), &code).await
+        };
+        let results = tokio::join!(enter(a), enter(b));
+        let (granted, refused) = match results {
+            (Ok(granted), Err(refused)) | (Err(refused), Ok(granted)) => (granted, refused),
+            both => panic!("{both:?}"),
+        };
+        assert!(matches!(refused, Failure::CodeUsed), "{refused:?}");
+        let mut after = host.paired().await;
+        after.retain(|device| !before.contains(device));
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].1, granted.record.auth_token);
+    }
 }
 
 /// The pairing stays with TLS, whatever happens to QUIC later.
@@ -391,6 +507,19 @@ where
     F: Fn(TlsStream<TcpStream>) -> Work + Send + 'static,
     Work: Future<Output = ()> + Send + 'static,
 {
+    false_host_with(quic, true, serve).await
+}
+
+/// The same with or without a pass.
+async fn false_host_with<F, Work>(
+    quic: Option<(EndpointId, u16)>,
+    pass: bool,
+    serve: F,
+) -> (Way, TlsIdentity, JoinHandle<()>)
+where
+    F: Fn(TlsStream<TcpStream>) -> Work + Send + 'static,
+    Work: Future<Output = ()> + Send + 'static,
+{
     let dir = tempfile::tempdir().unwrap();
     let identity = HostStore::new(dir.path()).unwrap().load_or_generate_tls("False").unwrap();
     let acceptor = deskpane_host::server::build_tls_acceptor(&identity).unwrap();
@@ -401,7 +530,10 @@ where
             let Ok(mut stream) = acceptor.accept(tcp).await else { continue };
             let Ok(length) = stream.read_u32().await else { continue };
             stream.read_exact(&mut vec![0; length as usize]).await.unwrap();
-            let pass = serde_json::to_string(&Bytes([5; 32])).unwrap();
+            let pass = match pass {
+                true => serde_json::to_string(&Bytes([5; 32])).unwrap(),
+                false => "null".into(),
+            };
             let quic = quic
                 .map(|(key, port)| format!(r#""key":"{key}","port":{port},"#))
                 .unwrap_or_default();
