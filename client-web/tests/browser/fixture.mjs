@@ -147,7 +147,15 @@ export function watch(page) {
 /** Pastes a session key and waits for the picture. */
 export async function connect(page, key) {
   await enter(page, key);
-  await page.locator('#picture.live').waitFor();
+  const picture = page.locator('#picture.live:visible');
+  const stopped = page.locator('#cover-actions .primary:visible, #key-status:not(:empty):visible');
+  try {
+    await picture.or(stopped).first().waitFor();
+    if (!await picture.isVisible()) throw new Error('connection stopped before first picture');
+  } catch (error) {
+    const trace = await page.evaluate(() => ({ events: window.startup, hidden: document.hidden })).catch(() => null);
+    throw new Error(`First picture startup (ms) ${JSON.stringify(trace)}`, { cause: error });
+  }
 }
 
 export async function enter(page, key) {
@@ -186,17 +194,42 @@ export async function until(what, check, limit = 8000) {
 export const acknowledge = (page) => page.evaluate(async () => {
   const { RelayTransport } = await import(new URL('./transport.js', document.querySelector('script[src$="main.js"]').src));
   const { open } = RelayTransport.prototype;
+  // Only fixed stage names and elapsed times, never connection data or Host text.
+  const start = performance.now();
+  window.startup = [];
+  const mark = (stage) => {
+    if (window.startup.length < 32) window.startup.push([Math.round(performance.now() - start), stage]);
+  };
   const waiting = new Map();
   let link = null;
   let marks = 1e9;
   RelayTransport.prototype.open = async function (...options) {
-    const opened = await open.apply(this, options);
+    mark('open');
+    const opened = await open.apply(this, options).catch((error) => {
+      const known = ['host_unreachable', 'relay_unreachable', 'connection_lost', 'session_busy', 'key_spent'];
+      mark(known.includes(error.code) ? error.code : 'open failed');
+      throw error;
+    });
+    mark('welcome');
     link = opened;
+    let video = false, health = false, presented = false;
     return {
       ...opened,
+      send(type, payload) {
+        if (['rtc_offer', 'rtc_stop', 'start_stream', 'request_idr'].includes(type)) mark(type);
+        if (type === 'video_presented' && !presented) { presented = true; mark('presented'); }
+        return opened.send(type, payload);
+      },
       listen: (handlers) => opened.listen({
         ...handlers,
+        video(...args) {
+          if (!video) { video = true; mark('video'); }
+          handlers.video(...args);
+        },
+        closed(reason) { mark('closed'); handlers.closed(reason); },
         message(message) {
+          if (message.type === 'rtc_answer') mark('answer');
+          if (!health && message.type === 'video_health') { health = true; mark('health'); }
           const done = message.type === 'pong' && waiting.get(message.payload.seq);
           if (!done) return handlers.message(message);
           waiting.delete(message.payload.seq);
