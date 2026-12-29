@@ -11,7 +11,7 @@ import { View } from './view.js';
 const $ = (id) => document.getElementById(id);
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const TOUCH = matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 1;
-const CLOSE_GRACE_MS = 8000;
+const CLOSE_GRACE_MS = 10_000;
 const LIMITS = [null, 20, 8, 3];
 const STRIP = [
   ['Esc', 'escape'], ['Tab', 'tab'], ['Ctrl', 'control_left', true], ['Alt', 'alt_left', true],
@@ -201,7 +201,9 @@ export class Viewer {
       if (run.attempt.automatic) this.#startBusy(run, error);
       else if (run.closedAt != null && error.holder !== 'guest') {
         const age = Date.now() - run.closedAt;
-        if (age >= 0 && age < CLOSE_GRACE_MS) this.#startBusy(run, error, run.closedAt, CLOSE_GRACE_MS);
+        if (age >= 0 && age < CLOSE_GRACE_MS) {
+          this.#startBusy(run, { kind: 'client', code: 'pair_closing' }, run.closedAt, CLOSE_GRACE_MS);
+        }
       }
     }
     run.transport.lost?.(run.busy?.wall);
