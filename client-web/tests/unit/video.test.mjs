@@ -150,3 +150,21 @@ test('a new key on resume bypasses pre-resume decodes below the backlog limit', 
   assert.equal(decoders.length, 2, 'do not keep restarting within the same turn');
   assert.deepEqual(requests, [], 'a usable replacement needs no further request');
 });
+
+test('an old key cannot cancel a repair after the Host advances', (t) => {
+  const { desktop, decoders, host, health, frame, requests, advance } = session(t);
+  health(1);
+  host.gap(1);
+  health(2);
+  frame(1, 1);
+  decoders[0].finish();
+  assert.ok(!desktop.controlling);
+  advance(600);
+  assert.deepEqual(requests, [[1000, 1], [1600, 2]]);
+  frame(3, 1);
+  health(3);
+  advance(600);
+  assert.equal(requests.length, 2, 'a matching report can also arrive after the key');
+  decoders.at(-1).finish();
+  assert.ok(desktop.controlling);
+});

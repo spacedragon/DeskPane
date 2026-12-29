@@ -37,6 +37,7 @@ export class Picture {
   #waiting = true;
   #asked = 0;
   refreshPending = false;
+  #progress = null;
   #inside = new Map();
   #count = 0;
   #errors = [];
@@ -61,7 +62,13 @@ export class Picture {
     return this.#waiting;
   }
 
-  accept(frame) {
+  // Video and health can arrive in either order. An older key must
+  // not silence the next request for the Host's current epoch.
+  confirmRefresh(epoch) {
+    if (epoch != null && epoch === this.#progress) this.refreshPending = false;
+  }
+
+  accept(frame, healthEpoch) {
     const codec = CODECS[frame.codec];
     if (!codec) return this.on.failed('unknown');
     this.stats.bytes += frame.data.length;
@@ -82,7 +89,10 @@ export class Picture {
       this.lost(frame.epoch, 'decoder_backlog');
       return;
     }
-    this.refreshPending = false;
+    if (this.refreshPending) {
+      this.#progress = frame.epoch;
+      this.confirmRefresh(healthEpoch);
+    }
     // The timestamp only has to be unique. It finds the frame again.
     const timestamp = ++this.#count * 1000;
     this.#inside.set(timestamp, frame);
@@ -162,6 +172,7 @@ export class Picture {
   ask(epoch, reason) {
     // Remember the need even if this request is throttled. The next
     // decodable frame cancels retries without waiting for the decoder.
+    if (!this.refreshPending || this.#waiting) this.#progress = null;
     this.refreshPending = true;
     const now = performance.now();
     if (now - this.#asked < 500 + 2 * (this.on.rtt?.() ?? 0)) return;

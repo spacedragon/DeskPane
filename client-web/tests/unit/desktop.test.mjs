@@ -297,3 +297,32 @@ test('sound is asked for on demand, and late packets of the stream before are no
   assert.deepEqual(played, [1, 1]);
   assert.equal(s.desktop.hostSound, 'on');
 });
+
+test('a fast foreground return waits for health from the restarted stream', (t) => {
+  const frames = [];
+  const s = start(t, { picture: { stop() {}, accept: (frame) => frames.push(frame) } });
+  s.say('video_health', health(1, 81));
+  s.desktop.shown({ epoch: 1, seq: 1, key: true });
+  assert.ok(s.input.active);
+  s.desktop.visible = false;
+  s.desktop.visible = true;
+  s.log();
+  const draw = (epoch) => {
+    s.video({ epoch, seq: 2, key: true });
+    s.desktop.shown(frames.shift());
+    s.input.key('key_a', true);
+    assert.ok(!s.log().some(([type, p]) => type === 'input_event' || p?.reason === 'ready'));
+  };
+  draw(1);
+  // Another stream may already have been started and stopped in between.
+  s.desktop.visible = false;
+  s.desktop.visible = true;
+  const stopped = () => s.say('video_stream_status', { stream_id: 0, state: 'stopped', reason: 'stopped_by_client' });
+  stopped();
+  s.say('video_health', health(2, 82));
+  draw(2);
+  stopped();
+  draw(3);
+  s.say('video_health', health(3, 83));
+  assert.equal(s.input.epoch, 83);
+});
