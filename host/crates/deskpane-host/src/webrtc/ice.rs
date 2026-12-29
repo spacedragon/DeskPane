@@ -72,7 +72,7 @@ impl StunConfig {
         };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err("iroh.json stun_server must not be empty".into());
+            return Err("stun_server must not be empty".into());
         }
         if trimmed.eq_ignore_ascii_case("off") {
             return Ok(Self::Disabled);
@@ -82,7 +82,7 @@ impl StunConfig {
                 .bytes()
                 .any(|b| b.is_ascii_whitespace() || matches!(b, b'@' | b'/' | b'?' | b'#'))
         {
-            return Err("iroh.json stun_server must be host[:port], stun:host[:port], or off".into());
+            return Err("stun_server must be host[:port], stun:host[:port], or off".into());
         }
         let lowered = trimmed.to_ascii_lowercase();
         let rest = if let Some(stripped) = lowered.strip_prefix("stun:") {
@@ -91,13 +91,13 @@ impl StunConfig {
             || lowered.starts_with("turn:")
             || lowered.starts_with("turns:")
         {
-            return Err("iroh.json stun_server only supports stun: UDP servers or off".into());
+            return Err("stun_server only supports stun: UDP servers or off".into());
         } else {
             lowered.as_str()
         };
         if rest.is_empty() || rest.starts_with('[') || rest.matches(':').count() > 1 {
             return Err(
-                "iroh.json stun_server must be a DNS hostname or public IPv4 address with optional port"
+                "stun_server must be a DNS hostname or public IPv4 address with optional port"
                     .into(),
             );
         }
@@ -107,20 +107,20 @@ impl StunConfig {
                     .parse()
                     .ok()
                     .filter(|&port| port != 0)
-                    .ok_or_else(|| "iroh.json stun_server port must be 1..=65535".to_string())?;
+                    .ok_or_else(|| "stun_server port must be 1..=65535".to_string())?;
                 (h, port)
             }
             None => (rest, DEFAULT_STUN_PORT),
         };
         if host.is_empty() || host.len() > 253 {
-            return Err("iroh.json stun_server host is invalid".into());
+            return Err("stun_server host is invalid".into());
         }
         if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             let ip: Ipv4Addr = host
                 .parse()
-                .map_err(|_| "iroh.json stun_server IPv4 address is invalid".to_string())?;
+                .map_err(|_| "stun_server IPv4 address is invalid".to_string())?;
             if !public(IpAddr::V4(ip)) {
-                return Err("iroh.json stun_server IP literal must be a public IPv4 address".into());
+                return Err("stun_server IP literal must be a public IPv4 address".into());
             }
         } else {
             let mut last_label = "";
@@ -133,12 +133,12 @@ impl StunConfig {
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                 {
-                    return Err("iroh.json stun_server hostname is invalid".into());
+                    return Err("stun_server hostname is invalid".into());
                 }
                 last_label = label;
             }
             if last_label.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("iroh.json stun_server hostname is invalid".into());
+                return Err("stun_server hostname is invalid".into());
             }
         }
         if host == DEFAULT_STUN_HOST && port == DEFAULT_STUN_PORT {

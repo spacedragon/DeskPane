@@ -79,7 +79,7 @@ if len(args) > 4:
 
 out = []
 for raw in args:
-    if not raw or len(raw) > 265 or re.search(r'[\s@/?#]', raw) or not re.match(r'^stun:', raw, re.I):
+    if not raw or len(raw) > 265 or re.search(r'[\s@/?#%]', raw) or not re.match(r'^stun:', raw, re.I):
         sys.exit(f'Not a valid STUN URL (expected stun:host[:port] or off): {raw}')
     rest = raw[5:]
     port_text = None
@@ -88,6 +88,8 @@ for raw in args:
         if close < 2:
             sys.exit(f'Invalid IPv6 STUN host: {raw}')
         host_raw = rest[1:close]
+        if '%' in host_raw:
+            sys.exit(f'IPv6 STUN zone IDs are not supported: {raw}')
         try:
             ip = ipaddress.IPv6Address(host_raw)
         except ValueError:
@@ -110,6 +112,8 @@ for raw in args:
         if not host_norm or len(host_norm) > 253:
             sys.exit(f'Invalid STUN host: {raw}')
         if re.fullmatch(r'\d+(\.\d+)*', host_norm):
+            if not re.fullmatch(r'(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}', host_norm):
+                sys.exit(f'Invalid IPv4 STUN host: {raw}')
             try:
                 ip = ipaddress.IPv4Address(host_norm)
             except ValueError:
@@ -122,11 +126,11 @@ for raw in args:
             if any(not l or len(l) > 63 or not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?', l) for l in labels) or labels[-1].isdigit():
                 sys.exit(f'Invalid STUN hostname: {raw}')
     if port_text is not None:
-        if not re.fullmatch(r'\d{1,5}', port_text) or not (1 <= int(port_text) <= 65535):
+        if not re.fullmatch(r'[1-9]\d{0,4}', port_text) or not (1 <= int(port_text) <= 65535):
             sys.exit(f'Invalid STUN port: {raw}')
         entry = f'stun:{host_norm}:{int(port_text)}'
     else:
-        entry = f'stun:{host_norm}'
+        entry = f'stun:{host_norm}:3478'
     if entry not in out:
         out.append(entry)
 print(' '.join(out))

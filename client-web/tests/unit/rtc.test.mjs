@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { Desktop } from '../../web/js/desktop.js';
 import { Input } from '../../web/js/input.js';
@@ -26,15 +28,22 @@ test('only the selected inbound video transport classifies a direct path', () =>
   assert.equal(selectedPath(reports).route, 'overlay');
   remote.address = '198.19.255.1';
   assert.equal(selectedPath(reports).route, 'overlay');
-  // Documentation, special-use, Teredo, 6to4 and out-of-range octets remain unknown.
+  // Documentation, special-use, Teredo, 6to4, leading-zero and out-of-range octets remain unknown.
   for (const addr of ['192.0.0.1', '192.0.2.1', '192.88.99.1', '198.51.100.1', '203.0.113.10',
-      '2001:db8::1', '2001::1', '2002:abcd::1', '3fff::1', '999.1.1.1']) {
+      '2001:db8::1', '2001::1', '2002:abcd::1', '3fff::1', '999.1.1.1', '008.8.8.8']) {
     remote.address = addr;
     assert.equal(selectedPath(reports).route, 'unknown', addr);
     assert.equal(scope(addr), 'unknown', addr);
   }
   remote.address = '240e:390:1234::1';
   assert.equal(selectedPath(reports).route, 'public6');
+  // Hidden/null candidate addresses (W3C RTCIceCandidateStats) must not throw and must classify as unknown.
+  remote.address = null;
+  assert.deepEqual(selectedPath(reports), { route: 'unknown', pair: 'prflx/srflx UDP', rtt: 7 });
+  local.address = null;
+  assert.deepEqual(selectedPath(reports), { route: 'unknown', pair: 'prflx/srflx UDP', rtt: 7 });
+  assert.equal(scope(null), 'unknown');
+  local.address = 'opaque.local';
   remote.address = undefined;
   assert.equal(selectedPath(reports).route, 'unknown');
   remote.candidateType = 'relay';
@@ -523,20 +532,28 @@ test('answer arriving before 5500ms reserves bounded window before setRemoteDesc
   assert.equal(lanLate.lan.active, false);
 });
 
-test('parseStunMeta accepts trusted stun URLs or off and rejects unsafe values', () => {
+test('parseStunMeta accepts trusted stun URLs or off and fails closed on explicit invalid values', () => {
   assert.deepEqual(parseStunMeta(undefined), { urls: ['stun:stun.cloudflare.com:3478'], mode: 'default' });
+  assert.deepEqual(parseStunMeta(null), { urls: ['stun:stun.cloudflare.com:3478'], mode: 'default' });
   assert.deepEqual(parseStunMeta(''), { urls: ['stun:stun.cloudflare.com:3478'], mode: 'default' });
   assert.deepEqual(parseStunMeta('stun:stun.cloudflare.com:3478'), { urls: ['stun:stun.cloudflare.com:3478'], mode: 'default' });
+  assert.deepEqual(parseStunMeta('stun:stun.cloudflare.com'), { urls: ['stun:stun.cloudflare.com:3478'], mode: 'default' });
   assert.deepEqual(parseStunMeta('off'), { urls: [], mode: 'off' });
   assert.deepEqual(parseStunMeta(' OFF '), { urls: [], mode: 'off' });
   assert.deepEqual(
-    parseStunMeta('STUN:stun.example.org:5349 stun:8.8.8.8:19302 stun:[2606:4700:4700::1111]:3478'),
+    parseStunMeta('STUN:stun.example.org:5349 stun:8.8.8.8:19302 stun:[2606:4700:4700::1111]:3478 stun:stun2.example.org'),
     {
-      urls: ['stun:stun.example.org:5349', 'stun:8.8.8.8:19302', 'stun:[2606:4700:4700::1111]:3478'],
+      urls: [
+        'stun:stun.example.org:5349',
+        'stun:8.8.8.8:19302',
+        'stun:[2606:4700:4700::1111]:3478',
+        'stun:stun2.example.org:3478',
+      ],
       mode: 'custom',
     },
   );
-  // Reject TURN, credentials, private/Fake-IP/doc literals; fall back safely to default when nothing valid remains.
+  // Reject TURN, credentials, zone IDs, leading-zero IPv4, private/Fake-IP/doc literals, and >4 entries.
+  // Explicit invalid values MUST fail closed (`off`), never silently falling back to third-party Cloudflare STUN.
   for (const bad of [
     'turn:turn.example.org:3478',
     'turns:turn.example.org:5349',
@@ -546,26 +563,21 @@ test('parseStunMeta accepts trusted stun URLs or off and rejects unsafe values',
     'stun:100.64.1.1:3478',
     'stun:198.18.0.15:3478',
     'stun:203.0.113.10:3478',
+    'stun:008.8.8.8:3478',
     'stun:[fc00::1]:3478',
     'stun:[2001:db8::1]:3478',
+    'stun:[2606:4700:4700::1111%en0]:3478',
     'stun:stun.example.org:0',
+    'stun:stun.example.org:03478',
     'stun:stun.example.org/path',
+    'turn:evil.invalid stun:a.example:3478',
+    'stun:a.example:3478 stun:b.example:3478 stun:c.example:3478 stun:d.example:3478 stun:e.example:3478',
   ]) {
-    assert.deepEqual(parseStunMeta(bad), { urls: ['stun:stun.cloudflare.com:3478'], mode: 'default' }, bad);
+    assert.deepEqual(parseStunMeta(bad), { urls: [], mode: 'off' }, bad);
   }
-  // Valid custom entries are kept even if accompanied by an invalid token, capped at 4.
-  assert.deepEqual(
-    parseStunMeta('turn:evil.invalid stun:a.example:3478 stun:b.example:3478 stun:c.example:3478 stun:d.example:3478 stun:e.example:3478'),
-    {
-      urls: ['stun:a.example:3478', 'stun:b.example:3478', 'stun:c.example:3478', 'stun:d.example:3478'],
-      mode: 'custom',
-    },
-  );
 });
 
-test('LanPath respects deployment stun meta off/custom, filters Fake-IP, stops trickle once ready in both families, and counts pair switches', async (t) => {
-  const seenIceServers = [];
-  let onPairChange = null;
+test('LanPath respects deployment stun meta, filters embedded/trickled non-LAN ranges, updates stats across null remote addresses, and stops local/remote trickle once ready', async (t) => {
   const setupWithMeta = async (metaContent) => {
     const oldDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
     Object.defineProperty(globalThis, 'document', {
@@ -576,28 +588,67 @@ test('LanPath respects deployment stun meta off/custom, filters Fake-IP, stops t
       },
     });
     t.after(() => oldDoc ? Object.defineProperty(globalThis, 'document', oldDoc) : delete globalThis.document);
-    const n = await negotiation(t, { internet: true });
-    // Intercept RTCPeerConnection construction in a fresh run to inspect iceServers & sctp iceTransport.
-    const OrigPC = globalThis.RTCPeerConnection;
-    let lastPc;
-    Object.defineProperty(globalThis, 'RTCPeerConnection', {
-      configurable: true,
-      value: class extends OrigPC {
-        constructor(opts) {
-          super(opts);
-          seenIceServers.push(opts.iceServers);
-          this.sctp = {
-            transport: {
-              iceTransport: {
-                addEventListener(ev, fn) { if (ev === 'selectedcandidatepairchange') onPairChange = fn; },
-              },
-            },
-          };
-          lastPc = this;
-        }
-      },
-    });
+    let now = 0, nextId = 1, onPairChange = null, appliedSdp = null, iceServers = null, statsMap = new Map();
+    const timers = new Map();
+    const dc = { readyState: 'open', bufferedAmount: 0, send() {} };
     const submitted = [], added = [], failures = [];
+    const replace = (name, value) => {
+      const old = Object.getOwnPropertyDescriptor(globalThis, name);
+      Object.defineProperty(globalThis, name, { value, configurable: true });
+      t.after(() => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]);
+    };
+    const schedule = (fn, ms, repeat = false) => {
+      const id = nextId++;
+      timers.set(id, { at: now + Math.max(0, ms), ms: Math.max(0, ms), fn, repeat });
+      return id;
+    };
+    const advanceTo = async (target) => {
+      while (true) {
+        let next = null;
+        for (const [id, entry] of timers) {
+          if (entry.at <= target && (!next || entry.at < next.entry.at)) next = { id, entry };
+        }
+        if (!next) break;
+        now = next.entry.at;
+        if (next.entry.repeat) next.entry.at = now + next.entry.ms;
+        else timers.delete(next.id);
+        next.entry.fn();
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+      }
+      now = target;
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+    replace('performance', { now: () => now });
+    replace('setTimeout', (fn, ms = 0) => schedule(fn, ms, false));
+    replace('clearTimeout', (id) => timers.delete(id));
+    replace('setInterval', (fn, ms = 0) => schedule(fn, ms, true));
+    replace('clearInterval', (id) => timers.delete(id));
+    replace('RTCRtpReceiver', { getCapabilities: () => ({
+      codecs: [{ mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1' }],
+    }) });
+    let pc;
+    replace('RTCPeerConnection', class {
+      constructor(opts) {
+        pc = this;
+        iceServers = opts.iceServers;
+        this.connectionState = 'connected';
+        this.sctp = {
+          transport: {
+            iceTransport: {
+              addEventListener(ev, fn) { if (ev === 'selectedcandidatepairchange') onPairChange = fn; },
+            },
+          },
+        };
+      }
+      addTransceiver() { return { setCodecPreferences() {} }; }
+      createDataChannel() { return dc; }
+      async createOffer() { return { sdp: 'offer' }; }
+      async setLocalDescription() {}
+      async setRemoteDescription(desc) { appliedSdp = desc.sdp; }
+      async addIceCandidate(init) { added.push(init.candidate); }
+      async getStats() { return statsMap; }
+      close() {}
+    });
     const lan = new LanPath({ drawTrack: () => true, on: { shown() {} } }, null, {
       offer() {},
       candidate: (c) => submitted.push(c),
@@ -606,45 +657,148 @@ test('LanPath respects deployment stun meta off/custom, filters Fake-IP, stops t
     });
     t.after(() => lan.close());
     await lan.start(false, true);
-    return { n, lan, lastPc, submitted, added, failures };
+    return {
+      lan,
+      iceServers: () => iceServers,
+      appliedSdp: () => appliedSdp,
+      submitted,
+      added,
+      failures,
+      emitLocal: (c) => pc.onicecandidate({ candidate: { candidate: c } }),
+      ready: () => dc.onmessage({ data: 'ready' }),
+      pong: () => dc.onmessage({ data: 'pong' }),
+      firePairChange: () => onPairChange?.(),
+      setStats: (m) => { statsMap = m; },
+      advanceTo,
+    };
   };
 
-  // 1) stun=off passes empty iceServers while preserving full ICE trickle for native public candidates and rejecting 198.18 Fake-IP.
+  // 1) stun=off passes empty iceServers; embedded SDP keeps ONLY LAN private candidate,
+  //    drops Fake-IP 198.18 & doc 203.0.113 from initial SDP, defers public candidates until LAN_GRACE,
+  //    and keeps updating stats cleanly when remote.address switches public4 -> null -> public6.
   const offRun = await setupWithMeta('off');
-  assert.deepEqual(seenIceServers.at(-1), []);
+  assert.deepEqual(offRun.iceServers(), []);
   assert.equal(offRun.lan.stats.stun, 'off');
-  await offRun.lan.answer('a=candidate:1 1 udp 100 192.168.1.2 4000 typ host\r\n');
-  offRun.lastPc.onicecandidate({ candidate: { candidate: 'candidate:1 1 udp 100 198.18.0.15 4000 typ srflx raddr 0.0.0.0 rport 0' } });
-  offRun.lastPc.onicecandidate({ candidate: { candidate: 'candidate:2 1 udp 100 8.8.8.8 4001 typ srflx raddr 0.0.0.0 rport 0' } });
-  offRun.lastPc.onicecandidate({ candidate: { candidate: 'candidate:3 1 udp 100 240e:390:1234::1 4002 typ host' } });
-  await offRun.n.advanceTo(250);
-  // Fake-IP 198.18.0.15 filtered out; both native IPv4 and IPv6 preserved.
+  await offRun.lan.answer(
+    'a=candidate:1 1 udp 100 192.168.1.2 4000 typ host\r\n'
+    + 'a=candidate:2 1 udp 100 198.18.0.15 4001 typ host\r\n'
+    + 'a=candidate:3 1 udp 100 203.0.113.7 4002 typ host\r\n'
+    + 'a=candidate:4 1 udp 100 8.8.8.8 4003 typ srflx\r\n',
+  );
+  assert.ok(offRun.appliedSdp().includes('192.168.1.2'));
+  assert.ok(!offRun.appliedSdp().includes('198.18.0.15'));
+  assert.ok(!offRun.appliedSdp().includes('203.0.113.7'));
+  assert.ok(!offRun.appliedSdp().includes('8.8.8.8'));
+  offRun.emitLocal('candidate:1 1 udp 100 198.18.0.15 4000 typ srflx raddr 0.0.0.0 rport 0');
+  offRun.emitLocal('candidate:2 1 udp 100 8.8.8.8 4001 typ srflx raddr 0.0.0.0 rport 0');
+  offRun.emitLocal('candidate:3 1 udp 100 240e:390:1234::1 4002 typ host');
+  await offRun.advanceTo(250);
   assert.equal(offRun.submitted.length, 2);
-  assert.ok(offRun.submitted.some((c) => c.includes('8.8.8.8')));
-  assert.ok(offRun.submitted.some((c) => c.includes('240e:390:1234::1')));
-  // Once fast IPv4 (or IPv6) opens ready, late slow candidates from the other family stop trickling.
-  offRun.n.ready();
-  assert.equal(offRun.lan.active, true);
-  // Tick triggers iceTransport listener registration; simulated pair switch increments pairChanges.
-  await offRun.n.advanceTo(500);
+  assert.equal(offRun.added.length, 1);
+  assert.ok(offRun.added[0].includes('8.8.8.8'));
+
+  // Continuous #tick() sampling across public4 -> null remote.address -> public6.
+  const makeStats = (remoteAddr, bytes) => new Map([
+    ['v', { type: 'inbound-rtp', kind: 'video', transportId: 't', bytesReceived: bytes }],
+    ['a', { type: 'inbound-rtp', kind: 'audio', transportId: 't', bytesReceived: Math.floor(bytes / 10) }],
+    ['t', { selectedCandidatePairId: 'p' }],
+    ['p', { state: 'succeeded', nominated: true, localCandidateId: 'l', remoteCandidateId: 'r', currentRoundTripTime: 0.015 }],
+    ['l', { protocol: 'udp', candidateType: 'srflx', address: null }],
+    ['r', { protocol: 'udp', candidateType: 'prflx', address: remoteAddr }],
+  ]);
+  offRun.setStats(makeStats('8.8.8.8', 1000));
+  offRun.ready();
+  await offRun.advanceTo(260);
+  assert.equal(offRun.lan.stats.route, 'public4');
+  assert.equal(offRun.lan.stats.video, 1000);
   assert.equal(offRun.lan.stats.pairChanges, 0);
-  onPairChange?.();
+  offRun.firePairChange();
   assert.equal(offRun.lan.stats.pairChanges, 1);
-  offRun.lastPc.onicecandidate({ candidate: { candidate: 'candidate:4 1 udp 100 2606:4700:4700::1111 4003 typ srflx' } });
+  offRun.setStats(makeStats(null, 2500));
+  offRun.pong();
+  await offRun.advanceTo(760);
+  assert.equal(offRun.lan.stats.route, 'unknown');
+  assert.equal(offRun.lan.stats.video, 2500);
+  assert.equal(offRun.lan.stats.audio, 250);
+  offRun.setStats(makeStats('240e:390:1234::1', 4000));
+  offRun.pong();
+  await offRun.advanceTo(1260);
+  assert.equal(offRun.lan.stats.route, 'public6');
+  assert.equal(offRun.lan.stats.video, 4000);
+
+  // Once active, late local AND remote candidates stop trickling (both submitted and addIceCandidate).
+  offRun.emitLocal('candidate:4 1 udp 100 2606:4700:4700::1111 4003 typ srflx');
   offRun.lan.candidate('candidate:5 1 udp 100 1.1.1.1 4004 typ srflx');
   assert.equal(offRun.submitted.length, 2);
+  assert.equal(offRun.added.length, 1);
   assert.deepEqual(offRun.failures, []);
 
-  // 2) Bidirectional check: custom STUN configured; fast IPv6 ready stops late slow IPv4 trickle.
+  // 2) Isolated second run: custom STUN configured; once IPv6-only candidates reach ready,
+  //    late IPv4 local and remote candidates do not trickle into submitted or addIceCandidate.
   const customRun = await setupWithMeta('stun:stun.example.org:5349');
-  assert.deepEqual(seenIceServers.at(-1), [{ urls: 'stun:stun.example.org:5349' }]);
+  assert.deepEqual(customRun.iceServers(), [{ urls: 'stun:stun.example.org:5349' }]);
   assert.equal(customRun.lan.stats.stun, 'custom');
-  await customRun.lan.answer('a=candidate:1 1 udp 100 192.168.1.2 4000 typ host\r\n');
-  customRun.lastPc.onicecandidate({ candidate: { candidate: 'candidate:2 1 udp 100 240e:390:1234::1 4002 typ host' } });
-  await customRun.n.advanceTo(250);
+  await customRun.lan.answer(
+    'a=candidate:1 1 udp 100 192.168.1.2 4000 typ host\r\n'
+    + 'a=candidate:2 1 udp 100 240e:390:1234::2 4002 typ host\r\n',
+  );
+  customRun.emitLocal('candidate:2 1 udp 100 240e:390:1234::1 4002 typ host');
+  await customRun.advanceTo(250);
   assert.equal(customRun.submitted.length, 1);
-  assert.ok(customRun.submitted[0].includes('240e:390:1234::1'));
-  customRun.n.ready();
-  customRun.lastPc.onicecandidate({ candidate: { candidate: 'candidate:3 1 udp 100 8.8.8.8 4001 typ srflx' } });
+  assert.equal(customRun.added.length, 1);
+  assert.ok(customRun.added[0].includes('240e:390:1234::2'));
+  customRun.ready();
+  customRun.emitLocal('candidate:3 1 udp 100 8.8.8.8 4001 typ srflx');
+  customRun.lan.candidate('candidate:4 1 udp 100 1.1.1.1 4005 typ srflx');
   assert.equal(customRun.submitted.length, 1);
+  assert.equal(customRun.added.length, 1);
+
+  // 3) Explicit invalid deployment STUN (e.g. zone ID) fails closed to empty iceServers, never third-party default.
+  const badMetaRun = await setupWithMeta('stun:[2606:4700:4700::1111%en0]:3478');
+  assert.deepEqual(badMetaRun.iceServers(), []);
+  assert.equal(badMetaRun.lan.stats.stun, 'off');
+});
+
+test('package-web.sh STUN validator agrees with parseStunMeta across valid and rejected values', () => {
+  const script = readFileSync(new URL('../../../scripts/package-web.sh', import.meta.url), 'utf8');
+  const match = script.match(/stun_meta=\$\(python3 - [^\n]+ <<'PY'\n([\s\S]*?)\nPY/);
+  assert.ok(match, 'expected STUN validator block in scripts/package-web.sh');
+  const runPackager = (args) => {
+    try {
+      const out = execFileSync('python3', ['-', ...args], {
+        input: match[1],
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }).trim();
+      return { ok: true, out };
+    } catch {
+      return { ok: false, out: '' };
+    }
+  };
+  for (const bad of [
+    'stun:[2606:4700:4700::1111%en0]:3478',
+    'stun:008.8.8.8:3478',
+    'stun:198.18.0.15:3478',
+    'stun:127.0.0.1:3478',
+    'stun:203.0.113.10:3478',
+    'stun:[2001:db8::1]:3478',
+    'turn:turn.example.org:3478',
+    'stun:stun.example.org:03478',
+  ]) {
+    assert.equal(runPackager([bad]).ok, false, `packager should reject ${bad}`);
+    assert.deepEqual(parseStunMeta(bad), { urls: [], mode: 'off' }, `runtime should fail closed on ${bad}`);
+  }
+  for (const [args, expected] of [
+    [[], { urls: ['stun:stun.cloudflare.com:3478'], mode: 'default' }],
+    [['stun:stun.cloudflare.com'], { urls: ['stun:stun.cloudflare.com:3478'], mode: 'default' }],
+    [['off'], { urls: [], mode: 'off' }],
+    [
+      ['stun:stun.example.org:5349', 'stun:[2606:4700:4700::1111]:3478'],
+      { urls: ['stun:stun.example.org:5349', 'stun:[2606:4700:4700::1111]:3478'], mode: 'custom' },
+    ],
+  ]) {
+    const res = runPackager(args);
+    assert.equal(res.ok, true, `packager should accept ${JSON.stringify(args)}`);
+    assert.deepEqual(parseStunMeta(res.out), expected);
+  }
 });

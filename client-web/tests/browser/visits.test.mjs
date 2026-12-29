@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { acknowledge, BROWSER, firstPicture, launch, serve, startHost, until, watch } from './fixture.mjs';
+import { acknowledge, barcode, BROWSER, firstPicture, launch, serve, startHost, until, watch } from './fixture.mjs';
 
 const browser = await launch();
 after(() => browser.close());
@@ -1916,11 +1916,13 @@ test('paired browser releases held input on WebRTC fallback and short-id visit w
   await page.evaluate(async () => {
     window.iceServersSeen = [];
     window.enableFullIce = false;
+    window.fallbackStats = { stops: 0, relayFrames: 0 };
     const Orig = window.RTCPeerConnection;
     window.RTCPeerConnection = class extends Orig {
       constructor(opts) {
-        super(opts);
         window.iceServersSeen.push(opts?.iceServers ?? []);
+        // Always isolate the test peer from external STUN even if config regresses.
+        super({ ...opts, iceServers: [] });
         window.lastPeer = this;
       }
     };
@@ -1932,29 +1934,57 @@ test('paired browser releases held input on WebRTC fallback and short-id visit w
         if (link.welcome.capabilities.webrtc_ice !== false) throw new Error('expected isolated full ICE');
         link.welcome.capabilities.webrtc_ice = true;
       }
+      const { send, listen } = link;
+      link.send = (type, payload) => {
+        if (type === 'rtc_stop') window.fallbackStats.stops++;
+        return send(type, payload);
+      };
+      link.listen = (on) => listen({
+        ...on,
+        video(frame) {
+          window.fallbackStats.relayFrames++;
+          return on.video(frame);
+        },
+      });
       return link;
     };
   });
-  // 1) Paired browser upgrades to WebRTC Direct LAN, gates & releases held key on fallback, and keeps pairing intact.
+  const mediaPath = () => page.evaluate(() => {
+    const terms = [...document.querySelectorAll('#stats dt')];
+    const row = terms.find((dt) => dt.textContent.trim() === 'Media path');
+    return row?.nextElementSibling?.textContent?.trim() ?? '';
+  });
+  const stunRow = () => page.evaluate(() => {
+    const terms = [...document.querySelectorAll('#stats dt')];
+    const row = terms.find((dt) => dt.textContent.trim() === 'STUN');
+    return row?.nextElementSibling?.textContent?.trim() ?? '';
+  });
+
+  // 1) Paired browser upgrades to WebRTC Direct LAN, gates & releases held key on fallback,
+  //    delivers real relay video frames and input after fallback, and keeps pairing intact.
   await pair(page, host);
   await page.click('#more');
-  await page.locator('#stats').filter({ hasText: /Direct · LAN/ }).waitFor();
+  await until('paired direct media path', async () => (await mediaPath()) === 'Direct · LAN');
   await page.click('#more');
   await page.locator('#stage.controlling').waitFor();
   await page.focus('#stage');
   await page.keyboard.down('KeyW');
   await until('paired direct key down', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
-  await page.evaluate(() => window.lastPeer.close());
+  await page.evaluate(() => { window.fallbackStats = { stops: 0, relayFrames: 0 }; window.lastPeer.close(); });
   await until('paired key released on fallback', async () => (await host('inputs')).join().includes('KeyW, pressed: false'));
   await page.keyboard.up('KeyW');
   await page.locator('#stage.controlling').waitFor();
   await page.click('#more');
-  await page.locator('#stats').filter({ hasText: /Encrypted relay/ }).waitFor();
+  await until('paired relay media path and frames', async () => (await mediaPath()) === 'Encrypted relay'
+    && (await page.evaluate(() => window.fallbackStats.stops >= 1 && window.fallbackStats.relayFrames >= 2)));
+  const beforePaired = await barcode(page);
+  await until('paired relay canvas moves', async () => (await barcode(page)) !== beforePaired);
   await page.click('#leave');
   await until('paired left cleanly', async () => !await host('active'));
   assert.equal((await savedBrowsers(host)).length, 1);
 
-  // 2) Short-id temporary visit with full ICE enabled + deployment meta stun=off passes empty iceServers while preserving Direct LAN + fallback.
+  // 2) Short-id temporary visit with full ICE enabled + deployment meta stun=off passes empty
+  //    iceServers while preserving Direct LAN, real relay video fallback, input recovery, and cleanup.
   await page.evaluate(() => {
     window.enableFullIce = true;
     const meta = document.querySelector('meta[name="stun"]');
@@ -1963,11 +1993,19 @@ test('paired browser releases held input on WebRTC fallback and short-id visit w
   await enter(page, await host('code'));
   await live(page);
   await page.click('#more');
-  await page.locator('#stats').filter({ hasText: /Direct · LAN/ }).waitFor();
-  await page.locator('#stats').filter({ hasText: /STUN[\s\S]*Off/ }).waitFor();
+  await until('guest direct media path and stun off', async () => (await mediaPath()) === 'Direct · LAN' && (await stunRow()) === 'Off');
   assert.deepEqual(await page.evaluate(() => window.iceServersSeen.at(-1)), []);
-  await page.evaluate(() => window.lastPeer.close());
-  await page.locator('#stats').filter({ hasText: /Encrypted relay/ }).waitFor();
+  await page.evaluate(() => { window.fallbackStats = { stops: 0, relayFrames: 0 }; window.lastPeer.close(); });
+  await until('guest relay media path and frames', async () => (await mediaPath()) === 'Encrypted relay'
+    && (await page.evaluate(() => window.fallbackStats.stops >= 1 && window.fallbackStats.relayFrames >= 2)));
+  const beforeGuest = await barcode(page);
+  await until('guest relay canvas moves', async () => (await barcode(page)) !== beforeGuest);
+  await page.click('#more');
+  await page.locator('#stage.controlling').waitFor();
+  await page.focus('#stage');
+  await page.keyboard.press('KeyA');
+  await until('guest relay input reaches host', async () => (await host('inputs')).join().includes('KeyA, pressed: false'));
+  await page.click('#more');
   await page.click('#end-live');
-  await until('guest ended cleanly', async () => !(await host('sessions')).length);
+  await until('guest ended cleanly', async () => !(await host('sessions')).length && !await host('active'));
 });

@@ -17,6 +17,7 @@ function ipv6Segments(address) {
 }
 
 export function scope(address = '') {
+  if (typeof address !== 'string') return 'unknown';
   if (address.includes(':')) {
     const segs = ipv6Segments(address);
     if (!segs) return 'unknown';
@@ -29,7 +30,7 @@ export function scope(address = '') {
     }
     return 'public6';
   }
-  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(address)) return 'unknown';
+  if (!/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(address)) return 'unknown';
   const parts = address.split('.').map(Number);
   if (parts.some((n) => n > 255)) return 'unknown';
   const [a, b, c] = parts;
@@ -45,7 +46,7 @@ export function scope(address = '') {
 }
 
 function validStunUrl(token) {
-  if (!token || token.length > 265 || /[\s@/?#]/.test(token)) return null;
+  if (!token || token.length > 265 || /[\s@/?#%]/.test(token)) return null;
   if (!/^stun:/i.test(token)) return null;
   const rest = token.slice(5);
   if (!rest) return null;
@@ -76,29 +77,36 @@ function validStunUrl(token) {
     }
   }
   if (portText !== undefined) {
-    if (!/^\d{1,5}$/.test(portText)) return null;
+    if (!/^[1-9]\d{0,4}$/.test(portText)) return null;
     const port = Number(portText);
     if (port < 1 || port > 65535) return null;
     return `stun:${host}:${port}`;
   }
-  return `stun:${host}`;
+  return `stun:${host}:3478`;
 }
 
 /**
  * Parses the trusted deployment-configured `<meta name="stun">` value.
  * Never accept STUN addresses from URL fragments, query strings, or remote peers.
+ * Missing or empty config uses the default STUN service; explicit invalid values
+ * fail closed (`off`) so a misconfigured self-hosted deployment never silently
+ * contacts the default third-party STUN server.
  */
 export function parseStunMeta(raw) {
-  if (typeof raw !== 'string' || !raw.trim()) return { urls: [DEFAULT_STUN], mode: 'default' };
+  if (raw == null || (typeof raw === 'string' && !raw.trim())) {
+    return { urls: [DEFAULT_STUN], mode: 'default' };
+  }
+  if (typeof raw !== 'string') return { urls: [], mode: 'off' };
   const trimmed = raw.trim();
   if (trimmed.toLowerCase() === 'off') return { urls: [], mode: 'off' };
+  const tokens = trimmed.split(/\s+/);
+  if (tokens.length > MAX_STUN_SERVERS) return { urls: [], mode: 'off' };
   const urls = [];
-  for (const token of trimmed.split(/\s+/)) {
+  for (const token of tokens) {
     const normalized = validStunUrl(token);
-    if (normalized && !urls.includes(normalized)) urls.push(normalized);
-    if (urls.length >= MAX_STUN_SERVERS) break;
+    if (!normalized) return { urls: [], mode: 'off' };
+    if (!urls.includes(normalized)) urls.push(normalized);
   }
-  if (!urls.length) return { urls: [DEFAULT_STUN], mode: 'default' };
   const mode = urls.length === 1 && urls[0] === DEFAULT_STUN ? 'default' : 'custom';
   return { urls, mode };
 }
@@ -133,6 +141,12 @@ function publicCandidate(line) {
   const [, component, protocol, , address, port, typ, kind] = line.split(/\s+/);
   return component === '1' && protocol?.toLowerCase() === 'udp' && typ === 'typ'
     && ['host', 'srflx'].includes(kind) && Number(port) >= 1024 && scope(address).startsWith('public');
+}
+
+function lanCandidate(line) {
+  const [, component, protocol, , address, port, typ, kind] = line.split(/\s+/);
+  return component === '1' && protocol?.toLowerCase() === 'udp' && typ === 'typ'
+    && kind === 'host' && Number(port) >= 1024 && scope(address) === 'lan';
 }
 
 const LOCAL_DEADLINE = 3500;
@@ -257,11 +271,12 @@ export class LanPath {
       this.#ensureWindow(LAN_GRACE + PUBLIC_CHECK_WINDOW);
     }
     try {
-      // Start with private Host addresses. Defer public host and reflexive
-      // addresses in both directions until the LAN has had a head start.
+      // Start with private LAN Host addresses only. Defer public host and
+      // reflexive addresses in both directions until the LAN has had a head
+      // start, and drop non-LAN/non-public ranges (such as Fake-IP 198.18/15).
       if (this.#internet) sdp = sdp.replace(/^a=(candidate:[^\r\n]+)\r?\n/gm, (row, line) => {
-        if (!publicCandidate(line)) return row;
-        this.candidate(line);
+        if (lanCandidate(line)) return row;
+        if (publicCandidate(line)) this.candidate(line);
         return '';
       });
       await this.#pc.setRemoteDescription({ type: 'answer', sdp });
