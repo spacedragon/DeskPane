@@ -463,6 +463,44 @@ mod tests {
     }
 
     #[test]
+    fn application_connection_loss_and_refusal_only_affect_the_reported_pairing() {
+        use crate::transport::{DeskPaneTransport, HostTransport, IrohTransport};
+        use deskpane_protocol::{ErrorCode, ErrorMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let (decisions, rx) = async_channel::unbounded();
+        let observer = snapshot::Observed {
+            transport: DeskPaneTransport(IrohTransport::new(dir.path().join("key"))),
+            decisions,
+        };
+        let now = Instant::now();
+        let mut previews = OnlinePreviews::default();
+        let saved = PairedHostRecord { client_id: None, ..host("a", "first") };
+        let a = saved.effective_pairing("mac");
+        let other = host("b", "second");
+        shown(&mut previews, &a, now);
+        shown(&mut previews, &other, now);
+        let retained = previews.image(&other).unwrap().0.clone();
+        observer.recheck_pairing(&a);
+        let (reported, decision) = rx.try_recv().unwrap();
+        assert!(decision == snapshot::Decision::Recheck);
+        assert!(previews.recheck(&reported, now));
+        assert!(previews.image(&a).is_some());
+        assert!(previews.check(&other, now).is_none());
+        assert!(!previews.recheck(&saved.effective_pairing("other-client"), now));
+
+        observer.refusal(&a, &ErrorMessage {
+            code: ErrorCode::Unauthorized, message: "deskpane:revoked".into(), fatal: true,
+        });
+        let (reported, decision) = rx.try_recv().unwrap();
+        assert!(decision == snapshot::Decision::Revoked);
+        assert!(a.same_pairing(&reported));
+        previews.invalidate(&reported, true, now);
+        assert!(previews.image(&a).is_none());
+        assert!(Arc::ptr_eq(&retained, &previews.image(&other).unwrap().0));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
     fn checking_access_does_not_replace_a_picture_and_uncertainty_preserves_backoff() {
         let (mut p, now, a) = (OnlinePreviews::default(), Instant::now(), host("a", "1"));
         shown(&mut p, &a, now);

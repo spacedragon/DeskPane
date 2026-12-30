@@ -232,8 +232,31 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
     };
     use std::sync::Mutex;
 
-    struct Script(Mutex<Option<ConnectedTransport>>);
+    struct Script(Mutex<Option<ConnectedTransport>>, Mutex<Vec<String>>);
+    impl Script {
+        fn observe(&self, record: &PairedHostRecord, event: &str) {
+            assert_eq!(record.host_id, "host");
+            assert_eq!(record.auth_token, "token");
+            assert_eq!(record.client_id.as_deref(), Some("mac"));
+            self.1.lock().unwrap().push(event.into());
+        }
+    }
     impl HostTransport for Script {
+        fn watch_close(&self, record: &PairedHostRecord, _: &mut ConnectedTransport) {
+            self.observe(record, "watch");
+        }
+        fn refusal(&self, record: &PairedHostRecord, err: &deskpane_protocol::ErrorMessage) {
+            self.observe(record, &err.message);
+        }
+        fn pairing_verified(&self, record: &PairedHostRecord, _: std::time::Instant) {
+            self.observe(record, "verified");
+        }
+        fn identity_changed(&self, record: &PairedHostRecord) {
+            self.observe(record, "identity");
+        }
+        fn recheck_pairing(&self, record: &PairedHostRecord) {
+            self.observe(record, "recheck");
+        }
         fn name(&self) -> &'static str {
             "script"
         }
@@ -253,6 +276,12 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
     let apps = MockRemoteAppBackend::with_sample_apps();
     let target = apps.inspect_window("win:00001000:4100:1").unwrap();
     for mode in [
+        "catalog_revoked",
+        "catalog_closed",
+        "catalog_changed",
+        "app_revoked",
+        "app_closed",
+        "app_changed",
         "missing_flags",
         "initial",
         "malformed",
@@ -262,31 +291,94 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
         let legacy = mode == "missing_flags";
         let (mut from_client, tx) = tokio::io::duplex(8192);
         let (rx, mut to_client) = tokio::io::duplex(8192);
-        let script = Script(Mutex::new(Some(ConnectedTransport {
-            stream: Box::new(tokio::io::join(rx, tx)),
-            transport_kind: TransportKind::Lan,
-            peer_fingerprint: "pin".into(),
-            endpoint: None,
-            iroh_connection: None,
-        })));
+        let script = Arc::new(Script(
+            Mutex::new(Some(ConnectedTransport {
+                stream: Box::new(tokio::io::join(rx, tx)),
+                transport_kind: TransportKind::Lan,
+                peer_fingerprint: if mode.ends_with("_changed") {
+                    "def"
+                } else {
+                    "abc"
+                }
+                .into(),
+                endpoint: None,
+                iroh_connection: None,
+            })),
+            Mutex::default(),
+        ));
         let record = PairedHostRecord {
             host_id: "host".into(),
             host_name: "Host".into(),
             address: "127.0.0.1".into(),
             port: 1000,
-            cert_fingerprint: "pin".into(),
+            cert_fingerprint: "abc".into(),
             auth_token: "token".into(),
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
         };
+        if mode.starts_with("catalog_") || mode.starts_with("app_") {
+            let test_manager = manager.clone();
+            let transport = script.clone();
+            let catalog = mode.starts_with("catalog_");
+            let window = target.info.window_id.clone();
+            let operation = tokio::spawn(async move {
+                if catalog {
+                    assert!(
+                        test_manager
+                            .list_remote_apps(record, "mac".into(), "Mac".into(), transport,)
+                            .await
+                            .is_err()
+                    );
+                } else {
+                    let (_, events) = test_manager
+                        .attach_remote_window(record, "mac".into(), "Mac".into(), window, transport)
+                        .unwrap();
+                    expect_one_disconnect(&events).await;
+                }
+            });
+            if !mode.ends_with("_changed") {
+                let MessageBody::Hello(hello) =
+                    read_message(&mut from_client).await.unwrap().unwrap().body
+                else {
+                    panic!()
+                };
+                assert_eq!(hello.client_id, "mac");
+                if mode.ends_with("_revoked") {
+                    write_message(
+                        &mut to_client,
+                        &WireMessage::v1(MessageBody::Error(deskpane_protocol::ErrorMessage {
+                            code: deskpane_protocol::ErrorCode::Unauthorized,
+                            message: "deskpane:revoked".into(),
+                            fatal: true,
+                        })),
+                    )
+                    .await
+                    .unwrap();
+                }
+                drop(to_client);
+            }
+            timeout(Duration::from_secs(5), operation)
+                .await
+                .unwrap()
+                .unwrap();
+            let expected: &[&str] = if mode.ends_with("_changed") {
+                &["identity"]
+            } else if mode.ends_with("_closed") {
+                &["watch", "recheck"]
+            } else {
+                &["watch", "deskpane:revoked"]
+            };
+            assert_eq!(script.1.lock().unwrap().as_slice(), expected, "{mode}");
+            continue;
+        }
         let (app, events) = manager
             .attach_remote_window(
                 record.clone(),
                 "mac".into(),
                 "Mac".into(),
                 target.info.window_id.clone(),
-                Arc::new(script),
+                script.clone(),
             )
             .unwrap();
         assert!(matches!(
@@ -307,7 +399,7 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
                 "mac".into(),
                 "Mac".into(),
                 target.info.window_id.clone(),
-                Arc::new(Script(Mutex::new(None)))
+                script.clone()
             ),
             Err(RemoteAppError::Restricted(_))
         ));
@@ -450,7 +542,7 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
                         &mut to_client,
                         &WireMessage::v1(MessageBody::Error(deskpane_protocol::ErrorMessage {
                             code: deskpane_protocol::ErrorCode::Unauthorized,
-                            message: "revoked".into(),
+                            message: "deskpane:revoked".into(),
                             fatal: true,
                         })),
                     )
@@ -475,6 +567,10 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
                         _ => {}
                     }
                 }
+                assert_eq!(
+                    script.1.lock().unwrap().as_slice(),
+                    ["watch", "verified", "deskpane:revoked"]
+                );
                 assert_eq!(latest, 256);
                 assert!(count <= 65);
                 assert!(events.recv().await.is_err());
@@ -500,6 +596,10 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
             continue;
         }
         expect_one_disconnect(&events).await;
+        assert_eq!(
+            script.1.lock().unwrap().as_slice(),
+            ["watch", "verified", "recheck"]
+        );
         assert!(manager.get_session(app.session_id()).is_none());
     }
 }
@@ -663,17 +763,21 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             Ok(Box::new(producer))
         }
     }
-    struct Audio;
+    #[derive(Default)]
+    struct Audio {
+        last_a: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
     impl AudioStreamProvider for Audio {
         fn start_stream(
             &self,
             cfg: AudioCaptureConfig,
             tx: tokio::sync::mpsc::Sender<AudioPipelineEvent>,
         ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
-            assert!(matches!(
-                cfg.capture_mode,
-                AudioCaptureMode::ProcessLoopback { pid: 4100 }
-            ));
+            let AudioCaptureMode::ProcessLoopback { pid } = cfg.capture_mode else {
+                panic!("system mix requested")
+            };
+            assert!(matches!(pid, 4100 | 4200));
+            let last_a = self.last_a.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let producer = Producer(stop.clone());
             tokio::spawn(async move {
@@ -705,6 +809,9 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                         .push_interleaved_pcm(&[0.0; 480], timestamp, &mut frames)
                         .unwrap();
                     for frame in frames.drain(..) {
+                        if pid == 4100 {
+                            *last_a.lock().unwrap() = frame.payload.clone();
+                        }
                         if tx.send(AudioPipelineEvent::Frame(frame)).await.is_err() {
                             return;
                         }
@@ -724,7 +831,8 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     rt.remote_app_backend = apps.clone();
     let video = Arc::new(Video::default());
     rt.video_stream_provider = Some(video.clone());
-    rt.audio_stream_provider = Some(Arc::new(Audio));
+    let audio = Arc::new(Audio::default());
+    rt.audio_stream_provider = Some(audio.clone());
     let rt = Arc::new(rt);
     let server = IrohServer::start_with_default_port(rt.clone(), 0)
         .await
@@ -815,25 +923,6 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     })
     .await
     .unwrap();
-    // A second window with the same PID withdraws isolation for that
-    // process. The already running decoder must stop as well.
-    let mut sibling = apps.state.lock().unwrap().nodes[0].clone();
-    sibling.hwnd = 0x1111;
-    sibling.root_owner_hwnd = 0x1111;
-    apps.add_window(sibling, Some("app:notepad".into()));
-    timeout(Duration::from_secs(5), async {
-        while a.summary().audio_active
-            || !matches!(
-                a.summary().audio_isolation,
-                RemoteAppAudioIsolation::Unavailable { .. }
-            )
-        {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    apps.state.lock().unwrap().process_audio_supported = false;
     let (b, rx_b) = manager
         .launch_remote_app(
             record.clone(),
@@ -845,11 +934,88 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         .unwrap();
     let sb = wait_ready(&rx_b).await;
     assert_ne!(sa.stream_id, sb.stream_id);
-    assert!(!b.summary().audio_active);
     assert!(matches!(
         sb.audio_isolation,
-        RemoteAppAudioIsolation::Unavailable { .. }
+        RemoteAppAudioIsolation::Available { pid: 4200 }
     ));
+    // Wait for real packet delivery into both native players before
+    // invalidating A. A Running status alone is insufficient.
+    timeout(Duration::from_secs(10), async {
+        while !a.summary().audio_active || !b.summary().audio_active {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let before_b = b.summary().audio_packets_delivered;
+    assert!(before_b > 0 && a.summary().audio_packets_delivered > 0);
+    let old_packet = audio.last_a.lock().unwrap().clone();
+    assert!(!old_packet.is_empty());
+    let mut sibling = apps
+        .state
+        .lock()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|n| n.pid == 4100)
+        .unwrap()
+        .clone();
+    sibling.hwnd = 0x1111;
+    sibling.root_owner_hwnd = 0x1111;
+    apps.add_window(sibling, Some("app:notepad".into()));
+    let stopped_at = timeout(Duration::from_secs(5), async {
+        let mut stopped = None;
+        loop {
+            match rx_a.recv().await.unwrap() {
+                RemoteAppSessionEvent::AudioStatus(status)
+                    if status.state == AudioStreamState::Unsupported =>
+                {
+                    assert_eq!(status.stream_id, sa.stream_id);
+                    assert!(!a.summary().audio_active);
+                    stopped = Some(a.summary().audio_packets_delivered);
+                    assert_eq!(
+                        a.bridge().push_stream_audio_packet(
+                            false,
+                            a.stream_id(),
+                            1,
+                            5_000,
+                            &old_packet,
+                        ),
+                        Err(-2),
+                        "retired native player must reject late audio"
+                    );
+                }
+                RemoteAppSessionEvent::StateUpdated(st)
+                    if matches!(
+                        st.audio_isolation,
+                        RemoteAppAudioIsolation::Unavailable { .. }
+                    ) =>
+                {
+                    assert!(!st.audio_active);
+                    break stopped.expect("Host must send Unsupported before the window update");
+                }
+                RemoteAppSessionEvent::Disconnected { reason, .. } => panic!("{reason}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let after_b = b.summary().audio_packets_delivered;
+    timeout(Duration::from_secs(5), async {
+        while b.summary().audio_packets_delivered < after_b + 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(b.summary().audio_active);
+    assert_eq!(a.summary().audio_packets_delivered, stopped_at);
+    assert_eq!(
+        a.bridge()
+            .push_stream_audio_packet(false, a.stream_id(), 2, 10_000, &old_packet,),
+        Err(-2)
+    );
     let frame = |session: &deskpane_gpui::remote_app::RemoteAppSessionSummary| {
         manager
             .capture_window_frame(&session.session_id, &session.window.window_id)
@@ -888,6 +1054,27 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     })
     .await
     .unwrap();
+    use deskpane_host::desktop::mock::RecordedInput;
+    let held = deskpane_gpui::remote_app::AppModifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let before = (frame(&sb).unwrap().sequence >> 16) as u32;
+    b.send_modified_input(before, Some(held), []).unwrap();
+    timeout(Duration::from_secs(4), async {
+        while !matches!(
+            desktop.recorded_inputs().last(),
+            Some(RecordedInput::Key {
+                key: KeyCode::ShiftLeft,
+                pressed: true,
+                ..
+            })
+        ) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     // Hold a real decoded frame across an error and same-size restart.
     // Simulate a callback completing after Running but before the new
     // decoded image is made available to the view.
@@ -921,6 +1108,14 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         ]
     };
     let epoch = (old.sequence >> 16) as u32;
+    assert!(matches!(
+        desktop.recorded_inputs().last(),
+        Some(RecordedInput::Key {
+            key: KeyCode::ShiftLeft,
+            pressed: false,
+            ..
+        })
+    ));
     desktop.clear_recorded_inputs();
     assert!(b.send_frame_input(epoch, gesture()).is_err());
     assert!(sink.push(StreamPipelineEvent::Started {
@@ -958,6 +1153,52 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     // The old frame was validated before the restart. Its coordinates
     // cannot be relabeled with the replacement epoch on enqueue.
     assert!(b.send_frame_input(epoch, gesture()).is_err());
+    // The Host released Shift while capture was unavailable. GPUI never
+    // received a physical modifier change. Resume with exactly Shift + A.
+    let key = |pressed| InputEvent::Key {
+        key: KeyCode::KeyA,
+        pressed,
+        repeat: false,
+    };
+    b.send_modified_input(fresh_epoch, Some(held), [key(true)])
+        .unwrap();
+    b.send_modified_input(fresh_epoch, Some(held), [key(false)])
+        .unwrap();
+    b.send_modified_input(fresh_epoch, Some(Default::default()), [])
+        .unwrap();
+    timeout(Duration::from_secs(4), async {
+        while desktop.recorded_inputs().len() < 4 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        desktop.recorded_inputs().as_slice(),
+        [
+            RecordedInput::Key {
+                key: KeyCode::ShiftLeft,
+                pressed: true,
+                ..
+            },
+            RecordedInput::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                ..
+            },
+            RecordedInput::Key {
+                key: KeyCode::KeyA,
+                pressed: false,
+                ..
+            },
+            RecordedInput::Key {
+                key: KeyCode::ShiftLeft,
+                pressed: false,
+                ..
+            },
+        ]
+    ));
+    desktop.clear_recorded_inputs();
     assert!(b.send_frame_input(fresh_epoch, gesture()).is_ok());
     b.send_frame_input(
         fresh_epoch,
@@ -967,7 +1208,6 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         }],
     )
     .unwrap();
-    use deskpane_host::desktop::mock::RecordedInput;
     timeout(Duration::from_secs(4), async {
         while !matches!(
             desktop.recorded_inputs().last(),
@@ -1044,6 +1284,11 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         )
         .unwrap();
     let restored = wait_ready(&rx_again).await;
+    assert!(!restored.audio_active);
+    assert!(matches!(
+        restored.audio_isolation,
+        RemoteAppAudioIsolation::Unavailable { .. }
+    ));
     let before = timeout(Duration::from_secs(8), async {
         loop {
             if let Some(f) = frame(&restored) {

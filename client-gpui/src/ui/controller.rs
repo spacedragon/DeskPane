@@ -3364,6 +3364,7 @@ impl AppController {
         let client_id = self.store_data.client_id.clone();
         let client_name = self.store_data.client_name.clone();
         let transport = self.host_client.transport();
+        let pairing = host.effective_pairing(&client_id).into_owned();
         cx.spawn(async move |weak, cx| {
             let result = crate::transport::client::shared_runtime()
                 .spawn(async move {
@@ -3374,7 +3375,9 @@ impl AppController {
                 .await
                 .unwrap_or_else(|e| Err(crate::remote_app::RemoteAppError::Transport(e.to_string())));
             let _ = weak.update(cx, |ctrl, cx| {
-                if !ctrl.store_data.hosts.iter().any(|host| host.host_id == target_host_id) {
+                if !ctrl.store_data.hosts.iter().any(|host|
+                    host.effective_pairing(&ctrl.store_data.client_id).same_pairing(&pairing)
+                ) {
                     return;
                 }
                 let state = match result {

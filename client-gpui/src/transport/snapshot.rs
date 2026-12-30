@@ -171,8 +171,8 @@ pub(crate) enum Decision {
     Recheck,
 }
 
-/// The same transport serves desktops, terminals and transfers (including
-/// clipboard transfers). Report only policy decisions, never localized text.
+/// The same transport serves desktops, remote apps, terminals and transfers.
+/// Report only policy decisions, never localized text.
 pub(crate) struct Observed {
     pub transport: super::DeskPaneTransport,
     pub decisions: async_channel::Sender<(PairedHostRecord, Decision)>,

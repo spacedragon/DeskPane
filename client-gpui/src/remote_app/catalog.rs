@@ -12,9 +12,8 @@ use deskpane_protocol::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{RemoteAppError, RemoteAppInventory};
-use crate::model::state::TransportKind;
 use crate::model::store::PairedHostRecord;
-use crate::transport::{HostTransport, TransportError, TransportTarget};
+use crate::transport::HostTransport;
 
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -29,36 +28,8 @@ pub async fn fetch_remote_app_inventory(
     client_name: String,
     transport: Arc<dyn HostTransport>,
 ) -> Result<RemoteAppInventory, RemoteAppError> {
-    let mut target = TransportTarget::new(
-        record.address.clone(),
-        record.port,
-        Some(record.cert_fingerprint.clone()),
-    );
-    target.wanted = true;
-
-    let connected = tokio::time::timeout(CATALOG_TIMEOUT, transport.connect(&target))
-        .await
-        .map_err(|_| RemoteAppError::Transport("catalog connection timed out".into()))?
-        .map_err(|err| match err {
-            TransportError::FingerprintMismatch { .. } => {
-                RemoteAppError::Transport(tr::terminal_identity_changed().into())
-            }
-            other => RemoteAppError::Transport(other.to_string()),
-        })?;
-
-    let iroh = connected.transport_kind == TransportKind::Iroh;
-    let matches_pairing = !record.cert_fingerprint.is_empty()
-        && if iroh {
-            record.host_id == format!("iroh:{}", connected.peer_fingerprint)
-        } else {
-            !record.host_id.starts_with(deskpane_iroh::PREFIX)
-        };
-    if !matches_pairing {
-        return Err(RemoteAppError::Transport(
-            tr::terminal_identity_changed().into(),
-        ));
-    }
-
+    let record = record.effective_pairing(&client_id);
+    let mut connected = super::connect_paired(&record, transport.as_ref(), CATALOG_TIMEOUT).await?;
     let eff_client_id = connected.client_id(record.client_id(client_id));
     let hello = WireMessage::v1(MessageBody::Hello(Hello {
         client_id: eff_client_id,
@@ -77,27 +48,10 @@ pub async fn fetch_remote_app_inventory(
         session: Some(SessionRequest::AppCatalog),
     }));
 
-    let mut stream = connected.stream;
-    let _keep_endpoint = connected.endpoint;
-    exchange_catalog(&mut stream, &record.host_id, &hello).await
-}
-
-async fn exchange_catalog<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    host_id: &str,
-    hello: &WireMessage,
-) -> Result<RemoteAppInventory, RemoteAppError> {
-    tokio::time::timeout(CATALOG_TIMEOUT, write_message(stream, hello))
-        .await
-        .map_err(|_| RemoteAppError::Transport("catalog handshake write timed out".into()))?
-        .map_err(|e| RemoteAppError::Transport(e.to_string()))?;
-
-    let reply = tokio::time::timeout(CATALOG_TIMEOUT, read_message(stream))
-        .await
-        .map_err(|_| RemoteAppError::Transport("catalog handshake response timed out".into()))?
-        .map_err(|e| RemoteAppError::Transport(e.to_string()))?
-        .ok_or_else(|| RemoteAppError::Transport("Host closed catalog connection".into()))?;
-
+    let started = Instant::now();
+    let reply = exchange_catalog(&mut connected.stream, &hello).await.inspect_err(|_| {
+        transport.recheck_pairing(&record);
+    })?;
     match reply.body {
         MessageBody::Welcome(welcome) => {
             let Some(catalog) = welcome.app_catalog.filter(|_| welcome.capabilities.remote_apps) else {
@@ -105,8 +59,12 @@ async fn exchange_catalog<S: AsyncRead + AsyncWrite + Unpin>(
                     tr::app_unsupported_host().into(),
                 ));
             };
+            if let Some(endpoint) = &mut connected.endpoint {
+                endpoint.accepted();
+            }
+            transport.pairing_verified(&record, started);
             Ok(RemoteAppInventory {
-                host_id: host_id.to_string(),
+                host_id: record.host_id.clone(),
                 apps: catalog.apps,
                 windows: catalog.windows,
                 supports_process_audio: welcome.capabilities.remote_app_audio,
@@ -114,6 +72,7 @@ async fn exchange_catalog<S: AsyncRead + AsyncWrite + Unpin>(
             })
         }
         MessageBody::Error(err) => {
+            transport.refusal(&record, &err);
             let text = super::handshake_error(&err);
             match err.code {
                 ErrorCode::RemoteAppUnavailable
@@ -129,4 +88,21 @@ async fn exchange_catalog<S: AsyncRead + AsyncWrite + Unpin>(
             tr::app_unsupported_host().into(),
         )),
     }
+}
+
+async fn exchange_catalog<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    hello: &WireMessage,
+) -> Result<WireMessage, RemoteAppError> {
+    tokio::time::timeout(CATALOG_TIMEOUT, write_message(stream, hello))
+        .await
+        .map_err(|_| RemoteAppError::Transport("catalog handshake write timed out".into()))?
+        .map_err(|e| RemoteAppError::Transport(e.to_string()))?;
+
+    let reply = tokio::time::timeout(CATALOG_TIMEOUT, read_message(stream))
+        .await
+        .map_err(|_| RemoteAppError::Transport("catalog handshake response timed out".into()))?
+        .map_err(|e| RemoteAppError::Transport(e.to_string()))?
+        .ok_or_else(|| RemoteAppError::Transport("Host closed catalog connection".into()))?;
+    Ok(reply)
 }

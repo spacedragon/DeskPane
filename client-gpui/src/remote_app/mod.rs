@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 pub use catalog::fetch_remote_app_inventory;
 pub use favorites::RemoteAppFavoritesStore;
-pub use session::{RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle};
+pub use session::{AppModifiers, RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle};
 
 use crate::bridge::NativeBridge;
 use crate::model::store::PairedHostRecord;
@@ -47,6 +47,52 @@ pub enum RemoteAppError {
     QuitUnconfirmed,
     #[error("transport error: {0}")]
     Transport(String),
+}
+
+/// App windows and the catalog use the same pairing observer as the
+/// desktop. Only an authenticated refusal can establish revocation.
+async fn connect_paired(
+    record: &PairedHostRecord,
+    transport: &dyn HostTransport,
+    timeout: std::time::Duration,
+) -> Result<crate::transport::ConnectedTransport, RemoteAppError> {
+    use crate::model::state::TransportKind;
+    use crate::transport::{TransportError, TransportTarget};
+
+    let mut target = TransportTarget::new(
+        record.address.clone(), record.port, Some(record.cert_fingerprint.clone()),
+    );
+    target.wanted = true;
+    let changed = || {
+        transport.identity_changed(record);
+        RemoteAppError::Restricted(deskpane_i18n::terminal_identity_changed().into())
+    };
+    let mut connected = match tokio::time::timeout(timeout, transport.connect(&target)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(TransportError::FingerprintMismatch { .. })) => return Err(changed()),
+        Ok(Err(e)) => {
+            transport.recheck_pairing(record);
+            return Err(RemoteAppError::Transport(e.to_string()));
+        }
+        Err(_) => {
+            transport.recheck_pairing(record);
+            return Err(RemoteAppError::Transport("connection timed out".into()));
+        }
+    };
+    let matches = !record.cert_fingerprint.is_empty()
+        && if connected.transport_kind == TransportKind::Iroh {
+            record.host_id == format!("iroh:{}", connected.peer_fingerprint)
+        } else {
+            !record.host_id.starts_with(deskpane_iroh::PREFIX)
+                && crate::model::store::constant_time_fingerprint_eq(
+                    &record.cert_fingerprint, &connected.peer_fingerprint,
+                )
+        };
+    if !matches {
+        return Err(changed());
+    }
+    transport.watch_close(record, &mut connected);
+    Ok(connected)
 }
 
 // Older Hosts cannot parse the remote application session discriminator.
@@ -84,6 +130,8 @@ pub struct RemoteAppSessionSummary {
     pub lifecycle: RemoteAppLifecycleState,
     pub audio_isolation: RemoteAppAudioIsolation,
     pub audio_active: bool,
+    /// Packets accepted by this window’s native audio player.
+    pub audio_packets_delivered: u64,
     pub audio_error: Option<String>,
     pub audio_muted: bool,
     pub read_only: bool,

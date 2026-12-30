@@ -33,7 +33,7 @@ use crate::model::state::ScaleMode;
 use crate::model::viewport::{
     PointF, SizeF, effective_video_rect, normalized_video_point,
 };
-use crate::remote_app::{RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle, RemoteAppSessionSummary};
+use crate::remote_app::{AppModifiers, RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle, RemoteAppSessionSummary};
 use crate::ui::controller::AppController;
 use crate::ui::theme::tokens;
 
@@ -148,7 +148,6 @@ pub struct RemoteAppWindowView {
     canvas_size: SizeF,
     last_sent_resize: Option<(u32, u32)>,
     last_resize_at: Instant,
-    held_modifiers: Modifiers,
     disconnected_reason: Option<String>,
     quit_confirm_open: bool,
     info_open: bool,
@@ -174,7 +173,6 @@ impl RemoteAppWindowView {
                 this.session.set_control_active(true, "window_focus");
                 let _ = this.session.focus(false);
             } else {
-                this.held_modifiers = Modifiers::default();
                 this.session.release_all_input("window_blur");
                 this.session.set_control_active(false, "window_blur");
             }
@@ -269,7 +267,6 @@ impl RemoteAppWindowView {
             },
             last_sent_resize: None,
             last_resize_at: Instant::now() - Duration::from_secs(1),
-            held_modifiers: Modifiers::default(),
             disconnected_reason: None,
             quit_confirm_open: false,
             info_open: false,
@@ -377,7 +374,7 @@ impl RemoteAppWindowView {
         })
     }
 
-    fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window) {
+    fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window) {
         let Some((epoch, vw, vh)) = self.input_frame() else { return };
         let pt = self.point_to_canvas(ev.position);
         if pt.y < 0.0 {
@@ -387,7 +384,7 @@ impl RemoteAppWindowView {
         if let Some(norm) =
             normalized_video_point(pt, self.canvas_size, vw, vh, ScaleMode::FitWindow, dragging)
         {
-            let _ = self.session.send_frame_input(epoch, [
+            self.send_gesture(epoch, window.modifiers(), [
                 InputEvent::MouseMoveAbs { x: norm.x, y: norm.y },
             ]);
         }
@@ -404,7 +401,7 @@ impl RemoteAppWindowView {
             map_wire_button(ev.button),
             normalized_video_point(pt, self.canvas_size, vw, vh, ScaleMode::FitWindow, false),
         ) {
-            let _ = self.session.send_frame_input(epoch, [
+            self.send_gesture(epoch, window.modifiers(), [
                 InputEvent::MouseMoveAbs { x: norm.x, y: norm.y },
                 InputEvent::MouseButton { button: btn, pressed: true },
             ]);
@@ -417,7 +414,7 @@ impl RemoteAppWindowView {
         }
     }
 
-    fn handle_scroll(&mut self, ev: &ScrollEvent) {
+    fn handle_scroll(&mut self, ev: &ScrollEvent, window: &Window) {
         let Some((epoch, vw, vh)) = self.input_frame() else { return };
         let Some(point) = normalized_video_point(
             self.point_to_canvas(ev.position), self.canvas_size, vw, vh, ScaleMode::FitWindow, false,
@@ -430,27 +427,20 @@ impl RemoteAppWindowView {
             ScrollDelta::Lines(l) => ((l.x * 120.0).round() as i32, (l.y * 120.0).round() as i32),
         };
         if dx != 0 || dy != 0 {
-            let _ = self.session.send_frame_input(epoch, [
+            self.send_gesture(epoch, window.modifiers(), [
                 InputEvent::MouseMoveAbs { x: point.x, y: point.y },
                 InputEvent::MouseWheel { delta_x: dx, delta_y: dy },
             ]);
         }
     }
 
-    fn sync_modifiers(&mut self, epoch: u32, next: Modifiers) -> bool {
-        for (code, was, now) in [
-            (KeyCode::ShiftLeft, self.held_modifiers.shift, next.shift),
-            (KeyCode::ControlLeft, self.held_modifiers.control, next.control),
-            (KeyCode::AltLeft, self.held_modifiers.alt, next.alt),
-        ] {
-            if was != now && self.session.send_frame_input(epoch, [
-                InputEvent::Key { key: code, pressed: now, repeat: false },
-            ]).is_err() {
-                return false;
-            }
-        }
-        self.held_modifiers = next;
-        true
+    fn send_gesture<const N: usize>(&self, epoch: u32, modifiers: Modifiers, events: [InputEvent; N]) {
+        let physical = AppModifiers {
+            shift: modifiers.shift,
+            control: modifiers.control,
+            alt: modifiers.alt,
+        };
+        let _ = self.session.send_modified_input(epoch, Some(physical), events);
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -466,19 +456,18 @@ impl RemoteAppWindowView {
         // Command shortcuts belong to the local Mac. Never synthesize the
         // Windows key or leak a shortcut's letter into the remote window.
         let Some((epoch, _, _)) = self.input_frame() else { return };
-        if ev.keystroke.modifiers.platform || !self.sync_modifiers(epoch, window.modifiers()) {
+        if ev.keystroke.modifiers.platform {
             return;
         }
         if let Some(code) = map_gpui_key(&ev.keystroke.key) {
-            let _ = self.session.send_frame_input(epoch, [InputEvent::Key { key: code, pressed: true, repeat: ev.is_held }]);
+            self.send_gesture(epoch, window.modifiers(), [InputEvent::Key { key: code, pressed: true, repeat: ev.is_held }]);
         }
     }
 
     fn handle_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window) {
         let Some((epoch, _, _)) = self.input_frame() else { return };
-        if !self.sync_modifiers(epoch, window.modifiers()) { return; }
         if let Some(code) = map_gpui_key(&ev.keystroke.key) {
-            let _ = self.session.send_frame_input(epoch, [InputEvent::Key { key: code, pressed: false, repeat: false }]);
+            self.send_gesture(epoch, window.modifiers(), [InputEvent::Key { key: code, pressed: false, repeat: false }]);
         }
     }
 
@@ -597,7 +586,6 @@ impl RemoteAppWindowView {
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.session.release_all_input("window_info");
-                        this.held_modifiers = Modifiers::default();
                         this.info_open = !this.info_open;
                         cx.notify();
                     })),
@@ -619,7 +607,6 @@ impl RemoteAppWindowView {
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.session.release_all_input("confirm_quit");
-                        this.held_modifiers = Modifiers::default();
                         this.quit_confirm_open = true;
                         cx.notify();
                     })),
@@ -672,7 +659,7 @@ impl Render for RemoteAppWindowView {
             .bg(rgb(tokens::VIDEO_BLACK))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, _| {
                 if let Some((epoch, _, _)) = this.input_frame().filter(|_| window.is_window_active()) {
-                    this.sync_modifiers(epoch, ev.modifiers);
+                    this.send_gesture(epoch, ev.modifiers, []);
                 }
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -705,8 +692,8 @@ impl Render for RemoteAppWindowView {
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|this, ev, _, _| this.handle_mouse_up(ev)))
                     .on_mouse_up_out(MouseButton::Right, cx.listener(|this, ev, _, _| this.handle_mouse_up(ev)))
                     .on_mouse_up_out(MouseButton::Middle, cx.listener(|this, ev, _, _| this.handle_mouse_up(ev)))
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
-                        this.handle_scroll(ev);
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, _| {
+                        this.handle_scroll(ev, window);
                     }))
                     .when_some(frame_pb, |canvas, (pb, w, h)| {
                         let rect = effective_video_rect(self.canvas_size, w, h, ScaleMode::FitWindow);

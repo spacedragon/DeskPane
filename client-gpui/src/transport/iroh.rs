@@ -576,7 +576,7 @@ pub struct EndpointGuard {
 
 impl EndpointGuard {
     /// The Host has sent its Welcome on this connection.
-    pub(super) fn accepted(&mut self) {
+    pub(crate) fn accepted(&mut self) {
         for accepted in self.accepted.drain(..) {
             let _ = accepted.send(());
         }
