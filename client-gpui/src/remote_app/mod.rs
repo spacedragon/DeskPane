@@ -169,6 +169,7 @@ struct ManagerState {
     used_stream_ids: HashSet<u16>,
     sessions: HashMap<String, Arc<RemoteAppSessionHandle>>,
     inventories: HashMap<String, RemoteAppInventory>,
+    last_panel_launch: Option<(String, String)>,
 }
 
 /// Thread-safe client coordinator for all concurrent remote single-application sessions.
@@ -192,6 +193,7 @@ impl RemoteAppManager {
                 used_stream_ids: HashSet::new(),
                 sessions: HashMap::new(),
                 inventories: HashMap::new(),
+                last_panel_launch: None,
             }),
         }
     }
@@ -217,6 +219,25 @@ impl RemoteAppManager {
             .inventories
             .insert(inv.host_id.clone(), inv.clone());
         Ok(inv)
+    }
+
+    /// The catalog row and favorite share a button gesture. A second
+    /// click may arrive even after a fast Host has answered Welcome.
+    /// Independent API requests can still open multiple instances.
+    pub(crate) fn accept_panel_launch(&self, host_id: &str, app_id: &str, count: usize) -> bool {
+        let mut state = self.state.lock();
+        if count > 1 && state.last_panel_launch.as_ref().is_some_and(|(host, app)|
+            host == host_id && app == app_id
+        ) {
+            return false;
+        }
+        state.last_panel_launch = Some((host_id.to_owned(), app_id.to_owned()));
+        !state.sessions.values().any(|session| {
+            let summary = session.summary();
+            summary.host_id == host_id && summary.lifecycle == RemoteAppLifecycleState::Launching
+                && summary.window.window_id.is_empty()
+                && summary.window.app_id.as_deref() == Some(app_id)
+        })
     }
 
     pub fn launch_remote_app(

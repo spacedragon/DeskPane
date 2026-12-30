@@ -5,9 +5,11 @@
 //! - Authorized Launchable Applications (launch by Host-issued opaque `app_id`)
 //! - Open Running Windows (attach into an independent Mac window, or focus if already open)
 
+use std::sync::Arc;
+
 use deskpane_i18n as tr;
 use gpui_kit::{
-    Context, Entity, FontWeight, IntoElement, ParentElement as _, Styled as _,
+    App, Context, Entity, FontWeight, IntoElement, ParentElement as _, Styled as _,
     div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_kit::assets::IconName as LucideIcon;
@@ -17,7 +19,7 @@ use gpui_kit::component::{
 };
 
 use crate::model::store::PairedHostRecord;
-use crate::remote_app::RemoteAppInventory;
+use crate::remote_app::{RemoteAppInventory, RemoteAppManager};
 use crate::ui::controller::{AppController, RemoteAppCatalogState};
 use crate::ui::theme::tokens;
 
@@ -136,6 +138,20 @@ pub fn render_remote_apps_card<V: 'static>(
         })
 }
 
+fn launch_button(
+    button: Button,
+    manager: Arc<RemoteAppManager>,
+    host_id: String,
+    app_id: String,
+    launch: impl Fn(String, String, &mut App) + 'static,
+) -> Button {
+    button.on_click(move |event, _, cx| {
+        if manager.accept_panel_launch(&host_id, &app_id, event.click_count()) {
+            launch(host_id.clone(), app_id.clone(), cx);
+        }
+    })
+}
+
 fn render_inventory_body<V: 'static>(
     host_id: &str,
     inventory: &RemoteAppInventory,
@@ -175,21 +191,18 @@ fn render_inventory_body<V: 'static>(
                             .gap(px(8.0))
                             .children(fav_apps.into_iter().enumerate().map(|(i, app)| {
                                 let ctrl_launch = controller.clone();
-                                let h_id = host_id.to_string();
-                                let app_id = app.app_id.clone();
-                                Button::new(("btn-fav-launch", i))
-                                    .icon(Icon::new(LucideIcon::Play).size(px(12.0)))
-                                    .label(app.name)
-                                    .small()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        ctrl_launch.update(cx, |ctrl, cx| {
-                                            ctrl.launch_remote_app_window(
-                                                Some(h_id.clone()),
-                                                app_id.clone(),
-                                                cx,
-                                            );
-                                        });
-                                    }))
+                                launch_button(
+                                    Button::new(("btn-fav-launch", i))
+                                        .icon(Icon::new(LucideIcon::Play).size(px(12.0)))
+                                        .label(app.name)
+                                        .small(),
+                                    controller.read(cx).remote_app_manager.clone(),
+                                    host_id.to_string(),
+                                    app.app_id,
+                                    move |host, app, cx| ctrl_launch.update(cx, |ctrl, cx| {
+                                        ctrl.launch_remote_app_window(Some(host), app, cx);
+                                    }),
+                                )
                             })),
                     ),
             )
@@ -285,20 +298,15 @@ fn render_inventory_body<V: 'static>(
                                                     .disabled(!app.launchable)
                                                     .small()
                                                     .when(app.launchable, |b| {
-                                                        b.on_click(cx.listener(
-                                                            move |_, _, _, cx| {
-                                                                ctrl_launch.update(
-                                                                    cx,
-                                                                    |ctrl, cx| {
-                                                                        ctrl.launch_remote_app_window(
-                                                                            Some(h_launch.clone()),
-                                                                            aid_launch.clone(),
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                            },
-                                                        ))
+                                                        launch_button(
+                                                            b,
+                                                            controller.read(cx).remote_app_manager.clone(),
+                                                            h_launch,
+                                                            aid_launch,
+                                                            move |host, app, cx| ctrl_launch.update(cx, |ctrl, cx| {
+                                                                ctrl.launch_remote_app_window(Some(host), app, cx);
+                                                            }),
+                                                        )
                                                     }),
                                             )
                                     },
@@ -425,3 +433,6 @@ fn render_inventory_body<V: 'static>(
                 ),
         )
 }
+
+#[cfg(test)]
+mod tests;
