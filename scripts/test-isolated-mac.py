@@ -204,6 +204,7 @@ CASES = {
         "desktop_exit_stops_media_and_releases_input_before_display_removal",
         "closing_an_unconfirmed_virtual_display_removes_only_that_request",
         "display_edits_long_errors_keep_the_switch_clickable",
+        "display_edits_retry_first_replace_after_a_failed_rollback",
         "display_edits_reopen_after_pending_physical_restoration",
         "display_edits_keep_only_the_latest_mode_and_layout",
         "display_edits_hold_a_close_through_an_idless_failure",

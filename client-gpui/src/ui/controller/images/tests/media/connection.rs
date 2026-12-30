@@ -360,6 +360,65 @@ fn display_edits_long_errors_keep_the_switch_clickable() {
 }
 
 #[test]
+fn display_edits_retry_first_replace_after_a_failed_rollback() {
+    use deskpane_host::virtual_display::{Manager, MemoryLedger, mock::MockBackend};
+    use deskpane_protocol::{DisplayMode, VirtualDisplayLayout::Replace, VirtualDisplayState::*};
+    for legacy in [true, false] {
+        offline(|c, cx, _| {
+            let (mut pref, _events) = display_client(c);
+            pref.layout = Replace;
+            pref.mode = DisplayMode::new(1920, 1080, 60);
+            c.save_virtual_display_pref("host", pref);
+            // Windows accepts the clone at a different size, then refuses
+            // both the rollback and the immediate teardown.
+            let mock = MockBackend::with(|s| {
+                s.mirror_shrinks = true;
+                (s.fail_restore, s.fail_database) = (4, 2);
+            });
+            let mut vd = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
+            let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
+            let off = vd.current();
+            assert_eq!(off.state, Off);
+            c.handle_host_event(event(off), cx);
+            let first = one_display_request(c);
+            assert_eq!((first.mode, first.layout), (Some(pref.mode), Replace));
+            let mut failed = vd.request_in("client", 1, first.mode, first.layout, Instant::now());
+            assert_eq!((failed.state, failed.reason.as_deref()), (Failed, Some("deskpane:vd_restore_failed")));
+            assert_eq!(failed.requested, first.mode);
+            if legacy { failed.requested = None; }
+            c.handle_host_event(event(failed.clone()), cx);
+            c.handle_host_event(event(failed.clone()), cx);
+            mock.state().mirror_shrinks = false;
+            let off = vd.tick(Instant::now() + Duration::from_secs(60)).unwrap();
+            assert_eq!(off.state, Off);
+            c.handle_host_event(event(off.clone()), cx);
+            c.handle_host_event(event(off.clone()), cx);
+            assert!(!mock.state().enabled && c.host_client.memory_sent().is_empty());
+
+            // No Active follows cleanup. Only an explicit Apply may retry.
+            c.request_virtual_display_in(Some(pref.mode), pref.layout);
+            let retry = one_display_request(c);
+            assert_eq!(retry, first);
+            c.handle_host_event(HostClientEvent::VirtualDisplayStatus(2, failed), cx);
+            c.handle_host_event(event(off), cx);
+            c.request_virtual_display_in(Some(pref.mode), pref.layout);
+            assert!(c.host_client.memory_sent().is_empty());
+            let active = vd.request_in("client", 1, retry.mode, retry.layout, Instant::now());
+            assert_eq!(active.state, Active);
+            c.handle_host_event(event(active), cx);
+            c.set_virtual_display_enabled("host", false);
+            let remove = one_display_request(c);
+            assert!(remove.mode.is_none());
+            let off = vd.request_in("client", 1, remove.mode, remove.layout, Instant::now());
+            assert_eq!(off.state, Off);
+            c.handle_host_event(event(off), cx);
+            assert_eq!(mock.state().toggles, [true, false, true, false]);
+            assert!(!c.virtual_display_pref("host").enabled && c.host_client.memory_sent().is_empty());
+        });
+    }
+}
+
+#[test]
 fn display_edits_reopen_after_pending_physical_restoration() {
     use deskpane_protocol::{DisplayMode, VirtualDisplayLayout::Replace, VirtualDisplayState::*};
     let starting = |mode: Option<DisplayMode>| serde_json::from_value(serde_json::json!({

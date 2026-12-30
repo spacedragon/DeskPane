@@ -123,6 +123,16 @@ pub fn on_connect(
     }
 }
 
+/// Older Hosts can omit the mode when rolling back a failed start.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum LegacyRestore {
+    #[default]
+    None,
+    Retry,
+    AwaitingOff,
+    CleanedUp,
+}
+
 /// Per-connection state for automatic virtual display activation:
 /// - Applies saved `pref.enabled` at most once on connect.
 /// - Recovers when the Host reports `alone: true` mid-session after physical
@@ -141,7 +151,7 @@ pub struct AutoApply {
     pending: Option<VirtualDisplayRequest>,
     // Older Hosts may omit the requested mode during cleanup, or the
     // requested layout when a monitor comes back during a start.
-    retrying_restore: bool,
+    restore: LegacyRestore,
     ambiguous_layout: bool,
     queued: Option<VirtualDisplayRequest>,
 }
@@ -156,8 +166,11 @@ impl AutoApply {
         self.manual_closed = mode.is_none();
         // On an older Host the same Active can mean a late report or a
         // completed fallback. Only a fresh user action may supersede it.
-        if self.ambiguous_layout {
+        // Likewise, a first rollback followed by Off permits a new
+        // Apply, but cannot by itself acknowledge an unrelated start.
+        if self.ambiguous_layout || (mode.is_some() && self.restore == LegacyRestore::CleanedUp) {
             self.pending = None;
+            self.restore = LegacyRestore::None;
             self.ambiguous_layout = false;
         }
         let request = VirtualDisplayRequest { mode, layout, exit: false };
@@ -232,18 +245,30 @@ impl AutoApply {
                 }
                 Failed => {
                     let reason = status.reason.as_deref();
-                    let legacy_cleanup = status.requested.is_none()
-                        && (reason == Some(CLEANUP_PENDING) || (self.retrying_restore && reason == Some(RESTORE_FAILED)));
-                    request.mode == status.requested || legacy_cleanup
+                    let rollback = status.requested.is_none() && reason == Some(RESTORE_FAILED);
+                    if rollback && self.restore == LegacyRestore::None && !self.leased
+                        && request.mode.is_some() && request.layout != VirtualDisplayLayout::Extend
+                    {
+                        self.restore = LegacyRestore::AwaitingOff;
+                    }
+                    request.mode == status.requested
+                        || (status.requested.is_none() && reason == Some(CLEANUP_PENDING))
+                        || (rollback && self.restore == LegacyRestore::Retry)
                         || (request.mode.is_none() && reason == Some("deskpane:vd_only_display"))
                 }
-                Off => request.mode.is_none(),
+                Off => {
+                    if self.restore == LegacyRestore::AwaitingOff {
+                        self.restore = LegacyRestore::CleanedUp;
+                    }
+                    request.mode.is_none()
+                }
                 Starting | Unavailable => false,
             };
             if !complete {
                 return false;
             }
             self.pending = None;
+            self.restore = LegacyRestore::None;
         }
         match status.state {
             Failed => {
@@ -290,8 +315,13 @@ impl AutoApply {
         }
         // A mode-less restoration failure can also be an unsolicited
         // cleanup tick. Only accept it for a retry made during restoration.
-        self.retrying_restore = status.is_some_and(|s| s.state == VirtualDisplayState::Failed
-            && s.reason.as_deref() == Some(RESTORE_FAILED));
+        self.restore = if status.is_some_and(|s| s.state == VirtualDisplayState::Failed
+            && s.reason.as_deref() == Some(RESTORE_FAILED))
+        {
+            LegacyRestore::Retry
+        } else {
+            LegacyRestore::None
+        };
         if let Some(request) = self.queued.take() {
             if request.mode.is_none() && !self.leased && !removable(status) {
                 return None;
@@ -783,6 +813,46 @@ mod tests {
         assert!(auto.next_request(Some(&legacy), pref, true).unwrap().mode.is_none());
         assert!(!auto.observe_status(&legacy));
         assert!(auto.next_request(Some(&legacy), pref, true).is_none());
+    }
+
+    #[test]
+    fn late_reports_do_not_release_a_pending_replace() {
+        use VirtualDisplayLayout::Replace;
+        use VirtualDisplayState::{Active, Failed, Off};
+        let pref = VirtualDisplayPreference::default();
+        let off = status(Off);
+        let rollback = VirtualDisplayStatus {
+            reason: Some(RESTORE_FAILED.into()), ..status(Failed)
+        };
+        let other = VirtualDisplayStatus {
+            requested: Some(DisplayMode::new(2560, 1440, 120)), ..rollback.clone()
+        };
+        for reports in [vec![&off], vec![&other, &off], vec![&rollback], vec![&off, &rollback]] {
+            let mut auto = AutoApply::default();
+            auto.manual_request(Some(pref.mode), Replace);
+            auto.next_request(Some(&off), pref, true).unwrap();
+            for report in &reports {
+                assert!(!auto.observe_status(report));
+            }
+            auto.manual_request(Some(pref.mode), Replace);
+            assert!(auto.next_request(reports.last().copied(), pref, true).is_none());
+        }
+
+        // Even a complete failure/Off sequence can belong to another
+        // operation. Never drain a queued close until the real reply.
+        let mut auto = AutoApply::default();
+        auto.manual_request(Some(pref.mode), Replace);
+        auto.next_request(Some(&off), pref, true).unwrap();
+        auto.manual_request(None, Replace);
+        for report in [&rollback, &off, &off] {
+            assert!(!auto.observe_status(report));
+            assert!(auto.next_request(Some(report), pref, true).is_none());
+        }
+        let active = VirtualDisplayStatus {
+            requested: Some(pref.mode), requested_layout: Some(Replace), ..status(Active)
+        };
+        assert!(auto.observe_status(&active));
+        assert!(auto.next_request(Some(&active), pref, true).unwrap().mode.is_none());
     }
 
     #[test]
