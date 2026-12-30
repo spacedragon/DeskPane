@@ -50,8 +50,9 @@ fn a_paired_device_gets_a_blurred_preview_and_never_looks_like_a_visitor() {
     let host = start();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let status = || host.call(Request::Status {}).unwrap();
+    let pairing_status = || host.call(Request::PrivateStatus {}).unwrap();
     let pair = |name| {
-        pairing::pair(&runtime, dir.path(), name, status, |r| {
+        pairing::pair(&runtime, dir.path(), name, pairing_status, |r| {
             host.call(r).unwrap();
         })
     };
