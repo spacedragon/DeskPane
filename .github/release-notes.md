@@ -4,22 +4,24 @@ You can now invite someone to your desktop with a short number and a one-time co
 
 - **Review paired apps on the Host.** A paired app can access files and the terminal where supported. While controlling the desktop, it can now also start a Host update without further approval on the Host. Unpair devices you no longer trust. See [what pairing allows](https://github.com/spacedragon/DeskPane/blob/main/docs/pairing.md).
 - **Update the Host locally first.** A Host running rc.6 needs this update to get a short number, accept browser connections or support remote updates. On Windows, update the installed service and tray together.
-- **Existing app pairings keep working.** To pair an older app with an updated Host, choose **Remote access → Older apps → Create legacy code** on the Host. This six-digit code grants long-term access.
+- **Existing app pairings keep working.** Update both devices before starting a new pairing with a code.
 
-## Pair the updated app with an rc.6 Host
+## Connect from the desktop app
 
-- **Paste the complete pairing info.** On the rc.6 Host, open **Remote access**, choose **Create pairing code**, then **Copy pairing info**. Send it privately over a trusted channel. Paste the whole block into **Short number** in the updated app. This fills in the six-digit code and supplies the Host identity.
-- **Enter the address yourself.** Under **Manual IP**, enter the Host address, port, six-digit code and full SHA-256 certificate fingerprint. Use all 64 hexadecimal characters after `SHA256` in the copied pairing info. The Host panel shows only an abbreviation. Enter the fingerprint even if the field says optional. The app requires it once it identifies that address and port as an older Host.
-- **Ask for approval nearby.** On the same private IPv4 network, select the Host under **Discover** and choose **Request approval**. Compare both groups of digits on the two screens and approve on the Host only if they match. This requires a direct local connection and a Host that can show the request. No pairing code or fingerprint entry is needed.
+Select **+** next to **My devices** to open **Pair a new Host**.
+
+- Under **Short number**, enter the Host’s nine-digit number and six-character code, or paste both from **Copy number and code** into either field. Select **Connect**.
+- On the same network, select the Host under **Discover** or enter its address and port under **Manual IP**. Enter the same code and select **Connect**.
+- To pair permanently without a code, select the Host under **Discover** and choose **Request approval**. Compare both groups of digits on the two screens and approve on the Host only if they match. This requires a direct connection on the same private IPv4 network and a Host that can show the request.
 
 ## Invite a guest or pair a device
 
-On an updated Host, open **Remote access**, choose the kind of access and select **Create code**. Share the nine-digit short number and six-character code privately. A short number needs the new code, which includes at least one letter. The code works once for up to ten minutes. Creating a new code cancels the previous unused one.
+On the Host, open **Remote access**. Under **Connect to this computer**, choose **Temporary** or **Long-term pairing** and select **Create code**. Share the short number and code privately. The code includes at least one letter and works once for up to ten minutes. Creating a new code cancels the previous unused one.
 
 - **Temporary** lets one guest use the desktop. With the public directory and default relays, you can choose **Copy link**. Keep the link private because it contains the code. Opening it fills in the form. The visit starts when the guest connects. A connected visit has no time limit. After a disconnect, the guest has up to five minutes to return. Choose **Disconnect guest** on the Host to end access immediately.
 - **Long-term pairing** lets one trusted app or browser return until you remove it. A paired device can choose **Take over** to disconnect a guest. If another paired device is using the desktop, wait for it to disconnect.
 
-Short numbers require the directory and a relay. If the directory is unavailable, use **Discover** or **Manual IP** in the updated app on the same network with the same six-character code. With TCP only, use **Manual IP** with the Host address, port and a **Long-term pairing** code for terminal and file access. The new code works without entering a fingerprint.
+Short numbers require the directory and a relay. If the directory is unavailable, use **Discover** or **Manual IP** on the same network. With TCP only, use **Manual IP** with the Host address, port and a **Long-term pairing** code for terminal and file access.
 
 ## Browser preview
 

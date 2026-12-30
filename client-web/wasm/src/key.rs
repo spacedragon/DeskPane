@@ -15,10 +15,7 @@ pub fn parse(text: &str) -> Result<Key, &'static str> {
         return Err("empty");
     }
     let Some(key) = SessionKey::parse(text) else {
-        // Codes for other DeskPane applications, which pair for good.
-        let first = text.split_whitespace().next().unwrap_or_default();
-        let six = first.len() == 6 && first.bytes().all(|b| b.is_ascii_digit());
-        return Err(if six || first.starts_with("endpoint") { "pairing_info" } else { "invalid_key" });
+        return Err("invalid_key");
     };
     let id = EndpointId::from_bytes(&key.host).map_err(|_| "invalid_key")?;
     route(id, &key.relay, Some(key.secret))
@@ -69,8 +66,8 @@ mod tests {
         for (text, reason) in [
             (" \n".into(), "empty"),
             ("hello".into(), "invalid_key"),
-            ("endpointabc".into(), "pairing_info"),
-            ("123456\r\n192.0.2.7:39450".into(), "pairing_info"),
+            ("endpointabc".into(), "invalid_key"),
+            ("123456\r\n192.0.2.7:39450".into(), "invalid_key"),
             (text("https://name:pass@relay.example.org/").0, "invalid_key"),
             (text("ftp://relay.example.org/").0, "invalid_key"),
             (text("").0, "invalid_key"),

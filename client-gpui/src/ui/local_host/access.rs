@@ -31,7 +31,6 @@ impl LocalHostPanel {
             }
             parts.extend(a.number.clone());
             if !s.enabled { parts.push(tr::control_paused().into()); }
-            if let Some(wait) = s.retry_seconds { parts.push(tr::code_retry(tray_seconds(wait, false))); }
             for visitor in &a.visitors {
                 let seconds = tray_seconds(visitor.seconds, visitor.connected);
                 let state = if visitor.connected {
@@ -206,7 +205,7 @@ impl LocalHostPanel {
                         .when(panel.purpose == Use::Temporary && s.system_sharing.is_some(), |row| {
                             row.child(muted(if panel.audio { tr::offer_sound() } else { tr::offer_silent() }))
                         })
-                        .children(s.display_code().map(|code| {
+                        .children(s.code.clone().map(|code| {
                             div()
                                 .text_size(px(28.))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -217,9 +216,7 @@ impl LocalHostPanel {
                 .child(
                     actions()
                         .when(s.code.is_some(), |row| {
-                            let label = if panel.purpose == Use::Legacy {
-                                tr::copy_pairing_info()
-                            } else if panel.number.is_some()
+                            let label = if panel.number.is_some()
                                 && matches!(panel.reach, Reach::Ready | Reach::Stale)
                                 && panel.status == OfferStatus::Open
                             {
@@ -276,7 +273,7 @@ impl LocalHostPanel {
         if !s.enabled { view = view.child(muted(tr::control_paused())); }
         if active { view = view.child(muted(tr::next_offer())); }
         view = view.child(
-            actions().children([Use::Temporary, Use::Pair].into_iter().enumerate().map(
+            actions().debug_selector(|| "offer-purposes".into()).children([Use::Temporary, Use::Pair].into_iter().enumerate().map(
                 |(i, purpose)| {
                     self.button(("purpose", i), purpose.title(), cx, move |this, cx| {
                         this.offer.purpose = purpose;
@@ -289,16 +286,9 @@ impl LocalHostPanel {
                 },
             )),
         );
-        let legacy = self.button("legacy-offer", tr::use_legacy(), cx, |this, cx| {
-            this.offer.purpose = Use::Legacy;
-            this.offer.audio = false;
-            cx.notify();
-        })
-        .ghost()
-        .disabled(!s.enabled || blocked);
         let Some(choice) = choice else {
             if s.enabled && !blocked { view = view.child(muted(tr::choose_pair())); }
-            return view.child(actions().child(legacy));
+            return view;
         };
         view = view.child(muted(choice.hint()));
         #[cfg(target_os = "linux")]
@@ -319,16 +309,10 @@ impl LocalHostPanel {
         if choice != Use::Temporary && matches!(self.status.owner, HostOwner::Service(_)) {
             view = view.child(muted(tr::service_code_warning()));
         }
-        if choice == Use::Legacy {
-            view = view.children(s.retry_seconds.map(|n| muted(tr::code_retry(n))));
-        }
-        let generate = match choice {
-            Use::Legacy => tr::make_digits(),
-            _ if active => tr::generate_again(),
-            _ => tr::make_code(),
-        };
+        let generate = if active { tr::generate_again() } else { tr::make_code() };
         view.child(
             actions()
+                .debug_selector(|| "offer-actions".into())
                 .child(
                     self.button(SharedString::from(format!("create-offer-{choice:?}-{generation}")), generate, cx, move |this, cx| {
                         let audio = std::mem::take(&mut this.offer.audio);
@@ -339,8 +323,7 @@ impl LocalHostPanel {
                         self.busy || !s.allows_code(choice),
                     ),
                 )
-                .when(active, |row| row.child(muted(tr::replace_offer())))
-                .when(choice != Use::Legacy, |row| row.child(legacy)),
+                .when(active, |row| row.child(muted(tr::replace_offer()))),
         )
     }
 }

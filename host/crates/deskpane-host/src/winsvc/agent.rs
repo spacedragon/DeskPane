@@ -103,7 +103,7 @@ pub fn run(id: u32) -> Result<()> {
     let desktop = Arc::new(WindowsDesktopBackend::for_console(id));
     // Pairing grants access. The session still requires the client's opt-in.
     let relay = crate::service_clipboard::ServiceClipboard::new(true, ordinary);
-    let mut rt = HostRuntime::new(store, state, desktop.clone(), false, Some(tx));
+    let mut rt = HostRuntime::new(store, state, desktop.clone(), Some(tx));
     rt.audio_stream_provider = Some(Arc::new(
         crate::audio_stream::WindowsAudioStreamProvider(audio::source),
     ));

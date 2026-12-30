@@ -1169,8 +1169,6 @@ pub struct AudioStreamStatus {
 pub enum ErrorCode {
     UnsupportedVersion,
     Unauthorized,
-    PairingExpired,
-    PairingRejected,
     SessionBusy,
     InvalidMessage,
     PayloadTooLarge,

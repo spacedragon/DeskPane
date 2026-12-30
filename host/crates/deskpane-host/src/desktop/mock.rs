@@ -25,10 +25,15 @@ pub enum RecordedInput {
     },
 }
 
+pub type MouseMoveHook = Box<dyn FnMut(VirtualPoint) + Send>;
+
 /// Deterministic in-memory desktop backend for automated tests and macOS loopback smoke tests.
 pub struct MockDesktopBackend {
     displays: Mutex<Vec<DisplayInfo>>,
     inputs: Mutex<Vec<RecordedInput>>,
+    cursor_pos: Mutex<Option<(i32, i32)>>,
+    constrained_cursor: Mutex<Option<(i32, i32)>>,
+    on_mouse_move: Mutex<Option<MouseMoveHook>>,
     #[cfg(test)]
     pub(crate) on_key: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     clipboard_text: Mutex<Option<String>>,
@@ -79,6 +84,9 @@ impl Default for MockDesktopBackend {
                 },
             ]),
             inputs: Mutex::new(Vec::new()),
+            cursor_pos: Mutex::new(None),
+            constrained_cursor: Mutex::new(None),
+            on_mouse_move: Mutex::new(None),
             #[cfg(test)]
             on_key: Default::default(),
             clipboard_text: Mutex::new(None),
@@ -127,6 +135,19 @@ impl MockDesktopBackend {
 
     pub fn clear_recorded_inputs(&self) {
         self.inputs.lock().unwrap().clear();
+    }
+
+    /// Simulates OS cursor clamping (e.g. `ClipCursor` or elevated boundary)
+    /// where `inject_mouse_move` succeeds (`Ok(())`) yet `cursor_position()`
+    /// remains constrained at a different coordinate.
+    pub fn set_constrained_cursor(&self, pos: Option<(i32, i32)>) {
+        *self.constrained_cursor.lock().unwrap() = pos;
+    }
+
+    /// Installs an optional deterministic callback invoked during `inject_mouse_move`
+    /// (for testing mid-input control handoffs without re-entrant deadlocks).
+    pub fn set_on_mouse_move(&self, hook: Option<MouseMoveHook>) {
+        *self.on_mouse_move.lock().unwrap() = hook;
     }
 
     /// Simulates a user on the Windows desktop copying new text (`WM_CLIPBOARDUPDATE`).
@@ -185,11 +206,29 @@ impl DesktopBackend for MockDesktopBackend {
     }
 
     fn inject_mouse_move(&self, point: VirtualPoint) -> Result<(), String> {
+        let mut hook = self.on_mouse_move.lock().unwrap().take();
+        if let Some(ref mut cb) = hook {
+            cb(point);
+        }
+        if let Some(cb) = hook {
+            let mut slot = self.on_mouse_move.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(cb);
+            }
+        }
+        *self.cursor_pos.lock().unwrap() = Some((point.desktop_x, point.desktop_y));
         self.inputs
             .lock()
             .unwrap()
             .push(RecordedInput::MouseMove(point));
         Ok(())
+    }
+
+    fn cursor_position(&self) -> Result<Option<(i32, i32)>, String> {
+        if let Some(pos) = *self.constrained_cursor.lock().unwrap() {
+            return Ok(Some(pos));
+        }
+        Ok(*self.cursor_pos.lock().unwrap())
     }
 
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), String> {

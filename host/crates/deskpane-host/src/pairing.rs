@@ -3,18 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
-use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairingInfo {
-    pub host_id: String,
-    pub host_name: String,
-    pub listen_addr: String,
-    pub cert_fingerprint: String,
-    pub pairing_code: String,
-    pub expires_in_secs: u64,
-}
 
 pub const CODE_TTL: Duration = Duration::from_secs(300);
 
@@ -85,9 +74,8 @@ pub(crate) struct PairingCodes {
     pub directory: crate::directory::DirectoryAccess,
     pub change: crate::local::NumberChange,
     pub change_at: Option<Instant>,
-    pub legacy_status: Option<crate::local::OfferStatus>,
     pub created: bool,
-    pub legacy_guest: bool,
+    pub session_key_guest: bool,
     pub cleanup_started: Option<Instant>,
     pub long_term: bool,
     pub offer_generation: u64,
@@ -97,9 +85,6 @@ pub(crate) struct PairingCodes {
     pub fail_rollback: bool,
     pub current: Option<deskpane_host_core::Id>,
     pub removing: Vec<(deskpane_host_core::Id, String)>,
-    pub active: Option<ActivePairingWindow>,
-    last: Option<String>,
-    failures: VecDeque<Instant>,
 }
 
 impl PairingCodes {
@@ -113,7 +98,7 @@ impl PairingCodes {
             Some("deskpane:desktop_cleanup_stalled")
         } else if self.cleanup_started.is_some() || self.host.cleaning() {
             Some("deskpane:desktop_cleaning")
-        } else if self.legacy_guest || self.host.guest_open() {
+        } else if self.session_key_guest || self.host.guest_open() {
             Some("deskpane:pair_guest_active")
         } else {
             None
@@ -122,118 +107,6 @@ impl PairingCodes {
 
     pub fn restart_required(&self) -> bool {
         self.cleanup_started.is_some_and(|at| at.elapsed() >= Duration::from_secs(15))
-    }
-
-    fn prune_failures(&mut self, now: Instant) {
-        self.failures
-            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
-    }
-
-    pub fn retry_seconds(&self) -> u64 {
-        if self.failures.len() < 10 {
-            return 0;
-        }
-        let left = Duration::from_secs(60).saturating_sub(self.failures[0].elapsed());
-        left.as_secs() + u64::from(left.subsec_nanos() > 0)
-    }
-
-    pub fn open(&mut self, code: Option<String>, ttl: Duration) -> Option<String> {
-        if self.withdrawing() || self.pairing_blocker().is_some() {
-            return None;
-        }
-        self.prune_failures(Instant::now());
-        if self.failures.len() >= 10 {
-            return None;
-        }
-        let window = match code {
-            Some(code) => ActivePairingWindow::new(code, ttl),
-            None => loop {
-                let next = ActivePairingWindow::generate(ttl);
-                if Some(&next.code) != self.last.as_ref() {
-                    break next;
-                }
-            },
-        };
-        // Cancellation targets the new window. Keep established visits
-        // and in-flight durable claims independent of its lifetime.
-        self.host.replace_unused();
-        self.current = None;
-        self.long_term = false;
-        self.offer_generation = rand::random();
-        self.offer_audio = false;
-        self.legacy_status = Some(crate::local::OfferStatus::Open);
-        self.last = Some(window.code.clone());
-        self.active = Some(window);
-        self.last.clone()
-    }
-
-    pub fn redeem(&mut self, code: &str, full: bool) -> Result<(), &'static str> {
-        const INVALID: &str = "pairing_code_invalid_or_expired";
-        let Some(mut window) = self.active.take() else {
-            return Err(INVALID);
-        };
-        if window.is_valid(code) {
-            // Disclose capacity only after verification. Keep the original
-            // deadline and remaining guesses while the Host frees a slot.
-            if full {
-                self.active = Some(window);
-                return Err("pairing_device_limit");
-            }
-            self.legacy_status = Some(crate::local::OfferStatus::Used(String::new()));
-            return Ok(());
-        }
-        if window.remaining_secs() == 0 {
-            self.legacy_status = Some(crate::local::OfferStatus::Expired);
-            return Err(INVALID);
-        }
-        {
-            let now = Instant::now();
-            self.prune_failures(now);
-            self.failures.push_back(now);
-            window.attempts_left -= 1;
-            if window.attempts_left > 0 && self.failures.len() < 10 {
-                self.active = Some(window);
-            }
-        }
-        if self.active.is_none() {
-            self.legacy_status = Some(crate::local::OfferStatus::Exhausted);
-        }
-        Err(INVALID)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ActivePairingWindow {
-    pub code: String,
-    pub expires_at: Instant,
-    pub attempts_left: u8,
-}
-
-impl ActivePairingWindow {
-    pub fn new(code: String, ttl: Duration) -> Self {
-        Self {
-            code,
-            expires_at: Instant::now() + ttl.min(CODE_TTL),
-            attempts_left: 5,
-        }
-    }
-
-    pub fn generate(ttl: Duration) -> Self {
-        let mut rng = rand::thread_rng();
-        let code: u32 = rng.gen_range(100_000..=999_999);
-        Self::new(code.to_string(), ttl)
-    }
-
-    pub fn is_valid(&self, candidate: &str) -> bool {
-        candidate.len() == 6
-            && candidate.bytes().all(|b| b.is_ascii_digit())
-            && Instant::now() < self.expires_at
-            && constant_time_eq(self.code.as_bytes(), candidate.as_bytes())
-    }
-
-    pub fn remaining_secs(&self) -> u64 {
-        let left = self.expires_at.saturating_duration_since(Instant::now());
-        left.as_secs() + u64::from(left.subsec_nanos() > 0)
     }
 }
 
@@ -264,7 +137,7 @@ impl Decision {
 
 pub struct PendingPairingApproval {
     pub(crate) verify: Box<dyn FnOnce() -> Option<deskpane_iroh::approval::VerifiedPath> + Send>,
-    pub comparison: Option<String>,
+    pub comparison: String,
     pub client_id: String,
     pub client_name: String,
     pub responder: oneshot::Sender<Decision>,
@@ -323,13 +196,4 @@ impl crate::session::HostRuntime {
         codes.drain_checks();
         codes
     }
-}
-
-#[test]
-fn expired_digits_do_not_spend_the_attempt_budget() {
-    let mut codes = PairingCodes::default();
-    let digits = codes.open(None, Duration::ZERO).unwrap();
-    assert!(codes.redeem(&digits, false).is_err());
-    assert_eq!(codes.legacy_status, Some(crate::local::OfferStatus::Expired));
-    assert!(codes.failures.is_empty());
 }

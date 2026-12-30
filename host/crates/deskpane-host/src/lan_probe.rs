@@ -105,7 +105,6 @@ async fn sender(conn: Connection) {
         store,
         state,
         Arc::new(MockDesktopBackend::default()),
-        false,
         None,
     );
     rt.scene_source = None;

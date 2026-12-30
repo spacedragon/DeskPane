@@ -87,7 +87,9 @@ Run `cargo build --locked --bin deskpane-gpui` in `client-gpui`. Release package
 
 The default tests make no sound. `cargo test --lib -- --ignored silence_on` plays 3 seconds of encoded silence on the real output device, muted, first as Opus and then as PCM, and checks the playback clock.
 
-`cargo test --test discovery` checks pairing, view only, reconnecting on the same port and revocation on 127.0.0.1. With `DESKPANE_TEST_DISCOVERY=1` it instead discovers a temporary Host on the LAN and is approved without a pairing code. It then listens on all network interfaces, and the firewall may show a prompt.
+The default `cargo test --test discovery` checks code pairing, view only, reconnecting on the same port and revocation on 127.0.0.1. Setting `DESKPANE_TEST_DISCOVERY=1` enables multicast and listens on all interfaces, which may trigger a firewall prompt. The test starts both peers on one computer. Nearby approval excludes the computer’s own address, so this run can return `lan_only` even after discovery succeeds.
+
+To verify [nearby approval](pairing.md#nearby-pairing), use isolated profiles on two different computers on the same private Ethernet or Wi-Fi network. Keep the Host review window available. After approving matching digits, disconnect and reconnect with the saved pairing.
 
 The following variables are for development and testing. They separate a run from the user's configuration, service, desktop and network:
 

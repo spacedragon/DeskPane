@@ -56,7 +56,6 @@ async fn exercise() {
         store,
         state,
         Arc::new(MockDesktopBackend::default()),
-        false,
         None,
     );
     runtime.service_gate = Some(tokio::sync::watch::channel(true).0);

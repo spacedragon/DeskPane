@@ -139,7 +139,7 @@ fn fixture(id: &str) -> (tempfile::TempDir, HostRuntime) {
     store.save_state(&state).unwrap();
     (
         dir,
-        HostRuntime::new(store, state, create_default_backend(false), false, None),
+        HostRuntime::new(store, state, create_default_backend(false), None),
     )
 }
 
@@ -1388,7 +1388,7 @@ async fn isolated_kde_consent() {
     // A new Host each time, as after a restart of the application.
     let host = || {
         let state = store().load_state().unwrap();
-        let mut rt = HostRuntime::new(store(), state, create_default_backend(false), false, None);
+        let mut rt = HostRuntime::new(store(), state, create_default_backend(false), None);
         let mut sharing = Sharing::new(None);
         sharing.directory = Some(home.join(".local/state/deskpane"));
         sharing.helper = helper;

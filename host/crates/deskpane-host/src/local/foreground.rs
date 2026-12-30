@@ -126,7 +126,7 @@ async fn run(
         let gate = watch::channel(state.control_enabled).0;
         let relay = ServiceClipboard::new(!state.clipboard_blocked, options.ordinary)
             .with_foreground(desktop.clone());
-        let mut runtime = HostRuntime::new(store, state, options.desktop, false, Some(approval_tx));
+        let mut runtime = HostRuntime::new(store, state, options.desktop, Some(approval_tx));
         runtime.service_gate = Some(gate);
         runtime.service_clipboard = Some(relay);
         (options.configure)(&mut runtime);
@@ -433,7 +433,7 @@ async fn clipboard_notifications_queued_while_blocked_do_not_cross_a_reopen() {
     let store = HostStore::new(dir.path()).unwrap();
     let state = store.load_state().unwrap();
     let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
-    let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+    let mut runtime = HostRuntime::new(store, state, desktop.clone(), None);
     runtime.service_clipboard = Some(
         ServiceClipboard::new(true, || true).with_foreground(desktop.clone()),
     );
@@ -616,7 +616,7 @@ mod tests {
         let state = store.load_state().unwrap();
         let mock = Arc::new(MockDesktopBackend::default());
         let desktop: Arc<dyn DesktopBackend> = mock.clone();
-        let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+        let mut runtime = HostRuntime::new(store, state, desktop.clone(), None);
         runtime.service_clipboard = Some(ServiceClipboard::new(true, || true).with_foreground(desktop.clone()));
         let runtime = Arc::new(runtime);
         let relay = runtime.service_clipboard.as_ref().unwrap();

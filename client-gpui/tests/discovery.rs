@@ -3,8 +3,9 @@
 //! transport and the Host that runs inside the application.
 //!
 //! By default everything stays on 127.0.0.1 and a connection ticket replaces
-//! discovery. With DESKPANE_TEST_DISCOVERY=1 the Host is found by multicast and
-//! approved without a code. Only its own random identity is ever contacted.
+//! discovery. DESKPANE_TEST_DISCOVERY=1 attempts multicast discovery and nearby
+//! approval. Both peers run here, so the LAN check can reject the local address
+//! with lan_only. Only the temporary Host's random identity is ever contacted.
 
 use std::{
     net::{SocketAddr, TcpListener, UdpSocket},
@@ -142,16 +143,8 @@ struct Visitor {
 }
 
 impl Visitor {
-    fn pair(&self, route: &str, id: &str, code: Option<String>, attempt: u64) {
-        self.client.pair(
-            route.into(),
-            0,
-            Some(id.into()),
-            "legacy".into(),
-            "Visitor".into(),
-            code,
-            attempt,
-        );
+    fn pair(&self, route: &str, id: &str, attempt: u64) {
+        self.client.pair_nearby(route.into(), id.into(), "Visitor".into(), attempt);
     }
 
     fn paired(&self, attempt: u64) -> PairOutcome {
@@ -208,6 +201,9 @@ impl Visitor {
     }
 }
 
+#[path = "support/exchange.rs"]
+mod exchange;
+
 #[test]
 fn a_temporary_host_is_found_paired_watched_reconnected_and_revoked() {
     let discovery = std::env::var_os("DESKPANE_TEST_DISCOVERY").is_some_and(|v| v == "1");
@@ -241,19 +237,23 @@ fn a_temporary_host_is_found_paired_watched_reconnected_and_revoked() {
     let transport = Arc::new(DeskPaneTransport(IrohTransport::new(
         dir.join("client.key"),
     )));
-    let (client, events) = HostSessionClient::new(transport);
+    let (client, events) = HostSessionClient::new(transport.clone());
     let mut visitor = Visitor {
         client,
         events,
         sequence: 0,
     };
+    if !discovery {
+        let code = host.call(deskpane_host::local::Use::Pair.request(false)).code.unwrap();
+        let record = tokio::runtime::Runtime::new().unwrap().block_on(exchange::pair(
+            transport.0.clone(), "Visitor",
+            deskpane_gpui::transport::code::Way::Address { host: "127.0.0.1".into(), port }, code));
+        assert_eq!(record.cert_fingerprint, id);
+        return watch_reconnect_and_revoke(dir, host, &mut visitor, record, None, port);
+    }
     for (attempt, approve) in [(1, false), (2, true)] {
-        let code = (!discovery).then(|| {
-            let code = host.call(Request::Generate {}).code.unwrap();
-            if approve { code } else { "000000".into() }
-        });
-        visitor.pair(&route, &id, code, attempt);
-        if discovery {
+        visitor.pair(&route, &id, attempt);
+        {
             let (request, name) = until("request", 15, || host.status().pending);
             assert_eq!(name, "Visitor");
             // Both users compare the same characters.

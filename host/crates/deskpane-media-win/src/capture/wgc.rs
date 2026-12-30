@@ -1037,5 +1037,29 @@ mod tests {
         assert_eq!(a_with_dlg.len(), 1);
         assert_eq!(a_with_dlg[0].hwnd, dialog_a.hwnd);
         assert!(b_with_dlg.is_empty());
+
+        // If independent borderless WS_POPUP main window B temporarily clears its title
+        // while staying visible, A MUST STILL exclude B and B's menu!
+        let mut untitled_b = win_b.clone();
+        untitled_b.title.clear();
+        let ba_untitled = vec![untitled_b.clone(), win_a.clone()];
+        assert!(select_wgc_owned_popups(win_a.hwnd, &ba_untitled, 9999, Some(win_a.hwnd)).is_empty());
+        assert!(select_wgc_owned_popups(win_a.hwnd, &ba_untitled, 9999, None).is_empty());
+
+        let mba_untitled = vec![menu.clone(), untitled_b.clone(), win_a.clone()];
+        assert!(select_wgc_owned_popups(win_a.hwnd, &mba_untitled, 9999, Some(untitled_b.hwnd)).is_empty());
+        assert!(select_wgc_owned_popups(win_a.hwnd, &mba_untitled, 9999, None).is_empty());
+
+        // Ambiguous generic unowned non-menu WS_POPUP (owner_hwnd == 0, not #32768/ComboLBox)
+        // is ALWAYS excluded from composition even on a single-window thread!
+        let mut generic_unowned_popup = test_node(0x400, 5000, 1, 50, 50, 24, 24, "");
+        generic_unowned_popup.class_name = "CustomOverlayPopup".into();
+        generic_unowned_popup.is_popup = true;
+        generic_unowned_popup.is_app_window = false;
+        let single_with_ambiguous = vec![generic_unowned_popup, win_a.clone()];
+        assert!(
+            select_wgc_owned_popups(win_a.hwnd, &single_with_ambiguous, 9999, Some(win_a.hwnd))
+                .is_empty()
+        );
     }
 }

@@ -72,7 +72,6 @@ type PanelReply = (Result<Option<bool>>, Option<Snapshot>);
 // 1 and 2 are reserved for IDOK / IDCANCEL by IsDialogMessageW.
 const GENERATE: usize = 13;
 const PAIR: usize = 20;
-const LEGACY: usize = 21;
 const LINK: usize = 22;
 const NUMBER: usize = 23;
 const CHANGE: usize = 24;
@@ -176,15 +175,11 @@ impl View {
         [
             (
                 GENERATE,
-                if s.is_some_and(|s| s.access.is_some()) { tr::use_temporary() } else if active_code {
-                    tr::generate_again()
-                } else {
-                    tr::generate_code()
-                },
+                tr::use_temporary(),
                 self.rect(44, 300, 128, 36),
-                s.is_some_and(|s| s.allows_code(if s.access.is_some() { Use::Temporary } else { Use::Legacy })),
+                s.is_some_and(|s| s.allows_code(Use::Temporary)),
             ),
-            (COPY, tr::copy_pairing_info(), self.rect(180, 300, 148, 36), s.is_some_and(|s| s.code.is_some())),
+            (COPY, tr::copy_invite(), self.rect(180, 300, 148, 36), s.is_some_and(|s| s.code.is_some())),
             (CANCEL_CODE, if retry { tr::retry_offer() } else { tr::cancel_code() }, self.rect(336, 300, 116, 36), active_code || retry),
             (
                 ADDRESS,
@@ -331,13 +326,6 @@ unsafe fn apply_poll(hwnd: HWND, (status, snapshot): PanelReply) {
             review::open(id);
         }
     }
-    if v.added && v.installed_ui {
-        if let Some(name) = v.snapshot.as_ref().and_then(|s| s.paired.as_deref()) {
-            if old.snapshot.as_ref().and_then(|s| s.paired.as_deref()) != Some(name) {
-                pairing_notice(hwnd, Some(&tr::paired_with(name)));
-            }
-        }
-    }
     // When the shell is down the GPUI client can provide its own taskbar
     // button. Only fall back to the native panel if it is the sole UI.
     let fallback = !v.added && FindWindowW(wide("DeskPane.Client.v1").as_ptr(), null()).is_null();
@@ -440,7 +428,7 @@ unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
                 error(&e.to_string());
             }
         }
-        GENERATE | LEGACY | PAIR | CANCEL_CODE | COPY | COPY_CODE | LINK | NUMBER => {
+        GENERATE | PAIR | CANCEL_CODE | COPY | COPY_CODE | LINK | NUMBER => {
             if let Err(e) = offer_action(hwnd, choice, original.snapshot.as_ref()) {
                 error(&e.to_string());
             }
@@ -562,7 +550,6 @@ unsafe fn build_menu(v: &View) -> HMENU {
             if s.code.is_some() && a.link_available() { item(LINK, tr::copy_link(), 0); }
             let flags = |purpose| if s.allows_code(purpose) { 0 } else { MF_GRAYED };
             item(PAIR, tr::use_pair(), flags(Use::Pair));
-            item(LEGACY, tr::make_digits(), flags(Use::Legacy));
         }
         for (index, guest) in a.visitors.iter().enumerate() {
             let seconds = guest.seconds;
@@ -582,9 +569,6 @@ unsafe fn build_menu(v: &View) -> HMENU {
             MF_GRAYED,
         );
     }
-    if let Some(wait) = v.snapshot.as_ref().and_then(|s| s.retry_seconds) {
-        item(0, &tr::code_retry(wait), MF_GRAYED);
-    }
     item(0, "", MF_SEPARATOR);
     if v.installed_ui && v.snapshot.as_ref().is_some_and(|s| s.pending.is_some()) {
         item(APPROVE, tr::review_action(), 0);
@@ -601,7 +585,6 @@ unsafe fn build_menu(v: &View) -> HMENU {
                     id,
                     REMOVE | TICKET | ADDRESS | COPY | CANCEL_CODE | DISCONNECT_DESKTOP | DISCONNECT_ALL
                 ))
-            || (id == GENERATE && v.snapshot.as_ref().is_some_and(|s| s.access.is_none() && s.code.is_some()))
             || (id == TICKET && v.snapshot.as_ref().is_some_and(|s| s.access.is_some()))
         {
             continue;
@@ -698,14 +681,12 @@ unsafe fn offer_action(hwnd: HWND, id: usize, original: Option<&Snapshot>) -> Re
         return Ok(());
     }
     let purpose = match id {
-        GENERATE if shown.access.is_some() => Use::Temporary,
-        GENERATE | LEGACY => Use::Legacy,
+        GENERATE => Use::Temporary,
         PAIR => Use::Pair,
         _ => return Err(changed()),
     };
     let role = match shown.selected_code(purpose, &latest).ok_or_else(changed)? {
         Request::ReplaceCode { purpose, expected, .. } => Role::ReplaceCode(purpose, expected),
-        Request::Generate {} => Role::Generate,
         _ => return Err(changed()),
     };
     start_role(hwnd, &role.argument())
@@ -745,7 +726,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             request_exit(hwnd, || confirm(tr::quit_tray_warning()));
             return Ok(());
         }
-        GENERATE | LEGACY | PAIR | CANCEL_CODE | COPY | COPY_CODE | LINK | NUMBER => {
+        GENERATE | PAIR | CANCEL_CODE | COPY | COPY_CODE | LINK | NUMBER => {
             let shown = OFFER.take();
             return offer_action(hwnd, id, shown.as_ref().or(v.snapshot.as_ref()));
         }
@@ -977,7 +958,7 @@ unsafe fn paint(hwnd: HWND) {
         256,
         408,
         38,
-        s.display_code().as_deref().unwrap_or(&hint),
+        s.code.as_deref().unwrap_or(&hint),
         if s.code.is_some() { 28 } else { 14 },
         INK,
         7,
@@ -1449,7 +1430,7 @@ mod tests {
         latest.access = Some(AccessPanel { generation: 2, purpose: Use::Pair, ..Default::default() });
         for snapshot in [Some(latest), None] {
             VIEW.with_borrow_mut(|view| view.snapshot = snapshot);
-            for id in [COPY, COPY_CODE, LINK, NUMBER, CANCEL_CODE, GENERATE, PAIR, LEGACY] {
+            for id in [COPY, COPY_CODE, LINK, NUMBER, CANCEL_CODE, GENERATE, PAIR] {
                 let err = unsafe { offer_action(null_mut(), id, Some(&shown)) }.unwrap_err();
                 assert_eq!(err.to_string(), tr::menu_changed());
                 // The panel button path also keeps the snapshot at press time.
@@ -1489,7 +1470,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unanswered_panel_query_never_enables_legacy_commands() {
+    fn an_unanswered_panel_query_never_enables_code_commands() {
         for kind in [io::ErrorKind::TimedOut, io::ErrorKind::BrokenPipe, io::ErrorKind::WouldBlock] {
             let (_, snapshot) = panel_reply(Ok(Some(true)), || Err(kind.into()));
             VIEW.with_borrow_mut(|view| view.snapshot = snapshot);
@@ -1521,45 +1502,6 @@ mod tests {
         move |_, text, private| {
             agent.lock().unwrap().writes.push((text, private));
             Ok(())
-        }
-    }
-
-    #[test]
-    fn both_service_menus_copy_legacy_digits_without_a_route() {
-        for extended in [false, true] {
-            for blank in [false, true] {
-                let mut shown = Snapshot {
-                    code: Some("123456".into()), seconds: 30,
-                    access: extended.then(|| AccessPanel { purpose: Use::Legacy, ..Default::default() }),
-                    ..Default::default()
-                };
-                if blank {
-                    shown.addresses.lan = Some("  ".into());
-                    shown.addresses.ticket = Some("\t".into());
-                }
-                VIEW.with_borrow_mut(|v| v.snapshot = Some(shown.clone()));
-                AGENT.with(|agent| agent.lock().unwrap().replies.push_back(Ok(shown.clone())));
-                // Hold the queue so the real copy worker can run synchronously.
-                OPERATIONS.with_borrow_mut(|ops| ops.running = Some(GENERATE));
-                unsafe {
-                    let menu = build_menu(&view());
-                    for id in [COPY, COPY_CODE] {
-                        assert_eq!(GetMenuState(menu, id as u32, MF_BYCOMMAND), 0);
-                    }
-                    DestroyMenu(menu);
-                    assert!(offer_action(null_mut(), COPY, Some(&shown)).is_err());
-                    assert!(OPERATIONS.with_borrow(|ops| ops.queue.is_empty()));
-                    offer_action(null_mut(), COPY_CODE, Some(&shown)).unwrap();
-                }
-                let (_, work) = OPERATIONS.with_borrow_mut(|ops| ops.queue.pop_front().unwrap());
-                work().unwrap();
-                AGENT.with(|agent| {
-                    let mut agent = agent.lock().unwrap();
-                    assert_eq!(std::mem::take(&mut agent.writes), [("123456".to_owned(), true)]);
-                });
-                OPERATIONS.with_borrow_mut(|ops| ops.running = None);
-                assert!(!OPERATIONS.with_borrow(Operations::busy));
-            }
         }
     }
 
@@ -1674,7 +1616,7 @@ mod tests {
     fn exit_waits_for_clicks_behind_a_slow_poll_and_rechecks_after_confirmation() {
         let (release, delay) = std::sync::mpsc::channel();
         let (done, completed) = std::sync::mpsc::channel();
-        let shown = visit("one");
+        let shown = Snapshot { access: Some(AccessPanel::default()), ..visit("one") };
         let hwnd = tray([
             Ok(shown.clone()), Ok(shown.clone()), Ok(Snapshot::default()),
             Ok(visit("joined during confirmation")), Ok(Snapshot::default()),
@@ -1702,7 +1644,7 @@ mod tests {
         }
         assert_eq!(unsafe { IsWindow(hwnd) }, 0);
         AGENT.with(|agent| assert_eq!(agent.lock().unwrap().requests, [
-            Request::CancelCode {}, Request::TrayStatus {},
+            Request::VoidCode { expected: AccessPanel::default().offer_id() }, Request::TrayStatus {},
             Request::DisconnectDesktop { id: "one".into() },
             Request::TrayStatus {}, Request::Disconnect {},
         ]));
@@ -1711,7 +1653,7 @@ mod tests {
     #[test]
     fn pending_action_keeps_its_own_timeout_warning_and_runs_once() {
         let hwnd = tray([Ok(Snapshot::default()), Ok(Snapshot::default())]);
-        send_action(hwnd, CANCEL_CODE, Request::CancelCode {});
+        send_action(hwnd, CANCEL_CODE, Request::VoidCode { expected: AccessPanel::default().offer_id() });
         request_exit(hwnd, || true);
         OPERATIONS.with_borrow_mut(|ops| {
             ops.closing = Some(Closing::Waiting(std::time::Instant::now() - Duration::from_secs(5)));
@@ -1724,7 +1666,7 @@ mod tests {
         completed_action(hwnd, EXIT, false);
         assert_eq!(unsafe { IsWindow(hwnd) }, 0);
         AGENT.with(|agent| assert_eq!(agent.lock().unwrap().requests, [
-            Request::CancelCode {}, Request::TrayStatus {},
+            Request::VoidCode { expected: AccessPanel::default().offer_id() }, Request::TrayStatus {},
         ]));
     }
 
@@ -1748,9 +1690,34 @@ mod tests {
     }
 
     #[test]
+    fn tray_copies_only_the_current_invitation_as_private_text() {
+        let shown = Snapshot {
+            enabled: true,
+            seconds: 60,
+            code: Some("ABC-DEF".into()),
+            access: Some(AccessPanel {
+                number: Some("482 913 053".into()),
+                reach: crate::local::Reach::Ready,
+                status: OfferStatus::Open,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let hwnd = tray([Ok(shown.clone())]);
+        VIEW.with_borrow_mut(|view| view.snapshot = Some(shown.clone()));
+        unsafe { offer_action(hwnd, COPY, Some(&shown)).unwrap(); }
+        completed_action(hwnd, COPY, false);
+        AGENT.with(|agent| {
+            let agent = agent.lock().unwrap();
+            assert_eq!(agent.writes, [("482 913 053\nABC-DEF".to_owned(), true)]);
+        });
+        unsafe { DestroyWindow(hwnd); }
+    }
+
+    #[test]
     fn invalidating_a_hidden_code_is_distinct_from_disconnect_and_copy() {
         let view = View {
-            snapshot: Some(Snapshot { seconds: 60, ..Default::default() }),
+            snapshot: Some(Snapshot { access: Some(AccessPanel::default()), seconds: 60, ..Default::default() }),
             ..Default::default()
         };
         let mut ids = std::collections::HashSet::new();

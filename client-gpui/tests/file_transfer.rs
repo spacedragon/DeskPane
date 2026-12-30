@@ -49,7 +49,7 @@ impl LoopbackHost {
         store.save_state(&state).unwrap();
 
         let desktop = Arc::new(MockDesktopBackend::default());
-        let mut runtime = HostRuntime::new(store, state, desktop, false, None);
+        let mut runtime = HostRuntime::new(store, state, desktop, None);
         runtime.file_transfer_root = Some(root_dir.path().to_path_buf());
         let runtime = Arc::new(runtime);
         let server = start_tls_server("127.0.0.1:0", &identity, runtime.clone())

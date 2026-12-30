@@ -13,7 +13,7 @@ use deskpane_protocol::{
 };
 use tokio::time::{sleep, timeout};
 
-async fn fixture(relay: bool) -> (tempfile::TempDir, Arc<HostRuntime>, IrohServer) {
+async fn fixture(relay: bool, paired: Option<&Endpoint>) -> (tempfile::TempDir, Arc<HostRuntime>, IrohServer) {
     let dir = tempfile::tempdir().unwrap();
     if !relay {
         fs::write(
@@ -25,12 +25,17 @@ async fn fixture(relay: bool) -> (tempfile::TempDir, Arc<HostRuntime>, IrohServe
     let store = HostStore::new(dir.path()).unwrap();
     let mut state = store.load_state().unwrap();
     state.host_name = "DeskPane-Test".into();
+    if let Some(peer) = paired {
+        state.paired_clients.push(serde_json::from_value(serde_json::json!({
+            "client_id": device_id(peer.id()), "client_name": "Test Mac",
+            "auth_token": "saved-token", "paired_at_unix": 1, "clipboard_enabled": false
+        })).unwrap());
+    }
     store.save_state(&state).unwrap();
     let runtime = Arc::new(HostRuntime::new(
         store,
         state,
         Arc::new(MockDesktopBackend::default()),
-        true,
         None,
     ));
     let server = IrohServer::start_with_default_port(runtime.clone(), 0)
@@ -89,43 +94,17 @@ fn hello(client: &Endpoint, token: &str) -> MessageBody {
 }
 
 #[tokio::test]
-async fn pairing_is_bound_to_verified_peer_and_saved_before_success() {
-    let (dir, runtime, server) = fixture(false).await;
+async fn saved_pairing_is_bound_to_verified_peer() {
+    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
+    let (dir, runtime, server) = fixture(false, Some(&mac)).await;
     let addr = routes(&server, false).await;
     assert_eq!(addr.relay_urls().count(), 0);
-    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     let other = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     assert!(matches!(
         roundtrip(&mac, &addr, hello(&mac, "unknown")).await,
         MessageBody::Error(_)
     ));
-    let code = runtime
-        .start_pairing_window(None, Duration::from_secs(60))
-        .await;
-    assert!(matches!(
-        roundtrip(&other, &addr, pair(&mac, &code)).await,
-        MessageBody::Error(_)
-    ));
-    for _ in 0..5 {
-        let MessageBody::PairResponse(resp) = roundtrip(&mac, &addr, pair(&mac, "000000")).await
-        else {
-            panic!()
-        };
-        assert!(!resp.approved);
-    }
-    let MessageBody::PairResponse(resp) = roundtrip(&mac, &addr, pair(&mac, &code)).await else {
-        panic!()
-    };
-    assert!(!resp.approved);
-    assert!(runtime.state.lock().await.paired_clients.is_empty());
-
-    let code = runtime
-        .start_pairing_window(None, Duration::from_secs(60))
-        .await;
-    let MessageBody::PairResponse(resp) = roundtrip(&mac, &addr, pair(&mac, &code)).await else {
-        panic!()
-    };
-    let token = resp.auth_token.unwrap();
+    let token = "saved-token".to_owned();
     assert_eq!(
         runtime.store.load_state().unwrap().paired_clients[0].client_id,
         device_id(mac.id())
@@ -147,19 +126,6 @@ async fn pairing_is_bound_to_verified_peer_and_saved_before_success() {
         MessageBody::Welcome(_)
     ));
 
-    // Force failure replacing the state file, even if tests run with privileges.
-    let state = dir.path().join("host_state.json");
-    fs::remove_file(&state).unwrap();
-    fs::create_dir(&state).unwrap();
-    let code = runtime
-        .start_pairing_window(None, Duration::from_secs(60))
-        .await;
-    let MessageBody::PairResponse(resp) = roundtrip(&other, &addr, pair(&other, &code)).await
-    else {
-        panic!()
-    };
-    assert!(!resp.approved && resp.auth_token.is_none());
-    assert_eq!(runtime.state.lock().await.paired_clients.len(), 1);
     server.shutdown().await;
     let restarted = IrohServer::start_with_default_port(runtime.clone(), 0)
         .await
@@ -177,7 +143,8 @@ async fn pairing_is_bound_to_verified_peer_and_saved_before_success() {
 #[tokio::test]
 #[ignore = "requires a multicast-capable local interface"]
 async fn mdns_without_relay() {
-    let (_dir, runtime, server) = fixture(false).await;
+    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
+    let (_dir, runtime, server) = fixture(false, Some(&mac)).await;
     let id = routes(&server, false).await.id;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let browser = tokio::spawn(browse(move |found, host| {
@@ -195,18 +162,11 @@ async fn mdns_without_relay() {
     assert_eq!(host.name, "DeskPane-Test");
     let addr = parse_ticket(&host.ticket).unwrap();
     assert!(addr.relay_urls().next().is_none());
-    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     assert!(matches!(
         roundtrip(&mac, &addr, hello(&mac, "unknown")).await,
         MessageBody::Error(_)
     ));
-    let code = runtime
-        .start_pairing_window(None, Duration::from_secs(60))
-        .await;
-    let MessageBody::PairResponse(resp) = roundtrip(&mac, &addr, pair(&mac, &code)).await else {
-        panic!()
-    };
-    let token = resp.auth_token.unwrap();
+    let token = "saved-token".to_owned();
     let secret = mac.secret_key().clone();
     mac.close().await;
     server.shutdown().await;
@@ -238,7 +198,7 @@ async fn mdns_without_relay() {
 #[tokio::test]
 #[ignore = "requires public relay connectivity"]
 async fn relay_only_ticket() {
-    let (_dir, runtime, server) = fixture(true).await;
+    let (_dir, runtime, server) = fixture(true, None).await;
     let mut addr = routes(&server, true).await;
     addr.addrs.retain(|a| a.is_relay());
     let client = Endpoint::builder(presets::Minimal)
@@ -246,9 +206,7 @@ async fn relay_only_ticket() {
         .bind()
         .await
         .unwrap();
-    let code = runtime
-        .start_pairing_window(None, Duration::from_secs(60))
-        .await;
+    let code = runtime.offer_session().await.unwrap().redeem_code();
     let MessageBody::PairResponse(resp) = roundtrip(&client, &addr, pair(&client, &code)).await
     else {
         panic!()
@@ -260,7 +218,7 @@ async fn relay_only_ticket() {
 #[tokio::test]
 async fn a_session_key_opens_the_desktop_for_one_identity_until_it_leaves() {
     use deskpane_protocol::{session_key::END_CODE, SessionRequest};
-    let (dir, runtime, server) = fixture(false).await;
+    let (dir, runtime, server) = fixture(false, None).await;
     let addr = routes(&server, false).await;
     let bind = || async {
         let builder = Endpoint::builder(presets::Minimal);
@@ -332,7 +290,6 @@ async fn invalid_codes_and_unauthenticated_messages_never_grant_access() {
         store,
         state,
         desktop.clone(),
-        false,
         Some(tx),
     ));
     let server = IrohServer::start_with_default_port(runtime.clone(), 0)
@@ -341,13 +298,11 @@ async fn invalid_codes_and_unauthenticated_messages_never_grant_access() {
         .unwrap();
     let addr = routes(&server, false).await;
     let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
-    let code = runtime
-        .start_pairing_window(None, Duration::from_secs(60))
-        .await;
+    let code = runtime.create_code(deskpane_code::Purpose::LongTerm, false).await.unwrap();
     let response = roundtrip(&mac, &addr, pair(&mac, "000000")).await;
     assert!(rx.try_recv().is_err());
     assert!(
-        matches!(response, MessageBody::PairResponse(r) if !r.approved && r.auth_token.is_none())
+        matches!(response, MessageBody::Error(_))
     );
     assert!(runtime.state.lock().await.paired_clients.is_empty());
     assert!(runtime
@@ -377,10 +332,9 @@ async fn invalid_codes_and_unauthenticated_messages_never_grant_access() {
     }
     assert!(desktop.recorded_inputs().is_empty());
     assert_eq!(desktop.get_clipboard_text().unwrap(), None);
-    let response = roundtrip(&mac, &addr, pair(&mac, &code)).await;
-    assert!(
-        matches!(response, MessageBody::PairResponse(r) if r.approved && r.auth_token.is_some())
-    );
+    // A current code in the retired message must also fail without consuming the offer.
+    assert!(matches!(roundtrip(&mac, &addr, pair(&mac, &code)).await, MessageBody::Error(_)));
+    assert!(runtime.store.load_state().unwrap().paired_clients.is_empty());
     assert!(rx.try_recv().is_err());
     server.shutdown().await;
 }
@@ -411,7 +365,7 @@ async fn service_gate_cancels_active_iroh_session_and_rejects_while_paused() {
         });
     let desktop = Arc::new(MockDesktopBackend::default());
     store.save_state(&state).unwrap();
-    let mut rt = HostRuntime::new(store, state, desktop.clone(), false, None);
+    let mut rt = HostRuntime::new(store, state, desktop.clone(), None);
     let gate = tokio::sync::watch::channel(true).0;
     rt.service_gate = Some(gate.clone());
     let runtime = Arc::new(rt);
@@ -671,7 +625,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     state.control_enabled = true;
     let stop_flag = Arc::new(AtomicBool::new(false));
     store.save_state(&state).unwrap();
-    let mut rt = HostRuntime::new(store, state, desktop.clone(), false, None);
+    let mut rt = HostRuntime::new(store, state, desktop.clone(), None);
     let (ctrl, mut controls) = tokio::sync::mpsc::unbounded_channel();
     if scene {
         rt.scene_source=Some(|| {
@@ -1206,7 +1160,6 @@ fn make_test_runtime(dir: &std::path::Path) -> Arc<HostRuntime> {
         store,
         state,
         Arc::new(MockDesktopBackend::default()),
-        true,
         None,
     ))
 }
@@ -1545,7 +1498,6 @@ async fn office_chroma_444_negotiation_and_fallback() {
             store,
             state,
             Arc::new(MockDesktopBackend::default()),
-            false,
             None,
         );
         rt.office_chroma_444_override = Some(host_ok);

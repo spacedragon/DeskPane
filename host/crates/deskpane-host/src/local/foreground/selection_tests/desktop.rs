@@ -36,7 +36,7 @@ async fn session_on(
         clipboard_enabled: true, gamepad_enabled: false, gamepad_revision: 0,
         terminal_enabled: false, file_transfer_enabled: false, paired_at_unix: 1,
     });
-    let mut runtime = HostRuntime::new(HostStore::new("").unwrap(), state, board.desktop.clone(), false, None);
+    let mut runtime = HostRuntime::new(HostStore::new("").unwrap(), state, board.desktop.clone(), None);
     runtime.service_clipboard = Some(relay);
     let runtime = Arc::new(runtime);
     let hello = Hello {

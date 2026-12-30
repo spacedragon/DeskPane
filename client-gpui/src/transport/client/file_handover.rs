@@ -272,7 +272,7 @@ impl Files {
         });
         store.save_state(&state).unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
-        let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+        let mut runtime = HostRuntime::new(store, state, desktop.clone(), None);
         runtime.file_transfer_root = Some(host);
         let line = Arc::new(Line {
             host: Arc::new(runtime),

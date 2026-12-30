@@ -107,57 +107,6 @@ public enum KeyCode: String, Codable, Equatable, Hashable, Sendable {
     case metaLeft = "meta_left", metaRight = "meta_right"
 }
 
-public struct PairRequest: Codable, Equatable, Sendable {
-    public let clientId: String
-    public let clientName: String
-    public let pairingCode: String
-
-    public init(clientId: String, clientName: String, pairingCode: String) {
-        self.clientId = clientId
-        self.clientName = clientName
-        self.pairingCode = pairingCode
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case clientId = "client_id"
-        case clientName = "client_name"
-        case pairingCode = "pairing_code"
-    }
-}
-
-public struct PairResponse: Codable, Equatable, Sendable {
-    public let approved: Bool
-    public let hostId: String
-    public let hostName: String
-    public let authToken: String?
-    public let reason: String?
-
-    public init(approved: Bool, hostId: String, hostName: String, authToken: String?, reason: String?) {
-        self.approved = approved
-        self.hostId = hostId
-        self.hostName = hostName
-        self.authToken = authToken
-        self.reason = reason
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case approved
-        case hostId = "host_id"
-        case hostName = "host_name"
-        case authToken = "auth_token"
-        case reason
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(approved, forKey: .approved)
-        try c.encode(hostId, forKey: .hostId)
-        try c.encode(hostName, forKey: .hostName)
-        try c.encode(authToken, forKey: .authToken)
-        try c.encode(reason, forKey: .reason)
-    }
-}
-
 public struct Hello: Codable, Equatable, Sendable {
     public let clientId: String
     public let clientName: String
@@ -426,8 +375,6 @@ public struct ClipboardAck: Codable, Equatable, Sendable {
 public enum ErrorCode: String, Codable, Equatable, Sendable {
     case unsupportedVersion = "unsupported_version"
     case unauthorized
-    case pairingExpired = "pairing_expired"
-    case pairingRejected = "pairing_rejected"
     case sessionBusy = "session_busy"
     case invalidMessage = "invalid_message"
     case payloadTooLarge = "payload_too_large"
@@ -447,8 +394,6 @@ public struct ErrorMessage: Codable, Equatable, Sendable {
 }
 
 public enum MessageBody: Equatable, Sendable {
-    case pairRequest(PairRequest)
-    case pairResponse(PairResponse)
     case hello(Hello)
     case welcome(Welcome)
     case ping(Ping)
@@ -465,8 +410,6 @@ public enum MessageBody: Equatable, Sendable {
 
     public var typeName: String {
         switch self {
-        case .pairRequest: return "pair_request"
-        case .pairResponse: return "pair_response"
         case .hello: return "hello"
         case .welcome: return "welcome"
         case .ping: return "ping"
@@ -506,10 +449,6 @@ public struct WireMessage: Codable, Equatable, Sendable {
         self.version = try c.decode(UInt16.self, forKey: .version)
         let type = try c.decode(String.self, forKey: .type)
         switch type {
-        case "pair_request":
-            self.body = .pairRequest(try c.decode(PairRequest.self, forKey: .payload))
-        case "pair_response":
-            self.body = .pairResponse(try c.decode(PairResponse.self, forKey: .payload))
         case "hello":
             self.body = .hello(try c.decode(Hello.self, forKey: .payload))
         case "welcome":
@@ -550,8 +489,6 @@ public struct WireMessage: Codable, Equatable, Sendable {
         try c.encode(version, forKey: .version)
         try c.encode(body.typeName, forKey: .type)
         switch body {
-        case let .pairRequest(p): try c.encode(p, forKey: .payload)
-        case let .pairResponse(p): try c.encode(p, forKey: .payload)
         case let .hello(p): try c.encode(p, forKey: .payload)
         case let .welcome(p): try c.encode(p, forKey: .payload)
         case let .ping(p): try c.encode(p, forKey: .payload)

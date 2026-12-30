@@ -402,7 +402,7 @@ impl Host {
         });
         Ok((id, &c.record.code))
     }
-    /// Replace the unused code with a legacy code. A claimed grant keeps
+    /// Withdraw the unused code when a session-key guest connects. A claimed grant keeps
     /// its own result and cannot restore this code on failure.
     pub fn replace_unused(&mut self) {
         self.current = None;

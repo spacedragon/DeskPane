@@ -8,9 +8,9 @@
 pub use deskpane_media_win::capture::ownership::{
     belongs_to_window_tree, belongs_to_window_tree_with_foreground, evaluate_audio_isolation,
     foreground_belongs_to_tree, hit_test_window_tree, hit_test_window_tree_with_foreground,
-    independent_main_windows, is_directly_owned_by, is_independent_main_window,
-    is_valid_main_window_identity, owned_popups_for, owned_popups_for_with_foreground,
-    HitTestOutcome, WindowNode,
+    independent_main_windows, is_directly_owned_by, is_explicit_menu_or_dropdown,
+    is_independent_main_window, is_structural_main_window, is_valid_main_window_identity,
+    owned_popups_for, owned_popups_for_with_foreground, HitTestOutcome, WindowNode,
 };
 
 #[cfg(test)]
@@ -151,6 +151,83 @@ mod tests {
         assert_eq!(
             hit_test_window_tree(&app_a, 750, 450, &nodes, 9999),
             HitTestOutcome::OutsideWindowTree
+        );
+    }
+
+    #[test]
+    fn transient_title_visibility_or_ambiguous_surfaces_preserve_identity_and_mute_audio() {
+        let win_a = node(0x100, 6000, 1, 0, 0, 800, 600, "App A");
+        // Borderless WS_POPUP main window B that temporarily clears its title while visible.
+        let mut win_b = node(0x200, 6000, 1, 820, 0, 800, 600, "");
+        win_b.is_popup = true;
+        win_b.is_app_window = false;
+
+        let nodes_untitled_b = vec![win_b.clone(), win_a.clone()];
+        assert!(is_structural_main_window(&win_b, 9999));
+        assert!(!belongs_to_window_tree(&win_a, &win_b, &nodes_untitled_b, 9999));
+        assert_eq!(
+            evaluate_audio_isolation(&win_a, &nodes_untitled_b, 9999, false, true),
+            RemoteAppAudioIsolation::Unavailable {
+                reason: "deskpane:app_audio_shared_process".into(),
+            }
+        );
+
+        // If B becomes temporarily hidden or cloaked, A's process audio MUST stay muted.
+        let mut hidden_b = win_b.clone();
+        hidden_b.title = "App B".into();
+        hidden_b.is_visible = false;
+        assert_eq!(
+            evaluate_audio_isolation(&win_a, &[hidden_b.clone(), win_a.clone()], 9999, false, true),
+            RemoteAppAudioIsolation::Unavailable {
+                reason: "deskpane:app_audio_shared_process".into(),
+            }
+        );
+        let mut cloaked_b = hidden_b;
+        cloaked_b.is_visible = true;
+        cloaked_b.is_cloaked = true;
+        assert_eq!(
+            evaluate_audio_isolation(&win_a, &[cloaked_b, win_a.clone()], 9999, false, true),
+            RemoteAppAudioIsolation::Unavailable {
+                reason: "deskpane:app_audio_shared_process".into(),
+            }
+        );
+
+        // If bound A itself becomes hidden, cloaked, or untitled while B remains visible,
+        // A MUST NOT report process audio as Available!
+        let mut visible_b = node(0x200, 6000, 1, 820, 0, 800, 600, "App B");
+        visible_b.is_popup = false;
+        let mut hidden_a = win_a.clone();
+        hidden_a.is_visible = false;
+        assert!(matches!(
+            evaluate_audio_isolation(&hidden_a, &[visible_b.clone(), hidden_a.clone()], 9999, false, true),
+            RemoteAppAudioIsolation::Unavailable { .. }
+        ));
+        let mut cloaked_a = win_a.clone();
+        cloaked_a.is_cloaked = true;
+        assert!(matches!(
+            evaluate_audio_isolation(&cloaked_a, &[visible_b.clone(), cloaked_a.clone()], 9999, false, true),
+            RemoteAppAudioIsolation::Unavailable { .. }
+        ));
+        let mut untitled_a = win_a.clone();
+        untitled_a.title.clear();
+        assert!(matches!(
+            evaluate_audio_isolation(&untitled_a, &[visible_b, untitled_a.clone()], 9999, false, true),
+            RemoteAppAudioIsolation::Unavailable { .. }
+        ));
+
+        // Ambiguous unowned non-menu WS_POPUP surface (even small) is excluded from composition
+        // AND mutes process audio.
+        let mut ambiguous_popup = node(0x300, 6000, 1, 20, 20, 24, 24, "");
+        ambiguous_popup.class_name = "CustomPopup".into();
+        ambiguous_popup.is_popup = true;
+        ambiguous_popup.is_app_window = false;
+        let nodes_amb = vec![ambiguous_popup.clone(), win_a.clone()];
+        assert!(!belongs_to_window_tree(&win_a, &ambiguous_popup, &nodes_amb, 9999));
+        assert_eq!(
+            evaluate_audio_isolation(&win_a, &nodes_amb, 9999, false, true),
+            RemoteAppAudioIsolation::Unavailable {
+                reason: "deskpane:app_audio_shared_process".into(),
+            }
         );
     }
 }
