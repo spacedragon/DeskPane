@@ -3,13 +3,14 @@
 //! redacted audit logging on every tool call.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::activity::{ActivityTracker, CancelReason, CancellationHandle};
 use super::audit::{AuditLogger, AuditOutcome};
-use super::policy::{DenialReason, GrantScope, McpAction, McpPolicyEngine};
+use super::policy::{AuthorizationLease, DenialReason, GrantScope, McpAction, McpPolicyEngine};
 use super::remote_app::{
     MouseButton, RemoteAppError, RemoteAppProvider, WindowKeyEvent, WindowMouseEvent,
 };
@@ -18,11 +19,29 @@ use crate::transport::OutboundGuard;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Connection- and request-level metadata used for scoped cancellation.
-#[derive(Debug, Clone, Default)]
+/// Connection- and request-level metadata used for scoped cancellation and
+/// per-request exactly-once audit completion tracking.
+#[derive(Clone, Default)]
 pub struct RequestContext {
     pub connection_id: Option<u64>,
     pub request_id: Option<Value>,
+    pub pre_cancel: Option<CancellationHandle>,
+    audited: Arc<AtomicBool>,
+}
+
+impl RequestContext {
+    pub fn new(
+        connection_id: Option<u64>,
+        request_id: Option<Value>,
+        pre_cancel: Option<CancellationHandle>,
+    ) -> Self {
+        Self {
+            connection_id,
+            request_id,
+            pre_cancel,
+            audited: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -101,6 +120,17 @@ impl McpDispatcher {
             sessions,
             remote_apps,
         }
+    }
+
+    pub fn record_parse_error(&self, agent_id: Option<&str>) {
+        self.audit.record_agent_action(
+            agent_id,
+            None,
+            None,
+            "parse_error",
+            AuditOutcome::Error,
+            "parse_error",
+        );
     }
 
     pub fn tool_definitions(&self) -> Vec<Value> {
@@ -295,7 +325,7 @@ impl McpDispatcher {
         agent_id: Option<&str>,
         request: JsonRpcRequest,
     ) -> Option<JsonRpcResponse> {
-        self.handle_request_with_context(agent_id, None, request)
+        self.handle_request_with_context(agent_id, None, None, request)
             .await
     }
 
@@ -303,6 +333,7 @@ impl McpDispatcher {
         &self,
         agent_id: Option<&str>,
         connection_id: Option<u64>,
+        pre_cancel: Option<CancellationHandle>,
         request: JsonRpcRequest,
     ) -> Option<JsonRpcResponse> {
         if request.method == "notifications/cancelled" {
@@ -441,10 +472,7 @@ impl McpDispatcher {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let ctx = RequestContext {
-                    connection_id,
-                    request_id: Some(id.clone()),
-                };
+                let ctx = RequestContext::new(connection_id, Some(id.clone()), pre_cancel);
                 let result = self.call_tool_with_context(agent_id, tool_name, args, ctx).await;
                 Some(JsonRpcResponse::ok(id, result))
             }
@@ -506,7 +534,21 @@ impl McpDispatcher {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let audit_before = self.audit.recent(1).first().map_or(0, |r| r.event_id);
+
+        // If the request was already cancelled in receive order before dispatch
+        // began, abort immediately without running the tool.
+        if let Some(reason) = ctx.pre_cancel.as_ref().and_then(CancellationHandle::reason) {
+            self.record_tool_audit(
+                &ctx,
+                Some(agent_id),
+                host_hint.as_deref(),
+                session_hint.as_deref(),
+                static_tool_name(tool_name),
+                AuditOutcome::Cancelled,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
 
         let response = match tool_name {
             "list_devices" => self.tool_list_devices(agent_id, &ctx).await,
@@ -522,7 +564,8 @@ impl McpDispatcher {
             "mouse_click" => self.tool_mouse_click(agent_id, args, &ctx).await,
             "key_press" => self.tool_key_press(agent_id, args, &ctx).await,
             _ => {
-                self.audit.record_agent_action(
+                self.record_tool_audit(
+                    &ctx,
                     Some(agent_id),
                     None,
                     None,
@@ -534,10 +577,9 @@ impl McpDispatcher {
             }
         };
 
-        // Guarantee every tool call—including argument validation failures—is
-        // centrally audited with redacted identifiers and fixed reason codes.
-        let audit_after = self.audit.recent(1).first().map_or(0, |r| r.event_id);
-        if audit_after == audit_before {
+        // Per-request exactly-once completion tracking: concurrent calls can
+        // never mask a missing audit outcome (for example `invalid_arguments`).
+        if !ctx.audited.load(Ordering::SeqCst) {
             let outcome = if response
                 .get("isError")
                 .and_then(Value::as_bool)
@@ -554,10 +596,12 @@ impl McpDispatcher {
             {
                 Some("invalid_arguments") => "invalid_arguments",
                 Some("unknown_tool") => "unknown_tool",
+                Some("host_not_paired") => "host_not_paired",
                 _ if outcome == AuditOutcome::Allowed => "ok",
                 _ => "tool_error",
             };
-            self.audit.record_agent_action(
+            self.record_tool_audit(
+                &ctx,
                 Some(agent_id),
                 host_hint.as_deref(),
                 session_hint.as_deref(),
@@ -570,22 +614,37 @@ impl McpDispatcher {
         response
     }
 
-    fn make_outbound_guard(
+    #[allow(clippy::too_many_arguments)]
+    fn record_tool_audit(
         &self,
-        agent_id: &str,
-        host_id: &str,
-        action: McpAction,
-        scope: &GrantScope,
+        ctx: &RequestContext,
+        agent_id: Option<&str>,
+        host_id: Option<&str>,
+        session_id: Option<&str>,
+        action: &'static str,
+        outcome: AuditOutcome,
+        reason_code: &'static str,
+    ) {
+        if !ctx.audited.swap(true, Ordering::SeqCst) {
+            self.audit.record_agent_action(
+                agent_id,
+                host_id,
+                session_id,
+                action,
+                outcome,
+                reason_code,
+            );
+        }
+    }
+
+    /// Binds an outbound guard permanently to the original grant instance and
+    /// service epoch: once revoked, stopped, disabled, or shut down, it stays
+    /// `false` forever even if a new grant is added or MCP is re-enabled.
+    fn make_outbound_guard(
+        lease: AuthorizationLease,
         cancel: CancellationHandle,
     ) -> OutboundGuard {
-        let policy = Arc::clone(&self.policy);
-        let agent_id = agent_id.to_string();
-        let host_id = host_id.to_string();
-        let scope = scope.clone();
-        Arc::new(move || {
-            !cancel.is_cancelled()
-                && policy.authorize(&agent_id, &host_id, action, &scope).is_ok()
-        })
+        Arc::new(move || lease.is_still_valid() && !cancel.is_cancelled())
     }
 
     async fn tool_list_devices(&self, agent_id: &str, ctx: &RequestContext) -> Value {
@@ -595,7 +654,7 @@ impl McpDispatcher {
         {
             Ok(hosts) => hosts,
             Err(reason) => {
-                self.audit.record_agent_action(
+                self.record_tool_audit(ctx, 
                     Some(agent_id),
                     None,
                     None,
@@ -610,6 +669,7 @@ impl McpDispatcher {
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             None,
             None,
@@ -617,11 +677,11 @@ impl McpDispatcher {
             McpAction::QueryDevices,
         );
         if let Some(reason) = guard.cancel_reason() {
-            return self.audit_cancel(agent_id, None, None, McpAction::QueryDevices, reason);
+            return self.audit_cancel(ctx, agent_id, None, None, McpAction::QueryDevices, reason);
         }
 
         let devices = self.sessions.list_public_devices(&allowed_hosts);
-        self.audit.record_agent_action(
+        self.record_tool_audit(ctx, 
             Some(agent_id),
             None,
             None,
@@ -647,7 +707,7 @@ impl McpDispatcher {
                 McpAction::QuerySessions,
                 &GrantScope::Host,
             ) {
-                self.audit.record_agent_action(
+                self.record_tool_audit(ctx, 
                     Some(agent_id),
                     Some(host_id),
                     None,
@@ -665,7 +725,7 @@ impl McpDispatcher {
             {
                 Ok(hosts) => hosts,
                 Err(reason) => {
-                    self.audit.record_agent_action(
+                    self.record_tool_audit(ctx, 
                         Some(agent_id),
                         None,
                         None,
@@ -681,6 +741,7 @@ impl McpDispatcher {
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             filter_host.clone(),
             None,
@@ -688,7 +749,7 @@ impl McpDispatcher {
             McpAction::QuerySessions,
         );
         if let Some(reason) = guard.cancel_reason() {
-            return self.audit_cancel(
+            return self.audit_cancel(ctx, 
                 agent_id,
                 filter_host.as_deref(),
                 None,
@@ -719,7 +780,7 @@ impl McpDispatcher {
                 }
             }
         }
-        self.audit.record_agent_action(
+        self.record_tool_audit(ctx, 
             Some(agent_id),
             filter_host.as_deref(),
             None,
@@ -741,7 +802,7 @@ impl McpDispatcher {
             self.policy
                 .authorize(agent_id, &host_id, McpAction::TerminalOpen, &GrantScope::Host)
         {
-            self.audit.record_agent_action(
+            self.record_tool_audit(ctx, 
                 Some(agent_id),
                 Some(&host_id),
                 None,
@@ -753,7 +814,7 @@ impl McpDispatcher {
         }
 
         if !self.sessions.is_host_paired(&host_id) {
-            self.audit.record_agent_action(
+            self.record_tool_audit(ctx, 
                 Some(agent_id),
                 Some(&host_id),
                 None,
@@ -770,6 +831,7 @@ impl McpDispatcher {
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             Some(host_id.clone()),
             None,
@@ -817,13 +879,18 @@ impl McpDispatcher {
                     McpAction::TerminalOpen,
                     &GrantScope::Host,
                 ) {
-                    let _ = self.sessions.close_terminal(
-                        &host_id,
-                        &session.session_id,
-                        Arc::new(|| true),
-                        &guard.cancellation(),
-                    );
-                    self.audit.record_agent_action(
+                    let mut force_cancel = guard.cancellation();
+                    let _ = self
+                        .sessions
+                        .close_terminal(
+                            &host_id,
+                            &session.session_id,
+                            Arc::new(|| true),
+                            &mut force_cancel,
+                        )
+                        .await;
+                    self.record_tool_audit(
+                        ctx,
                         Some(agent_id),
                         Some(&host_id),
                         Some(&session.session_id),
@@ -833,7 +900,7 @@ impl McpDispatcher {
                     );
                     return tool_error(reason.reason_code(), reason.message());
                 }
-                self.audit.record_agent_action(
+                self.record_tool_audit(ctx, 
                     Some(agent_id),
                     Some(&host_id),
                     Some(&session.session_id),
@@ -843,7 +910,7 @@ impl McpDispatcher {
                 );
                 tool_ok(json!({ "session": session }))
             }
-            Err(err) => self.audit_terminal_error(
+            Err(err) => self.audit_terminal_error(ctx, 
                 agent_id,
                 &host_id,
                 None,
@@ -870,7 +937,7 @@ impl McpDispatcher {
             self.policy
                 .authorize(agent_id, &host_id, McpAction::TerminalRead, &scope)
         {
-            self.audit.record_agent_action(
+            self.record_tool_audit(ctx, 
                 Some(agent_id),
                 Some(&host_id),
                 Some(&session_id),
@@ -884,6 +951,7 @@ impl McpDispatcher {
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
@@ -902,7 +970,7 @@ impl McpDispatcher {
                     self.policy
                         .authorize(agent_id, &host_id, McpAction::TerminalRead, &scope)
                 {
-                    self.audit.record_agent_action(
+                    self.record_tool_audit(ctx, 
                         Some(agent_id),
                         Some(&host_id),
                         Some(&session_id),
@@ -912,7 +980,7 @@ impl McpDispatcher {
                     );
                     return tool_error(reason.reason_code(), reason.message());
                 }
-                self.audit.record_agent_action(
+                self.record_tool_audit(ctx, 
                     Some(agent_id),
                     Some(&host_id),
                     Some(&session_id),
@@ -922,7 +990,7 @@ impl McpDispatcher {
                 );
                 tool_ok(json!(snapshot))
             }
-            Err(err) => self.audit_terminal_error(
+            Err(err) => self.audit_terminal_error(ctx, 
                 agent_id,
                 &host_id,
                 Some(&session_id),
@@ -960,66 +1028,72 @@ impl McpDispatcher {
         let scope = GrantScope::Session {
             session_id: session_id.clone(),
         };
-        if let Err(reason) =
-            self.policy
-                .authorize(agent_id, &host_id, McpAction::TerminalWrite, &scope)
+        let lease = match self
+            .policy
+            .authorize(agent_id, &host_id, McpAction::TerminalWrite, &scope)
         {
-            self.audit.record_agent_action(
-                Some(agent_id),
-                Some(&host_id),
-                Some(&session_id),
-                McpAction::TerminalWrite.as_str(),
-                AuditOutcome::Denied,
-                reason.reason_code(),
-            );
-            return tool_error(reason.reason_code(), reason.message());
-        }
+            Ok(lease) => lease,
+            Err(reason) => {
+                self.record_tool_audit(
+                    ctx,
+                    Some(agent_id),
+                    Some(&host_id),
+                    Some(&session_id),
+                    McpAction::TerminalWrite.as_str(),
+                    AuditOutcome::Denied,
+                    reason.reason_code(),
+                );
+                return tool_error(reason.reason_code(), reason.message());
+            }
+        };
 
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
             None,
             McpAction::TerminalWrite,
         );
-        let cancel = guard.cancellation();
-        let allow = self.make_outbound_guard(
-            agent_id,
-            &host_id,
-            McpAction::TerminalWrite,
-            &scope,
-            cancel.clone(),
-        );
+        let mut cancel = guard.cancellation();
+        let allow = Self::make_outbound_guard(lease.clone(), cancel.clone());
 
-        // Re-check authorization immediately before transmitting to the Host.
-        if let Err(reason) =
-            self.policy
-                .authorize(agent_id, &host_id, McpAction::TerminalWrite, &scope)
-        {
-            self.audit.record_agent_action(
+        if !lease.is_still_valid() {
+            self.record_tool_audit(
+                ctx,
                 Some(agent_id),
                 Some(&host_id),
                 Some(&session_id),
                 McpAction::TerminalWrite.as_str(),
                 AuditOutcome::Cancelled,
-                reason.reason_code(),
+                DenialReason::Revoked.reason_code(),
             );
-            return tool_error(reason.reason_code(), reason.message());
+            return tool_error(
+                DenialReason::Revoked.reason_code(),
+                DenialReason::Revoked.message(),
+            );
         }
 
+        // Apply and await resize confirmation BEFORE writing any text so
+        // resize-before-text ordering is preserved and mirrors only update
+        // after UI/driver acceptance.
         if let Some((cols, rows)) = resize
-            && let Err(err) = self.sessions.resize_terminal(
-                &host_id,
-                &session_id,
-                cols,
-                rows,
-                allow.clone(),
-                &cancel,
-            )
+            && let Err(err) = self
+                .sessions
+                .resize_terminal(
+                    &host_id,
+                    &session_id,
+                    cols,
+                    rows,
+                    allow.clone(),
+                    &mut cancel,
+                )
+                .await
         {
             return self.audit_terminal_error(
+                ctx,
                 agent_id,
                 &host_id,
                 Some(&session_id),
@@ -1046,6 +1120,7 @@ impl McpDispatcher {
                 Ok(n) => n,
                 Err(err) => {
                     return self.audit_terminal_error(
+                        ctx,
                         agent_id,
                         &host_id,
                         Some(&session_id),
@@ -1056,7 +1131,8 @@ impl McpDispatcher {
             }
         };
 
-        self.audit.record_agent_action(
+        self.record_tool_audit(
+            ctx,
             Some(agent_id),
             Some(&host_id),
             Some(&session_id),
@@ -1081,42 +1157,44 @@ impl McpDispatcher {
         let scope = GrantScope::Session {
             session_id: session_id.clone(),
         };
-        if let Err(reason) =
-            self.policy
-                .authorize(agent_id, &host_id, McpAction::TerminalClose, &scope)
+        let lease = match self
+            .policy
+            .authorize(agent_id, &host_id, McpAction::TerminalClose, &scope)
         {
-            self.audit.record_agent_action(
-                Some(agent_id),
-                Some(&host_id),
-                Some(&session_id),
-                McpAction::TerminalClose.as_str(),
-                AuditOutcome::Denied,
-                reason.reason_code(),
-            );
-            return tool_error(reason.reason_code(), reason.message());
-        }
+            Ok(lease) => lease,
+            Err(reason) => {
+                self.record_tool_audit(
+                    ctx,
+                    Some(agent_id),
+                    Some(&host_id),
+                    Some(&session_id),
+                    McpAction::TerminalClose.as_str(),
+                    AuditOutcome::Denied,
+                    reason.reason_code(),
+                );
+                return tool_error(reason.reason_code(), reason.message());
+            }
+        };
 
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
             None,
             McpAction::TerminalClose,
         );
-        let cancel = guard.cancellation();
-        let allow = self.make_outbound_guard(
-            agent_id,
-            &host_id,
-            McpAction::TerminalClose,
-            &scope,
-            cancel.clone(),
-        );
+        let mut cancel = guard.cancellation();
+        let allow = Self::make_outbound_guard(lease, cancel.clone());
 
+        // Wait for the UI/driver to confirm actual tab and shell closure
+        // BEFORE revoking session grants or returning `closed: true`.
         match self
             .sessions
-            .close_terminal(&host_id, &session_id, allow, &cancel)
+            .close_terminal(&host_id, &session_id, allow, &mut cancel)
+            .await
         {
             Ok(()) => {
                 self.activity.cancel_matching(CancelReason::SessionClosed, |op| {
@@ -1125,7 +1203,8 @@ impl McpDispatcher {
                         && op.action != McpAction::TerminalClose
                 });
                 let _ = self.policy.revoke_session(&host_id, &session_id);
-                self.audit.record_agent_action(
+                self.record_tool_audit(
+                    ctx,
                     Some(agent_id),
                     Some(&host_id),
                     Some(&session_id),
@@ -1136,6 +1215,7 @@ impl McpDispatcher {
                 tool_ok(json!({ "closed": true, "sessionId": session_id }))
             }
             Err(err) => self.audit_terminal_error(
+                ctx,
                 agent_id,
                 &host_id,
                 Some(&session_id),
@@ -1158,7 +1238,7 @@ impl McpDispatcher {
             self.policy
                 .authorize(agent_id, &host_id, McpAction::AppList, &GrantScope::Host)
         {
-            self.audit.record_agent_action(
+            self.record_tool_audit(ctx, 
                 Some(agent_id),
                 Some(&host_id),
                 None,
@@ -1169,7 +1249,7 @@ impl McpDispatcher {
             return tool_error(reason.reason_code(), reason.message());
         }
         if !self.sessions.is_host_paired(&host_id) {
-            self.audit.record_agent_action(
+            self.record_tool_audit(ctx, 
                 Some(agent_id),
                 Some(&host_id),
                 None,
@@ -1186,6 +1266,7 @@ impl McpDispatcher {
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             Some(host_id.clone()),
             None,
@@ -1196,11 +1277,11 @@ impl McpDispatcher {
         tokio::select! {
             biased;
             reason = cancel.cancelled() => {
-                self.audit_cancel(agent_id, Some(&host_id), None, McpAction::AppList, reason)
+                self.audit_cancel(ctx, agent_id, Some(&host_id), None, McpAction::AppList, reason)
             }
             res = self.remote_apps.list_remote_apps(&host_id) => match res {
                 Ok(catalog) => {
-                    self.audit.record_agent_action(
+                    self.record_tool_audit(ctx, 
                         Some(agent_id),
                         Some(&host_id),
                         None,
@@ -1210,7 +1291,7 @@ impl McpDispatcher {
                     );
                     tool_ok(json!(catalog))
                 }
-                Err(err) => self.audit_remote_app_error(agent_id, &host_id, None, McpAction::AppList, err),
+                Err(err) => self.audit_remote_app_error(ctx, agent_id, &host_id, None, McpAction::AppList, err),
             }
         }
     }
@@ -1229,7 +1310,7 @@ impl McpDispatcher {
             self.policy
                 .authorize(agent_id, &host_id, McpAction::AppLaunch, &scope)
         {
-            self.audit.record_agent_action(
+            self.record_tool_audit(ctx, 
                 Some(agent_id),
                 Some(&host_id),
                 None,
@@ -1249,6 +1330,7 @@ impl McpDispatcher {
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             Some(host_id.clone()),
             None,
@@ -1259,11 +1341,11 @@ impl McpDispatcher {
         tokio::select! {
             biased;
             reason = cancel.cancelled() => {
-                self.audit_cancel(agent_id, Some(&host_id), None, McpAction::AppLaunch, reason)
+                self.audit_cancel(ctx, agent_id, Some(&host_id), None, McpAction::AppLaunch, reason)
             }
             res = self.remote_apps.launch_remote_app(&host_id, &app_id) => match res {
                 Ok(session) => {
-                    self.audit.record_agent_action(
+                    self.record_tool_audit(ctx, 
                         Some(agent_id),
                         Some(&host_id),
                         Some(&session.session_id),
@@ -1273,7 +1355,7 @@ impl McpDispatcher {
                     );
                     tool_ok(json!({ "session": session }))
                 }
-                Err(err) => self.audit_remote_app_error(agent_id, &host_id, None, McpAction::AppLaunch, err),
+                Err(err) => self.audit_remote_app_error(ctx, agent_id, &host_id, None, McpAction::AppLaunch, err),
             }
         }
     }
@@ -1292,7 +1374,7 @@ impl McpDispatcher {
             self.policy
                 .authorize(agent_id, &host_id, McpAction::AppAttachWindow, &scope)
         {
-            self.audit.record_agent_action(
+            self.record_tool_audit(ctx, 
                 Some(agent_id),
                 Some(&host_id),
                 None,
@@ -1312,6 +1394,7 @@ impl McpDispatcher {
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             Some(host_id.clone()),
             None,
@@ -1322,11 +1405,11 @@ impl McpDispatcher {
         tokio::select! {
             biased;
             reason = cancel.cancelled() => {
-                self.audit_cancel(agent_id, Some(&host_id), None, McpAction::AppAttachWindow, reason)
+                self.audit_cancel(ctx, agent_id, Some(&host_id), None, McpAction::AppAttachWindow, reason)
             }
             res = self.remote_apps.attach_remote_window(&host_id, &window_id) => match res {
                 Ok(session) => {
-                    self.audit.record_agent_action(
+                    self.record_tool_audit(ctx, 
                         Some(agent_id),
                         Some(&host_id),
                         Some(&session.session_id),
@@ -1336,7 +1419,7 @@ impl McpDispatcher {
                     );
                     tool_ok(json!({ "session": session }))
                 }
-                Err(err) => self.audit_remote_app_error(agent_id, &host_id, None, McpAction::AppAttachWindow, err),
+                Err(err) => self.audit_remote_app_error(ctx, agent_id, &host_id, None, McpAction::AppAttachWindow, err),
             }
         }
     }
@@ -1360,7 +1443,7 @@ impl McpDispatcher {
             self.policy
                 .authorize(agent_id, &host_id, McpAction::WindowCapture, &scope)
         {
-            self.audit.record_agent_action(
+            self.record_tool_audit(ctx, 
                 Some(agent_id),
                 Some(&host_id),
                 Some(&session_id),
@@ -1374,6 +1457,7 @@ impl McpDispatcher {
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
@@ -1384,13 +1468,13 @@ impl McpDispatcher {
         tokio::select! {
             biased;
             reason = cancel.cancelled() => {
-                self.audit_cancel(agent_id, Some(&host_id), Some(&session_id), McpAction::WindowCapture, reason)
+                self.audit_cancel(ctx, agent_id, Some(&host_id), Some(&session_id), McpAction::WindowCapture, reason)
             }
             res = self.remote_apps.capture_window_frame(&session_id, &window_id) => match res {
                 Ok(frame) => {
                     // Re-check before returning screenshot bytes.
                     if let Err(reason) = self.policy.authorize(agent_id, &host_id, McpAction::WindowCapture, &scope) {
-                        self.audit.record_agent_action(
+                        self.record_tool_audit(ctx, 
                             Some(agent_id),
                             Some(&host_id),
                             Some(&session_id),
@@ -1400,7 +1484,7 @@ impl McpDispatcher {
                         );
                         return tool_error(reason.reason_code(), reason.message());
                     }
-                    self.audit.record_agent_action(
+                    self.record_tool_audit(ctx, 
                         Some(agent_id),
                         Some(&host_id),
                         Some(&session_id),
@@ -1410,7 +1494,7 @@ impl McpDispatcher {
                     );
                     tool_ok(json!(frame))
                 }
-                Err(err) => self.audit_remote_app_error(agent_id, &host_id, Some(&session_id), McpAction::WindowCapture, err),
+                Err(err) => self.audit_remote_app_error(ctx, agent_id, &host_id, Some(&session_id), McpAction::WindowCapture, err),
             }
         }
     }
@@ -1453,7 +1537,7 @@ impl McpDispatcher {
             self.policy
                 .authorize(agent_id, &host_id, McpAction::WindowInput, &scope)
         {
-            self.audit.record_agent_action(
+            self.record_tool_audit(ctx, 
                 Some(agent_id),
                 Some(&host_id),
                 Some(&session_id),
@@ -1467,6 +1551,7 @@ impl McpDispatcher {
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
@@ -1484,7 +1569,7 @@ impl McpDispatcher {
             biased;
             reason = cancel.cancelled() => {
                 self.remote_apps.release_window_input(&session_id, reason.reason_code()).await;
-                self.audit.record_agent_action(
+                self.record_tool_audit(ctx, 
                     Some(agent_id),
                     Some(&host_id),
                     Some(&session_id),
@@ -1496,7 +1581,7 @@ impl McpDispatcher {
             }
             res = self.remote_apps.send_window_mouse(&session_id, &window_id, target_generation, event) => match res {
                 Ok(()) => {
-                    self.audit.record_agent_action(
+                    self.record_tool_audit(ctx, 
                         Some(agent_id),
                         Some(&host_id),
                         Some(&session_id),
@@ -1512,7 +1597,7 @@ impl McpDispatcher {
                     } else {
                         AuditOutcome::Error
                     };
-                    self.audit.record_agent_action(
+                    self.record_tool_audit(ctx, 
                         Some(agent_id),
                         Some(&host_id),
                         Some(&session_id),
@@ -1553,7 +1638,7 @@ impl McpDispatcher {
             self.policy
                 .authorize(agent_id, &host_id, McpAction::WindowInput, &scope)
         {
-            self.audit.record_agent_action(
+            self.record_tool_audit(ctx, 
                 Some(agent_id),
                 Some(&host_id),
                 Some(&session_id),
@@ -1567,6 +1652,7 @@ impl McpDispatcher {
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
+            ctx.pre_cancel.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
@@ -1583,7 +1669,7 @@ impl McpDispatcher {
             biased;
             reason = cancel.cancelled() => {
                 self.remote_apps.release_window_input(&session_id, reason.reason_code()).await;
-                self.audit.record_agent_action(
+                self.record_tool_audit(ctx, 
                     Some(agent_id),
                     Some(&host_id),
                     Some(&session_id),
@@ -1595,7 +1681,7 @@ impl McpDispatcher {
             }
             res = self.remote_apps.send_window_key(&session_id, &window_id, target_generation, event) => match res {
                 Ok(()) => {
-                    self.audit.record_agent_action(
+                    self.record_tool_audit(ctx, 
                         Some(agent_id),
                         Some(&host_id),
                         Some(&session_id),
@@ -1611,7 +1697,7 @@ impl McpDispatcher {
                     } else {
                         AuditOutcome::Error
                     };
-                    self.audit.record_agent_action(
+                    self.record_tool_audit(ctx, 
                         Some(agent_id),
                         Some(&host_id),
                         Some(&session_id),
@@ -1627,13 +1713,15 @@ impl McpDispatcher {
 
     fn audit_cancel(
         &self,
+        ctx: &RequestContext,
         agent_id: &str,
         host_id: Option<&str>,
         session_id: Option<&str>,
         action: McpAction,
         reason: CancelReason,
     ) -> Value {
-        self.audit.record_agent_action(
+        self.record_tool_audit(
+            ctx,
             Some(agent_id),
             host_id,
             session_id,
@@ -1646,6 +1734,7 @@ impl McpDispatcher {
 
     fn audit_terminal_error(
         &self,
+        ctx: &RequestContext,
         agent_id: &str,
         host_id: &str,
         session_id: Option<&str>,
@@ -1657,7 +1746,8 @@ impl McpDispatcher {
             TerminalOpError::HostNotPaired => AuditOutcome::Denied,
             _ => AuditOutcome::Error,
         };
-        self.audit.record_agent_action(
+        self.record_tool_audit(
+            ctx,
             Some(agent_id),
             Some(host_id),
             session_id,
@@ -1670,6 +1760,7 @@ impl McpDispatcher {
 
     fn audit_remote_app_error(
         &self,
+        ctx: &RequestContext,
         agent_id: &str,
         host_id: &str,
         session_id: Option<&str>,
@@ -1681,7 +1772,8 @@ impl McpDispatcher {
         } else {
             AuditOutcome::Error
         };
-        self.audit.record_agent_action(
+        self.record_tool_audit(
+            ctx,
             Some(agent_id),
             Some(host_id),
             session_id,

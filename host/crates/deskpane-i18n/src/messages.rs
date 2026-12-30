@@ -4929,3 +4929,7 @@ message!(mcp_action_failed,
     "Could not update local MCP settings.",
     "未能更新本地 MCP 设置。",
     "無法更新本機 MCP 設定。");
+message!(mcp_unsupported_platform,
+    "Local MCP socket listener is currently available on macOS and Linux.",
+    "本地 MCP 套接字监听目前仅在 macOS 和 Linux 上可用。",
+    "本機 MCP Socket 監聽目前僅在 macOS 與 Linux 上可用。");

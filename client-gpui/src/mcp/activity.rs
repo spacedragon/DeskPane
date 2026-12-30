@@ -156,9 +156,37 @@ impl Drop for ConnectionGuard {
     }
 }
 
+struct LiveRequest {
+    connection_id: u64,
+    request_id: Value,
+    cancel_tx: watch::Sender<Option<CancelReason>>,
+}
+
+/// Pre-registered request slot created in receive order on the IPC reader loop
+/// BEFORE spawning the request handler, so an immediately following
+/// `notifications/cancelled` can never race ahead of registration.
+pub struct RequestRegistration {
+    slot_id: u64,
+    tracker: Arc<ActivityTracker>,
+    cancel: CancellationHandle,
+}
+
+impl RequestRegistration {
+    pub fn cancellation(&self) -> CancellationHandle {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for RequestRegistration {
+    fn drop(&mut self) {
+        self.tracker.finish_request(self.slot_id);
+    }
+}
+
 pub struct ActivityTracker {
     next_id: AtomicU64,
     connections: Mutex<HashMap<u64, LiveConnection>>,
+    requests: Mutex<HashMap<u64, LiveRequest>>,
     operations: Mutex<HashMap<u64, LiveOperation>>,
 }
 
@@ -173,15 +201,31 @@ impl ActivityTracker {
         Self {
             next_id: AtomicU64::new(1),
             connections: Mutex::new(HashMap::new()),
+            requests: Mutex::new(HashMap::new()),
             operations: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Allocates a unique local IPC connection ID at accept time before any
+    /// request is dispatched so pre-registered request slots always have a
+    /// stable connection ID.
+    pub fn next_connection_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn register_connection(
         self: &Arc<Self>,
         agent_id: impl Into<String>,
     ) -> ConnectionGuard {
-        let connection_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let connection_id = self.next_connection_id();
+        self.register_connection_with_id(connection_id, agent_id)
+    }
+
+    pub fn register_connection_with_id(
+        self: &Arc<Self>,
+        connection_id: u64,
+        agent_id: impl Into<String>,
+    ) -> ConnectionGuard {
         let (disconnect_tx, disconnect_rx) = watch::channel(None);
         let info = ConnectedAgentInfo {
             connection_id,
@@ -202,6 +246,34 @@ impl ActivityTracker {
         }
     }
 
+    /// Registers an incoming request synchronously in receive order before
+    /// spawning its handler so immediate `notifications/cancelled` is never lost.
+    pub fn register_request(
+        self: &Arc<Self>,
+        connection_id: u64,
+        request_id: Value,
+    ) -> RequestRegistration {
+        let slot_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        self.requests.lock().insert(
+            slot_id,
+            LiveRequest {
+                connection_id,
+                request_id,
+                cancel_tx,
+            },
+        );
+        RequestRegistration {
+            slot_id,
+            tracker: Arc::clone(self),
+            cancel: CancellationHandle { rx: cancel_rx },
+        }
+    }
+
+    fn finish_request(&self, slot_id: u64) {
+        self.requests.lock().remove(&slot_id);
+    }
+
     pub fn begin_operation(
         self: &Arc<Self>,
         agent_id: impl Into<String>,
@@ -210,14 +282,20 @@ impl ActivityTracker {
         window_id: Option<String>,
         action: McpAction,
     ) -> OperationGuard {
-        self.begin_operation_scoped(None, None, agent_id, host_id, session_id, window_id, action)
+        self.begin_operation_scoped(
+            None, None, None, agent_id, host_id, session_id, window_id, action,
+        )
     }
 
+    /// Begins a tracked operation, optionally inheriting a pre-registered
+    /// request cancellation handle so an already-cancelled request aborts
+    /// immediately.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_operation_scoped(
         self: &Arc<Self>,
         connection_id: Option<u64>,
         request_id: Option<Value>,
+        pre_cancel: Option<CancellationHandle>,
         agent_id: impl Into<String>,
         host_id: Option<String>,
         session_id: Option<String>,
@@ -225,7 +303,17 @@ impl ActivityTracker {
         action: McpAction,
     ) -> OperationGuard {
         let op_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (cancel_tx, cancel_rx) = watch::channel(None);
+        let initial = pre_cancel.as_ref().and_then(CancellationHandle::reason);
+        let (cancel_tx, cancel_rx) = watch::channel(initial);
+        if let Some(mut parent) = pre_cancel
+            && initial.is_none()
+        {
+            let tx = cancel_tx.clone();
+            crate::transport::client::shared_runtime().spawn(async move {
+                let reason = parent.cancelled().await;
+                let _ = tx.send(Some(reason));
+            });
+        }
         let info = ActiveOperationInfo {
             op_id,
             connection_id,
@@ -248,21 +336,44 @@ impl ActivityTracker {
         }
     }
 
-    /// Cancels an in-flight operation matching `(connection_id, request_id)`.
+    /// Cancels both pre-registered request slots and active operations matching
+    /// `(connection_id, request_id)`.
     pub fn cancel_request(
         &self,
         connection_id: Option<u64>,
         request_id: &Value,
         reason: CancelReason,
     ) -> usize {
-        self.cancel_matching(reason, |op| {
-            op.connection_id == connection_id && op.request_id.as_ref() == Some(request_id)
-        })
+        let mut count = 0;
+        if let Some(conn_id) = connection_id {
+            let reqs = self.requests.lock();
+            for req in reqs.values() {
+                if req.connection_id == conn_id && &req.request_id == request_id {
+                    let _ = req.cancel_tx.send(Some(reason));
+                    count += 1;
+                }
+            }
+        }
+        count
+            + self.cancel_matching(reason, |op| {
+                op.connection_id == connection_id && op.request_id.as_ref() == Some(request_id)
+            })
     }
 
-    /// Cancels all in-flight operations associated with one local IPC connection.
+    /// Cancels all pre-registered requests and active operations associated with
+    /// one local IPC connection.
     pub fn cancel_connection(&self, connection_id: u64, reason: CancelReason) -> usize {
-        self.cancel_matching(reason, |op| op.connection_id == Some(connection_id))
+        let mut count = 0;
+        {
+            let reqs = self.requests.lock();
+            for req in reqs.values() {
+                if req.connection_id == connection_id {
+                    let _ = req.cancel_tx.send(Some(reason));
+                    count += 1;
+                }
+            }
+        }
+        count + self.cancel_matching(reason, |op| op.connection_id == Some(connection_id))
     }
 
     fn finish_operation(&self, op_id: u64) {
@@ -306,6 +417,12 @@ impl ActivityTracker {
     /// Immediately cancels every in-flight operation and disconnects every
     /// local agent connection.
     pub fn cancel_all(&self, reason: CancelReason) -> (usize, usize) {
+        {
+            let reqs = self.requests.lock();
+            for req in reqs.values() {
+                let _ = req.cancel_tx.send(Some(reason));
+            }
+        }
         let ops_cancelled = {
             let ops = self.operations.lock();
             for op in ops.values() {

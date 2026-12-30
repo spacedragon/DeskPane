@@ -15,7 +15,7 @@ use deskpane_protocol::{
 };
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::client::shared_runtime;
 use super::{ConnectedTransport, HostTransport, TransportError, TransportTarget};
@@ -97,6 +97,7 @@ pub struct TerminalConnection {
     transport: Arc<dyn HostTransport>,
     event_tx: Sender<TerminalEvent>,
     active: Mutex<Option<ActiveConnection>>,
+    last_done: Mutex<Option<watch::Receiver<bool>>>,
     last_generation: AtomicU64,
 }
 
@@ -117,6 +118,7 @@ impl TerminalConnection {
                 transport,
                 event_tx,
                 active: Mutex::new(None),
+                last_done: Mutex::new(None),
                 last_generation: AtomicU64::new(0),
             },
             event_rx,
@@ -129,8 +131,10 @@ impl TerminalConnection {
         let (outbound, outbound_rx) = mpsc::unbounded_channel();
         let (close, close_rx) = oneshot::channel();
         let (cancel, cancel_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = watch::channel(false);
         let queued_input = Arc::new(AtomicUsize::new(0));
         let ready = Arc::new(AtomicBool::new(false));
+        *self.last_done.lock() = Some(done_rx);
         *self.active.lock() = Some(ActiveConnection {
             generation,
             outbound,
@@ -158,6 +162,7 @@ impl TerminalConnection {
                 _ = cancel_rx => {}
                 () = attempt.run(outbound_rx, close_rx) => {}
             }
+            let _ = done_tx.send(true);
         });
     }
 
@@ -252,6 +257,25 @@ impl TerminalConnection {
             tokio::time::sleep(HANDSHAKE_TIMEOUT + CLOSE_TIMEOUT).await;
             drop(active.cancel);
         });
+    }
+
+    /// Waits until the most recent connection attempt has finished tearing down
+    /// (including the Host closing the stream after `TerminalClose`), bounded by
+    /// the close timeout.
+    pub async fn wait_closed(&self) {
+        let done_rx = self.last_done.lock().clone();
+        if let Some(mut done_rx) = done_rx {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT + Duration::from_millis(500), async {
+                let _ = done_rx.wait_for(|done| *done).await;
+            })
+            .await;
+        }
+    }
+
+    /// Ends the remote shell and waits until the Host closes the stream.
+    pub async fn close_and_wait(&self) {
+        self.close();
+        self.wait_closed().await;
     }
 }
 

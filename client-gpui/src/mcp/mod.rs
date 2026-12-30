@@ -41,6 +41,7 @@ pub struct McpStatusSnapshot {
     pub recent_audit: Vec<AuditRecord>,
     pub socket_path: PathBuf,
     pub listening: bool,
+    pub local_ipc_supported: bool,
     pub remote_app_available: bool,
 }
 
@@ -80,9 +81,11 @@ impl McpService {
             default_socket_path(),
         );
         // Only start listening if the user explicitly enabled MCP in an earlier
-        // session and has not triggered emergency stop.
-        if service.policy.is_enabled() {
-            let _ = service.ensure_server_running();
+        // session and has not triggered emergency stop. If the local listener
+        // cannot bind (e.g. unsupported platform or socket failure), fail
+        // closed so policy matches actual listener state.
+        if service.policy.is_enabled() && service.ensure_server_running().is_err() {
+            let _ = service.policy.set_enabled(false);
         }
         service
     }
@@ -118,6 +121,10 @@ impl McpService {
         &self.socket_path
     }
 
+    pub const fn local_ipc_supported() -> bool {
+        ipc::local_ipc_supported()
+    }
+
     pub fn is_listening(&self) -> bool {
         self.server.lock().is_some()
     }
@@ -142,18 +149,26 @@ impl McpService {
         }
     }
 
-    /// Explicitly turns local MCP on or off. Disabling immediately stops the
-    /// Unix socket listener, cancels all in-flight operations, disconnects
-    /// local agents, releases any P4 remote-app inputs, and closes MCP-owned
-    /// terminal sessions (without closing user terminal tabs), even if saving
-    /// the policy file fails.
+    /// Explicitly turns local MCP on or off.
+    ///
+    /// On enable: binds the local Unix socket FIRST, then persists/activates
+    /// policy; if either fails, rolls back completely so settings and listener
+    /// state never diverge (preserving any earlier emergency-stop latch).
+    /// On disable: commits in-memory disable, invalidates the service epoch,
+    /// stops the socket, cancels in-flight ops, disconnects agents, closes
+    /// MCP-owned terminals (preserving user tabs), and surfaces any save error.
     pub fn set_enabled(&self, enabled: bool) -> Result<(), PolicyError> {
         if enabled {
-            self.policy.set_enabled(true)?;
-            if let Err(err) = self.ensure_server_running() {
-                // Fail-closed: if the local socket cannot bind, keep MCP off.
-                let _ = self.policy.set_enabled(false);
-                return Err(PolicyError::Io(err));
+            if !Self::local_ipc_supported() {
+                return Err(PolicyError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "Local Unix socket MCP transport is supported on macOS and Unix",
+                )));
+            }
+            self.ensure_server_running().map_err(PolicyError::Io)?;
+            if let Err(err) = self.policy.set_enabled(true) {
+                self.stop_server();
+                return Err(err);
             }
             self.audit
                 .record_control_event("mcp_enable", None, None, "ok");
@@ -345,12 +360,15 @@ impl McpService {
         self.activity.cancel_matching(CancelReason::SessionClosed, |op| {
             op.host_id.as_deref() == Some(host_id)
                 && op.session_id.as_deref() == Some(session_id)
+                && op.action != McpAction::TerminalClose
         });
     }
 
-    /// Called on application exit to tear down the socket, MCP-owned shells,
-    /// and ephemeral session-scoped grants.
+    /// Called on application exit to tear down the socket, permanently
+    /// invalidate the current service epoch, close MCP-owned shells, and purge
+    /// ephemeral session-scoped grants.
     pub fn shutdown(&self) {
+        self.policy.invalidate_service_epoch();
         self.stop_server();
         self.activity.cancel_all(CancelReason::McpDisabled);
         self.sessions.close_all_mcp_terminals(None);
@@ -365,6 +383,7 @@ impl McpService {
             recent_audit: self.audit.recent(25),
             socket_path: self.socket_path.clone(),
             listening: self.is_listening(),
+            local_ipc_supported: Self::local_ipc_supported(),
             remote_app_available: self.remote_apps.is_available(),
         }
     }

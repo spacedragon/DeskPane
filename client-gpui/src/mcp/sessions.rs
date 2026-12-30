@@ -5,6 +5,8 @@
 //! user-opened terminal tabs and MCP-opened independent terminal sessions.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -13,8 +15,10 @@ use deskpane_protocol::ErrorCode;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
+
+pub type TerminalSinkFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 use crate::model::state::ControlState;
 use crate::model::store::{ClientStoreData, PairedHostRecord, is_visit};
@@ -31,6 +35,7 @@ const DEFAULT_COLS: u16 = 100;
 const DEFAULT_ROWS: u16 = 30;
 const MAX_OUTPUT_HISTORY_BYTES: usize = 128 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(12);
+const CONTROL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_READ_WAIT: Duration = Duration::from_secs(10);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(4);
 
@@ -379,9 +384,11 @@ const fn status_label(status: TerminalSessionStatus) -> &'static str {
 
 /// Abstract terminal control sink shared by user tabs and MCP-opened sessions.
 ///
-/// Agent-originated actions supply an `OutboundGuard` that is re-checked right
-/// before executing or transmitting on the wire so queued actions are dropped
-/// if permission is revoked or Stop All fires before execution.
+/// Agent-originated actions supply an `OutboundGuard` bound to the original
+/// grant instance and service epoch, re-checked right before execution or wire
+/// transmission. `resize_guarded` and `close_guarded` are async so callers
+/// await UI/driver confirmation before updating mirrors, writing subsequent
+/// text, or finalizing session cleanup.
 pub trait TerminalSink: Send + Sync {
     fn send_input(&self, bytes: &[u8]) -> Result<(), InputRejected>;
     fn send_input_guarded(
@@ -395,18 +402,32 @@ pub trait TerminalSink: Send + Sync {
         self.send_input(bytes)
     }
     fn resize(&self, cols: u16, rows: u16);
-    fn resize_guarded(&self, cols: u16, rows: u16, allow: OutboundGuard) {
-        if allow() {
+    fn resize_guarded<'a>(
+        &'a self,
+        cols: u16,
+        rows: u16,
+        allow: OutboundGuard,
+    ) -> TerminalSinkFuture<'a, Result<(), TerminalOpError>> {
+        Box::pin(async move {
+            if !allow() {
+                return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
+            }
             self.resize(cols, rows);
-        }
+            Ok(())
+        })
     }
     fn close(&self);
-    fn close_guarded(&self, allow: OutboundGuard) -> bool {
-        if !allow() {
-            return false;
-        }
-        self.close();
-        true
+    fn close_guarded<'a>(
+        &'a self,
+        allow: OutboundGuard,
+    ) -> TerminalSinkFuture<'a, Result<(), TerminalOpError>> {
+        Box::pin(async move {
+            if !allow() {
+                return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
+            }
+            self.close();
+            Ok(())
+        })
     }
 }
 
@@ -980,14 +1001,18 @@ impl SessionRegistry {
         Ok(bytes.len())
     }
 
-    pub fn resize_terminal(
+    /// Awaits UI/driver confirmation of a remote resize before returning,
+    /// ensuring `TerminalMirror` dimensions update only after the resize is
+    /// accepted and that any following `write_terminal` preserves
+    /// resize-before-text ordering.
+    pub async fn resize_terminal(
         &self,
         host_id: &str,
         session_id: &str,
         cols: u16,
         rows: u16,
         allow: OutboundGuard,
-        cancel: &CancellationHandle,
+        cancel: &mut CancellationHandle,
     ) -> Result<(), TerminalOpError> {
         if let Some(reason) = cancel.reason() {
             return Err(TerminalOpError::Cancelled(reason));
@@ -1001,24 +1026,42 @@ impl SessionRegistry {
         }
         let cols = cols.clamp(20, 500);
         let rows = rows.clamp(5, 200);
+        let result = tokio::select! {
+            biased;
+            reason = cancel.cancelled() => Err(TerminalOpError::Cancelled(reason)),
+            res = tokio::time::timeout(
+                CONTROL_CONFIRM_TIMEOUT,
+                sink.resize_guarded(cols, rows, allow),
+            ) => res.unwrap_or(Err(TerminalOpError::Timeout)),
+        }?;
+        // Mirror is updated only after the sink/UI confirmed the resize.
         mirror.set_size(cols, rows);
-        sink.resize_guarded(cols, rows, allow);
-        Ok(())
+        Ok(result)
     }
 
-    pub fn close_terminal(
+    /// Awaits UI/driver confirmation that the terminal tab and shell were
+    /// actually closed before returning `Ok(())`.
+    pub async fn close_terminal(
         &self,
         host_id: &str,
         session_id: &str,
         allow: OutboundGuard,
-        cancel: &CancellationHandle,
+        cancel: &mut CancellationHandle,
     ) -> Result<(), TerminalOpError> {
         if let Some(reason) = cancel.reason() {
             return Err(TerminalOpError::Cancelled(reason));
         }
         let (mirror, sink) = self.lookup_terminal(host_id, session_id)?;
-        if !sink.close_guarded(allow) {
+        if !allow() {
             return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
+        }
+        tokio::select! {
+            biased;
+            reason = cancel.cancelled() => return Err(TerminalOpError::Cancelled(reason)),
+            res = tokio::time::timeout(
+                CONTROL_CONFIRM_TIMEOUT,
+                sink.close_guarded(allow),
+            ) => res.unwrap_or(Err(TerminalOpError::Timeout))?,
         }
         if mirror.owner == TerminalOwner::Mcp {
             self.unregister_terminal(session_id);
@@ -1028,7 +1071,12 @@ impl SessionRegistry {
 }
 
 enum McpDriverCmd {
-    Resize(u16, u16, Option<OutboundGuard>),
+    Resize(
+        u16,
+        u16,
+        Option<OutboundGuard>,
+        Option<oneshot::Sender<Result<(), TerminalOpError>>>,
+    ),
 }
 
 struct McpTerminalSink {
@@ -1058,20 +1106,43 @@ impl TerminalSink for McpTerminalSink {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.cmd_tx.send(McpDriverCmd::Resize(cols, rows, None));
+        let _ = self.cmd_tx.send(McpDriverCmd::Resize(cols, rows, None, None));
         self.connection.resize(cols, rows);
     }
 
-    fn resize_guarded(&self, cols: u16, rows: u16, allow: OutboundGuard) {
-        let _ = self
-            .cmd_tx
-            .send(McpDriverCmd::Resize(cols, rows, Some(allow.clone())));
-        self.connection.resize_guarded(cols, rows, allow);
+    fn resize_guarded<'a>(
+        &'a self,
+        cols: u16,
+        rows: u16,
+        allow: OutboundGuard,
+    ) -> TerminalSinkFuture<'a, Result<(), TerminalOpError>> {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            self.cmd_tx
+                .send(McpDriverCmd::Resize(cols, rows, Some(allow), Some(tx)))
+                .map_err(|_| TerminalOpError::SessionNotFound)?;
+            rx.await.unwrap_or(Err(TerminalOpError::SessionNotFound))
+        })
     }
 
     fn close(&self) {
         let _ = self.stop_tx.send(true);
         self.connection.close();
+    }
+
+    fn close_guarded<'a>(
+        &'a self,
+        allow: OutboundGuard,
+    ) -> TerminalSinkFuture<'a, Result<(), TerminalOpError>> {
+        Box::pin(async move {
+            if !allow() {
+                return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
+            }
+            let _ = self.stop_tx.send(true);
+            self.connection.close_and_wait().await;
+            self.mirror.mark_closed();
+            Ok(())
+        })
     }
 }
 
@@ -1119,10 +1190,26 @@ impl McpTerminalDriver {
                 }
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
-                        McpDriverCmd::Resize(cols, rows, allow) => {
-                            if allow.as_ref().is_none_or(|f| f()) {
-                                self.emulator.resize(cols, rows);
-                                self.mirror.set_size(cols, rows);
+                        McpDriverCmd::Resize(cols, rows, allow, reply) => {
+                            let res = match allow {
+                                Some(guard) => {
+                                    if guard() {
+                                        self.emulator.resize(cols, rows);
+                                        self.mirror.set_size(cols, rows);
+                                        self.connection.resize_guarded(cols, rows, guard);
+                                        Ok(())
+                                    } else {
+                                        Err(TerminalOpError::Cancelled(CancelReason::Revoked))
+                                    }
+                                }
+                                None => {
+                                    self.emulator.resize(cols, rows);
+                                    self.mirror.set_size(cols, rows);
+                                    Ok(())
+                                }
+                            };
+                            if let Some(reply) = reply {
+                                let _ = reply.send(res);
                             }
                         }
                     }
@@ -1192,6 +1279,9 @@ impl McpTerminalDriver {
                             self.retention = Duration::from_millis(welcome.retention_ms);
                             self.lost_at = None;
                             self.attempts = 0;
+                            if self.emulator.size() != (welcome.cols, welcome.rows) {
+                                self.emulator.resize(welcome.cols, welcome.rows);
+                            }
                             self.mirror.set_size(welcome.cols, welcome.rows);
                             self.mirror.set_status(
                                 TerminalSessionStatus::Online,
@@ -1203,10 +1293,26 @@ impl McpTerminalDriver {
                         }
                         TerminalClientEvent::Output { seq, bytes, truncated } => {
                             // Apply any queued remote resize before wrapping the next output.
-                            while let Ok(McpDriverCmd::Resize(cols, rows, allow)) = cmd_rx.try_recv() {
-                                if allow.as_ref().is_none_or(|f| f()) {
-                                    self.emulator.resize(cols, rows);
-                                    self.mirror.set_size(cols, rows);
+                            while let Ok(McpDriverCmd::Resize(cols, rows, allow, reply)) = cmd_rx.try_recv() {
+                                let res = match allow {
+                                    Some(guard) => {
+                                        if guard() {
+                                            self.emulator.resize(cols, rows);
+                                            self.mirror.set_size(cols, rows);
+                                            self.connection.resize_guarded(cols, rows, guard);
+                                            Ok(())
+                                        } else {
+                                            Err(TerminalOpError::Cancelled(CancelReason::Revoked))
+                                        }
+                                    }
+                                    None => {
+                                        self.emulator.resize(cols, rows);
+                                        self.mirror.set_size(cols, rows);
+                                        Ok(())
+                                    }
+                                };
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(res);
                                 }
                             }
                             if seq <= self.last_output_seq {

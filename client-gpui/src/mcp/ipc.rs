@@ -15,6 +15,11 @@ use super::activity::ActivityTracker;
 #[cfg(not(unix))]
 use super::protocol::McpDispatcher;
 
+/// Whether this platform supports the local owner-only Unix socket MCP listener.
+pub const fn local_ipc_supported() -> bool {
+    cfg!(unix)
+}
+
 /// Default local Unix domain socket path inside the active DeskPane profile
 /// directory (respects `DESKPANE_PROFILE_DIR` for isolated testing).
 pub fn default_socket_path() -> PathBuf {
@@ -152,6 +157,7 @@ mod unix_ipc {
             }
         });
 
+        let conn_id = activity.next_connection_id();
         let mut bound_agent: Option<String> = None;
         let mut conn_guard = None;
         let mut in_flight: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -202,7 +208,7 @@ mod unix_ipc {
             {
                 let id = handshake.deskpane_mcp_agent.trim().to_string();
                 if !id.is_empty() {
-                    conn_guard = Some(activity.register_connection(id.clone()));
+                    conn_guard = Some(activity.register_connection_with_id(conn_id, id.clone()));
                     bound_agent = Some(id);
                 }
                 continue;
@@ -211,6 +217,7 @@ mod unix_ipc {
             let request = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
                 Ok(req) => req,
                 Err(_) => {
+                    dispatcher.record_parse_error(bound_agent.as_deref());
                     let err = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": serde_json::Value::Null,
@@ -233,22 +240,45 @@ mod unix_ipc {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 if let Some(id) = candidate {
-                    conn_guard = Some(activity.register_connection(id.clone()));
+                    conn_guard = Some(activity.register_connection_with_id(conn_id, id.clone()));
                     bound_agent = Some(id);
                 }
             }
 
+            // Handle `notifications/cancelled` synchronously in receive order so
+            // it immediately cancels the pre-registered request slot before any
+            // subsequent line is read.
+            if request.method == "notifications/cancelled" {
+                let _ = dispatcher
+                    .handle_request_with_context(bound_agent.as_deref(), Some(conn_id), None, request)
+                    .await;
+                continue;
+            }
+
+            // Pre-register the request slot synchronously BEFORE spawning so an
+            // immediately following `notifications/cancelled` can never be lost.
+            let pre_reg = request
+                .id
+                .as_ref()
+                .map(|id| activity.register_request(conn_id, id.clone()));
+            let pre_cancel = pre_reg
+                .as_ref()
+                .map(crate::mcp::activity::RequestRegistration::cancellation);
+
             let dispatcher = Arc::clone(&dispatcher);
             let out_tx = out_tx.clone();
             let agent_id = bound_agent.clone();
-            let connection_id = conn_guard
-                .as_ref()
-                .map(crate::mcp::activity::ConnectionGuard::connection_id);
             // Dispatch each request concurrently so cancellation or Stop All can
             // interrupt long waits immediately and clients can pipeline requests.
             in_flight.push(tokio::spawn(async move {
+                let _pre_reg = pre_reg;
                 if let Some(response) = dispatcher
-                    .handle_request_with_context(agent_id.as_deref(), connection_id, request)
+                    .handle_request_with_context(
+                        agent_id.as_deref(),
+                        Some(conn_id),
+                        pre_cancel,
+                        request,
+                    )
                     .await
                     && let Ok(json) = serde_json::to_string(&response)
                 {
@@ -272,9 +302,7 @@ mod unix_ipc {
                 biased;
                 changed = server_shutdown.changed() => {
                     let _ = changed;
-                    if let Some(guard) = &conn_guard {
-                        activity.cancel_connection(guard.connection_id(), CancelReason::McpDisabled);
-                    }
+                    activity.cancel_connection(conn_id, CancelReason::McpDisabled);
                 }
                 reason = async {
                     if let Some(sig) = &mut disconnect {
@@ -283,18 +311,16 @@ mod unix_ipc {
                         std::future::pending::<CancelReason>().await
                     }
                 } => {
-                    if let Some(guard) = &conn_guard {
-                        activity.cancel_connection(guard.connection_id(), reason);
-                    }
+                    activity.cancel_connection(conn_id, reason);
                 }
                 () = drain => {}
             }
-        } else if let Some(guard) = &conn_guard {
-            let reason = guard
-                .disconnect_signal()
-                .reason()
+        } else {
+            let reason = conn_guard
+                .as_ref()
+                .and_then(|g| g.disconnect_signal().reason())
                 .unwrap_or(CancelReason::ClientCancelled);
-            activity.cancel_connection(guard.connection_id(), reason);
+            activity.cancel_connection(conn_id, reason);
         }
 
         drop(out_tx);

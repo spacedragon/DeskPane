@@ -73,6 +73,17 @@ fn setting_switch(
     on: bool,
     change: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> Div {
+    setting_switch_with_disabled(id, label, hint, on, false, change)
+}
+
+fn setting_switch_with_disabled(
+    id: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    on: bool,
+    disabled: bool,
+    change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -93,6 +104,7 @@ fn setting_switch(
             Switch::new(id)
                 .accessibility_label(label)
                 .checked(on)
+                .disabled(disabled)
                 .color(rgb(0x3B82F6))
                 .on_change(change),
         )
@@ -409,7 +421,9 @@ impl MainWindowView {
             .map(|h| (h.host_id.clone(), h.host_name.clone()))
             .collect();
 
-        let status_line = if status.policy.emergency_stopped {
+        let status_line = if !status.local_ipc_supported {
+            setting_hint(tr::mcp_unsupported_platform())
+        } else if status.policy.emergency_stopped {
             setting_hint(tr::mcp_emergency_stopped()).text_color(rgb(tokens::DANGER_FG))
         } else if status.policy.enabled && status.listening {
             setting_hint(tr::mcp_status_listening(status.socket_path.display()))
@@ -443,11 +457,12 @@ impl MainWindowView {
                         },
                     ),
             )
-            .child(setting_switch(
+            .child(setting_switch_with_disabled(
                 "local-mcp-enabled",
                 tr::mcp_enable_label(),
                 tr::mcp_enable_hint(),
-                status.policy.enabled,
+                status.policy.enabled && status.local_ipc_supported,
+                !status.local_ipc_supported,
                 cx.listener(|this, on: &bool, _, cx| {
                     let _ = this
                         .controller

@@ -66,6 +66,9 @@ pub struct AuditLogger {
     file_path: Option<PathBuf>,
     next_id: AtomicU64,
     write_errors: AtomicU64,
+    /// Serializes JSONL appends across concurrent request tasks so lines never
+    /// interleave on disk.
+    file_lock: Mutex<()>,
     recent: Mutex<VecDeque<AuditRecord>>,
 }
 
@@ -75,6 +78,7 @@ impl AuditLogger {
             file_path: Some(file_path),
             next_id: AtomicU64::new(1),
             write_errors: AtomicU64::new(0),
+            file_lock: Mutex::new(()),
             recent: Mutex::new(VecDeque::with_capacity(MAX_IN_MEMORY_RECORDS)),
         }
     }
@@ -88,6 +92,7 @@ impl AuditLogger {
             file_path: None,
             next_id: AtomicU64::new(1),
             write_errors: AtomicU64::new(0),
+            file_lock: Mutex::new(()),
             recent: Mutex::new(VecDeque::with_capacity(MAX_IN_MEMORY_RECORDS)),
         }
     }
@@ -141,11 +146,12 @@ impl AuditLogger {
     }
 
     fn push(&self, record: AuditRecord) -> AuditRecord {
-        if let Some(path) = &self.file_path
-            && let Err(err) = append_jsonl(path, &record)
-        {
-            self.write_errors.fetch_add(1, Ordering::SeqCst);
-            tracing::warn!(kind = ?err.kind(), "failed to append redacted MCP audit record");
+        if let Some(path) = &self.file_path {
+            let _guard = self.file_lock.lock();
+            if let Err(err) = append_jsonl(path, &record) {
+                self.write_errors.fetch_add(1, Ordering::SeqCst);
+                tracing::warn!(kind = ?err.kind(), "failed to append redacted MCP audit record");
+            }
         }
         let mut recent = self.recent.lock();
         if recent.len() >= MAX_IN_MEMORY_RECORDS {
@@ -173,8 +179,10 @@ fn append_jsonl(path: &Path, record: &AuditRecord) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    let line = serde_json::to_string(record)
+    let mut line = serde_json::to_string(record)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    writeln!(file, "{line}")?;
+    line.push('\n');
+    // Write the entire JSON line + trailing newline in a single write call.
+    file.write_all(line.as_bytes())?;
     Ok(())
 }

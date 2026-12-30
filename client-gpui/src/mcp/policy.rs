@@ -6,9 +6,11 @@
 //! completely independent actions that never imply one another and never expand
 //! to full-desktop control.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
@@ -226,11 +228,22 @@ pub struct PolicySnapshot {
     pub grants: Vec<AgentGrant>,
 }
 
-/// Proof of authorization at a specific policy revision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Proof of authorization bound to a specific grant instance AND the current
+/// enabled service epoch. Once that grant is revoked or that service epoch
+/// ends (disable / Stop All / shutdown), `is_still_valid()` permanently returns
+/// `false` even if a new grant is later added or MCP is later re-enabled.
+#[derive(Debug, Clone)]
 pub struct AuthorizationLease {
     pub grant_id: String,
     pub policy_revision: u64,
+    grant_active: Arc<AtomicBool>,
+    service_active: Arc<AtomicBool>,
+}
+
+impl AuthorizationLease {
+    pub fn is_still_valid(&self) -> bool {
+        self.grant_active.load(Ordering::SeqCst) && self.service_active.load(Ordering::SeqCst)
+    }
 }
 
 /// Structured, safe denial reasons (never contain secrets or terminal text).
@@ -347,21 +360,63 @@ impl McpPolicyStore {
     }
 }
 
-/// Thread-safe policy engine with monotonic revision tracking and instant
-/// revocation notifications.
+/// Thread-safe policy engine with monotonic revision tracking, permanent
+/// per-grant and per-service-epoch revocation tokens, and instant notifications.
 pub struct McpPolicyEngine {
     state: RwLock<McpPolicyState>,
+    tokens: RwLock<LeaseTokens>,
     store: Option<McpPolicyStore>,
     revision: AtomicU64,
     revision_tx: watch::Sender<u64>,
 }
 
+struct LeaseTokens {
+    service_active: Arc<AtomicBool>,
+    grants: HashMap<String, Arc<AtomicBool>>,
+}
+
+impl LeaseTokens {
+    fn from_state(state: &McpPolicyState) -> Self {
+        let active = state.enabled && !state.emergency_stopped;
+        let mut grants = HashMap::new();
+        for g in &state.grants {
+            grants.insert(g.grant_id.clone(), Arc::new(AtomicBool::new(true)));
+        }
+        Self {
+            service_active: Arc::new(AtomicBool::new(active)),
+            grants,
+        }
+    }
+
+    fn invalidate_service_epoch(&mut self) {
+        self.service_active.store(false, Ordering::SeqCst);
+        self.service_active = Arc::new(AtomicBool::new(false));
+    }
+
+    fn start_new_service_epoch(&mut self) {
+        self.service_active.store(false, Ordering::SeqCst);
+        self.service_active = Arc::new(AtomicBool::new(true));
+    }
+
+    fn invalidate_removed_grants(&mut self, live_grants: &[AgentGrant]) {
+        self.grants.retain(|id, token| {
+            let keep = live_grants.iter().any(|g| g.grant_id == *id);
+            if !keep {
+                token.store(false, Ordering::SeqCst);
+            }
+            keep
+        });
+    }
+}
+
 impl McpPolicyEngine {
     pub fn open(store: McpPolicyStore) -> Self {
         let state = store.load();
+        let tokens = LeaseTokens::from_state(&state);
         let (revision_tx, _) = watch::channel(1);
         Self {
             state: RwLock::new(state),
+            tokens: RwLock::new(tokens),
             store: Some(store),
             revision: AtomicU64::new(1),
             revision_tx,
@@ -369,9 +424,12 @@ impl McpPolicyEngine {
     }
 
     pub fn in_memory() -> Self {
+        let state = McpPolicyState::default();
+        let tokens = LeaseTokens::from_state(&state);
         let (revision_tx, _) = watch::channel(1);
         Self {
-            state: RwLock::new(McpPolicyState::default()),
+            state: RwLock::new(state),
+            tokens: RwLock::new(tokens),
             store: None,
             revision: AtomicU64::new(1),
             revision_tx,
@@ -427,26 +485,52 @@ impl McpPolicyEngine {
         Ok(rev)
     }
 
-    /// Explicitly enables or disables local MCP. Enabling clears an earlier
-    /// emergency-stop latch only when the user intentionally re-enables.
+    /// Explicitly enables or disables local MCP.
+    ///
+    /// On enable, if persistence fails, the previous in-memory state (including
+    /// any `emergency_stopped` latch) is rolled back cleanly so policy never
+    /// reports enabled when activation failed. On disable, the current service
+    /// epoch token is permanently invalidated before persisting.
     pub fn set_enabled(&self, enabled: bool) -> Result<u64, PolicyError> {
         let mut guard = self.state.write();
-        guard.enabled = enabled;
         if enabled {
+            let prev_enabled = guard.enabled;
+            let prev_stopped = guard.emergency_stopped;
+            guard.enabled = true;
             guard.emergency_stopped = false;
-            self.persist_and_bump(&guard)
+            match self.persist_and_bump(&guard) {
+                Ok(rev) => {
+                    self.tokens.write().start_new_service_epoch();
+                    Ok(rev)
+                }
+                Err(err) => {
+                    guard.enabled = prev_enabled;
+                    guard.emergency_stopped = prev_stopped;
+                    Err(err)
+                }
+            }
         } else {
+            guard.enabled = false;
+            self.tokens.write().invalidate_service_epoch();
             self.bump_then_persist(&guard)
         }
     }
 
-    /// One-click emergency stop: latches `emergency_stopped = true`, disables
-    /// MCP immediately, and bumps the revision BEFORE persisting so runtime
-    /// enforcement is guaranteed even if disk persistence fails.
+    /// Permanently invalidates the current service epoch token (used on
+    /// application shutdown so no queued actions survive service teardown).
+    pub fn invalidate_service_epoch(&self) {
+        self.tokens.write().invalidate_service_epoch();
+    }
+
+    /// One-click emergency stop: permanently invalidates the current service
+    /// epoch, latches `emergency_stopped = true`, disables MCP immediately, and
+    /// bumps the revision BEFORE persisting so runtime enforcement is guaranteed
+    /// even if disk persistence fails.
     pub fn emergency_stop_all(&self) -> Result<u64, PolicyError> {
         let mut guard = self.state.write();
         guard.enabled = false;
         guard.emergency_stopped = true;
+        self.tokens.write().invalidate_service_epoch();
         self.bump_then_persist(&guard)
     }
 
@@ -495,6 +579,7 @@ impl McpPolicyEngine {
         guard.grants.retain(|g| g.agent_id != agent_id);
         let changed = guard.agents.len() != before_agents || guard.grants.len() != before_grants;
         if changed {
+            self.tokens.write().invalidate_removed_grants(&guard.grants);
             self.bump_then_persist(&guard)?;
         }
         Ok(changed)
@@ -539,8 +624,19 @@ impl McpPolicyEngine {
             granted_at_unix_ms: now_unix_ms(),
         };
         guard.grants.push(grant.clone());
-        self.persist_and_bump(&guard)?;
-        Ok(grant)
+        match self.persist_and_bump(&guard) {
+            Ok(_) => {
+                self.tokens
+                    .write()
+                    .grants
+                    .insert(grant.grant_id.clone(), Arc::new(AtomicBool::new(true)));
+                Ok(grant)
+            }
+            Err(err) => {
+                guard.grants.pop();
+                Err(err)
+            }
+        }
     }
 
     /// Revokes one grant by ID.
@@ -550,6 +646,7 @@ impl McpPolicyEngine {
             return Ok(None);
         };
         let removed = guard.grants.remove(pos);
+        self.tokens.write().invalidate_removed_grants(&guard.grants);
         self.bump_then_persist(&guard)?;
         Ok(Some(removed))
     }
@@ -572,6 +669,7 @@ impl McpPolicyEngine {
         });
         let changed = guard.grants.len() != before;
         if changed {
+            self.tokens.write().invalidate_removed_grants(&guard.grants);
             self.bump_then_persist(&guard)?;
         }
         Ok(changed)
@@ -585,6 +683,7 @@ impl McpPolicyEngine {
         guard.grants.retain(|g| g.host_id != host_id);
         let removed = before - guard.grants.len();
         if removed > 0 {
+            self.tokens.write().invalidate_removed_grants(&guard.grants);
             self.bump_then_persist(&guard)?;
         }
         Ok(removed)
@@ -599,6 +698,7 @@ impl McpPolicyEngine {
         });
         let removed = before - guard.grants.len();
         if removed > 0 {
+            self.tokens.write().invalidate_removed_grants(&guard.grants);
             self.bump_then_persist(&guard)?;
         }
         Ok(removed)
@@ -613,6 +713,7 @@ impl McpPolicyEngine {
         guard.grants.retain(|g| g.scope.session_id().is_none());
         let removed = before - guard.grants.len();
         if removed > 0 {
+            self.tokens.write().invalidate_removed_grants(&guard.grants);
             self.bump_then_persist(&guard)?;
         }
         Ok(removed)
@@ -652,9 +753,21 @@ impl McpPolicyEngine {
         }) else {
             return Err(DenialReason::PermissionDenied);
         };
+        let tokens = self.tokens.read();
+        let grant_active = tokens
+            .grants
+            .get(&grant.grant_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let service_active = Arc::clone(&tokens.service_active);
+        if !grant_active.load(Ordering::SeqCst) || !service_active.load(Ordering::SeqCst) {
+            return Err(DenialReason::Revoked);
+        }
         Ok(AuthorizationLease {
             grant_id: grant.grant_id.clone(),
             policy_revision: self.revision(),
+            grant_active,
+            service_active,
         })
     }
 

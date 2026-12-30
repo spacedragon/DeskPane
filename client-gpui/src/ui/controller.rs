@@ -924,12 +924,13 @@ impl AppController {
     }
 
     fn sync_mcp_runtime(&mut self) -> bool {
-        let desktop = self.session_host_id().map(|host_id| {
-            crate::mcp::sessions::DesktopSessionSnapshot {
-                host_id: host_id.to_string(),
-                control_state: self.effective_control_state(),
-            }
-        });
+        // Only report a desktop session while a desktop session is actually
+        // open; standby preview also populates `media_host_id`.
+        let desktop = mcp_desktop_session_snapshot(
+            self.is_session_open(),
+            self.session_host_id(),
+            self.effective_control_state(),
+        );
         self.mcp.set_desktop_session(desktop);
         let activity = self.mcp.activity.snapshot();
         let latest_audit = self
@@ -4808,6 +4809,20 @@ fn missing_name(host: &PairedHostRecord, welcome_name: &str) -> Option<Change> {
         .then(|| Change::Name { host: host.clone(), name: name.to_owned() })
 }
 
+fn mcp_desktop_session_snapshot(
+    session_open: bool,
+    session_host_id: Option<&str>,
+    control_state: ControlState,
+) -> Option<crate::mcp::sessions::DesktopSessionSnapshot> {
+    session_open
+        .then_some(session_host_id)
+        .flatten()
+        .map(|host_id| crate::mcp::sessions::DesktopSessionSnapshot {
+            host_id: host_id.to_string(),
+            control_state,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, should_auto_select_network_video};
@@ -4979,5 +4994,23 @@ mod tests {
             reloaded.hosts.iter().find(|h| h.host_id == "h1").unwrap().host_name,
             if cfg!(target_os = "linux") { "workstation" } else { deskpane_host::config::UNNAMED }
         );
+    }
+
+    #[test]
+    fn mcp_desktop_session_snapshot_is_none_in_standby_and_some_when_open() {
+        assert!(super::mcp_desktop_session_snapshot(
+            false,
+            Some("host-standby"),
+            super::ControlState::Controlling,
+        )
+        .is_none());
+        let open = super::mcp_desktop_session_snapshot(
+            true,
+            Some("host-open"),
+            super::ControlState::Paused,
+        )
+        .expect("open desktop session must be reported");
+        assert_eq!(open.host_id, "host-open");
+        assert_eq!(open.control_state, super::ControlState::Paused);
     }
 }
