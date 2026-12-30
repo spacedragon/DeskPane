@@ -200,6 +200,136 @@ fn immediate_reentry_waits_for_the_same_host_slot() {
 }
 
 #[test]
+fn decoder_pressure_across_same_stream_repairs_changes_the_wire_policy() {
+    use deskpane_protocol::VideoHealth;
+    // Running every second, every third second, epoch only, or both.
+    for (running_period, new_epoch) in [(1, false), (3, false), (0, true), (1, true)] {
+        offline(|c, cx, _| {
+            let (client, _events) = HostSessionClient::memory_text_session(None);
+            c.host_client = Arc::new(client);
+            c.lifecycle.active_host_id = Some("host".into());
+            c.lifecycle.host_link = HostLink::Connected { quality: Default::default(), transport: TransportKind::Iroh };
+            c.host_video_policy = true;
+            c.host_limits.max_fps = Some(90);
+            c.display_hz = 90;
+            c.video_router.network_video_active = true;
+            c.stream.legacy = false;
+            c.stream.hevc_recovery = false;
+            c.stream.decoder_limit.target(90);
+            assert_eq!(c.video_policy().max_fps, Some(90));
+            let mut metrics = crate::bridge::DecoderMetrics::default();
+            c.stream.advance_test_window();
+            c.sample_video(metrics);
+            let mut changes = Vec::new();
+            for second in 1..=32 {
+                c.stream.advance_test_window();
+                // Six seconds of network-only gaps, six of queue pressure,
+                // then twenty healthy windows for two recovery steps.
+                let fps = c.video_policy().max_fps.unwrap();
+                let refusals = match second {
+                    7..=12 if fps == 90 => 6,
+                    7..=12 => 2,
+                    _ => 0,
+                };
+                metrics.queue_full += refusals;
+                metrics.drops += refusals;
+                let epoch = if new_epoch && second <= 12 { second } else { 1 };
+                let h = VideoHealth {
+                    epoch, repair: false, input_epoch: None, ordinary: Some(true),
+                    preview: None, latest: Some(42), window: None,
+                };
+                if second <= 12 {
+                    c.handle_host_event(HostClientEvent::VideoHealth(Box::new(h), Instant::now(), 0, 1), cx);
+                    let gaps = if second <= 6 { 6 } else { refusals };
+                    for _ in 0..gaps {
+                        c.handle_host_event(HostClientEvent::VideoGap(epoch), cx);
+                    }
+                    if running_period > 0 && second % running_period == 0 {
+                        let status = serde_json::from_value(serde_json::json!({"state":"running","fps":fps})).unwrap();
+                        c.handle_host_event(HostClientEvent::VideoStreamStatus(status), cx);
+                    }
+                }
+                let count = if refusals == 2 { 42 } else { 45 };
+                {
+                    let slot = c.shared_video.primary_slot();
+                    let mut slot = slot.lock();
+                    slot.submitted_frames += count;
+                    slot.received_frames += count;
+                }
+                c.sample_video(metrics);
+                let sent = c.host_client.memory_sent();
+                assert_eq!(sent.iter().filter(|m| matches!(m, MessageBody::RequestIdr(_))).count(),
+                    usize::from(second <= 12), "{second}: {sent:?}");
+                for message in sent {
+                    if let MessageBody::SetVideoPolicy(policy) = message {
+                        changes.push((second, policy.max_fps.unwrap()));
+                    }
+                }
+            }
+            assert_eq!(changes, [(9, 60), (12, 45), (22, 60), (32, 90)]);
+        });
+    }
+}
+
+#[test]
+fn closing_an_unconfirmed_virtual_display_removes_only_that_request() {
+    use deskpane_host::virtual_display::{Manager, MemoryLedger, VirtualDisplays, mock::MockBackend};
+    use deskpane_protocol::{VirtualDisplayLayout, VirtualDisplayState as State};
+    offline(|c, cx, _| {
+        let (client, _events) = HostSessionClient::memory_text_session(None);
+        c.host_client = Arc::new(client);
+        c.lifecycle.active_host_id = Some("host".into());
+        c.lifecycle.host_link = HostLink::Connected { quality: Default::default(), transport: TransportKind::Iroh };
+        c.host_control_enabled = true;
+        c.host_virtual_display = true;
+        let mut pref = c.virtual_display_pref("host");
+        pref.enabled = true;
+        pref.layout = VirtualDisplayLayout::Extend;
+        c.save_virtual_display_pref("host", pref);
+
+        let mock = MockBackend::with(|s| s.owned_config = true);
+        let vd = VirtualDisplays::new(Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default())));
+        let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
+        let off = wait(vd.current());
+        c.handle_host_event(event(off.clone()), cx);
+        let sent = c.host_client.memory_sent();
+        let [MessageBody::VirtualDisplay(start)] = &sent[..] else { panic!("{sent:?}") };
+        assert_eq!(start.mode, Some(pref.mode));
+
+        // Keep both Host replies in transit while the switch still shows
+        // the saved intent and the last observed status is Off.
+        vd.starting("client", start.mode);
+        let starting = vd.subscribe().borrow().status.clone();
+        let active = wait(vd.request("client".into(), start.mode));
+        assert_eq!(active.state, State::Active);
+        c.set_virtual_display_enabled("host", false);
+        assert!(!c.virtual_display_pref("host").enabled);
+        c.handle_host_event(HostClientEvent::VirtualDisplayStatus(2, active.clone()), cx);
+        assert!(c.host_client.memory_sent().is_empty());
+        c.handle_host_event(event(off.clone()), cx);
+        c.handle_host_event(event(starting), cx);
+        c.handle_host_event(event(active.clone()), cx);
+        c.handle_host_event(event(active.clone()), cx);
+        let sent = c.host_client.memory_sent();
+        let [MessageBody::VirtualDisplay(remove)] = &sent[..] else { panic!("{sent:?}") };
+        assert!(remove.mode.is_none() && !remove.exit);
+        let removed = wait(vd.request("client".into(), remove.mode));
+        assert_eq!(removed.state, State::Off);
+        assert_eq!(mock.state().toggles, [true, false]);
+
+        // Reopening before the result arrives supersedes the cancellation.
+        c.handle_host_event(event(removed), cx);
+        c.set_virtual_display_enabled("host", true);
+        c.set_virtual_display_enabled("host", false);
+        c.set_virtual_display_enabled("host", true);
+        c.handle_host_event(event(active), cx);
+        assert!(c.virtual_display_pref("host").enabled);
+        assert!(matches!(&c.host_client.memory_sent()[..],
+            [MessageBody::VirtualDisplay(req)] if req.mode == Some(pref.mode)));
+    });
+}
+
+#[test]
 fn desktop_exit_stops_media_and_releases_input_before_display_removal() {
     for direct in [false, true] {
         offline(|c, cx, net| {

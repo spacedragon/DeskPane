@@ -134,7 +134,7 @@ pub struct AutoApply {
     alone_done: bool,
     manual_closed: bool,
     blocked: bool,
-    pending: bool,
+    pending: Option<DisplayMode>,
 }
 
 impl AutoApply {
@@ -142,29 +142,45 @@ impl AutoApply {
         *self = Self::default();
     }
 
-    pub fn note_manual_request(&mut self, remove: bool) {
+    /// A close before the start was acknowledged cancels that request.
+    /// Reopening while it is still pending simply withdraws the cancellation.
+    pub fn manual_request(&mut self, mode: Option<DisplayMode>, status: Option<&VirtualDisplayStatus>) -> bool {
         self.connect_done = true;
-        self.manual_closed = remove;
-        self.pending = !remove;
+        self.manual_closed = mode.is_none();
+        if self.pending.is_some() || is_unavailable(status)
+            || status.is_some_and(|s| s.state == VirtualDisplayState::Starting)
+        {
+            return false;
+        }
+        self.pending = mode;
+        mode.is_some() || removable(status)
     }
 
-    pub fn observe_status(&mut self, status: &VirtualDisplayStatus) {
-        // An Off report can race the first acknowledgment of a saved or
-        // manual request. Do not submit again in that interval.
-        if status.state != VirtualDisplayState::Off {
-            self.pending = false;
-        }
+    pub fn manually_closed(&self) -> bool {
+        self.manual_closed
+    }
+
+    /// Return true once if this connection's cancelled start succeeded.
+    /// Off can race a new request and Starting is not a final acknowledgment.
+    pub fn observe_status(&mut self, status: &VirtualDisplayStatus) -> bool {
         match status.state {
             VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => {
+                self.pending = None;
                 self.blocked = true;
             }
-            VirtualDisplayState::Off | VirtualDisplayState::Active if !status.alone => {
-                if !self.manual_closed && !self.blocked {
+            VirtualDisplayState::Active => {
+                let pending = self.pending.take();
+                if self.manual_closed && pending.is_some() && pending == status.requested {
+                    return true;
+                }
+                if !status.alone {
                     self.alone_done = false;
                 }
             }
+            VirtualDisplayState::Off if !status.alone => self.alone_done = false,
             _ => {}
         }
+        false
     }
 
     pub fn next(
@@ -176,7 +192,7 @@ impl AutoApply {
         if self.manual_closed || self.blocked {
             return OnConnect::Done;
         }
-        if self.pending || self.alone_done {
+        if self.pending.is_some() || self.alone_done {
             return OnConnect::Wait;
         }
         let pref = VirtualDisplayPreference { enabled: pref.enabled && !self.connect_done, ..pref };
@@ -185,7 +201,7 @@ impl AutoApply {
             OnConnect::Start(_) => {
                 self.connect_done = true;
                 self.alone_done = status.is_some_and(|s| s.alone);
-                self.pending = true;
+                self.pending = Some(pref.mode);
             }
             OnConnect::Done => self.blocked = true,
             OnConnect::Wait => {}
@@ -636,7 +652,7 @@ mod tests {
         assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Start(Extend));
 
         // Manual close blocks any further mid-session auto-apply in this connection.
-        auto.note_manual_request(true);
+        assert!(!auto.manual_request(None, Some(&alone_off)));
         auto.observe_status(&normal_off);
         auto.observe_status(&alone_off);
         assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Done);

@@ -200,6 +200,14 @@ pub(super) struct FrameRates {
     pub presented: Option<f64>,
 }
 
+/// Which counters can describe the interval since the last sample?
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecoderWindow {
+    Reset,
+    QueueOnly,
+    Steady,
+}
+
 pub(super) struct Stream {
     pub visibility: Visibility,
     pub game_draw: crate::sync::game::GameDraw,
@@ -247,7 +255,7 @@ pub(super) struct Stream {
     window: Instant,
     host: Option<HostWindow>,
     counters: (u64, u64, u64, DecoderMetrics),
-    decoder_baseline_dirty: bool,
+    decoder_window: DecoderWindow,
     decoder_sample: Option<DecoderSample>,
     log: Option<mpsc::SyncSender<String>>,
 }
@@ -301,7 +309,7 @@ impl Default for Stream {
             window: Instant::now(),
             host: None,
             counters: Default::default(),
-            decoder_baseline_dirty: true,
+            decoder_window: DecoderWindow::Reset,
             decoder_sample: None,
             log: None,
         }
@@ -325,7 +333,7 @@ impl Stream {
             },
             log: log_writer(),
             counters: (submitted, received, dropped, DecoderMetrics::default()),
-            decoder_baseline_dirty: true,
+            decoder_window: DecoderWindow::Reset,
             decoder_sample: None,
             ..Default::default()
         };
@@ -333,7 +341,18 @@ impl Stream {
 
     fn reset_decoder_window(&mut self) {
         self.decoder_limit.interrupt();
-        self.decoder_baseline_dirty = true;
+        self.decoder_window = DecoderWindow::Reset;
+        self.decoder_sample = None;
+    }
+
+    fn repair_decoder_window(&mut self) {
+        // VideoGap and Running can both follow a full queue. The native
+        // refusal counter keeps advancing through IDR repair, even though
+        // discarding old pictures invalidates the throughput comparison.
+        self.decoder_limit.interrupt_throughput();
+        if self.decoder_window != DecoderWindow::Reset {
+            self.decoder_window = DecoderWindow::QueueOnly;
+        }
         self.decoder_sample = None;
     }
 
@@ -473,14 +492,14 @@ impl Stream {
         }
         // The host has sent its first frame; it has not necessarily been shown.
         self.capture_blocked = false;
-        self.reset_decoder_window();
+        self.repair_decoder_window();
     }
 
     pub fn invalidate(&mut self) {
         self.frame_rates = None;
         self.metrics_at = None;
         self.host = None;
-        self.reset_decoder_window();
+        self.repair_decoder_window();
         self.game_draw.clear();
         crate::bridge::display::trace_surface(None);
         self.behind = None;
@@ -744,6 +763,12 @@ impl Stream {
         }
     }
 
+    #[cfg(all(test, deskpane_isolated_tests, target_os = "macos"))]
+    pub(super) fn advance_test_window(&mut self) {
+        self.window -= Duration::from_secs(1);
+        self.last_request = None;
+    }
+
     pub fn sample(
         &mut self,
         submitted: u64,
@@ -786,15 +811,18 @@ impl Stream {
         let vt_drops = vt.drops.saturating_sub(previous_metrics.drops);
         let queue_full = vt.queue_full.saturating_sub(previous_metrics.queue_full);
         self.counters = (submitted, decoded, overwritten, vt);
-        let was_dirty = self.decoder_baseline_dirty;
-        let stream_steady = !self.visibility.suspended() && !self.capture_blocked && !self.waiting_for_display;
-        self.decoder_baseline_dirty = !stream_steady;
-        self.decoder_sample = if was_dirty || !stream_steady
+        let window = self.decoder_window;
+        let active = !self.visibility.suspended() && !self.capture_blocked && !self.waiting_for_display;
+        self.decoder_window = if active { DecoderWindow::Steady } else { DecoderWindow::Reset };
+        self.decoder_sample = if !active || window == DecoderWindow::Reset
             || submitted < prev_submitted || decoded < prev
             || vt.drops < previous_metrics.drops || vt.queue_full < previous_metrics.queue_full
+            || (window == DecoderWindow::QueueOnly && queue_full == 0)
         {
             self.decoder_limit.interrupt();
             None
+        } else if window == DecoderWindow::QueueOnly {
+            Some(DecoderSample { submitted: 0, decoded: 0, drops: 0, queue_full, seconds })
         } else {
             Some(DecoderSample {
                 submitted: delta_submitted,
@@ -1211,6 +1239,76 @@ mod tests {
         }
         assert!(window(&mut s, 0));
         assert_eq!(s.decoder_limit.current(90), 90);
+    }
+
+    #[test]
+    fn local_refusals_survive_gap_repair_but_network_gaps_do_not_throttle() {
+        let mut s = Stream::default();
+        s.decoder_limit.target(90);
+        let mut metrics = DecoderMetrics::default();
+        let mut frames = 0;
+        let mut epoch = 0;
+        let mut window = |s: &mut Stream, gap: bool, refusals: u64| {
+            metrics.drops += refusals;
+            metrics.queue_full += refusals;
+            if gap {
+                // The transport asks for an IDR on both network loss and
+                // a failed local push. Reproduce the non-LTR repair path.
+                epoch += 1;
+                s.update(health(epoch, 42), Instant::now(), 0);
+                s.last_request = None;
+                assert!(s.request(Request::Gap(epoch)));
+                s.rejected = Some(epoch);
+                s.invalidate();
+                s.running(Some(s.decoder_limit.current(90)));
+            }
+            frames += match s.decoder_limit.current(90) {
+                60 if refusals > 0 => 42,
+                _ => 45,
+            };
+            s.window -= Duration::from_secs(1);
+            s.sample(frames, frames, 0, metrics, None, None, AvSyncSnapshot::default());
+            s.take_decoder_load().is_some_and(|load| s.decoder_limit.observe(load))
+        };
+        assert!(!window(&mut s, false, 0));
+        for _ in 0..6 {
+            assert!(!window(&mut s, true, 0));
+        }
+        assert_eq!(s.decoder_limit.current(90), 90);
+        // Two bursts followed by a network-only repair break the streak.
+        for refusals in [8, 8, 0] {
+            assert!(!window(&mut s, true, refusals));
+        }
+        // At 60 fps fewer frames are rejected, but the queue still fills.
+        for (refusals, expected) in [(6, 60), (2, 45)] {
+            for _ in 0..2 {
+                assert!(!window(&mut s, true, refusals));
+            }
+            assert!(window(&mut s, true, refusals));
+            assert_eq!(s.decoder_limit.current(90), expected);
+        }
+        for expected in [60, 90] {
+            for _ in 1..DecoderLimit::RECOVER_BASE_WINDOWS {
+                assert!(!window(&mut s, false, 0));
+            }
+            assert!(window(&mut s, false, 0));
+            assert_eq!(s.decoder_limit.current(90), expected);
+        }
+        // A real decoder rebuild, suspension or new stream ends the streak.
+        for boundary in 0..3 {
+            for _ in 0..2 {
+                assert!(!window(&mut s, true, 6));
+            }
+            match boundary {
+                0 => { s.unavailable("desktop_changed"); s.running(Some(90)); }
+                1 => s.note_suspension(),
+                _ => { s.start(0, 0, 0, false); s.decoder_limit.target(90); }
+            }
+            assert!(!window(&mut s, true, 6));
+            assert!(!window(&mut s, true, 6));
+            assert_eq!(s.decoder_limit.current(90), 90);
+            assert!(!window(&mut s, true, 0));
+        }
     }
 
     #[test]

@@ -228,6 +228,7 @@ pub struct DecoderLimit {
     target: u32,
     step: u32,
     slow: u8,
+    full: u8,
     healthy: u32,
     recover_windows: u32,
     probe_active: bool,
@@ -239,6 +240,7 @@ impl Default for DecoderLimit {
             target: 0,
             step: 0,
             slow: 0,
+            full: 0,
             healthy: 0,
             recover_windows: Self::RECOVER_BASE_WINDOWS,
             probe_active: false,
@@ -289,10 +291,17 @@ impl DecoderLimit {
         rate
     }
 
-    /// Preserve the cap and retry backoff, but require fresh evidence after a gap.
-    pub fn interrupt(&mut self) {
+    /// Same-stream IDR repair discards queued frames. Only actual local
+    /// queue refusals remain meaningful across that boundary.
+    pub fn interrupt_throughput(&mut self) {
         self.slow = 0;
         self.healthy = 0;
+    }
+
+    /// A new source, suspension or invalid interval ends both streaks.
+    pub fn interrupt(&mut self) {
+        self.interrupt_throughput();
+        self.full = 0;
     }
 
     /// One unified ~1-second sample. Returns true when the effective cap
@@ -310,25 +319,31 @@ impl DecoderLimit {
         let deficit = sample.submitted.saturating_sub(sample.decoded);
         // A saturated queue can decode every admitted frame. It can even
         // starve the decoder of new work while waiting for a fresh keyframe.
-        let saturated = sample.queue_full >= Self::DROP_OVERLOAD_MIN
-            && sample.queue_full as f64 / sample.seconds >= 2.0;
-        let behind = saturated
-            || (submitted_fps > Self::OVERLOAD_MIN_FPS.min(f64::from(current) * 0.5)
-                && ((deficit >= Self::OVERLOAD_MIN_DEFICIT
-                    && decoded_fps < submitted_fps * Self::OVERLOAD_RATIO)
-                    || (sample.drops >= Self::DROP_OVERLOAD_MIN
-                        && decoded_fps < submitted_fps * Self::DROP_OVERLOAD_RATIO)));
+        // Once the first cap is in place there may be only two refusals
+        // per second. Require twice as many consecutive intervals for
+        // sparse rejections, and never count an isolated burst.
+        let full_windows = if sample.queue_full >= 2 && sample.queue_full as f64 >= sample.seconds {
+            Self::OVERLOAD_WINDOWS
+        } else {
+            2 * Self::OVERLOAD_WINDOWS
+        };
+        let behind = submitted_fps > Self::OVERLOAD_MIN_FPS.min(f64::from(current) * 0.5)
+            && ((deficit >= Self::OVERLOAD_MIN_DEFICIT
+                && decoded_fps < submitted_fps * Self::OVERLOAD_RATIO)
+                || (sample.drops >= Self::DROP_OVERLOAD_MIN
+                    && decoded_fps < submitted_fps * Self::DROP_OVERLOAD_RATIO));
 
-        if behind {
+        if sample.queue_full > 0 || behind {
             self.healthy = 0;
             if current <= u32::from(CUSTOM_MIN_FPS) {
-                self.slow = 0;
+                self.interrupt();
                 return false;
             }
-            self.slow += 1;
-            if self.slow >= Self::OVERLOAD_WINDOWS {
+            self.full = if sample.queue_full > 0 { self.full + 1 } else { 0 };
+            self.slow = if behind { self.slow + 1 } else { 0 };
+            if self.slow >= Self::OVERLOAD_WINDOWS || self.full >= full_windows {
                 self.step += 1;
-                self.slow = 0;
+                self.interrupt();
                 if self.probe_active {
                     self.probe_active = false;
                     self.recover_windows =
@@ -340,6 +355,7 @@ impl DecoderLimit {
         }
 
         self.slow = 0;
+        self.full = 0;
         let active_healthy = submitted_fps >= Self::RECOVER_MIN_FPS.min(f64::from(current) * 0.8)
             && sample.drops == 0
             && sample.queue_full == 0
@@ -579,6 +595,23 @@ mod tests {
             assert!(!d.observe(sample(90, 89, 0)));
             assert_eq!(d.current(90), 90);
         }
+    }
+
+    #[test]
+    fn sparse_refusals_need_longer_than_a_burst_and_reset_on_user_change() {
+        let mut d = DecoderLimit::default();
+        d.target(90);
+        let sparse = DecoderSample { queue_full: 1, ..sample(45, 45, 0) };
+        for _ in 0..5 {
+            assert!(!d.observe(sparse));
+        }
+        d.target(75);
+        for _ in 0..5 {
+            d.interrupt_throughput();
+            assert!(!d.observe(sparse));
+        }
+        assert!(d.observe(sparse));
+        assert_eq!(d.current(75), 60);
     }
 
     #[test]

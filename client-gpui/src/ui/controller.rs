@@ -1836,6 +1836,36 @@ impl AppController {
         })));
     }
 
+    fn sample_video(&mut self, metrics: crate::bridge::DecoderMetrics) {
+        let rtt = match self.lifecycle.host_link {
+            HostLink::Connected { quality, .. } => quality.rtt_ms,
+            _ => None,
+        };
+        let (submitted, decoded, dropped) = {
+            let primary = self.shared_video.primary_slot();
+            let slot = primary.lock();
+            (slot.submitted_frames, slot.received_frames, slot.dropped_frames)
+        };
+        self.received_frames = decoded;
+        self.dropped_frames = dropped;
+        self.stream.sample(
+            submitted,
+            decoded,
+            dropped,
+            metrics,
+            rtt,
+            self.network_video_encoder.as_deref(),
+            self.sync_snapshot,
+        );
+        if let Some(load) = self.stream.take_decoder_load()
+            && self.host_video_policy
+            && self.host_limits.max_fps.is_some()
+            && self.stream.decoder_limit.observe(load)
+        {
+            self.send_video_policy();
+        }
+    }
+
     fn on_periodic_tick(&mut self, ticks: u64) {
         if self.network_video_active() {
             if let Some(ack) = self.stream.receipt() {
@@ -1878,33 +1908,7 @@ impl AppController {
             }
             self.apply_audio_extra_buffer_if_needed();
             if ticks.is_multiple_of(5) {
-                let rtt = match self.lifecycle.host_link {
-                    HostLink::Connected { quality, .. } => quality.rtt_ms,
-                    _ => None,
-                };
-                let (submitted, decoded, dropped) = {
-                    let primary = self.shared_video.primary_slot();
-                    let slot = primary.lock();
-                    (slot.submitted_frames, slot.received_frames, slot.dropped_frames)
-                };
-                self.received_frames = decoded;
-                self.dropped_frames = dropped;
-                self.stream.sample(
-                    submitted,
-                    decoded,
-                    dropped,
-                    self.bridge.take_video_metrics(),
-                    rtt,
-                    self.network_video_encoder.as_deref(),
-                    self.sync_snapshot,
-                );
-                if let Some(load) = self.stream.take_decoder_load()
-                    && self.host_video_policy
-                    && self.host_limits.max_fps.is_some()
-                    && self.stream.decoder_limit.observe(load)
-                {
-                    self.send_video_policy();
-                }
+                self.sample_video(self.bridge.take_video_metrics());
             }
         }
         // 1. Poll local clipboard every 200ms while the session may use it.
@@ -2413,9 +2417,14 @@ impl AppController {
                     self.report_host_update(status);
                 }
             }
-            HostClientEvent::VirtualDisplayStatus(status) => {
+            HostClientEvent::VirtualDisplayStatus(session, status) => {
                 use deskpane_protocol::VirtualDisplayState as State;
-                let follow = (status.state == State::Active).then(|| status.display_id.clone()).flatten();
+                if !self.host_client.is_current_session(session) {
+                    return;
+                }
+                let cancel_start = self.vd_auto_apply.observe_status(&status);
+                let follow = (status.state == State::Active && !self.vd_auto_apply.manually_closed())
+                    .then(|| status.display_id.clone()).flatten();
                 if let Some(id) = follow.filter(|id| self.followed_virtual_id.as_ref() != Some(id)) {
                     if self.remote_displays.iter().any(|d| d.id == id) {
                         self.pending_follow_virtual_id = None;
@@ -2439,9 +2448,13 @@ impl AppController {
                 if let Some(warning) = crate::model::virtual_display::no_display_warning(&status) {
                     self.push_session_toast(NoticeLevel::Warning, warning);
                 }
-                self.vd_auto_apply.observe_status(&status);
                 self.virtual_display = Some(status);
-                self.maybe_auto_apply_virtual_display();
+                if cancel_start && self.can_manage_virtual_display() {
+                    self.pending_follow_virtual_id = None;
+                    self.send_virtual_display_request(None, self.virtual_display_layout());
+                } else {
+                    self.maybe_auto_apply_virtual_display();
+                }
             }
             event @ (HostClientEvent::ControlStateChanged(..)
                 | HostClientEvent::ClipboardUpdate(..) | HostClientEvent::ClipboardAck(..)) => {
@@ -3925,8 +3938,11 @@ impl AppController {
         mode: Option<deskpane_protocol::DisplayMode>,
         layout: deskpane_protocol::VirtualDisplayLayout,
     ) {
-        self.vd_auto_apply.note_manual_request(mode.is_none());
-        self.send_virtual_display_request(mode, layout);
+        if self.host_virtual_display && self.can_manage_virtual_display()
+            && self.vd_auto_apply.manual_request(mode, self.virtual_display.as_ref())
+        {
+            self.send_virtual_display_request(mode, layout);
+        }
     }
 
     fn send_virtual_display_request(
@@ -3991,17 +4007,7 @@ impl AppController {
         if !self.is_host_connected_for(host_id) || !self.host_virtual_display {
             return;
         }
-        if !self.can_manage_virtual_display() {
-            return;
-        }
-        self.vd_auto_apply.note_manual_request(!enabled);
-        if enabled {
-            if !crate::model::virtual_display::is_unavailable(self.virtual_display.as_ref()) {
-                self.send_virtual_display_request(Some(pref.mode), pref.layout);
-            }
-        } else if crate::model::virtual_display::removable(self.virtual_display.as_ref()) {
-            self.send_virtual_display_request(None, pref.layout);
-        }
+        self.request_virtual_display_in(enabled.then_some(pref.mode), pref.layout);
     }
 
     /// Saves the preferred resolution and refresh rate for `host_id`, applying

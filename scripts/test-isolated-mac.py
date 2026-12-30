@@ -202,6 +202,8 @@ CASES = {
     )},
     **{name: ("deskpane_gpui", IMAGES + "media::connection::" + name, 1) for name in (
         "desktop_exit_stops_media_and_releases_input_before_display_removal",
+        "closing_an_unconfirmed_virtual_display_removes_only_that_request",
+        "decoder_pressure_across_same_stream_repairs_changes_the_wire_policy",
         "immediate_reentry_waits_for_the_same_host_slot",
         "reconnecting_repeats_a_local_close_before_control",
         "automatic_redial_stops_after_one_refusal_in_an_open_window",
