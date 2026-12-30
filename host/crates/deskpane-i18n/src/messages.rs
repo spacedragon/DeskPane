@@ -4861,6 +4861,10 @@ message!(app_window_minimized,
     "The remote window is minimized; restore it to resume capture and input",
     "远端窗口已最小化，恢复后可继续显示与输入",
     "遠端視窗已最小化，還原後可繼續顯示與輸入");
+message!(app_window_unavailable,
+    "The remote window is temporarily hidden or unavailable; waiting for it to become visible again",
+    "远端窗口暂时隐藏或不可用，等待其重新可见后自动恢复",
+    "遠端視窗暫時隱藏或不可用，等待其重新可見後自動恢復");
 message!(app_window_occluded,
     "The target window is obscured by another window; click was paused to avoid leaking input",
     "目标窗口被其他窗口遮挡，已暂停点击以防止输入泄漏",

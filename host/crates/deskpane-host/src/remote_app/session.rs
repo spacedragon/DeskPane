@@ -8,6 +8,7 @@
 //! virtual display, shared-process audio) are disabled and explicitly reported.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -495,12 +496,30 @@ pub async fn handle_remote_app_session<S>(
         });
 
     let session_id = format!("rapp_{}", Uuid::new_v4());
-    let (session_guard, mut grant_rx, mut cancel_rx) = match runtime.remote_apps.register_app(
-        session_id.clone(),
-        hello.client_id.clone(),
-        window_id.clone(),
-        requested_stream_id,
-    ) {
+    let shared_held = Arc::new(Mutex::new(InputStateTracker::default()));
+    let partial_command = Arc::new(AtomicBool::new(false));
+    let stale_in_flight_input = Arc::new(AtomicBool::new(false));
+    let app_revoke_hook: super::ControlRevokeHook = {
+        let held = shared_held.clone();
+        let desktop = runtime.desktop.clone();
+        let partial = partial_command.clone();
+        let stale = stale_in_flight_input.clone();
+        Arc::new(move || {
+            held.lock().unwrap().release_all(desktop.as_ref());
+            if partial.load(Ordering::Acquire) {
+                stale.store(true, Ordering::Release);
+            }
+        })
+    };
+    let (session_guard, mut grant_rx, mut cancel_rx) = match runtime
+        .remote_apps
+        .register_app_with_hook(
+            session_id.clone(),
+            hello.client_id.clone(),
+            window_id.clone(),
+            requested_stream_id,
+            app_revoke_hook,
+        ) {
         Ok(reg) => reg,
         Err(reason) => {
             write_error(stream, ErrorCode::RemoteAppUnavailable, reason).await;
@@ -586,9 +605,34 @@ pub async fn handle_remote_app_session<S>(
     // while keeping the remote application alive!
     struct AppResources {
         desktop: Arc<dyn crate::desktop::DesktopBackend>,
-        held: InputStateTracker,
+        held: Arc<Mutex<InputStateTracker>>,
         active_video: Option<ActiveVideoStream>,
         active_audio: Option<ActiveAudioStream>,
+    }
+
+    impl AppResources {
+        fn release_all(&self) {
+            self.held.lock().unwrap().release_all(self.desktop.as_ref());
+        }
+
+        fn has_pressed_key(&self, key: deskpane_protocol::KeyCode) -> bool {
+            self.held.lock().unwrap().pressed_keys().contains(&key)
+        }
+
+        fn has_pressed_button(&self, button: deskpane_protocol::MouseButton) -> bool {
+            self.held.lock().unwrap().pressed_buttons().contains(&button)
+        }
+
+        fn apply_event(
+            &self,
+            event: &InputEvent,
+            displays: &[deskpane_protocol::DisplayInfo],
+        ) -> Result<(), String> {
+            self.held
+                .lock()
+                .unwrap()
+                .apply_event(event, None, displays, self.desktop.as_ref())
+        }
     }
 
     impl Drop for AppResources {
@@ -599,13 +643,13 @@ pub async fn handle_remote_app_session<S>(
             if let Some(a) = self.active_audio.take() {
                 a.stop();
             }
-            self.held.release_all(self.desktop.as_ref());
+            self.release_all();
         }
     }
 
     let mut resources = AppResources {
         desktop: runtime.desktop.clone(),
-        held: InputStateTracker::default(),
+        held: shared_held,
         active_video: None,
         active_audio: None,
     };
@@ -626,6 +670,7 @@ pub async fn handle_remote_app_session<S>(
         .unwrap_or_else(|| watch::channel(None).1);
 
     let (reader, mut writer) = tokio::io::split(stream);
+    let reader = crate::update::CommandReader(reader, &partial_command);
     let next = deskpane_protocol::framing::read_next(reader);
     tokio::pin!(next);
 
@@ -675,12 +720,15 @@ pub async fn handle_remote_app_session<S>(
                 if changed.is_err() {
                     break;
                 }
-                let grant = *grant_rx.borrow();
-                control_generation = grant.generation;
+                let grant = *grant_rx.borrow_and_update();
+                if grant.generation != control_generation {
+                    resources.release_all();
+                    control_generation = grant.generation;
+                }
                 if grant.read_only != read_only {
                     read_only = grant.read_only;
                     if read_only {
-                        resources.held.release_all(runtime.desktop.as_ref());
+                        resources.release_all();
                     }
                     outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
                         RemoteAppStateUpdate {
@@ -715,7 +763,7 @@ pub async fn handle_remote_app_session<S>(
                     Err(broadcast::error::RecvError::Closed) => break,
                     _ => {
                         if let Err((code, msg)) = runtime.authorize_remote_app(&hello).await {
-                            resources.held.release_all(runtime.desktop.as_ref());
+                            resources.release_all();
                             write_error(&mut writer, code, msg).await;
                             break;
                         }
@@ -738,7 +786,7 @@ pub async fn handle_remote_app_session<S>(
                     | VideoStreamState::Unsupported
                     | VideoStreamState::Stopped => {
                         video_input_allowed = false;
-                        resources.held.release_all(runtime.desktop.as_ref());
+                        resources.release_all();
                     }
                     VideoStreamState::Starting => {}
                 }
@@ -758,7 +806,7 @@ pub async fn handle_remote_app_session<S>(
                     break;
                 }
                 let Some(insp) = runtime.remote_app_backend.inspect_window(&window_id) else {
-                    resources.held.release_all(runtime.desktop.as_ref());
+                    resources.release_all();
                     if let Some(v) = resources.active_video.take() {
                         v.stop();
                     }
@@ -813,7 +861,7 @@ pub async fn handle_remote_app_session<S>(
                 );
 
                 if next_lifecycle != RemoteAppLifecycleState::Active || !insp.foreground_in_tree {
-                    resources.held.release_all(runtime.desktop.as_ref());
+                    resources.release_all();
                 }
 
                 let changed = next_lifecycle != current_lifecycle
@@ -842,6 +890,8 @@ pub async fn handle_remote_app_session<S>(
                 }
             }
             (reader, msg) = &mut next => {
+                partial_command.store(false, Ordering::Release);
+                let in_flight_stale = stale_in_flight_input.swap(false, Ordering::AcqRel);
                 next.set(deskpane_protocol::framing::read_next(reader));
                 match msg {
                     Ok(Some(wire)) => {
@@ -856,16 +906,17 @@ pub async fn handle_remote_app_session<S>(
                             MessageBody::ControlState(state) => {
                                 client_control_active = state.active;
                                 if !client_control_active {
-                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    resources.release_all();
                                 }
                             }
                             MessageBody::ReleaseAllInput(_) => {
-                                resources.held.release_all(runtime.desktop.as_ref());
+                                resources.release_all();
                             }
                             MessageBody::RemoteAppTakeover => {
                                 if let Some(gen) = runtime.remote_apps.takeover(&hello.client_id) {
                                     control_generation = gen;
                                     read_only = false;
+                                    let _ = grant_rx.borrow_and_update();
                                     outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
                                         RemoteAppStateUpdate {
                                             stream_id,
@@ -883,15 +934,42 @@ pub async fn handle_remote_app_session<S>(
                                 }
                             }
                             MessageBody::RemoteAppFocus(focus) if focus.stream_id == stream_id => {
+                                if grant_rx.has_changed().unwrap_or(false) {
+                                    let grant = *grant_rx.borrow_and_update();
+                                    if grant.generation != control_generation {
+                                        resources.release_all();
+                                        control_generation = grant.generation;
+                                    }
+                                    read_only = grant.read_only;
+                                }
                                 if !read_only
                                     && client_control_active
                                     && runtime
                                         .remote_apps
                                         .is_controller(&hello.client_id, control_generation)
-                                {
-                                    let _ = runtime
+                                    && runtime
                                         .remote_app_backend
-                                        .focus_window(&window_id, focus.restore);
+                                        .focus_window(&window_id, focus.restore)
+                                        .is_ok()
+                                {
+                                    if let Some(insp) =
+                                        runtime.remote_app_backend.inspect_window(&window_id)
+                                    {
+                                        if current_lifecycle == RemoteAppLifecycleState::Minimized
+                                            && !insp.info.minimized
+                                        {
+                                            *captured_composite_rect.lock().unwrap() = None;
+                                        }
+                                        current_lifecycle = if !insp.info.attachable {
+                                            RemoteAppLifecycleState::Unavailable
+                                        } else if insp.info.minimized {
+                                            RemoteAppLifecycleState::Minimized
+                                        } else {
+                                            RemoteAppLifecycleState::Active
+                                        };
+                                        current_focused = insp.foreground_in_tree;
+                                        current_window = insp.info;
+                                    }
                                 }
                             }
                             MessageBody::RemoteAppResize(resize) if resize.stream_id == stream_id => {
@@ -970,7 +1048,7 @@ pub async fn handle_remote_app_session<S>(
                                     ));
                                 } else if !has_control {
                                     read_only = true;
-                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    resources.release_all();
                                     outbound.push(WireMessage::v1(
                                         MessageBody::RemoteAppQuitResult(RemoteAppQuitResult {
                                             stream_id,
@@ -980,7 +1058,7 @@ pub async fn handle_remote_app_session<S>(
                                         }),
                                     ));
                                 } else {
-                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    resources.release_all();
                                     match runtime.remote_app_backend.request_quit_window(&window_id)
                                     {
                                         Ok(closed) => {
@@ -1021,7 +1099,7 @@ pub async fn handle_remote_app_session<S>(
                                     );
                                 if !target_matches {
                                     video_input_allowed = false;
-                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    resources.release_all();
                                     outbound.push(WireMessage::v1(
                                         MessageBody::VideoStreamStatus(VideoStreamStatus {
                                             stream_id: req.stream_id,
@@ -1046,7 +1124,7 @@ pub async fn handle_remote_app_session<S>(
                                         prev.stop();
                                     }
                                     video_input_allowed = false;
-                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    resources.release_all();
                                     *captured_composite_rect.lock().unwrap() = None;
                                     req.target = CaptureTarget::Window {
                                         hwnd: bound_hwnd,
@@ -1087,7 +1165,7 @@ pub async fn handle_remote_app_session<S>(
                                     }
                                 } else {
                                     video_input_allowed = false;
-                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    resources.release_all();
                                     outbound.push(WireMessage::v1(
                                         MessageBody::VideoStreamStatus(VideoStreamStatus {
                                             stream_id,
@@ -1110,7 +1188,7 @@ pub async fn handle_remote_app_session<S>(
                                     v.stop();
                                 }
                                 video_input_allowed = false;
-                                resources.held.release_all(runtime.desktop.as_ref());
+                                resources.release_all();
                                 *captured_composite_rect.lock().unwrap() = None;
                                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                     VideoStreamStatus {
@@ -1364,35 +1442,62 @@ pub async fn handle_remote_app_session<S>(
                                         key,
                                         pressed: false,
                                         ..
-                                    } if resources.held.pressed_keys().contains(&key) => {
-                                        let _ = resources.held.apply_event(
+                                    } if resources.has_pressed_key(key) => {
+                                        let _ = resources.apply_event(
                                             &InputEvent::Key {
                                                 key,
                                                 pressed: false,
                                                 repeat: false,
                                             },
-                                            None,
                                             &displays,
-                                            runtime.desktop.as_ref(),
                                         );
                                         continue;
                                     }
                                     InputEvent::MouseButton {
                                         button,
                                         pressed: false,
-                                    } if resources.held.pressed_buttons().contains(&button) => {
-                                        let _ = resources.held.apply_event(
+                                    } if resources.has_pressed_button(button) => {
+                                        let _ = resources.apply_event(
                                             &InputEvent::MouseButton {
                                                 button,
                                                 pressed: false,
                                             },
-                                            None,
                                             &displays,
-                                            runtime.desktop.as_ref(),
                                         );
                                         continue;
                                     }
                                     _ => {}
+                                }
+
+                                // Any input frame that was already partially received before a
+                                // control handoff belongs to the prior ownership epoch and is void.
+                                if in_flight_stale {
+                                    continue;
+                                }
+
+                                if grant_rx.has_changed().unwrap_or(false) {
+                                    let grant = *grant_rx.borrow_and_update();
+                                    if grant.generation != control_generation {
+                                        resources.release_all();
+                                        control_generation = grant.generation;
+                                    }
+                                    if grant.read_only != read_only {
+                                        read_only = grant.read_only;
+                                        outbound.push(WireMessage::v1(
+                                            MessageBody::RemoteAppState(RemoteAppStateUpdate {
+                                                stream_id,
+                                                state: current_lifecycle,
+                                                window: Some(current_window.clone()),
+                                                audio_isolation: format_audio_isolation(
+                                                    current_audio_isolation.clone(),
+                                                    diagnostic_ids,
+                                                ),
+                                                read_only,
+                                                focused: current_focused,
+                                                reason: None,
+                                            }),
+                                        ));
+                                    }
                                 }
 
                                 let has_control = !read_only
@@ -1403,24 +1508,24 @@ pub async fn handle_remote_app_session<S>(
                                     if !read_only {
                                         read_only = true;
                                     }
-                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    resources.release_all();
                                     continue;
                                 }
                                 if !client_control_active
                                     || !video_input_allowed
                                     || current_lifecycle != RemoteAppLifecycleState::Active
                                 {
-                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    resources.release_all();
                                     continue;
                                 }
 
                                 let Some(insp) = runtime.remote_app_backend.inspect_window(&window_id)
                                 else {
-                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    resources.release_all();
                                     continue;
                                 };
                                 if !insp.info.attachable || insp.info.minimized {
-                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    resources.release_all();
                                     continue;
                                 }
 
@@ -1472,14 +1577,12 @@ pub async fn handle_remote_app_session<S>(
                                                         )
                                                     });
                                             if pointer_ok {
-                                                let _ = resources.held.apply_event(
+                                                let _ = resources.apply_event(
                                                     &InputEvent::MouseButton {
                                                         button,
                                                         pressed: false,
                                                     },
-                                                    None,
                                                     &displays,
-                                                    runtime.desktop.as_ref(),
                                                 );
                                             }
                                         } else if let Some((nx, ny)) = last_pointer_norm {
@@ -1505,26 +1608,34 @@ pub async fn handle_remote_app_session<S>(
                                                 let _ = runtime
                                                     .remote_app_backend
                                                     .focus_window(&window_id, false);
-                                                if let Some(refreshed) =
-                                                    runtime.remote_app_backend.inspect_window(&window_id)
+                                                let Some(refreshed) = runtime
+                                                    .remote_app_backend
+                                                    .inspect_window(&window_id)
+                                                else {
+                                                    resources.release_all();
+                                                    continue;
+                                                };
+                                                if !refreshed.info.attachable
+                                                    || refreshed.info.minimized
                                                 {
-                                                    if refreshed.info.attachable
-                                                        && !refreshed.info.minimized
-                                                    {
-                                                        let fresh_rect =
-                                                            resolve_effective_rect(&refreshed.info);
-                                                        if let Some(fresh_pt) =
-                                                            map_normalized_to_window_virtual_desktop(
-                                                                nx,
-                                                                ny,
-                                                                fresh_rect,
-                                                                &displays,
-                                                            )
-                                                        {
-                                                            pt = fresh_pt;
-                                                        }
-                                                    }
+                                                    resources.release_all();
+                                                    continue;
                                                 }
+                                                current_window = refreshed.info.clone();
+                                                current_focused = refreshed.foreground_in_tree;
+                                                let fresh_rect =
+                                                    resolve_effective_rect(&refreshed.info);
+                                                let Some(fresh_pt) =
+                                                    map_normalized_to_window_virtual_desktop(
+                                                        nx,
+                                                        ny,
+                                                        fresh_rect,
+                                                        &displays,
+                                                    )
+                                                else {
+                                                    continue;
+                                                };
+                                                pt = fresh_pt;
                                                 hit = runtime.remote_app_backend.hit_test(
                                                     &window_id,
                                                     pt.desktop_x,
@@ -1533,25 +1644,35 @@ pub async fn handle_remote_app_session<S>(
                                             }
                                             match hit {
                                                 HitTestOutcome::Allowed { .. } => {
-                                                    // Always reposition the shared host cursor to
-                                                    // the verified live window coordinates right
-                                                    // before pressing, covering occlusion recovery,
-                                                    // window moves, and multi-window switching.
-                                                    let _ = runtime.desktop.inject_mouse_move(pt);
-                                                    let _ = resources.held.apply_event(
+                                                    // Always reposition the shared host cursor and
+                                                    // stop immediately if positioning fails or the
+                                                    // verified destination is no longer allowed.
+                                                    if runtime.desktop.inject_mouse_move(pt).is_err()
+                                                    {
+                                                        resources.release_all();
+                                                        continue;
+                                                    }
+                                                    if !matches!(
+                                                        runtime.remote_app_backend.hit_test(
+                                                            &window_id,
+                                                            pt.desktop_x,
+                                                            pt.desktop_y,
+                                                        ),
+                                                        HitTestOutcome::Allowed { .. }
+                                                    ) {
+                                                        resources.release_all();
+                                                        continue;
+                                                    }
+                                                    let _ = resources.apply_event(
                                                         &InputEvent::MouseButton {
                                                             button,
                                                             pressed: true,
                                                         },
-                                                        None,
                                                         &displays,
-                                                        runtime.desktop.as_ref(),
                                                     );
                                                 }
                                                 HitTestOutcome::Occluded { .. } => {
-                                                    resources
-                                                        .held
-                                                        .release_all(runtime.desktop.as_ref());
+                                                    resources.release_all();
                                                     outbound.push(WireMessage::v1(
                                                         MessageBody::RemoteAppState(
                                                             RemoteAppStateUpdate {
@@ -1586,31 +1707,27 @@ pub async fn handle_remote_app_session<S>(
                                             // Unheld key-up: never inject into an unrelated
                                             // foreground window when our window tree is unfocused.
                                             if insp.foreground_in_tree {
-                                                let _ = resources.held.apply_event(
+                                                let _ = resources.apply_event(
                                                     &InputEvent::Key {
                                                         key,
                                                         pressed: false,
                                                         repeat: false,
                                                     },
-                                                    None,
                                                     &displays,
-                                                    runtime.desktop.as_ref(),
                                                 );
                                             }
                                         } else if insp.foreground_in_tree {
-                                            let _ = resources.held.apply_event(
+                                            let _ = resources.apply_event(
                                                 &InputEvent::Key {
                                                     key,
                                                     pressed: true,
                                                     repeat,
                                                 },
-                                                None,
                                                 &displays,
-                                                runtime.desktop.as_ref(),
                                             );
                                         } else {
                                             // Never leak keystrokes to an unrelated foreground window!
-                                            resources.held.release_all(runtime.desktop.as_ref());
+                                            resources.release_all();
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::RemoteAppState(RemoteAppStateUpdate {
                                                     stream_id,
@@ -1630,9 +1747,13 @@ pub async fn handle_remote_app_session<S>(
                                         }
                                     }
                                     InputEvent::MouseWheel { delta_x, delta_y } => {
-                                        // Scroll wheel targets the window under the host cursor, so
-                                        // require a verified live pointer inside our window tree
-                                        // and position the cursor there before scrolling.
+                                        // Scroll wheel targets the window under the host cursor
+                                        // (or foreground window when inactive-hover-scroll is off),
+                                        // so require focus + verified live pointer, stop on move
+                                        // failure, and re-verify destination before scrolling.
+                                        if !insp.foreground_in_tree {
+                                            continue;
+                                        }
                                         if let Some(pt) = last_pointer_norm.and_then(|(nx, ny)| {
                                             map_normalized_to_window_virtual_desktop(
                                                 nx,
@@ -1641,7 +1762,7 @@ pub async fn handle_remote_app_session<S>(
                                                 &displays,
                                             )
                                         }) {
-                                            if matches!(
+                                            if !matches!(
                                                 runtime.remote_app_backend.hit_test(
                                                     &window_id,
                                                     pt.desktop_x,
@@ -1649,11 +1770,24 @@ pub async fn handle_remote_app_session<S>(
                                                 ),
                                                 HitTestOutcome::Allowed { .. }
                                             ) {
-                                                let _ = runtime.desktop.inject_mouse_move(pt);
-                                                let _ = runtime
-                                                    .desktop
-                                                    .inject_mouse_wheel(delta_x, delta_y);
+                                                continue;
                                             }
+                                            if runtime.desktop.inject_mouse_move(pt).is_err() {
+                                                continue;
+                                            }
+                                            if !matches!(
+                                                runtime.remote_app_backend.hit_test(
+                                                    &window_id,
+                                                    pt.desktop_x,
+                                                    pt.desktop_y,
+                                                ),
+                                                HitTestOutcome::Allowed { .. }
+                                            ) {
+                                                continue;
+                                            }
+                                            let _ = runtime
+                                                .desktop
+                                                .inject_mouse_wheel(delta_x, delta_y);
                                         }
                                     }
                                 }

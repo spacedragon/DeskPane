@@ -1298,6 +1298,28 @@ fn run_windows_display_pipeline<F>(
     }
 }
 
+/// Strictly monotonic timestamp wrapper over the capture backend's QPC time base
+/// so moving captured frames and static-screen IDR keyframes share one clock origin
+/// and never jump backward.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct MonotonicCaptureClock {
+    last_ts_us: u64,
+}
+
+#[cfg(any(windows, test))]
+impl MonotonicCaptureClock {
+    fn next(&mut self, sample_us: u64) -> u64 {
+        let ts = if self.last_ts_us == 0 {
+            sample_us
+        } else {
+            sample_us.max(self.last_ts_us.saturating_add(1))
+        };
+        self.last_ts_us = ts;
+        ts
+    }
+}
+
 /// Idle-tick helper for single-window pipelines: drains delayed encoder outputs
 /// on static screens and services an explicit `force_idr` request from the last
 /// converted surface when available.
@@ -1455,6 +1477,7 @@ fn run_windows_window_pipeline<F>(
         }
 
         let mut next_due = Instant::now();
+        let mut capture_clock = MonotonicCaptureClock::default();
         let mut closed = false;
         while !stop.load(Ordering::Acquire) {
             let now = Instant::now();
@@ -1468,13 +1491,18 @@ fn run_windows_window_pipeline<F>(
                 Ok(Some(f)) => f,
                 Ok(None) => {
                     // Drain any delayed encoder output even on a static screen,
-                    // and fulfill an explicit IDR request from the last converted surface.
+                    // and fulfill an explicit IDR request from the last converted surface
+                    // using the same QPC capture time base as moving frames.
                     let last_nv12 = converter.last_output_texture().cloned();
+                    let static_ts_us = backend.now_capture_ts_us();
                     let pending = drain_window_idle_step(
                         &mut encoder,
                         &force_idr,
                         last_nv12.as_ref(),
-                        |enc, surface| enc.encode_nv12(surface, monotonic_us(), true),
+                        |enc, surface| {
+                            let ts = capture_clock.next(static_ts_us);
+                            enc.encode_nv12(surface, ts, true)
+                        },
                         |enc| enc.drain_ready(),
                     );
                     match pending {
@@ -1569,7 +1597,8 @@ fn run_windows_window_pipeline<F>(
                 }
             };
             let need_idr = frame.force_idr || force_idr.swap(false, Ordering::AcqRel);
-            match encoder.encode_nv12(&nv12, frame.capture_ts_us, need_idr) {
+            let frame_ts_us = capture_clock.next(frame.capture_ts_us);
+            match encoder.encode_nv12(&nv12, frame_ts_us, need_idr) {
                 Ok(frames) => {
                     for encoded in frames {
                         if !on_event(StreamPipelineEvent::Frame(encoded)) {
@@ -1973,4 +2002,24 @@ fn window_idle_step_drains_delayed_final_frame_and_services_static_idr() {
     .unwrap();
     assert_eq!(no_surface, vec![7]);
     assert!(force_idr.load(Ordering::Acquire));
+
+    // Verify QPC-origin timestamps remain strictly monotonic across moving -> static IDR -> moving frames.
+    let mut clock = MonotonicCaptureClock::default();
+    let t1 = clock.next(500_000_000_000);
+    let t2 = clock.next(500_000_016_667);
+    let mut static_ts = 0u64;
+    force_idr.store(true, Ordering::Release);
+    let _ = drain_window_idle_step(
+        &mut delayed_queue,
+        &force_idr,
+        Some(&"last_nv12"),
+        |_, _| {
+            static_ts = clock.next(500_000_016_667); // same QPC tick on idle still strictly advances
+            Ok::<_, &'static str>(vec![1u32])
+        },
+        |_| Ok(Vec::new()),
+    )
+    .unwrap();
+    let t3 = clock.next(500_000_033_334);
+    assert!(t1 < t2 && t2 < static_ts && static_ts < t3);
 }

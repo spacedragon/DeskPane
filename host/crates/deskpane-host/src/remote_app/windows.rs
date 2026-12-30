@@ -45,9 +45,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::backend::{window_node_to_info, LaunchError, RemoteAppBackend, WindowInspection};
 use super::ownership::{
-    belongs_to_window_tree, evaluate_audio_isolation, foreground_belongs_to_tree,
-    hit_test_window_tree, independent_main_windows, is_independent_main_window, owned_popups_for,
-    HitTestOutcome, WindowNode,
+    belongs_to_window_tree_with_foreground, evaluate_audio_isolation, foreground_belongs_to_tree,
+    hit_test_window_tree_with_foreground, independent_main_windows, is_independent_main_window,
+    is_valid_main_window_identity, owned_popups_for_with_foreground, HitTestOutcome, WindowNode,
 };
 
 const WDA_NONE: u32 = 0;
@@ -114,6 +114,8 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             let _ = self.refresh_catalog();
         }
         let self_pid = unsafe { GetCurrentProcessId() };
+        let fg_hwnd = unsafe { GetForegroundWindow() } as usize as u64;
+        let fg = (fg_hwnd != 0).then_some(fg_hwnd);
         let nodes = snapshot_windows();
         let mains = independent_main_windows(&nodes, self_pid);
         let mut out = Vec::with_capacity(mains.len());
@@ -121,7 +123,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             let window_id = make_window_id(node.hwnd, node.pid);
             let app_id = query_process_exe_name(node.pid)
                 .and_then(|exe| self.lookup_catalog_app_id(&exe.to_ascii_lowercase()));
-            let popups = owned_popups_for(node, &nodes, self_pid);
+            let popups = owned_popups_for_with_foreground(node, &nodes, self_pid, fg);
             out.push(window_node_to_info(node, window_id, app_id, &popups));
             if out.len() >= REMOTE_APP_MAX_WINDOWS {
                 break;
@@ -173,7 +175,13 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 });
             if let Some(node) = candidate {
                 let window_id = make_window_id(node.hwnd, node.pid);
-                let popups = owned_popups_for(node, &nodes, self_pid);
+                let fg_hwnd = unsafe { GetForegroundWindow() } as usize as u64;
+                let popups = owned_popups_for_with_foreground(
+                    node,
+                    &nodes,
+                    self_pid,
+                    (fg_hwnd != 0).then_some(fg_hwnd),
+                );
                 let info = window_node_to_info(
                     node,
                     window_id,
@@ -212,14 +220,25 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         }
 
         let self_pid = unsafe { GetCurrentProcessId() };
+        let fg_hwnd = unsafe { GetForegroundWindow() } as usize as u64;
+        let fg = (fg_hwnd != 0).then_some(fg_hwnd);
         let nodes = snapshot_windows();
-        let node = nodes
-            .iter()
-            .find(|n| n.hwnd == hwnd && n.pid == expected_pid)?;
-        if !is_independent_main_window(node, self_pid) {
+        let direct_node;
+        let node = match nodes.iter().find(|n| n.hwnd == hwnd && n.pid == expected_pid) {
+            Some(found) => found,
+            None => {
+                // The HWND is still alive (`IsWindow` + PID + creation time verified above),
+                // so it is temporarily hidden or cloaked rather than closed.
+                direct_node = snapshot_single_hwnd(raw_hwnd, expected_pid)?;
+                &direct_node
+            }
+        };
+        // Reject structural non-main windows (e.g. owned #32770 dialogs), while allowing
+        // temporarily hidden, cloaked, or untitled live main windows to report Unavailable.
+        if !is_valid_main_window_identity(node, self_pid) {
             return None;
         }
-        let popups = owned_popups_for(node, &nodes, self_pid);
+        let popups = owned_popups_for_with_foreground(node, &nodes, self_pid, fg);
         let app_id = query_process_exe_name(node.pid)
             .and_then(|exe| self.lookup_catalog_app_id(&exe.to_ascii_lowercase()));
         let info = window_node_to_info(node, window_id.to_string(), app_id, &popups);
@@ -230,7 +249,6 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             self.service_mode,
             self.process_audio_supported(),
         );
-        let fg_hwnd = unsafe { GetForegroundWindow() } as usize as u64;
         let foreground_in_tree = foreground_belongs_to_tree(node, fg_hwnd, &nodes, self_pid);
 
         Some(WindowInspection {
@@ -249,6 +267,8 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             return HitTestOutcome::OutsideWindowTree;
         }
         let self_pid = unsafe { GetCurrentProcessId() };
+        let fg_hwnd = unsafe { GetForegroundWindow() } as usize as u64;
+        let fg = (fg_hwnd != 0).then_some(fg_hwnd);
         let nodes = snapshot_windows();
         let Some(main) = nodes.iter().find(|n| n.hwnd == hwnd && n.pid == expected_pid) else {
             return HitTestOutcome::OutsideWindowTree;
@@ -258,7 +278,8 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         }
 
         // First verify via z-ordered window tree snapshot.
-        let tree_result = hit_test_window_tree(main, desktop_x, desktop_y, &nodes, self_pid);
+        let tree_result =
+            hit_test_window_tree_with_foreground(main, desktop_x, desktop_y, &nodes, self_pid, fg);
         if !matches!(tree_result, HitTestOutcome::Allowed { .. }) {
             return tree_result;
         }
@@ -283,7 +304,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             return HitTestOutcome::Allowed { hit_hwnd: top_hwnd };
         }
         if let Some(hit_node) = nodes.iter().find(|n| n.hwnd == top_hwnd) {
-            if belongs_to_window_tree(main, hit_node, &nodes, self_pid) {
+            if belongs_to_window_tree_with_foreground(main, hit_node, &nodes, self_pid, fg) {
                 return HitTestOutcome::Allowed { hit_hwnd: top_hwnd };
             }
         }
@@ -509,6 +530,101 @@ fn is_process_elevated(pid: u32) -> bool {
         }
         CloseHandle(token);
         (elev_ok != 0 && elevation != 0) || high_integrity
+    }
+}
+
+fn snapshot_single_hwnd(hwnd: HWND, expected_pid: u32) -> Option<WindowNode> {
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let thread_id = GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid != expected_pid {
+            return None;
+        }
+        let is_visible = IsWindowVisible(hwnd) != 0;
+        let is_minimized = IsIconic(hwnd) != 0;
+        let mut cloaked: u32 = 0;
+        let is_cloaked = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+            && cloaked != 0;
+
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        ) == 0
+            || GetWindowRect(hwnd, &mut rect) != 0;
+
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+
+        let title_len = GetWindowTextLengthW(hwnd);
+        let title = if title_len > 0 {
+            let mut title_buf = vec![0u16; (title_len as usize) + 1];
+            let read = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            String::from_utf16_lossy(&title_buf[..read.max(0) as usize])
+        } else {
+            String::new()
+        };
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let owner_hwnd = GetWindow(hwnd, GW_OWNER) as usize as u64;
+        let root_owner_hwnd = GetAncestor(hwnd, GA_ROOTOWNER) as usize as u64;
+
+        let mut affinity: u32 = WDA_NONE;
+        let is_protected = GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 && affinity != WDA_NONE;
+        let dpi = GetDpiForWindow(hwnd);
+        let dpi_scale = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
+
+        let app_name = query_process_exe_path(pid)
+            .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(ToString::to_string))
+            .unwrap_or_else(|| class_name.clone());
+        let is_elevated = is_process_elevated(pid);
+
+        Some(WindowNode {
+            hwnd: hwnd as usize as u64,
+            pid,
+            thread_id,
+            owner_hwnd,
+            root_owner_hwnd,
+            class_name,
+            is_popup: (style & WS_POPUP) != 0,
+            is_tool_window: (ex_style & WS_EX_TOOLWINDOW) != 0,
+            is_app_window: (ex_style & WS_EX_APPWINDOW) != 0,
+            is_visible,
+            is_minimized,
+            is_cloaked,
+            is_elevated,
+            is_protected,
+            rect: RemoteWindowRect {
+                x: rect.left,
+                y: rect.top,
+                width: (rect.right - rect.left).max(0) as u32,
+                height: (rect.bottom - rect.top).max(0) as u32,
+            },
+            title,
+            app_name,
+            dpi_scale,
+        })
     }
 }
 

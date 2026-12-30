@@ -2027,7 +2027,7 @@ impl ActiveVideoStream {
         let status_notify = status_tx.clone();
         let sender_task = tokio::spawn(async move {
             let mut stats = UniMediaSendStats::default();
-            let mut last_notified: Option<VideoStreamStatus> = None;
+            let mut last_notified: Option<(u32, VideoStreamStatus)> = None;
             while let Some(Queued {
                 _release,
                 frame,
@@ -2036,6 +2036,13 @@ impl ActiveVideoStream {
                 ..
             }) = rx.recv().await
             {
+                let epoch_valid = {
+                    let g = lock_gate(&shared, "window_epoch_check");
+                    g.epoch == epoch
+                };
+                if !epoch_valid {
+                    continue;
+                }
                 let mut header = MediaDatagramHeader::video_uni_frame(
                     stream_id,
                     seq,
@@ -2063,12 +2070,13 @@ impl ActiveVideoStream {
                             stats.bytes_sent = stats.bytes_sent.saturating_add(packet.len() as u64);
                             let maybe_info = {
                                 let g = lock_gate(&shared, "window_status");
-                                g.format.clone()
+                                (g.epoch == epoch).then(|| g.format.clone()).flatten()
                             };
                             if let Some(info) = maybe_info {
-                                if last_notified.as_ref() != Some(&info) {
-                                    let _ = status_notify.send((token, info.clone()));
-                                    last_notified = Some(info);
+                                let key = (epoch, info.clone());
+                                if last_notified.as_ref() != Some(&key) {
+                                    let _ = status_notify.send((token, info));
+                                    last_notified = Some(key);
                                 }
                             }
                         } else {

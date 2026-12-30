@@ -6,6 +6,8 @@
 
 use deskpane_protocol::RemoteWindowRect;
 
+use super::ownership::{owned_popups_for_with_foreground, WindowNode};
+
 /// Even-aligned canvas dimensions for hardware NV12/HEVC/H.264 encoders.
 pub const MIN_WINDOW_CAPTURE_DIM: u32 = 16;
 pub const MAX_WINDOW_CAPTURE_DIM: u32 = 7680;
@@ -125,6 +127,37 @@ pub fn compute_composite_layout(
     })
 }
 
+/// Shared WGC popup filter built directly on `ownership::owned_popups_for_with_foreground`.
+///
+/// Guarantees that WGC composition and Host session input/focus ownership always apply
+/// the exact same classification rules:
+/// - Independent main windows (including titled ownerless `WS_POPUP`) are never composited.
+/// - Uncertain unowned popups on multi-window threads are excluded.
+/// - Protected (`WDA != WDA_NONE`) popups are excluded.
+/// - Returned in bottom-to-top paint order (reversing top-to-bottom z-order).
+pub fn select_wgc_owned_popups(
+    main_hwnd: u64,
+    nodes: &[WindowNode],
+    self_pid: u32,
+    foreground_hwnd: Option<u64>,
+) -> Vec<OwnedPopupRect> {
+    let Some(main) = nodes.iter().find(|n| n.hwnd == main_hwnd) else {
+        return Vec::new();
+    };
+    let mut out: Vec<OwnedPopupRect> =
+        owned_popups_for_with_foreground(main, nodes, self_pid, foreground_hwnd)
+            .into_iter()
+            .filter(|n| !n.is_protected && n.rect.width > 0 && n.rect.height > 0)
+            .map(|n| OwnedPopupRect {
+                hwnd: n.hwnd,
+                rect: n.rect,
+            })
+            .collect();
+    // `nodes` is top-to-bottom z-order; reverse so lower z-order paints first.
+    out.reverse();
+    out
+}
+
 #[cfg(windows)]
 mod win_impl {
     use std::ffi::c_void;
@@ -158,17 +191,23 @@ mod win_impl {
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetAncestor, GetClassNameW, GetWindow, GetWindowDisplayAffinity,
-        GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, GA_ROOTOWNER, GWL_STYLE, GW_OWNER, WS_POPUP,
+        EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
+        GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        WS_POPUP,
     };
 
-    use super::{align_even_dim, compute_composite_layout, OwnedPopupRect};
+    use super::{
+        align_even_dim, compute_composite_layout, select_wgc_owned_popups, OwnedPopupRect,
+        WindowNode,
+    };
     use crate::capture::{CaptureBackend, CaptureError, CapturedGpuFrame};
 
     const WDA_NONE: u32 = 0x0000_0000;
@@ -314,6 +353,11 @@ mod win_impl {
 
         pub fn composite_rect(&self) -> RemoteWindowRect {
             self.last_composite_rect
+        }
+
+        /// Samples the same QPC microsecond time base used by `acquire_frame`.
+        pub fn now_capture_ts_us(&self) -> u64 {
+            query_qpc_us(self.qpc_freq)
         }
 
         pub fn dimensions(&self) -> (u32, u32) {
@@ -676,132 +720,103 @@ mod win_impl {
     }
 
     fn enumerate_owned_popups(main_hwnd: HWND, main_pid: u32) -> Vec<OwnedPopupRect> {
-        enum ZEntry {
-            Main { hwnd: HWND },
-            DirectOwned { rect: OwnedPopupRect },
-            UnownedSameThreadPopup { rect: OwnedPopupRect },
-        }
-
         struct EnumCtx {
-            main_hwnd: HWND,
             main_pid: u32,
-            main_thread: u32,
-            entries: Vec<ZEntry>,
+            nodes: Vec<WindowNode>,
         }
 
         unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut EnumCtx);
-            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let is_visible = IsWindowVisible(hwnd).as_bool();
+            if !is_visible {
                 return BOOL(1);
             }
+            let is_minimized = IsIconic(hwnd).as_bool();
             let mut cloaked: u32 = 0;
-            if DwmGetWindowAttribute(
+            let is_cloaked = DwmGetWindowAttribute(
                 hwnd,
                 DWMWA_CLOAKED,
                 (&mut cloaked as *mut u32).cast(),
                 std::mem::size_of::<u32>() as u32,
             )
             .is_ok()
-                && cloaked != 0
-            {
+                && cloaked != 0;
+            if is_cloaked {
                 return BOOL(1);
             }
 
             let mut pid: u32 = 0;
-            let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let thread_id = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid != ctx.main_pid {
                 return BOOL(1);
             }
 
-            if hwnd == ctx.main_hwnd {
-                ctx.entries.push(ZEntry::Main { hwnd });
+            let Some(rect) = query_window_rect(hwnd) else {
                 return BOOL(1);
-            }
+            };
 
-            let owner = GetWindow(hwnd, GW_OWNER).unwrap_or(HWND(std::ptr::null_mut()));
-            let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
-            let direct_owned = owner == ctx.main_hwnd || root_owner == ctx.main_hwnd;
-            let mut unowned_popup = false;
+            let mut class_buf = [0u16; 128];
+            let class_len = GetClassNameW(hwnd, &mut class_buf);
+            let class_name = if class_len > 0 {
+                String::from_utf16_lossy(&class_buf[..class_len as usize])
+            } else {
+                String::new()
+            };
 
-            if !direct_owned && tid == ctx.main_thread && owner.0.is_null() {
-                let mut class_buf = [0u16; 64];
-                let len = GetClassNameW(hwnd, &mut class_buf);
-                let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-                let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-                if class_name == "#32768"
-                    || class_name == "ComboLBox"
-                    || (style & WS_POPUP.0) != 0
-                {
-                    unowned_popup = true;
-                } else if let Some(rect) = query_window_rect(hwnd) {
-                    if rect.width >= 32 && rect.height >= 32 {
-                        ctx.entries.push(ZEntry::Main { hwnd });
-                    }
-                    return BOOL(1);
-                }
-            }
+            let title_len = GetWindowTextLengthW(hwnd);
+            let title = if title_len > 0 {
+                let mut title_buf = vec![0u16; (title_len as usize) + 1];
+                let read = GetWindowTextW(hwnd, &mut title_buf);
+                String::from_utf16_lossy(&title_buf[..read.max(0) as usize])
+            } else {
+                String::new()
+            };
 
-            if !direct_owned && !unowned_popup {
-                return BOOL(1);
-            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let owner_hwnd = GetWindow(hwnd, GW_OWNER)
+                .unwrap_or(HWND(std::ptr::null_mut()))
+                .0 as usize as u64;
+            let root_owner_hwnd = GetAncestor(hwnd, GA_ROOTOWNER).0 as usize as u64;
 
             let mut affinity: u32 = WDA_NONE;
-            if GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok() && affinity != WDA_NONE {
-                return BOOL(1);
-            }
+            let is_protected =
+                GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok() && affinity != WDA_NONE;
 
-            if let Some(rect) = query_window_rect(hwnd) {
-                let popup = OwnedPopupRect {
-                    hwnd: hwnd.0 as usize as u64,
-                    rect,
-                };
-                if direct_owned {
-                    ctx.entries.push(ZEntry::DirectOwned { rect: popup });
-                } else {
-                    ctx.entries.push(ZEntry::UnownedSameThreadPopup { rect: popup });
-                }
-            }
+            ctx.nodes.push(WindowNode {
+                hwnd: hwnd.0 as usize as u64,
+                pid,
+                thread_id,
+                owner_hwnd,
+                root_owner_hwnd,
+                class_name,
+                is_popup: (style & WS_POPUP.0) != 0,
+                is_tool_window: (ex_style & WS_EX_TOOLWINDOW.0) != 0,
+                is_app_window: (ex_style & WS_EX_APPWINDOW.0) != 0,
+                is_visible,
+                is_minimized,
+                is_cloaked,
+                is_elevated: false,
+                is_protected,
+                rect,
+                title,
+                app_name: String::new(),
+                dpi_scale: 1.0,
+            });
             BOOL(1)
         }
 
-        let main_thread = unsafe { GetWindowThreadProcessId(main_hwnd, None) };
         let mut ctx = EnumCtx {
-            main_hwnd,
             main_pid,
-            main_thread,
-            entries: Vec::new(),
+            nodes: Vec::new(),
         };
         unsafe {
             let _ = EnumWindows(Some(callback), LPARAM(&mut ctx as *mut EnumCtx as isize));
         }
-
-        let topmost_main = ctx.entries.iter().find_map(|e| match e {
-            ZEntry::Main { hwnd } => Some(*hwnd),
-            _ => None,
-        });
-
-        let mut out = Vec::new();
-        for (idx, entry) in ctx.entries.iter().enumerate() {
-            match entry {
-                ZEntry::DirectOwned { rect } => out.push(*rect),
-                ZEntry::UnownedSameThreadPopup { rect } => {
-                    let owner = ctx.entries[idx + 1..]
-                        .iter()
-                        .find_map(|e| match e {
-                            ZEntry::Main { hwnd } => Some(*hwnd),
-                            _ => None,
-                        })
-                        .or(topmost_main);
-                    if owner == Some(main_hwnd) {
-                        out.push(*rect);
-                    }
-                }
-                ZEntry::Main { .. } => {}
-            }
-        }
-        // EnumWindows iterates top-to-bottom; reverse so lower z-order paints first.
-        out.reverse();
-        out
+        let self_pid = unsafe { GetCurrentProcessId() };
+        let fg_hwnd = unsafe { GetForegroundWindow() }.0 as usize as u64;
+        let fg = (fg_hwnd != 0).then_some(fg_hwnd);
+        select_wgc_owned_popups(main_hwnd.0 as usize as u64, &ctx.nodes, self_pid, fg)
     }
 
     fn capture_owned_popup_bgra(hwnd: HWND, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -928,5 +943,99 @@ mod tests {
         assert_eq!(layout.canvas_width, 800);
         assert_eq!(layout.canvas_height, 600);
         assert!(layout.popups.is_empty());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_node(
+        hwnd: u64,
+        pid: u32,
+        tid: u32,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        title: &str,
+    ) -> WindowNode {
+        WindowNode {
+            hwnd,
+            pid,
+            thread_id: tid,
+            owner_hwnd: 0,
+            root_owner_hwnd: 0,
+            class_name: "TestWindow".into(),
+            is_popup: false,
+            is_tool_window: false,
+            is_app_window: true,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+            is_elevated: false,
+            is_protected: false,
+            rect: RemoteWindowRect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            title: title.into(),
+            app_name: "App".into(),
+            dpi_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn wgc_excludes_borderless_ws_popup_main_window_and_assigns_menu_exclusively() {
+        let win_a = test_node(0x100, 5000, 1, 0, 0, 800, 600, "Main A");
+        // Borderless independent main window B: WS_POPUP with title and no owner!
+        let mut win_b = test_node(0x200, 5000, 1, 820, 0, 800, 600, "Main B");
+        win_b.is_popup = true;
+        win_b.is_app_window = false;
+
+        let mut menu = test_node(0x300, 5000, 1, 860, 40, 200, 240, "");
+        menu.class_name = "#32768".into();
+        menu.is_popup = true;
+        menu.is_app_window = false;
+
+        let mut dialog_a = test_node(0x101, 5000, 1, 100, 100, 320, 220, "Save As");
+        dialog_a.class_name = "#32770".into();
+        dialog_a.owner_hwnd = 0x100;
+        dialog_a.root_owner_hwnd = 0x100;
+        dialog_a.is_popup = true;
+        dialog_a.is_app_window = false;
+
+        // Z-order [B, A]: A MUST NOT composite independent borderless WS_POPUP window B!
+        let ba = vec![win_b.clone(), win_a.clone()];
+        assert!(select_wgc_owned_popups(win_a.hwnd, &ba, 9999, Some(win_b.hwnd)).is_empty());
+        assert!(select_wgc_owned_popups(win_a.hwnd, &ba, 9999, None).is_empty());
+
+        // Z-order [#32768, B, A]: ONLY B gets #32768; A gets neither B nor #32768!
+        let mba = vec![menu.clone(), win_b.clone(), win_a.clone()];
+        let popups_a = select_wgc_owned_popups(win_a.hwnd, &mba, 9999, Some(win_b.hwnd));
+        let popups_b = select_wgc_owned_popups(win_b.hwnd, &mba, 9999, Some(win_b.hwnd));
+        assert!(popups_a.is_empty(), "A must exclude both B and B's menu");
+        assert_eq!(popups_b.len(), 1);
+        assert_eq!(popups_b[0].hwnd, menu.hwnd);
+
+        // Even with fg=None, #32768 right above B in [#32768, B, A] belongs strictly to B, not A.
+        assert!(select_wgc_owned_popups(win_a.hwnd, &mba, 9999, None).is_empty());
+        assert_eq!(
+            select_wgc_owned_popups(win_b.hwnd, &mba, 9999, None)
+                .iter()
+                .map(|p| p.hwnd)
+                .collect::<Vec<_>>(),
+            vec![menu.hwnd]
+        );
+
+        // When foreground is an unrelated window (uncertain ownership), NEITHER A nor B claims #32768!
+        assert!(select_wgc_owned_popups(win_a.hwnd, &mba, 9999, Some(0x9999)).is_empty());
+        assert!(select_wgc_owned_popups(win_b.hwnd, &mba, 9999, Some(0x9999)).is_empty());
+
+        // Legitimate owned #32770 dialog belongs strictly to A (even if B is foreground) and never to B!
+        let with_dialog = vec![dialog_a.clone(), win_b.clone(), win_a.clone()];
+        let a_with_dlg = select_wgc_owned_popups(win_a.hwnd, &with_dialog, 9999, Some(win_b.hwnd));
+        let b_with_dlg = select_wgc_owned_popups(win_b.hwnd, &with_dialog, 9999, Some(win_b.hwnd));
+        assert_eq!(a_with_dlg.len(), 1);
+        assert_eq!(a_with_dlg[0].hwnd, dialog_a.hwnd);
+        assert!(b_with_dlg.is_empty());
     }
 }

@@ -1,12 +1,27 @@
 //! Registry of active remote single-application and catalog sessions plus
 //! unified exclusive graphical input control coordination across desktop and
 //! single-application sessions (ADR-0001).
+//!
+//! Ownership transitions serialize through `handoff_mu`, synchronously invoke
+//! the outgoing holder's revoke hook (releasing held keys/buttons and fencing
+//! any partial in-flight input frame) BEFORE granting control to the new
+//! controller, and advance a monotonic `control_generation` validated by both
+//! desktop and remote-app sessions.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use deskpane_protocol::{REMOTE_APP_MAX_STREAM_ID, REMOTE_APP_MIN_STREAM_ID};
 use tokio::sync::{oneshot, watch};
+
+/// Synchronous callback invoked BEFORE graphical control is granted to a new
+/// controller: releases any held keys/buttons on the outgoing session and marks
+/// any partially read in-flight frame stale.
+pub type ControlRevokeHook = Arc<dyn Fn() + Send + Sync>;
+
+fn noop_revoke_hook() -> ControlRevokeHook {
+    Arc::new(|| {})
+}
 
 /// Notification delivered to a live remote-app session when graphical input
 /// control changes (e.g. another client took over or a desktop session changed ownership).
@@ -21,12 +36,19 @@ struct RegisteredCatalog {
     cancel_tx: Option<oneshot::Sender<()>>,
 }
 
+struct RegisteredDesktop {
+    session_id: String,
+    client_id: String,
+    on_revoke: ControlRevokeHook,
+}
+
 struct RegisteredRemoteApp {
     client_id: String,
     _window_id: String,
     stream_id: u16,
     grant_tx: watch::Sender<ControlGrant>,
     cancel_tx: Option<oneshot::Sender<()>>,
+    on_revoke: ControlRevokeHook,
 }
 
 struct Inner {
@@ -34,9 +56,9 @@ struct Inner {
     control_generation: u64,
     /// Client currently holding graphical input control across desktop and remote-app sessions.
     controller_client_id: Option<String>,
-    /// Active full-desktop session `(desktop_session_id, client_id)`, if any.
-    desktop_session: Option<(String, String)>,
-    /// Notifies any active full-desktop session whenever `controller_client_id` changes.
+    /// Active full-desktop session, if any.
+    desktop_session: Option<RegisteredDesktop>,
+    /// Notifies any active full-desktop session whenever `controller_client_id` or generation changes.
     desktop_grant_tx: watch::Sender<(Option<String>, u64)>,
     apps: HashMap<String, RegisteredRemoteApp>,
     catalogs: HashMap<String, RegisteredCatalog>,
@@ -61,6 +83,7 @@ impl Default for Inner {
 
 #[derive(Clone, Default)]
 pub struct RemoteAppRegistry {
+    handoff_mu: Arc<Mutex<()>>,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -112,31 +135,80 @@ impl RemoteAppRegistry {
                 generation: gen,
             });
         }
-        let _ = inner.desktop_grant_tx.send((controller, gen));
+        inner.desktop_grant_tx.send_replace((controller, gen));
     }
 
-    /// Registers an active full-desktop session with the shared graphical control arbiter.
-    ///
-    /// - If graphical control is free, the desktop session acquires it automatically.
-    /// - If the previous desktop session (without remote-app sessions of its own) held control
-    ///   and was replaced by this desktop session, control transfers cleanly to the new desktop.
-    /// - If the same client already holds control via a remote-app session, they share it.
-    /// - If another client holds control via a remote-app session, desktop does NOT steal it
-    ///   and cannot inject input alongside the remote-app controller (ADR-0001).
+    fn collect_revoke_hooks(inner: &Inner, outgoing_client_id: &str) -> Vec<ControlRevokeHook> {
+        let mut hooks = Vec::new();
+        if let Some(desk) = &inner.desktop_session {
+            if desk.client_id == outgoing_client_id {
+                hooks.push(desk.on_revoke.clone());
+            }
+        }
+        for app in inner.apps.values() {
+            if app.client_id == outgoing_client_id {
+                hooks.push(app.on_revoke.clone());
+            }
+        }
+        hooks
+    }
+
+    /// Registers an active full-desktop session without a custom revoke hook (for unit tests).
     pub fn register_desktop(
         &self,
         desktop_session_id: &str,
         client_id: &str,
     ) -> watch::Receiver<(Option<String>, u64)> {
-        let mut inner = self.inner.lock().unwrap();
-        let prev_desktop_client = inner.desktop_session.as_ref().map(|(_, cid)| cid.clone());
-        inner.desktop_session = Some((desktop_session_id.to_string(), client_id.to_string()));
+        self.register_desktop_with_hook(desktop_session_id, client_id, noop_revoke_hook())
+    }
 
-        let replaced_desktop_only_holder = prev_desktop_client.as_deref().is_some_and(|prev| {
-            inner.controller_client_id.as_deref() == Some(prev)
-                && !inner.apps.values().any(|s| s.client_id == prev)
+    /// Registers an active full-desktop session with a synchronous revoke hook.
+    ///
+    /// - If graphical control is free, the desktop session acquires it automatically.
+    /// - If the previous desktop session (without remote-app sessions of its own) held control
+    ///   and was replaced by this desktop session, its revoke hook runs before transferring control.
+    /// - If the same client already holds control via a remote-app session, they share it.
+    /// - If another client holds control via a remote-app session, desktop starts read-only
+    ///   (ADR-0001) and can reclaim in place via `desktop_takeover`.
+    pub fn register_desktop_with_hook(
+        &self,
+        desktop_session_id: &str,
+        client_id: &str,
+        on_revoke: ControlRevokeHook,
+    ) -> watch::Receiver<(Option<String>, u64)> {
+        let _handoff = self.handoff_mu.lock().unwrap();
+        let hooks_to_run = {
+            let mut inner = self.inner.lock().unwrap();
+            let replaced_desktop_only_holder = inner
+                .desktop_session
+                .as_ref()
+                .map(|d| d.client_id.clone())
+                .filter(|prev| {
+                    prev != client_id
+                        && inner.controller_client_id.as_deref() == Some(prev.as_str())
+                        && !inner.apps.values().any(|s| s.client_id == *prev)
+                });
+            if let Some(prev_client) = replaced_desktop_only_holder {
+                let hooks = Self::collect_revoke_hooks(&inner, &prev_client);
+                inner.controller_client_id = None;
+                inner.control_generation = inner.control_generation.wrapping_add(1);
+                hooks
+            } else {
+                Vec::new()
+            }
+        };
+
+        for hook in hooks_to_run {
+            hook();
+        }
+
+        let mut inner = self.inner.lock().unwrap();
+        inner.desktop_session = Some(RegisteredDesktop {
+            session_id: desktop_session_id.to_string(),
+            client_id: client_id.to_string(),
+            on_revoke,
         });
-        if inner.controller_client_id.is_none() || replaced_desktop_only_holder {
+        if inner.controller_client_id.is_none() {
             inner.controller_client_id = Some(client_id.to_string());
             Self::publish_grants(&mut inner);
         }
@@ -147,11 +219,12 @@ impl RemoteAppRegistry {
     /// If the client still has remote-app sessions online, it keeps control; otherwise
     /// control is released immediately without promoting read-only viewers (ADR-0001).
     pub fn unregister_desktop(&self, desktop_session_id: &str, client_id: &str) {
+        let _handoff = self.handoff_mu.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
         let matched = inner
             .desktop_session
             .as_ref()
-            .is_some_and(|(sid, cid)| sid == desktop_session_id && cid == client_id);
+            .is_some_and(|d| d.session_id == desktop_session_id && d.client_id == client_id);
         if !matched {
             return;
         }
@@ -173,23 +246,70 @@ impl RemoteAppRegistry {
         inner
             .desktop_session
             .as_ref()
-            .is_some_and(|(sid, cid)| sid == desktop_session_id && cid == client_id)
+            .is_some_and(|d| d.session_id == desktop_session_id && d.client_id == client_id)
             && inner.controller_client_id.as_deref() == Some(client_id)
     }
 
-    /// Explicitly grants desktop control to `client_id` (demoting any remote-app sessions
-    /// of other clients).
-    pub fn desktop_takeover(&self, desktop_session_id: &str, client_id: &str) {
+    /// Synchronous generation-checked gate for full-desktop input injection.
+    pub fn desktop_is_controller(
+        &self,
+        desktop_session_id: &str,
+        client_id: &str,
+        expected_generation: u64,
+    ) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.control_generation == expected_generation
+            && inner
+                .desktop_session
+                .as_ref()
+                .is_some_and(|d| d.session_id == desktop_session_id && d.client_id == client_id)
+            && inner.controller_client_id.as_deref() == Some(client_id)
+    }
+
+    /// Explicit in-place takeover by an active full-desktop session.
+    /// Synchronously releases the outgoing controller's held input BEFORE granting
+    /// control to this desktop session and advancing `control_generation`.
+    pub fn desktop_takeover(&self, desktop_session_id: &str, client_id: &str) -> Option<u64> {
+        let _handoff = self.handoff_mu.lock().unwrap();
+        let hooks_to_run = {
+            let mut inner = self.inner.lock().unwrap();
+            let valid_desktop = inner
+                .desktop_session
+                .as_ref()
+                .is_some_and(|d| d.session_id == desktop_session_id && d.client_id == client_id);
+            if !valid_desktop {
+                return None;
+            }
+            if inner.controller_client_id.as_deref() == Some(client_id) {
+                return Some(inner.control_generation);
+            }
+            let hooks = inner
+                .controller_client_id
+                .clone()
+                .map(|prev| Self::collect_revoke_hooks(&inner, &prev))
+                .unwrap_or_default();
+            // Revoke outgoing controller immediately before running release hooks.
+            inner.controller_client_id = None;
+            inner.control_generation = inner.control_generation.wrapping_add(1);
+            hooks
+        };
+
+        for hook in hooks_to_run {
+            hook();
+        }
+
         let mut inner = self.inner.lock().unwrap();
-        if inner
+        let still_valid = inner
             .desktop_session
             .as_ref()
-            .is_some_and(|(sid, cid)| sid == desktop_session_id && cid == client_id)
-            && inner.controller_client_id.as_deref() != Some(client_id)
-        {
-            inner.controller_client_id = Some(client_id.to_string());
+            .is_some_and(|d| d.session_id == desktop_session_id && d.client_id == client_id);
+        if !still_valid {
             Self::publish_grants(&mut inner);
+            return None;
         }
+        inner.controller_client_id = Some(client_id.to_string());
+        Self::publish_grants(&mut inner);
+        Some(inner.control_generation)
     }
 
     /// Synchronous generation-checked gate for single-application input injection.
@@ -221,8 +341,7 @@ impl RemoteAppRegistry {
         )
     }
 
-    /// Registers a new remote single-app session, allocates its unique `stream_id`,
-    /// and atomically evaluates shared graphical input control per ADR-0001.
+    /// Registers a new remote single-app session without a custom revoke hook (for unit tests).
     pub fn register_app(
         &self,
         session_id: String,
@@ -231,6 +350,27 @@ impl RemoteAppRegistry {
         requested_stream_id: Option<u16>,
     ) -> Result<(RemoteAppSessionGuard, watch::Receiver<ControlGrant>, oneshot::Receiver<()>), String>
     {
+        self.register_app_with_hook(
+            session_id,
+            client_id,
+            window_id,
+            requested_stream_id,
+            noop_revoke_hook(),
+        )
+    }
+
+    /// Registers a new remote single-app session with a synchronous revoke hook, allocates
+    /// its unique `stream_id`, and atomically evaluates shared graphical input control (ADR-0001).
+    pub fn register_app_with_hook(
+        &self,
+        session_id: String,
+        client_id: String,
+        window_id: String,
+        requested_stream_id: Option<u16>,
+        on_revoke: ControlRevokeHook,
+    ) -> Result<(RemoteAppSessionGuard, watch::Receiver<ControlGrant>, oneshot::Receiver<()>), String>
+    {
+        let _handoff = self.handoff_mu.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
         let stream_id = allocate_stream_id(&mut inner, requested_stream_id)?;
 
@@ -238,9 +378,9 @@ impl RemoteAppRegistry {
             None => {
                 inner.controller_client_id = Some(client_id.clone());
                 inner.control_generation = inner.control_generation.wrapping_add(1);
-                let _ = inner
+                inner
                     .desktop_grant_tx
-                    .send((inner.controller_client_id.clone(), inner.control_generation));
+                    .send_replace((inner.controller_client_id.clone(), inner.control_generation));
                 false
             }
             Some(holder) if holder == client_id => false,
@@ -262,6 +402,7 @@ impl RemoteAppRegistry {
                 stream_id,
                 grant_tx,
                 cancel_tx: Some(cancel_tx),
+                on_revoke,
             },
         );
         Ok((
@@ -276,11 +417,47 @@ impl RemoteAppRegistry {
     }
 
     /// Explicit manual takeover (ADR-0001): transfers graphical input control to `client_id`.
-    /// All remote-app sessions AND any active desktop session of the former holder are
-    /// immediately notified and demoted to read-only.
+    /// Synchronously invokes the outgoing controller's revoke hooks (releasing held keys/buttons
+    /// and fencing any partial in-flight input frame) BEFORE granting control and notifying
+    /// all remote-app sessions and any active desktop session.
     pub fn takeover(&self, client_id: &str) -> Option<u64> {
+        let _handoff = self.handoff_mu.lock().unwrap();
+        let hooks_to_run = {
+            let mut inner = self.inner.lock().unwrap();
+            let registered = inner.apps.values().any(|s| s.client_id == client_id)
+                || inner
+                    .desktop_session
+                    .as_ref()
+                    .is_some_and(|d| d.client_id == client_id);
+            if !registered {
+                return None;
+            }
+            if inner.controller_client_id.as_deref() == Some(client_id) {
+                return Some(inner.control_generation);
+            }
+            let hooks = inner
+                .controller_client_id
+                .clone()
+                .map(|prev| Self::collect_revoke_hooks(&inner, &prev))
+                .unwrap_or_default();
+            // Revoke outgoing controller immediately before running release hooks.
+            inner.controller_client_id = None;
+            inner.control_generation = inner.control_generation.wrapping_add(1);
+            hooks
+        };
+
+        for hook in hooks_to_run {
+            hook();
+        }
+
         let mut inner = self.inner.lock().unwrap();
-        if !inner.apps.values().any(|s| s.client_id == client_id) {
+        let still_registered = inner.apps.values().any(|s| s.client_id == client_id)
+            || inner
+                .desktop_session
+                .as_ref()
+                .is_some_and(|d| d.client_id == client_id);
+        if !still_registered {
+            Self::publish_grants(&mut inner);
             return None;
         }
         inner.controller_client_id = Some(client_id.to_string());
@@ -297,6 +474,7 @@ impl RemoteAppRegistry {
     }
 
     fn unregister_app(&self, session_id: &str) {
+        let _handoff = self.handoff_mu.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
         let Some(removed) = inner.apps.remove(session_id) else {
             return;
@@ -313,7 +491,7 @@ impl RemoteAppRegistry {
             let still_has_desktop = inner
                 .desktop_session
                 .as_ref()
-                .is_some_and(|(_, cid)| cid == removed.client_id.as_str());
+                .is_some_and(|d| d.client_id == removed.client_id.as_str());
             if !still_has_app && !still_has_desktop {
                 inner.controller_client_id = None;
                 Self::publish_grants(&mut inner);
@@ -322,6 +500,7 @@ impl RemoteAppRegistry {
     }
 
     pub fn close_client(&self, client_id: &str) -> usize {
+        let _handoff = self.handoff_mu.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
         let mut closed = 0;
         inner.catalogs.retain(|_, c| {
@@ -355,7 +534,7 @@ impl RemoteAppRegistry {
             && !inner
                 .desktop_session
                 .as_ref()
-                .is_some_and(|(_, cid)| cid == client_id)
+                .is_some_and(|d| d.client_id == client_id)
         {
             inner.controller_client_id = None;
             Self::publish_grants(&mut inner);
@@ -364,6 +543,7 @@ impl RemoteAppRegistry {
     }
 
     pub fn close_all(&self) -> usize {
+        let _handoff = self.handoff_mu.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
         let mut closed = 0;
         for (_, mut c) in inner.catalogs.drain() {
@@ -414,6 +594,8 @@ fn allocate_stream_id(inner: &mut Inner, requested: Option<u16>) -> Result<u16, 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -422,7 +604,9 @@ mod tests {
 
         // Client A opens desktop + app -> both share control.
         let mut desktop_rx = reg.register_desktop("desk-1", "client-a");
+        let desk_gen = desktop_rx.borrow().1;
         assert!(reg.desktop_accepts_input("desk-1", "client-a"));
+        assert!(reg.desktop_is_controller("desk-1", "client-a", desk_gen));
         let (g_a1, rx_a1, _c1) = reg
             .register_app("s-a1".into(), "client-a".into(), "win:1".into(), Some(10))
             .unwrap();
@@ -452,7 +636,7 @@ mod tests {
         assert!(!reg.desktop_accepts_input("desk-2", "client-a"));
         assert_eq!(desktop_rx.borrow_and_update().0.as_deref(), Some("client-b"));
 
-        // Even if Desktop B connects while App A (or B) controls, there is NEVER split control:
+        // Even if Desktop C connects while App B controls, there is NEVER split control:
         let _desk_c = reg.register_desktop("desk-3", "client-c");
         assert!(
             !reg.desktop_accepts_input("desk-3", "client-c"),
@@ -460,15 +644,54 @@ mod tests {
         );
         assert!(reg.is_controller("client-b", gen_b));
 
-        // Disconnecting A's sessions does NOT release B's control.
-        reg.unregister_desktop("desk-2", "client-a");
-        drop(g_a1);
-        assert_eq!(reg.controller_client_id().as_deref(), Some("client-b"));
+        // Desktop C can reclaim control in place via desktop_takeover -> App B becomes read-only!
+        let gen_c = reg.desktop_takeover("desk-3", "client-c").unwrap();
+        assert!(reg.desktop_is_controller("desk-3", "client-c", gen_c));
+        assert!(!reg.is_controller("client-b", gen_b));
+        assert!(rx_b1.borrow().read_only);
 
-        // Closing B's last graphical session releases control immediately without auto-promoting C!
+        // Disconnecting A and B does NOT release C's control.
+        drop(g_a1);
         drop(g_b1);
-        assert_eq!(reg.controller_client_id(), None);
-        assert!(!reg.desktop_accepts_input("desk-3", "client-c"));
+        assert_eq!(reg.controller_client_id().as_deref(), Some("client-c"));
+
+        // Closing C's desktop releases control immediately.
         reg.unregister_desktop("desk-3", "client-c");
+        assert_eq!(reg.controller_client_id(), None);
+    }
+
+    #[test]
+    fn rapid_synchronous_handoffs_invoke_release_hooks_before_granting_new_control() {
+        let reg = RemoteAppRegistry::new();
+        let a_releases = Arc::new(AtomicUsize::new(0));
+        let b_releases = Arc::new(AtomicUsize::new(0));
+
+        let a_cnt = a_releases.clone();
+        let (_ga, _rxa, _ca) = reg
+            .register_app_with_hook(
+                "s-a".into(),
+                "client-a".into(),
+                "win:1".into(),
+                Some(11),
+                Arc::new(move || {
+                    a_cnt.fetch_add(1, Ordering::AcqRel);
+                }),
+            )
+            .unwrap();
+
+        let b_cnt = b_releases.clone();
+        let _desk_b = reg.register_desktop_with_hook(
+            "desk-b",
+            "client-b",
+            Arc::new(move || {
+                b_cnt.fetch_add(1, Ordering::AcqRel);
+            }),
+        );
+
+        // Synchronous A -> B -> A without any async yields MUST invoke both release hooks!
+        assert!(reg.desktop_takeover("desk-b", "client-b").is_some());
+        assert_eq!(a_releases.load(Ordering::Acquire), 1);
+        assert!(reg.takeover("client-a").is_some());
+        assert_eq!(b_releases.load(Ordering::Acquire), 1);
     }
 }

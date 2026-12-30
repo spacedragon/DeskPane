@@ -5,6 +5,7 @@ use thiserror::Error;
 pub mod dxgi;
 #[cfg(any(windows, test))]
 mod first_image;
+pub mod ownership;
 pub mod region;
 pub mod wgc;
 

@@ -10,9 +10,9 @@ use deskpane_protocol::{
 };
 
 use super::ownership::{
-    evaluate_audio_isolation, foreground_belongs_to_tree, hit_test_window_tree,
-    independent_main_windows, is_independent_main_window, owned_popups_for, HitTestOutcome,
-    WindowNode,
+    evaluate_audio_isolation, foreground_belongs_to_tree, hit_test_window_tree_with_foreground,
+    independent_main_windows, is_independent_main_window, is_valid_main_window_identity,
+    owned_popups_for_with_foreground, HitTestOutcome, WindowNode,
 };
 
 #[derive(Debug, Clone)]
@@ -131,6 +131,12 @@ pub fn window_node_to_info(
         (false, Some("deskpane:app_window_elevated".into()))
     } else if node.is_protected {
         (false, Some("deskpane:app_window_protected".into()))
+    } else if !node.is_visible
+        || node.is_cloaked
+        || (!node.is_minimized
+            && (node.title.trim().is_empty() || node.rect.width < 32 || node.rect.height < 32))
+    {
+        (false, Some("deskpane:app_window_unavailable".into()))
     } else {
         (true, None)
     };
@@ -319,6 +325,7 @@ impl RemoteAppBackend for MockRemoteAppBackend {
 
     fn list_windows(&self) -> Result<Vec<RemoteWindowInfo>, String> {
         let st = self.state.lock().unwrap();
+        let fg = (st.foreground_hwnd != 0).then_some(st.foreground_hwnd);
         let mains = independent_main_windows(&st.nodes, 0);
         Ok(mains
             .into_iter()
@@ -328,7 +335,7 @@ impl RemoteAppBackend for MockRemoteAppBackend {
                     .get(&n.hwnd)
                     .cloned()
                     .unwrap_or_else(|| format!("win:{:08x}:{}:1", n.hwnd, n.pid));
-                let popups = owned_popups_for(n, &st.nodes, 0);
+                let popups = owned_popups_for_with_foreground(n, &st.nodes, 0, fg);
                 window_node_to_info(n, id, st.window_app_ids.get(&n.hwnd).cloned(), &popups)
             })
             .collect())
@@ -385,10 +392,13 @@ impl RemoteAppBackend for MockRemoteAppBackend {
     fn inspect_window(&self, window_id: &str) -> Option<WindowInspection> {
         let st = self.state.lock().unwrap();
         let node = Self::find_by_window_id(&st, window_id)?;
-        if !is_independent_main_window(node, 0) {
+        // Reject structural non-main windows (e.g. owned #32770 dialogs), while keeping
+        // temporarily hidden, cloaked, or untitled live main windows alive as Unavailable.
+        if !is_valid_main_window_identity(node, 0) {
             return None;
         }
-        let popups = owned_popups_for(node, &st.nodes, 0);
+        let fg = (st.foreground_hwnd != 0).then_some(st.foreground_hwnd);
+        let popups = owned_popups_for_with_foreground(node, &st.nodes, 0, fg);
         let info = window_node_to_info(
             node,
             window_id.to_string(),
@@ -420,7 +430,8 @@ impl RemoteAppBackend for MockRemoteAppBackend {
         if !is_independent_main_window(node, 0) {
             return HitTestOutcome::OutsideWindowTree;
         }
-        hit_test_window_tree(node, desktop_x, desktop_y, &st.nodes, 0)
+        let fg = (st.foreground_hwnd != 0).then_some(st.foreground_hwnd);
+        hit_test_window_tree_with_foreground(node, desktop_x, desktop_y, &st.nodes, 0, fg)
     }
 
     fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String> {
@@ -466,7 +477,12 @@ impl RemoteAppBackend for MockRemoteAppBackend {
         let cloned = node.clone();
         st.resize_requests
             .push((window_id.to_string(), width, height));
-        let popups = owned_popups_for(&cloned, &st.nodes, 0);
+        let popups = owned_popups_for_with_foreground(
+            &cloned,
+            &st.nodes,
+            0,
+            (st.foreground_hwnd != 0).then_some(st.foreground_hwnd),
+        );
         Ok(window_node_to_info(
             &cloned,
             window_id.to_string(),
@@ -491,7 +507,12 @@ impl RemoteAppBackend for MockRemoteAppBackend {
         node.rect.y = y;
         let cloned = node.clone();
         st.move_requests.push((window_id.to_string(), x, y));
-        let popups = owned_popups_for(&cloned, &st.nodes, 0);
+        let popups = owned_popups_for_with_foreground(
+            &cloned,
+            &st.nodes,
+            0,
+            (st.foreground_hwnd != 0).then_some(st.foreground_hwnd),
+        );
         Ok(window_node_to_info(
             &cloned,
             window_id.to_string(),

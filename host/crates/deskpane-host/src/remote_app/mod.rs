@@ -13,5 +13,5 @@ pub use backend::{
     RemoteAppBackend, UnsupportedRemoteAppBackend, WindowInspection,
 };
 pub use ownership::{HitTestOutcome, WindowNode};
-pub use registry::{ControlGrant, RemoteAppRegistry};
+pub use registry::{ControlGrant, ControlRevokeHook, RemoteAppRegistry};
 pub use session::{handle_app_catalog_session, handle_remote_app_session};
