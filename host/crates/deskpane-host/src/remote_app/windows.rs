@@ -191,7 +191,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
 
     fn inspect_window(&self, window_id: &str) -> Option<WindowInspection> {
         let (hwnd, expected_pid, expected_ctime) = parse_window_id(window_id)?;
-        let raw_hwnd = hwnd as HWND;
+        let raw_hwnd = hwnd as usize as HWND;
         unsafe {
             if IsWindow(raw_hwnd) == 0 {
                 return None;
@@ -220,7 +220,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             self.service_mode,
             self.process_audio_supported(),
         );
-        let fg_hwnd = unsafe { GetForegroundWindow() } as u64;
+        let fg_hwnd = unsafe { GetForegroundWindow() } as usize as u64;
         let foreground_in_tree = foreground_belongs_to_tree(node, fg_hwnd, &nodes, self_pid);
 
         Some(WindowInspection {
@@ -260,7 +260,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 0u64
             } else {
                 let root = GetAncestor(hit, GA_ROOT);
-                (if root.is_null() { hit } else { root }) as u64
+                (if root.is_null() { hit } else { root }) as usize as u64
             }
         };
         if top_hwnd == 0 {
@@ -283,7 +283,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let (hwnd, expected_pid, expected_ctime) =
             parse_window_id(window_id).ok_or_else(|| "deskpane:app_not_found".to_string())?;
         verify_live_hwnd(hwnd, expected_pid, expected_ctime)?;
-        let raw_hwnd = hwnd as HWND;
+        let raw_hwnd = hwnd as usize as HWND;
         unsafe {
             if restore && IsIconic(raw_hwnd) != 0 {
                 ShowWindow(raw_hwnd, SW_RESTORE);
@@ -302,7 +302,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let (hwnd, expected_pid, expected_ctime) =
             parse_window_id(window_id).ok_or_else(|| "deskpane:app_not_found".to_string())?;
         verify_live_hwnd(hwnd, expected_pid, expected_ctime)?;
-        let raw_hwnd = hwnd as HWND;
+        let raw_hwnd = hwnd as usize as HWND;
         unsafe {
             if IsIconic(raw_hwnd) != 0 {
                 ShowWindow(raw_hwnd, SW_RESTORE);
@@ -329,7 +329,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let (hwnd, expected_pid, expected_ctime) =
             parse_window_id(window_id).ok_or_else(|| "deskpane:app_not_found".to_string())?;
         verify_live_hwnd(hwnd, expected_pid, expected_ctime)?;
-        let raw_hwnd = hwnd as HWND;
+        let raw_hwnd = hwnd as usize as HWND;
         unsafe {
             let ok = SetWindowPos(
                 raw_hwnd,
@@ -353,7 +353,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let (hwnd, expected_pid, expected_ctime) =
             parse_window_id(window_id).ok_or_else(|| "deskpane:app_not_found".to_string())?;
         verify_live_hwnd(hwnd, expected_pid, expected_ctime)?;
-        let raw_hwnd = hwnd as HWND;
+        let raw_hwnd = hwnd as usize as HWND;
         // Graceful WM_CLOSE only — never TerminateProcess so save prompts stay visible.
         let ok = unsafe { PostMessageW(raw_hwnd, WM_CLOSE, 0, 0) };
         if ok == 0 {
@@ -367,7 +367,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
 }
 
 fn verify_live_hwnd(hwnd: u64, expected_pid: u32, expected_ctime: u64) -> Result<(), String> {
-    let raw_hwnd = hwnd as HWND;
+    let raw_hwnd = hwnd as usize as HWND;
     unsafe {
         if IsWindow(raw_hwnd) == 0 {
             return Err("deskpane:app_window_closed".into());
@@ -564,8 +564,8 @@ fn snapshot_windows() -> Vec<WindowNode> {
 
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let owner_hwnd = GetWindow(hwnd, GW_OWNER) as u64;
-        let root_owner_hwnd = GetAncestor(hwnd, GA_ROOTOWNER) as u64;
+        let owner_hwnd = GetWindow(hwnd, GW_OWNER) as usize as u64;
+        let root_owner_hwnd = GetAncestor(hwnd, GA_ROOTOWNER) as usize as u64;
 
         let mut affinity: u32 = WDA_NONE;
         let is_protected = GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 && affinity != WDA_NONE;
@@ -578,7 +578,7 @@ fn snapshot_windows() -> Vec<WindowNode> {
         let is_elevated = is_process_elevated(pid);
 
         out.push(WindowNode {
-            hwnd: hwnd as u64,
+            hwnd: hwnd as usize as u64,
             pid,
             thread_id,
             owner_hwnd,

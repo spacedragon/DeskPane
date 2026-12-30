@@ -350,7 +350,7 @@ mod win_impl {
             };
             // Initialize to dark opaque neutral slate so any padding/halo gap never leaks pixels.
             let mut init_pixels = vec![0u8; (width as usize) * (height as usize) * 4];
-            for px in init_pixels.chunks_exact_mut(4) {
+            for px in init_pixels.as_chunks_mut::<4>().0 {
                 px[0] = 0x18;
                 px[1] = 0x18;
                 px[2] = 0x1B;
@@ -375,7 +375,7 @@ mod win_impl {
 
         fn clear_canvas_bg(&self, canvas: &ID3D11Texture2D, width: u32, height: u32) {
             let mut bg = vec![0u8; (width as usize) * (height as usize) * 4];
-            for px in bg.chunks_exact_mut(4) {
+            for px in bg.as_chunks_mut::<4>().0 {
                 px[0] = 0x18;
                 px[1] = 0x18;
                 px[2] = 0x1B;
@@ -784,7 +784,7 @@ mod win_impl {
             let out = if ok && !bits.is_null() {
                 let len = (width as usize) * (height as usize) * 4;
                 let mut buf = std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec();
-                for px in buf.chunks_exact_mut(4) {
+                for px in buf.as_chunks_mut::<4>().0 {
                     px[3] = 0xFF;
                 }
                 Some((width, height, buf))

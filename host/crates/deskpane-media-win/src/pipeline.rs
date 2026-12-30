@@ -1389,7 +1389,7 @@ fn run_windows_window_pipeline<F>(
                 config.color_matrix,
                 policy::PixelFormat::Nv12,
                 None,
-                &initial_bps,
+                initial_bps,
             )
             .map_err(|(e, _)| e.to_string())?;
             Ok::<_, String>((conv, enc, diag))
