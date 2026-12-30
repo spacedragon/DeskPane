@@ -49,11 +49,11 @@ Each read returns a snapshot. Output may wake a read before the Host reports exi
 
 Revocation, cancellation and Stop All prevent a pending read from returning its snapshot when observed by the dispatcher before its final authorization check. The dispatcher completes before the IPC writer delivers the response. A cancellation notification cannot retract a completed response, even if the agent has yet to read the full line.
 
-### P4 — Authorization Boundary Ready, Remote Single-Application Backend Pending
+### P4 — Single-application control remains unavailable through MCP
 
-P4 tools (`list_apps`, `launch_app`, `attach_window`, `capture_window`, `mouse_click`, `key_press`) enforce independent per-app and per-window authorization, `target_generation` focus validation (expired clicks or keys after a focus change never hit another window or the desktop), in-flight cancellation, and key release on Stop All.
+The Windows Host supports separate application catalog and window sessions. A terminal connection requests only a terminal session. Its handshake leaves application streaming and application audio disabled, and the Host returns no catalog or window session. Granting terminal access never grants application or desktop control.
 
-In this PR, the production client wires `UnavailableRemoteAppProvider`, which fails closed with `single_app_unavailable` because the P3 remote single-application client service (`client-gpui/src/remote_app/`) is being developed in parallel and has not landed yet. Simulated single-application capability is never reported as delivered. Once `client-gpui/src/remote_app/` lands, it will plug directly into the coordinated `RemoteAppProvider` trait in `client-gpui/src/mcp/remote_app.rs`.
+The production Mac client still uses `UnavailableRemoteAppProvider`. Calls to `list_apps`, `launch_app`, `attach_window`, `capture_window`, `mouse_click` and `key_press` require separate grants and return `single_app_unavailable` after authorization. Tests use a simulated provider to check window scope, focus changes, cancellation and key release. Enabling these tools requires a separate client integration with verified target binding, frame freshness and input isolation.
 
 ## Connecting a Local MCP Client (Stdio Bridge)
 

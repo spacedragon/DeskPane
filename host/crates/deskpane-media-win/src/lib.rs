@@ -23,9 +23,13 @@ pub use pipeline::{StreamPipelineConfig, StreamPipelineEvent, StreamPipelineHand
 #[cfg(windows)]
 pub use audio::pipeline::spawn_audio_stream_pipeline;
 #[cfg(windows)]
+pub use audio::process_loopback::WasapiProcessLoopbackBackend;
+#[cfg(windows)]
 pub use audio::wasapi::WasapiSystemLoopbackBackend;
 #[cfg(windows)]
 pub use capture::dxgi::{DxgiCaptureBackend, DxgiCursorProvider};
+#[cfg(windows)]
+pub use capture::wgc::WgcCaptureBackend;
 #[cfg(windows)]
 pub use color::d3d11_ayuv::D3d11AyuvConverter;
 #[cfg(windows)]

@@ -4350,6 +4350,8 @@ mod close_confirmation {
             displays: vec![],
             route_ticket: None,
             file_transfer: None,
+            app_catalog: None,
+            remote_app: None,
             terminal: Some(TerminalWelcome {
                 session_id: "remote".into(),
                 resumed: false,
@@ -4365,6 +4367,12 @@ mod close_confirmation {
             else {
                 panic!("expected terminal hello");
             };
+            assert!(matches!(
+                hello.session,
+                Some(deskpane_protocol::SessionRequest::Terminal { .. })
+            ));
+            assert!(hello.capabilities.terminal);
+            assert!(!hello.capabilities.remote_apps && !hello.capabilities.remote_app_audio);
             assert_eq!(
                 hello.client_id,
                 store.hosts[0].client_id(store.client_id.clone())

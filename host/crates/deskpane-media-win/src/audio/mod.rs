@@ -1,5 +1,6 @@
 pub mod opus_enc;
 pub mod pipeline;
+pub mod process_loopback;
 #[cfg(windows)]
 pub mod wasapi;
 

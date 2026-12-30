@@ -5,7 +5,9 @@ use thiserror::Error;
 pub mod dxgi;
 #[cfg(any(windows, test))]
 mod first_image;
+pub mod ownership;
 pub mod region;
+pub mod wgc;
 #[cfg(windows)]
 pub mod still;
 
@@ -83,6 +85,14 @@ pub enum CaptureError {
     AccessLost(String),
     #[error("secure desktop (lock screen / UAC) is protected by OS policy: {0}")]
     SecureDesktopProtected(String),
+    #[error("target window is closed: {0}")]
+    WindowClosed(String),
+    #[error("target window is minimized: {0}")]
+    WindowMinimized(String),
+    #[error("target window restricts capture: {0}")]
+    WindowProtected(String),
+    #[error("target window capture unavailable: {0}")]
+    WindowUnavailable(String),
     #[error("GPU/Win32 capture failure: {0}")]
     Backend(String),
 }

@@ -45,6 +45,13 @@ pub trait DesktopBackend: Send + Sync {
     fn wake_displays(&self) {}
     fn inject_key(&self, key: KeyCode, pressed: bool, repeat: bool) -> Result<(), String>;
     fn inject_mouse_move(&self, point: VirtualPoint) -> Result<(), String>;
+    /// Returns the actual current OS cursor position in virtual-desktop pixel
+    /// coordinates when observable (`GetCursorPos` on Windows). Used by isolated
+    /// single-application sessions to confirm a move actually landed at the
+    /// intended target before injecting clicks or scroll events.
+    fn cursor_position(&self) -> Result<Option<(i32, i32)>, String> {
+        Ok(None)
+    }
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), String>;
     fn inject_mouse_wheel(&self, delta_x: i32, delta_y: i32) -> Result<(), String>;
     fn set_clipboard_text(&self, text: &str) -> Result<(), String>;

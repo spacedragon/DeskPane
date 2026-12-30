@@ -34,6 +34,19 @@ impl InputStateTracker {
         !self.pressed_keys.is_empty() || !self.pressed_buttons.is_empty()
     }
 
+    /// A synchronous injection callback can request a handoff while this
+    /// tracker is locked. Defer the grant until that event is fully tracked.
+    pub(crate) fn release_for_handoff(
+        held: &std::sync::Mutex<Self>,
+        desktop: &dyn DesktopBackend,
+    ) -> bool {
+        let Ok(mut tracker) = held.try_lock() else {
+            return false;
+        };
+        tracker.release_all(desktop);
+        !tracker.release_pending()
+    }
+
     pub fn apply_event(
         &mut self,
         event: &InputEvent,

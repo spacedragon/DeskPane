@@ -118,7 +118,7 @@ impl Peer {
             },
             control_enabled: enabled, clipboard_enabled: true, selected_display: None, displays: vec![],
             route_ticket: None, heartbeat_interval_ms: 60000, heartbeat_timeout_ms: 120000,
-            file_transfer: None, terminal: None,
+            file_transfer: None, terminal: None, app_catalog: None, remote_app: None,
         })).await;
         assert!(matches!(p.next().await, MessageBody::Ping(_)));
         assert!(matches!(p.event().await, HostClientEvent::Connecting { .. }));

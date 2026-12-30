@@ -193,6 +193,8 @@ impl Client {
         match client.next().await {
             MessageBody::Welcome(welcome) => {
                 assert!(welcome.capabilities.terminal && !welcome.capabilities.keyboard);
+                assert!(!welcome.capabilities.remote_apps && !welcome.capabilities.remote_app_audio);
+                assert!(welcome.app_catalog.is_none() && welcome.remote_app.is_none());
                 assert!(!welcome.control_enabled && welcome.displays.is_empty());
                 let welcome = welcome.terminal.expect("terminal welcome");
                 (client, welcome)

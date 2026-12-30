@@ -62,12 +62,17 @@ where
     F: FnMut(AudioPipelineEvent) -> bool + Send + 'static,
 {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-    if !matches!(
-        config.capture_mode,
-        deskpane_protocol::AudioCaptureMode::SystemAll
-    ) {
-        return Err("only system loopback audio is supported".into());
-    }
+    let process_pid = match config.capture_mode {
+        deskpane_protocol::AudioCaptureMode::SystemAll => None,
+        deskpane_protocol::AudioCaptureMode::ProcessLoopback { pid } => {
+            super::process_loopback::validate_process_loopback_pid(pid)
+                .map_err(|e| e.to_string())?;
+            Some(pid)
+        }
+        ref other => {
+            return Err(format!("unsupported audio capture mode: {other:?}"));
+        }
+    };
     let stream_id = config.stream_id;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
@@ -78,13 +83,25 @@ where
                 .ok()
                 .map_err(|e| e.to_string())
                 .and_then(|()| {
-                    let result = follow_endpoint(
-                        &config,
-                        &stop_thread,
-                        &mut current,
-                        super::wasapi::WasapiSystemLoopbackBackend::open,
-                        &mut on_event,
-                    );
+                    let result = if let Some(pid) = process_pid {
+                        // Isolated Process Loopback: never falls back to SystemAll.
+                        let mut fixed_pid = move || Some(Arc::<str>::from(pid.to_string()));
+                        follow_endpoint(
+                            &config,
+                            &stop_thread,
+                            &mut fixed_pid,
+                            move |_| super::process_loopback::WasapiProcessLoopbackBackend::open(pid),
+                            &mut on_event,
+                        )
+                    } else {
+                        follow_endpoint(
+                            &config,
+                            &stop_thread,
+                            &mut current,
+                            super::wasapi::WasapiSystemLoopbackBackend::open,
+                            &mut on_event,
+                        )
+                    };
                     unsafe { CoUninitialize() };
                     result.map_err(|e| e.to_string())
                 });

@@ -342,6 +342,8 @@ pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             displays: Vec::new(),
             terminal: None,
             file_transfer: None,
+            app_catalog: None,
+            remote_app: None,
         }));
         write_message(stream, &welcome).await.map_err(io::Error::other)?;
         match work {

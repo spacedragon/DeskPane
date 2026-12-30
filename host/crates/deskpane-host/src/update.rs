@@ -63,7 +63,7 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CommandReader<'_,
         let before = buf.filled().len();
         let result = Pin::new(&mut self.0).poll_read(cx, buf);
         if buf.filled().len() > before {
-            self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.1.store(true, std::sync::atomic::Ordering::Release);
         }
         result
     }
