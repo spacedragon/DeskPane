@@ -2262,13 +2262,17 @@ async fn handle_control_session<S>(
     let desktop_revoke_hook: crate::remote_app::ControlRevokeHook = {
         let held = shared_held.clone();
         let desktop = runtime.desktop.clone();
-        let rt_hook = runtime.clone();
+        let rt_hook = Arc::downgrade(&runtime);
         let gamepad_claim = shared_gamepad_claim.clone();
         Arc::new(move || {
-            if let Some(claim) = *gamepad_claim.lock().unwrap() {
-                rt_hook.gamepad.lock().unwrap().update(claim, None);
+            let claim = *gamepad_claim.lock().unwrap();
+            if let (Some(claim), Some(rt)) = (claim, rt_hook.upgrade()) {
+                let Ok(mut pad) = rt.gamepad.try_lock() else {
+                    return false;
+                };
+                pad.update(claim, None);
             }
-            held.lock().unwrap().release_all(desktop.as_ref());
+            InputStateTracker::release_for_handoff(&held, desktop.as_ref())
         })
     };
     let mut desktop_control_rx = runtime.remote_apps.register_desktop_with_hook(
@@ -3690,6 +3694,17 @@ async fn handle_control_session<S>(
                                                     return None;
                                                 }
                                                 if host_scene { detector.input(&ev.event); }
+                                                // A pointer move changes no tracked keys or buttons.
+                                                // Do not hold the tracker through an OS callback
+                                                // which can synchronously transfer control.
+                                                if matches!(ev.event, deskpane_protocol::InputEvent::MouseMoveAbs { .. }) {
+                                                    if slot_guard.held.lock().unwrap().release_pending() {
+                                                        return Some(Err("previous input release still pending".into()));
+                                                    }
+                                                    return Some(InputStateTracker::default().apply_event(
+                                                        &ev.event, target, &displays, desktop.as_ref(),
+                                                    ));
+                                                }
                                                 Some(slot_guard.held.lock().unwrap().apply_event(
                                                     &ev.event, target, &displays, desktop.as_ref(),
                                                 ))
@@ -4353,15 +4368,18 @@ async fn handle_control_session<S>(
                             if let Some(video) = &slot_guard.active_video {
                                 video.pause_preview();
                             }
-                            publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
+                            // Host resume never promotes a read-only viewer. The watch
+                            // notification may still be queued behind this policy edge.
+                            let ready = enabled && runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id);
+                            publish_control(ready && client_control_active && control_confirmed && !control_paused_for_display_change);
                             publish_display_control(enabled && display_control);
                             if !enabled {
                                 slot_guard.release_input();
                             }
                             if !outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
-                                text_control_epoch: announced_epoch(enabled, text_epoch),
-                                active: enabled,
-                                reason: if enabled { "ready".to_string() } else { "host_paused".to_string() },
+                                text_control_epoch: announced_epoch(ready, text_epoch),
+                                active: ready,
+                                reason: if !enabled { "host_paused" } else if ready { "ready" } else { "taken_over" }.into(),
                             }))) {
                                 break;
                             }

@@ -2178,9 +2178,106 @@ async fn fragmented_frames_survive_650ms_split_across_ticks_on_catalog_and_app_s
 }
 
 #[tokio::test]
+async fn failed_release_survives_disconnect_and_fences_new_desktop_and_app_grants() {
+    let (rt, _, desktop) = make_runtime();
+    let mut a = spawn_session(rt.clone());
+    write_message(&mut a, &desktop_hello("mac-a", "tok-a")).await.unwrap();
+    assert!(matches!(recv(&mut a).await, MessageBody::Welcome(_)));
+    write_message(&mut a, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+        1, InputEvent::Key { key: KeyCode::KeyA, pressed: true, repeat: false },
+    )))).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while desktop.recorded_inputs().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    desktop.reject_key_up(true);
+    let reg = &rt.remote_apps;
+    let (_b, grant, _) = reg.register_app("b".into(), "mac-b".into(), "b".into(), None).unwrap();
+    assert!(reg.takeover("mac-b").is_none());
+    reg.close_client("mac-a");
+    drop(a);
+    let desk = reg.register_desktop("c", "mac-c");
+    assert_eq!(desk.borrow().0, None);
+    assert!(reg.desktop_takeover("c", "mac-c").is_none());
+    let (_d, other, _) = reg.register_app("d".into(), "mac-d".into(), "d".into(), None).unwrap();
+    assert!(grant.borrow().read_only && other.borrow().read_only);
+    assert_eq!(desktop.recorded_inputs().len(), 1);
+    desktop.reject_key_up(false);
+    assert!(reg.takeover("mac-b").is_some());
+    assert!(!grant.borrow().read_only);
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { pressed: false, .. })));
+}
+
+#[tokio::test]
+async fn resumed_desktop_rejects_a_frame_started_while_paused() {
+    use tokio::io::AsyncWriteExt;
+    let (rt, _, desktop) = make_runtime();
+    // With one byte of capacity, writing a prefix proves that the Host
+    // consumed the first byte under the paused generation.
+    let (mut a, server) = tokio::io::duplex(1);
+    let task = tokio::spawn(handle_connection(server, rt.clone()));
+    write_message(&mut a, &desktop_hello("mac-a", "tok-a")).await.unwrap();
+    assert!(matches!(recv(&mut a).await, MessageBody::Welcome(_)));
+    let key = |seq, key| WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+        seq, InputEvent::Key { key, pressed: true, repeat: false },
+    )));
+    rt.set_control_enabled(false).await.unwrap();
+    while !matches!(recv(&mut a).await, MessageBody::ControlState(s) if !s.active) {}
+    let frame = deskpane_protocol::encode_frame(&key(1, KeyCode::KeyA)).unwrap();
+    timeout(Duration::from_secs(2), a.write_all(&frame[..6])).await.unwrap().unwrap();
+    rt.set_control_enabled(true).await.unwrap();
+    while !matches!(recv(&mut a).await, MessageBody::ControlState(s) if s.active) {}
+    a.write_all(&frame[6..]).await.unwrap();
+    write_message(&mut a, &key(2, KeyCode::KeyB)).await.unwrap();
+    drop(a);
+    task.await.unwrap();
+    let inputs = desktop.recorded_inputs();
+    assert!(inputs.iter().any(|ev| matches!(ev, RecordedInput::Key { key: KeyCode::KeyB, pressed: true, .. })));
+    assert!(!inputs.iter().any(|ev| matches!(ev, RecordedInput::Key { key: KeyCode::KeyA, .. })));
+}
+
+#[tokio::test]
+async fn desktop_move_can_reenter_takeover_and_resume_does_not_promote_the_viewer() {
+    let (rt, _, desktop) = make_runtime();
+    let mut a = spawn_session(rt.clone());
+    write_message(&mut a, &desktop_hello("mac-a", "tok-a")).await.unwrap();
+    assert!(matches!(recv(&mut a).await, MessageBody::Welcome(_)));
+    let reg = rt.remote_apps.clone();
+    let (_b, grant, _) = reg.register_app("b".into(), "mac-b".into(), "b".into(), None).unwrap();
+    desktop.set_on_mouse_move(Some(Box::new(move |_| {
+        assert!(reg.takeover("mac-b").is_some());
+    })));
+    write_message(&mut a, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+        1, InputEvent::MouseMoveAbs { x: 0.3, y: 0.4 },
+    )))).await.unwrap();
+    for (policy, reason) in [(None, "taken_over"), (Some(false), "host_paused"), (Some(true), "taken_over")] {
+        if let Some(enabled) = policy {
+            rt.set_control_enabled(enabled).await.unwrap();
+        }
+        loop {
+            if let MessageBody::ControlState(state) = recv(&mut a).await {
+                assert_eq!(state.reason, reason);
+                assert!(!state.active);
+                break;
+            }
+        }
+        if policy.is_none() {
+            assert!(!grant.borrow().read_only);
+        }
+    }
+    desktop.set_on_mouse_move(None);
+    let Some(RecordedInput::MouseMove(point)) = desktop.recorded_inputs().last().cloned() else {
+        panic!("expected final desktop pointer write");
+    };
+    assert_eq!(desktop.cursor_position().unwrap(), Some((point.desktop_x, point.desktop_y)));
+    assert_eq!(rt.remote_apps.controller_client_id(), None);
+}
+
+#[tokio::test]
 async fn forced_close_drains_held_input_even_when_the_session_cannot_finish_writing() {
     use tokio::io::AsyncReadExt;
-    for close_all in [false, true] {
+    for (close_all, reject_up) in [(false, false), (true, false), (false, true), (true, true)] {
         let (rt, _, desktop) = make_runtime();
         // A one-byte buffer gives us a deterministic barrier inside write_message.
         let (mut client, server) = tokio::io::duplex(1);
@@ -2201,10 +2298,20 @@ async fn forced_close_drains_held_input_even_when_the_session_cannot_finish_writ
         }))).await.unwrap();
         timeout(Duration::from_secs(2), client.read_u8()).await.unwrap().unwrap();
         assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { pressed: true, .. })));
+        desktop.reject_key_up(reject_up);
         assert_eq!(if close_all { rt.remote_apps.close_all() } else { rt.remote_apps.close_client("mac-a") }, 1);
-        assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { pressed: false, .. })));
         let (_b, grant, _) = rt.remote_apps.register_app("next".into(), "mac-b".into(), "b".into(), None).unwrap();
-        assert!(!grant.borrow().read_only);
+        assert_eq!(grant.borrow().read_only, reject_up);
+        if reject_up {
+            assert!(rt.remote_apps.takeover("mac-b").is_none());
+            desktop.reject_key_up(false);
+            assert!(rt.remote_apps.takeover("mac-b").is_some());
+        }
+        assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { pressed: false, .. })));
+        let generation = grant.borrow().generation;
+        assert!(matches!(rt.remote_apps.with_app_control("mac-b", generation, || {
+            desktop.inject_key(KeyCode::KeyA, true, false).unwrap();
+        }), deskpane_host::remote_app::ControlDispatch::Executed(())));
         desktop.clear_recorded_inputs();
         drop(client);
         task.await.unwrap();
