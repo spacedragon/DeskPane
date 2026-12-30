@@ -87,6 +87,18 @@ pub struct CancellationHandle {
     rx: watch::Receiver<Option<CancelReason>>,
 }
 
+// Preserve the cause that stopped the request. Closing the managed shell
+// during revocation must not replace HostUnpaired with SessionClosed.
+fn cancel_once(tx: &watch::Sender<Option<CancelReason>>, reason: CancelReason) {
+    tx.send_if_modified(|current| {
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(reason);
+        true
+    });
+}
+
 impl CancellationHandle {
     pub fn reason(&self) -> Option<CancelReason> {
         *self.rx.borrow()
@@ -327,7 +339,7 @@ impl ActivityTracker {
                 // drops the parent sender without setting a reason and must not
                 // discard already-acknowledged queued terminal frames.
                 if let Some(reason) = parent.explicit_cancel().await {
-                    let _ = tx.send(Some(reason));
+                    cancel_once(&tx, reason);
                 }
             });
         }
@@ -366,7 +378,7 @@ impl ActivityTracker {
             let reqs = self.requests.lock();
             for req in reqs.values() {
                 if req.connection_id == conn_id && &req.request_id == request_id {
-                    let _ = req.cancel_tx.send(Some(reason));
+                    cancel_once(&req.cancel_tx, reason);
                     count += 1;
                 }
             }
@@ -385,7 +397,7 @@ impl ActivityTracker {
             let reqs = self.requests.lock();
             for req in reqs.values() {
                 if req.connection_id == connection_id {
-                    let _ = req.cancel_tx.send(Some(reason));
+                    cancel_once(&req.cancel_tx, reason);
                     count += 1;
                 }
             }
@@ -411,7 +423,7 @@ impl ActivityTracker {
         let mut count = 0;
         for op in ops.values() {
             if predicate(&op.info) {
-                let _ = op.cancel_tx.send(Some(reason));
+                cancel_once(&op.cancel_tx, reason);
                 count += 1;
             }
         }
@@ -437,13 +449,13 @@ impl ActivityTracker {
         {
             let reqs = self.requests.lock();
             for req in reqs.values() {
-                let _ = req.cancel_tx.send(Some(reason));
+                cancel_once(&req.cancel_tx, reason);
             }
         }
         let ops_cancelled = {
             let ops = self.operations.lock();
             for op in ops.values() {
-                let _ = op.cancel_tx.send(Some(reason));
+                cancel_once(&op.cancel_tx, reason);
             }
             ops.len()
         };

@@ -3998,9 +3998,8 @@ mod close_confirmation {
         WrongSession,
     }
 
-    async fn open_scripted() -> (tempfile::TempDir, Arc<McpService>, DuplexStream, String) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ClientStoreData {
+    fn scripted_store() -> ClientStoreData {
+        ClientStoreData {
             client_id: "mac".into(),
             client_name: "Mac".into(),
             hosts: vec![PairedHostRecord {
@@ -4014,13 +4013,23 @@ mod close_confirmation {
                 selected_display_id: None,
                 client_id: None,
             }],
-        };
+        }
+    }
+
+    async fn open_scripted() -> (tempfile::TempDir, Arc<McpService>, DuplexStream, String) {
+        open_paired(&scripted_store()).await
+    }
+
+    async fn open_paired(
+        store: &ClientStoreData,
+    ) -> (tempfile::TempDir, Arc<McpService>, DuplexStream, String) {
+        let dir = tempfile::tempdir().unwrap();
         // A one-byte pipe makes writing the prefix a deterministic barrier:
         // the reader must have consumed the header before we ask to close.
         let (client, mut host) = tokio::io::duplex(1);
         let service = isolated_service(
             &dir,
-            &store,
+            store,
             Some(Arc::new(OneStream(Mutex::new(Some(client))))),
             Arc::new(UnavailableRemoteAppProvider),
         );
@@ -4057,10 +4066,14 @@ mod close_confirmation {
             }),
         }));
         let (opened, ()) = tokio::join!(open, async {
-            assert!(matches!(
-                read_message(&mut host).await.unwrap().unwrap().body,
-                MessageBody::Hello(_)
-            ));
+            let MessageBody::Hello(hello) = read_message(&mut host).await.unwrap().unwrap().body
+            else {
+                panic!("expected terminal hello");
+            };
+            assert_eq!(
+                hello.client_id,
+                store.hosts[0].client_id(store.client_id.clone())
+            );
             write_message(&mut host, &welcome).await.unwrap();
         });
         assert!(!is_tool_error(&opened), "{opened}");
@@ -4068,6 +4081,189 @@ mod close_confirmation {
             .as_str()
             .unwrap();
         (dir, service, host, sid.to_string())
+    }
+
+    async fn check_pairing_change(explicit: bool) {
+        let mut store = scripted_store();
+        if explicit {
+            store.hosts[0].client_id = Some("paired-client".into());
+        }
+        let (_dir, service, mut host, sid) = open_paired(&store).await;
+        let scope = GrantScope::Session {
+            session_id: sid.clone(),
+        };
+        service
+            .grant("test", "host", McpAction::TerminalRead, scope)
+            .unwrap();
+        let grants = service.policy.snapshot().grants;
+        assert_eq!(grants.len(), 2);
+        let args = json!({"host_id":"host","session_id":sid,"after_seq":0,"wait_ms":10000});
+        let read = service
+            .dispatcher
+            .call_tool(Some("test"), "terminal_read", args.clone());
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            result = &mut read => panic!("read did not wait: {result}"),
+            () = std::future::ready(()) => {}
+        }
+
+        // A new route, a rename and equivalent ways of spelling the same
+        // client ID must preserve the open shell, both grants and its read.
+        store.hosts[0].host_name = "Renamed".into();
+        store.hosts[0].port = 42;
+        if explicit {
+            store.client_id = "different-installation".into();
+        } else {
+            store.hosts[0].client_id = Some(store.client_id.clone());
+        }
+        service.sync_paired_hosts(&store);
+        if !explicit {
+            store.hosts[0].client_id = None;
+            service.sync_paired_hosts(&store);
+        }
+        assert_eq!(service.policy.snapshot().grants, grants);
+        let live = service.sessions.list_all_terminal_sessions_for_ui();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].session_id, sid);
+        assert_eq!(live[0].status, "online");
+        tokio::select! {
+            biased;
+            result = &mut read => panic!("equivalent pairing interrupted the read: {result}"),
+            () = std::future::ready(()) => {}
+        }
+
+        // Keep Host ID, certificate and token unchanged in both cases.
+        if explicit {
+            store.hosts[0].client_id = Some("replacement-client".into());
+        } else {
+            store.client_id = "replacement-installation".into();
+        }
+        service.sync_paired_hosts(&store);
+        assert!(service.policy.snapshot().grants.is_empty());
+        assert!(
+            service
+                .sessions
+                .list_all_terminal_sessions_for_ui()
+                .is_empty()
+        );
+        let result = read.await;
+        assert!(is_tool_error(&result), "{result}");
+        assert_eq!(reason_code(&result), "host_unpaired");
+        assert!(result["structuredContent"].get("recentOutput").is_none());
+        let late = service
+            .dispatcher
+            .call_tool(Some("test"), "terminal_read", args)
+            .await;
+        assert_eq!(reason_code(&late), "permission_denied");
+        while !matches!(
+            read_message(&mut host).await.unwrap().unwrap().body,
+            MessageBody::TerminalClose(_)
+        ) {}
+        service.shutdown();
+    }
+
+    #[tokio::test]
+    async fn explicit_client_identity_controls_grants_pending_read_and_shell() {
+        timeout(WAIT, check_pairing_change(true)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inherited_tls_identity_controls_grants_pending_read_and_shell() {
+        timeout(WAIT, check_pairing_change(false)).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_read_cancellation_while_waiting_and_after_delivery_starts() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        use tokio::net::UnixStream;
+
+        timeout(WAIT, async {
+            let (_dir, service, mut host, sid) = open_scripted().await;
+            service
+                .grant(
+                    "test",
+                    "host",
+                    McpAction::TerminalRead,
+                    GrantScope::Session {
+                        session_id: sid.clone(),
+                    },
+                )
+                .unwrap();
+            let socket = UnixStream::connect(service.socket_path()).await.unwrap();
+            let (rx, mut tx) = socket.into_split();
+            let mut rx = BufReader::new(rx);
+            tx.write_all(b"{\"deskpaneMcpAgent\":\"test\"}\n")
+                .await
+                .unwrap();
+            for id in [1, 2] {
+                let request = json!({
+                    "jsonrpc": "2.0", "method": "tools/call", "id": id,
+                    "params": {"name": "terminal_read", "arguments": {
+                        "host_id": "host", "session_id": sid, "after_seq": 0, "wait_ms": 10000
+                    }}
+                });
+                tx.write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .unwrap();
+                while !service
+                    .activity
+                    .snapshot()
+                    .active_operations
+                    .iter()
+                    .any(|op| {
+                        op.action == McpAction::TerminalRead && op.request_id == Some(json!(id))
+                    })
+                {
+                    tokio::task::yield_now().await;
+                }
+                let mut line = String::new();
+                if id == 2 {
+                    let output = WireMessage::v1(MessageBody::TerminalOutput(TerminalOutput {
+                        session_id: "remote".into(),
+                        seq: 1,
+                        data: encode_terminal_bytes(b"delivered\r\n"),
+                        replay: false,
+                        truncated: false,
+                    }));
+                    write_message(&mut host, &output).await.unwrap();
+                    // Wait for the first response byte on the real socket.
+                    // This does not assume when the server queued the line.
+                    assert_eq!(rx.read_u8().await.unwrap(), b'{');
+                    line.push('{');
+                }
+                let cancel = json!({
+                    "jsonrpc": "2.0", "method": "notifications/cancelled",
+                    "params": {"requestId": id}
+                });
+                tx.write_all(format!("{cancel}\n").as_bytes())
+                    .await
+                    .unwrap();
+                rx.read_line(&mut line).await.unwrap();
+                let response: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(response["id"], id);
+                let result = &response["result"];
+                if id == 1 {
+                    assert!(is_tool_error(result));
+                    assert_eq!(reason_code(result), "client_cancelled");
+                    assert!(result["structuredContent"].get("recentOutput").is_none());
+                } else {
+                    assert!(!is_tool_error(result));
+                    assert_eq!(result["structuredContent"]["recentOutput"], "delivered\r\n");
+                }
+            }
+            // The server processes cancellation synchronously before ping.
+            tx.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":3}\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            rx.read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 3);
+            service.shutdown();
+        })
+        .await
+        .unwrap();
     }
 
     async fn close_with(reply: Reply) -> Value {

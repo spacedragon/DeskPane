@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use deskpane_protocol::ErrorCode;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
@@ -483,17 +482,9 @@ struct RegisteredTerminal {
 
 struct PairedHostEntry {
     record: PairedHostRecord,
-    grant_digest: [u8; 32],
-}
-
-fn host_grant_digest(record: &PairedHostRecord) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(record.host_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(record.cert_fingerprint.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(record.auth_token.as_bytes());
-    hasher.finalize().into()
+    // Drivers retain only this generation, never a second identity definition.
+    // Removing and later restoring the same pairing must not revive a driver.
+    generation: Uuid,
 }
 
 struct RegistryState {
@@ -552,6 +543,14 @@ impl SessionRegistry {
     /// Returns the list of Host IDs whose pairing was removed OR whose pairing
     /// identity/token changed (so the caller can immediately revoke grants).
     pub fn sync_paired_hosts(&self, data: &ClientStoreData) -> Vec<String> {
+        self.update_pairings(data, |_| {})
+    }
+
+    pub(super) fn update_pairings(
+        &self,
+        data: &ClientStoreData,
+        invalidate: impl Fn(&str),
+    ) -> Vec<String> {
         let mut state = self.state.lock();
         state.client_id = data.client_id.clone();
         state.client_name = data.client_name.clone();
@@ -562,23 +561,21 @@ impl SessionRegistry {
             if is_visit(&host.host_id) {
                 continue;
             }
-            next.insert(
-                host.host_id.clone(),
-                PairedHostEntry {
-                    grant_digest: host_grant_digest(host),
-                    record: host.clone(),
-                },
-            );
+            // Freeze the inherited TLS client ID before comparing. A new
+            // installation ID must not retroactively change the old record.
+            let record = host.effective_pairing(&data.client_id).into_owned();
+            let generation = state.hosts.get(&record.host_id)
+                .filter(|old| old.record.same_pairing(&record))
+                .map_or_else(Uuid::new_v4, |old| old.generation);
+            next.insert(record.host_id.clone(), PairedHostEntry { record, generation });
         }
 
         let mut invalidated = Vec::new();
         for (host_id, old) in &state.hosts {
-            match next.get(host_id) {
-                None => invalidated.push(host_id.clone()),
-                Some(new_entry) if new_entry.grant_digest != old.grant_digest => {
-                    invalidated.push(host_id.clone());
-                }
-                Some(_) => {}
+            if next.get(host_id).is_none_or(|new| new.generation != old.generation) {
+                // Revoke before making replacement credentials available.
+                invalidate(host_id);
+                invalidated.push(host_id.clone());
             }
         }
         state.hosts = next;
@@ -593,12 +590,8 @@ impl SessionRegistry {
         self.state.lock().hosts.contains_key(host_id)
     }
 
-    pub fn paired_host_digest(&self, host_id: &str) -> Option<[u8; 32]> {
-        self.state
-            .lock()
-            .hosts
-            .get(host_id)
-            .map(|entry| entry.grant_digest)
+    fn pairing_generation(&self, host_id: &str) -> Option<Uuid> {
+        self.state.lock().hosts.get(host_id).map(|entry| entry.generation)
     }
 
     pub fn list_public_devices(&self, allowed_host_ids: &[String]) -> Vec<PublicDeviceInfo> {
@@ -853,7 +846,7 @@ impl SessionRegistry {
         on_ended: EndedCallback,
         mut cancel: CancellationHandle,
     ) -> Result<PublicSessionInfo, TerminalOpError> {
-        let (record, client_id, client_name, expected_digest) = {
+        let (record, client_id, client_name, pairing_generation) = {
             let state = self.state.lock();
             let Some(entry) = state.hosts.get(host_id) else {
                 return Err(TerminalOpError::HostNotPaired);
@@ -862,7 +855,7 @@ impl SessionRegistry {
                 entry.record.clone(),
                 state.client_id.clone(),
                 state.client_name.clone(),
-                entry.grant_digest,
+                entry.generation,
             )
         };
         let transport = self
@@ -896,22 +889,33 @@ impl SessionRegistry {
             cmd_tx,
         });
 
-        self.state.lock().terminals.insert(
-            session_id.clone(),
-            RegisteredTerminal {
-                mirror: Arc::clone(&mirror),
-                sink: sink.clone(),
-                owner_agent: Some(owner_agent),
-            },
-        );
-
-        connection.connect((cols, rows), None);
+        if !resume_gate(host_id, &session_id) {
+            return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
+        }
+        {
+            let mut state = self.state.lock();
+            if state.hosts.get(host_id).is_none_or(|h| h.generation != pairing_generation) {
+                return Err(TerminalOpError::HostNotPaired);
+            }
+            if let Some(reason) = cancel.reason() {
+                return Err(TerminalOpError::Cancelled(reason));
+            }
+            state.terminals.insert(
+                session_id.clone(),
+                RegisteredTerminal {
+                    mirror: Arc::clone(&mirror),
+                    sink: sink.clone(),
+                    owner_agent: Some(owner_agent),
+                },
+            );
+            connection.connect((cols, rows), None);
+        }
 
         let driver = McpTerminalDriver {
             registry: Arc::clone(self),
             session_id: session_id.clone(),
             host_id: host_id.to_string(),
-            expected_digest,
+            pairing_generation,
             connection: Arc::clone(&connection),
             mirror: Arc::clone(&mirror),
             emulator: TerminalEmulator::new(cols, rows),
@@ -1244,7 +1248,7 @@ struct McpTerminalDriver {
     registry: Arc<SessionRegistry>,
     session_id: String,
     host_id: String,
-    expected_digest: [u8; 32],
+    pairing_generation: Uuid,
     connection: Arc<TerminalConnection>,
     mirror: Arc<TerminalMirror>,
     emulator: TerminalEmulator,
@@ -1259,7 +1263,7 @@ struct McpTerminalDriver {
 
 impl McpTerminalDriver {
     fn can_resume(&self) -> bool {
-        self.registry.paired_host_digest(&self.host_id) == Some(self.expected_digest)
+        self.registry.pairing_generation(&self.host_id) == Some(self.pairing_generation)
             && (self.resume_gate)(&self.host_id, &self.session_id)
     }
 

@@ -335,12 +335,13 @@ impl McpService {
     /// in-flight operations, and closes MCP terminals for any Host that was
     /// unpaired or re-paired with different credentials.
     pub fn sync_paired_hosts(&self, store_data: &ClientStoreData) {
-        let invalidated = self.sessions.sync_paired_hosts(store_data);
-        for host_id in invalidated {
-            let _ = self.policy.revoke_host(&host_id);
+        let invalidated = self.sessions.update_pairings(store_data, |host_id| {
+            let _ = self.policy.revoke_host(host_id);
             self.activity.cancel_matching(CancelReason::HostUnpaired, |op| {
-                op.host_id.as_deref() == Some(host_id.as_str())
+                op.host_id.as_deref() == Some(host_id)
             });
+        });
+        for host_id in invalidated {
             self.sessions.close_all_mcp_terminals(Some(&host_id));
             self.audit.record_control_event(
                 "host_invalidated",

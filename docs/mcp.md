@@ -13,7 +13,8 @@ DeskPane's macOS client provides an optional local Model Context Protocol (MCP) 
   - Session grants (`terminal_read`, `terminal_write`, `terminal_close`) apply strictly to one exact `session_id`; granting write on Tab 1 leaves Tab 2 refused.
   - Query, independent terminal, remote single-application, and full-desktop control are completely separate scopes and never auto-expand. Full-desktop control is never granted through MCP.
 - **Immediate revocation and one-click Stop All.**
-  - Revoking a single grant cancels matching in-flight operations and immediately denies future calls for that grant (other valid grants on the same agent continue to work). Revoking an agent, unpairing or re-pairing a Host, disabling MCP, or clicking **Stop all agents** additionally drops the affected local agent connection immediately, refuses writes while disconnected, blocks unauthorized reconnects/resumes, drops queued agent terminal writes/closes before execution, releases held P4 inputs, and closes unauthorized MCP-owned terminals.
+  - Revoking a single grant cancels matching in-flight operations and immediately denies future calls for that grant. Other valid grants on the same agent continue to work. Revoking an agent, disabling MCP or clicking **Stop all agents** also drops the affected local agent connections.
+  - When the client observes a Host removal or a change in effective pairing identity, it revokes that Host's grants, cancels pending operations and closes its MCP-owned terminals. Legacy TLS pairings inherit the installation's client ID. An explicit client ID overrides that default. A new route, a rename or an equivalent effective ID preserves the pairing.
   - **Stop all agents** latches an emergency stop so neither queued nor new calls can run until the user explicitly re-enables local MCP. Runtime shutdown completes even if policy persistence fails (any persistence error is surfaced in the UI). MCP-opened terminals are closed, while the user's own interactive sessions and terminal tabs continue uninterrupted.
 - **Redacted audit log.** Every MCP call and control action is appended to `<profile_dir>/mcp_audit.jsonl` (`0600` permissions) with timestamp, hashed/redacted caller, Host, and session references, fixed action name, outcome, and machine-readable reason code. Terminal input, terminal output, keystrokes, screenshots, Host addresses, and credentials are never written to the audit log.
 
@@ -36,7 +37,9 @@ A tab can disappear locally before the Host confirms termination. An error, a lo
 
 For incremental reads, pass the previous `outputSeq` as `after_seq`. A UTF-8 character split across frames appears once in `recentOutput`, at the sequence that completes it. The cursor can advance even when a frame contains only part of a character. A sequence gap or a truncation discards the incomplete bytes and marks the history as truncated.
 
-When a managed shell exits naturally, its session and grants disappear immediately. An authorized read already waiting on that shell can still receive the final output and exit code. A new read cannot retrieve them. Explicit revocation, cancellation and Stop All also prevent the waiting read from returning its snapshot.
+Each read returns a snapshot. Output may wake a read before the Host reports exit. That snapshot has `status: "online"` and no exit code, even if the shell exits immediately afterward. A later exit code is not guaranteed. When a managed shell exits naturally, its session and grants disappear immediately. An authorized read already waiting on that shell that resumes after cleanup can still receive its final output and reported exit code. A new read cannot retrieve them.
+
+Revocation, cancellation and Stop All prevent a pending read from returning its snapshot when observed by the dispatcher before its final authorization check. The dispatcher completes before the IPC writer delivers the response. A cancellation notification cannot retract a completed response, even if the agent has yet to read the full line.
 
 ### P4 — Authorization Boundary Ready, Remote Single-Application Backend Pending
 
