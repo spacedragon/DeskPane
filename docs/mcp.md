@@ -34,6 +34,8 @@ P2 reuses DeskPane's existing `TerminalConnection` and `TerminalEmulator` pipeli
 
 A tab can disappear locally before the Host confirms termination. An error, a lost connection, an incomplete frame or an older Host disconnecting without confirmation yields `close_unconfirmed`. A stalled close yields `terminal_timeout`. In either case the shell may still be running. Check it on the Host before retrying the work.
 
+For incremental reads, pass the previous `outputSeq` as `after_seq`. A UTF-8 character split across frames appears once in `recentOutput`, at the sequence that completes it. The cursor can advance even when a frame contains only part of a character. A sequence gap or a truncation discards the incomplete bytes and marks the history as truncated.
+
 ### P4 — Authorization Boundary Ready, Remote Single-Application Backend Pending
 
 P4 tools (`list_apps`, `launch_app`, `attach_window`, `capture_window`, `mouse_click`, `key_press`) enforce independent per-app and per-window authorization, `target_generation` focus validation (expired clicks or keys after a focus change never hit another window or the desktop), in-flight cancellation, and key release on Stop All.

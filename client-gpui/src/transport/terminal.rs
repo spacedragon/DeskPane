@@ -24,7 +24,9 @@ use crate::model::store::PairedHostRecord;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(8);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+// Allow the Host's three-second PTY drain and final frame, with transit
+// margin inside the MCP control deadline.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(4500);
 const INPUT_CHUNK_BYTES: usize = 16 * 1024;
 /// Typed or pasted bytes waiting for the network.
 pub const MAX_QUEUED_INPUT_BYTES: usize = 1024 * 1024;
@@ -514,7 +516,19 @@ impl Attempt {
             Ok(Some(message)) => match message.body {
                 // A Host that predates terminals ignores the request and
                 // answers as if the desktop had been asked for.
-                MessageBody::Welcome(welcome) => welcome.terminal.ok_or_else(outdated),
+                MessageBody::Welcome(welcome) => {
+                    let terminal = welcome.terminal.ok_or_else(outdated)?;
+                    // Never splice output or carry grants across shells on a
+                    // reconnect. A fresh shell must start with a fresh open.
+                    if terminal.resumed != self.resume.is_some()
+                        || self.resume.as_ref().is_some_and(|resume| {
+                            resume.session_id != terminal.session_id
+                        })
+                    {
+                        return Err(Failure::Permanent(tr::terminal_identity_changed().into()));
+                    }
+                    Ok(terminal)
+                }
                 MessageBody::Error(error) if error.code == ErrorCode::SessionBusy => {
                     Err(outdated())
                 }
@@ -540,6 +554,9 @@ impl Attempt {
             };
             match message.body {
                 MessageBody::TerminalOutput(output) => {
+                    if output.session_id != session_id {
+                        return Err(Failure::Permanent(tr::terminal_identity_changed().into()));
+                    }
                     let bytes = decode_terminal_bytes(&output.data).map_err(Failure::Permanent)?;
                     self.emit(TerminalClientEvent::Output {
                         seq: output.seq,

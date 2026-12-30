@@ -405,8 +405,10 @@ async fn terminals_are_isolated_resizable_and_report_exit() {
     one.run(&sh::size(), "SIZE=37x113;").await;
     two.run(&sh::size(), "SIZE=24x80;").await;
 
+    two.type_text(&sh::join("FINAL_", "OUTPUT")).await;
     two.type_text("exit 7\r").await;
     assert_eq!(two.until_exit().await.exit_code, Some(7));
+    assert!(two.text.contains("FINAL_OUTPUT"));
     one.run(&sh::join("STILL_", "HERE"), "STILL_HERE").await;
     assert_eq!(fixture.runtime.terminals.running_count(), 1);
 }

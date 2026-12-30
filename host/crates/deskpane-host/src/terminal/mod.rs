@@ -23,6 +23,8 @@ use registry::{Attachment, TerminalInstance};
 pub use registry::{TerminalRegistry, MAX_TERMINALS_PER_CLIENT};
 
 const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOSE_CONFIRM_TIMEOUT: Duration =
+    registry::DRAIN_AFTER_EXIT.saturating_add(Duration::from_secs(1));
 
 pub struct TerminalOpen {
     pub cols: u16,
@@ -206,7 +208,7 @@ where
             // not proof of exit. Keep the original writer (and any partial
             // output frame) alive until the PTY wait thread reports exit.
             runtime.terminals.close(&hello.client_id, &attachment.instance.id);
-            let _ = tokio::time::timeout(FINAL_WRITE_TIMEOUT, outbound).await;
+            let _ = tokio::time::timeout(CLOSE_CONFIRM_TIMEOUT, outbound).await;
             return End::Closed;
         }
         End::Detach(_) | End::Exited => None,

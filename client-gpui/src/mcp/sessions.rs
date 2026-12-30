@@ -188,6 +188,38 @@ struct TerminalMirrorInner {
     visible_text: String,
     chunks: VecDeque<OutputChunk>,
     chunks_bytes: usize,
+    /// At most three bytes of the scalar crossing the next frame boundary.
+    utf8_suffix: Vec<u8>,
+}
+
+/// Attribute each character to the sequence that completes it. A reader
+/// advancing after_seq past the first bytes will then see it exactly once.
+fn decode_output(suffix: &mut Vec<u8>, bytes: &[u8]) -> String {
+    let mut joined = std::mem::take(suffix);
+    let bytes = if joined.is_empty() {
+        bytes
+    } else {
+        joined.extend_from_slice(bytes);
+        &joined
+    };
+    let mut text = String::with_capacity(bytes.len());
+    let mut chunks = bytes.utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        text.push_str(chunk.valid());
+        let invalid = chunk.invalid();
+        if invalid.is_empty() {
+            continue;
+        }
+        // Only an incomplete final scalar can become valid in a later frame.
+        if chunks.peek().is_none()
+            && std::str::from_utf8(invalid).is_err_and(|error| error.error_len().is_none())
+        {
+            suffix.extend_from_slice(invalid);
+        } else {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    text
 }
 
 impl TerminalMirror {
@@ -217,6 +249,7 @@ impl TerminalMirror {
                 visible_text: String::new(),
                 chunks: VecDeque::new(),
                 chunks_bytes: 0,
+                utf8_suffix: Vec::new(),
             }),
             version: AtomicU64::new(0),
             version_tx,
@@ -235,6 +268,7 @@ impl TerminalMirror {
     pub fn mark_closed(&self) {
         let mut inner = self.inner.lock();
         inner.closed = true;
+        inner.utf8_suffix.clear();
         if matches!(
             inner.status,
             TerminalSessionStatus::Connecting
@@ -261,6 +295,10 @@ impl TerminalMirror {
     ) {
         let mut inner = self.inner.lock();
         inner.status = status;
+        // A disconnected user tab may still resume the same shell manually.
+        if status == TerminalSessionStatus::Exited {
+            inner.utf8_suffix.clear();
+        }
         if generation > 0 {
             inner.connection_generation = generation;
         }
@@ -298,15 +336,17 @@ impl TerminalMirror {
         if seq <= inner.output_seq {
             return;
         }
+        let gap = seq != inner.output_seq + 1;
         inner.output_seq = seq;
         inner.cols = cols.max(1);
         inner.rows = rows.max(1);
-        if truncated {
+        if truncated || gap {
             inner.truncated = true;
             inner.chunks.clear();
             inner.chunks_bytes = 0;
+            inner.utf8_suffix.clear();
         }
-        let text = String::from_utf8_lossy(bytes).into_owned();
+        let text = decode_output(&mut inner.utf8_suffix, bytes);
         if !text.is_empty() {
             inner.chunks_bytes += text.len();
             inner.chunks.push_back(OutputChunk { seq, text });

@@ -18,7 +18,7 @@ const MAX_TERMINALS: usize = 64;
 /// An attached client that falls this far behind slows its own shell down
 /// instead of losing output. Less than the replay buffer by design.
 const MAX_UNDELIVERED_BYTES: usize = TERMINAL_REPLAY_BUFFER_BYTES / 2;
-const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(3);
+pub(super) const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(3);
 
 pub type Rejection = (ErrorCode, String);
 

@@ -1635,7 +1635,7 @@ async fn reopened_user_tab_shell_gets_fresh_session_id_and_mirror_after_high_seq
     mirror1.set_status(TerminalSessionStatus::Online, 1, Some("remote-1".into()), None, None);
     mirror1.record_output(
         500,
-        b"OLD_SHELL_OUTPUT_500",
+        b"OLD_SHELL_OUTPUT_500\xf0\x9f",
         false,
         "OLD_SHELL_OUTPUT_500".into(),
         80,
@@ -1718,6 +1718,29 @@ async fn reopened_user_tab_shell_gets_fresh_session_id_and_mirror_after_high_seq
     assert!(sc["exitCode"].is_null());
     assert_eq!(sc["visibleText"], json!("FRESH_SHELL_FIRST_LINE"));
     assert_eq!(sc["recentOutput"], json!("FRESH_SHELL_FIRST_LINE"));
+
+    // Read up to a partial scalar, then fetch the completed text exactly once.
+    for (seq, bytes, expected) in [
+        (2u64, &b"tail \xe4\xb8"[..], "tail "),
+        (3, &b"\xad\xf0\x9f"[..], "\u{4e2d}"),
+        (4, &b"\x9a\x80!"[..], "\u{1f680}!"),
+    ] {
+        mirror2.record_output(seq, bytes, false, String::new(), 80, 24);
+        let response = mcp
+            .dispatcher
+            .call_tool(
+                Some("agent-reopen"),
+                "terminal_read",
+                json!({
+                    "host_id": "host-reopen",
+                    "session_id": "tab:host-reopen:1:2",
+                    "after_seq": seq - 1
+                }),
+            )
+            .await;
+        assert_eq!(response["structuredContent"]["outputSeq"], seq);
+        assert_eq!(response["structuredContent"]["recentOutput"], expected);
+    }
 
     mcp.shutdown();
 }
@@ -3614,7 +3637,7 @@ async fn terminal_close_reports_unconfirmed_on_disconnect_and_timeout_on_stall()
     assert_eq!(reason_code(&close_disc), "close_unconfirmed");
     mcp1.shutdown();
 
-    // 2. Timeout case: blackhole proxy keeps TCP open after close -> `end_shell`
+    // 2. Timeout case: blackhole proxy keeps TCP open after close -> the client
     //    hits CLOSE_TIMEOUT -> must report `terminal_timeout`, never `closed: true`.
     let (stall_port, stall_flag) = start_stall_proxy(host_port).await;
     let dir2 = tempfile::tempdir().unwrap();
@@ -3968,6 +3991,7 @@ mod close_confirmation {
     enum Reply {
         Exit,
         FragmentedOutputThenExit,
+        SlowOutputThenExit,
         BareEof,
         ErrorThenEof,
         TruncatedHeader,
@@ -4092,6 +4116,11 @@ mod close_confirmation {
                     return;
                 }
                 Reply::FragmentedOutputThenExit => host.write_all(&output[9..]).await.unwrap(),
+                Reply::SlowOutputThenExit => {
+                    // The Host may still be draining the PTY after two seconds.
+                    sleep(Duration::from_millis(2200)).await;
+                    host.write_all(&output).await.unwrap();
+                }
                 Reply::Exit | Reply::WrongSession => {}
             }
             let session = if matches!(reply, Reply::WrongSession) {
@@ -4108,6 +4137,14 @@ mod close_confirmation {
         });
         service.shutdown();
         result
+    }
+
+    #[tokio::test]
+    async fn close_allows_the_host_to_drain_slow_final_output() {
+        let result = timeout(WAIT, close_with(Reply::SlowOutputThenExit))
+            .await
+            .unwrap();
+        assert_eq!(result["structuredContent"]["closed"], true, "{result}");
     }
 
     #[tokio::test]
@@ -4132,6 +4169,83 @@ mod close_confirmation {
                 "close_unconfirmed",
                 "{reply:?}: {result}"
             );
+        }
+    }
+}
+
+#[test]
+fn terminal_recent_output_completes_utf8_once_across_incremental_reads() {
+    // One byte per frame covers every split of two Chinese characters and
+    // a four-byte emoji, including frames that complete no text at all.
+    let source = "start \u{4e2d}\u{6587} \u{1f680} end";
+    for owner in [TerminalOwner::UserTab, TerminalOwner::Mcp] {
+        let mirror = TerminalMirror::new("tab".into(), "test".into(), owner, 80, 24);
+        let mut seen = String::new();
+        let mut after = 0;
+        for (index, byte) in source.bytes().enumerate() {
+            let seq = index as u64 + 1;
+            mirror.record_output(seq, &[byte], false, String::new(), 80, 24);
+            // A replay of the same sequence must leave a partial scalar intact.
+            mirror.record_output(seq, b"duplicate", false, String::new(), 80, 24);
+            let next = mirror.snapshot(Some(after));
+            assert_eq!(next.output_seq, seq);
+            assert!(!next.truncated);
+            seen.push_str(&next.recent_output);
+            assert!(source.starts_with(&seen), "{seen:?}");
+            after = next.output_seq;
+            assert!(mirror.snapshot(Some(after)).recent_output.is_empty());
+        }
+        assert_eq!(seen, source);
+        assert_eq!(mirror.snapshot(None).recent_output, source);
+    }
+}
+
+#[test]
+fn terminal_utf8_suffix_is_bound_to_one_contiguous_shell_stream() {
+    for owner in [TerminalOwner::UserTab, TerminalOwner::Mcp] {
+        let new = |id: &str| TerminalMirror::new(id.into(), "test".into(), owner, 80, 24);
+        let put = |mirror: &TerminalMirror, seq, bytes: &[u8], truncated| {
+            mirror.record_output(seq, bytes, truncated, String::new(), 80, 24);
+        };
+        let first = new("first");
+        first.set_status(
+            TerminalSessionStatus::Online,
+            1,
+            Some("shell".into()),
+            None,
+            None,
+        );
+        put(&first, 1, b"before \xe4\xb8", false);
+        assert_eq!(first.snapshot(None).recent_output, "before ");
+        first.set_status(TerminalSessionStatus::Reconnecting, 1, None, None, None);
+        first.set_status(
+            TerminalSessionStatus::Online,
+            2,
+            Some("shell".into()),
+            None,
+            None,
+        );
+        put(&first, 2, b"\xad \xf0\x9f", false);
+        assert_eq!(first.snapshot(Some(1)).recent_output, "\u{4e2d} ");
+
+        // A different shell cannot consume the first shell's pending bytes.
+        let second = new("second");
+        put(&second, 1, b"\x9a\x80 fresh", false);
+        assert_eq!(
+            second.snapshot(None).recent_output,
+            "\u{fffd}\u{fffd} fresh"
+        );
+        put(&first, 3, b"\x9a\x80!", false);
+        assert_eq!(first.snapshot(Some(2)).recent_output, "\u{1f680}!");
+        first.mark_closed();
+
+        for (seq, truncated) in [(3, false), (2, true)] {
+            let mirror = new("gap");
+            put(&mirror, 1, b"lost \xe4\xb8", false);
+            put(&mirror, seq, b"\xad next \xff tail", truncated);
+            let snapshot = mirror.snapshot(None);
+            assert!(snapshot.truncated);
+            assert_eq!(snapshot.recent_output, "\u{fffd} next \u{fffd} tail");
         }
     }
 }
