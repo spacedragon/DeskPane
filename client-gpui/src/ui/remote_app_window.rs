@@ -1,0 +1,811 @@
+//! Independent local Mac window for a single remote application session (P3).
+//!
+//! Multiple `RemoteAppWindowView` instances can run simultaneously side-by-side
+//! (e.g., a newly launched application and another already-running window), each
+//! bound to its own connection, `stream_id` video slot, and isolated audio player.
+//! Closing this window disconnects while keeping the remote application running;
+//! quitting the remote application requires explicit confirmation.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_channel::Receiver;
+use deskpane_i18n as tr;
+use deskpane_protocol::{
+    KeyCode, MouseButton as WireMouseButton, RemoteAppAudioIsolation, RemoteAppLifecycleState,
+};
+use gpui_kit::{
+    App, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ObjectFit,
+    ParentElement as _, Pixels, Point, Render, Role, ScrollDelta, ScrollEvent,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px, rgb, rgba,
+};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::{
+    Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+
+use crate::bridge::PixelBuffer;
+use crate::bridge::display::video_surface;
+use crate::model::state::ScaleMode;
+use crate::model::viewport::{
+    PointF, SizeF, effective_video_rect, normalized_video_point,
+};
+use crate::remote_app::{RemoteAppSessionEvent, RemoteAppSessionHandle, RemoteAppSessionSummary};
+use crate::ui::controller::AppController;
+use crate::ui::theme::tokens;
+
+const BAR_HEIGHT: f64 = 40.0;
+
+fn map_wire_button(button: MouseButton) -> Option<WireMouseButton> {
+    match button {
+        MouseButton::Left => Some(WireMouseButton::Left),
+        MouseButton::Right => Some(WireMouseButton::Right),
+        MouseButton::Middle => Some(WireMouseButton::Middle),
+        MouseButton::Navigate(NavigationDirection::Back) => Some(WireMouseButton::X1),
+        MouseButton::Navigate(NavigationDirection::Forward) => Some(WireMouseButton::X2),
+    }
+}
+
+fn map_gpui_key(name: &str) -> Option<KeyCode> {
+    use KeyCode::*;
+    Some(match name {
+        "a" => KeyA,
+        "b" => KeyB,
+        "c" => KeyC,
+        "d" => KeyD,
+        "e" => KeyE,
+        "f" => KeyF,
+        "g" => KeyG,
+        "h" => KeyH,
+        "i" => KeyI,
+        "j" => KeyJ,
+        "k" => KeyK,
+        "l" => KeyL,
+        "m" => KeyM,
+        "n" => KeyN,
+        "o" => KeyO,
+        "p" => KeyP,
+        "q" => KeyQ,
+        "r" => KeyR,
+        "s" => KeyS,
+        "t" => KeyT,
+        "u" => KeyU,
+        "v" => KeyV,
+        "w" => KeyW,
+        "x" => KeyX,
+        "y" => KeyY,
+        "z" => KeyZ,
+        "0" | ")" => Digit0,
+        "1" | "!" => Digit1,
+        "2" | "@" => Digit2,
+        "3" | "#" => Digit3,
+        "4" | "$" => Digit4,
+        "5" | "%" => Digit5,
+        "6" | "^" => Digit6,
+        "7" | "&" => Digit7,
+        "8" | "*" => Digit8,
+        "9" | "(" => Digit9,
+        "f1" => F1,
+        "f2" => F2,
+        "f3" => F3,
+        "f4" => F4,
+        "f5" => F5,
+        "f6" => F6,
+        "f7" => F7,
+        "f8" => F8,
+        "f9" => F9,
+        "f10" => F10,
+        "f11" => F11,
+        "f12" => F12,
+        "escape" => Escape,
+        "tab" | "iso_left_tab" => Tab,
+        "space" => Space,
+        "enter" | "return" => Enter,
+        "backspace" => Backspace,
+        "delete" => Delete,
+        "insert" => Insert,
+        "home" => Home,
+        "end" => End,
+        "pageup" | "prior" => PageUp,
+        "pagedown" | "next" => PageDown,
+        "left" => ArrowLeft,
+        "right" => ArrowRight,
+        "up" => ArrowUp,
+        "down" => ArrowDown,
+        "-" | "_" => Minus,
+        "=" | "+" => Equal,
+        "[" | "{" => BracketLeft,
+        "]" | "}" => BracketRight,
+        "\\" | "|" => Backslash,
+        ";" | ":" => Semicolon,
+        "'" | "\"" => Quote,
+        "`" | "~" => Backquote,
+        "," | "<" => Comma,
+        "." | ">" => Period,
+        "/" | "?" => Slash,
+        _ => return None,
+    })
+}
+
+struct RenderedFrame {
+    pixel_buffer: PixelBuffer,
+    width: u32,
+    height: u32,
+}
+
+pub struct RemoteAppWindowView {
+    controller: Entity<AppController>,
+    session: Arc<RemoteAppSessionHandle>,
+    summary: RemoteAppSessionSummary,
+    focus_handle: FocusHandle,
+    current_frame: Option<RenderedFrame>,
+    canvas_size: SizeF,
+    last_sent_resize: Option<(u32, u32)>,
+    last_resize_at: Instant,
+    held_modifiers: Modifiers,
+    disconnected_reason: Option<String>,
+    quit_confirm_open: bool,
+    info_open: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl RemoteAppWindowView {
+    pub fn new(
+        controller: Entity<AppController>,
+        session: Arc<RemoteAppSessionHandle>,
+        events: Receiver<RemoteAppSessionEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let summary = session.summary();
+
+        let act_sub = cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if active {
+                this.session.set_control_active(true, "window_focus");
+                let _ = this.session.focus(false);
+            } else {
+                this.session.release_all_input("window_blur");
+                this.session.set_control_active(false, "window_blur");
+            }
+            cx.notify();
+        });
+
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            this.maybe_send_resize(window);
+            cx.notify();
+        });
+
+        let session_for_close = session.clone();
+        let ctrl_for_close = controller.downgrade();
+        let session_id_for_close = session.session_id().to_string();
+        window.on_window_should_close(cx, move |_window, cx| {
+            // Closing the Mac window disconnects while keeping the remote application running!
+            session_for_close.disconnect();
+            let _ = ctrl_for_close.update(cx, |ctrl, cx| {
+                ctrl.remote_app_windows.remove(&session_id_for_close);
+                cx.notify();
+            });
+            true
+        });
+
+        // Event pump from the independent remote-app connection.
+        let event_task = cx.spawn(async move |weak, cx| {
+            while let Ok(ev) = events.recv().await {
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        this.apply_event(ev, cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+
+        // Frame polling loop strictly reading this window's own `stream_id` slot.
+        let stream_id = session.stream_id();
+        let shared = session.bridge().shared().clone();
+        let frame_task = cx.spawn(async move |weak, cx| {
+            let mut last_seq = 0u64;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let latest = {
+                    let slot_arc = shared.slot_for(stream_id);
+                    let mut slot = slot_arc.lock();
+                    let mut newest = None;
+                    while let Some(frame) = slot.pending.pop_front() {
+                        newest = Some(frame);
+                    }
+                    newest
+                };
+                if let Some(frame) = latest {
+                    if frame.sequence != last_seq {
+                        last_seq = frame.sequence;
+                        let rendered = RenderedFrame {
+                            pixel_buffer: frame.pixel_buffer.0,
+                            width: frame.width,
+                            height: frame.height,
+                        };
+                        let ok = weak
+                            .update(cx, |this, cx| {
+                                this.current_frame = Some(rendered);
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !ok {
+                            break;
+                        }
+                    }
+                } else {
+                    let still_alive = weak.upgrade().is_some();
+                    if !still_alive {
+                        break;
+                    }
+                }
+            }
+        });
+
+        event_task.detach();
+        frame_task.detach();
+
+        Self {
+            controller,
+            session,
+            summary,
+            focus_handle,
+            current_frame: None,
+            canvas_size: SizeF {
+                width: 960.0,
+                height: 640.0,
+            },
+            last_sent_resize: None,
+            last_resize_at: Instant::now() - Duration::from_secs(1),
+            held_modifiers: Modifiers::default(),
+            disconnected_reason: None,
+            quit_confirm_open: false,
+            info_open: false,
+            _subscriptions: vec![act_sub, bounds_sub],
+        }
+    }
+
+    fn apply_event(&mut self, event: RemoteAppSessionEvent, cx: &mut Context<Self>) {
+        match event {
+            RemoteAppSessionEvent::Connecting => {
+                self.disconnected_reason = None;
+            }
+            RemoteAppSessionEvent::Ready(summary)
+            | RemoteAppSessionEvent::StateUpdated(summary) => {
+                self.summary = summary;
+                if self.summary.lifecycle == RemoteAppLifecycleState::Closed {
+                    self.disconnected_reason = Some(tr::app_window_closed().into());
+                }
+                self.controller.update(cx, |_, cx| cx.notify());
+            }
+            RemoteAppSessionEvent::VideoStatus(status) => {
+                if let Some(reason) = status.reason {
+                    self.summary.status_reason = Some(tr::peer_message(&reason).to_string());
+                }
+            }
+            RemoteAppSessionEvent::AudioStatus(_) | RemoteAppSessionEvent::Metrics(_) => {
+                self.summary = self.session.summary();
+            }
+            RemoteAppSessionEvent::QuitResult(res) => {
+                self.quit_confirm_open = false;
+                if !res.accepted {
+                    self.summary.status_reason = res
+                        .reason
+                        .map(|r| tr::peer_message(&r).to_string())
+                        .or_else(|| Some(tr::app_quit_unconfirmed().into()));
+                } else if res.closed {
+                    self.summary.lifecycle = RemoteAppLifecycleState::Closed;
+                    self.disconnected_reason = Some(tr::app_window_closed().into());
+                }
+            }
+            RemoteAppSessionEvent::Disconnected { reason, .. } => {
+                self.disconnected_reason = Some(reason);
+                self.controller.update(cx, |_, cx| cx.notify());
+            }
+        }
+        cx.notify();
+    }
+
+    fn maybe_send_resize(&mut self, window: &Window) {
+        if self.summary.read_only
+            || self.disconnected_reason.is_some()
+            || self.summary.lifecycle != RemoteAppLifecycleState::Active
+        {
+            return;
+        }
+        if self.last_resize_at.elapsed() < Duration::from_millis(180) {
+            return;
+        }
+        let vp = window.viewport_size();
+        let w = (f64::from(vp.width).round().max(160.0)) as u32;
+        let h = ((f64::from(vp.height) - BAR_HEIGHT).round().max(120.0)) as u32;
+        if self.last_sent_resize == Some((w, h)) {
+            return;
+        }
+        self.last_sent_resize = Some((w, h));
+        self.last_resize_at = Instant::now();
+        let _ = self.session.resize(w, h);
+    }
+
+    fn video_size(&self) -> (u32, u32) {
+        if let Some(f) = &self.current_frame {
+            (f.width, f.height)
+        } else {
+            self.session.video_dimensions()
+        }
+    }
+
+    fn point_to_canvas(&self, pos: Point<Pixels>) -> PointF {
+        PointF {
+            x: f64::from(pos.x),
+            y: f64::from(pos.y) - BAR_HEIGHT,
+        }
+    }
+
+    fn input_allowed(&self) -> bool {
+        !self.quit_confirm_open
+            && !self.summary.read_only
+            && self.disconnected_reason.is_none()
+            && self.summary.lifecycle == RemoteAppLifecycleState::Active
+    }
+
+    fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window) {
+        if !self.input_allowed() {
+            return;
+        }
+        let vp = window.viewport_size();
+        self.canvas_size = SizeF {
+            width: f64::from(vp.width).max(1.0),
+            height: (f64::from(vp.height) - BAR_HEIGHT).max(1.0),
+        };
+        let pt = self.point_to_canvas(ev.position);
+        if pt.y < 0.0 {
+            return;
+        }
+        let (vw, vh) = self.video_size();
+        let dragging = ev.pressed_button.is_some();
+        if let Some(norm) =
+            normalized_video_point(pt, self.canvas_size, vw, vh, ScaleMode::FitWindow, dragging)
+        {
+            let _ = self.session.send_mouse_move(norm.x, norm.y);
+        }
+    }
+
+    fn handle_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let pt = self.point_to_canvas(ev.position);
+        if pt.y < 0.0 {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        if !self.input_allowed() {
+            return;
+        }
+        let (vw, vh) = self.video_size();
+        if let (Some(btn), Some(norm)) = (
+            map_wire_button(ev.button),
+            normalized_video_point(pt, self.canvas_size, vw, vh, ScaleMode::FitWindow, false),
+        ) {
+            let _ = self.session.send_mouse_move(norm.x, norm.y);
+            let _ = self.session.send_mouse_button(btn, true);
+        }
+    }
+
+    fn handle_mouse_up(&mut self, ev: &MouseUpEvent) {
+        if let Some(btn) = map_wire_button(ev.button) {
+            let _ = self.session.send_mouse_button(btn, false);
+        }
+    }
+
+    fn handle_scroll(&mut self, ev: &ScrollEvent) {
+        if !self.input_allowed() {
+            return;
+        }
+        let (dx, dy) = match ev.delta {
+            ScrollDelta::Pixels(p) => (
+                (f64::from(p.x) * 3.0).round() as i32,
+                (f64::from(p.y) * 3.0).round() as i32,
+            ),
+            ScrollDelta::Lines(l) => ((l.x * 120.0).round() as i32, (l.y * 120.0).round() as i32),
+        };
+        if dx != 0 || dy != 0 {
+            let _ = self.session.send_mouse_wheel(dx, dy);
+        }
+    }
+
+    fn sync_modifiers(&mut self, next: Modifiers) {
+        for (code, was, now) in [
+            (KeyCode::ShiftLeft, self.held_modifiers.shift, next.shift),
+            (KeyCode::ControlLeft, self.held_modifiers.control, next.control),
+            (KeyCode::AltLeft, self.held_modifiers.alt, next.alt),
+            (KeyCode::MetaLeft, self.held_modifiers.platform, next.platform),
+        ] {
+            if was != now {
+                let _ = self.session.send_key(code, now, false);
+            }
+        }
+        self.held_modifiers = next;
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_confirm_open && ev.keystroke.key == "escape" {
+            self.quit_confirm_open = false;
+            cx.notify();
+            return;
+        }
+        if super::chrome::is_close_shortcut(&ev.keystroke) && !self.input_allowed() {
+            self.disconnect_and_close(window, cx);
+            return;
+        }
+        if !self.input_allowed() {
+            return;
+        }
+        self.sync_modifiers(window.modifiers());
+        if let Some(code) = map_gpui_key(&ev.keystroke.key) {
+            let _ = self.session.send_key(code, true, ev.is_held);
+        }
+    }
+
+    fn handle_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window) {
+        self.sync_modifiers(window.modifiers());
+        if let Some(code) = map_gpui_key(&ev.keystroke.key) {
+            let _ = self.session.send_key(code, false, false);
+        }
+    }
+
+    fn disconnect_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.disconnect();
+        let sid = self.session.session_id().to_string();
+        self.controller.update(cx, |ctrl, cx| {
+            ctrl.remote_app_windows.remove(&sid);
+            cx.notify();
+        });
+        window.remove_window();
+    }
+
+    fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let audio_available = matches!(
+            self.summary.audio_isolation,
+            RemoteAppAudioIsolation::Available { .. }
+        );
+        let audio_tooltip = match &self.summary.audio_isolation {
+            RemoteAppAudioIsolation::Available { .. } => tr::remote_app_audio_isolated().to_string(),
+            RemoteAppAudioIsolation::Unavailable { reason } => reason.clone(),
+        };
+        let title = if self.summary.window.title.is_empty() {
+            self.summary.window.app_name.clone()
+        } else {
+            self.summary.window.title.clone()
+        };
+
+        div()
+            .h(px(BAR_HEIGHT as f32))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.0))
+            .bg(rgb(0x18181B))
+            .border_b_1()
+            .border_color(rgb(0x27272A))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Icon::new(LucideIcon::AppWindow)
+                            .size(px(14.0))
+                            .text_color(rgb(0xA1A1AA)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFAFAFA))
+                            .child(tr::remote_app_window_title(&title, &self.summary.host_name)),
+                    ),
+            )
+            .when(self.summary.read_only, |row| {
+                row.child(
+                    Button::new("btn-rapp-takeover")
+                        .label(tr::remote_app_takeover())
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.session.request_takeover();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.summary.lifecycle == RemoteAppLifecycleState::Minimized, |row| {
+                row.child(
+                    Button::new("btn-rapp-restore")
+                        .label(tr::remote_app_restore())
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.session.focus(true);
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                Button::new("btn-rapp-audio")
+                    .icon(Icon::new(if audio_available && !self.summary.audio_muted {
+                        LucideIcon::Volume2
+                    } else {
+                        LucideIcon::VolumeX
+                    })
+                    .size(px(14.0)))
+                    .label(if audio_available {
+                        tr::remote_app_audio_isolated()
+                    } else {
+                        tr::remote_app_audio_unavailable()
+                    })
+                    .tooltip(audio_tooltip)
+                    .ghost()
+                    .small()
+                    .when(audio_available, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            let next = !this.summary.audio_muted;
+                            this.summary.audio_muted = next;
+                            this.session.set_audio_muted(next);
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .child(
+                Button::new("btn-rapp-info")
+                    .icon(Icon::new(LucideIcon::Shield).size(px(14.0)))
+                    .tooltip(tr::remote_app_isolated_notice())
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.info_open = !this.info_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("btn-rapp-disconnect")
+                    .label(tr::remote_app_disconnect())
+                    .tooltip(tr::remote_app_disconnect_hint())
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.disconnect_and_close(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("btn-rapp-quit")
+                    .label(tr::remote_app_quit())
+                    .danger()
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.quit_confirm_open = true;
+                        cx.notify();
+                    })),
+            )
+    }
+}
+
+impl Focusable for RemoteAppWindowView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for RemoteAppWindowView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp = window.viewport_size();
+        self.canvas_size = SizeF {
+            width: f64::from(vp.width).max(1.0),
+            height: (f64::from(vp.height) - BAR_HEIGHT).max(1.0),
+        };
+        let frame_pb = self
+            .current_frame
+            .as_ref()
+            .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
+
+        let banner_text = self.disconnected_reason.clone().or_else(|| {
+            if self.summary.lifecycle == RemoteAppLifecycleState::Launching {
+                Some(tr::remote_app_connecting(&self.summary.window.app_name))
+            } else if self.summary.lifecycle != RemoteAppLifecycleState::Active {
+                self.summary.status_reason.clone().or_else(|| {
+                    Some(match self.summary.lifecycle {
+                        RemoteAppLifecycleState::Minimized => tr::app_window_minimized().into(),
+                        RemoteAppLifecycleState::Closed => tr::app_window_closed().into(),
+                        _ => tr::app_capture_failed().into(),
+                    })
+                })
+            } else {
+                self.summary.status_reason.clone()
+            }
+        });
+
+        div()
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(tokens::VIDEO_BLACK))
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, _| {
+                if window.is_window_active() && this.input_allowed() {
+                    this.sync_modifiers(ev.modifiers);
+                }
+            }))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, window, _| {
+                this.handle_key_up(ev, window);
+            }))
+            .child(self.render_bar(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .bg(rgb(tokens::VIDEO_SURFACE))
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| {
+                        this.handle_mouse_move(ev, window);
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, _| {
+                        this.handle_mouse_up(ev);
+                    }))
+                    .on_mouse_up(MouseButton::Right, cx.listener(|this, ev: &MouseUpEvent, _, _| {
+                        this.handle_mouse_up(ev);
+                    }))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(|this, ev: &MouseUpEvent, _, _| {
+                        this.handle_mouse_up(ev);
+                    }))
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
+                        this.handle_scroll(ev);
+                    }))
+                    .when_some(frame_pb, |canvas, (pb, w, h)| {
+                        let rect = effective_video_rect(self.canvas_size, w, h, ScaleMode::FitWindow);
+                        canvas.child(
+                            video_surface(pb)
+                                .object_fit(ObjectFit::Contain)
+                                .absolute()
+                                .left(px(rect.x as f32))
+                                .top(px(rect.y as f32))
+                                .w(px(rect.width as f32))
+                                .h(px(rect.height as f32)),
+                        )
+                    })
+                    .when_some(banner_text, |canvas, text| {
+                        canvas.child(
+                            div()
+                                .absolute()
+                                .top(px(12.0))
+                                .left(px(12.0))
+                                .right(px(12.0))
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(rgba(0x18181BE6))
+                                .border_1()
+                                .border_color(rgb(0x3F3F46))
+                                .text_size(px(12.0))
+                                .text_color(rgb(0xF4F4F5))
+                                .child(text),
+                        )
+                    })
+                    .when(self.info_open, |canvas| {
+                        let mut lines = vec![tr::remote_app_isolated_notice().to_string()];
+                        for feature in &self.summary.disabled_features {
+                            lines.push(format!("• {feature}"));
+                        }
+                        if let RemoteAppAudioIsolation::Unavailable { reason } =
+                            &self.summary.audio_isolation
+                        {
+                            lines.push(format!("• {reason}"));
+                        }
+                        canvas.child(
+                            div()
+                                .absolute()
+                                .top(px(12.0))
+                                .right(px(12.0))
+                                .w(px(340.0))
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(rgba(0x18181BF2))
+                                .border_1()
+                                .border_color(rgb(0x3F3F46))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .text_size(px(12.0))
+                                .text_color(rgb(0xE4E4E7))
+                                .children(lines.into_iter().map(|line| div().child(line))),
+                        )
+                    })
+                    .when(self.quit_confirm_open, |canvas| {
+                        let app_label = self.summary.window.app_name.clone();
+                        canvas.child(
+                            div()
+                                .id("rapp-quit-backdrop")
+                                .role(Role::Dialog)
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(0x09090BB8))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w(px(400.0))
+                                        .p(px(20.0))
+                                        .rounded(px(12.0))
+                                        .bg(rgb(0x18181B))
+                                        .border_1()
+                                        .border_color(rgb(0x3F3F46))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(15.0))
+                                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                                .text_color(rgb(0xFAFAFA))
+                                                .child(tr::remote_app_quit_confirm_title(
+                                                    &app_label,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .text_color(rgb(0xD4D4D8))
+                                                .child(tr::remote_app_quit_confirm_body()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_end()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    Button::new("btn-rapp-quit-cancel")
+                                                        .label(tr::cancel())
+                                                        .ghost()
+                                                        .small()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.quit_confirm_open = false;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("btn-rapp-quit-confirm")
+                                                        .label(tr::remote_app_quit_confirm_action())
+                                                        .danger()
+                                                        .small()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let _ = this.session.request_quit(true);
+                                                            this.quit_confirm_open = false;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+    }
+}

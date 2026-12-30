@@ -1034,7 +1034,14 @@ impl MainWindowView {
                             ))
                             // Right Card: recent sessions
                             .child(self.render_recent_sessions_card(&recent_sessions)),
-                    ),
+                    )
+                    .when_some(selected_host.as_ref(), |col, host| {
+                        col.child(super::remote_apps_panel::render_remote_apps_card(
+                            host,
+                            &self.controller,
+                            cx,
+                        ))
+                    }),
             )
     }
 

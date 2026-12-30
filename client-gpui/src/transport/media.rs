@@ -223,6 +223,28 @@ pub fn spawn_iroh_media_receiver(
     on_trace: Arc<dyn Fn(Vec<VideoTrace>) + Send + Sync>,
     is_current: impl Fn() -> bool + Send + Sync + 'static,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_iroh_stream_media_receiver(
+        0,
+        conn,
+        bridge,
+        on_need_idr,
+        on_metrics,
+        on_trace,
+        is_current,
+    )
+}
+
+/// Receives video uni-streams and audio datagrams for one specific `stream_id`
+/// (`0` = primary desktop; `1..=65534` = isolated single-application window stream).
+pub fn spawn_iroh_stream_media_receiver(
+    target_stream_id: u16,
+    conn: Connection,
+    bridge: Arc<NativeBridge>,
+    on_need_idr: Arc<dyn Fn(u32) + Send + Sync>,
+    on_metrics: Arc<dyn Fn(u16, NetworkVideoMetrics) + Send + Sync>,
+    on_trace: Arc<dyn Fn(Vec<VideoTrace>) + Send + Sync>,
+    is_current: impl Fn() -> bool + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let qpc = Arc::new(SharedQpcUnwrapper::new());
         let qpc_audio = qpc.clone();
@@ -255,13 +277,23 @@ pub fn spawn_iroh_media_receiver(
                 for (h, payload) in audio.drain(packet, Instant::now()) {
                     let ts_us = qpc_audio.unwrap(h.capture_ts_us).unwrap_or(0);
                     if !is_current() { return; }
-                    let _ = bridge.push_network_audio_packet(
-                        h.kind == MediaKind::PcmAudio,
-                        h.stream_id,
-                        h.frame_seq,
-                        ts_us,
-                        &payload,
-                    );
+                    if target_stream_id == 0 {
+                        let _ = bridge.push_network_audio_packet(
+                            h.kind == MediaKind::PcmAudio,
+                            h.stream_id,
+                            h.frame_seq,
+                            ts_us,
+                            &payload,
+                        );
+                    } else if h.stream_id == target_stream_id {
+                        let _ = bridge.push_stream_audio_packet(
+                            h.kind == MediaKind::PcmAudio,
+                            target_stream_id,
+                            h.frame_seq,
+                            ts_us,
+                            &payload,
+                        );
+                    }
                 }
             }
         };
@@ -314,6 +346,9 @@ pub fn spawn_iroh_media_receiver(
                         let before=(order.metrics.reordered,order.metrics.late);
                         match result {
                             Some(Ok(Ok((h,payload)))) => {
+                                if target_stream_id != 0 && h.stream_id != target_stream_id {
+                                    continue;
+                                }
                                 order.metrics.keys_received += u64::from(h.is_idr());
                                 bytes += payload.len() as u64;
                                 count += 1;
@@ -326,7 +361,7 @@ pub fn spawn_iroh_media_receiver(
                                         | (u64::from(header.video_epoch().unwrap_or(0))<<16) | u64::from(header.frame_seq);
                                     let ts_us = qpc.unwrap(header.capture_ts_us).unwrap_or(0);
                                     if !is_current() { return; }
-                                    if bridge.push_network_video_au(0, header.video_codec().unwrap_or(VideoCodec::Hevc),
+                                    if bridge.push_network_video_au(target_stream_id, header.video_codec().unwrap_or(VideoCodec::Hevc),
                                         &data, ts_us, tag, header.is_idr()).is_err() {
                                         order.fail();
                                         break;
@@ -365,7 +400,7 @@ pub fn spawn_iroh_media_receiver(
                             order.metrics.pcm_lan = verified
                                 .borrow()
                                 .is_some_and(|sa| Some(sa) == deskpane_iroh::pcm::candidate(&conn));
-                            on_metrics(0, order.metrics);
+                            on_metrics(target_stream_id, order.metrics);
                             bytes = 0; count = 0; window = Instant::now();
                         }
                     }

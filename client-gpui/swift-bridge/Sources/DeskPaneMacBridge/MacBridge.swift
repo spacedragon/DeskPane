@@ -290,6 +290,8 @@ private final class MacBridgeController {
     private let devicesEnabled: Bool
     private let audioController: AudioPassthroughController?
     private let networkAudioPlayer: NetworkAudioPlayer
+    /// Independent per-window isolated audio players (`1..=65534`) for single-application sessions.
+    private var streamAudioPlayers: [UInt16: NetworkAudioPlayer] = [:]
     private let cursorHelper = MacCursorHelper()
 
     // Hot-plug & app focus observers
@@ -346,6 +348,8 @@ private final class MacBridgeController {
         lock.lock()
         let sources = Array(videoSources.values)
         videoSources.removeAll()
+        let appAudio = Array(streamAudioPlayers.values)
+        streamAudioPlayers.removeAll()
         let currentObservers = observers
         observers.removeAll()
         lock.unlock()
@@ -357,6 +361,9 @@ private final class MacBridgeController {
                 net.onNeedKeyFrame = nil
             }
             src.stop()
+        }
+        for player in appAudio {
+            player.stop()
         }
 
         let center = NotificationCenter.default
@@ -655,6 +662,77 @@ private final class MacBridgeController {
     func stopNetworkAudio() {
         networkAudioPlayer.stop()
         emitAudioSnapshot()
+    }
+
+    func startStreamAudio(
+        pcm: Bool,
+        streamId: UInt16,
+        sampleRate: UInt32,
+        channels: UInt8,
+        frameDurationMs: UInt16
+    ) -> Int32 {
+        let prefs = audioController?.preferences ?? AudioPreferences(inputSelection: .off)
+        lock.lock()
+        let previous = streamAudioPlayers.removeValue(forKey: streamId)
+        lock.unlock()
+        previous?.stop()
+
+        let player = devicesEnabled ? NetworkAudioPlayer() : NetworkAudioPlayer.decodeOnly()
+        do {
+            try player.start(
+                streamId: streamId,
+                sampleRate: Double(sampleRate > 0 ? sampleRate : 48_000),
+                channels: Int(channels > 0 ? channels : 2),
+                frameDurationMs: Int(frameDurationMs > 0 ? frameDurationMs : 5),
+                outputSelection: prefs.outputSelection,
+                volume: prefs.volume,
+                muted: false,
+                pcm: pcm
+            )
+            lock.lock()
+            streamAudioPlayers[streamId] = player
+            lock.unlock()
+            return 0
+        } catch {
+            player.stop()
+            return -1
+        }
+    }
+
+    func pushStreamAudio(
+        pcm: Bool,
+        streamId: UInt16,
+        seq: UInt16,
+        timestampUs: UInt64,
+        dataPtr: UnsafePointer<UInt8>,
+        dataLen: Int
+    ) -> Int32 {
+        lock.lock()
+        let player = streamAudioPlayers[streamId]
+        lock.unlock()
+        guard let player else { return -2 }
+        return player.pushPacket(
+            isPCM: pcm,
+            streamId: streamId,
+            seq: seq,
+            timestampUs: timestampUs,
+            dataPtr: UnsafeRawPointer(dataPtr),
+            byteCount: dataLen
+        )
+    }
+
+    func stopStreamAudio(streamId: UInt16) {
+        lock.lock()
+        let player = streamAudioPlayers.removeValue(forKey: streamId)
+        lock.unlock()
+        player?.stop()
+    }
+
+    func setStreamAudioMuted(streamId: UInt16, muted: Bool) {
+        lock.lock()
+        let player = streamAudioPlayers[streamId]
+        lock.unlock()
+        player?.setMuted(muted)
     }
 
     func setNetworkAudioExtraBufferMs(_ extraMs: Double) {
@@ -1627,6 +1705,66 @@ public func dp_mac_network_audio_stop(_ handle: UnsafeMutableRawPointer?) {
     guard let handle else { return }
     let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
     controller.stopNetworkAudio()
+}
+
+@_cdecl("dp_mac_stream_audio_start")
+public func dp_mac_stream_audio_start(
+    _ handle: UnsafeMutableRawPointer?,
+    _ pcm: UInt8,
+    _ streamId: UInt16,
+    _ sampleRate: UInt32,
+    _ channels: UInt8,
+    _ frameDurationMs: UInt16
+) -> Int32 {
+    guard let handle else { return -1 }
+    let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
+    return controller.startStreamAudio(
+        pcm: pcm != 0,
+        streamId: streamId,
+        sampleRate: sampleRate,
+        channels: channels,
+        frameDurationMs: frameDurationMs
+    )
+}
+
+@_cdecl("dp_mac_stream_audio_push_packet")
+public func dp_mac_stream_audio_push_packet(
+    _ handle: UnsafeMutableRawPointer?,
+    _ pcm: UInt8,
+    _ streamId: UInt16,
+    _ seq: UInt16,
+    _ timestampUs: UInt64,
+    _ dataPtr: UnsafePointer<UInt8>?,
+    _ dataLen: Int
+) -> Int32 {
+    guard let handle, let dataPtr, dataLen > 0 else { return -1 }
+    let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
+    return controller.pushStreamAudio(
+        pcm: pcm != 0,
+        streamId: streamId,
+        seq: seq,
+        timestampUs: timestampUs,
+        dataPtr: dataPtr,
+        dataLen: dataLen
+    )
+}
+
+@_cdecl("dp_mac_stream_audio_stop")
+public func dp_mac_stream_audio_stop(_ handle: UnsafeMutableRawPointer?, _ streamId: UInt16) {
+    guard let handle else { return }
+    let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
+    controller.stopStreamAudio(streamId: streamId)
+}
+
+@_cdecl("dp_mac_stream_audio_set_muted")
+public func dp_mac_stream_audio_set_muted(
+    _ handle: UnsafeMutableRawPointer?,
+    _ streamId: UInt16,
+    _ muted: UInt8
+) {
+    guard let handle else { return }
+    let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
+    controller.setStreamAudioMuted(streamId: streamId, muted: muted != 0)
 }
 
 @_cdecl("dp_mac_network_audio_set_extra_buffer_ms")

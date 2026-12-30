@@ -192,9 +192,39 @@ impl NativeBridge {
         self.audio.push(pcm, stream_id, seq, timestamp_us, data)
     }
 
+    pub fn shared(&self) -> &Arc<SharedBridgeState> {
+        &self.shared
+    }
+
     pub fn stop_network_audio(&self) {
         self.audio.stop();
     }
+
+    pub fn start_stream_audio(
+        &self,
+        _pcm: bool,
+        _stream_id: u16,
+        _sample_rate: u32,
+        _channels: u8,
+        _frame_duration_ms: u16,
+    ) -> Result<(), i32> {
+        Err(-1)
+    }
+
+    pub fn push_stream_audio_packet(
+        &self,
+        _pcm: bool,
+        _stream_id: u16,
+        _seq: u16,
+        _timestamp_us: u64,
+        _data: &[u8],
+    ) -> Result<i32, i32> {
+        Err(-1)
+    }
+
+    pub fn stop_stream_audio(&self, _stream_id: u16) {}
+
+    pub fn set_stream_audio_muted(&self, _stream_id: u16, _muted: bool) {}
 
     pub fn set_network_audio_extra_buffer_ms(&self, extra_ms: f64) {
         self.audio.set_extra_ms(extra_ms);

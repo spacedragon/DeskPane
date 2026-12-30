@@ -1,0 +1,402 @@
+//! Application-layer client API for Remote Single-Application sessions (P3).
+//!
+//! Shared cleanly by the Mac GPUI client UI (`remote_apps_panel`, `remote_app_window`)
+//! and local automation adapters (such as P4 MCP), enforcing strict single-window
+//! target validation without ever falling back to full-desktop capture or input.
+
+pub mod catalog;
+pub mod favorites;
+pub mod session;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_channel::Receiver;
+use deskpane_protocol::{
+    KeyCode, MouseButton, RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppLifecycleState,
+    RemoteAppQuitResult, RemoteAppTarget, RemoteWindowInfo, REMOTE_APP_MAX_STREAM_ID,
+    REMOTE_APP_MIN_STREAM_ID,
+};
+use parking_lot::Mutex;
+use thiserror::Error;
+use uuid::Uuid;
+
+pub use catalog::fetch_remote_app_inventory;
+pub use favorites::RemoteAppFavoritesStore;
+pub use session::{RemoteAppSessionEvent, RemoteAppSessionHandle};
+
+use crate::bridge::NativeBridge;
+use crate::model::store::PairedHostRecord;
+use crate::transport::HostTransport;
+
+#[derive(Debug, Error, Clone)]
+pub enum RemoteAppError {
+    #[error("{0}")]
+    UnsupportedHost(String),
+    #[error("remote application session is not connected")]
+    NotConnected,
+    #[error("remote application or window not found: {0}")]
+    NotFound(String),
+    #[error("remote application action refused: {0}")]
+    Restricted(String),
+    #[error("bound window identifier does not match requested target")]
+    TargetMismatch,
+    #[error("remote window is currently unavailable: {0}")]
+    Unavailable(String),
+    #[error("quitting a remote application requires explicit confirmation")]
+    QuitUnconfirmed,
+    #[error("transport error: {0}")]
+    Transport(String),
+}
+
+/// Authorized applications and open windows snapshot for one paired Host.
+#[derive(Debug, Clone)]
+pub struct RemoteAppInventory {
+    pub host_id: String,
+    pub apps: Vec<RemoteAppEntry>,
+    pub windows: Vec<RemoteWindowInfo>,
+    pub supports_process_audio: bool,
+    pub refreshed_at: Instant,
+}
+
+/// Live summary of one open single-application session.
+#[derive(Debug, Clone)]
+pub struct RemoteAppSessionSummary {
+    pub session_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub stream_id: u16,
+    pub window: RemoteWindowInfo,
+    pub lifecycle: RemoteAppLifecycleState,
+    pub audio_isolation: RemoteAppAudioIsolation,
+    pub audio_active: bool,
+    pub audio_muted: bool,
+    pub read_only: bool,
+    pub focused: bool,
+    pub disabled_features: Vec<String>,
+    pub status_reason: Option<String>,
+}
+
+/// Scoped frame metadata captured strictly from a bound remote-app stream slot.
+#[derive(Debug, Clone)]
+pub struct CapturedWindowFrame {
+    pub session_id: String,
+    pub window_id: String,
+    pub stream_id: u16,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+    pub sequence: u64,
+}
+
+/// Scoped mouse actions targeting a bound remote-app window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScopedWindowMouseAction {
+    Move { norm_x: f64, norm_y: f64 },
+    Button {
+        button: MouseButton,
+        pressed: bool,
+        at: Option<(f64, f64)>,
+    },
+    Wheel { delta_x: i32, delta_y: i32 },
+}
+
+struct ManagerState {
+    next_stream_id: u16,
+    used_stream_ids: HashSet<u16>,
+    sessions: HashMap<String, Arc<RemoteAppSessionHandle>>,
+    inventories: HashMap<String, RemoteAppInventory>,
+}
+
+/// Thread-safe client coordinator for all concurrent remote single-application sessions.
+pub struct RemoteAppManager {
+    bridge: Arc<NativeBridge>,
+    favorites: RemoteAppFavoritesStore,
+    state: Mutex<ManagerState>,
+}
+
+impl RemoteAppManager {
+    pub fn new(bridge: Arc<NativeBridge>) -> Self {
+        Self::with_favorites(bridge, RemoteAppFavoritesStore::open_default())
+    }
+
+    pub fn with_favorites(bridge: Arc<NativeBridge>, favorites: RemoteAppFavoritesStore) -> Self {
+        Self {
+            bridge,
+            favorites,
+            state: Mutex::new(ManagerState {
+                next_stream_id: REMOTE_APP_MIN_STREAM_ID,
+                used_stream_ids: HashSet::new(),
+                sessions: HashMap::new(),
+                inventories: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn favorites(&self) -> &RemoteAppFavoritesStore {
+        &self.favorites
+    }
+
+    pub fn cached_inventory(&self, host_id: &str) -> Option<RemoteAppInventory> {
+        self.state.lock().inventories.get(host_id).cloned()
+    }
+
+    pub async fn list_remote_apps(
+        &self,
+        record: PairedHostRecord,
+        client_id: String,
+        client_name: String,
+        transport: Arc<dyn HostTransport>,
+    ) -> Result<RemoteAppInventory, RemoteAppError> {
+        let inv = fetch_remote_app_inventory(record, client_id, client_name, transport).await?;
+        self.state
+            .lock()
+            .inventories
+            .insert(inv.host_id.clone(), inv.clone());
+        Ok(inv)
+    }
+
+    pub fn launch_remote_app(
+        self: &Arc<Self>,
+        record: PairedHostRecord,
+        client_id: String,
+        client_name: String,
+        app_id: String,
+        transport: Arc<dyn HostTransport>,
+    ) -> Result<(Arc<RemoteAppSessionHandle>, Receiver<RemoteAppSessionEvent>), RemoteAppError> {
+        deskpane_protocol::validate_opaque_remote_id("app_id", &app_id)
+            .map_err(RemoteAppError::Restricted)?;
+        self.open_session(
+            record,
+            client_id,
+            client_name,
+            RemoteAppTarget::Launch { app_id },
+            transport,
+        )
+    }
+
+    pub fn attach_remote_window(
+        self: &Arc<Self>,
+        record: PairedHostRecord,
+        client_id: String,
+        client_name: String,
+        window_id: String,
+        transport: Arc<dyn HostTransport>,
+    ) -> Result<(Arc<RemoteAppSessionHandle>, Receiver<RemoteAppSessionEvent>), RemoteAppError> {
+        deskpane_protocol::validate_opaque_remote_id("window_id", &window_id)
+            .map_err(RemoteAppError::Restricted)?;
+        self.open_session(
+            record,
+            client_id,
+            client_name,
+            RemoteAppTarget::Attach { window_id },
+            transport,
+        )
+    }
+
+    fn open_session(
+        self: &Arc<Self>,
+        record: PairedHostRecord,
+        client_id: String,
+        client_name: String,
+        target: RemoteAppTarget,
+        transport: Arc<dyn HostTransport>,
+    ) -> Result<(Arc<RemoteAppSessionHandle>, Receiver<RemoteAppSessionEvent>), RemoteAppError> {
+        let session_id = format!("mac_rapp_{}", Uuid::new_v4());
+        let stream_id = self.allocate_stream_id()?;
+        let manager = Arc::downgrade(self);
+        let cleanup_id = session_id.clone();
+        let on_close = Box::new(move || {
+            if let Some(mgr) = manager.upgrade() {
+                let mut st = mgr.state.lock();
+                st.sessions.remove(&cleanup_id);
+                st.used_stream_ids.remove(&stream_id);
+            }
+        });
+        let (handle, rx) = RemoteAppSessionHandle::spawn(
+            session_id.clone(),
+            record,
+            client_id,
+            client_name,
+            target,
+            stream_id,
+            transport,
+            self.bridge.clone(),
+            on_close,
+        );
+        self.state
+            .lock()
+            .sessions
+            .insert(session_id, handle.clone());
+        Ok((handle, rx))
+    }
+
+    fn allocate_stream_id(&self) -> Result<u16, RemoteAppError> {
+        let mut st = self.state.lock();
+        let span = usize::from(REMOTE_APP_MAX_STREAM_ID - REMOTE_APP_MIN_STREAM_ID + 1);
+        for _ in 0..span {
+            let candidate = st.next_stream_id;
+            st.next_stream_id = if candidate >= REMOTE_APP_MAX_STREAM_ID {
+                REMOTE_APP_MIN_STREAM_ID
+            } else {
+                candidate + 1
+            };
+            if st.used_stream_ids.insert(candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(RemoteAppError::Unavailable(
+            "no free local stream slot for remote application".into(),
+        ))
+    }
+
+    pub fn list_remote_app_sessions(&self) -> Vec<RemoteAppSessionSummary> {
+        self.state
+            .lock()
+            .sessions
+            .values()
+            .map(|s| s.summary())
+            .collect()
+    }
+
+    pub fn get_session(&self, session_id: &str) -> Option<Arc<RemoteAppSessionHandle>> {
+        self.state.lock().sessions.get(session_id).cloned()
+    }
+
+    pub fn find_session_for_window(
+        &self,
+        host_id: &str,
+        window_id: &str,
+    ) -> Option<Arc<RemoteAppSessionHandle>> {
+        self.state.lock().sessions.values().find_map(|s| {
+            let summary = s.summary();
+            (summary.host_id == host_id && summary.window.window_id == window_id)
+                .then(|| s.clone())
+        })
+    }
+
+    pub fn disconnect_remote_app(&self, session_id: &str) -> bool {
+        if let Some(session) = self.state.lock().sessions.remove(session_id) {
+            session.disconnect();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn disconnect_host_sessions(&self, host_id: &str) {
+        let matches: Vec<_> = {
+            let mut st = self.state.lock();
+            let ids: Vec<String> = st
+                .sessions
+                .iter()
+                .filter_map(|(id, s)| (s.host_id() == host_id).then(|| id.clone()))
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| st.sessions.remove(&id))
+                .collect()
+        };
+        for s in matches {
+            s.disconnect();
+        }
+    }
+
+    pub async fn quit_remote_app(
+        &self,
+        session_id: &str,
+        confirm: bool,
+    ) -> Result<RemoteAppQuitResult, RemoteAppError> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| RemoteAppError::NotFound(session_id.to_string()))?;
+        session.request_quit_wait(confirm).await
+    }
+
+    /// Reads the latest frame metadata strictly from the bound window's `stream_id` slot.
+    /// Fails closed if the session is disconnected, paused, or `expected_window_id` mismatches.
+    pub fn capture_window_frame(
+        &self,
+        session_id: &str,
+        expected_window_id: &str,
+    ) -> Result<CapturedWindowFrame, RemoteAppError> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| RemoteAppError::NotFound(session_id.to_string()))?;
+        let _ = session.validate_target(expected_window_id)?;
+        let slot_arc = self.bridge.shared().slot_for(session.stream_id());
+        let slot = slot_arc.lock();
+        let latest = slot
+            .pending
+            .back()
+            .ok_or_else(|| RemoteAppError::Unavailable("no frame decoded yet".into()))?;
+        Ok(CapturedWindowFrame {
+            session_id: session_id.to_string(),
+            window_id: expected_window_id.to_string(),
+            stream_id: session.stream_id(),
+            width: latest.width,
+            height: latest.height,
+            pixel_format: latest.pixel_format,
+            sequence: latest.sequence,
+        })
+    }
+
+    pub fn send_window_mouse(
+        &self,
+        session_id: &str,
+        expected_window_id: &str,
+        action: ScopedWindowMouseAction,
+    ) -> Result<(), RemoteAppError> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| RemoteAppError::NotFound(session_id.to_string()))?;
+        let _ = session.validate_target(expected_window_id)?;
+        match action {
+            ScopedWindowMouseAction::Move { norm_x, norm_y } => {
+                session.send_mouse_move(norm_x, norm_y)
+            }
+            ScopedWindowMouseAction::Button {
+                button,
+                pressed,
+                at,
+            } => {
+                if let Some((nx, ny)) = at {
+                    session.send_mouse_move(nx, ny)?;
+                }
+                session.send_mouse_button(button, pressed)
+            }
+            ScopedWindowMouseAction::Wheel { delta_x, delta_y } => {
+                session.send_mouse_wheel(delta_x, delta_y)
+            }
+        }
+    }
+
+    pub fn send_window_key(
+        &self,
+        session_id: &str,
+        expected_window_id: &str,
+        key: KeyCode,
+        pressed: bool,
+        repeat: bool,
+    ) -> Result<(), RemoteAppError> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| RemoteAppError::NotFound(session_id.to_string()))?;
+        let _ = session.validate_target(expected_window_id)?;
+        session.send_key(key, pressed, repeat)
+    }
+
+    pub fn release_window_input(&self, session_id: &str, reason: &str) {
+        if let Some(session) = self.get_session(session_id) {
+            session.release_all_input(reason);
+        }
+    }
+
+    /// Emergency stop helper: releases held keys/buttons on every active remote-app session.
+    pub fn release_all_remote_app_inputs(&self, reason: &str) {
+        let sessions: Vec<_> = self.state.lock().sessions.values().cloned().collect();
+        for s in sessions {
+            s.release_all_input(reason);
+        }
+    }
+}

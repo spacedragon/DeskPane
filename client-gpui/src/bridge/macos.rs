@@ -200,6 +200,25 @@ unsafe extern "C" {
         data_len: usize,
     ) -> i32;
     fn dp_mac_network_audio_stop(handle: *mut c_void);
+    fn dp_mac_stream_audio_start(
+        handle: *mut c_void,
+        pcm: u8,
+        stream_id: u16,
+        sample_rate: u32,
+        channels: u8,
+        frame_duration_ms: u16,
+    ) -> i32;
+    fn dp_mac_stream_audio_push_packet(
+        handle: *mut c_void,
+        pcm: u8,
+        stream_id: u16,
+        seq: u16,
+        timestamp_us: u64,
+        data_ptr: *const u8,
+        data_len: usize,
+    ) -> i32;
+    fn dp_mac_stream_audio_stop(handle: *mut c_void, stream_id: u16);
+    fn dp_mac_stream_audio_set_muted(handle: *mut c_void, stream_id: u16, muted: u8);
     fn dp_mac_network_audio_set_extra_buffer_ms(handle: *mut c_void, extra_ms: f64);
     fn dp_mac_network_audio_clock_snapshot(
         handle: *mut c_void,
@@ -752,8 +771,66 @@ impl NativeBridge {
         if rc >= 0 { Ok(rc) } else { Err(rc) }
     }
 
+    pub fn shared(&self) -> &Arc<SharedBridgeState> {
+        &self.shared
+    }
+
     pub fn stop_network_audio(&self) {
         unsafe { dp_mac_network_audio_stop(self.handle) };
+    }
+
+    pub fn start_stream_audio(
+        &self,
+        pcm: bool,
+        stream_id: u16,
+        sample_rate: u32,
+        channels: u8,
+        frame_duration_ms: u16,
+    ) -> Result<(), i32> {
+        let rc = unsafe {
+            dp_mac_stream_audio_start(
+                self.handle,
+                u8::from(pcm),
+                stream_id,
+                sample_rate,
+                channels,
+                frame_duration_ms,
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn push_stream_audio_packet(
+        &self,
+        pcm: bool,
+        stream_id: u16,
+        seq: u16,
+        timestamp_us: u64,
+        data: &[u8],
+    ) -> Result<i32, i32> {
+        if data.is_empty() {
+            return Err(-1);
+        }
+        let rc = unsafe {
+            dp_mac_stream_audio_push_packet(
+                self.handle,
+                u8::from(pcm),
+                stream_id,
+                seq,
+                timestamp_us,
+                data.as_ptr(),
+                data.len(),
+            )
+        };
+        if rc >= 0 { Ok(rc) } else { Err(rc) }
+    }
+
+    pub fn stop_stream_audio(&self, stream_id: u16) {
+        unsafe { dp_mac_stream_audio_stop(self.handle, stream_id) };
+    }
+
+    pub fn set_stream_audio_muted(&self, stream_id: u16, muted: bool) {
+        unsafe { dp_mac_stream_audio_set_muted(self.handle, stream_id, u8::from(muted)) };
     }
 
     pub fn set_network_audio_extra_buffer_ms(&self, extra_ms: f64) {
