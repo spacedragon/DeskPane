@@ -108,7 +108,7 @@ pub struct ActiveAudioStream {
     pub(crate) pcm: bool,
     producer: Box<dyn AudioStreamProducerHandle>,
     sender_task: tokio::task::JoinHandle<()>,
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
 }
 
 /// PCM goes only to the address that was verified when it was requested, and only
@@ -220,6 +220,9 @@ impl ActiveAudioStream {
         let (event_tx, mut event_rx) = mpsc::channel::<AudioPipelineEvent>(16);
         let producer = provider.start_stream(capture_cfg, event_tx)?;
 
+        let stopped = Arc::new(AtomicBool::new(false));
+        let task_stopped = stopped.clone();
+
         let sender_task = tokio::spawn(async move {
             let mut frame_seq: u16 = 0;
             let mut waiting = Backlog::new(frame_duration_ms);
@@ -232,6 +235,9 @@ impl ActiveAudioStream {
             let mut window_peak = 0.0f32;
 
             'stream: while let Some(ev) = event_rx.recv().await {
+                if task_stopped.load(Ordering::Acquire) {
+                    break 'stream;
+                }
                 match ev {
                     AudioPipelineEvent::Started {
                         stream_id,
@@ -286,6 +292,9 @@ impl ActiveAudioStream {
                             deskpane_iroh::queued_datagram_bytes(&conn),
                             |(_, frame)| deskpane_protocol::MEDIA_HEADER_LEN + frame.payload.len(),
                         ) {
+                            if task_stopped.load(Ordering::Acquire) {
+                                break 'stream;
+                            }
                             match send_media_datagram(&conn, &header, &frame.payload, &mut stats) {
                                 Ok(DatagramMediaSendOutcome::Sent) => {
                                     window_packets = window_packets.saturating_add(1);
@@ -400,7 +409,7 @@ impl ActiveAudioStream {
             pcm,
             producer,
             sender_task,
-            stopped: AtomicBool::new(false),
+            stopped,
         })
     }
 

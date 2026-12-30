@@ -8,7 +8,7 @@
 //! virtual display, shared-process audio) are disabled and explicitly reported.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,23 +19,63 @@ use deskpane_protocol::{
     ErrorMessage, FrameError, Hello, InputEvent, InputTarget, MessageBody, Pong,
     PrioritizedOutboundQueue, RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppLifecycleState,
     RemoteAppQuitResult, RemoteAppStateUpdate, RemoteAppTarget, RemoteAppWelcome, RemoteAppsList,
-    RemoteWindowInfo, RemoteWindowRect, VideoStreamState, VideoStreamStatus, Welcome, WireMessage,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, REMOTE_APP_MAX_CATALOG_ENTRIES, REMOTE_APP_MAX_TEXT_BYTES,
-    REMOTE_APP_MAX_WINDOWS,
+    RemoteWindowInfo, RemoteWindowRect, VideoStreamState, VideoStreamStatus, VirtualPoint,
+    Welcome, WireMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, REMOTE_APP_MAX_CATALOG_ENTRIES,
+    REMOTE_APP_MAX_TEXT_BYTES, REMOTE_APP_MAX_WINDOWS,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
-use super::backend::LaunchError;
+use super::backend::{LaunchError, RemoteAppBackend};
 use super::ownership::HitTestOutcome;
+use super::{ControlDispatch, GenerationBoundReader};
 use crate::audio_stream::ActiveAudioStream;
+use crate::desktop::DesktopBackend;
 use crate::input_state::InputStateTracker;
 use crate::session::{HostControlCommand, HostRuntime};
 use crate::video_stream::ActiveVideoStream;
 
 const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const CURSOR_VERIFY_TOLERANCE_PX: i32 = 2;
+
+/// Verifies that the OS pointer actually resides at `expected` (not constrained
+/// elsewhere by `ClipCursor`, an elevated boundary, or display clamp) AND that
+/// the actual landed coordinate hits `window_id`'s unoccluded window tree.
+fn verify_cursor_landed(
+    desktop: &dyn DesktopBackend,
+    backend: &dyn RemoteAppBackend,
+    window_id: &str,
+    expected: VirtualPoint,
+) -> bool {
+    let attempts = if desktop.simulated() { 1 } else { 5 };
+    for attempt in 0..attempts {
+        match desktop.cursor_position() {
+            Err(_) => return false,
+            Ok(Some((actual_x, actual_y))) => {
+                let within_tol = (actual_x - expected.desktop_x).abs() <= CURSOR_VERIFY_TOLERANCE_PX
+                    && (actual_y - expected.desktop_y).abs() <= CURSOR_VERIFY_TOLERANCE_PX;
+                if within_tol {
+                    return matches!(
+                        backend.hit_test(window_id, actual_x, actual_y),
+                        HitTestOutcome::Allowed { .. }
+                    );
+                }
+                if attempt + 1 < attempts {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(None) => {
+                return matches!(
+                    backend.hit_test(window_id, expected.desktop_x, expected.desktop_y),
+                    HitTestOutcome::Allowed { .. }
+                );
+            }
+        }
+    }
+    false
+}
 
 fn disabled_isolation_features(diagnostic_ids: bool) -> Vec<String> {
     [
@@ -498,17 +538,12 @@ pub async fn handle_remote_app_session<S>(
     let session_id = format!("rapp_{}", Uuid::new_v4());
     let shared_held = Arc::new(Mutex::new(InputStateTracker::default()));
     let partial_command = Arc::new(AtomicBool::new(false));
-    let stale_in_flight_input = Arc::new(AtomicBool::new(false));
+    let read_started_gen = Arc::new(AtomicU64::new(0));
     let app_revoke_hook: super::ControlRevokeHook = {
         let held = shared_held.clone();
         let desktop = runtime.desktop.clone();
-        let partial = partial_command.clone();
-        let stale = stale_in_flight_input.clone();
         Arc::new(move || {
             held.lock().unwrap().release_all(desktop.as_ref());
-            if partial.load(Ordering::Acquire) {
-                stale.store(true, Ordering::Release);
-            }
         })
     };
     let (session_guard, mut grant_rx, mut cancel_rx) = match runtime
@@ -655,7 +690,8 @@ pub async fn handle_remote_app_session<S>(
     };
 
     let (video_status_tx, mut video_status_rx) =
-        mpsc::unbounded_channel::<(u32, VideoStreamStatus)>();
+        mpsc::unbounded_channel::<(u32, u64, VideoStreamStatus)>();
+    let mut min_video_gen: u64 = 0;
     let (audio_status_tx, mut audio_status_rx) =
         mpsc::unbounded_channel::<(u64, AudioStreamStatus)>();
     let mut next_audio_token: u64 = 0;
@@ -670,7 +706,11 @@ pub async fn handle_remote_app_session<S>(
         .unwrap_or_else(|| watch::channel(None).1);
 
     let (reader, mut writer) = tokio::io::split(stream);
-    let reader = crate::update::CommandReader(reader, &partial_command);
+    let reader = GenerationBoundReader::new(
+        crate::update::CommandReader(reader, &partial_command),
+        runtime.remote_apps.clone(),
+        read_started_gen.clone(),
+    );
     let next = deskpane_protocol::framing::read_next(reader);
     tokio::pin!(next);
 
@@ -770,8 +810,11 @@ pub async fn handle_remote_app_session<S>(
                     }
                 }
             }
-            Some((token, mut status)) = video_status_rx.recv() => {
-                if resources.active_video.as_ref().is_none_or(|v| v.token != token) {
+            Some((token, win_gen, mut status)) = video_status_rx.recv() => {
+                let Some(active) = resources.active_video.as_ref() else {
+                    continue;
+                };
+                if active.token != token || win_gen < min_video_gen {
                     continue;
                 }
                 if let Some(reason) = status.reason.as_deref() {
@@ -779,12 +822,24 @@ pub async fn handle_remote_app_session<S>(
                 }
                 match status.state {
                     VideoStreamState::Running => {
+                        // Only reopen input after a keyframe for the CURRENT live
+                        // window_generation has been transmitted while the window is Active.
+                        // Drop out-of-order Running notifications from older epochs.
+                        if active.window_generation() != win_gen {
+                            continue;
+                        }
+                        if current_lifecycle != RemoteAppLifecycleState::Active {
+                            video_input_allowed = false;
+                            min_video_gen = min_video_gen.max(active.invalidate_window_epoch());
+                            continue;
+                        }
                         video_input_allowed = true;
                     }
                     VideoStreamState::SecureDesktopProtected
                     | VideoStreamState::Error
                     | VideoStreamState::Unsupported
                     | VideoStreamState::Stopped => {
+                        min_video_gen = min_video_gen.max(win_gen);
                         video_input_allowed = false;
                         resources.release_all();
                     }
@@ -864,6 +919,27 @@ pub async fn handle_remote_app_session<S>(
                     resources.release_all();
                 }
 
+                // Close the input gate on EVERY transition to Unavailable / Minimized
+                // and invalidate the active video epoch so recovery MUST transmit a fresh
+                // keyframe for the new epoch before reopening input.
+                if next_lifecycle != RemoteAppLifecycleState::Active {
+                    if (can_video || resources.active_video.is_some())
+                        && (video_input_allowed
+                            || current_lifecycle == RemoteAppLifecycleState::Active)
+                    {
+                        video_input_allowed = false;
+                        if let Some(v) = resources.active_video.as_ref() {
+                            min_video_gen = min_video_gen.max(v.invalidate_window_epoch());
+                        }
+                    }
+                } else if current_lifecycle != RemoteAppLifecycleState::Active {
+                    // Window became Active again: keep `video_input_allowed` closed until
+                    // the encoder transmits a fresh keyframe for the current epoch.
+                    if let Some(v) = resources.active_video.as_ref() {
+                        v.request_idr();
+                    }
+                }
+
                 let changed = next_lifecycle != current_lifecycle
                     || insp.foreground_in_tree != current_focused
                     || insp.info != current_window
@@ -890,8 +966,8 @@ pub async fn handle_remote_app_session<S>(
                 }
             }
             (reader, msg) = &mut next => {
+                let frame_gen = read_started_gen.swap(0, Ordering::AcqRel);
                 partial_command.store(false, Ordering::Release);
-                let in_flight_stale = stale_in_flight_input.swap(false, Ordering::AcqRel);
                 next.set(deskpane_protocol::framing::read_next(reader));
                 match msg {
                     Ok(Some(wire)) => {
@@ -960,13 +1036,34 @@ pub async fn handle_remote_app_session<S>(
                                         {
                                             *captured_composite_rect.lock().unwrap() = None;
                                         }
-                                        current_lifecycle = if !insp.info.attachable {
+                                        let next_lifecycle = if !insp.info.attachable {
                                             RemoteAppLifecycleState::Unavailable
                                         } else if insp.info.minimized {
                                             RemoteAppLifecycleState::Minimized
                                         } else {
                                             RemoteAppLifecycleState::Active
                                         };
+                                        if next_lifecycle != RemoteAppLifecycleState::Active {
+                                            resources.release_all();
+                                            if (can_video || resources.active_video.is_some())
+                                                && (video_input_allowed
+                                                    || current_lifecycle
+                                                        == RemoteAppLifecycleState::Active)
+                                            {
+                                                video_input_allowed = false;
+                                                if let Some(v) = resources.active_video.as_ref() {
+                                                    min_video_gen = min_video_gen
+                                                        .max(v.invalidate_window_epoch());
+                                                }
+                                            }
+                                        } else if current_lifecycle
+                                            != RemoteAppLifecycleState::Active
+                                        {
+                                            if let Some(v) = resources.active_video.as_ref() {
+                                                v.request_idr();
+                                            }
+                                        }
+                                        current_lifecycle = next_lifecycle;
                                         current_focused = insp.foreground_in_tree;
                                         current_window = insp.info;
                                     }
@@ -1140,6 +1237,7 @@ pub async fn handle_remote_app_session<S>(
                                         Some(captured_composite_rect.clone()),
                                     ) {
                                         Ok(active) => {
+                                            min_video_gen = active.window_generation();
                                             resources.active_video = Some(active);
                                         }
                                         Err(err) => {
@@ -1435,44 +1533,47 @@ pub async fn handle_remote_app_session<S>(
                                 last_input_seq = Some(ev.seq);
 
                                 // Always allow releasing a key or button that THIS session already
-                                // pressed and tracked, so held inputs are never left stuck across
-                                // focus loss, occlusion, video stop, or control handoff.
+                                // pressed and tracked, serialized under `handoff_mu` so explicit
+                                // releases never race with concurrent takeovers; drop unheld
+                                // releases so suppressed clicks/keys never inject stray Up events.
                                 match ev.event {
                                     InputEvent::Key {
                                         key,
                                         pressed: false,
                                         ..
-                                    } if resources.has_pressed_key(key) => {
-                                        let _ = resources.apply_event(
-                                            &InputEvent::Key {
-                                                key,
-                                                pressed: false,
-                                                repeat: false,
-                                            },
-                                            &displays,
-                                        );
+                                    } => {
+                                        runtime.remote_apps.with_handoff_lock(|| {
+                                            if resources.has_pressed_key(key) {
+                                                let _ = resources.apply_event(
+                                                    &InputEvent::Key {
+                                                        key,
+                                                        pressed: false,
+                                                        repeat: false,
+                                                    },
+                                                    &displays,
+                                                );
+                                            }
+                                        });
                                         continue;
                                     }
                                     InputEvent::MouseButton {
                                         button,
                                         pressed: false,
-                                    } if resources.has_pressed_button(button) => {
-                                        let _ = resources.apply_event(
-                                            &InputEvent::MouseButton {
-                                                button,
-                                                pressed: false,
-                                            },
-                                            &displays,
-                                        );
+                                    } => {
+                                        runtime.remote_apps.with_handoff_lock(|| {
+                                            if resources.has_pressed_button(button) {
+                                                let _ = resources.apply_event(
+                                                    &InputEvent::MouseButton {
+                                                        button,
+                                                        pressed: false,
+                                                    },
+                                                    &displays,
+                                                );
+                                            }
+                                        });
                                         continue;
                                     }
                                     _ => {}
-                                }
-
-                                // Any input frame that was already partially received before a
-                                // control handoff belongs to the prior ownership epoch and is void.
-                                if in_flight_stale {
-                                    continue;
                                 }
 
                                 if grant_rx.has_changed().unwrap_or(false) {
@@ -1500,18 +1601,24 @@ pub async fn handle_remote_app_session<S>(
                                     }
                                 }
 
-                                let has_control = !read_only
-                                    && runtime
-                                        .remote_apps
-                                        .is_controller(&hello.client_id, control_generation);
-                                if !has_control {
-                                    if !read_only {
+                                // Every input message is bound to `frame_gen`, the exact
+                                // ownership generation in effect when reading of this frame
+                                // began. Reject pre-handoff frames even across A -> B -> A or
+                                // read-only -> takeover transitions.
+                                if !runtime
+                                    .remote_apps
+                                    .is_controller(&hello.client_id, frame_gen)
+                                {
+                                    if runtime.remote_apps.controller_client_id().as_deref()
+                                        != Some(hello.client_id.as_str())
+                                    {
                                         read_only = true;
+                                        resources.release_all();
                                     }
-                                    resources.release_all();
                                     continue;
                                 }
-                                if !client_control_active
+                                if read_only
+                                    || !client_control_active
                                     || !video_input_allowed
                                     || current_lifecycle != RemoteAppLifecycleState::Active
                                 {
@@ -1547,45 +1654,19 @@ pub async fn handle_remote_app_session<S>(
                                                     pt.desktop_y
                                                 ),
                                                 HitTestOutcome::Allowed { .. }
-                                            ) {
+                                            ) && runtime
+                                                .remote_apps
+                                                .is_controller(&hello.client_id, frame_gen)
+                                            {
                                                 let _ = runtime.desktop.inject_mouse_move(pt);
                                             }
                                         }
                                     }
-                                    InputEvent::MouseButton { button, pressed } => {
-                                        if !pressed {
-                                            // Unheld button release: only inject when our window
-                                            // tree holds focus and the live pointer is inside it.
-                                            let pointer_ok = insp.foreground_in_tree
-                                                && last_pointer_norm
-                                                    .and_then(|(nx, ny)| {
-                                                        map_normalized_to_window_virtual_desktop(
-                                                            nx,
-                                                            ny,
-                                                            effective_rect,
-                                                            &displays,
-                                                        )
-                                                    })
-                                                    .is_some_and(|pt| {
-                                                        matches!(
-                                                            runtime.remote_app_backend.hit_test(
-                                                                &window_id,
-                                                                pt.desktop_x,
-                                                                pt.desktop_y,
-                                                            ),
-                                                            HitTestOutcome::Allowed { .. }
-                                                        )
-                                                    });
-                                            if pointer_ok {
-                                                let _ = resources.apply_event(
-                                                    &InputEvent::MouseButton {
-                                                        button,
-                                                        pressed: false,
-                                                    },
-                                                    &displays,
-                                                );
-                                            }
-                                        } else if let Some((nx, ny)) = last_pointer_norm {
+                                    InputEvent::MouseButton {
+                                        button,
+                                        pressed: true,
+                                    } => {
+                                        if let Some((nx, ny)) = last_pointer_norm {
                                             let Some(mut pt) =
                                                 map_normalized_to_window_virtual_desktop(
                                                     nx,
@@ -1644,32 +1725,75 @@ pub async fn handle_remote_app_session<S>(
                                             }
                                             match hit {
                                                 HitTestOutcome::Allowed { .. } => {
-                                                    // Always reposition the shared host cursor and
-                                                    // stop immediately if positioning fails or the
-                                                    // verified destination is no longer allowed.
+                                                    // Reposition the shared host cursor outside
+                                                    // `handoff_mu` (avoiding re-entrant deadlocks),
+                                                    // confirm the actual resulting cursor position,
+                                                    // then atomically re-validate ownership +
+                                                    // generation + cursor under `handoff_mu` before
+                                                    // injecting MouseDown.
+                                                    if !runtime
+                                                        .remote_apps
+                                                        .is_controller(&hello.client_id, frame_gen)
+                                                    {
+                                                        continue;
+                                                    }
                                                     if runtime.desktop.inject_mouse_move(pt).is_err()
                                                     {
                                                         resources.release_all();
                                                         continue;
                                                     }
-                                                    if !matches!(
-                                                        runtime.remote_app_backend.hit_test(
-                                                            &window_id,
-                                                            pt.desktop_x,
-                                                            pt.desktop_y,
-                                                        ),
-                                                        HitTestOutcome::Allowed { .. }
+                                                    if !verify_cursor_landed(
+                                                        runtime.desktop.as_ref(),
+                                                        runtime.remote_app_backend.as_ref(),
+                                                        &window_id,
+                                                        pt,
                                                     ) {
                                                         resources.release_all();
                                                         continue;
                                                     }
-                                                    let _ = resources.apply_event(
-                                                        &InputEvent::MouseButton {
-                                                            button,
-                                                            pressed: true,
+                                                    match runtime.remote_apps.with_app_control(
+                                                        &hello.client_id,
+                                                        frame_gen,
+                                                        || {
+                                                            let Some(cur) = runtime
+                                                                .remote_app_backend
+                                                                .inspect_window(&window_id)
+                                                            else {
+                                                                return false;
+                                                            };
+                                                            if !cur.info.attachable
+                                                                || cur.info.minimized
+                                                                || !verify_cursor_landed(
+                                                                    runtime.desktop.as_ref(),
+                                                                    runtime
+                                                                        .remote_app_backend
+                                                                        .as_ref(),
+                                                                    &window_id,
+                                                                    pt,
+                                                                )
+                                                            {
+                                                                return false;
+                                                            }
+                                                            let _ = resources.apply_event(
+                                                                &InputEvent::MouseButton {
+                                                                    button,
+                                                                    pressed: true,
+                                                                },
+                                                                &displays,
+                                                            );
+                                                            true
                                                         },
-                                                        &displays,
-                                                    );
+                                                    ) {
+                                                        ControlDispatch::Executed(true) => {}
+                                                        ControlDispatch::Executed(false) => {
+                                                            resources.release_all();
+                                                        }
+                                                        ControlDispatch::StaleGeneration => {}
+                                                        ControlDispatch::NotController => {
+                                                            read_only = true;
+                                                            resources.release_all();
+                                                        }
+                                                    }
                                                 }
                                                 HitTestOutcome::Occluded { .. } => {
                                                     resources.release_all();
@@ -1698,59 +1822,89 @@ pub async fn handle_remote_app_session<S>(
                                             }
                                         }
                                     }
+                                    InputEvent::MouseButton { pressed: false, .. } => {}
                                     InputEvent::Key {
                                         key,
-                                        pressed,
+                                        pressed: true,
                                         repeat,
                                     } => {
-                                        if !pressed {
-                                            // Unheld key-up: never inject into an unrelated
-                                            // foreground window when our window tree is unfocused.
-                                            if insp.foreground_in_tree {
-                                                let _ = resources.apply_event(
-                                                    &InputEvent::Key {
-                                                        key,
-                                                        pressed: false,
-                                                        repeat: false,
-                                                    },
-                                                    &displays,
-                                                );
+                                        enum KeyOutcome {
+                                            Injected,
+                                            Unfocused(RemoteWindowInfo),
+                                            Unavailable,
+                                        }
+                                        match runtime.remote_apps.with_app_control(
+                                            &hello.client_id,
+                                            frame_gen,
+                                            || {
+                                                let Some(cur) = runtime
+                                                    .remote_app_backend
+                                                    .inspect_window(&window_id)
+                                                else {
+                                                    return KeyOutcome::Unavailable;
+                                                };
+                                                if !cur.info.attachable || cur.info.minimized {
+                                                    return KeyOutcome::Unavailable;
+                                                }
+                                                if cur.foreground_in_tree {
+                                                    let _ = resources.apply_event(
+                                                        &InputEvent::Key {
+                                                            key,
+                                                            pressed: true,
+                                                            repeat,
+                                                        },
+                                                        &displays,
+                                                    );
+                                                    KeyOutcome::Injected
+                                                } else {
+                                                    KeyOutcome::Unfocused(cur.info)
+                                                }
+                                            },
+                                        ) {
+                                            ControlDispatch::Executed(KeyOutcome::Injected) => {}
+                                            ControlDispatch::Executed(KeyOutcome::Unavailable) => {
+                                                resources.release_all();
                                             }
-                                        } else if insp.foreground_in_tree {
-                                            let _ = resources.apply_event(
-                                                &InputEvent::Key {
-                                                    key,
-                                                    pressed: true,
-                                                    repeat,
-                                                },
-                                                &displays,
-                                            );
-                                        } else {
-                                            // Never leak keystrokes to an unrelated foreground window!
-                                            resources.release_all();
-                                            outbound.push(WireMessage::v1(
-                                                MessageBody::RemoteAppState(RemoteAppStateUpdate {
-                                                    stream_id,
-                                                    state: current_lifecycle,
-                                                    window: Some(insp.info),
-                                                    audio_isolation: format_audio_isolation(
-                                                        current_audio_isolation.clone(),
-                                                        diagnostic_ids,
+                                            ControlDispatch::Executed(KeyOutcome::Unfocused(
+                                                info,
+                                            )) => {
+                                                // Never leak keystrokes to an unrelated foreground window!
+                                                resources.release_all();
+                                                outbound.push(WireMessage::v1(
+                                                    MessageBody::RemoteAppState(
+                                                        RemoteAppStateUpdate {
+                                                            stream_id,
+                                                            state: current_lifecycle,
+                                                            window: Some(info),
+                                                            audio_isolation:
+                                                                format_audio_isolation(
+                                                                    current_audio_isolation
+                                                                        .clone(),
+                                                                    diagnostic_ids,
+                                                                ),
+                                                            read_only,
+                                                            focused: false,
+                                                            reason: Some(diag(
+                                                                "deskpane:app_window_unfocused",
+                                                            )),
+                                                        },
                                                     ),
-                                                    read_only,
-                                                    focused: false,
-                                                    reason: Some(diag(
-                                                        "deskpane:app_window_unfocused",
-                                                    )),
-                                                }),
-                                            ));
+                                                ));
+                                            }
+                                            ControlDispatch::StaleGeneration => {}
+                                            ControlDispatch::NotController => {
+                                                read_only = true;
+                                                resources.release_all();
+                                            }
                                         }
                                     }
+                                    InputEvent::Key { pressed: false, .. } => {}
                                     InputEvent::MouseWheel { delta_x, delta_y } => {
                                         // Scroll wheel targets the window under the host cursor
                                         // (or foreground window when inactive-hover-scroll is off),
-                                        // so require focus + verified live pointer, stop on move
-                                        // failure, and re-verify destination before scrolling.
+                                        // so require focus + verified actual pointer position,
+                                        // and atomically re-validate ownership + generation under
+                                        // `handoff_mu` before injecting the wheel event.
                                         if !insp.foreground_in_tree {
                                             continue;
                                         }
@@ -1772,22 +1926,57 @@ pub async fn handle_remote_app_session<S>(
                                             ) {
                                                 continue;
                                             }
+                                            if !runtime
+                                                .remote_apps
+                                                .is_controller(&hello.client_id, frame_gen)
+                                            {
+                                                continue;
+                                            }
                                             if runtime.desktop.inject_mouse_move(pt).is_err() {
                                                 continue;
                                             }
-                                            if !matches!(
-                                                runtime.remote_app_backend.hit_test(
-                                                    &window_id,
-                                                    pt.desktop_x,
-                                                    pt.desktop_y,
-                                                ),
-                                                HitTestOutcome::Allowed { .. }
+                                            if !verify_cursor_landed(
+                                                runtime.desktop.as_ref(),
+                                                runtime.remote_app_backend.as_ref(),
+                                                &window_id,
+                                                pt,
                                             ) {
                                                 continue;
                                             }
-                                            let _ = runtime
-                                                .desktop
-                                                .inject_mouse_wheel(delta_x, delta_y);
+                                            match runtime.remote_apps.with_app_control(
+                                                &hello.client_id,
+                                                frame_gen,
+                                                || {
+                                                    let Some(cur) = runtime
+                                                        .remote_app_backend
+                                                        .inspect_window(&window_id)
+                                                    else {
+                                                        return;
+                                                    };
+                                                    if !cur.info.attachable
+                                                        || cur.info.minimized
+                                                        || !cur.foreground_in_tree
+                                                        || !verify_cursor_landed(
+                                                            runtime.desktop.as_ref(),
+                                                            runtime.remote_app_backend.as_ref(),
+                                                            &window_id,
+                                                            pt,
+                                                        )
+                                                    {
+                                                        return;
+                                                    }
+                                                    let _ = runtime
+                                                        .desktop
+                                                        .inject_mouse_wheel(delta_x, delta_y);
+                                                },
+                                            ) {
+                                                ControlDispatch::Executed(())
+                                                | ControlDispatch::StaleGeneration => {}
+                                                ControlDispatch::NotController => {
+                                                    read_only = true;
+                                                    resources.release_all();
+                                                }
+                                            }
                                         }
                                     }
                                 }

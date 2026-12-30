@@ -9,10 +9,84 @@
 //! desktop and remote-app sessions.
 
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use deskpane_protocol::{REMOTE_APP_MAX_STREAM_ID, REMOTE_APP_MIN_STREAM_ID};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{oneshot, watch};
+
+fn next_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// Outcome of an atomically serialized control-gated input dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlDispatch<T> {
+    /// Ownership and `expected_generation` matched under `handoff_mu`, and the
+    /// input closure executed strictly serialized against release and transfer.
+    Executed(T),
+    /// This client currently holds control (or another transition occurred),
+    /// but the message's read-start generation predates the current epoch.
+    StaleGeneration,
+    /// This session does not currently hold graphical input control.
+    NotController,
+}
+
+/// `AsyncRead` adapter that binds every framed wire message to the exact
+/// `RemoteAppRegistry::control_generation()` active when its first byte starts
+/// arriving. `read_started_gen == 0` marks an idle reader between frames.
+pub struct GenerationBoundReader<R> {
+    inner: R,
+    registry: RemoteAppRegistry,
+    read_started_gen: Arc<AtomicU64>,
+}
+
+impl<R> GenerationBoundReader<R> {
+    pub fn new(
+        inner: R,
+        registry: RemoteAppRegistry,
+        read_started_gen: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            inner,
+            registry,
+            read_started_gen,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for GenerationBoundReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let pre_gen = if self.read_started_gen.load(Ordering::Acquire) == 0 {
+            self.registry.control_generation()
+        } else {
+            0
+        };
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before && pre_gen != 0 {
+            let _ = self.read_started_gen.compare_exchange(
+                0,
+                pre_gen,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        result
+    }
+}
 
 /// Synchronous callback invoked BEFORE graphical control is granted to a new
 /// controller: releases any held keys/buttons on the outgoing session and marks
@@ -67,10 +141,10 @@ struct Inner {
 
 impl Default for Inner {
     fn default() -> Self {
-        let (desktop_grant_tx, _) = watch::channel((None, 0));
+        let (desktop_grant_tx, _) = watch::channel((None, 1));
         Self {
             next_stream_id: 0,
-            control_generation: 0,
+            control_generation: 1,
             controller_client_id: None,
             desktop_session: None,
             desktop_grant_tx,
@@ -125,7 +199,7 @@ impl RemoteAppRegistry {
     }
 
     fn publish_grants(inner: &mut Inner) {
-        inner.control_generation = inner.control_generation.wrapping_add(1);
+        inner.control_generation = next_generation(inner.control_generation);
         let gen = inner.control_generation;
         let controller = inner.controller_client_id.clone();
         for session in inner.apps.values() {
@@ -191,7 +265,7 @@ impl RemoteAppRegistry {
             if let Some(prev_client) = replaced_desktop_only_holder {
                 let hooks = Self::collect_revoke_hooks(&inner, &prev_client);
                 inner.controller_client_id = None;
-                inner.control_generation = inner.control_generation.wrapping_add(1);
+                inner.control_generation = next_generation(inner.control_generation);
                 hooks
             } else {
                 Vec::new()
@@ -290,7 +364,7 @@ impl RemoteAppRegistry {
                 .unwrap_or_default();
             // Revoke outgoing controller immediately before running release hooks.
             inner.controller_client_id = None;
-            inner.control_generation = inner.control_generation.wrapping_add(1);
+            inner.control_generation = next_generation(inner.control_generation);
             hooks
         };
 
@@ -315,8 +389,65 @@ impl RemoteAppRegistry {
     /// Synchronous generation-checked gate for single-application input injection.
     pub fn is_controller(&self, client_id: &str, expected_generation: u64) -> bool {
         let inner = self.inner.lock().unwrap();
-        inner.control_generation == expected_generation
+        expected_generation != 0
+            && inner.control_generation == expected_generation
             && inner.controller_client_id.as_deref() == Some(client_id)
+    }
+
+    /// Runs `f` serialized under `handoff_mu` (used for releasing already-held
+    /// keys/buttons so explicit releases never race with concurrent takeovers).
+    pub fn with_handoff_lock<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _handoff = self.handoff_mu.lock().unwrap();
+        f()
+    }
+
+    /// Atomically validates single-application ownership + `expected_generation`
+    /// and executes `f` while holding `handoff_mu`, strictly serializing final
+    /// validation and input delivery with revoke-hook releases and transfers.
+    pub fn with_app_control<T>(
+        &self,
+        client_id: &str,
+        expected_generation: u64,
+        f: impl FnOnce() -> T,
+    ) -> ControlDispatch<T> {
+        let _handoff = self.handoff_mu.lock().unwrap();
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.controller_client_id.as_deref() != Some(client_id) {
+                return ControlDispatch::NotController;
+            }
+            if expected_generation == 0 || inner.control_generation != expected_generation {
+                return ControlDispatch::StaleGeneration;
+            }
+        }
+        ControlDispatch::Executed(f())
+    }
+
+    /// Atomically validates full-desktop ownership + `expected_generation` and
+    /// executes `f` while holding `handoff_mu`, strictly serializing final
+    /// validation and input delivery with revoke-hook releases and transfers.
+    pub fn with_desktop_control<T>(
+        &self,
+        desktop_session_id: &str,
+        client_id: &str,
+        expected_generation: u64,
+        f: impl FnOnce() -> T,
+    ) -> ControlDispatch<T> {
+        let _handoff = self.handoff_mu.lock().unwrap();
+        {
+            let inner = self.inner.lock().unwrap();
+            let desktop_matches = inner
+                .desktop_session
+                .as_ref()
+                .is_some_and(|d| d.session_id == desktop_session_id && d.client_id == client_id);
+            if !desktop_matches || inner.controller_client_id.as_deref() != Some(client_id) {
+                return ControlDispatch::NotController;
+            }
+            if expected_generation == 0 || inner.control_generation != expected_generation {
+                return ControlDispatch::StaleGeneration;
+            }
+        }
+        ControlDispatch::Executed(f())
     }
 
     pub fn register_catalog(
@@ -377,7 +508,7 @@ impl RemoteAppRegistry {
         let read_only = match inner.controller_client_id.as_deref() {
             None => {
                 inner.controller_client_id = Some(client_id.clone());
-                inner.control_generation = inner.control_generation.wrapping_add(1);
+                inner.control_generation = next_generation(inner.control_generation);
                 inner
                     .desktop_grant_tx
                     .send_replace((inner.controller_client_id.clone(), inner.control_generation));
@@ -442,7 +573,7 @@ impl RemoteAppRegistry {
                 .unwrap_or_default();
             // Revoke outgoing controller immediately before running release hooks.
             inner.controller_client_id = None;
-            inner.control_generation = inner.control_generation.wrapping_add(1);
+            inner.control_generation = next_generation(inner.control_generation);
             hooks
         };
 

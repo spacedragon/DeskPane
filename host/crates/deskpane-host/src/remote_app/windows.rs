@@ -635,9 +635,6 @@ fn snapshot_windows() -> Vec<WindowNode> {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let out = &mut *(lparam as *mut Vec<WindowNode>);
         let is_visible = IsWindowVisible(hwnd) != 0;
-        if !is_visible {
-            return 1;
-        }
         let is_minimized = IsIconic(hwnd) != 0;
         let mut cloaked: u32 = 0;
         let is_cloaked = DwmGetWindowAttribute(
@@ -647,13 +644,25 @@ fn snapshot_windows() -> Vec<WindowNode> {
             std::mem::size_of::<u32>() as u32,
         ) == 0
             && cloaked != 0;
-        if is_cloaked {
-            return 1;
-        }
 
         let mut pid: u32 = 0;
         let thread_id = GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == 0 {
+            return 1;
+        }
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let owner_hwnd = GetWindow(hwnd, GW_OWNER) as usize as u64;
+        let is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
+        let is_app_window = (ex_style & WS_EX_APPWINDOW) != 0;
+
+        // For hidden or cloaked windows, skip non-structural background helper HWNDs
+        // early while keeping top-level application windows so process audio isolation
+        // detects sibling windows that are temporarily hidden or on another desktop.
+        if (!is_visible || is_cloaked)
+            && (owner_hwnd != 0 || (is_tool_window && !is_app_window))
+        {
             return 1;
         }
 
@@ -671,6 +680,11 @@ fn snapshot_windows() -> Vec<WindowNode> {
         ) == 0
             || GetWindowRect(hwnd, &mut rect) != 0;
         if !has_rect {
+            return 1;
+        }
+        let width = (rect.right - rect.left).max(0) as u32;
+        let height = (rect.bottom - rect.top).max(0) as u32;
+        if (!is_visible || is_cloaked) && !is_minimized && (width < 32 || height < 32) {
             return 1;
         }
 
@@ -691,9 +705,6 @@ fn snapshot_windows() -> Vec<WindowNode> {
             String::new()
         };
 
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let owner_hwnd = GetWindow(hwnd, GW_OWNER) as usize as u64;
         let root_owner_hwnd = GetAncestor(hwnd, GA_ROOTOWNER) as usize as u64;
 
         let mut affinity: u32 = WDA_NONE;
@@ -714,8 +725,8 @@ fn snapshot_windows() -> Vec<WindowNode> {
             root_owner_hwnd,
             class_name,
             is_popup: (style & WS_POPUP) != 0,
-            is_tool_window: (ex_style & WS_EX_TOOLWINDOW) != 0,
-            is_app_window: (ex_style & WS_EX_APPWINDOW) != 0,
+            is_tool_window,
+            is_app_window,
             is_visible,
             is_minimized,
             is_cloaked,
@@ -724,8 +735,8 @@ fn snapshot_windows() -> Vec<WindowNode> {
             rect: RemoteWindowRect {
                 x: rect.left,
                 y: rect.top,
-                width: (rect.right - rect.left).max(0) as u32,
-                height: (rect.bottom - rect.top).max(0) as u32,
+                width,
+                height,
             },
             title,
             app_name,

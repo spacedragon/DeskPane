@@ -246,6 +246,7 @@ fn burst_queue_bytes(fps: u32, pace: u32, reserve: Duration) -> u64 {
 }
 
 type StatusSender = mpsc::UnboundedSender<(u32, VideoStreamStatus)>;
+pub type WindowStatusSender = mpsc::UnboundedSender<(u32, u64, VideoStreamStatus)>;
 
 // A large random-access frame paced at 1.05x45 Mbps already consumes
 // ~195 ms before transport overhead. Avoid falling over that cliff on a
@@ -371,6 +372,8 @@ struct Gate {
     chroma: VideoChroma,
     chroma_reason: Option<String>,
     status_notify: Option<(u32, StatusSender)>,
+    window_generation: u64,
+    window_status_tx: Option<(u32, WindowStatusSender)>,
     last_diagnostics: Option<deskpane_protocol::VideoEncoderDiagnostics>,
     last_request: Option<Instant>,
     composite_rect: Option<Arc<Mutex<Option<deskpane_protocol::RemoteWindowRect>>>>,
@@ -435,6 +438,8 @@ impl Gate {
             chroma: VideoChroma::Yuv420,
             chroma_reason: None,
             status_notify: None,
+            window_generation: 1,
+            window_status_tx: None,
             last_diagnostics: None,
             last_request: None,
             composite_rect: None,
@@ -1111,6 +1116,7 @@ impl Gate {
         self.fence = false;
         self.mark = None;
         self.epoch = new_epoch();
+        self.window_generation = self.window_generation.wrapping_add(1).max(1);
         self.cancel_write();
         let _ = self.tracker.cancel_except_epoch(self.epoch);
         self.awaiting_key = true;
@@ -1421,6 +1427,7 @@ struct Queued {
     at: Instant,
     seq: u16,
     epoch: u32,
+    window_generation: u64,
 }
 
 // The transport future resets any unfinished QUIC stream when dropped.
@@ -1532,8 +1539,9 @@ impl VideoSink {
             _ => "pipeline",
         };
         let mut g = lock_gate(&self.gate, site);
+        let win_notify = g.window_status_tx.clone();
         let boundary = matches!(event, StreamPipelineEvent::SecureDesktopProtected { .. });
-        let update = match event {
+        let (update, win_gen) = match event {
             StreamPipelineEvent::Started {
                 stream_id,
                 codec,
@@ -1831,6 +1839,7 @@ impl VideoSink {
                     frame,
                     seq: g.seq,
                     epoch: g.epoch,
+                    window_generation: g.window_generation,
                     at: Instant::now(),
                 };
                 let queue = self.frames.max_capacity() - self.frames.capacity();
@@ -1861,7 +1870,10 @@ impl VideoSink {
                         }
                         let stream_id = g.format.as_ref().map_or(0, |s| s.stream_id);
                         g.failure();
-                        status(stream_id, VideoStreamState::Starting, None)
+                        (
+                            status(stream_id, VideoStreamState::Starting, None),
+                            g.window_generation,
+                        )
                     }
                 }
             }
@@ -1879,8 +1891,9 @@ impl VideoSink {
                     Some(reason),
                 );
                 update.encoder_diagnostics = g.last_diagnostics.clone();
+                let wg = g.window_generation;
                 drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));
-                update
+                (update, wg)
             }
             StreamPipelineEvent::CompositeRect { rect, .. } => {
                 if let Some(slot) = &g.composite_rect {
@@ -1897,12 +1910,15 @@ impl VideoSink {
                     Some(reason),
                 );
                 update.encoder_diagnostics = g.last_diagnostics.clone();
-                update
+                (update, g.window_generation)
             }
             StreamPipelineEvent::WindowClosed { stream_id, reason } => {
                 g.invalidate();
                 g.format = None;
-                status(stream_id, VideoStreamState::Stopped, Some(reason))
+                (
+                    status(stream_id, VideoStreamState::Stopped, Some(reason)),
+                    g.window_generation,
+                )
             }
             StreamPipelineEvent::Error { stream_id, message } => {
                 g.invalidate();
@@ -1910,7 +1926,7 @@ impl VideoSink {
                 tracing::warn!(stream_id, "video stream failed: {message}");
                 let mut update = status(stream_id, VideoStreamState::Error, None);
                 update.encoder_diagnostics = g.last_diagnostics.clone();
-                update
+                (update, g.window_generation)
             }
             StreamPipelineEvent::Stopped { stream_id } => {
                 if g.desktop_id.is_some() {
@@ -1919,10 +1935,17 @@ impl VideoSink {
                     g.invalidate();
                 }
                 g.format = None;
-                status(stream_id, VideoStreamState::Stopped, None)
+                (
+                    status(stream_id, VideoStreamState::Stopped, None),
+                    g.window_generation,
+                )
             }
         };
-        self.status.send((self.token, update)).is_ok()
+        if let Some((tok, tx)) = win_notify {
+            tx.send((tok, win_gen, update)).is_ok()
+        } else {
+            self.status.send((self.token, update)).is_ok()
+        }
     }
 }
 
@@ -1956,12 +1979,30 @@ impl ActiveVideoStream {
         self.sender_task.abort_handle()
     }
 
+    pub fn window_generation(&self) -> u64 {
+        lock_gate(&self.gate, "window_generation").window_generation
+    }
+
+    /// Invalidates the current single-window video epoch and advances its
+    /// monotonic `window_generation` (retiring pre-recovery queued frames and
+    /// requesting a fresh keyframe), without discarding `g.format` so an
+    /// uninterrupted encoder can recover by emitting a fresh IDR directly.
+    pub fn invalidate_window_epoch(&self) -> u64 {
+        let gen = {
+            let mut g = lock_gate(&self.gate, "invalidate_window_epoch");
+            g.invalidate();
+            g.window_generation
+        };
+        self.producer.request_idr();
+        gen
+    }
+
     pub fn start_window(
         provider: &dyn VideoStreamProvider,
         req: &StartStream,
         gpui_bt601_surface: bool,
         path: impl Into<MediaPath>,
-        status_tx: StatusSender,
+        status_tx: WindowStatusSender,
         composite_rect: Option<Arc<Mutex<Option<deskpane_protocol::RemoteWindowRect>>>>,
     ) -> Result<Self, String> {
         let CaptureTarget::Window {
@@ -2005,7 +2046,11 @@ impl ActiveVideoStream {
         let token = gate.lock().unwrap().epoch;
         let tracker = {
             let mut g = gate.lock().unwrap();
-            g.status_notify = Some((token, status_tx.clone()));
+            // Intentionally leave `g.status_notify = None` on single-window
+            // streams so policy/chroma updates (`SetVideoPolicy` / `Chroma`)
+            // can NEVER emit a premature `Running` notification before a
+            // keyframe for the current epoch has actually been transmitted.
+            g.window_status_tx = Some((token, status_tx.clone()));
             g.composite_rect = composite_rect;
             if let Some(rtt) = selected_path_rtt(&conn).filter(|_| direct.is_none()) {
                 g.rate = rate::Rate::new(START_BPS, rtt.as_millis() as u64);
@@ -2014,10 +2059,11 @@ impl ActiveVideoStream {
             g.publish_rate();
             g.tracker.clone()
         };
+        let (unused_status_tx, _unused_status_rx) = mpsc::unbounded_channel();
         let sink = VideoSink {
             frames,
             gate: gate.clone(),
-            status: status_tx.clone(),
+            status: unused_status_tx,
             token,
             release: None,
         };
@@ -2027,18 +2073,19 @@ impl ActiveVideoStream {
         let status_notify = status_tx.clone();
         let sender_task = tokio::spawn(async move {
             let mut stats = UniMediaSendStats::default();
-            let mut last_notified: Option<(u32, VideoStreamStatus)> = None;
+            let mut last_notified: Option<(u32, u64, VideoStreamStatus)> = None;
             while let Some(Queued {
                 _release,
                 frame,
                 seq,
                 epoch,
+                window_generation,
                 ..
             }) = rx.recv().await
             {
                 let epoch_valid = {
                     let g = lock_gate(&shared, "window_epoch_check");
-                    g.epoch == epoch
+                    g.epoch == epoch && g.window_generation == window_generation
                 };
                 if !epoch_valid {
                     continue;
@@ -2068,15 +2115,22 @@ impl ActiveVideoStream {
                             let _ = uni.finish();
                             stats.frames_sent = stats.frames_sent.saturating_add(1);
                             stats.bytes_sent = stats.bytes_sent.saturating_add(packet.len() as u64);
-                            let maybe_info = {
-                                let g = lock_gate(&shared, "window_status");
-                                (g.epoch == epoch).then(|| g.format.clone()).flatten()
-                            };
-                            if let Some(info) = maybe_info {
-                                let key = (epoch, info.clone());
-                                if last_notified.as_ref() != Some(&key) {
-                                    let _ = status_notify.send((token, info));
-                                    last_notified = Some(key);
+                            // Only emit Running once a keyframe (`is_idr`) for the
+                            // active `(epoch, window_generation)` has been sent.
+                            if frame.is_idr {
+                                let maybe_info = {
+                                    let g = lock_gate(&shared, "window_status");
+                                    (g.epoch == epoch
+                                        && g.window_generation == window_generation)
+                                        .then(|| g.format.clone())
+                                        .flatten()
+                                };
+                                if let Some(info) = maybe_info {
+                                    let key = (epoch, window_generation, info.clone());
+                                    if last_notified.as_ref() != Some(&key) {
+                                        let _ = status_notify.send((token, window_generation, info));
+                                        last_notified = Some(key);
+                                    }
                                 }
                             }
                         } else {
@@ -2215,6 +2269,7 @@ impl ActiveVideoStream {
                     at,
                     seq,
                     epoch,
+                    ..
                 }) = next
                 else {
                     break;

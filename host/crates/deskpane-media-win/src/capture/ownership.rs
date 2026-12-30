@@ -53,16 +53,25 @@ const IGNORED_SHELL_CLASSES: &[&str] = &[
     "MultitaskingViewFrame",
 ];
 
+/// Returns true if `node` is an explicit Win32 popup menu or combo dropdown
+/// (`#32768` or `ComboLBox`) that commonly has `GW_OWNER == 0`.
+pub fn is_explicit_menu_or_dropdown(node: &WindowNode) -> bool {
+    node.class_name == "#32768" || node.class_name == "ComboLBox"
+}
+
 /// Structural identity check for an independent top-level main application window,
 /// independent of transient visibility, cloaking, title, or size changes.
 ///
 /// Always rejects owned dialogs (such as `#32770` with `owner_hwnd != 0`),
-/// tool-only windows, shell chrome, and `self_pid`.
+/// Win32 menus (`#32768`/`ComboLBox`), tool-only windows, shell chrome, and `self_pid`.
 pub fn is_valid_main_window_identity(node: &WindowNode, self_pid: u32) -> bool {
     if node.hwnd == 0 || node.pid == 0 || node.pid == self_pid {
         return false;
     }
     if node.owner_hwnd != 0 {
+        return false;
+    }
+    if is_explicit_menu_or_dropdown(node) {
         return false;
     }
     if node.is_tool_window && !node.is_app_window {
@@ -72,6 +81,22 @@ pub fn is_valid_main_window_identity(node: &WindowNode, self_pid: u32) -> bool {
         return false;
     }
     true
+}
+
+/// Stable independent main-window identity that survives transient visibility,
+/// cloaking, or title-clearing changes (including borderless `WS_POPUP` main
+/// windows) while ignoring zero-sized invisible Win32 IME/helper HWNDs.
+pub fn is_structural_main_window(node: &WindowNode, self_pid: u32) -> bool {
+    if !is_valid_main_window_identity(node, self_pid) {
+        return false;
+    }
+    if node.is_minimized {
+        return true;
+    }
+    if node.rect.width >= 32 && node.rect.height >= 32 {
+        return true;
+    }
+    !node.title.trim().is_empty() && (node.is_app_window || !node.is_popup)
 }
 
 /// Returns true if `node` is currently a visible, attachable independent top-level
@@ -117,7 +142,7 @@ pub fn is_directly_owned_by(
     {
         return false;
     }
-    if is_independent_main_window(candidate, self_pid) {
+    if is_structural_main_window(candidate, self_pid) {
         return false;
     }
     if candidate.owner_hwnd == main.hwnd || candidate.root_owner_hwnd == main.hwnd {
@@ -155,19 +180,18 @@ fn primary_thread_owner_hwnd(
     let is_same_thread_main = |n: &&WindowNode| {
         n.pid == candidate.pid
             && n.thread_id == candidate.thread_id
-            && is_independent_main_window(n, self_pid)
+            && is_structural_main_window(n, self_pid)
     };
+    let is_visible_unminimized =
+        |n: &&WindowNode| is_same_thread_main(n) && n.is_visible && !n.is_cloaked && !n.is_minimized;
     if let Some(idx) = nodes.iter().position(|n| n.hwnd == candidate.hwnd) {
-        if let Some(below) = nodes[idx + 1..]
-            .iter()
-            .find(|n| is_same_thread_main(n) && !n.is_minimized)
-        {
+        if let Some(below) = nodes[idx + 1..].iter().find(is_visible_unminimized) {
             return Some(below.hwnd);
         }
     }
     nodes
         .iter()
-        .find(|n| is_same_thread_main(n) && !n.is_minimized)
+        .find(is_visible_unminimized)
         .or_else(|| nodes.iter().find(is_same_thread_main))
         .map(|n| n.hwnd)
 }
@@ -185,7 +209,7 @@ fn foreground_main_on_thread(
     }
     let fg_node = nodes.iter().find(|n| n.hwnd == fg_hwnd);
     for m in nodes.iter().filter(|n| {
-        n.pid == pid && n.thread_id == thread_id && is_independent_main_window(n, self_pid)
+        n.pid == pid && n.thread_id == thread_id && is_structural_main_window(n, self_pid)
     }) {
         if fg_hwnd == m.hwnd {
             return Some(m.hwnd);
@@ -201,19 +225,20 @@ fn foreground_main_on_thread(
 
 /// Unified window-tree ownership rule shared by WGC capture and Host sessions.
 ///
-/// - Another independent top-level main window (including titled ownerless `WS_POPUP`)
-///   is NEVER claimed.
+/// - Another structural independent top-level main window (including borderless
+///   `WS_POPUP` main windows whose title temporarily clears) is NEVER claimed.
 /// - Direct/transitive `GW_OWNER` / `GA_ROOTOWNER` dialogs and popups ALWAYS belong
 ///   strictly to their owning main window.
-/// - Unowned same-thread Win32 menus (`#32768`, `ComboLBox`) and unowned popups:
-///   - When only ONE independent main window exists on `(pid, thread_id)`, it owns them.
-///   - When MULTIPLE independent main windows share `(pid, thread_id)`:
+/// - Generic unowned non-menu `WS_POPUP` surfaces have uncertain ownership and are
+///   ALWAYS excluded from composition.
+/// - Unowned same-thread Win32 menus (`#32768`, `ComboLBox`):
+///   - When only ONE structural main window exists on `(pid, thread_id)`, it owns them.
+///   - When MULTIPLE structural main windows share `(pid, thread_id)`:
 ///     - If `foreground_hwnd` is known (`Some(fg)`): ONLY the main window whose direct
-///       tree holds foreground may claim the unowned menu/popup; if foreground is on an
-///       unrelated window (uncertain ownership), ALL same-thread main windows exclude it.
-///     - If `foreground_hwnd` is `None`: only explicit `#32768`/`ComboLBox` menus are
-///       assigned to the single z-order primary main window beneath them; generic unowned
-///       `WS_POPUP`s with uncertain ownership are excluded.
+///       tree holds foreground may claim the menu; if foreground is on an unrelated
+///       window (uncertain ownership), ALL same-thread main windows exclude it.
+///     - If `foreground_hwnd` is `None`: assigned strictly to the single z-order
+///       primary visible structural main window directly beneath the menu.
 pub fn belongs_to_window_tree_with_foreground(
     main: &WindowNode,
     candidate: &WindowNode,
@@ -227,20 +252,20 @@ pub fn belongs_to_window_tree_with_foreground(
     if candidate.pid != main.pid || !candidate.is_visible || candidate.is_cloaked {
         return false;
     }
-    // Never claim another independent top-level main window (even borderless WS_POPUP).
-    if is_independent_main_window(candidate, self_pid) {
+    // Never claim another structural independent top-level main window (even a
+    // borderless WS_POPUP whose title temporarily cleared).
+    if is_structural_main_window(candidate, self_pid) {
         return false;
     }
     if is_directly_owned_by(main, candidate, nodes, self_pid) {
         return true;
     }
 
-    // Unowned same-thread menus / popups (owner_hwnd == 0).
-    let is_explicit_menu =
-        candidate.class_name == "#32768" || candidate.class_name == "ComboLBox";
+    // Only explicit unowned Win32 menus/dropdowns (#32768 / ComboLBox) on the same
+    // thread are eligible for heuristic ownership; generic unowned popups are excluded.
     if candidate.thread_id != main.thread_id
         || candidate.owner_hwnd != 0
-        || !(is_explicit_menu || candidate.is_popup)
+        || !is_explicit_menu_or_dropdown(candidate)
     {
         return false;
     }
@@ -250,7 +275,7 @@ pub fn belongs_to_window_tree_with_foreground(
         .filter(|n| {
             n.pid == candidate.pid
                 && n.thread_id == candidate.thread_id
-                && is_independent_main_window(n, self_pid)
+                && is_structural_main_window(n, self_pid)
         })
         .collect();
 
@@ -268,13 +293,10 @@ pub fn belongs_to_window_tree_with_foreground(
                     nodes,
                     self_pid,
                 ) == Some(main.hwnd)
-            } else if is_explicit_menu {
+            } else {
                 // Without foreground context, assign explicit #32768/ComboLBox menus to
                 // the single main window directly beneath the menu in z-order.
                 primary_thread_owner_hwnd(candidate, nodes, self_pid) == Some(main.hwnd)
-            } else {
-                // Uncertain unowned generic WS_POPUP on a multi-window thread: exclude.
-                false
             }
         }
     }
@@ -393,9 +415,12 @@ pub fn hit_test_window_tree(
 
 /// Determines whether audio for `main` can be reliably isolated via WASAPI Process Loopback.
 ///
-/// If multiple independent top-level main windows share `main.pid`, Windows Process Loopback
-/// cannot separate their audio streams reliably — stay silent (`Unavailable`) and NEVER fall back
-/// to `SystemAll`.
+/// Fails closed (never falling back to `SystemAll`) whenever:
+/// - Another structural top-level main window (visible, minimized, hidden, cloaked,
+///   or temporarily untitled) shares `main.pid`,
+/// - Any visible unowned ambiguous surface shares `main.pid`, or
+/// - `main` itself is currently elevated, protected, hidden, cloaked, or untitled
+///   so sole window-to-process audio ownership cannot be confirmed.
 pub fn evaluate_audio_isolation(
     main: &WindowNode,
     nodes: &[WindowNode],
@@ -413,13 +438,50 @@ pub fn evaluate_audio_isolation(
             reason: "deskpane:app_audio_service_mode".into(),
         };
     }
-    let same_pid_main_windows = independent_main_windows(nodes, self_pid)
-        .into_iter()
-        .filter(|w| w.pid == main.pid)
-        .count();
-    if same_pid_main_windows > 1 {
+    if !is_valid_main_window_identity(main, self_pid) {
+        return RemoteAppAudioIsolation::Unavailable {
+            reason: "deskpane:app_audio_unsupported".into(),
+        };
+    }
+    let has_other_same_pid_main = nodes.iter().any(|w| {
+        w.hwnd != main.hwnd && w.pid == main.pid && is_structural_main_window(w, self_pid)
+    });
+    if has_other_same_pid_main {
         return RemoteAppAudioIsolation::Unavailable {
             reason: "deskpane:app_audio_shared_process".into(),
+        };
+    }
+    let has_ambiguous_same_pid_surface = nodes.iter().any(|w| {
+        w.hwnd != main.hwnd
+            && w.pid == main.pid
+            && w.is_visible
+            && !w.is_cloaked
+            && !is_directly_owned_by(main, w, nodes, self_pid)
+            && !is_explicit_menu_or_dropdown(w)
+            && (!w.is_tool_window || w.is_app_window)
+    });
+    if has_ambiguous_same_pid_surface {
+        return RemoteAppAudioIsolation::Unavailable {
+            reason: "deskpane:app_audio_shared_process".into(),
+        };
+    }
+    if main.is_elevated {
+        return RemoteAppAudioIsolation::Unavailable {
+            reason: "deskpane:app_window_elevated".into(),
+        };
+    }
+    if main.is_protected {
+        return RemoteAppAudioIsolation::Unavailable {
+            reason: "deskpane:app_window_protected".into(),
+        };
+    }
+    if !main.is_visible
+        || main.is_cloaked
+        || (!main.is_minimized
+            && (main.title.trim().is_empty() || main.rect.width < 32 || main.rect.height < 32))
+    {
+        return RemoteAppAudioIsolation::Unavailable {
+            reason: "deskpane:app_window_unavailable".into(),
         };
     }
     RemoteAppAudioIsolation::Available { pid: main.pid }
