@@ -105,6 +105,29 @@ async fn a_network_without_udp_still_allows_a_long_term_pairing() {
     connects(&host, &app, &record).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_code_preview_uses_the_saved_tls_identity_and_no_desktop_slot() {
+    use crate::transport::snapshot::{request, SnapshotError};
+    let host = Host::prepare("Office", |runtime| {
+        let desktop = Arc::new(MockDesktopBackend::default());
+        *desktop.preview.lock().unwrap() = Some(Box::new(|| {
+            Ok(deskpane_host::preview::frost_bgra(128, 80, 512, &[72; 128 * 80 * 4]).unwrap())
+        }));
+        runtime.desktop = desktop;
+    }).await;
+    let app = App::new();
+    let code = host.code(Purpose::LongTerm).await;
+    let record = app.enter(host.way(), &code).await.unwrap().record;
+    assert_eq!(record.client_id, Some(app.tls_id()));
+    let ask = |check| request(Arc::new(DeskPaneTransport(app.codes.device.clone())),
+        record.clone(), "legacy".into(), "Client".into(), check);
+    assert!(ask(false).await.unwrap().is_some());
+    assert_eq!(ask(true).await.unwrap(), None, "no capture or cooldown for checks");
+    assert!(host.rt.active_session_client_id.lock().await.is_none());
+    assert!(host.rt.revoke_client(&app.tls_id()).await.unwrap());
+    assert_eq!(ask(true).await, Err(SnapshotError::Revoked));
+}
+
 /// The connection over TCP is already there. It must not matter why there is
 /// none over UDP.
 #[tokio::test(flavor = "multi_thread")]

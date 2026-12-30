@@ -122,6 +122,7 @@ impl TerminalConnection {
         client_name: String,
         transport: Arc<dyn HostTransport>,
     ) -> (Self, Receiver<TerminalEvent>) {
+        let record = record.effective_pairing(&client_id).into_owned();
         // Bounded: a busy window slows its own Host shell, not the process.
         let (event_tx, event_rx) = async_channel::bounded(256);
         (
@@ -384,12 +385,16 @@ impl Attempt {
             Some(self.record.cert_fingerprint.clone()),
         );
         target.wanted = true;
-        let connected = self
+        let mut connected = self
             .transport
             .connect(&target)
             .await
             .map_err(|error| match error {
-                TransportError::FingerprintMismatch { .. } | TransportError::Config(_) => {
+                TransportError::FingerprintMismatch { .. } => {
+                    self.transport.identity_changed(&self.record);
+                    Failure::Permanent(error.to_string())
+                }
+                TransportError::Config(_) => {
                     Failure::Permanent(error.to_string())
                 }
                 _ => Failure::Lost(error.to_string()),
@@ -402,10 +407,12 @@ impl Attempt {
                 !self.record.host_id.starts_with(deskpane_iroh::PREFIX)
             };
         if !matches_pairing {
+            self.transport.identity_changed(&self.record);
             return Err(Failure::Permanent(
                 tr::terminal_identity_changed().into(),
             ));
         }
+        self.transport.watch_close(&self.record, &mut connected);
         Ok(connected)
     }
 
@@ -425,6 +432,7 @@ impl Attempt {
         } = connected;
         let (mut reader, mut writer) = tokio::io::split(stream);
 
+        let started = Instant::now();
         let welcome = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             self.handshake(client_id, &mut reader, &mut writer),
@@ -440,7 +448,9 @@ impl Attempt {
         // transmit returns. Keep polling this exact future through close.
         let receive = self.receive(&mut reader, &last_rx, &session_id);
         tokio::pin!(receive);
+        // A close during the handshake still needs to end the new shell.
         if close_rx.try_recv().is_err() {
+            self.transport.pairing_verified(&self.record, started);
             self.ready.store(true, Ordering::SeqCst);
             self.emit(TerminalClientEvent::Ready(welcome)).await;
             let transmit = self.transmit(&mut writer, outbound_rx, close_rx);
@@ -532,7 +542,10 @@ impl Attempt {
                 MessageBody::Error(error) if error.code == ErrorCode::SessionBusy => {
                     Err(outdated())
                 }
-                MessageBody::Error(error) => Err(Failure::Refused(error.code, error.message)),
+                MessageBody::Error(error) => {
+                    self.transport.refusal(&self.record, &error);
+                    Err(Failure::Refused(error.code, error.message))
+                }
                 _ => Err(outdated()),
             },
             Ok(None) => Err(Failure::Lost(tr::terminal_closed_handshake().into())),
@@ -573,8 +586,11 @@ impl Attempt {
                     self.emit(TerminalClientEvent::Exit(exit)).await;
                     return Ok(());
                 }
-                MessageBody::Error(error) if error.fatal || !self.ready.load(Ordering::SeqCst) => {
-                    return Err(Failure::Refused(error.code, error.message));
+                MessageBody::Error(error) => {
+                    self.transport.refusal(&self.record, &error);
+                    if error.fatal || !self.ready.load(Ordering::SeqCst) {
+                        return Err(Failure::Refused(error.code, error.message));
+                    }
                 }
                 _ => {}
             }

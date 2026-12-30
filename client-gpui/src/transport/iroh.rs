@@ -230,6 +230,7 @@ impl IrohTransport {
             connection: conn.clone(),
             ending: Default::default(),
             accepted: Vec::new(),
+            on_revoked: None,
         };
         if conn.remote_id() != host_id {
             return Err(tr::host_identity_unverified().into());
@@ -570,6 +571,7 @@ pub struct EndpointGuard {
     /// Set when the user gives up a visit, not only its connection.
     pub(super) ending: Arc<AtomicBool>,
     accepted: Vec<oneshot::Sender<()>>,
+    pub(super) on_revoked: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl EndpointGuard {
@@ -583,6 +585,14 @@ impl EndpointGuard {
 
 impl Drop for EndpointGuard {
     fn drop(&mut self) {
+        // A QUIC close may overtake the final control-stream error.
+        if let Some(deskpane_iroh::iroh::endpoint::ConnectionError::ApplicationClosed(close)) =
+            self.connection.close_reason()
+            && close.reason == b"revoked".as_slice()
+            && let Some(revoked) = self.on_revoked.take()
+        {
+            revoked();
+        }
         let code = if self.ending.load(Ordering::SeqCst) {
             deskpane_protocol::session_key::END_CODE
         } else {

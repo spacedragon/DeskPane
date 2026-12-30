@@ -242,6 +242,9 @@ async fn supervise(
             },
             _ = attached.changed() => {
                 if !attachment.instance.is_attached(attachment.id) {
+                    if let Err(rejection) = runtime.authorize_terminal(hello).await {
+                        return End::Revoked(rejection);
+                    }
                     return End::Replaced;
                 }
             }

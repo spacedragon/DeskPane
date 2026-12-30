@@ -175,13 +175,18 @@ impl MainWindowView {
     }
 
     fn privacy_card(&self, cx: &Context<Self>) -> Div {
-        let on = self.controller.read(cx).keeps_last_picture();
+        let ctrl = self.controller.read(cx);
+        let on = ctrl.keeps_last_picture();
         settings_card()
             .child(section_title(LucideIcon::Image, tr::privacy()))
             .child(setting_switch(
                 "keep-last-picture",
                 tr::keep_last_picture(),
-                tr::keep_last_picture_hint(),
+                if ctrl.prefs_store.preview_save_pending() {
+                    tr::preview_opt_out_pending()
+                } else {
+                    tr::keep_last_picture_hint()
+                },
                 on,
                 cx.listener(|this, keep: &bool, _, cx| {
                     let saved = this.controller.update(cx, |ctrl, _| ctrl.set_keeps_last_picture(*keep));

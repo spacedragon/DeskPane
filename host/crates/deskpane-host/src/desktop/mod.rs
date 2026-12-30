@@ -7,7 +7,7 @@ pub mod windows;
 
 use std::path::PathBuf;
 
-use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
+use deskpane_protocol::{DisplayInfo, FrostedPreview, KeyCode, MouseButton, VirtualPoint};
 use tokio::sync::broadcast;
 
 use crate::clipboard_image::{ClipboardImage, EncodedImage};
@@ -31,6 +31,16 @@ pub trait DesktopBackend: Send + Sync {
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String>;
+    /// Whether `preview` can work here at all.
+    fn preview_supported(&self) -> bool {
+        false
+    }
+    /// One picture of a display, already blurred. Fails while the ordinary
+    /// desktop is not shown, for example behind the lock screen. May block and
+    /// binds its thread to the input desktop meanwhile.
+    fn preview(&self, _display_id: &str) -> Result<FrostedPreview, String> {
+        Err("no previews on this platform".into())
+    }
     /// Turns on displays that only sleep, as any input of the visitor would.
     fn wake_displays(&self) {}
     fn inject_key(&self, key: KeyCode, pressed: bool, repeat: bool) -> Result<(), String>;

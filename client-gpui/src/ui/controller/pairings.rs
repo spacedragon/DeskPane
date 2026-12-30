@@ -38,12 +38,14 @@ impl AppController {
         self.pairings.change(change);
         self.store_data = self.pairings.shown();
         self.mcp.sync_paired_hosts(&self.store_data);
+        self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
     }
 
     /// Another client may have added, removed or replaced devices meanwhile.
     fn show_pairings(&mut self) {
         self.store_data = self.pairings.shown();
         self.mcp.sync_paired_hosts(&self.store_data);
+        self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
         let _ = self.prepare_preferences();
         if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
             self.save_preferences();
@@ -100,6 +102,7 @@ impl AppController {
         self.pairings.pair(record, attempt, self.pair_generation);
         self.store_data = self.pairings.shown();
         self.mcp.sync_paired_hosts(&self.store_data);
+        self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
     }
 
     fn pairing_written(
@@ -134,6 +137,8 @@ impl AppController {
             }
             return;
         }
+        self.host_online(&host_id, None);
+        self.fetch_previews(cx);
         // They would reconnect with the token this one replaces.
         close_host_windows(
             &host_id,
@@ -303,6 +308,28 @@ pub(super) async fn saved_or_given_up(
 
 #[cfg(all(test, target_os = "macos"))]
 impl AppController {
+    /// Exercise the current long-term exchange and the production save
+    /// callback. Leave the dialog before the save completes, so this
+    /// pairing does not also request a desktop.
+    pub(in crate::ui) fn pair_without_opening(
+        &mut self,
+        port: u16,
+        code: zeroize::Zeroizing<String>,
+    ) {
+        use crate::transport::code::{Plan, Request, Way};
+        let request = Request {
+            name: self.store_data.client_name.clone(),
+            plan: Plan::New(Way::Address { host: "127.0.0.1".into(), port }),
+            code,
+        };
+        let grant = crate::transport::client::shared_runtime()
+            .block_on(self.codes.run(request))
+            .unwrap();
+        assert!(grant.visit.is_none() && grant.record.host_id.starts_with("iroh:"));
+        self.save_pairing(grant.record, Some(grant.attempt));
+        self.leave_dialog();
+    }
+
     /// Uses the files in this folder from here on.
     pub(super) fn use_files(&mut self, prefs: PathBuf, hosts: PathBuf) {
         self.prefs_store = Arc::new(ClientPrefsStore::new(prefs));
@@ -311,6 +338,7 @@ impl AppController {
         (self.pairings, self.written) = (pairings, written);
         self.store_data = self.pairings.shown();
         self.mcp.sync_paired_hosts(&self.store_data);
+        self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
     }
 
     /// Waits for the writer and hears from it, like the window does.
@@ -329,5 +357,6 @@ impl AppController {
         }
         self.store_data = self.pairings.shown();
         self.mcp.sync_paired_hosts(&self.store_data);
+        self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
     }
 }

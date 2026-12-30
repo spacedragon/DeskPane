@@ -9,6 +9,7 @@ pub mod tls;
 mod iroh;
 pub mod presence;
 mod routes;
+pub mod snapshot;
 pub use routes::RouteRefresh;
 pub use iroh::{DeskPaneTransport, IrohTransport, discover};
 pub use media::{NetworkVideoMetrics, spawn_iroh_media_receiver};
@@ -106,6 +107,14 @@ pub enum TransportError {
 
 /// Pluggable control-plane transport abstraction.
 pub trait HostTransport: Send + Sync {
+    /// Report before localizing or discarding an authenticated refusal. A
+    /// terminal or transfer can outlive the window or pairing that opened it.
+    fn refusal(&self, _host: &crate::model::store::PairedHostRecord, _error: &deskpane_protocol::ErrorMessage) {}
+    fn identity_changed(&self, _host: &crate::model::store::PairedHostRecord) {}
+    fn pairing_verified(&self, _host: &crate::model::store::PairedHostRecord, _started: std::time::Instant) {}
+    fn recheck_pairing(&self, _host: &crate::model::store::PairedHostRecord) {}
+    fn watch_close(&self, _host: &crate::model::store::PairedHostRecord, _connection: &mut ConnectedTransport) {}
+
     fn name(&self) -> &'static str;
     fn connect<'a>(
         &'a self,
