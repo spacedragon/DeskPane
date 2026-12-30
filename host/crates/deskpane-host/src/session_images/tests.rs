@@ -48,7 +48,7 @@ impl Reader {
         });
         // create_dir_all("") is a no-op. Never load or save the store.
         let store = HostStore::new("").unwrap();
-        let mut runtime = HostRuntime::new(store, state, board.clone(), false, None);
+        let mut runtime = HostRuntime::new(store, state, board.clone(), None);
         if managed {
             let relay = crate::service_clipboard::ServiceClipboard::new(true, || true)
                 .with_foreground(board.clone());

@@ -77,7 +77,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     let status = control.status();
     assert_eq!(status.owner, HostOwner::Application(false));
     assert!(status.snapshot.is_none());
-    assert!(control.request(Request::Generate {}).is_err());
+    assert!(control.request(deskpane_host::local::Use::Pair.request(false)).is_err());
     for task in [
         ServiceTask::Install,
         ServiceTask::Uninstall,
@@ -111,7 +111,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
         }),
     })
     .unwrap();
-    let remote_status = || remote.call(Request::Status {}).unwrap();
+    let remote_status = || remote.call(Request::AccessStatus {}).unwrap();
     let outgoing = visit(&runtime, dir.path(), "me", remote_status, |r| {
         remote.call(r).unwrap();
     });
@@ -253,7 +253,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     assert_eq!(control.status().owner, HostOwner::Application(false));
     control.start_by_default().unwrap();
     assert_eq!(control.status().owner, HostOwner::Application(false));
-    assert!(control.request(Request::Generate {}).is_err());
+    assert!(control.request(deskpane_host::local::Use::Pair.request(false)).is_err());
     control.turn_on().unwrap();
     assert!(snapshot().enabled);
     control.stop_application();

@@ -163,11 +163,9 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
                 Route::Elevate(match purpose {
                     Use::Temporary => Role::TemporaryCode,
                     Use::Pair => Role::PairCode,
-                    Use::Legacy => return Route::Refuse,
                 }.argument())
             }
             Request::ChangeNumber {} => Route::Elevate(deskpane_host::role::Role::ChangeNumber.argument()),
-            Request::Generate {} => Route::Elevate(deskpane_host::role::Role::Generate.argument()),
             Request::OfferSession {} => {
                 Route::Elevate(deskpane_host::role::Role::SessionKey.argument())
             }
@@ -378,9 +376,8 @@ mod tests {
         let grants = [
             Request::Approve { id: id.clone() },
             Request::Resume {},
-            Request::Generate {},
             Request::ReplaceCode {
-                purpose: deskpane_host::local::Use::Legacy,
+                purpose: deskpane_host::local::Use::Pair,
                 audio: false,
                 expected: deskpane_host::local::OfferId {
                     purpose: deskpane_host::local::Use::Temporary,
@@ -396,7 +393,6 @@ mod tests {
             Request::AccessStatus {},
             Request::VoidCode { expected: deskpane_host::local::OfferId { purpose: deskpane_host::local::Use::Temporary, generation: 1 } },
             Request::EndVisit { id: id.clone() },
-            Request::CancelCode {},
             Request::WithdrawKey {},
             Request::EndSession {},
             Request::Status {},

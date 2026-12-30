@@ -11,7 +11,6 @@ fn offer_role(arg: &str) -> Option<Role> {
     let mut purpose = || match fields.next()? {
         "Temporary" => Some(Use::Temporary),
         "Pair" => Some(Use::Pair),
-        "Legacy" => Some(Use::Legacy),
         _ => None,
     };
     let next = purpose()?;
@@ -58,7 +57,6 @@ pub enum Role {
     /// administrator's click can confirm.
     Review(String),
     /// Opens the administrator review window. Never grants from argv.
-    Generate,
     ReplaceCode(Use, OfferId),
     TemporaryCode,
     PairCode,
@@ -94,7 +92,6 @@ impl Role {
             "--review-visit" => Self::TemporaryCode,
             "--review-pair" => Self::PairCode,
             "--change-number" => Self::ChangeNumber,
-            "--review-code" => Self::Generate,
             "--session-key" => Self::SessionKey,
             _ => {
                 if let Some(role) = offer_role(arg) {
@@ -140,7 +137,6 @@ impl Role {
             Self::ReplaceCode(next, expected) => format!(
                 "--replace-code={next:?},{:?},{}", expected.purpose, expected.generation
             ),
-            Self::Generate => "--review-code".into(),
             Self::SessionKey => "--session-key".into(),
             Self::Review(id) => format!("{REVIEW}{id}"),
             Self::Grant(argument) => argument.clone(),
@@ -234,7 +230,6 @@ mod tests {
             Role::PairCode,
             Role::ChangeNumber,
             Role::ReplaceCode(Use::Temporary, OfferId { purpose: Use::Pair, generation: u64::MAX }),
-            Role::Generate,
             Role::SessionKey,
             Role::Review(id.clone()),
             Role::Grant(format!("--allow-gamepad={id}")),
@@ -248,7 +243,8 @@ mod tests {
 
     #[test]
     fn everything_else_is_the_application() {
-        for first in [None, Some("--source"), Some("--connect"), Some("service"), Some("")] {
+        for first in [None, Some("--source"), Some("--connect"), Some("service"), Some(""),
+            Some("--review-code"), Some("--replace-code=Legacy,Pair,1"), Some("--replace-code=Pair,Legacy,1")] {
             assert_eq!(Role::parse(first), Role::App);
         }
         assert!(Role::Service.unattended());

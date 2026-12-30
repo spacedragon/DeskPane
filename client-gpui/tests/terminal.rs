@@ -67,7 +67,7 @@ impl Fixture {
             .into();
         let desktop = Arc::new(MockDesktopBackend::default());
         store.save_state(&state).unwrap();
-        let runtime = Arc::new(HostRuntime::new(store, state, desktop, false, None));
+        let runtime = Arc::new(HostRuntime::new(store, state, desktop, None));
         Self {
             runtime,
             fingerprint,

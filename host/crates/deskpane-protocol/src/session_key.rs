@@ -7,7 +7,7 @@ use data_encoding::BASE32_NOPAD;
 
 /// Marks the text, so that nothing takes it for ordinary copied text.
 pub const PREFIX: &str = "deskpanekey";
-/// Precedes the secret where a pairing code is expected.
+/// Identifies a browser session secret in the request.
 pub const REDEEM_PREFIX: &str = "session:";
 /// QUIC application code of a client that ends its session for good. Any other
 /// end is taken for a lost connection, after which it may come back.

@@ -216,7 +216,6 @@ async fn stale_ticket_recovers_through_discovery_and_refreshes_after_authenticat
         store,
         state,
         Arc::new(MockDesktopBackend::default()),
-        false,
         None,
     ));
     let host = IrohServer::start_with_default_port(runtime, 0)

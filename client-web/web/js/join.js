@@ -203,7 +203,6 @@ export function setupVisits({ viewer, name, show }) {
     } catch (error) {
       problem = error.code;
       if (problem === 'number' && /[a-z]/i.test($('number').value)) problem = 'misplaced';
-      if (problem === 'code_format' && /^\d{6}$/.test($('code').value.replace(/[ -]/g, ''))) problem = 'digits';
       render();
       return;
     }

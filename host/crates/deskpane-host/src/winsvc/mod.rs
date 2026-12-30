@@ -144,13 +144,9 @@ fn run(role: &Role) -> Result<()> {
         Role::ReplaceCode(purpose, expected) if admin() && !is_system()? && installed_program()? => {
             ui::review::show_code(*purpose, Some(*expected))
         }
-        Role::Generate | Role::TemporaryCode | Role::PairCode
+        Role::TemporaryCode | Role::PairCode
             if admin() && !is_system()? && installed_program()? => {
-            let purpose = match role {
-                Role::TemporaryCode => Use::Temporary,
-                Role::PairCode => Use::Pair,
-                _ => Use::Legacy,
-            };
+            let purpose = if matches!(role, Role::PairCode) { Use::Pair } else { Use::Temporary };
             ui::review::show_code(purpose, None)
         }
         Role::ChangeNumber if admin() && !is_system()? && installed_program()? => {

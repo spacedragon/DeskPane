@@ -265,7 +265,7 @@ impl AppController {
         self.pairing_in_progress = true;
         self.pairing_status = None;
         self.code_failure = None;
-        self.pending_pair_target = Some(PendingPair::new(String::new(), 0));
+        self.pending_pair_target = Some(PendingPair::new(String::new()));
         self.retried = match &plan {
             Plan::Retry(lost) => Some((lost.attempt, self.unfinished.lost_at(&lost.attempt))),
             Plan::New(_) => None,

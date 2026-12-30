@@ -4,14 +4,6 @@
   "max_clipboard_text_bytes": 65536,
   "vectors": [
     {
-      "name": "pair_request",
-      "json": "{\"version\":1,\"type\":\"pair_request\",\"payload\":{\"client_id\":\"mac-001\",\"client_name\":\"Demo MacBook Pro\",\"pairing_code\":\"482913\"}}"
-    },
-    {
-      "name": "pair_response_approved",
-      "json": "{\"version\":1,\"type\":\"pair_response\",\"payload\":{\"approved\":true,\"host_id\":\"win-001\",\"host_name\":\"WORKSTATION\",\"auth_token\":\"tok_abc123\",\"reason\":null}}"
-    },
-    {
       "name": "hello",
       "json": "{\"version\":1,\"type\":\"hello\",\"payload\":{\"client_id\":\"mac-001\",\"client_name\":\"Demo MacBook Pro\",\"auth_token\":\"tok_abc123\",\"capabilities\":{\"keyboard\":true,\"mouse_absolute\":true,\"mouse_relative\":false,\"clipboard_text\":true}}}"
     },

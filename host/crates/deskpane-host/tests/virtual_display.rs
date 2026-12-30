@@ -53,7 +53,7 @@ fn host_with_grace(grace: Duration) -> Host {
     manager.settle = Duration::ZERO;
     let vd = VirtualDisplays::new(manager);
     let desktop = Arc::new(MockDesktopBackend::default());
-    let mut rt = HostRuntime::new(store, state, desktop.clone(), false, None);
+    let mut rt = HostRuntime::new(store, state, desktop.clone(), None);
     rt.virtual_display = Some(vd.clone());
     Host { runtime: Arc::new(rt), vd, mock, desktop, _dir: dir }
 }

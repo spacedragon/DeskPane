@@ -236,14 +236,19 @@ jobs:
           }
           trap cleanup EXIT
 
+          mkdir "$SMOKE_DIR/state"
+          echo '{"enabled":false}' > "$SMOKE_DIR/state/iroh.json"
+          export DESKPANE_SMOKE_TOKEN="$(uuidgen)"
+          python3 -c 'import json, os, sys
+          device = dict(client_id="swift-smoke", client_name="Swift-CLI-Smoke",
+                        auth_token=os.environ["DESKPANE_SMOKE_TOKEN"], clipboard_enabled=False, paired_at_unix=1)
+          json.dump(dict(host_id="smoke", host_name="Smoke Host", control_enabled=True,
+                         paired_clients=[device]), sys.stdout)' > "$SMOKE_DIR/state/host_state.json"
           "$HOST_BIN" \
             --state-dir "$SMOKE_DIR/state" \
             --mock-desktop \
             serve \
             --listen 127.0.0.1:0 \
-            --open-pairing \
-            --pairing-code 482913 \
-            --auto-approve-pairing \
             --print-ready-json \
             < /dev/null > "$SMOKE_DIR/ready.json" 2> "$SMOKE_DIR/host.log" &
           HOST_PID=$!
@@ -274,7 +279,7 @@ jobs:
           PORT="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["listen_addr"].rsplit(":", 1)[1])' "$READY_LINE")"
           FP="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["cert_fingerprint"])' "$READY_LINE")"
 
-          if ! "$CLI_BIN" smoke --host 127.0.0.1 --port "$PORT" --fingerprint "$FP" --code 482913; then
+          if ! "$CLI_BIN" smoke --host 127.0.0.1 --port "$PORT" --fingerprint "$FP"; then
             echo "=== Host stderr ===" >&2
             cat "$SMOKE_DIR/host.log" >&2 || true
             exit 1

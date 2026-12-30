@@ -17,8 +17,6 @@ mod disk;
 pub(crate) struct Saves {
     #[cfg(test)]
     pub(crate) lose_result: AtomicBool,
-    #[cfg(test)]
-    pub(crate) redeemed: Checkpoint,
     /// After the rename of a pairing by code, before it is accepted.
     #[cfg(test)]
     pub(crate) committed: Checkpoint,
@@ -615,15 +613,12 @@ impl HostRuntime {
         ids.len() >= crate::local::MAX_DEVICES
     }
 
-    /// `proven` if the device has just shown that the ID is its own.
-    fn device_limit_reached(&self, state: &HostState, id: &str, proven: bool) -> bool {
+    fn device_limit_reached(&self, state: &HostState, id: &str) -> bool {
         if !self.system_service || state.paired_clients.len() < crate::local::MAX_DEVICES {
             return false;
         }
-        // Never look up a self-reported TLS ID to decide whether there is room.
-        !proven
-            || state.paired_clients.iter().filter(|c| c.client_id != id).count()
-                >= crate::local::MAX_DEVICES
+        state.paired_clients.iter().filter(|c| c.client_id != id).count()
+            >= crate::local::MAX_DEVICES
     }
 
     /// Saves a new pairing. One that replaces a saved credential needs the same
@@ -634,10 +629,33 @@ impl HostRuntime {
     pub(crate) async fn pair(
         self: &Arc<Self>,
         client: PairedClient,
-        nearby: Option<Nearby>,
+        nearby: Nearby,
         generation: Arc<Grant>,
     ) -> Result<PairOutcome, String> {
-        self.pair_inner(client, nearby, generation, &mut None).await
+        self.pair_inner(client, Some(nearby), generation, &mut None).await
+    }
+
+    /// Exercise save ordering and consent cleanup after the exchange has finished.
+    #[cfg(test)]
+    pub(crate) async fn save_test_pairing(self: &Arc<Self>, id: &str) -> Option<String> {
+        let token = crate::pairing::generate_auth_token();
+        let client = PairedClient {
+            kind: Default::default(),
+            client_id: id.into(),
+            client_name: "Fixture".into(),
+            auth_token: token.clone(),
+            clipboard_enabled: false,
+            gamepad_enabled: true,
+            gamepad_revision: 0,
+            terminal_enabled: true,
+            file_transfer_enabled: true,
+            paired_at_unix: 1,
+        };
+        let grant = self.saves.register(Withdrawal::Pairing(Credential {
+            client_id: id.into(), auth_token: token.clone(),
+        }), None);
+        matches!(self.pair_inner(client, None, grant, &mut None).await, Ok(PairOutcome::Saved))
+            .then_some(token)
     }
 
     pub(crate) async fn pair_inner(
@@ -683,7 +701,6 @@ impl HostRuntime {
         // An exchange with a code proves the key of the device over either kind
         // of connection. QUIC always does, and matches_peer reserves its IDs.
         let guarded = writing.is_some();
-        let proven = guarded || client.client_id.starts_with(deskpane_iroh::PREFIX);
         let (returned, result) = self.saves.disk.run(move || {
             let write = move || {
                 #[cfg(target_os = "linux")]
@@ -700,7 +717,7 @@ impl HostRuntime {
                     if !latest.control_enabled {
                         return None;
                     }
-                    if !crate::local::valid_device_id(&id) || host.device_limit_reached(latest, &id, proven) {
+                    if !crate::local::valid_device_id(&id) || host.device_limit_reached(latest, &id) {
                         return None;
                     }
                     if Credential::of(latest, &id).is_some() {
@@ -801,10 +818,8 @@ impl HostRuntime {
                     _ => false,
                 }
             } else {
-                // The session checks a nearby one again before its last step.
-                // A requester that only left does not undo a committed code.
-                (nearby.is_some() || current.control_enabled && !generation.revoked())
-                    && codes.change(key, true)
+                // Nearby approval checks the route again before the handoff.
+                codes.change(key, true)
             }
         };
         if !accepted {
@@ -897,14 +912,6 @@ impl HostRuntime {
         self.saves.turn.clone().lock_owned().await
     }
 
-    /// For tests that look at the result. A write can take longer than
-    /// `finish_saves` waits. The limit here only ends a deadlock.
-    #[cfg(test)]
-    pub(crate) async fn saves_done(&self) {
-        tokio::time::timeout(Duration::from_secs(60), self.drain_saves()).await
-            .expect("the saves are stuck").expect("a save failed");
-    }
-
     /// Acknowledged changes are already durable. Give outstanding session
     /// requests and any failed withdrawals a bounded time to finish. Whatever
     /// is still not saved then is back after the next start.
@@ -987,7 +994,6 @@ impl HostRuntime {
             }
         }
         if current.control_enabled && !next.control_enabled {
-            self.codes().active = None;
             self.temporary.lock().unwrap().withdraw();
             next.temporary.clear();
             self.revoke_text_control();
@@ -1149,7 +1155,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = HostStore::new(dir.path()).unwrap();
         let state = store.load_state().unwrap();
-        let host = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+        let host = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
         let first = host.withdraw(&mut *host.state.lock().await, Withdrawal::Control);
         let _second = host.withdraw(&mut *host.state.lock().await, Withdrawal::Control);
         host.persist(first).await.unwrap();
@@ -1164,7 +1170,7 @@ pub(crate) mod tests {
             "clipboard_enabled": false, "paired_at_unix": 1
         })).unwrap()).collect();
         store.save_state(&state).unwrap();
-        HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None)
+        HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None)
     }
 
     fn saved_ids(host: &HostRuntime) -> Vec<String> {
@@ -1233,7 +1239,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = HostStore::new(dir.path()).unwrap();
         let state = store.load_state().unwrap();
-        let host = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+        let host = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
         let stall = host.store.stall_next_save();
         let resume = tokio::select! {
             _ = host.select_display("DISPLAY2") => panic!("finished before commit"),
@@ -1279,7 +1285,6 @@ pub(crate) mod tests {
                     store,
                     state,
                     Arc::new(MockDesktopBackend::default()),
-                    false,
                     None,
                 )
             };
@@ -1622,7 +1627,7 @@ pub(crate) mod tests {
             let store = HostStore::new(dir.path()).unwrap();
             let state = store.load_state().unwrap();
             let desktop = Arc::new(MockDesktopBackend::default());
-            HostRuntime::new(store, state, desktop, false, None)
+            HostRuntime::new(store, state, desktop, None)
         };
         let store = HostStore::new(dir.path()).unwrap();
         let mut state = store.load_state().unwrap();
