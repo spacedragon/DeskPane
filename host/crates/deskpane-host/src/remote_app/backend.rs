@@ -200,6 +200,8 @@ pub struct MockRemoteAppState {
     pub quit_prompts_save: HashMap<String, bool>,
     pub quit_requests: Vec<String>,
     pub focus_requests: Vec<(String, bool)>,
+    /// Simulate Windows restoring a window while denying foreground activation.
+    pub restore_without_focus: bool,
     pub resize_requests: Vec<(String, u32, u32)>,
     pub move_requests: Vec<(String, i32, i32)>,
 }
@@ -275,6 +277,7 @@ impl MockRemoteAppBackend {
             quit_prompts_save: HashMap::new(),
             quit_requests: Vec::new(),
             focus_requests: Vec::new(),
+            restore_without_focus: false,
             resize_requests: Vec::new(),
             move_requests: Vec::new(),
         };
@@ -447,7 +450,9 @@ impl RemoteAppBackend for MockRemoteAppBackend {
                 node.is_minimized = false;
             }
             st.nodes.insert(0, node);
-            st.foreground_hwnd = hwnd;
+            if !restore || !st.restore_without_focus {
+                st.foreground_hwnd = hwnd;
+            }
             st.focus_requests.push((window_id.to_string(), restore));
             Ok(())
         } else {

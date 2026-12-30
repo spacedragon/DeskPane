@@ -2199,6 +2199,106 @@ async fn fragmented_frames_survive_650ms_split_across_ticks_on_catalog_and_app_s
     );
 }
 
+async fn key_session(
+    rt: &Arc<HostRuntime>, client: &str, token: &str, stream_id: u16, read_only: bool,
+) -> (DuplexStream, tokio::task::JoinHandle<()>) {
+    let (mut stream, server) = tokio::io::duplex(1);
+    let task = tokio::spawn(handle_connection(server, rt.clone()));
+    write_message(&mut stream, &app_hello(client, token, SessionRequest::RemoteApp {
+        target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+        stream_id: Some(stream_id),
+    })).await.unwrap();
+    let MessageBody::Welcome(welcome) = recv(&mut stream).await else { panic!("expected welcome") };
+    assert_eq!(welcome.remote_app.unwrap().read_only, read_only);
+    (stream, task)
+}
+
+async fn press_key(stream: &mut DuplexStream, stream_id: u16, seq: u64, key: KeyCode) {
+    write_message(stream, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+        seq, event: InputEvent::Key { key, pressed: true, repeat: false },
+        video_epoch: None, target: InputTarget::Window { stream_id },
+    }))).await.unwrap();
+}
+
+async fn key_barrier(stream: &mut DuplexStream) {
+    write_message(stream, &WireMessage::v1(MessageBody::Ping(Ping {
+        seq: 99, sent_at_ms: 0,
+    }))).await.unwrap();
+    while !matches!(recv(stream).await, MessageBody::Pong(p) if p.seq == 99) {}
+}
+
+#[tokio::test]
+async fn shell_shortcuts_cannot_switch_or_close_the_bound_window() {
+    let (rt, _, desktop) = make_runtime();
+    let (mut stream, _) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
+    for (seq, key) in [KeyCode::MetaLeft, KeyCode::AltLeft, KeyCode::Tab,
+        KeyCode::ControlLeft, KeyCode::Escape, KeyCode::AltRight, KeyCode::F4, KeyCode::KeyB]
+        .into_iter().enumerate()
+    {
+        press_key(&mut stream, 31, seq as u64 + 1, key).await;
+    }
+    key_barrier(&mut stream).await;
+    let inputs = desktop.recorded_inputs();
+    assert!(!inputs.iter().any(|e| matches!(e, RecordedInput::Key {
+        key: KeyCode::MetaLeft | KeyCode::Tab | KeyCode::Escape | KeyCode::F4, ..
+    })));
+    assert!(matches!(inputs.last(), Some(RecordedInput::Key { key: KeyCode::KeyB, pressed: true, .. })));
+}
+
+#[tokio::test]
+async fn delayed_sibling_cleanup_cannot_release_a_key_pressed_by_the_next_holder() {
+    use tokio::io::AsyncReadExt;
+    let (rt, _, desktop) = make_runtime();
+    let (mut a1, task1) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
+    let (mut a2, task2) = key_session(&rt, "mac-a", "tok-a", 32, false).await;
+    press_key(&mut a1, 31, 1, KeyCode::KeyA).await;
+    key_barrier(&mut a1).await;
+    press_key(&mut a2, 32, 1, KeyCode::KeyB).await;
+    write_message(&mut a2, &WireMessage::v1(MessageBody::Ping(Ping {
+        seq: 2, sent_at_ms: 0,
+    }))).await.unwrap();
+    a2.read_u8().await.unwrap(); // block the sibling inside Pong
+    desktop.reject_key_up(true);
+    drop(a1);
+    task1.await.unwrap();
+    assert_eq!(rt.remote_apps.controller_client_id(), None);
+    desktop.reject_key_up(false);
+    let (mut b, _task) = key_session(&rt, "mac-b", "tok-b", 33, false).await;
+    press_key(&mut b, 33, 1, KeyCode::KeyB).await;
+    key_barrier(&mut b).await;
+    drop(a2);
+    task2.await.unwrap();
+    let transitions: Vec<_> = desktop.recorded_inputs().into_iter().filter_map(|event| match event {
+        RecordedInput::Key { key: KeyCode::KeyB, pressed, .. } => Some(pressed),
+        _ => None,
+    }).collect();
+    assert_eq!(transitions, [true, false, true]);
+}
+
+#[tokio::test]
+async fn new_connection_grants_existing_read_only_application_without_takeover() {
+    let (rt, _, desktop) = make_runtime();
+    let (a, task) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
+    let (mut b1, _) = key_session(&rt, "mac-b", "tok-b", 32, true).await;
+    drop(a);
+    task.await.unwrap();
+    let (mut b2, _) = key_session(&rt, "mac-b", "tok-b", 33, false).await;
+    while !matches!(recv(&mut b1).await, MessageBody::RemoteAppState(s) if !s.read_only) {}
+    press_key(&mut b1, 32, 1, KeyCode::KeyC).await;
+    key_barrier(&mut b1).await;
+    press_key(&mut b2, 33, 1, KeyCode::KeyD).await;
+    key_barrier(&mut b2).await;
+    write_message(&mut b1, &WireMessage::v1(MessageBody::RemoteAppTakeover)).await.unwrap();
+    while !matches!(recv(&mut b1).await, MessageBody::RemoteAppState(s) if !s.read_only) {}
+    press_key(&mut b1, 32, 2, KeyCode::KeyB).await;
+    key_barrier(&mut b1).await;
+    let keys: Vec<_> = desktop.recorded_inputs().into_iter().filter_map(|event| match event {
+        RecordedInput::Key { key, pressed: true, .. } => Some(key),
+        _ => None,
+    }).collect();
+    assert_eq!(keys, [KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyB]);
+}
+
 #[tokio::test]
 async fn failed_release_survives_disconnect_and_fences_new_desktop_and_app_grants() {
     let (rt, _, desktop) = make_runtime();
@@ -4310,18 +4410,35 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     assert!(saw_active);
 
     assert_eq!(requests.load(Ordering::Acquire), 1);
+    // Finish this reveal before minimizing so there is a held key
+    // and a previously writable stream when the minimize takes effect.
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 18_000, width: 802, height: 602, annex_b: vec![0x42; 40],
+    }, sink.window_capture_generation().unwrap())));
+    let mut reveal = timeout(Duration::from_secs(2), client_conn.accept_uni()).await.unwrap().unwrap();
+    assert!(reveal.read_to_end(1024 * 1024).await.unwrap().ends_with(&[0x42; 40]));
+    while !matches!(recv(&mut client_stream).await, MessageBody::VideoStreamStatus(v)
+        if v.state == VideoStreamState::Running) {}
+    press_key(&mut client_stream, 52, 1, KeyCode::KeyA).await;
+    key_barrier(&mut client_stream).await;
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { key: KeyCode::KeyA, pressed: true, .. })));
     // Restore at the same size without obtaining foreground, then retry
     // focus. Neither transition is proof that a new image has been sent.
     let before_minimize = sink.window_capture_generation().unwrap();
     {
         let mut state = mock_apps.state.lock().unwrap();
+        state.restore_without_focus = true;
         state.nodes[0].is_minimized = true;
         state.foreground_hwnd = 0x9999;
     }
     while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(s)
         if s.state == RemoteAppLifecycleState::Minimized && !s.focused) {}
     assert!(!before_minimize.current());
-    mock_apps.state.lock().unwrap().nodes[0].is_minimized = false;
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { key: KeyCode::KeyA, pressed: false, .. })));
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::RemoteAppFocus(
+        RemoteAppFocus { stream_id: 52, restore: true },
+    ))).await.unwrap();
     while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(s)
         if s.state == RemoteAppLifecycleState::Active && !s.focused) {}
     write_message(&mut client_stream, &WireMessage::v1(MessageBody::RemoteAppFocus(
@@ -4352,7 +4469,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     write_message(
         &mut client_stream,
         &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
-            seq: 1,
+            seq: 2,
             event: InputEvent::Key {
                 key: KeyCode::KeyB,
                 pressed: true,
@@ -4370,7 +4487,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         "KeyB must remain blocked after poll hide/reveal until a new epoch IDR is transmitted"
     );
 
-    // Now emit 2nd 802x602 IDR -> QUIC frame #2 + Running arrive -> KeyB executes!
+    // Now emit 2nd 802x602 IDR -> QUIC frame #2 + Running arrive -> KeyC executes!
     assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::Hevc,
@@ -4401,9 +4518,9 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     write_message(
         &mut client_stream,
         &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
-            seq: 2,
+            seq: 3,
             event: InputEvent::Key {
-                key: KeyCode::KeyB,
+                key: KeyCode::KeyC,
                 pressed: true,
                 repeat: false,
             },
@@ -4417,7 +4534,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     assert!(desktop.recorded_inputs().iter().any(|e| matches!(
         e,
         RecordedInput::Key {
-            key: KeyCode::KeyB,
+            key: KeyCode::KeyC,
             pressed: true,
             ..
         }
@@ -4472,9 +4589,9 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     write_message(
         &mut client_stream,
         &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
-            seq: 3,
+            seq: 4,
             event: InputEvent::Key {
-                key: KeyCode::KeyC,
+                key: KeyCode::KeyD,
                 pressed: true,
                 repeat: false,
             },
@@ -4485,7 +4602,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     .await
     .unwrap();
 
-    // Policy update MUST NOT emit premature Running, MUST NOT send video, and MUST NOT unblock KeyC!
+    // Policy update MUST NOT emit premature Running, MUST NOT send video, and MUST NOT unblock KeyD!
     assert!(
         timeout(Duration::from_millis(120), client_conn.accept_uni())
             .await
@@ -4500,10 +4617,10 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     );
     assert!(
         desktop.recorded_inputs().is_empty(),
-        "KeyC must remain blocked after SetVideoPolicy until recovery IDR is transmitted"
+        "KeyD must remain blocked after SetVideoPolicy until recovery IDR is transmitted"
     );
 
-    // Emit recovery IDR #3 -> QUIC frame #3 + Running arrive -> KeyC executes!
+    // Emit recovery IDR #3 -> QUIC frame #3 + Running arrive -> KeyD executes!
     assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::Hevc,
@@ -4528,9 +4645,9 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     write_message(
         &mut client_stream,
         &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
-            seq: 4,
+            seq: 5,
             event: InputEvent::Key {
-                key: KeyCode::KeyC,
+                key: KeyCode::KeyD,
                 pressed: true,
                 repeat: false,
             },
@@ -4544,11 +4661,67 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     assert!(desktop.recorded_inputs().iter().any(|e| matches!(
         e,
         RecordedInput::Key {
-            key: KeyCode::KeyC,
+            key: KeyCode::KeyD,
             pressed: true,
             ..
         }
     )));
+
+    // Translation and a no-op resize do not require an encoder restart.
+    let previous = sink.window_capture_generation().unwrap();
+    for body in [
+        MessageBody::RemoteAppMove(RemoteAppMove { stream_id: 52, x: 500, y: 300 }),
+        MessageBody::RemoteAppResize(RemoteAppResize { stream_id: 52, width: 960, height: 640 }),
+    ] {
+        write_message(&mut client_stream, &WireMessage::v1(body)).await.unwrap();
+        while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(st)
+            if st.window.as_ref().is_some_and(|w| w.x == 500 && w.y == 300)) {}
+        assert!(previous.current());
+    }
+    desktop.clear_recorded_inputs();
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+        seq: 6, event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+        video_epoch: None, target: InputTarget::Window { stream_id: 52 },
+    }))).await.unwrap();
+    key_barrier(&mut client_stream).await;
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::MouseMove(p))
+        if p.desktop_x == 980 && p.desktop_y == 620));
+
+    // Retire a real size change by the time its acknowledgement is visible,
+    // before the producer announces its new format.
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::RemoteAppResize(
+        RemoteAppResize { stream_id: 52, width: 1024, height: 768 },
+    ))).await.unwrap();
+    while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(st)
+        if st.window.as_ref().is_some_and(|w| w.width == 1024 && w.height == 768)) {}
+    assert!(!previous.current());
+    desktop.clear_recorded_inputs();
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 80_000, width: 802, height: 602, annex_b: vec![0x77; 40],
+    }, previous)));
+    press_key(&mut client_stream, 52, 7, KeyCode::KeyB).await;
+    key_barrier(&mut client_stream).await;
+    assert!(desktop.recorded_inputs().is_empty());
+    assert!(sink.push(StreamPipelineEvent::Started {
+        stream_id: 52, codec: VideoCodec::Hevc, tier: EncoderTier::Nvenc, width: 1024,
+        height: 768, fps: 60,
+    }));
+    press_key(&mut client_stream, 52, 8, KeyCode::KeyB).await;
+    key_barrier(&mut client_stream).await;
+    assert!(desktop.recorded_inputs().is_empty());
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 100_000, width: 1024, height: 768, annex_b: vec![0x45; 40],
+    }, sink.window_capture_generation().unwrap())));
+    let mut uni = timeout(Duration::from_secs(2), client_conn.accept_uni()).await.unwrap().unwrap();
+    let pkt = uni.read_to_end(1024 * 1024).await.unwrap();
+    assert!(pkt.ends_with(&[0x45; 40]), "a stale frame escaped after resizing");
+    while !matches!(recv(&mut client_stream).await, MessageBody::VideoStreamStatus(v)
+        if v.state == VideoStreamState::Running && v.width == Some(1024)) {}
+    press_key(&mut client_stream, 52, 9, KeyCode::KeyC).await;
+    key_barrier(&mut client_stream).await;
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { key: KeyCode::KeyC, pressed: true, .. })));
 
     drop(client_stream);
     ep_a.close().await;

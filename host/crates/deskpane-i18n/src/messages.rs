@@ -4789,6 +4789,10 @@ message!(app_disabled_clipboard,
     "Clipboard sync is disabled in single-application sessions for isolation",
     "为隔离无关窗口内容，单应用会话已停用剪贴板同步",
     "為隔離無關視窗內容，單應用程式工作階段已停用剪貼簿同步");
+message!(app_disabled_shortcuts,
+    "The Windows key and system shortcuts for switching and closing windows are disabled",
+    "已停用 Windows 键和用于切换或关闭窗口的系统快捷键",
+    "已停用 Windows 鍵和用於切換或關閉視窗的系統快速鍵");
 message!(app_disabled_gamepad,
     "Gamepad forwarding is disabled in single-application sessions",
     "单应用会话已停用游戏手柄转发",

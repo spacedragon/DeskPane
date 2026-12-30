@@ -82,6 +82,7 @@ fn disabled_isolation_features(diagnostic_ids: bool) -> Vec<String> {
         "deskpane:app_disabled_clipboard",
         "deskpane:app_disabled_file_clipboard",
         "deskpane:app_disabled_gamepad",
+        "deskpane:app_disabled_shortcuts",
         "deskpane:app_disabled_virtual_display",
     ]
     .into_iter()
@@ -650,6 +651,24 @@ pub async fn handle_remote_app_session<S>(
             self.held.lock().unwrap().release_all(self.desktop.as_ref());
         }
 
+        // Foreground checks cannot scope Windows shell shortcuts to an
+        // HWND. Do not forward the Windows key or switch/close the active
+        // window via a system chord in a single-application session.
+        fn system_shortcut(&self, key: deskpane_protocol::KeyCode) -> bool {
+            use deskpane_protocol::KeyCode::*;
+            let held = self.held.lock().unwrap();
+            let keys = held.pressed_keys();
+            let alt = keys.contains(&AltLeft) || keys.contains(&AltRight);
+            let ctrl = keys.contains(&ControlLeft) || keys.contains(&ControlRight);
+            match key {
+                MetaLeft | MetaRight => true,
+                Tab | F4 => alt,
+                Escape => alt || ctrl,
+                Delete => alt && ctrl,
+                _ => false,
+            }
+        }
+
         fn has_pressed_key(&self, key: deskpane_protocol::KeyCode) -> bool {
             self.held.lock().unwrap().pressed_keys().contains(&key)
         }
@@ -733,6 +752,27 @@ pub async fn handle_remote_app_session<S>(
         .as_ref()
         .is_some_and(|i| i.foreground_in_tree);
     let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
+
+    let size_changed = |prev: &RemoteWindowInfo, next: &RemoteWindowInfo| {
+        (prev.width, prev.height) != (next.width, next.height)
+    };
+
+    // A translation needs fresh absolute coordinates, but WGC does not
+    // restart for an unchanged extent. Use the inspected size, including
+    // any DPI change incurred by moving between monitors.
+    let geometry_changed = |prev: &RemoteWindowInfo, next: &RemoteWindowInfo,
+                            resources: &AppResources| {
+        if size_changed(prev, next) {
+            *captured_composite_rect.lock().unwrap() = None;
+            if let Some(video) = &resources.active_video {
+                resources.release_all();
+                return Some(video.window_resized());
+            }
+        } else if (prev.x, prev.y) != (next.x, next.y) {
+            *captured_composite_rect.lock().unwrap() = None;
+        }
+        None
+    };
 
     let resolve_effective_rect = |info: &RemoteWindowInfo| -> RemoteWindowRect {
         if let Some(captured) = *captured_composite_rect.lock().unwrap() {
@@ -927,6 +967,13 @@ pub async fn handle_remote_app_session<S>(
                     }
                 }
 
+                if next_lifecycle == RemoteAppLifecycleState::Active && next_lifecycle == current_lifecycle {
+                    if let Some(generation) = geometry_changed(&current_window, &insp.info, &resources) {
+                        video_input_allowed = false;
+                        min_video_gen = generation;
+                        last_pointer_norm = None;
+                    }
+                }
                 let changed = next_lifecycle != current_lifecycle
                     || insp.foreground_in_tree != current_focused
                     || insp.info != current_window
@@ -1048,7 +1095,11 @@ pub async fn handle_remote_app_session<S>(
                                         &hello.client_id, frame_gen,
                                         || runtime.remote_app_backend.resize_window(&window_id, resize.width, resize.height),
                                     ) {
-                                        *captured_composite_rect.lock().unwrap() = None;
+                                        if let Some(generation) = geometry_changed(&current_window, &updated, &resources) {
+                                            video_input_allowed = false;
+                                            min_video_gen = generation;
+                                            last_pointer_norm = None;
+                                        }
                                         current_window = updated.clone();
                                         outbound.push(WireMessage::v1(
                                             MessageBody::RemoteAppState(RemoteAppStateUpdate {
@@ -1073,7 +1124,11 @@ pub async fn handle_remote_app_session<S>(
                                         &hello.client_id, frame_gen,
                                         || runtime.remote_app_backend.move_window(&window_id, mv.x, mv.y),
                                     ) {
-                                        *captured_composite_rect.lock().unwrap() = None;
+                                        if let Some(generation) = geometry_changed(&current_window, &updated, &resources) {
+                                            video_input_allowed = false;
+                                            min_video_gen = generation;
+                                            last_pointer_norm = None;
+                                        }
                                         current_window = updated.clone();
                                         outbound.push(WireMessage::v1(
                                             MessageBody::RemoteAppState(RemoteAppStateUpdate {
@@ -1613,6 +1668,16 @@ pub async fn handle_remote_app_session<S>(
                                     continue;
                                 }
 
+                                // A local resize can precede both the next poll and
+                                // the encoder restart. Never aim into that gap.
+                                if resources.active_video.is_some() && size_changed(&current_window, &insp.info) {
+                                    resources.release_all();
+                                    poll_tick.reset_immediately();
+                                    continue;
+                                }
+                                if (current_window.x, current_window.y) != (insp.info.x, insp.info.y) {
+                                    *captured_composite_rect.lock().unwrap() = None;
+                                }
                                 let effective_rect = resolve_effective_rect(&insp.info);
 
                                 match ev.event {
@@ -1796,6 +1861,10 @@ pub async fn handle_remote_app_session<S>(
                                         pressed: true,
                                         repeat,
                                     } => {
+                                        if resources.system_shortcut(key) {
+                                            resources.release_all();
+                                            continue;
+                                        }
                                         enum KeyOutcome {
                                             Injected,
                                             Unfocused(RemoteWindowInfo),

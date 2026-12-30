@@ -2042,6 +2042,21 @@ impl ActiveVideoStream {
         g.window_ready && g.window_generation == generation
     }
 
+    /// Retire the old picture before acknowledging an actual change to
+    /// the window size. The WGC producer observes the retired ticket and
+    /// opens a new pool even if its coded dimensions round to the same size.
+    pub(crate) fn window_resized(&self) -> u64 {
+        let mut g = lock_gate(&self.gate, "window_resized");
+        g.invalidate();
+        g.format = None;
+        let generation = g.window_generation;
+        if let Some((token, tx)) = &g.window_status_tx {
+            let _ = tx.send((*token, generation,
+                status(self.stream_id, VideoStreamState::Starting, None)));
+        }
+        generation
+    }
+
     /// Retire exactly once on loss. Do not request a key from the old static
     /// surface. A new capture run is allowed only on the return to Active.
     pub fn set_window_available(&self, active: bool) -> u64 {
