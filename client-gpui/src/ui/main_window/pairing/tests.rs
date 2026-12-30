@@ -555,7 +555,14 @@ fn hiding_the_window_cancels_like_closing_it() {
                 let request = ctrl.update(cx, |ctrl, _| {
                     // The Host has the code already, and its result is on the way.
                     pending().add(lost.clone()).unwrap();
-                    ctrl.start_nearby_pairing("127.0.0.1".into(), port, None);
+                    if approval {
+                        ctrl.start_nearby_pairing(record.address.clone(), record.cert_fingerprint.clone());
+                    } else {
+                        ctrl.connect_with_code(
+                            Plan::New(Way::Address { host: "127.0.0.1".into(), port }),
+                            Zeroizing::new(CODE.into()),
+                        );
+                    }
                     ctrl.pairing_status = Some(Ok("waiting".into()));
                     ctrl.pair_generation
                 });
@@ -738,7 +745,10 @@ fn closing_the_window_cancels_like_closing_the_dialog() {
             let ctrl = view.read_with(cx, |view, _| view.controller.clone());
             drop(view);
             let request = ctrl.update(cx, |ctrl, _| {
-                ctrl.start_nearby_pairing(address, port, None);
+                ctrl.connect_with_code(
+                    Plan::New(Way::Address { host: address, port }),
+                    Zeroizing::new(CODE.into()),
+                );
                 ctrl.pair_generation
             });
             cx.update(|window, cx| {
@@ -750,7 +760,7 @@ fn closing_the_window_cancels_like_closing_the_dialog() {
             ctrl.update(cx, |ctrl, cx| {
                 assert!(ctrl.main_window.is_none(), "the window has gone");
                 assert!(!ctrl.pairing_in_progress);
-                // The approval arrives afterwards.
+                // The completed code exchange arrives afterwards.
                 let granted = Granted { attempt: [7; 16], record: office(), visit: None };
                 ctrl.code_finished(request, Ok(granted), None, cx);
                 assert!(ctrl.store_data.hosts.is_empty() && !ctrl.is_session_open());

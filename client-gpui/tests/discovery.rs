@@ -143,7 +143,7 @@ struct Visitor {
 
 impl Visitor {
     fn pair(&self, route: &str, id: &str, attempt: u64) {
-        self.client.pair_nearby(route.into(), 0, Some(id.into()), "Visitor".into(), attempt);
+        self.client.pair_nearby(route.into(), id.into(), "Visitor".into(), attempt);
     }
 
     fn paired(&self, attempt: u64) -> PairOutcome {

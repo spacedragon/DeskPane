@@ -1929,8 +1929,7 @@ impl HostSessionClient {
     pub fn pair_nearby(
         &self,
         address: String,
-        port: u16,
-        expected_fingerprint: Option<String>,
+        pin: String,
         client_name: String,
         generation: u64,
     ) {
@@ -1941,8 +1940,7 @@ impl HostSessionClient {
             let res = perform_pairing(
                 transport,
                 address,
-                port,
-                expected_fingerprint,
+                pin,
                 client_name,
                 generation,
                 event_tx.clone(),
@@ -1995,16 +1993,14 @@ impl Drop for HostSessionClient {
 async fn perform_pairing(
     transport: Arc<dyn HostTransport>,
     address: String,
-    port: u16,
-    expected_fingerprint: Option<String>,
+    pin: String,
     client_name: String,
     generation: u64,
     tx: Sender<HostClientEvent>,
 ) -> Result<PairOutcome, String> {
-    let mut target = TransportTarget::new(address, port, expected_fingerprint);
+    let mut target = TransportTarget::new(address, 0, Some(pin));
     target.lan_approval = true;
-    if !target.address.starts_with(deskpane_iroh::PREFIX) || target.expected_fingerprint.is_none()
-    {
+    if !target.address.starts_with(deskpane_iroh::PREFIX) {
         return Err(tr::reselect_lan_device().into());
     }
     let first = pair_once(&*transport, &target, &client_name, generation, &tx).await?;

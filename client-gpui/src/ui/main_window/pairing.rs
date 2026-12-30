@@ -359,7 +359,7 @@ impl MainWindowView {
                 match submission {
                     Submission::Code(plan) => ctrl.connect_with_code(plan, code),
                     Submission::Nearby { address, pin } => {
-                        ctrl.start_nearby_pairing(address, 0, Some(pin))
+                        ctrl.start_nearby_pairing(address, pin)
                     }
                 }
                 cx.notify();

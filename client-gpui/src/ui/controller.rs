@@ -131,21 +131,19 @@ impl EventEmitter<LanguageChanged> for AppController {}
 // request cannot restore a pairing removed while it was waiting.
 struct PendingPair {
     address: String,
-    port: u16,
     removed: HashSet<String>,
 }
 
 impl PendingPair {
-    fn new(address: String, port: u16) -> Self {
+    fn new(address: String) -> Self {
         Self {
             address,
-            port,
             removed: HashSet::new(),
         }
     }
 
-    fn target_for(self, host_id: &str) -> Option<(String, u16)> {
-        (!self.removed.contains(host_id)).then_some((self.address, self.port))
+    fn target_for(self, host_id: &str) -> Option<String> {
+        (!self.removed.contains(host_id)).then_some(self.address)
     }
 }
 
@@ -2909,7 +2907,7 @@ impl AppController {
             self.pairing_status = Some(Err(tr::no_auth_token().to_string()));
             return;
         };
-        let Some((address, port)) = self
+        let Some(address) = self
             .pending_pair_target
             .take()
             .and_then(|request| request.target_for(&outcome.host_id))
@@ -2922,7 +2920,7 @@ impl AppController {
             host_id: outcome.host_id,
             host_name: outcome.host_name,
             address,
-            port,
+            port: 0,
             cert_fingerprint: outcome.cert_fingerprint,
             auth_token: token,
             clipboard_enabled: true,
@@ -3263,12 +3261,7 @@ impl AppController {
         .detach_and_log_err(cx);
     }
 
-    pub fn start_nearby_pairing(
-        &mut self,
-        address: String,
-        port: u16,
-        fingerprint: Option<String>,
-    ) {
+    pub fn start_nearby_pairing(&mut self, address: String, pin: String) {
         if self.pairing_in_progress {
             return;
         }
@@ -3276,11 +3269,10 @@ impl AppController {
         self.pairing_in_progress = true;
         self.pairing_status = None;
         self.code_failure = None;
-        self.pending_pair_target = Some(PendingPair::new(address.clone(), port));
+        self.pending_pair_target = Some(PendingPair::new(address.clone()));
         self.host_client.pair_nearby(
             address,
-            port,
-            fingerprint,
+            pin,
             self.store_data.client_name.clone(),
             self.pair_generation,
         );
@@ -4723,7 +4715,7 @@ mod tests {
 
     #[test]
     fn unpair_blocks_only_older_approval_for_that_host() {
-        let request = || PendingPair::new("192.0.2.1".into(), 1);
+        let request = || PendingPair::new("iroh:fixture".into());
         let mut stale = request();
         stale.removed.insert("idle".into());
         assert!(stale.target_for("idle").is_none());
