@@ -34,7 +34,7 @@ mod win_impl {
         VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
     };
     use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
-    use windows::Win32::System::Com::IAgileObject;
+    use windows::Win32::System::Com::{IAgileObject, IAgileObject_Impl};
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
     use super::validate_process_loopback_pid;
@@ -87,6 +87,8 @@ mod win_impl {
             }
         }
     }
+
+    impl IAgileObject_Impl for ActivationHandler_Impl {}
 
     impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
         fn ActivateCompleted(

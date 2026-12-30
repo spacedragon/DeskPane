@@ -1521,10 +1521,14 @@ fn run_windows_window_pipeline<F>(
             };
             let need_idr = frame.force_idr || force_idr.swap(false, Ordering::AcqRel);
             match encoder.encode_nv12(&nv12, frame.capture_ts_us, need_idr) {
-                Ok(mut encoded) => {
-                    encoded.stream_id = stream_id;
-                    if !on_event(StreamPipelineEvent::Frame(encoded)) {
-                        closed = true;
+                Ok(frames) => {
+                    for encoded in frames {
+                        if !on_event(StreamPipelineEvent::Frame(encoded)) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if closed {
                         break;
                     }
                 }

@@ -43,7 +43,7 @@ pub struct WindowCompositeLayout {
 
 pub fn align_even_dim(dim: u32) -> u32 {
     let clamped = dim.clamp(MIN_WINDOW_CAPTURE_DIM, MAX_WINDOW_CAPTURE_DIM);
-    if clamped % 2 == 0 {
+    if clamped.is_multiple_of(2) {
         clamped
     } else {
         (clamped + 1).min(MAX_WINDOW_CAPTURE_DIM)
