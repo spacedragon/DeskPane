@@ -4154,7 +4154,13 @@ mod close_confirmation {
         Unpair,
     }
 
-    async fn read_after_exit(action: BeforeReadResumes) -> Value {
+    #[derive(Debug, Clone, Copy)]
+    enum ResumeAt {
+        FinalOutput,
+        DriverCleanup,
+    }
+
+    async fn pending_final_read(timing: ResumeAt, action: BeforeReadResumes) -> Value {
         use deskpane_gpui::mcp::protocol::RequestContext;
         let (_dir, service, mut host, sid) = open_scripted().await;
         let grant = service
@@ -4198,30 +4204,43 @@ mod close_confirmation {
             () = std::future::ready(()) => {}
         }
         let mut tail = encode_frame(&output(2, b"\xad final-marker\r\n")).unwrap();
-        tail.extend(
-            encode_frame(&WireMessage::v1(MessageBody::TerminalExit(TerminalExit {
-                session_id: "remote".into(),
-                exit_code: Some(17),
-                reason: "exited".into(),
-            })))
-            .unwrap(),
-        );
-        host.write_all(&tail).await.unwrap();
-        while !service
-            .sessions
-            .list_all_terminal_sessions_for_ui()
-            .is_empty()
-            || service.policy.has_any_session_grant("host", &sid)
-        {
-            tokio::task::yield_now().await;
+        let exit = WireMessage::v1(MessageBody::TerminalExit(TerminalExit {
+            session_id: "remote".into(),
+            exit_code: Some(17),
+            reason: "exited".into(),
+        }));
+        let wait_for_cleanup = async || {
+            while !service
+                .sessions
+                .list_all_terminal_sessions_for_ui()
+                .is_empty()
+                || service.policy.has_any_session_grant("host", &sid)
+            {
+                tokio::task::yield_now().await;
+            }
+            // No new read can see a completed shell, even with the same identity.
+            let late = service
+                .dispatcher
+                .call_tool(Some("test"), "terminal_read", args.clone())
+                .await;
+            assert!(is_tool_error(&late));
+            assert_eq!(reason_code(&late), "permission_denied");
+        };
+        match timing {
+            ResumeAt::FinalOutput => {
+                // Hold back Exit until the caller has received the result.
+                // Cancel after output wakes the read but before its next poll.
+                host.write_all(&tail).await.unwrap();
+                while service.sessions.list_all_terminal_sessions_for_ui()[0].output_seq != Some(2) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            ResumeAt::DriverCleanup => {
+                tail.extend(encode_frame(&exit).unwrap());
+                host.write_all(&tail).await.unwrap();
+                wait_for_cleanup().await;
+            }
         }
-        // No new read can see a completed shell, even with the same identity.
-        let late = service
-            .dispatcher
-            .call_tool(Some("test"), "terminal_read", args)
-            .await;
-        assert!(is_tool_error(&late));
-        assert_eq!(reason_code(&late), "permission_denied");
         match action {
             BeforeReadResumes::Nothing => {}
             BeforeReadResumes::Revoke => {
@@ -4257,15 +4276,45 @@ mod close_confirmation {
             }
         }
         let result = pending.await;
+        if matches!(timing, ResumeAt::FinalOutput) {
+            assert_eq!(
+                service.activity.cancel_request(None, &json!(42), CancelReason::ClientCancelled),
+                0,
+                "completed read must be retired"
+            );
+            write_message(&mut host, &exit).await.unwrap();
+            wait_for_cleanup().await;
+        }
         service.shutdown();
         result
     }
 
     #[tokio::test]
+    async fn pending_read_woken_by_final_output_respects_cancellation_before_exit() {
+        let read = |action| timeout(WAIT, pending_final_read(ResumeAt::FinalOutput, action));
+        let result = read(BeforeReadResumes::Nothing).await.unwrap();
+        assert!(!is_tool_error(&result), "{result}");
+        let snapshot = &result["structuredContent"];
+        assert_eq!(snapshot["recentOutput"], "\u{4e2d} final-marker\r\n");
+        assert_eq!(snapshot["outputSeq"], 2);
+        assert_eq!(snapshot["status"], "online");
+        assert!(snapshot["exitCode"].is_null());
+
+        let cancelled = read(BeforeReadResumes::Cancel).await.unwrap();
+        assert!(is_tool_error(&cancelled), "{cancelled}");
+        assert_eq!(reason_code(&cancelled), "client_cancelled");
+        assert!(!cancelled.to_string().contains("final-marker"));
+        assert!(cancelled["structuredContent"].get("recentOutput").is_none());
+    }
+
+    #[tokio::test]
     async fn pending_read_receives_final_utf8_and_exit_code_after_driver_cleanup() {
-        let result = timeout(WAIT, read_after_exit(BeforeReadResumes::Nothing))
-            .await
-            .unwrap();
+        let result = timeout(
+            WAIT,
+            pending_final_read(ResumeAt::DriverCleanup, BeforeReadResumes::Nothing),
+        )
+        .await
+        .unwrap();
         assert!(!is_tool_error(&result), "{result}");
         let snapshot = &result["structuredContent"];
         assert_eq!(snapshot["recentOutput"], "\u{4e2d} final-marker\r\n");
@@ -4283,7 +4332,9 @@ mod close_confirmation {
             (BeforeReadResumes::Cancel, "client_cancelled"),
             (BeforeReadResumes::Unpair, "host_unpaired"),
         ] {
-            let result = timeout(WAIT, read_after_exit(action)).await.unwrap();
+            let result = timeout(WAIT, pending_final_read(ResumeAt::DriverCleanup, action))
+                .await
+                .unwrap();
             assert!(is_tool_error(&result), "{action:?}: {result}");
             assert_eq!(reason_code(&result), reason, "{action:?}: {result}");
             assert!(!result.to_string().contains("final-marker"));
