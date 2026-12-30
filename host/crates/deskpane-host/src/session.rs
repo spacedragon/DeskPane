@@ -3279,6 +3279,35 @@ async fn handle_control_session<S>(
                                 share.update_clipboard(false, &mut clipboard_rx, None);
                             }
                         }
+                        let takeover = matches!(msg.body, MessageBody::RemoteAppTakeover);
+                        let resume = matches!(&msg.body, MessageBody::ControlState(state) if state.active)
+                            && !runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id);
+                        if host_control_enabled && (takeover || resume) {
+                            if runtime.remote_apps.desktop_takeover(&desktop_id, &hello.client_id).is_none() {
+                                continue;
+                            }
+                            // Takeover may already have been superseded. Consume the holder
+                            // and generation together, leaving later changes pending.
+                            let (holder, generation) = desktop_control_rx.borrow_and_update().clone();
+                            desktop_control_gen = generation;
+                            desktop_has_control = holder.as_deref() == Some(hello.client_id.as_str());
+                            client_control_active = desktop_has_control;
+                            publish_control(desktop_has_control);
+                            outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
+                                text_control_epoch: announced_epoch(desktop_has_control, text_epoch),
+                                active: desktop_has_control,
+                                reason: if desktop_has_control { "ready" } else { "taken_over" }.into(),
+                            })));
+                            if !desktop_has_control {
+                                slot_guard.release_input();
+                                update.controlling = false;
+                                text_control = false;
+                                continue;
+                            }
+                        }
+                        if takeover {
+                            continue;
+                        }
                         match msg.body {
                             MessageBody::RtcOffer { sdp } if webrtc_lan && !offered
                                 && slot_guard.active_video.is_none() && slot_guard.active_audio.is_none()
@@ -3392,56 +3421,7 @@ async fn handle_control_session<S>(
                                     outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(busy)));
                                 }
                             }
-                            MessageBody::RemoteAppTakeover => {
-                                if host_control_enabled {
-                                    if let Some(new_gen) = runtime
-                                        .remote_apps
-                                        .desktop_takeover(&desktop_id, &hello.client_id)
-                                    {
-                                        desktop_control_gen = new_gen;
-                                        desktop_has_control = true;
-                                        client_control_active = true;
-                                        let _ = desktop_control_rx.borrow_and_update();
-                                        publish_control(true);
-                                        outbound.push(WireMessage::v1(MessageBody::ControlState(
-                                            ControlState {
-                                                text_control_epoch: announced_epoch(
-                                                    host_control_enabled,
-                                                    text_epoch,
-                                                ),
-                                                active: true,
-                                                reason: "ready".into(),
-                                            },
-                                        )));
-                                    }
-                                }
-                            }
                             MessageBody::ControlState(state) => {
-                                if state.active
-                                    && host_control_enabled
-                                    && !runtime
-                                        .remote_apps
-                                        .desktop_accepts_input(&desktop_id, &hello.client_id)
-                                {
-                                    if let Some(new_gen) = runtime
-                                        .remote_apps
-                                        .desktop_takeover(&desktop_id, &hello.client_id)
-                                    {
-                                        desktop_control_gen = new_gen;
-                                        desktop_has_control = true;
-                                        let _ = desktop_control_rx.borrow_and_update();
-                                        outbound.push(WireMessage::v1(MessageBody::ControlState(
-                                            ControlState {
-                                                text_control_epoch: announced_epoch(
-                                                    host_control_enabled,
-                                                    text_epoch,
-                                                ),
-                                                active: true,
-                                                reason: "ready".into(),
-                                            },
-                                        )));
-                                    }
-                                }
                                 if !state.active && rtc.take().is_some() {
                                     slot_guard.stop_direct();
                                     outbound.push(WireMessage::v1(MessageBody::RtcStop { reason: "paused".into() }));

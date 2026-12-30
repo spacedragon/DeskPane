@@ -40,7 +40,7 @@ use deskpane_iroh::{
     InFlightVideoTracker, PacedUniSendConfig, TrackedUniSendOutcome, UniMediaSendStats,
 };
 use deskpane_media_win::{
-    pipeline::CaptureGeneration, ColorMatrix, StreamPipelineConfig, StreamPipelineEvent,
+    pipeline::{CaptureGeneration, WindowCapture}, ColorMatrix, StreamPipelineConfig, StreamPipelineEvent,
 };
 use deskpane_protocol::{
     CaptureTarget, MediaDatagramHeader, StartStream, VideoChroma, VideoStreamState,
@@ -373,6 +373,9 @@ struct Gate {
     chroma_reason: Option<String>,
     status_notify: Option<(u32, StatusSender)>,
     window_generation: u64,
+    window_capture: Option<WindowCapture>,
+    window_started: bool,
+    window_ready: bool,
     window_status_tx: Option<(u32, WindowStatusSender)>,
     last_diagnostics: Option<deskpane_protocol::VideoEncoderDiagnostics>,
     last_request: Option<Instant>,
@@ -439,6 +442,9 @@ impl Gate {
             chroma_reason: None,
             status_notify: None,
             window_generation: 1,
+            window_capture: None,
+            window_started: false,
+            window_ready: false,
             window_status_tx: None,
             last_diagnostics: None,
             last_request: None,
@@ -1107,6 +1113,24 @@ impl Gate {
         }
     }
 
+    fn complete_window_send(&mut self, stream_id: u16, epoch: u32, generation: u64, idr: bool, sent: bool) {
+        if self.epoch != epoch || self.window_generation != generation {
+            return;
+        }
+        let Some((token, tx)) = self.window_status_tx.clone() else { return };
+        // Publish under the same lock that invalidates delivery. A late completion
+        // cannot reorder Running behind the next failure or reopen an old run.
+        if !sent {
+            self.invalidate();
+            let _ = tx.send((token, self.window_generation,
+                status(stream_id, VideoStreamState::Starting, Some("deskpane:app_capture_failed".into()))));
+        } else if idr && !self.window_ready {
+            if let Some(format) = self.format.clone() {
+                self.window_ready = tx.send((token, generation, format)).is_ok();
+            }
+        }
+    }
+
     fn invalidate(&mut self) {
         self.pause_preview();
         self.resume();
@@ -1117,6 +1141,14 @@ impl Gate {
         self.mark = None;
         self.epoch = new_epoch();
         self.window_generation = self.window_generation.wrapping_add(1).max(1);
+        if let Some(capture) = &self.window_capture {
+            capture.reset(capture.snapshot().is_some());
+            self.window_started = false;
+            self.window_ready = false;
+            if let Some(rect) = &self.composite_rect {
+                *rect.lock().unwrap() = None;
+            }
+        }
         self.cancel_write();
         let _ = self.tracker.cancel_except_epoch(self.epoch);
         self.awaiting_key = true;
@@ -1522,6 +1554,11 @@ impl VideoSink {
         self.release = Some(Arc::new(f));
     }
 
+    /// Snapshot before acquiring a surface. Never sample this at encoder output.
+    pub fn window_capture_generation(&self) -> Option<CaptureGeneration> {
+        self.gate.lock().unwrap().window_capture.as_ref()?.snapshot()
+    }
+
     pub fn push(&self, event: StreamPipelineEvent) -> bool {
         let generation = match &event {
             StreamPipelineEvent::CapturedFrame(_, generation) => Some(generation.clone()),
@@ -1550,6 +1587,15 @@ impl VideoSink {
                 height,
                 fps,
             } => {
+                if let Some((token, tx)) = &win_notify {
+                    if g.window_started {
+                        g.invalidate();
+                        let _ = tx.send((*token, g.window_generation,
+                            status(stream_id, VideoStreamState::Starting, None)));
+                    } else {
+                        g.window_started = true;
+                    }
+                }
                 let format = deskpane_media_win::EncoderConfig::for_display(
                     codec,
                     width,
@@ -1730,7 +1776,13 @@ impl VideoSink {
                 return true;
             }
             StreamPipelineEvent::Frame(frame) | StreamPipelineEvent::CapturedFrame(frame, _) => {
-                if generation.as_ref().is_some_and(|g| !g.current()) {
+                if generation.as_ref().is_some_and(|g| !g.current())
+                    || g.window_capture.as_ref().is_some_and(|capture| {
+                        !generation.as_ref().zip(capture.snapshot()).is_some_and(
+                            |(sample, live)| sample.same_run(&live),
+                        ) || g.format.is_none()
+                    })
+                {
                     g.stats.skipped += 1;
                     return true;
                 }
@@ -1902,7 +1954,9 @@ impl VideoSink {
                 return true;
             }
             StreamPipelineEvent::WindowUnavailable { stream_id, reason } => {
-                g.invalidate();
+                if g.format.is_some() || g.window_started {
+                    g.invalidate();
+                }
                 g.format = None;
                 let mut update = status(
                     stream_id,
@@ -1983,18 +2037,29 @@ impl ActiveVideoStream {
         lock_gate(&self.gate, "window_generation").window_generation
     }
 
-    /// Invalidates the current single-window video epoch and advances its
-    /// monotonic `window_generation` (retiring pre-recovery queued frames and
-    /// requesting a fresh keyframe), without discarding `g.format` so an
-    /// uninterrupted encoder can recover by emitting a fresh IDR directly.
-    pub fn invalidate_window_epoch(&self) -> u64 {
-        let gen = {
-            let mut g = lock_gate(&self.gate, "invalidate_window_epoch");
+    pub fn window_ready(&self, generation: u64) -> bool {
+        let g = lock_gate(&self.gate, "window_ready");
+        g.window_ready && g.window_generation == generation
+    }
+
+    /// Retire exactly once on loss. Do not request a key from the old static
+    /// surface. A new capture run is allowed only on the return to Active.
+    pub fn set_window_available(&self, active: bool) -> u64 {
+        let mut g = lock_gate(&self.gate, "window_available");
+        let capture = g.window_capture.clone().expect("window stream");
+        let changed = capture.snapshot().is_some() != active;
+        if changed && !active {
+            capture.reset(false);
             g.invalidate();
-            g.window_generation
-        };
-        self.producer.request_idr();
-        gen
+        } else if changed {
+            capture.reset(true);
+        }
+        let generation = g.window_generation;
+        drop(g);
+        if changed && active {
+            self.producer.request_idr();
+        }
+        generation
     }
 
     pub fn start_window(
@@ -2024,7 +2089,9 @@ impl ActiveVideoStream {
         let color_matrix = ColorMatrix::for_client_capabilities(gpui_bt601_surface);
         let stream_id = req.stream_id;
         let initial_policy = req.policy.unwrap_or_default();
+        let capture = WindowCapture::default();
         let pipeline_cfg = StreamPipelineConfig {
+            window_capture: Some(capture.clone()),
             recovery: None,
             stream_id,
             target: CaptureTarget::Window {
@@ -2050,6 +2117,7 @@ impl ActiveVideoStream {
             // streams so policy/chroma updates (`SetVideoPolicy` / `Chroma`)
             // can NEVER emit a premature `Running` notification before a
             // keyframe for the current epoch has actually been transmitted.
+            g.window_capture = Some(capture);
             g.window_status_tx = Some((token, status_tx.clone()));
             g.composite_rect = composite_rect;
             if let Some(rtt) = selected_path_rtt(&conn).filter(|_| direct.is_none()) {
@@ -2070,16 +2138,14 @@ impl ActiveVideoStream {
         let producer = provider.start_stream(pipeline_cfg, sink)?;
         let shared = gate.clone();
         let tracker_task = tracker.clone();
-        let status_notify = status_tx.clone();
         let sender_task = tokio::spawn(async move {
-            let mut stats = UniMediaSendStats::default();
-            let mut last_notified: Option<(u32, u64, VideoStreamStatus)> = None;
             while let Some(Queued {
                 _release,
                 frame,
                 seq,
                 epoch,
                 window_generation,
+                generation,
                 ..
             }) = rx.recv().await
             {
@@ -2105,42 +2171,23 @@ impl ActiveVideoStream {
                 } else {
                     deskpane_iroh::VIDEO_STREAM_PRIORITY
                 };
-                if let Ok(mut uni) = conn.open_uni().await {
+                let Some(capture) = generation else { continue };
+                let sent = async {
+                    let Ok(packet) = header.encode_packet(&frame.annex_b) else { return false };
+                    let Some(Ok(mut uni)) = send_while_current(Some(&capture), conn.open_uni()).await
+                    else { return false };
                     let _ = uni.set_priority(priority);
-                    if let Ok(packet) = header.encode_packet(&frame.annex_b) {
-                        if tokio::io::AsyncWriteExt::write_all(&mut uni, &packet)
-                            .await
-                            .is_ok()
-                        {
-                            let _ = uni.finish();
-                            stats.frames_sent = stats.frames_sent.saturating_add(1);
-                            stats.bytes_sent = stats.bytes_sent.saturating_add(packet.len() as u64);
-                            // Only emit Running once a keyframe (`is_idr`) for the
-                            // active `(epoch, window_generation)` has been sent.
-                            if frame.is_idr {
-                                let maybe_info = {
-                                    let g = lock_gate(&shared, "window_status");
-                                    (g.epoch == epoch
-                                        && g.window_generation == window_generation)
-                                        .then(|| g.format.clone())
-                                        .flatten()
-                                };
-                                if let Some(info) = maybe_info {
-                                    let key = (epoch, window_generation, info.clone());
-                                    if last_notified.as_ref() != Some(&key) {
-                                        let _ = status_notify.send((token, window_generation, info));
-                                        last_notified = Some(key);
-                                    }
-                                }
-                            }
-                        } else {
-                            let _ = uni.reset(0u32.into());
-                            lock_gate(&shared, "window_send_err").failure();
-                        }
+                    let written = send_while_current(Some(&capture),
+                        tokio::io::AsyncWriteExt::write_all(&mut uni, &packet)).await;
+                    if matches!(written, Some(Ok(()))) && capture.current() && uni.finish().is_ok() {
+                        return true;
                     }
-                } else {
-                    break;
-                }
+                    let _ = uni.reset(0u32.into());
+                    false
+                }.await;
+                lock_gate(&shared, "window_send").complete_window_send(
+                    stream_id, epoch, window_generation, frame.is_idr, sent,
+                );
             }
             drop(tracker_task);
         });
@@ -2192,6 +2239,7 @@ impl ActiveVideoStream {
         let control = recovery.then(|| Arc::new(RecoveryControl::default()));
         let initial_policy = req.policy.unwrap_or_default();
         let pipeline_cfg = StreamPipelineConfig {
+            window_capture: None,
             recovery: control.clone(),
             stream_id,
             target: CaptureTarget::Display {
@@ -4371,6 +4419,67 @@ mod tests {
         assert_eq!(send_while_current(queued.generation.as_ref(), async {
             panic!("a queued stale frame started a write");
         }).await, None::<()>);
+    }
+
+    #[test]
+    fn window_queue_overflow_and_failed_send_retire_every_old_key() {
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        let (frames, mut rx) = mpsc::channel(2);
+        let (status, _control) = mpsc::unbounded_channel();
+        let (tx, mut updates) = mpsc::unbounded_channel();
+        let sink = VideoSink { frames, status, gate: gate.clone(), token: 1, release: None };
+        {
+            let mut g = gate.lock().unwrap();
+            g.window_capture = Some(WindowCapture::default());
+            g.window_status_tx = Some((1, tx));
+        }
+        let start = || sink.push(StreamPipelineEvent::Started {
+            stream_id: 12, codec: deskpane_protocol::VideoCodec::Hevc,
+            tier: deskpane_media_win::EncoderTier::Nvenc, width: 640, height: 480, fps: 60,
+        });
+        let push = |generation, is_idr| sink.push(StreamPipelineEvent::CapturedFrame(
+            EncodedVideoFrame {
+                recovery: Default::default(), codec: deskpane_protocol::VideoCodec::Hevc,
+                is_idr, capture_ts_us: 1, width: 640, height: 480, annex_b: vec![1],
+            }, generation,
+        ));
+        let complete = |frame: &Queued, sent| {
+            gate.lock().unwrap().complete_window_send(
+                12, frame.epoch, frame.window_generation, frame.frame.is_idr, sent,
+            );
+        };
+        assert!(start());
+        let old = sink.window_capture_generation().unwrap();
+        assert!(push(old.clone(), true));
+        complete(&rx.try_recv().unwrap(), true);
+        assert_eq!(updates.try_recv().unwrap().2.state, VideoStreamState::Running);
+        assert!(push(old.clone(), true) && push(old.clone(), false) && push(old.clone(), false));
+        assert_eq!(updates.try_recv().unwrap().2.state, VideoStreamState::Starting);
+        assert!(!old.current());
+        assert!(!gate.lock().unwrap().window_ready);
+        complete(&rx.try_recv().unwrap(), true);
+        complete(&rx.try_recv().unwrap(), false);
+        assert!(push(old, true));
+        assert!(rx.try_recv().is_err() && updates.try_recv().is_err());
+
+        assert!(start());
+        let next = sink.window_capture_generation().unwrap();
+        assert!(push(next.clone(), true));
+        let failed = rx.try_recv().unwrap();
+        complete(&failed, false);
+        assert_eq!(updates.try_recv().unwrap().2.state, VideoStreamState::Starting);
+        assert!(!next.current());
+        complete(&failed, true);
+        assert!(!gate.lock().unwrap().window_ready && updates.try_recv().is_err());
+
+        assert!(start());
+        assert!(push(sink.window_capture_generation().unwrap(), true));
+        complete(&rx.try_recv().unwrap(), true);
+        assert_eq!(updates.try_recv().unwrap().2.state, VideoStreamState::Running);
+        assert!(gate.lock().unwrap().window_ready);
+        assert!(start());
+        assert!(!gate.lock().unwrap().window_ready);
+        assert_eq!(updates.try_recv().unwrap().2.state, VideoStreamState::Starting);
     }
 
     #[test]

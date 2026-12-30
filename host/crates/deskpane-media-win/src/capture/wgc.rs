@@ -144,6 +144,9 @@ pub fn select_wgc_owned_popups(
     let Some(main) = nodes.iter().find(|n| n.hwnd == main_hwnd) else {
         return Vec::new();
     };
+    if !super::ownership::is_independent_main_window(main, self_pid) || main.is_minimized {
+        return Vec::new();
+    }
     let mut out: Vec<OwnedPopupRect> =
         owned_popups_for_with_foreground(main, nodes, self_pid, foreground_hwnd)
             .into_iter()
@@ -679,9 +682,13 @@ mod win_impl {
                     "bound window is minimized".into(),
                 ));
             }
-            if !IsWindowVisible(hwnd).as_bool() {
+            let mut cloaked = 0u32;
+            if !IsWindowVisible(hwnd).as_bool() || DwmGetWindowAttribute(
+                hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            ).is_err() || cloaked != 0 {
                 return Err(CaptureError::WindowUnavailable(
-                    "bound window is hidden".into(),
+                    "bound window is hidden or cloaked".into(),
                 ));
             }
             let mut affinity: u32 = WDA_NONE;
@@ -728,9 +735,6 @@ mod win_impl {
         unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut EnumCtx);
             let is_visible = IsWindowVisible(hwnd).as_bool();
-            if !is_visible {
-                return BOOL(1);
-            }
             let is_minimized = IsIconic(hwnd).as_bool();
             let mut cloaked: u32 = 0;
             let is_cloaked = DwmGetWindowAttribute(
@@ -741,9 +745,6 @@ mod win_impl {
             )
             .is_ok()
                 && cloaked != 0;
-            if is_cloaked {
-                return BOOL(1);
-            }
 
             let mut pid: u32 = 0;
             let thread_id = GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -751,9 +752,11 @@ mod win_impl {
                 return BOOL(1);
             }
 
-            let Some(rect) = query_window_rect(hwnd) else {
-                return BOOL(1);
-            };
+            // Keep structural siblings even when hidden, cloaked or between
+            // layouts, just as the Host does. Empty bounds cannot be painted.
+            let rect = query_window_rect(hwnd).unwrap_or(RemoteWindowRect {
+                x: 0, y: 0, width: 0, height: 0,
+            });
 
             let mut class_buf = [0u16; 128];
             let class_len = GetClassNameW(hwnd, &mut class_buf);
@@ -1016,15 +1019,18 @@ mod tests {
         assert_eq!(popups_b.len(), 1);
         assert_eq!(popups_b[0].hwnd, menu.hwnd);
 
-        // Even with fg=None, #32768 right above B in [#32768, B, A] belongs strictly to B, not A.
-        assert!(select_wgc_owned_popups(win_a.hwnd, &mba, 9999, None).is_empty());
-        assert_eq!(
-            select_wgc_owned_popups(win_b.hwnd, &mba, 9999, None)
-                .iter()
-                .map(|p| p.hwnd)
-                .collect::<Vec<_>>(),
-            vec![menu.hwnd]
-        );
+        // A disappearing sibling must never reassign its menu to A.
+        for (visible, cloaked) in [(true, false), (false, false), (true, true)] {
+            let mut sibling = win_b.clone();
+            sibling.is_visible = visible;
+            sibling.is_cloaked = cloaked;
+            let nodes = [menu.clone(), sibling, win_a.clone()];
+            for fg in [None, Some(0), Some(0x9999)] {
+                assert!(select_wgc_owned_popups(win_a.hwnd, &nodes, 9999, fg).is_empty());
+                assert!(select_wgc_owned_popups(win_b.hwnd, &nodes, 9999, fg).is_empty());
+            }
+            assert!(select_wgc_owned_popups(win_a.hwnd, &nodes, 9999, Some(win_b.hwnd)).is_empty());
+        }
 
         // When foreground is an unrelated window (uncertain ownership), NEITHER A nor B claims #32768!
         assert!(select_wgc_owned_popups(win_a.hwnd, &mba, 9999, Some(0x9999)).is_empty());

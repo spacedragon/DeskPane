@@ -11,7 +11,7 @@ mod budget;
 mod cadence;
 mod pacing;
 mod generation;
-pub use generation::CaptureGeneration;
+pub use generation::{CaptureGeneration, WindowCapture};
 #[cfg(windows)]
 mod capture_worker;
 #[cfg(any(windows, target_os = "linux", test))]
@@ -83,6 +83,7 @@ impl RecoveryControl {
 
 #[derive(Debug, Clone)]
 pub struct StreamPipelineConfig {
+    pub window_capture: Option<WindowCapture>,
     pub recovery: Option<Arc<RecoveryControl>>,
     pub stream_id: u16,
     pub target: CaptureTarget,
@@ -1363,6 +1364,13 @@ fn run_windows_window_pipeline<F>(
         encode::{create_encoder_with_diagnostics, policy},
     };
 
+    let Some(capture) = config.window_capture.as_ref() else {
+        let _ = on_event(StreamPipelineEvent::Error {
+            stream_id: config.stream_id,
+            message: "missing window capture permit".into(),
+        });
+        return;
+    };
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let com_initialized = com_hr.is_ok();
     let stream_id = config.stream_id;
@@ -1371,6 +1379,12 @@ fn run_windows_window_pipeline<F>(
     let mut last_unavailable_reason: Option<String> = None;
 
     while !stop.load(Ordering::Acquire) {
+        // Bind before creating the frame pool. On retirement drop the pool,
+        // converter, cached surface and codec together, including delayed output.
+        let Some(generation) = capture.snapshot() else {
+            std::thread::sleep(Duration::from_millis(16));
+            continue;
+        };
         let mut backend = match WgcCaptureBackend::new(
             stream_id,
             hwnd,
@@ -1458,28 +1472,12 @@ fn run_windows_window_pipeline<F>(
         }) {
             break;
         }
-        if !on_event(StreamPipelineEvent::Started {
-            stream_id,
-            codec: encoder.codec(),
-            tier: encoder.tier(),
-            width: cur_w,
-            height: cur_h,
-            fps,
-        }) {
-            break;
-        }
-        let mut last_rect = backend.composite_rect();
-        if !on_event(StreamPipelineEvent::CompositeRect {
-            stream_id,
-            rect: last_rect,
-        }) {
-            break;
-        }
-
+        let mut started = false;
+        let mut last_rect = None;
         let mut next_due = Instant::now();
         let mut capture_clock = MonotonicCaptureClock::default();
         let mut closed = false;
-        while !stop.load(Ordering::Acquire) {
+        while generation.current() && !stop.load(Ordering::Acquire) {
             let now = Instant::now();
             if now < next_due {
                 std::thread::sleep((next_due - now).min(Duration::from_millis(4)));
@@ -1508,7 +1506,7 @@ fn run_windows_window_pipeline<F>(
                     match pending {
                         Ok(frames) => {
                             for encoded in frames {
-                                if !on_event(StreamPipelineEvent::Frame(encoded)) {
+                                if !on_event(StreamPipelineEvent::CapturedFrame(encoded, generation.clone())) {
                                     closed = true;
                                     break;
                                 }
@@ -1519,6 +1517,10 @@ fn run_windows_window_pipeline<F>(
                         }
                         Err(err) => {
                             tracing::warn!(stream_id, %err, "single-window idle drain failed");
+                            let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                                stream_id,
+                                reason: "deskpane:app_capture_failed".into(),
+                            });
                             break;
                         }
                     }
@@ -1545,9 +1547,12 @@ fn run_windows_window_pipeline<F>(
                 }
             };
 
+            if !generation.current() {
+                break;
+            }
             let rect = backend.composite_rect();
-            if rect != last_rect {
-                last_rect = rect;
+            if Some(rect) != last_rect {
+                last_rect = Some(rect);
                 if !on_event(StreamPipelineEvent::CompositeRect { stream_id, rect }) {
                     closed = true;
                     break;
@@ -1566,17 +1571,7 @@ fn run_windows_window_pipeline<F>(
                             stream_id,
                             diagnostics: next_diag.to_wire(),
                         });
-                        if !on_event(StreamPipelineEvent::Started {
-                            stream_id,
-                            codec: encoder.codec(),
-                            tier: encoder.tier(),
-                            width: cur_w,
-                            height: cur_h,
-                            fps,
-                        }) {
-                            closed = true;
-                            break;
-                        }
+                        started = false;
                     }
                     Err(err) => {
                         tracing::warn!(stream_id, %err, "single-window resize encoder reopen failed");
@@ -1589,10 +1584,33 @@ fn run_windows_window_pipeline<F>(
                 }
             }
 
+            // Announce the actual canvas once the first frame is known.
+            // A resize can retire this run, even for identical coded dimensions.
+            if !started {
+                if !on_event(StreamPipelineEvent::Started {
+                    stream_id,
+                    codec: encoder.codec(),
+                    tier: encoder.tier(),
+                    width: cur_w,
+                    height: cur_h,
+                    fps,
+                }) {
+                    closed = true;
+                    break;
+                }
+                if !generation.current() {
+                    break;
+                }
+                started = true;
+            }
             let nv12 = match converter.convert(&frame.texture, None) {
                 Ok(tex) => tex,
                 Err(err) => {
                     tracing::warn!(stream_id, %err, "single-window NV12 convert failed");
+                    let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                        stream_id,
+                        reason: "deskpane:app_capture_failed".into(),
+                    });
                     break;
                 }
             };
@@ -1601,7 +1619,7 @@ fn run_windows_window_pipeline<F>(
             match encoder.encode_nv12(&nv12, frame_ts_us, need_idr) {
                 Ok(frames) => {
                     for encoded in frames {
-                        if !on_event(StreamPipelineEvent::Frame(encoded)) {
+                        if !on_event(StreamPipelineEvent::CapturedFrame(encoded, generation.clone())) {
                             closed = true;
                             break;
                         }
@@ -1612,6 +1630,10 @@ fn run_windows_window_pipeline<F>(
                 }
                 Err(err) => {
                     tracing::warn!(stream_id, %err, "single-window encode failed");
+                    let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                        stream_id,
+                        reason: "deskpane:app_capture_failed".into(),
+                    });
                     break;
                 }
             }
