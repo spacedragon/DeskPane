@@ -261,6 +261,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             supports_resume: true,
             platform_separator: std::path::MAIN_SEPARATOR.to_string(),
         }),
+        app_catalog: None,
+        remote_app: None,
     }));
 
     if write_message(stream, &welcome).await.is_err() {

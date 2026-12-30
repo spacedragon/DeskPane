@@ -23,6 +23,7 @@ pub mod linux;
 pub mod local;
 mod logging;
 pub mod pairing;
+pub mod remote_app;
 pub mod preview {
     use deskpane_protocol::FrostedPreview;
 

@@ -20,6 +20,10 @@ struct State {
 pub struct CaptureGeneration(Arc<State>);
 
 impl CaptureGeneration {
+    pub fn same_run(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn current(&self) -> bool {
         !self.0.retired.load(Ordering::Acquire)
     }
@@ -46,5 +50,32 @@ impl CaptureGeneration {
             }
         })
         .await
+    }
+}
+
+/// The Host owns the lifetime of each WGC pool and encoder. A paused
+/// window has no capture permit. Old samples can never acquire a new one.
+#[derive(Clone, Debug)]
+pub struct WindowCapture(Arc<Mutex<Option<CaptureGeneration>>>);
+
+impl Default for WindowCapture {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Some(CaptureGeneration::default()))))
+    }
+}
+
+impl WindowCapture {
+    pub fn snapshot(&self) -> Option<CaptureGeneration> {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub fn reset(&self, active: bool) {
+        let mut permit = self.0.lock().unwrap();
+        if let Some(old) = permit.take() {
+            old.retire();
+        }
+        if active {
+            *permit = Some(CaptureGeneration::default());
+        }
     }
 }

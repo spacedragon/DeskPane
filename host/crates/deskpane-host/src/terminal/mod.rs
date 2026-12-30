@@ -164,6 +164,8 @@ where
         displays: Vec::new(),
         terminal: Some(attachment.welcome.clone()),
         file_transfer: None,
+        app_catalog: None,
+        remote_app: None,
         route_ticket: None,
     }));
     tracing::info!(

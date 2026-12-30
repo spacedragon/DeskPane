@@ -553,3 +553,25 @@ and names the Host by it, never by the `host_id` that it is told. Previously
 saved identities retain their IDs and tokens. A Host that is full lets a
 device replace its own pairing only if an exchange, or
 QUIC, has proven the key behind its ID.
+
+### 11. Remote Single-Application Sessions
+
+Both `remote_apps` and `remote_app_audio` are optional capabilities in `Capabilities` (absent means `false`). Existing peers omit these fields and remain fully compatible. Only paired app clients (`Access::App`) are authorized; temporary guests and paired browsers are refused.
+
+- **Catalog session** (`hello.session = { "kind": "app_catalog" }`):
+  - Uses its own authenticated connection without occupying the desktop control slot.
+  - `welcome.app_catalog`: `{ "session_id", "apps": [RemoteAppEntry], "windows": [RemoteWindowInfo] }`.
+  - Clients refresh the catalog and running window list with `list_remote_apps`, answered by `remote_apps_list`.
+  - `RemoteAppEntry.app_id` and `RemoteWindowInfo.window_id` are opaque Host-issued identifiers. Clients never supply raw file paths, executable names, or command-line arguments.
+- **Single-application session** (`hello.session = { "kind": "remote_app", "target": { "mode": "launch", "app_id" } | { "mode": "attach", "window_id" }, "stream_id": optional u16 }`):
+  - Every attached or launched independent main window uses its own connection and session (ADR-0002), with a unique `stream_id` in `1..=65534`.
+  - Owned menus and child dialogs belong to their main window's session and never create an additional session or connection.
+  - `welcome.remote_app`: `{ "session_id", "stream_id", "window", "audio_isolation", "disabled_features", "read_only" }`.
+  - Video uses `start_stream` with `CaptureTarget::Window { hwnd, pid, include_popups }` and the bound `stream_id`. The Host validates `hwnd`, `pid`, and `stream_id` against the bound window and never falls back to full-desktop capture.
+  - A running window stream can carry `video_stream_status.window_epoch` after the Host has locally sent the new keyframe. This optional field confirms local send only. The Client must independently decode a frame from that epoch before displaying it or sending input with the matching `video_epoch`. Older readers ignore the field. Desktop streams omit it.
+  - A move with unchanged extent updates the coordinate mapping. A resize retires the prior capture until a new keyframe is sent. The Host discards a click if activation or cursor placement changes its mapping.
+  - Input uses `input_event` with `InputTarget::Window { stream_id }`. Coordinates map strictly within the bound window (and active owned popups/dialogs), verified against focus and occlusion before injection.
+  - Audio uses `start_audio_stream` with `AudioCaptureMode::ProcessLoopback { pid }` and the bound `stream_id` only when the Host confirms `audio_isolation = { "status": "available", "pid" }`. If several independent main windows share the same process or process loopback is unavailable, the Host stays silent (`audio_isolation = { "status": "unavailable", "reason" }`) and never falls back to `SystemAll`.
+  - Unisolatable capabilities (text/file/image clipboard, gamepad, virtual display) are disabled and reported in `disabled_features`.
+  - Lifecycle messages: `remote_app_state` (Host push), `remote_app_focus`, `remote_app_resize`, `remote_app_move`, `remote_app_takeover`, `remote_app_quit` (requires `confirm: true`; sends graceful close to preserve save prompts), and `remote_app_quit_result`.
+  - Disconnecting stops media streams and releases held input while keeping the remote application running.

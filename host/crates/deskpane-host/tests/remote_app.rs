@@ -1,0 +1,4897 @@
+//! End-to-end tests for remote single-application sessions (P3):
+//! catalog listing & frame-size boundary, safe launch by opaque app_id,
+//! simultaneous launch + attach, multi-window same-process isolation,
+//! owned dialog attach guard, halo composite geometry, occlusion/focus/pointer
+//! accuracy, unheld release & pointerless wheel guards, refused/protected video
+//! input gating, live QUIC audio with PCM->Opus fallback & immediate stop on
+//! shared process, shared desktop/app exclusive control, fragmented frame reads,
+//! disconnect vs confirmed quit, manual takeover, and revocation.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use deskpane_host::audio_stream::{AudioStreamProducerHandle, AudioStreamProvider};
+use deskpane_host::config::{HostState, HostStore, PairedClient};
+use deskpane_host::desktop::mock::{MockDesktopBackend, RecordedInput};
+use deskpane_host::desktop::DesktopBackend;
+use deskpane_host::remote_app::{
+    handle_remote_app_session, MockRemoteAppBackend, RemoteAppBackend, WindowNode,
+};
+use deskpane_host::session::{handle_connection, HostRuntime};
+use deskpane_host::video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider};
+use deskpane_iroh::{
+    iroh::endpoint::presets, media_transport_config, read_media_datagram, Endpoint, RelayMode,
+    ALPN_V2,
+};
+use deskpane_media_win::{
+    AudioCaptureConfig, AudioPipelineEvent, EncodedAudioFrame, EncodedVideoFrame, EncoderTier,
+    StreamPipelineConfig, StreamPipelineEvent,
+};
+use deskpane_protocol::{
+    encode_frame, read_message, write_message, AudioCaptureMode, AudioCodec, AudioStreamState,
+    Capabilities, CaptureTarget, ControlState, DisplayInfo, ErrorCode, Hello, InputEvent,
+    InputEventMessage, InputTarget, KeyCode, MediaDatagramHeader, MessageBody, MouseButton, Ping,
+    RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppFocus, RemoteAppLifecycleState,
+    RemoteAppMove, RemoteAppQuit, RemoteAppResize, RemoteAppTarget, RemoteWindowRect,
+    SessionRequest, StartAudioStream, StartStream, VideoCodec, VideoStreamState, VirtualPoint,
+    WireMessage, MAX_FRAME_BYTES, MEDIA_HEADER_LEN,
+};
+use tokio::io::{AsyncWriteExt, DuplexStream};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+fn make_runtime() -> (Arc<HostRuntime>, Arc<MockRemoteAppBackend>, Arc<MockDesktopBackend>) {
+    make_runtime_with_media(None, None)
+}
+
+fn make_runtime_with_media(
+    video: Option<Arc<dyn VideoStreamProvider>>,
+    audio: Option<Arc<dyn AudioStreamProvider>>,
+) -> (Arc<HostRuntime>, Arc<MockRemoteAppBackend>, Arc<MockDesktopBackend>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path().to_path_buf()).unwrap();
+    let mut state = HostState::default();
+    state.paired_clients.push(PairedClient {
+        kind: deskpane_protocol::code::Kind::App,
+        client_id: "mac-a".into(),
+        client_name: "Mac A".into(),
+        auth_token: "tok-a".into(),
+        clipboard_enabled: true,
+        terminal_enabled: true,
+        file_transfer_enabled: true,
+        gamepad_enabled: true,
+        gamepad_revision: 0,
+        paired_at_unix: 1,
+    });
+    state.paired_clients.push(PairedClient {
+        kind: deskpane_protocol::code::Kind::App,
+        client_id: "mac-b".into(),
+        client_name: "Mac B".into(),
+        auth_token: "tok-b".into(),
+        clipboard_enabled: true,
+        terminal_enabled: true,
+        file_transfer_enabled: true,
+        gamepad_enabled: true,
+        gamepad_revision: 0,
+        paired_at_unix: 1,
+    });
+    state.paired_clients.push(PairedClient {
+        kind: deskpane_protocol::code::Kind::Browser,
+        client_id: "browser-1".into(),
+        client_name: "Browser".into(),
+        auth_token: "tok-browser".into(),
+        clipboard_enabled: false,
+        terminal_enabled: false,
+        file_transfer_enabled: false,
+        gamepad_enabled: false,
+        gamepad_revision: 0,
+        paired_at_unix: 1,
+    });
+    store.save_state(&state).unwrap();
+
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let mock_apps = Arc::new(MockRemoteAppBackend::with_sample_apps());
+    let mut rt = HostRuntime::new(store, state, desktop.clone(), None);
+    rt.remote_app_backend = mock_apps.clone();
+    rt.video_stream_provider = video;
+    rt.audio_stream_provider = audio;
+    std::mem::forget(dir);
+    (Arc::new(rt), mock_apps, desktop)
+}
+
+fn spawn_session(runtime: Arc<HostRuntime>) -> DuplexStream {
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(async move {
+        handle_connection(server, runtime).await;
+    });
+    client
+}
+
+fn app_hello_struct(client_id: &str, token: &str, session: SessionRequest) -> Hello {
+    Hello {
+        client_id: client_id.into(),
+        client_name: client_id.into(),
+        auth_token: token.into(),
+        capabilities: Capabilities {
+            keyboard: true,
+            mouse_absolute: true,
+            video_stream: true,
+            audio_stream: true,
+            pcm_s16le: true,
+            remote_apps: true,
+            remote_app_audio: true,
+            diagnostic_ids: true,
+            control_state: true,
+            ..Default::default()
+        },
+        session: Some(session),
+    }
+}
+
+fn app_hello(client_id: &str, token: &str, session: SessionRequest) -> WireMessage {
+    WireMessage::v1(MessageBody::Hello(app_hello_struct(client_id, token, session)))
+}
+
+fn desktop_hello(client_id: &str, token: &str) -> WireMessage {
+    WireMessage::v1(MessageBody::Hello(Hello {
+        client_id: client_id.into(),
+        client_name: client_id.into(),
+        auth_token: token.into(),
+        capabilities: Capabilities {
+            keyboard: true,
+            mouse_absolute: true,
+            diagnostic_ids: true,
+            control_state: true,
+            ..Default::default()
+        },
+        session: None,
+    }))
+}
+
+async fn recv(stream: &mut DuplexStream) -> MessageBody {
+    timeout(Duration::from_secs(3), read_message(stream))
+        .await
+        .expect("timed out reading message")
+        .expect("frame error")
+        .expect("unexpected EOF")
+        .body
+}
+
+async fn loopback_iroh_pair() -> (
+    Endpoint,
+    Endpoint,
+    deskpane_iroh::Connection,
+    deskpane_iroh::Connection,
+) {
+    let make_ep = || {
+        Endpoint::builder(presets::Minimal)
+            .transport_config(media_transport_config())
+            .alpns(vec![ALPN_V2.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+    };
+    let a = make_ep().bind().await.unwrap();
+    let b = make_ep().bind().await.unwrap();
+    let (host_conn, client_conn) = tokio::join!(a.connect(b.addr(), ALPN_V2), async {
+        b.accept().await.unwrap().await.unwrap()
+    });
+    (a, b, host_conn.unwrap(), client_conn)
+}
+
+#[tokio::test]
+async fn catalog_lists_authorized_apps_and_rejects_browser_clients() {
+    let (rt, _, _) = make_runtime();
+
+    // Paired browser must NOT access AppCatalog.
+    let mut browser = spawn_session(rt.clone());
+    write_message(
+        &mut browser,
+        &app_hello("browser-1", "tok-browser", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+    let reply = recv(&mut browser).await;
+    assert!(matches!(
+        reply,
+        MessageBody::Error(e) if e.code == ErrorCode::Unauthorized
+    ));
+
+    // Paired app receives initial catalog + windows and can refresh via ListRemoteApps.
+    let mut client = spawn_session(rt.clone());
+    write_message(
+        &mut client,
+        &app_hello("mac-a", "tok-a", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(welcome) = recv(&mut client).await else {
+        panic!("expected Welcome");
+    };
+    let catalog = welcome.app_catalog.expect("app_catalog present");
+    assert!(catalog.apps.iter().any(|a| a.app_id == "app:notepad"));
+    assert!(catalog.apps.iter().any(|a| a.app_id == "app:calculator"));
+    assert_eq!(catalog.windows.len(), 1);
+    assert_eq!(catalog.windows[0].window_id, "win:00001000:4100:1");
+
+    write_message(&mut client, &WireMessage::v1(MessageBody::ListRemoteApps))
+        .await
+        .unwrap();
+    let MessageBody::RemoteAppsList(list) = recv(&mut client).await else {
+        panic!("expected RemoteAppsList");
+    };
+    assert_eq!(list.apps.len(), catalog.apps.len());
+    assert_eq!(list.windows.len(), 1);
+}
+
+#[tokio::test]
+async fn catalog_512_long_entries_fit_within_max_frame_bytes_without_eof() {
+    let (rt, mock_apps, _) = make_runtime();
+    {
+        let mut st = mock_apps.state.lock().unwrap();
+        st.catalog.clear();
+        let long_name = "A".repeat(180);
+        for i in 0..512u32 {
+            st.catalog.push(RemoteAppEntry {
+                app_id: format!("app:{i:032x}"),
+                name: long_name.clone(),
+                publisher: Some("Publisher Inc".into()),
+                category: Some("Productivity".into()),
+                launchable: true,
+            });
+        }
+    }
+
+    let mut client = spawn_session(rt.clone());
+    write_message(
+        &mut client,
+        &app_hello("mac-a", "tok-a", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+
+    let MessageBody::Welcome(welcome) = recv(&mut client).await else {
+        panic!("expected Welcome instead of EOF on 512-entry catalog");
+    };
+    let cat = welcome.app_catalog.as_ref().expect("app_catalog present");
+    assert!(!cat.apps.is_empty());
+    assert!(cat.apps.len() < 512, "oversize catalog must be trimmed to frame budget");
+    assert_eq!(cat.windows.len(), 1, "running windows must be preserved");
+    let frame = encode_frame(&WireMessage::v1(MessageBody::Welcome(welcome))).unwrap();
+    assert!(frame.len() - 4 <= MAX_FRAME_BYTES);
+
+    // Refresh via ListRemoteApps must also fit within MAX_FRAME_BYTES cleanly.
+    write_message(&mut client, &WireMessage::v1(MessageBody::ListRemoteApps))
+        .await
+        .unwrap();
+    let MessageBody::RemoteAppsList(list) = recv(&mut client).await else {
+        panic!("expected RemoteAppsList");
+    };
+    assert!(!list.apps.is_empty());
+    assert_eq!(list.windows.len(), 1);
+    let list_frame = encode_frame(&WireMessage::v1(MessageBody::RemoteAppsList(list))).unwrap();
+    assert!(list_frame.len() - 4 <= MAX_FRAME_BYTES);
+
+    // Session stays healthy for subsequent Ping/Pong.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(Ping {
+            seq: 1,
+            sent_at_ms: 10,
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(recv(&mut client).await, MessageBody::Pong(p) if p.seq == 1));
+}
+
+#[tokio::test]
+async fn simultaneous_launch_and_attach_disconnect_keeps_app_and_quit_requires_confirm() {
+    let (rt, mock_apps, _) = make_runtime();
+
+    // Session 1: Launch a new authorized Calculator instance by opaque app_id.
+    let mut launched = spawn_session(rt.clone());
+    write_message(
+        &mut launched,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Launch {
+                    app_id: "app:calculator".into(),
+                },
+                stream_id: Some(11),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w1) = recv(&mut launched).await else {
+        panic!("expected Welcome for launched app");
+    };
+    let app1 = w1.remote_app.expect("remote_app welcome");
+    assert_eq!(app1.stream_id, 11);
+    assert_eq!(app1.window.app_name, "Calculator");
+    assert!(!app1.read_only);
+    assert!(!w1.capabilities.clipboard_text);
+    assert!(!w1.capabilities.gamepad);
+    assert!(!w1.capabilities.virtual_display);
+    assert!(app1
+        .disabled_features
+        .iter()
+        .any(|f| f == "deskpane:app_disabled_clipboard"));
+
+    // Session 2: Simultaneously attach the already-running Notepad window on its own connection.
+    let mut attached = spawn_session(rt.clone());
+    write_message(
+        &mut attached,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(12),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w2) = recv(&mut attached).await else {
+        panic!("expected Welcome for attached app");
+    };
+    let app2 = w2.remote_app.expect("remote_app welcome 2");
+    assert_eq!(app2.stream_id, 12);
+    assert_eq!(app2.window.title, "Existing Document - Notepad");
+    assert!(!app2.read_only);
+    assert_eq!(rt.remote_apps.active_app_count(), 2);
+
+    // Resize & move the attached window cleanly.
+    write_message(
+        &mut attached,
+        &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+            stream_id: 12,
+            width: 1280,
+            height: 760,
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::RemoteAppState(state_resize) = recv(&mut attached).await else {
+        panic!("expected RemoteAppState after resize");
+    };
+    assert_eq!(state_resize.window.as_ref().unwrap().width, 1280);
+    assert_eq!(state_resize.window.as_ref().unwrap().height, 760);
+
+    write_message(
+        &mut attached,
+        &WireMessage::v1(MessageBody::RemoteAppMove(RemoteAppMove {
+            stream_id: 12,
+            x: 240,
+            y: 180,
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::RemoteAppState(state_move) = recv(&mut attached).await else {
+        panic!("expected RemoteAppState after move");
+    };
+    assert_eq!(state_move.window.as_ref().unwrap().x, 240);
+    assert_eq!(state_move.window.as_ref().unwrap().y, 180);
+
+    // Disconnect session 1 -> Calculator MUST remain running on the Host, and session 2 stays live!
+    drop(launched);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(rt.remote_apps.active_app_count(), 1);
+    assert!(
+        mock_apps.inspect_window(&app1.window.window_id).is_some(),
+        "disconnect must keep the remote application running"
+    );
+
+    // Unconfirmed quit MUST be refused.
+    write_message(
+        &mut attached,
+        &WireMessage::v1(MessageBody::RemoteAppQuit(RemoteAppQuit {
+            stream_id: 12,
+            confirm: false,
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::RemoteAppQuitResult(res) = recv(&mut attached).await else {
+        panic!("expected RemoteAppQuitResult");
+    };
+    assert!(!res.accepted);
+    assert_eq!(res.reason.as_deref(), Some("deskpane:app_quit_unconfirmed"));
+    assert!(mock_apps.inspect_window(&app2.window.window_id).is_some());
+
+    // Confirmed quit with unsaved-work prompt keeps window open (`closed: false`).
+    mock_apps
+        .state
+        .lock()
+        .unwrap()
+        .quit_prompts_save
+        .insert(app2.window.window_id.clone(), true);
+    write_message(
+        &mut attached,
+        &WireMessage::v1(MessageBody::RemoteAppQuit(RemoteAppQuit {
+            stream_id: 12,
+            confirm: true,
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::RemoteAppQuitResult(res_save) = recv(&mut attached).await else {
+        panic!("expected RemoteAppQuitResult");
+    };
+    assert!(res_save.accepted);
+    assert!(!res_save.closed);
+
+    // Confirmed quit without save prompt closes window cleanly.
+    mock_apps
+        .state
+        .lock()
+        .unwrap()
+        .quit_prompts_save
+        .insert(app2.window.window_id.clone(), false);
+    write_message(
+        &mut attached,
+        &WireMessage::v1(MessageBody::RemoteAppQuit(RemoteAppQuit {
+            stream_id: 12,
+            confirm: true,
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::RemoteAppQuitResult(res_closed) = recv(&mut attached).await else {
+        panic!("expected RemoteAppQuitResult");
+    };
+    assert!(res_closed.accepted && res_closed.closed);
+    assert!(mock_apps.inspect_window(&app2.window.window_id).is_none());
+}
+
+#[tokio::test]
+async fn restore_notifies_the_client_even_if_the_window_geometry_is_unchanged() {
+    let (rt, apps, _) = make_runtime();
+    let mut stream = spawn_session(rt);
+    write_message(&mut stream, &app_hello("mac-a", "tok-a", SessionRequest::RemoteApp {
+        target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+        stream_id: Some(23),
+    })).await.unwrap();
+    assert!(matches!(recv(&mut stream).await, MessageBody::Welcome(_)));
+    apps.state.lock().unwrap().nodes[0].is_minimized = true;
+    while !matches!(recv(&mut stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Minimized) {}
+    write_message(&mut stream, &WireMessage::v1(MessageBody::RemoteAppFocus(
+        RemoteAppFocus { stream_id: 23, restore: true },
+    ))).await.unwrap();
+    while !matches!(recv(&mut stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Active && s.stream_id == 23
+            && s.window.as_ref().is_some_and(|w| !w.minimized)) {}
+}
+
+#[tokio::test]
+async fn owned_dialog_cannot_be_directly_attached_even_with_fabricated_window_id() {
+    let (rt, mock_apps, _) = make_runtime();
+    let dialog_id = mock_apps.add_window(
+        WindowNode {
+            hwnd: 0x1055,
+            pid: 4100,
+            thread_id: 100,
+            owner_hwnd: 0x1000,
+            root_owner_hwnd: 0x1000,
+            class_name: "#32770".into(),
+            is_popup: true,
+            is_tool_window: false,
+            is_app_window: false,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+            is_elevated: false,
+            is_protected: false,
+            rect: RemoteWindowRect {
+                x: 200,
+                y: 200,
+                width: 420,
+                height: 260,
+            },
+            title: "Save As".into(),
+            app_name: "Notepad".into(),
+            dpi_scale: 1.0,
+        },
+        None,
+    );
+
+    // Catalog MUST NOT list the owned #32770 dialog as an independent main window.
+    let mut cat = spawn_session(rt.clone());
+    write_message(
+        &mut cat,
+        &app_hello("mac-a", "tok-a", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w) = recv(&mut cat).await else {
+        panic!("expected catalog Welcome");
+    };
+    assert!(
+        !w.app_catalog
+            .unwrap()
+            .windows
+            .iter()
+            .any(|win| win.window_id == dialog_id),
+        "owned #32770 dialog must not be enumerated as an attachable main window"
+    );
+
+    // Direct Attach using the dialog's window_id MUST be rejected (never Welcome).
+    let mut attach = spawn_session(rt.clone());
+    write_message(
+        &mut attach,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: dialog_id,
+                },
+                stream_id: Some(15),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let reply = recv(&mut attach).await;
+    assert!(
+        matches!(reply, MessageBody::Error(ref e) if e.code == ErrorCode::RemoteAppNotFound),
+        "direct attach to owned #32770 dialog must fail closed, got {reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn isolation_blocks_desktop_fallback_system_audio_and_unfocused_input() {
+    let (rt, mock_apps, desktop) = make_runtime();
+
+    // Add a second independent main window sharing Notepad's PID (4100) to test shared-process audio mute!
+    let _second_notepad = mock_apps.add_window(
+        WindowNode {
+            hwnd: 0x1100,
+            pid: 4100,
+            thread_id: 100,
+            owner_hwnd: 0,
+            root_owner_hwnd: 0,
+            class_name: "Notepad".into(),
+            is_popup: false,
+            is_tool_window: false,
+            is_app_window: true,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+            is_elevated: false,
+            is_protected: false,
+            rect: RemoteWindowRect {
+                x: 1100,
+                y: 90,
+                width: 800,
+                height: 600,
+            },
+            title: "Second Window - Notepad".into(),
+            app_name: "Notepad".into(),
+            dpi_scale: 1.0,
+        },
+        Some("app:notepad".into()),
+    );
+
+    let mut s = spawn_session(rt.clone());
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(21),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+    let app = w.remote_app.unwrap();
+    assert_eq!(
+        app.audio_isolation,
+        RemoteAppAudioIsolation::Unavailable {
+            reason: "deskpane:app_audio_shared_process".into(),
+        }
+    );
+
+    // Attempting StartStream with CaptureTarget::Display MUST be refused (no desktop fallback),
+    // AND refusing video MUST block subsequent blind input on that session!
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::StartStream(StartStream {
+            policy: None,
+            stream_id: 21,
+            target: CaptureTarget::Display {
+                display_id: "DISPLAY1".into(),
+            },
+            codec_prefs: vec![],
+            max_width: 0,
+            max_height: 0,
+            scale_factor: 1.0,
+            max_fps: 60,
+            cursor_mode: Default::default(),
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::VideoStreamStatus(vs) = recv(&mut s).await else {
+        panic!("expected VideoStreamStatus refusal");
+    };
+    assert_eq!(vs.state, VideoStreamState::Unsupported);
+
+    // After StartStream is refused with Unsupported, KeyA Down MUST NOT be injected!
+    let before_refused = desktop.recorded_inputs().len();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 21 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        desktop.recorded_inputs().len(),
+        before_refused,
+        "input must remain blocked after video stream refusal"
+    );
+
+    // Attempting SystemAll or ProcessLoopback when process is shared MUST be refused (stay silent).
+    for mode in [
+        AudioCaptureMode::SystemAll,
+        AudioCaptureMode::ProcessLoopback { pid: 4100 },
+    ] {
+        write_message(
+            &mut s,
+            &WireMessage::v1(MessageBody::StartAudioStream(StartAudioStream {
+                stream_id: 21,
+                capture_mode: mode,
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap();
+        let MessageBody::AudioStreamStatus(ast) = recv(&mut s).await else {
+            panic!("expected AudioStreamStatus refusal");
+        };
+        assert_eq!(ast.state, AudioStreamState::Unsupported);
+    }
+    drop(s);
+
+    // Open a clean non-video session to verify unfocused vs focused input and disconnect release.
+    let mut s2 = spawn_session(rt.clone());
+    write_message(
+        &mut s2,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(22),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut s2).await else {
+        panic!("expected Welcome");
+    };
+
+    // Move focus to the OTHER Notepad window (0x1100): typing in session 22 must NOT inject keys!
+    mock_apps.state.lock().unwrap().foreground_hwnd = 0x1100;
+    let before_events = desktop.recorded_inputs().len();
+    write_message(
+        &mut s2,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 22 },
+        })),
+    )
+    .await
+    .unwrap();
+    let mut saw_unfocused_reason = false;
+    for _ in 0..3 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut s2).await {
+            if st.reason.as_deref() == Some("deskpane:app_window_unfocused") {
+                saw_unfocused_reason = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_unfocused_reason,
+        "expected unfocused RemoteAppState reason"
+    );
+    assert_eq!(
+        desktop.recorded_inputs().len(),
+        before_events,
+        "key must not leak to another window"
+    );
+
+    // Focus back to our bound window -> key & mouse input are accepted!
+    write_message(
+        &mut s2,
+        &WireMessage::v1(MessageBody::RemoteAppFocus(RemoteAppFocus {
+            stream_id: 22,
+            restore: true,
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s2,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 2,
+            event: InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 22 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s2,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 3,
+            event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 22 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s2,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 4,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 22 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let inputs = desktop.recorded_inputs();
+    assert!(inputs.iter().any(|ev| matches!(
+        ev,
+        RecordedInput::Key {
+            key: KeyCode::KeyA,
+            pressed: true,
+            ..
+        }
+    )));
+    assert!(inputs.iter().any(|ev| matches!(
+        ev,
+        RecordedInput::MouseButton {
+            button: MouseButton::Left,
+            pressed: true
+        }
+    )));
+
+    // Dropping the session releases held keys/buttons automatically!
+    drop(s2);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap = desktop.recorded_inputs();
+    assert!(snap.iter().any(|ev| matches!(
+        ev,
+        RecordedInput::Key {
+            key: KeyCode::KeyA,
+            pressed: false,
+            ..
+        }
+    )));
+    assert!(snap.iter().any(|ev| matches!(
+        ev,
+        RecordedInput::MouseButton {
+            button: MouseButton::Left,
+            pressed: false
+        }
+    )));
+}
+
+#[tokio::test]
+async fn strict_input_guards_block_pointerless_wheel_and_unheld_unfocused_releases_but_clean_held() {
+    let (rt, mock_apps, desktop) = make_runtime();
+    let mut s = spawn_session(rt.clone());
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(23),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+
+    // 1) First event is MouseWheel with NO prior pointer sample -> MUST NOT inject wheel!
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: -120,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 23 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        desktop.recorded_inputs().is_empty(),
+        "wheel without prior pointer sample must not inject"
+    );
+
+    // 2) Unfocused AND unheld -> KeyA Up and Left Up MUST NOT be injected!
+    mock_apps.state.lock().unwrap().foreground_hwnd = 0x9999;
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 2,
+            event: InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: false,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 23 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 3,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 23 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        desktop.recorded_inputs().is_empty(),
+        "unheld key-up/mouse-up while unfocused must not inject"
+    );
+
+    // 3) Focus window, press KeyZ Down & Left Down -> lose focus -> explicit KeyZ Up & Left Up
+    //    MUST still clean up held inputs, while a second spurious unheld KeyZ Up is ignored!
+    mock_apps.state.lock().unwrap().foreground_hwnd = 0x1000;
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 4,
+            event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 23 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 5,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 23 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 6,
+            event: InputEvent::Key {
+                key: KeyCode::KeyZ,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 23 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Lose focus before poll_tick runs, then send explicit releases for the held key/button.
+    mock_apps.state.lock().unwrap().foreground_hwnd = 0x9999;
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 7,
+            event: InputEvent::Key {
+                key: KeyCode::KeyZ,
+                pressed: false,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 23 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 8,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 23 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let count_after_release = desktop.recorded_inputs().len();
+    let snap = desktop.recorded_inputs();
+    assert!(snap.iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyZ,
+            pressed: false,
+            ..
+        }
+    )));
+    assert!(snap.iter().any(|e| matches!(
+        e,
+        RecordedInput::MouseButton {
+            button: MouseButton::Left,
+            pressed: false
+        }
+    )));
+
+    // Now that KeyZ is NO LONGER held and window is unfocused, another KeyZ Up MUST be dropped.
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 9,
+            event: InputEvent::Key {
+                key: KeyCode::KeyZ,
+                pressed: false,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 23 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(desktop.recorded_inputs().len(), count_after_release);
+
+    // 4) With a valid pointer sample inside the focused window, MouseWheel moves pointer & scrolls.
+    mock_apps.state.lock().unwrap().foreground_hwnd = 0x1000;
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 10,
+            event: InputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: 120,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 23 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let final_snap = desktop.recorded_inputs();
+    assert!(final_snap
+        .iter()
+        .any(|e| matches!(e, RecordedInput::MouseWheel { delta_y: 120, .. })));
+}
+
+fn cover_until_activation(apps: &MockRemoteAppBackend, next: RemoteWindowRect) {
+    let mut state = apps.state.lock().unwrap();
+    let mut cover = state.nodes[0].clone();
+    cover.hwnd = 0x3333;
+    cover.pid = 9001;
+    cover.thread_id = 901;
+    state.foreground_hwnd = cover.hwnd;
+    state.nodes.insert(0, cover);
+    state.next_focus_rect = Some(next);
+}
+
+async fn pointer_event(s: &mut DuplexStream, stream_id: u16, seq: u64, event: InputEvent, video_epoch: Option<u32>) {
+    write_message(s, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+        seq, event, video_epoch, target: InputTarget::Window { stream_id },
+    }))).await.unwrap();
+}
+
+#[tokio::test]
+async fn activation_and_cursor_callbacks_cannot_redirect_a_click_within_the_same_window() {
+    for (next, center) in [
+        (RemoteWindowRect { x: 240, y: 180, width: 960, height: 640 }, (720, 500)),
+        (RemoteWindowRect { x: 120, y: 90, width: 1280, height: 760 }, (760, 470)),
+    ] {
+        let (rt, apps, desktop) = make_runtime();
+        let mut s = spawn_session(rt);
+        write_message(&mut s, &app_hello("mac-a", "tok-a", SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+            stream_id: Some(24),
+        })).await.unwrap();
+        assert!(matches!(recv(&mut s).await, MessageBody::Welcome(_)));
+        cover_until_activation(&apps, next);
+        let center_move = || InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 };
+        let down = || InputEvent::MouseButton { button: MouseButton::Left, pressed: true };
+        pointer_event(&mut s, 24, 1, center_move(), None).await;
+        pointer_event(&mut s, 24, 2, down(), None).await;
+        while !matches!(recv(&mut s).await, MessageBody::RemoteAppState(st)
+            if st.focused && st.window.as_ref().is_some_and(|w| w.main_rect() == next)) {}
+        key_barrier(&mut s).await;
+        // (600,410) remains inside both rectangles, over a different control.
+        assert!(desktop.recorded_inputs().is_empty());
+        pointer_event(&mut s, 24, 3, center_move(), None).await;
+        key_barrier(&mut s).await;
+        assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::MouseMove(p))
+            if (p.desktop_x, p.desktop_y) == center));
+
+        let callback_apps = apps.clone();
+        desktop.set_on_mouse_move(Some(Box::new(move |_| {
+            callback_apps.state.lock().unwrap().nodes[0].rect.x += 10;
+        })));
+        pointer_event(&mut s, 24, 4, down(), None).await;
+        key_barrier(&mut s).await;
+        desktop.set_on_mouse_move(None);
+        assert!(desktop.recorded_inputs().iter().all(|e| matches!(e, RecordedInput::MouseMove(_))));
+        pointer_event(&mut s, 24, 5, center_move(), None).await;
+        pointer_event(&mut s, 24, 6, down(), None).await;
+        key_barrier(&mut s).await;
+        assert!(matches!(desktop.recorded_inputs().last(),
+            Some(RecordedInput::MouseButton { pressed: true, .. })));
+    }
+}
+
+#[tokio::test]
+async fn occlusion_recovery_moves_cursor_before_mousedown_and_tracks_window_moves() {
+    let (rt, mock_apps, desktop) = make_runtime();
+
+    // Place an unrelated different-PID window directly on top of Notepad with identical rect!
+    let _occluder = mock_apps.add_window(
+        WindowNode {
+            hwnd: 0x3333,
+            pid: 9001,
+            thread_id: 901,
+            owner_hwnd: 0,
+            root_owner_hwnd: 0,
+            class_name: "OtherApp".into(),
+            is_popup: false,
+            is_tool_window: false,
+            is_app_window: true,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+            is_elevated: false,
+            is_protected: false,
+            rect: RemoteWindowRect {
+                x: 120,
+                y: 90,
+                width: 960,
+                height: 640,
+            },
+            title: "Covering Window".into(),
+            app_name: "OtherApp".into(),
+            dpi_scale: 1.0,
+        },
+        None,
+    );
+    mock_apps.state.lock().unwrap().foreground_hwnd = 0x3333;
+
+    let mut s = spawn_session(rt.clone());
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(24),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+
+    // MouseMoveAbs while occluded MUST NOT inject a mouse move onto the covering window.
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 24 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        desktop.recorded_inputs().is_empty(),
+        "occluded hover must not move host cursor"
+    );
+
+    // Explicit click raises focus AND MUST inject MouseMove strictly inside Notepad BEFORE Left Down!
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 2,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 24 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let inputs = desktop.recorded_inputs();
+    assert!(
+        inputs.len() >= 2,
+        "expected MouseMove followed by MouseButton Down, got {inputs:?}"
+    );
+    match (&inputs[0], &inputs[1]) {
+        (
+            RecordedInput::MouseMove(pt),
+            RecordedInput::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+        ) => {
+            assert!((120..1080).contains(&pt.desktop_x), "pt={pt:?}");
+            assert!((90..730).contains(&pt.desktop_y), "pt={pt:?}");
+        }
+        other => panic!("expected MouseMove immediately before MouseDown, got {other:?}"),
+    }
+
+    // Move Notepad to a brand-new location, then click again without a new MouseMoveAbs:
+    // the fresh MouseMove MUST land inside the MOVED rect (500..1460, 300..940)!
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 3,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 24 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::RemoteAppMove(RemoteAppMove {
+            stream_id: 24,
+            x: 500,
+            y: 300,
+        })),
+    )
+    .await
+    .unwrap();
+    // A focus notification from the first click can precede the move.
+    while !matches!(recv(&mut s).await, MessageBody::RemoteAppState(state)
+        if state.focused && state.window.as_ref().is_some_and(|w| w.x == 500 && w.y == 300)) {}
+
+    let before_second_click = desktop.recorded_inputs().len();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 4,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 24 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let tail = &desktop.recorded_inputs()[before_second_click..];
+    assert!(tail.len() >= 2, "expected fresh MouseMove + MouseDown, got {tail:?}");
+    match (&tail[0], &tail[1]) {
+        (
+            RecordedInput::MouseMove(pt),
+            RecordedInput::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+        ) => {
+            assert!((500..1460).contains(&pt.desktop_x), "pt={pt:?}");
+            assert!((300..940).contains(&pt.desktop_y), "pt={pt:?}");
+        }
+        other => panic!("expected moved-rect MouseMove before MouseDown, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn out_of_halo_owned_dialog_does_not_inflate_effective_rect() {
+    let (rt, mock_apps, desktop) = make_runtime();
+
+    // Main window is x=120, y=90, w=960, h=640.
+    // Owned dialog at x=4200, w=960 is outside WGC MAX_HALO (1920) and excluded from capture.
+    let _far_dialog = mock_apps.add_window(
+        WindowNode {
+            hwnd: 0x1099,
+            pid: 4100,
+            thread_id: 100,
+            owner_hwnd: 0x1000,
+            root_owner_hwnd: 0x1000,
+            class_name: "#32770".into(),
+            is_popup: true,
+            is_tool_window: false,
+            is_app_window: false,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+            is_elevated: false,
+            is_protected: false,
+            rect: RemoteWindowRect {
+                x: 4200,
+                y: 90,
+                width: 960,
+                height: 640,
+            },
+            title: "Far Dialog".into(),
+            app_name: "Notepad".into(),
+            dpi_scale: 1.0,
+        },
+        None,
+    );
+
+    let insp = mock_apps.inspect_window("win:00001000:4100:1").unwrap();
+    assert_eq!(
+        insp.info.effective_rect().width,
+        960,
+        "out-of-halo dialog must NOT inflate effective_rect to 5040"
+    );
+
+    let mut s = spawn_session(rt.clone());
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(25),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+    assert_eq!(w.remote_app.unwrap().window.effective_rect().width, 960);
+
+    // Normalized center (0.5, 0.5) must map near x=600 (inside 120..1080), never ~2640!
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 25 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let inputs = desktop.recorded_inputs();
+    let RecordedInput::MouseMove(pt) = inputs.last().expect("MouseMove recorded") else {
+        panic!("expected MouseMove");
+    };
+    assert!((590..=610).contains(&pt.desktop_x), "unexpected mapped x: {pt:?}");
+}
+
+#[tokio::test]
+async fn audio_isolation_degradation_on_start_audio_emits_both_unsupported_and_state_update() {
+    let (rt, mock_apps, _) = make_runtime();
+
+    let mut s = spawn_session(rt.clone());
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(26),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+    assert_eq!(
+        w.remote_app.unwrap().audio_isolation,
+        RemoteAppAudioIsolation::Available { pid: 4100 }
+    );
+
+    // Wait past initial poll + 35ms, add second same-PID main window, immediately request ProcessLoopback.
+    tokio::time::sleep(Duration::from_millis(285)).await;
+    mock_apps.add_window(
+        WindowNode {
+            hwnd: 0x1200,
+            pid: 4100,
+            thread_id: 100,
+            owner_hwnd: 0,
+            root_owner_hwnd: 0,
+            class_name: "Notepad".into(),
+            is_popup: false,
+            is_tool_window: false,
+            is_app_window: true,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+            is_elevated: false,
+            is_protected: false,
+            rect: RemoteWindowRect {
+                x: 1100,
+                y: 90,
+                width: 800,
+                height: 600,
+            },
+            title: "Second Window - Notepad".into(),
+            app_name: "Notepad".into(),
+            dpi_scale: 1.0,
+        },
+        Some("app:notepad".into()),
+    );
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::StartAudioStream(StartAudioStream {
+            stream_id: 26,
+            capture_mode: AudioCaptureMode::ProcessLoopback { pid: 4100 },
+            ..Default::default()
+        })),
+    )
+    .await
+    .unwrap();
+
+    let mut saw_unsupported = false;
+    let mut saw_state_update = false;
+    for _ in 0..4 {
+        match recv(&mut s).await {
+            MessageBody::AudioStreamStatus(st)
+                if st.state == AudioStreamState::Unsupported
+                    && st.reason.as_deref() == Some("deskpane:app_audio_shared_process") =>
+            {
+                saw_unsupported = true;
+            }
+            MessageBody::RemoteAppState(st)
+                if st.audio_isolation
+                    == RemoteAppAudioIsolation::Unavailable {
+                        reason: "deskpane:app_audio_shared_process".into(),
+                    } =>
+            {
+                saw_state_update = true;
+            }
+            _ => {}
+        }
+        if saw_unsupported && saw_state_update {
+            break;
+        }
+    }
+    assert!(saw_unsupported, "expected AudioStreamStatus::Unsupported");
+    assert!(
+        saw_state_update,
+        "expected RemoteAppStateUpdate notifying audio_isolation degradation"
+    );
+}
+
+#[tokio::test]
+async fn live_quic_audio_delivers_opus_falls_back_from_unverified_pcm_and_stops_on_shared_process() {
+    struct SyntheticAudioHandle {
+        stop: Arc<AtomicBool>,
+    }
+    impl AudioStreamProducerHandle for SyntheticAudioHandle {
+        fn stop(&self) {
+            self.stop.store(true, Ordering::Release);
+        }
+    }
+    struct SyntheticAudioProvider {
+        stopped: Arc<AtomicBool>,
+    }
+    impl AudioStreamProvider for SyntheticAudioProvider {
+        fn start_stream(
+            &self,
+            config: AudioCaptureConfig,
+            event_tx: mpsc::Sender<AudioPipelineEvent>,
+        ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_task = stop.clone();
+            let stopped_obs = self.stopped.clone();
+            tokio::spawn(async move {
+                let _ = event_tx
+                    .send(AudioPipelineEvent::Started {
+                        stream_id: config.stream_id,
+                        codec: config.codec,
+                        sample_rate: config.sample_rate,
+                        channels: config.channels,
+                        frame_duration_ms: config.frame_duration_ms,
+                        bitrate_bps: config.bitrate_bps,
+                        device_name: "MockProcessLoopback".into(),
+                    })
+                    .await;
+                let mut ts = 0u64;
+                while !stop_task.load(Ordering::Acquire) {
+                    let frame = EncodedAudioFrame {
+                        stream_id: config.stream_id,
+                        codec: config.codec,
+                        sample_rate: config.sample_rate,
+                        channels: config.channels,
+                        payload: vec![0xAA; 48],
+                        capture_ts_us: ts,
+                        frame_samples_per_channel: 240,
+                        input_peak_linear: 0.25,
+                    };
+                    if event_tx.send(AudioPipelineEvent::Frame(frame)).await.is_err() {
+                        break;
+                    }
+                    ts += 5_000;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                stopped_obs.store(true, Ordering::Release);
+                let _ = event_tx
+                    .send(AudioPipelineEvent::Stopped {
+                        stream_id: config.stream_id,
+                    })
+                    .await;
+            });
+            Ok(Box::new(SyntheticAudioHandle { stop }))
+        }
+    }
+
+    let stopped_flag = Arc::new(AtomicBool::new(false));
+    let provider: Arc<dyn AudioStreamProvider> = Arc::new(SyntheticAudioProvider {
+        stopped: stopped_flag.clone(),
+    });
+    let (rt, mock_apps, _) = make_runtime_with_media(None, Some(provider));
+    let (ep_a, ep_b, host_conn, client_conn) = loopback_iroh_pair().await;
+
+    let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_task = rt.clone();
+    let control_rx = rt.control_tx.subscribe();
+    let hello = app_hello_struct(
+        "mac-a",
+        "tok-a",
+        SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach {
+                window_id: "win:00001000:4100:1".into(),
+            },
+            stream_id: Some(27),
+        },
+    );
+    tokio::spawn(async move {
+        handle_remote_app_session(
+            &mut server_stream,
+            rt_task,
+            hello,
+            RemoteAppTarget::Attach {
+                window_id: "win:00001000:4100:1".into(),
+            },
+            Some(27),
+            Some(host_conn),
+            None,
+            control_rx,
+        )
+        .await;
+    });
+
+    let MessageBody::Welcome(w) = recv(&mut client_stream).await else {
+        panic!("expected Welcome");
+    };
+    assert!(w.capabilities.audio_stream);
+    assert!(w.capabilities.remote_app_audio);
+
+    // Request PCM on an unverified route -> must fall back to Opus (128_000) and deliver datagrams!
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::StartAudioStream(StartAudioStream {
+            stream_id: 27,
+            codec: AudioCodec::PcmS16le,
+            capture_mode: AudioCaptureMode::ProcessLoopback { pid: 4100 },
+            ..StartAudioStream::default_low_latency()
+        })),
+    )
+    .await
+    .unwrap();
+
+    let mut saw_opus_starting = false;
+    for _ in 0..4 {
+        match recv(&mut client_stream).await {
+            MessageBody::AudioStreamStatus(st)
+                if st.state == AudioStreamState::Starting && st.codec == Some(AudioCodec::Opus) =>
+            {
+                saw_opus_starting = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_opus_starting,
+        "PCM request on unverified route must fall back to Opus"
+    );
+
+    // Verify real Opus audio datagrams actually arrive over QUIC!
+    let (hdr, payload) = timeout(Duration::from_secs(2), read_media_datagram(&client_conn))
+        .await
+        .expect("timed out waiting for audio datagram")
+        .unwrap();
+    assert!(hdr.valid_audio(payload.len()));
+    assert_eq!(hdr.stream_id, 27);
+    assert_eq!(hdr.audio_codec(), Some(AudioCodec::Opus));
+
+    // Open a second main window sharing PID 4100 -> audio MUST stop immediately!
+    mock_apps.add_window(
+        WindowNode {
+            hwnd: 0x1300,
+            pid: 4100,
+            thread_id: 100,
+            owner_hwnd: 0,
+            root_owner_hwnd: 0,
+            class_name: "Notepad".into(),
+            is_popup: false,
+            is_tool_window: false,
+            is_app_window: true,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+            is_elevated: false,
+            is_protected: false,
+            rect: RemoteWindowRect {
+                x: 1100,
+                y: 90,
+                width: 800,
+                height: 600,
+            },
+            title: "Second Window - Notepad".into(),
+            app_name: "Notepad".into(),
+            dpi_scale: 1.0,
+        },
+        Some("app:notepad".into()),
+    );
+
+    let mut saw_unsupported = false;
+    let mut saw_state = false;
+    for _ in 0..8 {
+        match recv(&mut client_stream).await {
+            MessageBody::AudioStreamStatus(st)
+                if st.state == AudioStreamState::Unsupported
+                    && st.reason.as_deref() == Some("deskpane:app_audio_shared_process") =>
+            {
+                saw_unsupported = true;
+            }
+            MessageBody::RemoteAppState(st)
+                if st.audio_isolation
+                    == RemoteAppAudioIsolation::Unavailable {
+                        reason: "deskpane:app_audio_shared_process".into(),
+                    } =>
+            {
+                saw_state = true;
+            }
+            _ => {}
+        }
+        if saw_unsupported && saw_state {
+            break;
+        }
+    }
+    assert!(saw_unsupported);
+    assert!(saw_state);
+
+    // Drain any in-flight datagrams and assert NO further audio datagrams arrive.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    while timeout(Duration::from_millis(15), read_media_datagram(&client_conn))
+        .await
+        .is_ok()
+    {}
+    assert!(
+        timeout(Duration::from_millis(80), read_media_datagram(&client_conn))
+            .await
+            .is_err(),
+        "audio datagrams must stop immediately when shared-process isolation breaks"
+    );
+    assert!(stopped_flag.load(Ordering::Acquire));
+
+    drop(client_stream);
+    ep_a.close().await;
+    ep_b.close().await;
+}
+
+#[tokio::test]
+async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_input() {
+    struct ControllableVideoHandle;
+    impl VideoStreamProducerHandle for ControllableVideoHandle {
+        fn request_idr(&self) {}
+        fn stop(&self) {}
+    }
+    struct ControllableVideoProvider {
+        sinks: Arc<Mutex<Vec<VideoSink>>>,
+    }
+    impl VideoStreamProvider for ControllableVideoProvider {
+        fn start_stream(
+            &self,
+            _config: StreamPipelineConfig,
+            event_tx: VideoSink,
+        ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            self.sinks.lock().unwrap().push(event_tx);
+            Ok(Box::new(ControllableVideoHandle))
+        }
+    }
+
+    let sinks = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn VideoStreamProvider> = Arc::new(ControllableVideoProvider {
+        sinks: sinks.clone(),
+    });
+    let (rt, _mock_apps, desktop) = make_runtime_with_media(Some(provider), None);
+    let (ep_a, ep_b, host_conn, client_conn) = loopback_iroh_pair().await;
+
+    let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_task = rt.clone();
+    let control_rx = rt.control_tx.subscribe();
+    let hello = app_hello_struct(
+        "mac-a",
+        "tok-a",
+        SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach {
+                window_id: "win:00001000:4100:1".into(),
+            },
+            stream_id: Some(28),
+        },
+    );
+    tokio::spawn(async move {
+        handle_remote_app_session(
+            &mut server_stream,
+            rt_task,
+            hello,
+            RemoteAppTarget::Attach {
+                window_id: "win:00001000:4100:1".into(),
+            },
+            Some(28),
+            Some(host_conn),
+            None,
+            control_rx,
+        )
+        .await;
+    });
+
+    let MessageBody::Welcome(w) = recv(&mut client_stream).await else {
+        panic!("expected Welcome");
+    };
+    assert!(w.capabilities.video_stream);
+
+    // Before video reaches Streaming, input MUST be blocked!
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 28 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        desktop.recorded_inputs().is_empty(),
+        "input must wait until video stream is Streaming"
+    );
+
+    let start_req = StartStream {
+        policy: None,
+        stream_id: 28,
+        target: CaptureTarget::Window {
+            hwnd: 0x1000,
+            pid: 4100,
+            include_popups: true,
+        },
+        codec_prefs: vec![VideoCodec::Hevc],
+        max_width: 0,
+        max_height: 0,
+        scale_factor: 1.0,
+        max_fps: 60,
+        cursor_mode: Default::default(),
+    };
+
+    // Rapidly start stream #1 then replace with stream #2.
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::StartStream(start_req.clone())))
+        .await
+        .unwrap();
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::StartStream(start_req)))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(sinks.lock().unwrap().len(), 2);
+
+    // Emit a stale Error on stream #1's sink -> MUST be filtered out and never sent!
+    let (old_sink, new_sink) = {
+        let mut guard = sinks.lock().unwrap();
+        let s2 = guard.pop().unwrap();
+        let s1 = guard.pop().unwrap();
+        (s1, s2)
+    };
+    let _ = old_sink.push(StreamPipelineEvent::Error {
+        stream_id: 28,
+        message: "stale error from replaced stream".into(),
+    });
+
+    // Emit Started + CompositeRect (even-aligned 802x602) on stream #2.
+    assert!(new_sink.push(StreamPipelineEvent::Started {
+        stream_id: 28,
+        codec: VideoCodec::Hevc,
+        tier: EncoderTier::Nvenc,
+        width: 802,
+        height: 602,
+        fps: 60,
+    }));
+    assert!(new_sink.push(StreamPipelineEvent::CompositeRect {
+        stream_id: 28,
+        rect: RemoteWindowRect {
+            x: 120,
+            y: 90,
+            width: 802,
+            height: 602,
+        },
+    }));
+    // Push an initial IDR frame so `VideoSink` transitions the stream to `Running`.
+    assert!(new_sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(),
+        codec: VideoCodec::Hevc,
+        is_idr: true,
+        capture_ts_us: 16_667,
+        width: 802,
+        height: 602,
+        annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB],
+    }, new_sink.window_capture_generation().unwrap())));
+
+    let MessageBody::VideoStreamStatus(vs) = recv(&mut client_stream).await else {
+        panic!("expected VideoStreamStatus::Streaming from new sink");
+    };
+    assert_eq!(
+        vs.state,
+        VideoStreamState::Running,
+        "stale Error from old stream token must be filtered out"
+    );
+
+    // Wait past poll_tick (300ms) -> poll_tick MUST NOT overwrite captured_composite_rect (802x602)!
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 2,
+            event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 28 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 3,
+            event: InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 28 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let inputs = desktop.recorded_inputs();
+    // Center of 802px wide captured rect starting at x=120 is 120 + round(0.5 * 801) = 521 (vs 600 for 960px)!
+    assert!(
+        inputs.iter().any(|e| matches!(
+            e,
+            RecordedInput::MouseMove(pt) if (520..=522).contains(&pt.desktop_x)
+        )),
+        "poll_tick must not clobber captured CompositeRect, inputs={inputs:?}"
+    );
+    assert!(inputs.iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyA,
+            pressed: true,
+            ..
+        }
+    )));
+
+    // Now emit WindowUnavailable (SecureDesktopProtected) -> held KeyA MUST release & input blocks!
+    assert!(new_sink.push(StreamPipelineEvent::WindowUnavailable {
+        stream_id: 28,
+        reason: "deskpane:app_window_protected".into(),
+    }));
+    let MessageBody::VideoStreamStatus(prot) = recv(&mut client_stream).await else {
+        panic!("expected protected VideoStreamStatus");
+    };
+    assert_eq!(prot.state, VideoStreamState::SecureDesktopProtected);
+
+    let after_prot_count = desktop.recorded_inputs().len();
+    assert!(desktop.recorded_inputs().iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyA,
+            pressed: false,
+            ..
+        }
+    )));
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 4,
+            event: InputEvent::Key {
+                key: KeyCode::KeyB,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 28 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        desktop.recorded_inputs().len(),
+        after_prot_count,
+        "input must be blocked after video becomes protected"
+    );
+
+    // Drain initial frame #1 on QUIC uni-stream.
+    let mut uni1 = timeout(Duration::from_secs(2), client_conn.accept_uni())
+        .await
+        .expect("expected initial video uni-stream")
+        .unwrap();
+    let pkt1 = uni1.read_to_end(1024 * 1024).await.unwrap();
+    let hdr1 = MediaDatagramHeader::decode(&pkt1[..MEDIA_HEADER_LEN]).unwrap();
+    assert_eq!(hdr1.stream_id, 28);
+
+    // Same-dimensions (802x602) recovery after WindowUnavailable(protected):
+    // Started + CompositeRect + new 802x602 IDR MUST re-emit Running and re-enable input!
+    assert!(new_sink.push(StreamPipelineEvent::Started {
+        stream_id: 28,
+        codec: VideoCodec::Hevc,
+        tier: EncoderTier::Nvenc,
+        width: 802,
+        height: 602,
+        fps: 60,
+    }));
+    assert!(new_sink.push(StreamPipelineEvent::CompositeRect {
+        stream_id: 28,
+        rect: RemoteWindowRect {
+            x: 120,
+            y: 90,
+            width: 802,
+            height: 602,
+        },
+    }));
+    // Before the post-recovery IDR is sent, input must NOT be prematurely unblocked.
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 5,
+            event: InputEvent::Key {
+                key: KeyCode::KeyC,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 28 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        desktop.recorded_inputs().len(),
+        after_prot_count,
+        "input must stay blocked until a valid post-recovery frame is emitted"
+    );
+
+    assert!(new_sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(),
+        codec: VideoCodec::Hevc,
+        is_idr: true,
+        capture_ts_us: 33_334,
+        width: 802,
+        height: 602,
+        annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0xDD, 0xEE],
+    }, new_sink.window_capture_generation().unwrap())));
+
+    // Client receives recovered video frame #2 over QUIC AND VideoStreamStatus::Running!
+    let mut uni2 = timeout(Duration::from_secs(2), client_conn.accept_uni())
+        .await
+        .expect("expected recovered video uni-stream")
+        .unwrap();
+    let pkt2 = uni2.read_to_end(1024 * 1024).await.unwrap();
+    let hdr2 = MediaDatagramHeader::decode(&pkt2[..MEDIA_HEADER_LEN]).unwrap();
+    assert_eq!(hdr2.stream_id, 28);
+    assert_ne!(hdr2.video_epoch(), hdr1.video_epoch());
+
+    let MessageBody::VideoStreamStatus(recovered) = recv(&mut client_stream).await else {
+        panic!("expected VideoStreamStatus::Running after same-size recovery");
+    };
+    assert_eq!(recovered.state, VideoStreamState::Running);
+    assert_eq!(recovered.width, Some(802));
+    assert_eq!(recovered.height, Some(602));
+
+    // Now KeyB Down MUST succeed after recovery!
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 6,
+            event: InputEvent::Key {
+                key: KeyCode::KeyB,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 28 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyB,
+                pressed: true,
+                ..
+            }
+        )),
+        "KeyB must succeed after same-dimensions 802x602 IDR recovery"
+    );
+
+    drop(client_stream);
+    ep_a.close().await;
+    ep_b.close().await;
+}
+
+#[tokio::test]
+async fn desktop_and_remote_app_share_exclusive_control_without_split_control() {
+    let (rt, _, desktop) = make_runtime();
+
+    // Desktop B connects and holds KeyB.
+    let mut desktop_b = spawn_session(rt.clone());
+    write_message(&mut desktop_b, &desktop_hello("mac-b", "tok-b"))
+        .await
+        .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut desktop_b).await else {
+        panic!("expected desktop Welcome");
+    };
+    write_message(
+        &mut desktop_b,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+            1,
+            InputEvent::Key {
+                key: KeyCode::KeyB,
+                pressed: true,
+                repeat: false,
+            },
+        ))),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(desktop.recorded_inputs().iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyB,
+            pressed: true,
+            ..
+        }
+    )));
+
+    // RemoteApp A connects while Desktop B controls -> A MUST start read-only.
+    let mut app_a = spawn_session(rt.clone());
+    write_message(
+        &mut app_a,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(29),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wa) = recv(&mut app_a).await else {
+        panic!("expected remote app Welcome");
+    };
+    assert!(wa.remote_app.unwrap().read_only);
+
+    // RemoteApp A explicitly takes over -> A gets control AND Desktop B IMMEDIATELY releases KeyB
+    // and can no longer inject input (zero split control)!
+    write_message(&mut app_a, &WireMessage::v1(MessageBody::RemoteAppTakeover))
+        .await
+        .unwrap();
+    let MessageBody::RemoteAppState(sa) = recv(&mut app_a).await else {
+        panic!("expected takeover RemoteAppState");
+    };
+    assert!(!sa.read_only);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyB,
+                pressed: false,
+                ..
+            }
+        )),
+        "Desktop B must release held keys immediately on RemoteApp A takeover"
+    );
+
+    // Desktop B tries to inject KeyC after takeover -> MUST be rejected!
+    let count_before = desktop.recorded_inputs().len();
+    write_message(
+        &mut desktop_b,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+            2,
+            InputEvent::Key {
+                key: KeyCode::KeyC,
+                pressed: true,
+                repeat: false,
+            },
+        ))),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        desktop.recorded_inputs().len(),
+        count_before,
+        "Desktop B must NOT retain split control after RemoteApp A takeover"
+    );
+
+    // Meanwhile RemoteApp A CAN inject KeyA cleanly.
+    write_message(
+        &mut app_a,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 29 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(desktop.recorded_inputs().iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyA,
+            pressed: true,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn fragmented_frames_survive_650ms_split_across_ticks_on_catalog_and_app_sessions() {
+    let (rt, _, _) = make_runtime();
+
+    // 1) AppCatalog session: Ping/Pong, then split Ping (6 bytes -> 650ms -> rest) -> Pong!
+    let mut cat = spawn_session(rt.clone());
+    write_message(
+        &mut cat,
+        &app_hello("mac-a", "tok-a", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut cat).await else {
+        panic!("expected catalog Welcome");
+    };
+    write_message(
+        &mut cat,
+        &WireMessage::v1(MessageBody::Ping(Ping {
+            seq: 1,
+            sent_at_ms: 100,
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(recv(&mut cat).await, MessageBody::Pong(p) if p.seq == 1));
+
+    let ping2 = encode_frame(&WireMessage::v1(MessageBody::Ping(Ping {
+        seq: 2,
+        sent_at_ms: 200,
+    })))
+    .unwrap();
+    cat.write_all(&ping2[..6]).await.unwrap();
+    cat.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    cat.write_all(&ping2[6..]).await.unwrap();
+    cat.flush().await.unwrap();
+    let cat_reply = recv(&mut cat).await;
+    assert!(
+        matches!(cat_reply, MessageBody::Pong(ref p) if p.seq == 2),
+        "AppCatalog fragmented frame across 650ms ticks must decode cleanly, got {cat_reply:?}"
+    );
+
+    // 2) RemoteApp session: Ping/Pong, then split Ping (6 bytes -> 650ms -> rest) -> Pong!
+    let mut app = spawn_session(rt.clone());
+    write_message(
+        &mut app,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(30),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut app).await else {
+        panic!("expected remote app Welcome");
+    };
+    write_message(
+        &mut app,
+        &WireMessage::v1(MessageBody::Ping(Ping {
+            seq: 10,
+            sent_at_ms: 300,
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(recv(&mut app).await, MessageBody::Pong(p) if p.seq == 10));
+
+    let ping11 = encode_frame(&WireMessage::v1(MessageBody::Ping(Ping {
+        seq: 11,
+        sent_at_ms: 400,
+    })))
+    .unwrap();
+    app.write_all(&ping11[..6]).await.unwrap();
+    app.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    app.write_all(&ping11[6..]).await.unwrap();
+    app.flush().await.unwrap();
+    let app_reply = recv(&mut app).await;
+    assert!(
+        matches!(app_reply, MessageBody::Pong(ref p) if p.seq == 11),
+        "RemoteApp fragmented frame across 650ms ticks must decode cleanly, got {app_reply:?}"
+    );
+}
+
+async fn key_session(
+    rt: &Arc<HostRuntime>, client: &str, token: &str, stream_id: u16, read_only: bool,
+) -> (DuplexStream, tokio::task::JoinHandle<()>) {
+    let (mut stream, server) = tokio::io::duplex(1);
+    let task = tokio::spawn(handle_connection(server, rt.clone()));
+    write_message(&mut stream, &app_hello(client, token, SessionRequest::RemoteApp {
+        target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+        stream_id: Some(stream_id),
+    })).await.unwrap();
+    let MessageBody::Welcome(welcome) = recv(&mut stream).await else { panic!("expected welcome") };
+    assert_eq!(welcome.remote_app.unwrap().read_only, read_only);
+    (stream, task)
+}
+
+async fn press_key(stream: &mut DuplexStream, stream_id: u16, seq: u64, key: KeyCode) {
+    write_message(stream, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+        seq, event: InputEvent::Key { key, pressed: true, repeat: false },
+        video_epoch: None, target: InputTarget::Window { stream_id },
+    }))).await.unwrap();
+}
+
+async fn key_barrier(stream: &mut DuplexStream) {
+    write_message(stream, &WireMessage::v1(MessageBody::Ping(Ping {
+        seq: 99, sent_at_ms: 0,
+    }))).await.unwrap();
+    while !matches!(recv(stream).await, MessageBody::Pong(p) if p.seq == 99) {}
+}
+
+#[tokio::test]
+async fn stale_fragmented_quit_does_not_revoke_the_current_grant() {
+    for stale_quit in [true, false] {
+        let (rt, apps, desktop) = make_runtime();
+        let (mut a1, _) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
+        let (mut a2, _) = key_session(&rt, "mac-a", "tok-a", 32, false).await;
+        let (_other, _, _) = rt.remote_apps.register_app(
+            "other".into(), "mac-b".into(), "b".into(), None,
+        ).unwrap();
+        press_key(&mut a1, 31, 1, KeyCode::KeyA).await;
+        key_barrier(&mut a1).await;
+        let command = if stale_quit {
+            MessageBody::RemoteAppQuit(RemoteAppQuit { stream_id: 31, confirm: true })
+        } else {
+            MessageBody::InputEvent(InputEventMessage {
+                seq: 2, event: InputEvent::Key { key: KeyCode::KeyB, pressed: true, repeat: false },
+                video_epoch: None, target: InputTarget::Window { stream_id: 31 },
+            })
+        };
+        let frame = deskpane_protocol::encode_frame(&WireMessage::v1(command)).unwrap();
+        // One byte of capacity proves the frame began under the original grant.
+        a1.write_all(&frame[..6]).await.unwrap();
+        let first = rt.remote_apps.control_generation();
+        let second = rt.remote_apps.takeover("mac-b").unwrap();
+        assert_ne!(first, second);
+        for stream in [&mut a1, &mut a2] {
+            assert!(matches!(recv(stream).await, MessageBody::RemoteAppState(s) if s.read_only));
+        }
+        write_message(&mut a2, &WireMessage::v1(MessageBody::RemoteAppTakeover)).await.unwrap();
+        for stream in [&mut a1, &mut a2] {
+            assert!(matches!(recv(stream).await, MessageBody::RemoteAppState(s) if !s.read_only));
+        }
+        let third = rt.remote_apps.control_generation();
+        assert_ne!(third, second);
+        assert!(rt.remote_apps.is_controller("mac-a", third));
+        a1.write_all(&frame[6..]).await.unwrap();
+        if stale_quit {
+            assert!(matches!(recv(&mut a1).await, MessageBody::RemoteAppQuitResult(r) if !r.accepted));
+        }
+        assert!(apps.state.lock().unwrap().quit_requests.is_empty());
+        write_message(&mut a1, &WireMessage::v1(MessageBody::RemoteAppMove(
+            RemoteAppMove { stream_id: 31, x: 200, y: 300 },
+        ))).await.unwrap();
+        assert!(matches!(recv(&mut a1).await, MessageBody::RemoteAppState(s) if !s.read_only));
+        press_key(&mut a1, 31, 3, KeyCode::KeyC).await;
+        key_barrier(&mut a1).await;
+        // A2 sees the move on its next poll. Drain that state before
+        // writing to the one-byte duplex so the two writers cannot block.
+        assert!(matches!(recv(&mut a2).await, MessageBody::RemoteAppState(s)
+            if !s.read_only && s.window.as_ref().is_some_and(|w| w.x == 200 && w.y == 300)));
+        press_key(&mut a2, 32, 1, KeyCode::KeyD).await;
+        key_barrier(&mut a2).await;
+        let keys: Vec<_> = desktop.recorded_inputs().into_iter().filter_map(|event| match event {
+            RecordedInput::Key { key, pressed: true, .. } => Some(key),
+            _ => None,
+        }).collect();
+        assert_eq!(keys, [KeyCode::KeyA, KeyCode::KeyC, KeyCode::KeyD]);
+    }
+}
+
+#[tokio::test]
+async fn shell_shortcuts_cannot_switch_or_close_the_bound_window() {
+    let (rt, _, desktop) = make_runtime();
+    let (mut stream, _) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
+    for (seq, key) in [KeyCode::MetaLeft, KeyCode::AltLeft, KeyCode::Tab,
+        KeyCode::ControlLeft, KeyCode::Escape, KeyCode::AltRight, KeyCode::F4, KeyCode::KeyB]
+        .into_iter().enumerate()
+    {
+        press_key(&mut stream, 31, seq as u64 + 1, key).await;
+    }
+    key_barrier(&mut stream).await;
+    let inputs = desktop.recorded_inputs();
+    assert!(!inputs.iter().any(|e| matches!(e, RecordedInput::Key {
+        key: KeyCode::MetaLeft | KeyCode::Tab | KeyCode::Escape | KeyCode::F4, ..
+    })));
+    assert!(matches!(inputs.last(), Some(RecordedInput::Key { key: KeyCode::KeyB, pressed: true, .. })));
+}
+
+#[tokio::test]
+async fn delayed_sibling_cleanup_cannot_release_a_key_pressed_by_the_next_holder() {
+    use tokio::io::AsyncReadExt;
+    let (rt, _, desktop) = make_runtime();
+    let (mut a1, task1) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
+    let (mut a2, task2) = key_session(&rt, "mac-a", "tok-a", 32, false).await;
+    press_key(&mut a1, 31, 1, KeyCode::KeyA).await;
+    key_barrier(&mut a1).await;
+    press_key(&mut a2, 32, 1, KeyCode::KeyB).await;
+    write_message(&mut a2, &WireMessage::v1(MessageBody::Ping(Ping {
+        seq: 2, sent_at_ms: 0,
+    }))).await.unwrap();
+    a2.read_u8().await.unwrap(); // block the sibling inside Pong
+    desktop.reject_key_up(true);
+    drop(a1);
+    task1.await.unwrap();
+    assert_eq!(rt.remote_apps.controller_client_id(), None);
+    desktop.reject_key_up(false);
+    let (mut b, _task) = key_session(&rt, "mac-b", "tok-b", 33, false).await;
+    press_key(&mut b, 33, 1, KeyCode::KeyB).await;
+    key_barrier(&mut b).await;
+    drop(a2);
+    task2.await.unwrap();
+    let transitions: Vec<_> = desktop.recorded_inputs().into_iter().filter_map(|event| match event {
+        RecordedInput::Key { key: KeyCode::KeyB, pressed, .. } => Some(pressed),
+        _ => None,
+    }).collect();
+    assert_eq!(transitions, [true, false, true]);
+}
+
+#[tokio::test]
+async fn new_connection_grants_existing_read_only_application_without_takeover() {
+    let (rt, _, desktop) = make_runtime();
+    let (a, task) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
+    let (mut b1, _) = key_session(&rt, "mac-b", "tok-b", 32, true).await;
+    drop(a);
+    task.await.unwrap();
+    let (mut b2, _) = key_session(&rt, "mac-b", "tok-b", 33, false).await;
+    while !matches!(recv(&mut b1).await, MessageBody::RemoteAppState(s) if !s.read_only) {}
+    press_key(&mut b1, 32, 1, KeyCode::KeyC).await;
+    key_barrier(&mut b1).await;
+    press_key(&mut b2, 33, 1, KeyCode::KeyD).await;
+    key_barrier(&mut b2).await;
+    write_message(&mut b1, &WireMessage::v1(MessageBody::RemoteAppTakeover)).await.unwrap();
+    while !matches!(recv(&mut b1).await, MessageBody::RemoteAppState(s) if !s.read_only) {}
+    press_key(&mut b1, 32, 2, KeyCode::KeyB).await;
+    key_barrier(&mut b1).await;
+    let keys: Vec<_> = desktop.recorded_inputs().into_iter().filter_map(|event| match event {
+        RecordedInput::Key { key, pressed: true, .. } => Some(key),
+        _ => None,
+    }).collect();
+    assert_eq!(keys, [KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyB]);
+}
+
+#[tokio::test]
+async fn failed_release_survives_disconnect_and_fences_new_desktop_and_app_grants() {
+    let (rt, _, desktop) = make_runtime();
+    let mut a = spawn_session(rt.clone());
+    write_message(&mut a, &desktop_hello("mac-a", "tok-a")).await.unwrap();
+    assert!(matches!(recv(&mut a).await, MessageBody::Welcome(_)));
+    write_message(&mut a, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+        1, InputEvent::Key { key: KeyCode::KeyA, pressed: true, repeat: false },
+    )))).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while desktop.recorded_inputs().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    desktop.reject_key_up(true);
+    let reg = &rt.remote_apps;
+    let (_b, grant, _) = reg.register_app("b".into(), "mac-b".into(), "b".into(), None).unwrap();
+    assert!(reg.takeover("mac-b").is_none());
+    reg.close_client("mac-a");
+    drop(a);
+    let desk = reg.register_desktop("c", "mac-c");
+    assert_eq!(desk.borrow().0, None);
+    assert!(reg.desktop_takeover("c", "mac-c").is_none());
+    let (_d, other, _) = reg.register_app("d".into(), "mac-d".into(), "d".into(), None).unwrap();
+    assert!(grant.borrow().read_only && other.borrow().read_only);
+    assert_eq!(desktop.recorded_inputs().len(), 1);
+    desktop.reject_key_up(false);
+    assert!(reg.takeover("mac-b").is_some());
+    assert!(!grant.borrow().read_only);
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { pressed: false, .. })));
+}
+
+#[tokio::test]
+async fn resumed_desktop_rejects_a_frame_started_while_paused() {
+    use tokio::io::AsyncWriteExt;
+    let (rt, _, desktop) = make_runtime();
+    // With one byte of capacity, writing a prefix proves that the Host
+    // consumed the first byte under the paused generation.
+    let (mut a, server) = tokio::io::duplex(1);
+    let task = tokio::spawn(handle_connection(server, rt.clone()));
+    write_message(&mut a, &desktop_hello("mac-a", "tok-a")).await.unwrap();
+    assert!(matches!(recv(&mut a).await, MessageBody::Welcome(_)));
+    let key = |seq, key| WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+        seq, InputEvent::Key { key, pressed: true, repeat: false },
+    )));
+    rt.set_control_enabled(false).await.unwrap();
+    while !matches!(recv(&mut a).await, MessageBody::ControlState(s) if !s.active) {}
+    let frame = deskpane_protocol::encode_frame(&key(1, KeyCode::KeyA)).unwrap();
+    timeout(Duration::from_secs(2), a.write_all(&frame[..6])).await.unwrap().unwrap();
+    rt.set_control_enabled(true).await.unwrap();
+    while !matches!(recv(&mut a).await, MessageBody::ControlState(s) if s.active) {}
+    a.write_all(&frame[6..]).await.unwrap();
+    write_message(&mut a, &key(2, KeyCode::KeyB)).await.unwrap();
+    drop(a);
+    task.await.unwrap();
+    let inputs = desktop.recorded_inputs();
+    assert!(inputs.iter().any(|ev| matches!(ev, RecordedInput::Key { key: KeyCode::KeyB, pressed: true, .. })));
+    assert!(!inputs.iter().any(|ev| matches!(ev, RecordedInput::Key { key: KeyCode::KeyA, .. })));
+}
+
+#[tokio::test]
+async fn desktop_move_can_reenter_takeover_and_resume_does_not_promote_the_viewer() {
+    let (rt, _, desktop) = make_runtime();
+    let mut a = spawn_session(rt.clone());
+    write_message(&mut a, &desktop_hello("mac-a", "tok-a")).await.unwrap();
+    assert!(matches!(recv(&mut a).await, MessageBody::Welcome(_)));
+    let reg = rt.remote_apps.clone();
+    let (_b, grant, _) = reg.register_app("b".into(), "mac-b".into(), "b".into(), None).unwrap();
+    desktop.set_on_mouse_move(Some(Box::new(move |_| {
+        assert!(reg.takeover("mac-b").is_some());
+    })));
+    write_message(&mut a, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+        1, InputEvent::MouseMoveAbs { x: 0.3, y: 0.4 },
+    )))).await.unwrap();
+    for (policy, reason) in [(None, "taken_over"), (Some(false), "host_paused"), (Some(true), "taken_over")] {
+        if let Some(enabled) = policy {
+            rt.set_control_enabled(enabled).await.unwrap();
+        }
+        loop {
+            if let MessageBody::ControlState(state) = recv(&mut a).await {
+                assert_eq!(state.reason, reason);
+                assert!(!state.active);
+                break;
+            }
+        }
+        if policy.is_none() {
+            assert!(!grant.borrow().read_only);
+        }
+    }
+    desktop.set_on_mouse_move(None);
+    let Some(RecordedInput::MouseMove(point)) = desktop.recorded_inputs().last().cloned() else {
+        panic!("expected final desktop pointer write");
+    };
+    assert_eq!(desktop.cursor_position().unwrap(), Some((point.desktop_x, point.desktop_y)));
+    assert_eq!(rt.remote_apps.controller_client_id(), None);
+}
+
+#[tokio::test]
+async fn forced_close_drains_held_input_even_when_the_session_cannot_finish_writing() {
+    use tokio::io::AsyncReadExt;
+    for (close_all, reject_up) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (rt, _, desktop) = make_runtime();
+        // A one-byte buffer gives us a deterministic barrier inside write_message.
+        let (mut client, server) = tokio::io::duplex(1);
+        let task = tokio::spawn(handle_connection(server, rt.clone()));
+        write_message(&mut client, &app_hello("mac-a", "tok-a", SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+            stream_id: Some(31),
+        })).await.unwrap();
+        assert!(matches!(recv(&mut client).await, MessageBody::Welcome(_)));
+        write_message(&mut client, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key { key: KeyCode::KeyA, pressed: true, repeat: false },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 31 },
+        }))).await.unwrap();
+        write_message(&mut client, &WireMessage::v1(MessageBody::Ping(Ping {
+            seq: 2, sent_at_ms: 0,
+        }))).await.unwrap();
+        timeout(Duration::from_secs(2), client.read_u8()).await.unwrap().unwrap();
+        assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { pressed: true, .. })));
+        desktop.reject_key_up(reject_up);
+        assert_eq!(if close_all { rt.remote_apps.close_all() } else { rt.remote_apps.close_client("mac-a") }, 1);
+        let (_b, grant, _) = rt.remote_apps.register_app("next".into(), "mac-b".into(), "b".into(), None).unwrap();
+        assert_eq!(grant.borrow().read_only, reject_up);
+        if reject_up {
+            assert!(rt.remote_apps.takeover("mac-b").is_none());
+            desktop.reject_key_up(false);
+            assert!(rt.remote_apps.takeover("mac-b").is_some());
+        }
+        assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { pressed: false, .. })));
+        let generation = grant.borrow().generation;
+        assert!(matches!(rt.remote_apps.with_app_control("mac-b", generation, || {
+            desktop.inject_key(KeyCode::KeyA, true, false).unwrap();
+        }), deskpane_host::remote_app::ControlDispatch::Executed(())));
+        desktop.clear_recorded_inputs();
+        drop(client);
+        task.await.unwrap();
+        assert!(desktop.recorded_inputs().is_empty(), "late cleanup released the new controller's input");
+    }
+}
+
+#[tokio::test]
+async fn second_client_starts_read_only_and_can_take_over_and_revocation_closes_sessions() {
+    let (rt, _, _) = make_runtime();
+
+    let mut a = spawn_session(rt.clone());
+    write_message(
+        &mut a,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(31),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wa) = recv(&mut a).await else {
+        panic!("expected Welcome A");
+    };
+    assert!(!wa.remote_app.unwrap().read_only);
+
+    let mut b = spawn_session(rt.clone());
+    write_message(
+        &mut b,
+        &app_hello(
+            "mac-b",
+            "tok-b",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(32),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wb) = recv(&mut b).await else {
+        panic!("expected Welcome B");
+    };
+    assert!(wb.remote_app.unwrap().read_only);
+
+    // Explicit manual takeover by B.
+    write_message(&mut b, &WireMessage::v1(MessageBody::RemoteAppTakeover))
+        .await
+        .unwrap();
+    let MessageBody::RemoteAppState(sb) = recv(&mut b).await else {
+        panic!("expected takeover state for B");
+    };
+    assert!(!sb.read_only);
+    let MessageBody::RemoteAppState(sa) = recv(&mut a).await else {
+        panic!("expected read-only downgrade for A");
+    };
+    assert!(sa.read_only);
+
+    // Revoking mac-b immediately terminates B's session while A remains connected.
+    rt.remote_apps.close_client("mac-b");
+    let end_b = recv(&mut b).await;
+    assert!(matches!(
+        end_b,
+        MessageBody::Error(e) if e.code == ErrorCode::Unauthorized
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rt.remote_apps.active_app_count(), 1);
+    drop(a);
+    let _ = RemoteAppLifecycleState::Closed;
+}
+
+#[tokio::test]
+async fn desktop_receives_readonly_notice_reclaims_inplace_and_respects_initial_app_controller() {
+    let (rt, _, desktop) = make_runtime();
+
+    // 1) Desktop B connects first and holds KeyB.
+    let mut desktop_b = spawn_session(rt.clone());
+    write_message(&mut desktop_b, &desktop_hello("mac-b", "tok-b"))
+        .await
+        .unwrap();
+    let MessageBody::Welcome(wb) = recv(&mut desktop_b).await else {
+        panic!("expected desktop Welcome");
+    };
+    assert!(wb.control_enabled);
+
+    write_message(
+        &mut desktop_b,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+            1,
+            InputEvent::Key {
+                key: KeyCode::KeyB,
+                pressed: true,
+                repeat: false,
+            },
+        ))),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 2) App A connects (read-only) and takes over -> Desktop B MUST release KeyB AND receive
+    //    ControlState { active: false }!
+    let mut app_a = spawn_session(rt.clone());
+    write_message(
+        &mut app_a,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(33),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wa) = recv(&mut app_a).await else {
+        panic!("expected app Welcome");
+    };
+    assert!(wa.remote_app.unwrap().read_only);
+
+    write_message(&mut app_a, &WireMessage::v1(MessageBody::RemoteAppTakeover))
+        .await
+        .unwrap();
+    let MessageBody::RemoteAppState(sa) = recv(&mut app_a).await else {
+        panic!("expected takeover RemoteAppState");
+    };
+    assert!(!sa.read_only);
+
+    // Desktop B MUST receive ControlState { active: false } promptly (within 600ms)!
+    let mut desktop_got_readonly = false;
+    for _ in 0..4 {
+        if let MessageBody::ControlState(cs) = recv(&mut desktop_b).await {
+            if !cs.active {
+                desktop_got_readonly = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        desktop_got_readonly,
+        "Desktop B must receive ControlState(active=false) when App A takes over"
+    );
+    assert!(desktop.recorded_inputs().iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyB,
+            pressed: false,
+            ..
+        }
+    )));
+
+    // 3) Desktop B reclaims control IN PLACE on its existing connection via ControlState(active=true)!
+    write_message(
+        &mut desktop_b,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: true,
+            reason: "reclaim".into(),
+            text_control_epoch: None,
+        })),
+    )
+    .await
+    .unwrap();
+
+    // App A MUST be demoted to read_only = true!
+    let mut app_demoted = false;
+    for _ in 0..4 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut app_a).await {
+            if st.read_only {
+                app_demoted = true;
+                break;
+            }
+        }
+    }
+    assert!(app_demoted, "App A must become read-only when Desktop B reclaims");
+
+    // Desktop B's KeyC MUST now be injected cleanly, while App A's KeyA is blocked!
+    write_message(
+        &mut desktop_b,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+            2,
+            InputEvent::Key {
+                key: KeyCode::KeyC,
+                pressed: true,
+                repeat: false,
+            },
+        ))),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut app_a,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 33 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap = desktop.recorded_inputs();
+    assert!(
+        snap.iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyC,
+                pressed: true,
+                ..
+            }
+        )),
+        "Desktop B must be able to inject KeyC after in-place reclaim"
+    );
+    assert!(
+        !snap.iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                ..
+            }
+        )),
+        "App A must not inject KeyA after Desktop B reclaimed control"
+    );
+
+    // 4) Separate runtime: App A connects FIRST -> Desktop B connects AFTER ->
+    //    Desktop B MUST receive Welcome.control_enabled == false!
+    let (rt2, _, _) = make_runtime();
+    let mut app_first = spawn_session(rt2.clone());
+    write_message(
+        &mut app_first,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(34),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wa2) = recv(&mut app_first).await else {
+        panic!("expected app Welcome");
+    };
+    assert!(!wa2.remote_app.unwrap().read_only);
+
+    let mut desk_second = spawn_session(rt2.clone());
+    write_message(&mut desk_second, &desktop_hello("mac-b", "tok-b"))
+        .await
+        .unwrap();
+    let MessageBody::Welcome(wb2) = recv(&mut desk_second).await else {
+        panic!("expected desktop Welcome");
+    };
+    assert!(
+        !wb2.control_enabled,
+        "Desktop B connecting while App A holds control must receive Welcome.control_enabled = false"
+    );
+}
+
+#[tokio::test]
+async fn rapid_synchronous_handoffs_release_held_keys_both_ways_and_void_partial_old_input() {
+    let (rt, _, desktop) = make_runtime();
+
+    // Connect App A (controller) and Desktop B (read-only).
+    let mut app_a = spawn_session(rt.clone());
+    write_message(
+        &mut app_a,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(35),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut app_a).await else {
+        panic!("expected app Welcome");
+    };
+
+    let mut desktop_b = spawn_session(rt.clone());
+    write_message(&mut desktop_b, &desktop_hello("mac-b", "tok-b"))
+        .await
+        .unwrap();
+    let MessageBody::Welcome(wb) = recv(&mut desktop_b).await else {
+        panic!("expected desktop Welcome");
+    };
+    assert!(!wb.control_enabled);
+
+    // 1) App A holds KeyA -> synchronous rapid takeover(B) then takeover(A) -> KeyA Up MUST fire!
+    write_message(
+        &mut app_a,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 35 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(desktop.recorded_inputs().iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyA,
+            pressed: true,
+            ..
+        }
+    )));
+
+    assert!(rt.remote_apps.takeover("mac-b").is_some());
+    assert!(rt.remote_apps.takeover("mac-a").is_some());
+    assert!(
+        desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyA,
+                pressed: false,
+                ..
+            }
+        )),
+        "synchronous A->B->A handoff must still release held KeyA"
+    );
+
+    // 2) Pre-handoff partial KeyC frame: send first 6 bytes of KeyC Down on App A,
+    //    run two rapid handoffs (A -> B -> A), then finish KeyC Down + send Ping + KeyD Down.
+    //    Pong must succeed, stale KeyC MUST NOT execute, fresh KeyD MUST execute!
+    let key_c_frame = encode_frame(&WireMessage::v1(MessageBody::InputEvent(
+        InputEventMessage {
+            seq: 2,
+            event: InputEvent::Key {
+                key: KeyCode::KeyC,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 35 },
+        },
+    )))
+    .unwrap();
+    app_a.write_all(&key_c_frame[..6]).await.unwrap();
+    app_a.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert!(rt.remote_apps.takeover("mac-b").is_some());
+    assert!(rt.remote_apps.takeover("mac-a").is_some());
+
+    app_a.write_all(&key_c_frame[6..]).await.unwrap();
+    app_a.flush().await.unwrap();
+    write_message(
+        &mut app_a,
+        &WireMessage::v1(MessageBody::Ping(Ping {
+            seq: 77,
+            sent_at_ms: 100,
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut app_a,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 3,
+            event: InputEvent::Key {
+                key: KeyCode::KeyD,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 35 },
+        })),
+    )
+    .await
+    .unwrap();
+
+    let mut saw_pong = false;
+    for _ in 0..5 {
+        if matches!(recv(&mut app_a).await, MessageBody::Pong(p) if p.seq == 77) {
+            saw_pong = true;
+            break;
+        }
+    }
+    assert!(saw_pong, "framing must stay synced and answer Pong");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let snap = desktop.recorded_inputs();
+    assert!(
+        !snap.iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyC,
+                pressed: true,
+                ..
+            }
+        )),
+        "pre-handoff partial KeyC frame must be voided after handoffs"
+    );
+    assert!(
+        snap.iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyD,
+                pressed: true,
+                ..
+            }
+        )),
+        "fresh post-handoff KeyD must still execute cleanly"
+    );
+
+    // 3) Reverse direction: Desktop B reclaims, holds KeyB, synchronous B -> A -> B -> KeyB Up MUST fire!
+    write_message(
+        &mut desktop_b,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: true,
+            reason: "reclaim".into(),
+            text_control_epoch: None,
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    write_message(
+        &mut desktop_b,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+            1,
+            InputEvent::Key {
+                key: KeyCode::KeyB,
+                pressed: true,
+                repeat: false,
+            },
+        ))),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(desktop.recorded_inputs().iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyB,
+            pressed: true,
+            ..
+        }
+    )));
+
+    assert!(rt.remote_apps.takeover("mac-a").is_some());
+    assert!(rt.remote_apps.takeover("mac-b").is_some());
+    assert!(
+        desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyB,
+                pressed: false,
+                ..
+            }
+        )),
+        "synchronous B->A->B handoff must release held desktop KeyB"
+    );
+}
+
+#[tokio::test]
+async fn pointer_move_failure_aborts_click_and_wheel_dispatch() {
+    struct FailingMoveDesktop {
+        inner: Arc<MockDesktopBackend>,
+        fail_move: Arc<AtomicBool>,
+    }
+
+    impl DesktopBackend for FailingMoveDesktop {
+        fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
+            self.inner.list_displays()
+        }
+        fn inject_key(&self, key: KeyCode, pressed: bool, repeat: bool) -> Result<(), String> {
+            self.inner.inject_key(key, pressed, repeat)
+        }
+        fn inject_mouse_move(&self, point: VirtualPoint) -> Result<(), String> {
+            if self.fail_move.load(Ordering::Acquire) {
+                return Err("simulated cursor positioning failure".into());
+            }
+            self.inner.inject_mouse_move(point)
+        }
+        fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), String> {
+            self.inner.inject_mouse_button(button, pressed)
+        }
+        fn inject_mouse_wheel(&self, delta_x: i32, delta_y: i32) -> Result<(), String> {
+            self.inner.inject_mouse_wheel(delta_x, delta_y)
+        }
+        fn set_clipboard_text(&self, text: &str) -> Result<(), String> {
+            self.inner.set_clipboard_text(text)
+        }
+        fn get_clipboard_text(&self) -> Result<Option<String>, String> {
+            self.inner.get_clipboard_text()
+        }
+        fn subscribe_clipboard_changes(&self) -> tokio::sync::broadcast::Receiver<String> {
+            self.inner.subscribe_clipboard_changes()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path().to_path_buf()).unwrap();
+    let mut state = HostState::default();
+    state.paired_clients.push(PairedClient {
+        kind: deskpane_protocol::code::Kind::App,
+        client_id: "mac-a".into(),
+        client_name: "Mac A".into(),
+        auth_token: "tok-a".into(),
+        clipboard_enabled: true,
+        terminal_enabled: true,
+        file_transfer_enabled: true,
+        gamepad_enabled: true,
+        gamepad_revision: 0,
+        paired_at_unix: 1,
+    });
+    store.save_state(&state).unwrap();
+
+    let inner_desktop = Arc::new(MockDesktopBackend::default());
+    let fail_move = Arc::new(AtomicBool::new(false));
+    let failing_desktop: Arc<dyn DesktopBackend> = Arc::new(FailingMoveDesktop {
+        inner: inner_desktop.clone(),
+        fail_move: fail_move.clone(),
+    });
+    let mock_apps = Arc::new(MockRemoteAppBackend::with_sample_apps());
+    let mut rt = HostRuntime::new(store, state, failing_desktop, None);
+    rt.remote_app_backend = mock_apps;
+    let rt = Arc::new(rt);
+
+    let mut s = spawn_session(rt);
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(36),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+
+    // Establish pointer sample first, then arm inject_mouse_move failure.
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 36 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let baseline = inner_desktop.recorded_inputs().len();
+
+    fail_move.store(true, Ordering::Release);
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 2,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 36 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 3,
+            event: InputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: -120,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 36 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        inner_desktop.recorded_inputs().len(),
+        baseline,
+        "failed pointer move must abort both MouseDown and MouseWheel dispatch"
+    );
+}
+
+#[tokio::test]
+async fn temporarily_hidden_cloaked_or_untitled_window_reports_unavailable_and_recovers() {
+    let (rt, mock_apps, desktop) = make_runtime();
+
+    let mut s = spawn_session(rt.clone());
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(37),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+
+    // 1) Temporarily hide window -> MUST transition to Unavailable (NOT Closed/EOF!)
+    //    and report audio isolation unavailable.
+    mock_apps.state.lock().unwrap().nodes[0].is_visible = false;
+    let mut saw_hidden_unavailable = false;
+    for _ in 0..4 {
+        match recv(&mut s).await {
+            MessageBody::RemoteAppState(st)
+                if st.state == RemoteAppLifecycleState::Unavailable =>
+            {
+                assert!(matches!(
+                    st.audio_isolation,
+                    RemoteAppAudioIsolation::Unavailable { .. }
+                ));
+                saw_hidden_unavailable = true;
+                break;
+            }
+            MessageBody::AudioStreamStatus(ast) => {
+                assert_eq!(ast.state, AudioStreamState::Unsupported);
+            }
+            other => panic!("unexpected message while hiding window: {other:?}"),
+        }
+    }
+    assert!(saw_hidden_unavailable, "expected Unavailable state for hidden window");
+
+    // 2) Restore visibility, then cloak -> remains alive (still Unavailable, Ping -> Pong works!).
+    {
+        let mut st = mock_apps.state.lock().unwrap();
+        st.nodes[0].is_visible = true;
+        st.nodes[0].is_cloaked = true;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::Ping(Ping {
+            seq: 1,
+            sent_at_ms: 10,
+        })),
+    )
+    .await
+    .unwrap();
+    let mut saw_pong = false;
+    for _ in 0..4 {
+        match recv(&mut s).await {
+            MessageBody::Pong(p) if p.seq == 1 => {
+                saw_pong = true;
+                break;
+            }
+            MessageBody::RemoteAppState(st) => {
+                assert_ne!(st.state, RemoteAppLifecycleState::Closed);
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_pong, "cloaked window must stay alive, not close with EOF");
+
+    // 3) Uncloak, clear title temporarily -> still alive (Unavailable, NOT Closed/EOF!).
+    {
+        let mut st = mock_apps.state.lock().unwrap();
+        st.nodes[0].is_cloaked = false;
+        st.nodes[0].title.clear();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::Ping(Ping {
+            seq: 2,
+            sent_at_ms: 20,
+        })),
+    )
+    .await
+    .unwrap();
+    let mut saw_pong2 = false;
+    for _ in 0..4 {
+        match recv(&mut s).await {
+            MessageBody::Pong(p) if p.seq == 2 => {
+                saw_pong2 = true;
+                break;
+            }
+            MessageBody::RemoteAppState(st) => {
+                assert_ne!(st.state, RemoteAppLifecycleState::Closed);
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_pong2, "untitled window must stay alive, not close with EOF");
+
+    // 4) Restore title -> recovers seamlessly back to Active and accepts input again!
+    mock_apps.state.lock().unwrap().nodes[0].title = "Existing Document - Notepad".into();
+    let mut recovered_active = false;
+    for _ in 0..5 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut s).await {
+            if st.state == RemoteAppLifecycleState::Active {
+                recovered_active = true;
+                break;
+            }
+        }
+    }
+    assert!(recovered_active, "window must recover to Active once visible and titled again");
+
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 37 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(desktop.recorded_inputs().iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyA,
+            pressed: true,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn desktop_sibling_app_reclaim_restores_desktop_control_without_promoting_viewers() {
+    let (rt, _mock_apps, desktop) = make_runtime();
+    {
+        let mut st = rt.state.lock().await;
+        st.paired_clients.push(PairedClient {
+            kind: deskpane_protocol::code::Kind::App,
+            client_id: "mac-c".into(),
+            client_name: "Mac C".into(),
+            auth_token: "tok-c".into(),
+            clipboard_enabled: true,
+            terminal_enabled: true,
+            file_transfer_enabled: true,
+            gamepad_enabled: true,
+            gamepad_revision: 0,
+            paired_at_unix: 3,
+        });
+        rt.store.save_state(&st).unwrap();
+    }
+
+    // 1) Desktop B connects and holds initial control.
+    let mut desk_b = spawn_session(rt.clone());
+    write_message(&mut desk_b, &app_hello("mac-b", "tok-b", SessionRequest::Desktop))
+        .await
+        .unwrap();
+    let MessageBody::Welcome(wb) = recv(&mut desk_b).await else {
+        panic!("expected Desktop B Welcome");
+    };
+    assert!(wb.control_enabled);
+
+    // 2) App A (different client) connects read-only, plus Viewer C connects read-only.
+    let mut app_a = spawn_session(rt.clone());
+    write_message(
+        &mut app_a,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(40),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wa) = recv(&mut app_a).await else {
+        panic!("expected App A Welcome");
+    };
+    assert!(wa.remote_app.unwrap().read_only);
+
+    let mut viewer_c = spawn_session(rt.clone());
+    write_message(
+        &mut viewer_c,
+        &app_hello(
+            "mac-c",
+            "tok-c",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(41),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wc) = recv(&mut viewer_c).await else {
+        panic!("expected Viewer C Welcome");
+    };
+    assert!(wc.remote_app.unwrap().read_only);
+
+    // 3) App A takes over -> Desktop B receives ControlState(active=false).
+    write_message(&mut app_a, &WireMessage::v1(MessageBody::RemoteAppTakeover))
+        .await
+        .unwrap();
+    let MessageBody::RemoteAppState(a_active) = recv(&mut app_a).await else {
+        panic!("expected App A active state");
+    };
+    assert!(!a_active.read_only);
+    let mut desk_b_revoked = false;
+    for _ in 0..6 {
+        if let MessageBody::ControlState(cs) = recv(&mut desk_b).await {
+            if !cs.active {
+                desk_b_revoked = true;
+                break;
+            }
+        }
+    }
+    assert!(desk_b_revoked, "Desktop B must receive ControlState(active=false)");
+
+    // 4) B's sibling App session (same client_id = "mac-b") connects and explicitly reclaims!
+    let mut app_b = spawn_session(rt.clone());
+    write_message(
+        &mut app_b,
+        &app_hello(
+            "mac-b",
+            "tok-b",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(42),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wab) = recv(&mut app_b).await else {
+        panic!("expected App B Welcome");
+    };
+    assert!(wab.remote_app.unwrap().read_only);
+
+    write_message(&mut app_b, &WireMessage::v1(MessageBody::RemoteAppTakeover))
+        .await
+        .unwrap();
+    let MessageBody::RemoteAppState(b_app_writable) = recv(&mut app_b).await else {
+        panic!("expected App B writable state");
+    };
+    assert!(!b_app_writable.read_only);
+
+    // Original Desktop B MUST receive ControlState(active=true) within 500ms and KeyD MUST work!
+    let reclaimed = timeout(Duration::from_millis(500), async {
+        loop {
+            if let MessageBody::ControlState(cs) = recv(&mut desk_b).await {
+                if cs.active {
+                    return true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Desktop B must receive ControlState(active=true) after sibling App B reclaim");
+    assert!(reclaimed);
+
+    desktop.clear_recorded_inputs();
+    write_message(
+        &mut desk_b,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyD,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Display { display_id: None },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyD,
+                pressed: true,
+                ..
+            }
+        )),
+        "Desktop B KeyD must execute after sibling App B reclaim"
+    );
+
+    // 5) When B's Desktop and App disconnect, ordinary read-only Viewer C MUST NOT auto-promote!
+    drop(desk_b);
+    drop(app_b);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(rt.remote_apps.controller_client_id(), None);
+    desktop.clear_recorded_inputs();
+    write_message(
+        &mut viewer_c,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyE,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 41 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        desktop.recorded_inputs().is_empty(),
+        "ordinary viewer must never auto-acquire control when controller disconnects"
+    );
+}
+
+#[tokio::test]
+async fn desktop_fragmented_input_across_aba_handoff_notifies_and_voids_old_frame() {
+    let (rt, _mock_apps, desktop) = make_runtime();
+
+    let mut desk_b = spawn_session(rt.clone());
+    write_message(&mut desk_b, &app_hello("mac-b", "tok-b", SessionRequest::Desktop))
+        .await
+        .unwrap();
+    let MessageBody::Welcome(wb) = recv(&mut desk_b).await else {
+        panic!("expected Desktop B Welcome");
+    };
+    assert!(wb.control_enabled);
+
+    let mut app_a = spawn_session(rt.clone());
+    write_message(
+        &mut app_a,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(43),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut app_a).await else {
+        panic!("expected App A Welcome");
+    };
+
+    // Desktop B starts sending a fragmented KeyC frame (first 6 bytes).
+    let old_key_c = deskpane_protocol::encode_frame(&WireMessage::v1(MessageBody::InputEvent(
+        InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyC,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Display { display_id: None },
+        },
+    )))
+    .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut desk_b, &old_key_c[..6])
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::flush(&mut desk_b).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Direct handoff B -> A -> B, asserting notifications at each step!
+    assert!(rt.remote_apps.takeover("mac-a").is_some());
+    let saw_false = timeout(Duration::from_millis(500), async {
+        loop {
+            if let MessageBody::ControlState(cs) = recv(&mut desk_b).await {
+                if !cs.active {
+                    return true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Desktop B must receive ControlState(active=false)");
+    assert!(saw_false);
+
+    assert!(rt.remote_apps.takeover("mac-b").is_some());
+    let saw_true = timeout(Duration::from_millis(500), async {
+        loop {
+            if let MessageBody::ControlState(cs) = recv(&mut desk_b).await {
+                if cs.active {
+                    return true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Desktop B must receive ControlState(active=true) on reclaim");
+    assert!(saw_true);
+
+    // Complete old fragmented KeyC -> MUST be dropped; new KeyD -> MUST execute!
+    desktop.clear_recorded_inputs();
+    tokio::io::AsyncWriteExt::write_all(&mut desk_b, &old_key_c[6..])
+        .await
+        .unwrap();
+    write_message(
+        &mut desk_b,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 2,
+            event: InputEvent::Key {
+                key: KeyCode::KeyD,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Display { display_id: None },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let inputs = desktop.recorded_inputs();
+    assert!(
+        !inputs.iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyC,
+                ..
+            }
+        )),
+        "pre-handoff fragmented desktop KeyC must be dropped, inputs={inputs:?}"
+    );
+    assert!(
+        inputs.iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyD,
+                pressed: true,
+                ..
+            }
+        )),
+        "post-reclaim desktop KeyD must execute, inputs={inputs:?}"
+    );
+}
+
+#[tokio::test]
+async fn mid_move_handoff_during_click_and_wheel_avoids_deadlock_and_suppresses_input() {
+    let (rt, _mock_apps, desktop) = make_runtime();
+
+    let mut app_a = spawn_session(rt.clone());
+    write_message(
+        &mut app_a,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(44),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wa) = recv(&mut app_a).await else {
+        panic!("expected App A Welcome");
+    };
+    assert!(!wa.remote_app.unwrap().read_only);
+
+    let mut desk_b = spawn_session(rt.clone());
+    write_message(&mut desk_b, &app_hello("mac-b", "tok-b", SessionRequest::Desktop))
+        .await
+        .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut desk_b).await else {
+        panic!("expected Desktop B Welcome");
+    };
+
+    // 1st inject_mouse_move establishes pointer inside window A.
+    write_message(
+        &mut app_a,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 44 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    desktop.clear_recorded_inputs();
+
+    // Arm synchronous B -> A handoff INSIDE the 2nd inject_mouse_move (pre-click move).
+    let handoff_fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rt_hook = rt.clone();
+    let fired_click = handoff_fired.clone();
+    desktop.set_on_mouse_move(Some(Box::new(move |_| {
+        if fired_click.fetch_add(1, Ordering::AcqRel) == 0 {
+            assert!(rt_hook.remote_apps.takeover("mac-b").is_some());
+            assert!(rt_hook.remote_apps.takeover("mac-a").is_some());
+        }
+    })));
+
+    // Send MouseDown + MouseUp -> hook runs on same thread without deadlock, and NEITHER Down nor Up fires!
+    write_message(
+        &mut app_a,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 2,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 44 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut app_a,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 3,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 44 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(handoff_fired.load(Ordering::Acquire), 1);
+    let after_click = desktop.recorded_inputs();
+    assert!(
+        !after_click
+            .iter()
+            .any(|e| matches!(e, RecordedInput::MouseButton { .. })),
+        "mid-move handoff during click must suppress both Down and Up, inputs={after_click:?}"
+    );
+
+    // Re-arm synchronous B -> A handoff INSIDE MouseWheel's inject_mouse_move.
+    desktop.clear_recorded_inputs();
+    let wheel_fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rt_hook2 = rt.clone();
+    let fired_wheel = wheel_fired.clone();
+    desktop.set_on_mouse_move(Some(Box::new(move |_| {
+        if fired_wheel.fetch_add(1, Ordering::AcqRel) == 0 {
+            assert!(rt_hook2.remote_apps.takeover("mac-b").is_some());
+            assert!(rt_hook2.remote_apps.takeover("mac-a").is_some());
+        }
+    })));
+    write_message(
+        &mut app_a,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 4,
+            event: InputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: -120,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 44 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    desktop.set_on_mouse_move(None);
+    assert_eq!(wheel_fired.load(Ordering::Acquire), 1);
+    let after_wheel = desktop.recorded_inputs();
+    assert!(
+        !after_wheel
+            .iter()
+            .any(|e| matches!(e, RecordedInput::MouseWheel { .. })),
+        "mid-move handoff during wheel must suppress MouseWheel, inputs={after_wheel:?}"
+    );
+}
+
+#[tokio::test]
+async fn readonly_fragmented_input_is_voided_on_direct_and_sibling_takeover_while_new_input_works() {
+    let (rt, _mock_apps, desktop) = make_runtime();
+
+    // Desktop B holds initial control.
+    let mut desk_b = spawn_session(rt.clone());
+    write_message(&mut desk_b, &app_hello("mac-b", "tok-b", SessionRequest::Desktop))
+        .await
+        .unwrap();
+    let MessageBody::Welcome(wb) = recv(&mut desk_b).await else {
+        panic!("expected Desktop B Welcome");
+    };
+    assert!(wb.control_enabled);
+
+    // App A1 (read-only) and sibling App A2 (same client_id = "mac-a", read-only).
+    let mut app_a1 = spawn_session(rt.clone());
+    write_message(
+        &mut app_a1,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(45),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wa1) = recv(&mut app_a1).await else {
+        panic!("expected App A1 Welcome");
+    };
+    assert!(wa1.remote_app.unwrap().read_only);
+
+    let mut app_a2 = spawn_session(rt.clone());
+    write_message(
+        &mut app_a2,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(46),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(wa2) = recv(&mut app_a2).await else {
+        panic!("expected App A2 Welcome");
+    };
+    assert!(wa2.remote_app.unwrap().read_only);
+
+    // Part 1 (reader_becomes_controller): Read-only A1 sends first 6 bytes of KeyC,
+    // then direct takeover grants A control, then A1 finishes KeyC + sends new KeyD.
+    let key_c = deskpane_protocol::encode_frame(&WireMessage::v1(MessageBody::InputEvent(
+        InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode::KeyC,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 45 },
+        },
+    )))
+    .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut app_a1, &key_c[..6])
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::flush(&mut app_a1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert!(rt.remote_apps.takeover("mac-a").is_some());
+    let MessageBody::RemoteAppState(st_a1) = recv(&mut app_a1).await else {
+        panic!("expected A1 writable update");
+    };
+    assert!(!st_a1.read_only);
+
+    desktop.clear_recorded_inputs();
+    tokio::io::AsyncWriteExt::write_all(&mut app_a1, &key_c[6..])
+        .await
+        .unwrap();
+    write_message(
+        &mut app_a1,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 2,
+            event: InputEvent::Key {
+                key: KeyCode::KeyD,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 45 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let part1 = desktop.recorded_inputs();
+    assert!(
+        !part1
+            .iter()
+            .any(|e| matches!(e, RecordedInput::Key { key: KeyCode::KeyC, .. })),
+        "read-only pre-takeover fragmented KeyC must be dropped, inputs={part1:?}"
+    );
+    assert!(
+        part1.iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyD,
+                pressed: true,
+                ..
+            }
+        )),
+        "post-takeover KeyD must execute, inputs={part1:?}"
+    );
+
+    // Part 2 (readonly_fragment_real_takeover): Desktop B reclaims control; read-only A1
+    // sends first 6 bytes of KeyE; sibling App A2 sends RemoteAppTakeover over the wire;
+    // A1 receives writable notice and completes KeyE + sends new KeyF.
+    write_message(
+        &mut desk_b,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            text_control_epoch: None,
+            active: true,
+            reason: "reclaim".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    let mut a1_ro = false;
+    for _ in 0..4 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut app_a1).await {
+            if st.read_only {
+                a1_ro = true;
+                break;
+            }
+        }
+    }
+    assert!(a1_ro, "A1 must transition to read_only after Desktop B reclaims");
+
+    let key_e = deskpane_protocol::encode_frame(&WireMessage::v1(MessageBody::InputEvent(
+        InputEventMessage {
+            seq: 3,
+            event: InputEvent::Key {
+                key: KeyCode::KeyE,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 45 },
+        },
+    )))
+    .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut app_a1, &key_e[..6])
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::flush(&mut app_a1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    write_message(&mut app_a2, &WireMessage::v1(MessageBody::RemoteAppTakeover))
+        .await
+        .unwrap();
+    let mut a1_writable = false;
+    for _ in 0..4 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut app_a1).await {
+            if !st.read_only {
+                a1_writable = true;
+                break;
+            }
+        }
+    }
+    assert!(a1_writable, "A1 must receive writable state after sibling A2 takeover");
+
+    desktop.clear_recorded_inputs();
+    tokio::io::AsyncWriteExt::write_all(&mut app_a1, &key_e[6..])
+        .await
+        .unwrap();
+    write_message(
+        &mut app_a1,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 4,
+            event: InputEvent::Key {
+                key: KeyCode::KeyF,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 45 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let part2 = desktop.recorded_inputs();
+    assert!(
+        !part2
+            .iter()
+            .any(|e| matches!(e, RecordedInput::Key { key: KeyCode::KeyE, .. })),
+        "read-only pre-sibling-takeover KeyE must be dropped, inputs={part2:?}"
+    );
+    assert!(
+        part2.iter().any(|e| matches!(
+            e,
+            RecordedInput::Key {
+                key: KeyCode::KeyF,
+                pressed: true,
+                ..
+            }
+        )),
+        "post-sibling-takeover KeyF must execute, inputs={part2:?}"
+    );
+}
+
+#[tokio::test]
+async fn constrained_cursor_mismatch_suppresses_click_and_wheel_even_when_move_returns_ok() {
+    let (rt, _mock_apps, desktop) = make_runtime();
+
+    let mut s = spawn_session(rt);
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(47),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+
+    // Establish pointer sample at window center (600, 410).
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 47 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    desktop.clear_recorded_inputs();
+
+    // Simulate OS cursor constrained at (20, 20) even though inject_mouse_move returns Ok(()).
+    desktop.set_constrained_cursor(Some((20, 20)));
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 2,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 47 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 3,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 47 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 4,
+            event: InputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: -120,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 47 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let constrained_inputs = desktop.recorded_inputs();
+    assert!(
+        !constrained_inputs.iter().any(|e| matches!(
+            e,
+            RecordedInput::MouseButton { .. } | RecordedInput::MouseWheel { .. }
+        )),
+        "constrained cursor mismatch (20,20 vs 600,410) must suppress click and wheel, inputs={constrained_inputs:?}"
+    );
+
+    // Removing the constraint restores normal click and wheel delivery.
+    desktop.set_constrained_cursor(None);
+    desktop.clear_recorded_inputs();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 5,
+            event: InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 47 },
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut s,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 6,
+            event: InputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: -120,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 47 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let normal_inputs = desktop.recorded_inputs();
+    assert!(normal_inputs.iter().any(|e| matches!(
+        e,
+        RecordedInput::MouseButton {
+            button: MouseButton::Left,
+            pressed: true
+        }
+    )));
+    assert!(normal_inputs
+        .iter()
+        .any(|e| matches!(e, RecordedInput::MouseWheel { delta_y: -120, .. })));
+}
+
+#[tokio::test]
+async fn shared_pid_audio_stops_immediately_when_bound_window_becomes_hidden_cloaked_or_untitled() {
+    #[derive(Clone, Copy, Debug)]
+    enum DegradeMode {
+        Hidden,
+        Cloaked,
+        Untitled,
+    }
+    struct StoppingAudioHandle {
+        stop: Arc<AtomicBool>,
+    }
+    impl AudioStreamProducerHandle for StoppingAudioHandle {
+        fn stop(&self) {
+            self.stop.store(true, Ordering::Release);
+        }
+    }
+    struct StoppingAudioProvider {
+        stopped: Arc<AtomicBool>,
+    }
+    impl AudioStreamProvider for StoppingAudioProvider {
+        fn start_stream(
+            &self,
+            config: AudioCaptureConfig,
+            event_tx: mpsc::Sender<AudioPipelineEvent>,
+        ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_task = stop.clone();
+            let stopped_obs = self.stopped.clone();
+            tokio::spawn(async move {
+                let _ = event_tx
+                    .send(AudioPipelineEvent::Started {
+                        stream_id: config.stream_id,
+                        codec: config.codec,
+                        sample_rate: config.sample_rate,
+                        channels: config.channels,
+                        frame_duration_ms: config.frame_duration_ms,
+                        bitrate_bps: config.bitrate_bps,
+                        device_name: "MockProcessLoopback".into(),
+                    })
+                    .await;
+                let mut ts = 0u64;
+                while !stop_task.load(Ordering::Acquire) {
+                    let frame = EncodedAudioFrame {
+                        stream_id: config.stream_id,
+                        codec: config.codec,
+                        sample_rate: config.sample_rate,
+                        channels: config.channels,
+                        payload: vec![0xBB; 48],
+                        capture_ts_us: ts,
+                        frame_samples_per_channel: 240,
+                        input_peak_linear: 0.2,
+                    };
+                    if event_tx.send(AudioPipelineEvent::Frame(frame)).await.is_err() {
+                        break;
+                    }
+                    ts += 5_000;
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                }
+                stopped_obs.store(true, Ordering::Release);
+            });
+            Ok(Box::new(StoppingAudioHandle { stop }))
+        }
+    }
+
+    for (idx, mode) in [
+        DegradeMode::Hidden,
+        DegradeMode::Cloaked,
+        DegradeMode::Untitled,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stream_id = 48 + idx as u16;
+        let stopped_flag = Arc::new(AtomicBool::new(false));
+        let provider: Arc<dyn AudioStreamProvider> = Arc::new(StoppingAudioProvider {
+            stopped: stopped_flag.clone(),
+        });
+        let (rt, mock_apps, _) = make_runtime_with_media(None, Some(provider));
+        let (ep_a, ep_b, host_conn, client_conn) = loopback_iroh_pair().await;
+
+        let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+        let rt_task = rt.clone();
+        let control_rx = rt.control_tx.subscribe();
+        let hello = app_hello_struct(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(stream_id),
+            },
+        );
+        tokio::spawn(async move {
+            handle_remote_app_session(
+                &mut server_stream,
+                rt_task,
+                hello,
+                RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                Some(stream_id),
+                Some(host_conn),
+                None,
+                control_rx,
+            )
+            .await;
+        });
+
+        let MessageBody::Welcome(_) = recv(&mut client_stream).await else {
+            panic!("expected Welcome for {mode:?}");
+        };
+        write_message(
+            &mut client_stream,
+            &WireMessage::v1(MessageBody::StartAudioStream(StartAudioStream {
+                stream_id,
+                codec: AudioCodec::Opus,
+                capture_mode: AudioCaptureMode::ProcessLoopback { pid: 4100 },
+                ..StartAudioStream::default_low_latency()
+            })),
+        )
+        .await
+        .unwrap();
+
+        let (hdr, payload) = timeout(Duration::from_secs(2), read_media_datagram(&client_conn))
+            .await
+            .expect("expected initial Opus datagram")
+            .unwrap();
+        assert!(hdr.valid_audio(payload.len()));
+
+        // Add visible sibling window B sharing PID 4100 AND degrade bound window A
+        // (hidden, cloaked, or untitled) simultaneously.
+        {
+            let mut st = mock_apps.state.lock().unwrap();
+            let a = st.nodes.iter_mut().find(|n| n.hwnd == 0x1000).unwrap();
+            match mode {
+                DegradeMode::Hidden => a.is_visible = false,
+                DegradeMode::Cloaked => a.is_cloaked = true,
+                DegradeMode::Untitled => a.title.clear(),
+            }
+        }
+        mock_apps.add_window(
+            WindowNode {
+                hwnd: 0x1400 + idx as u64,
+                pid: 4100,
+                thread_id: 100,
+                owner_hwnd: 0,
+                root_owner_hwnd: 0,
+                class_name: "Notepad".into(),
+                is_popup: false,
+                is_tool_window: false,
+                is_app_window: true,
+                is_visible: true,
+                is_minimized: false,
+                is_cloaked: false,
+                is_elevated: false,
+                is_protected: false,
+                rect: RemoteWindowRect {
+                    x: 1120,
+                    y: 90,
+                    width: 800,
+                    height: 600,
+                },
+                title: "Sibling Window B".into(),
+                app_name: "Notepad".into(),
+                dpi_scale: 1.0,
+            },
+            Some("app:notepad".into()),
+        );
+
+        let mut saw_unsupported = false;
+        let mut saw_unavailable_state = false;
+        for _ in 0..10 {
+            match recv(&mut client_stream).await {
+                MessageBody::AudioStreamStatus(st)
+                    if st.state == AudioStreamState::Unsupported =>
+                {
+                    saw_unsupported = true;
+                }
+                MessageBody::RemoteAppState(st)
+                    if st.state == RemoteAppLifecycleState::Unavailable =>
+                {
+                    assert!(
+                        matches!(st.audio_isolation, RemoteAppAudioIsolation::Unavailable { .. }),
+                        "{mode:?}: degraded bound window with visible sibling must report audio Unavailable, got {:?}",
+                        st.audio_isolation
+                    );
+                    saw_unavailable_state = true;
+                }
+                _ => {}
+            }
+            if saw_unsupported && saw_unavailable_state {
+                break;
+            }
+        }
+        assert!(saw_unsupported, "{mode:?}: expected AudioStreamStatus::Unsupported");
+        assert!(saw_unavailable_state, "{mode:?}: expected RemoteAppState::Unavailable");
+
+        // Drain any in-flight datagrams and assert 0 further packets arrive!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        while timeout(Duration::from_millis(15), read_media_datagram(&client_conn))
+            .await
+            .is_ok()
+        {}
+        assert!(
+            timeout(Duration::from_millis(100), read_media_datagram(&client_conn))
+                .await
+                .is_err(),
+            "{mode:?}: audio datagrams must stop completely when ownership is uncertain"
+        );
+        assert!(
+            stopped_flag.load(Ordering::Acquire),
+            "{mode:?}: audio producer must be stopped"
+        );
+
+        drop(client_stream);
+        ep_a.close().await;
+        ep_b.close().await;
+    }
+}
+
+#[tokio::test]
+async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recovery() {
+    struct SyntheticVideoHandle {
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        cached: deskpane_media_win::pipeline::CaptureGeneration,
+        sink: Arc<VideoSink>,
+    }
+    impl VideoStreamProducerHandle for SyntheticVideoHandle {
+        fn stop(&self) {}
+        fn request_idr(&self) {
+            self.requests.fetch_add(1, Ordering::AcqRel);
+            // A real idle encoder can re-encode the last surface with a new timestamp.
+            self.sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+                recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+                capture_ts_us: 999_999, width: 802, height: 602, annex_b: vec![0x99; 40],
+            }, self.cached.clone()));
+        }
+    }
+    struct SyntheticVideoProvider {
+        sinks: Arc<Mutex<Vec<Arc<VideoSink>>>>,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl VideoStreamProvider for SyntheticVideoProvider {
+        fn start_stream(
+            &self,
+            _config: StreamPipelineConfig,
+            sink: VideoSink,
+        ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            let sink = Arc::new(sink);
+            self.sinks.lock().unwrap().push(sink.clone());
+            Ok(Box::new(SyntheticVideoHandle {
+                cached: sink.window_capture_generation().unwrap(),
+                requests: self.requests.clone(),
+                sink,
+            }))
+        }
+    }
+
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sinks = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn VideoStreamProvider> = Arc::new(SyntheticVideoProvider {
+        sinks: sinks.clone(), requests: requests.clone(),
+    });
+    let (rt, mock_apps, desktop) = make_runtime_with_media(Some(provider), None);
+    let (ep_a, ep_b, host_conn, client_conn) = loopback_iroh_pair().await;
+
+    let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_task = rt.clone();
+    let control_rx = rt.control_tx.subscribe();
+    let hello = app_hello_struct(
+        "mac-a",
+        "tok-a",
+        SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach {
+                window_id: "win:00001000:4100:1".into(),
+            },
+            stream_id: Some(52),
+        },
+    );
+    tokio::spawn(async move {
+        handle_remote_app_session(
+            &mut server_stream,
+            rt_task,
+            hello,
+            RemoteAppTarget::Attach {
+                window_id: "win:00001000:4100:1".into(),
+            },
+            Some(52),
+            Some(host_conn),
+            None,
+            control_rx,
+        )
+        .await;
+    });
+
+    let MessageBody::Welcome(_) = recv(&mut client_stream).await else {
+        panic!("expected Welcome");
+    };
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::StartStream(StartStream {
+            policy: None,
+            stream_id: 52,
+            target: CaptureTarget::Window {
+                hwnd: 0x1000,
+                pid: 4100,
+                include_popups: true,
+            },
+            codec_prefs: vec![VideoCodec::Hevc],
+            max_width: 0,
+            max_height: 0,
+            scale_factor: 1.0,
+            max_fps: 60,
+            cursor_mode: Default::default(),
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let sink = sinks.lock().unwrap().pop().unwrap();
+
+    // Send initial 802x602 Started + CompositeRect + IDR #1.
+    assert!(sink.push(StreamPipelineEvent::Started {
+        stream_id: 52,
+        codec: VideoCodec::Hevc,
+        tier: EncoderTier::Nvenc,
+        width: 802,
+        height: 602,
+        fps: 60,
+    }));
+    assert!(sink.push(StreamPipelineEvent::CompositeRect {
+        stream_id: 52,
+        rect: RemoteWindowRect {
+            x: 120,
+            y: 90,
+            width: 802,
+            height: 602,
+        },
+    }));
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(),
+        codec: VideoCodec::Hevc,
+        is_idr: true,
+        capture_ts_us: 16_667,
+        width: 802,
+        height: 602,
+        annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0x11, 0x22],
+    }, sink.window_capture_generation().unwrap())));
+    let mut uni1 = timeout(Duration::from_secs(2), client_conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let pkt1 = uni1.read_to_end(1024 * 1024).await.unwrap();
+    let hdr1 = MediaDatagramHeader::decode(&pkt1[..MEDIA_HEADER_LEN]).unwrap();
+    let MessageBody::VideoStreamStatus(vs1) = recv(&mut client_stream).await else {
+        panic!("expected initial Running status");
+    };
+    assert_eq!(vs1.state, VideoStreamState::Running);
+    assert_eq!(vs1.window_epoch, hdr1.video_epoch());
+
+    let old_run = sink.window_capture_generation().unwrap();
+    // Part A (reveal_before_idr): Hide window node via poll_tick ONLY (no explicit WindowUnavailable),
+    // wait for Unavailable, then reveal back to Active without emitting a 2nd IDR yet!
+    mock_apps.state.lock().unwrap().nodes[0].is_visible = false;
+    let mut saw_unavail = false;
+    for _ in 0..6 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut client_stream).await {
+            if st.state == RemoteAppLifecycleState::Unavailable {
+                saw_unavail = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_unavail);
+    assert!(sink.window_capture_generation().is_none());
+    assert!(!old_run.current());
+    assert_eq!(requests.load(Ordering::Acquire), 0);
+
+    mock_apps.state.lock().unwrap().nodes[0].is_visible = true;
+    let mut saw_active = false;
+    for _ in 0..6 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut client_stream).await {
+            if st.state == RemoteAppLifecycleState::Active {
+                saw_active = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_active);
+
+    assert_eq!(requests.load(Ordering::Acquire), 1);
+    // Finish this reveal before minimizing so there is a held key
+    // and a previously writable stream when the minimize takes effect.
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 18_000, width: 802, height: 602, annex_b: vec![0x42; 40],
+    }, sink.window_capture_generation().unwrap())));
+    let mut reveal = timeout(Duration::from_secs(2), client_conn.accept_uni()).await.unwrap().unwrap();
+    assert!(reveal.read_to_end(1024 * 1024).await.unwrap().ends_with(&[0x42; 40]));
+    while !matches!(recv(&mut client_stream).await, MessageBody::VideoStreamStatus(v)
+        if v.state == VideoStreamState::Running) {}
+    press_key(&mut client_stream, 52, 1, KeyCode::KeyA).await;
+    key_barrier(&mut client_stream).await;
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { key: KeyCode::KeyA, pressed: true, .. })));
+    // Restore at the same size without obtaining foreground, then retry
+    // focus. Neither transition is proof that a new image has been sent.
+    let before_minimize = sink.window_capture_generation().unwrap();
+    {
+        let mut state = mock_apps.state.lock().unwrap();
+        state.restore_without_focus = true;
+        state.nodes[0].is_minimized = true;
+        state.foreground_hwnd = 0x9999;
+    }
+    while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Minimized && !s.focused) {}
+    assert!(!before_minimize.current());
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { key: KeyCode::KeyA, pressed: false, .. })));
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::RemoteAppFocus(
+        RemoteAppFocus { stream_id: 52, restore: true },
+    ))).await.unwrap();
+    while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Active && !s.focused) {}
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::RemoteAppFocus(
+        RemoteAppFocus { stream_id: 52, restore: false },
+    ))).await.unwrap();
+    while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Active && s.focused) {}
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 19_000, width: 802, height: 602, annex_b: vec![0x76; 40],
+    }, before_minimize)));
+    // Deliver another delayed IDR from the old encoder after reveal.
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 20_000, width: 802, height: 602, annex_b: vec![0x77; 40],
+    }, old_run)));
+    // Non-IDR delta frame after reveal MUST NOT reopen input, and KeyB MUST stay blocked!
+    desktop.clear_recorded_inputs();
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(),
+        codec: VideoCodec::Hevc,
+        is_idr: false,
+        capture_ts_us: 33_334,
+        width: 802,
+        height: 602,
+        annex_b: vec![0, 0, 0, 1, 0x02, 0x01, 0x33, 0x44],
+    }, sink.window_capture_generation().unwrap())));
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 2,
+            event: InputEvent::Key {
+                key: KeyCode::KeyB,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 52 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        desktop.recorded_inputs().is_empty(),
+        "KeyB must remain blocked after poll hide/reveal until a new epoch IDR is transmitted"
+    );
+
+    // Now emit 2nd 802x602 IDR -> QUIC frame #2 + Running arrive -> KeyC executes!
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(),
+        codec: VideoCodec::Hevc,
+        is_idr: true,
+        capture_ts_us: 50_000,
+        width: 802,
+        height: 602,
+        annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0x55, 0x66],
+    }, sink.window_capture_generation().unwrap())));
+    let mut uni2 = timeout(Duration::from_secs(2), client_conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let pkt2 = uni2.read_to_end(1024 * 1024).await.unwrap();
+    let hdr2 = MediaDatagramHeader::decode(&pkt2[..MEDIA_HEADER_LEN]).unwrap();
+    assert_ne!(hdr2.video_epoch(), hdr1.video_epoch());
+    let mut saw_running2 = false;
+    for _ in 0..4 {
+        if let MessageBody::VideoStreamStatus(vs) = recv(&mut client_stream).await {
+            if vs.state == VideoStreamState::Running {
+                assert_eq!(vs.window_epoch, hdr2.video_epoch());
+                saw_running2 = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_running2);
+
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 3,
+            event: InputEvent::Key {
+                key: KeyCode::KeyC,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 52 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(desktop.recorded_inputs().iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyC,
+            pressed: true,
+            ..
+        }
+    )));
+
+    // Part B (recovery_policy_status): WindowUnavailable(protected) -> same-size Started + Rect
+    // -> SetVideoPolicy(game=true, office_chroma_444=true) BEFORE any new frame!
+    assert!(sink.push(StreamPipelineEvent::WindowUnavailable {
+        stream_id: 52,
+        reason: "deskpane:app_window_protected".into(),
+    }));
+    let mut saw_prot = false;
+    for _ in 0..4 {
+        if let MessageBody::VideoStreamStatus(vs) = recv(&mut client_stream).await {
+            if vs.state == VideoStreamState::SecureDesktopProtected {
+                saw_prot = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_prot);
+
+    assert!(sink.push(StreamPipelineEvent::Started {
+        stream_id: 52,
+        codec: VideoCodec::Hevc,
+        tier: EncoderTier::Nvenc,
+        width: 802,
+        height: 602,
+        fps: 60,
+    }));
+    assert!(sink.push(StreamPipelineEvent::CompositeRect {
+        stream_id: 52,
+        rect: RemoteWindowRect {
+            x: 120,
+            y: 90,
+            width: 802,
+            height: 602,
+        },
+    }));
+
+    desktop.clear_recorded_inputs();
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::SetVideoPolicy(deskpane_protocol::VideoPolicy {
+            game: true,
+            office_chroma_444: true,
+            ..deskpane_protocol::VideoPolicy::default()
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 4,
+            event: InputEvent::Key {
+                key: KeyCode::KeyD,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 52 },
+        })),
+    )
+    .await
+    .unwrap();
+
+    // Policy update MUST NOT emit premature Running, MUST NOT send video, and MUST NOT unblock KeyD!
+    assert!(
+        timeout(Duration::from_millis(120), client_conn.accept_uni())
+            .await
+            .is_err(),
+        "no new video stream should arrive before a recovery IDR is sent"
+    );
+    assert!(
+        timeout(Duration::from_millis(60), read_message(&mut client_stream))
+            .await
+            .is_err(),
+        "SetVideoPolicy before recovery IDR must not emit premature VideoStreamStatus::Running"
+    );
+    assert!(
+        desktop.recorded_inputs().is_empty(),
+        "KeyD must remain blocked after SetVideoPolicy until recovery IDR is transmitted"
+    );
+
+    // Emit recovery IDR #3 -> QUIC frame #3 + Running arrive -> KeyD executes!
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(),
+        codec: VideoCodec::Hevc,
+        is_idr: true,
+        capture_ts_us: 66_667,
+        width: 802,
+        height: 602,
+        annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0x77, 0x88],
+    }, sink.window_capture_generation().unwrap())));
+    let mut uni3 = timeout(Duration::from_secs(2), client_conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let pkt3 = uni3.read_to_end(1024 * 1024).await.unwrap();
+    let hdr3 = MediaDatagramHeader::decode(&pkt3[..MEDIA_HEADER_LEN]).unwrap();
+    assert_ne!(hdr3.video_epoch(), hdr2.video_epoch());
+    let MessageBody::VideoStreamStatus(vs3) = recv(&mut client_stream).await else {
+        panic!("expected Running status after recovery IDR #3");
+    };
+    assert_eq!(vs3.state, VideoStreamState::Running);
+
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 5,
+            event: InputEvent::Key {
+                key: KeyCode::KeyD,
+                pressed: true,
+                repeat: false,
+            },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 52 },
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(desktop.recorded_inputs().iter().any(|e| matches!(
+        e,
+        RecordedInput::Key {
+            key: KeyCode::KeyD,
+            pressed: true,
+            ..
+        }
+    )));
+
+    // Translation and a no-op resize do not require an encoder restart.
+    let previous = sink.window_capture_generation().unwrap();
+    for body in [
+        MessageBody::RemoteAppMove(RemoteAppMove { stream_id: 52, x: 500, y: 300 }),
+        MessageBody::RemoteAppResize(RemoteAppResize { stream_id: 52, width: 960, height: 640 }),
+    ] {
+        write_message(&mut client_stream, &WireMessage::v1(body)).await.unwrap();
+        while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(st)
+            if st.window.as_ref().is_some_and(|w| w.x == 500 && w.y == 300)) {}
+        assert!(previous.current());
+    }
+    desktop.clear_recorded_inputs();
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+        seq: 6, event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+        video_epoch: None, target: InputTarget::Window { stream_id: 52 },
+    }))).await.unwrap();
+    key_barrier(&mut client_stream).await;
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::MouseMove(p))
+        if p.desktop_x == 980 && p.desktop_y == 620));
+
+    // Retire a real size change by the time its acknowledgement is visible,
+    // before the producer announces its new format.
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::RemoteAppResize(
+        RemoteAppResize { stream_id: 52, width: 1024, height: 768 },
+    ))).await.unwrap();
+    while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(st)
+        if st.window.as_ref().is_some_and(|w| w.width == 1024 && w.height == 768)) {}
+    assert!(!previous.current());
+    desktop.clear_recorded_inputs();
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 80_000, width: 802, height: 602, annex_b: vec![0x77; 40],
+    }, previous)));
+    press_key(&mut client_stream, 52, 7, KeyCode::KeyB).await;
+    key_barrier(&mut client_stream).await;
+    assert!(desktop.recorded_inputs().is_empty());
+    assert!(sink.push(StreamPipelineEvent::Started {
+        stream_id: 52, codec: VideoCodec::Hevc, tier: EncoderTier::Nvenc, width: 1024,
+        height: 768, fps: 60,
+    }));
+    press_key(&mut client_stream, 52, 8, KeyCode::KeyB).await;
+    key_barrier(&mut client_stream).await;
+    assert!(desktop.recorded_inputs().is_empty());
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 100_000, width: 1024, height: 768, annex_b: vec![0x45; 40],
+    }, sink.window_capture_generation().unwrap())));
+    let mut uni = timeout(Duration::from_secs(2), client_conn.accept_uni()).await.unwrap().unwrap();
+    let pkt = uni.read_to_end(1024 * 1024).await.unwrap();
+    assert!(pkt.ends_with(&[0x45; 40]), "a stale frame escaped after resizing");
+    while !matches!(recv(&mut client_stream).await, MessageBody::VideoStreamStatus(v)
+        if v.state == VideoStreamState::Running && v.width == Some(1024)) {}
+    press_key(&mut client_stream, 52, 9, KeyCode::KeyC).await;
+    key_barrier(&mut client_stream).await;
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { key: KeyCode::KeyC, pressed: true, .. })));
+
+    // A focus-triggered resize must retire the old ticket before the
+    // producer announces a replacement. Running only proves local send.
+    let epoch = MediaDatagramHeader::decode(&pkt[..MEDIA_HEADER_LEN]).unwrap().video_epoch().unwrap();
+    let before_focus = sink.window_capture_generation().unwrap();
+    cover_until_activation(&mock_apps, RemoteWindowRect { x: 500, y: 300, width: 1280, height: 760 });
+    desktop.clear_recorded_inputs();
+    pointer_event(&mut client_stream, 52, 10, InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 }, Some(epoch)).await;
+    pointer_event(&mut client_stream, 52, 11, InputEvent::MouseButton {
+        button: MouseButton::Left, pressed: true,
+    }, Some(epoch)).await;
+    while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(st)
+        if st.focused && st.window.as_ref().is_some_and(|w| w.width == 1280)) {}
+    assert!(!before_focus.current());
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 110_000, width: 1024, height: 768, annex_b: vec![0x66; 40],
+    }, before_focus)));
+    press_key(&mut client_stream, 52, 12, KeyCode::KeyB).await;
+    key_barrier(&mut client_stream).await;
+    assert!(desktop.recorded_inputs().iter().all(|e| matches!(e, RecordedInput::Key { pressed: false, .. })));
+    assert!(sink.push(StreamPipelineEvent::Started {
+        stream_id: 52, codec: VideoCodec::Hevc, tier: EncoderTier::Nvenc, width: 1280,
+        height: 760, fps: 60,
+    }));
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 120_000, width: 1280, height: 760, annex_b: vec![0x55; 40],
+    }, sink.window_capture_generation().unwrap())));
+    let mut uni = timeout(Duration::from_secs(2), client_conn.accept_uni()).await.unwrap().unwrap();
+    let packet = uni.read_to_end(1024 * 1024).await.unwrap();
+    assert!(packet.ends_with(&[0x55; 40]));
+    let fresh = MediaDatagramHeader::decode(&packet[..MEDIA_HEADER_LEN]).unwrap().video_epoch().unwrap();
+    assert_ne!(fresh, epoch);
+    while !matches!(recv(&mut client_stream).await, MessageBody::VideoStreamStatus(v)
+        if v.state == VideoStreamState::Running && v.window_epoch == Some(fresh)) {}
+    desktop.clear_recorded_inputs();
+    let center_move = || InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 };
+    pointer_event(&mut client_stream, 52, 13, center_move(), Some(epoch)).await;
+    key_barrier(&mut client_stream).await;
+    assert!(desktop.recorded_inputs().is_empty());
+    pointer_event(&mut client_stream, 52, 14, center_move(), Some(fresh)).await;
+    key_barrier(&mut client_stream).await;
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::MouseMove(p))
+        if (p.desktop_x, p.desktop_y) == (1140, 680)));
+
+    drop(client_stream);
+    ep_a.close().await;
+    ep_b.close().await;
+}

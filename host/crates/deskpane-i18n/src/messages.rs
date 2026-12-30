@@ -4731,3 +4731,205 @@ message!(tray_exit_unknown,
     "DeskPane couldn't check whether anyone is still connected. Connections may stay open. Quit the tray anyway?",
     "无法确认是否还有人在连接。退出后连接可能仍会保持。仍要退出托盘吗？",
     "無法確認是否還有人連線。結束後連線可能仍會保持。仍要結束系統匣嗎？");
+
+// Remote single-application diagnostics and UI strings.
+message!(app_audio_shared_process,
+    "Audio is muted because several windows share this process and cannot be isolated reliably",
+    "多个窗口共享同一进程，无法可靠隔离声音，已保持静音",
+    "多個視窗共用同一處理程序，無法可靠隔離聲音，已保持靜音");
+message!(app_audio_service_mode,
+    "Per-application audio isolation is unavailable in this Host mode; staying silent",
+    "当前主机模式不支持单应用声音隔离，已保持静音",
+    "目前主機模式不支援單應用程式聲音隔離，已保持靜音");
+message!(app_window_elevated,
+    "This window runs with elevated privileges and cannot be controlled safely",
+    "此窗口以管理员权限运行，无法安全控制",
+    "此視窗以系統管理員權限執行，無法安全控制");
+message!(app_window_protected,
+    "This window restricts capture and cannot be streamed",
+    "此窗口禁止画面捕获，无法传输",
+    "此視窗禁止畫面擷取，無法傳輸");
+message!(app_window_closed,
+    "The remote application window was closed",
+    "远端应用窗口已关闭",
+    "遠端應用程式視窗已關閉");
+message!(app_window_minimized,
+    "The remote window is minimized; restore it to resume capture and input",
+    "远端窗口已最小化，恢复后可继续显示与输入",
+    "遠端視窗已最小化，還原後可繼續顯示與輸入");
+message!(app_window_unavailable,
+    "The remote window is temporarily hidden or unavailable; waiting for it to become visible again",
+    "远端窗口暂时隐藏或不可用，等待其重新可见后自动恢复",
+    "遠端視窗暫時隱藏或不可用，等待其重新可見後自動恢復");
+message!(app_window_occluded,
+    "The target window is obscured by another window; click was paused to avoid leaking input",
+    "目标窗口被其他窗口遮挡，已暂停点击以防止输入泄漏",
+    "目標視窗被其他視窗遮蔽，已暫停點擊以防止輸入外洩");
+message!(app_window_unfocused,
+    "Focus moved to another window on the Host; keyboard input is paused until this app is focused",
+    "主机焦点已移至其他窗口，重新聚焦此应用前已暂停键盘输入",
+    "主機焦點已移至其他視窗，重新聚焦此應用程式前已暫停鍵盤輸入");
+message!(app_capture_failed,
+    "Single-window capture paused because the window could not be captured safely",
+    "无法安全捕获该窗口，已暂停单窗画面（不会回退到整桌面）",
+    "無法安全擷取該視窗，已暫停單窗畫面（不會退回整桌面）");
+message!(app_launch_failed,
+    "Could not start the authorized application on the Host",
+    "无法在主机上启动该已授权应用",
+    "無法在主機上啟動該已授權應用程式");
+message!(app_launch_timeout,
+    "The application started but did not open an attachable main window in time",
+    "应用已启动，但未在规定时间内打开可接入的主窗口",
+    "應用程式已啟動，但未在規定時間內開啟可接入的主視窗");
+message!(app_not_found,
+    "The requested application or window is no longer available on the Host",
+    "请求的应用或窗口在主机上已不可用",
+    "請求的應用程式或視窗在主機上已無法使用");
+message!(app_quit_unconfirmed,
+    "Quitting a remote application requires explicit confirmation",
+    "退出远端应用需要明确确认",
+    "結束遠端應用程式需要明確確認");
+message!(app_service_user_required,
+    "An interactive user must be signed in on the Host to launch or attach remote applications",
+    "主机须有普通用户登录交互桌面，才能启动或接入远程应用",
+    "主機須有一般使用者登入互動桌面，才能啟動或接入遠端應用程式");
+message!(app_unsupported_host,
+    "This Host does not support remote applications yet; upgrade the Host",
+    "此主机暂不支持远程单应用，请升级主机",
+    "此主機尚不支援遠端單應用程式，請升級主機");
+message!(app_disabled_clipboard,
+    "Clipboard sync is disabled in single-application sessions for isolation",
+    "为隔离无关窗口内容，单应用会话已停用剪贴板同步",
+    "為隔離無關視窗內容，單應用程式工作階段已停用剪貼簿同步");
+message!(app_disabled_shortcuts,
+    "The Windows key and system shortcuts for switching and closing windows are disabled",
+    "已停用 Windows 键和用于切换或关闭窗口的系统快捷键",
+    "已停用 Windows 鍵和用於切換或關閉視窗的系統快速鍵");
+message!(app_disabled_gamepad,
+    "Gamepad forwarding is disabled in single-application sessions",
+    "单应用会话已停用游戏手柄转发",
+    "單應用程式工作階段已停用遊戲手把轉發");
+message!(app_disabled_virtual_display,
+    "Virtual display controls are disabled in single-application sessions",
+    "单应用会话已停用虚拟显示器控制",
+    "單應用程式工作階段已停用虛擬顯示器控制");
+message!(app_disabled_file_clipboard,
+    "File clipboard sync is disabled in single-application sessions for isolation",
+    "为隔离无关窗口内容，单应用会话已停用文件剪贴板同步",
+    "為隔離無關視窗內容，單應用程式工作階段已停用檔案剪貼簿同步");
+message!(remote_apps_title,
+    "Remote Applications",
+    "远程应用",
+    "遠端應用程式");
+message!(remote_apps_hint,
+    "Launch an authorized app or attach an open window in its own Mac window",
+    "启动已授权应用或接入运行中的窗口，在独立本地窗口中显示",
+    "啟動已授權應用程式或接入執行中的視窗，在獨立本機視窗中顯示");
+message!(remote_apps_refresh,
+    "Refresh",
+    "刷新",
+    "重新整理");
+message!(remote_apps_loading,
+    "Loading apps and open windows…",
+    "正在加载已授权应用与运行中窗口…",
+    "正在載入已授權應用程式與執行中視窗…");
+message!(remote_apps_favorites,
+    "Favorites",
+    "常用应用",
+    "常用應用程式");
+message!(remote_apps_authorized,
+    "Authorized Applications",
+    "可启动应用",
+    "可啟動應用程式");
+message!(remote_apps_running,
+    "Open Windows",
+    "运行中的窗口",
+    "執行中的視窗");
+message!(remote_apps_empty_catalog,
+    "No launchable authorized applications reported by this Host",
+    "主机未报告可启动的已授权应用",
+    "主機未回報可啟動的已授權應用程式");
+message!(remote_apps_empty_windows,
+    "No attachable windows are open on this Host",
+    "主机当前没有可接入的运行窗口",
+    "主機目前沒有可接入的執行視窗");
+message!(remote_app_launch,
+    "Launch",
+    "启动",
+    "啟動");
+message!(remote_app_attach,
+    "Attach",
+    "接入",
+    "接入");
+message!(remote_app_focus_window,
+    "Focus",
+    "切到窗口",
+    "切換視窗");
+message!(remote_app_favorite_add,
+    "Pin to favorites",
+    "加入常用",
+    "加入常用");
+message!(remote_app_favorite_remove,
+    "Remove from favorites",
+    "取消常用",
+    "取消常用");
+message!(remote_app_disconnect,
+    "Disconnect",
+    "断开连接",
+    "中斷連線");
+message!(remote_app_disconnect_hint,
+    "Close this Mac window and keep the remote app running",
+    "关闭此本地窗口，保留远端应用继续运行",
+    "關閉此本機視窗，保留遠端應用程式繼續執行");
+message!(remote_app_quit,
+    "Quit App…",
+    "退出远端应用…",
+    "結束遠端應用程式…");
+message!(remote_app_quit_confirm_title(app: Display),
+    "Quit {app} on the Host?",
+    "确认退出主机上的 {app}？",
+    "確認結束主機上的 {app}？");
+message!(remote_app_quit_confirm_body,
+    "DeskPane will ask the application to close normally so any save prompts remain visible. Closing this window instead keeps the remote app running.",
+    "DeskPane 会请求远端应用正常关闭，以保留未保存提示。如果只是断开连接，请直接关闭此窗口以保留远端应用。",
+    "DeskPane 會請求遠端應用程式正常關閉，以保留未儲存提示。如果只是中斷連線，請直接關閉此視窗以保留遠端應用程式。");
+message!(remote_app_quit_confirm_action,
+    "Quit Remote App",
+    "确认退出应用",
+    "確認結束應用程式");
+message!(remote_app_restore,
+    "Restore Window",
+    "恢复窗口",
+    "還原視窗");
+message!(remote_app_takeover,
+    "Take Over Control",
+    "接管控制",
+    "接管控制");
+message!(remote_app_read_only,
+    "Read-only",
+    "只读",
+    "唯讀");
+message!(remote_app_isolated_notice,
+    "Single-window isolation active: clipboard, gamepad, and virtual display are disabled.",
+    "单窗隔离已启用：剪贴板、手柄与虚拟显示器已停用。",
+    "單窗隔離已啟用：剪貼簿、手把與虛擬顯示器已停用。");
+message!(remote_app_audio_isolated,
+    "App audio",
+    "应用音频",
+    "應用程式音訊");
+message!(remote_app_audio_unavailable,
+    "Audio muted (unisolatable)",
+    "音频已停用（无法隔离）",
+    "音訊已停用（無法隔離）");
+message!(remote_app_connecting(name: Display),
+    "Opening {name}…",
+    "正在打开 {name}…",
+    "正在開啟 {name}…");
+message!(remote_app_window_title(title: Display, host: Display),
+    "{title} — {host}",
+    "{title} — {host}",
+    "{title} — {host}");
+message!(remote_apps_search_placeholder,
+    "Filter applications or windows…",
+    "筛选应用或窗口…",
+    "篩選應用程式或視窗…");

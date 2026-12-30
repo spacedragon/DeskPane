@@ -778,6 +778,8 @@ pub struct HostRuntime {
     #[cfg(target_os = "linux")]
     pub(crate) pairing_lock: Option<crate::config::FileLock>,
     pub terminals: crate::terminal::TerminalRegistry,
+    pub remote_apps: crate::remote_app::RemoteAppRegistry,
+    pub remote_app_backend: Arc<dyn crate::remote_app::RemoteAppBackend>,
     /// The SYSTEM agent uses bounded pipe replies and impersonates the file user.
     pub(crate) system_service: bool,
     pub file_transfers: crate::file_transfer::FileTransferRegistry,
@@ -806,6 +808,7 @@ impl HostRuntime {
         for c in &state.paired_clients {
             let _ = codes.host.pairing_changed(crate::short_id::key(&c.client_id), true);
         }
+        let simulated_desktop = desktop.simulated();
         Self {
             store,
             state: Mutex::new(state),
@@ -851,6 +854,11 @@ impl HostRuntime {
             terminals: crate::terminal::TerminalRegistry::new(Duration::from_millis(
                 deskpane_protocol::TERMINAL_RETENTION_MS,
             )),
+            remote_apps: crate::remote_app::RemoteAppRegistry::new(),
+            remote_app_backend: crate::remote_app::create_default_remote_app_backend(
+                simulated_desktop,
+                false,
+            ),
             system_service: false,
             file_transfers: crate::file_transfer::FileTransferRegistry::new(),
             file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore::new(),
@@ -1092,6 +1100,45 @@ impl HostRuntime {
             return Err((
                 ErrorCode::FileTransferPermissionDenied,
                 "file transfer permission has not been granted to this device on the Host".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn authorize_remote_app(
+        &self,
+        hello: &deskpane_protocol::Hello,
+    ) -> Result<(), (ErrorCode, String)> {
+        let diagnostic_ids = hello.capabilities.diagnostic_ids;
+        let st = self.state.lock().await;
+        if self
+            .panel_closed
+            .as_ref()
+            .is_some_and(|closed| *closed.borrow())
+        {
+            return Err((ErrorCode::ControlDisabled, "Host panel closed".into()));
+        }
+        let client = st
+            .paired_clients
+            .iter()
+            .find(|c| c.client_id == hello.client_id)
+            .filter(|c| constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes()))
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Unauthorized,
+                    session_diagnostic("deskpane:invalid_token", diagnostic_ids).into(),
+                )
+            })?;
+        if !st.control_enabled {
+            return Err((
+                ErrorCode::ControlDisabled,
+                session_diagnostic("host_paused", diagnostic_ids).into(),
+            ));
+        }
+        if client.kind != deskpane_protocol::code::Kind::App {
+            return Err((
+                ErrorCode::Unauthorized,
+                session_diagnostic("deskpane:invalid_token", diagnostic_ids).into(),
             ));
         }
         Ok(())
@@ -1431,6 +1478,8 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                     deskpane_protocol::SessionRequest::Terminal { .. }
                         | deskpane_protocol::SessionRequest::FileTransfer { .. }
                         | deskpane_protocol::SessionRequest::ClipboardImage { .. }
+                        | deskpane_protocol::SessionRequest::AppCatalog
+                        | deskpane_protocol::SessionRequest::RemoteApp { .. }
                         | deskpane_protocol::SessionRequest::Snapshot
                         | deskpane_protocol::SessionRequest::CheckSnapshot
                 )
@@ -2116,6 +2165,33 @@ async fn handle_control_session<S>(
         return;
     }
 
+    // Lightweight catalog query for authorized applications and attachable running windows.
+    if matches!(
+        hello.session,
+        Some(deskpane_protocol::SessionRequest::AppCatalog)
+    ) {
+        crate::remote_app::handle_app_catalog_session(stream, runtime, hello, control_rx).await;
+        return;
+    }
+
+    // Isolated single-application session bound to one independent main window.
+    if let Some(deskpane_protocol::SessionRequest::RemoteApp { target, stream_id }) =
+        hello.session.clone()
+    {
+        crate::remote_app::handle_remote_app_session(
+            stream,
+            runtime,
+            hello,
+            target,
+            stream_id,
+            iroh_conn,
+            route_ticket,
+            control_rx,
+        )
+        .await;
+        return;
+    }
+
     // One blurred preview for the device page. Needs no desktop session.
     if matches!(hello.session, Some(deskpane_protocol::SessionRequest::Snapshot | deskpane_protocol::SessionRequest::CheckSnapshot)) {
         crate::snapshot::serve(stream, &runtime, &hello).await;
@@ -2192,9 +2268,10 @@ async fn handle_control_session<S>(
             return;
         }
     };
+    let desktop_id = Uuid::new_v4().to_string();
     {
         *runtime.desktop_session.lock().unwrap() = Some(DesktopSession {
-            id: Uuid::new_v4().to_string(),
+            id: desktop_id.clone(),
             started: Instant::now(),
             controlled_since: None,
             acquisition: 0,
@@ -2202,14 +2279,45 @@ async fn handle_control_session<S>(
             stop: disconnect,
         });
     }
+    let shared_held = Arc::new(std::sync::Mutex::new(InputStateTracker::default()));
+    let shared_gamepad_claim: Arc<std::sync::Mutex<Option<crate::gamepad::Claim>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let partial_command = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read_started_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let desktop_revoke_hook: crate::remote_app::ControlRevokeHook = {
+        let held = shared_held.clone();
+        let desktop = runtime.desktop.clone();
+        let rt_hook = Arc::downgrade(&runtime);
+        let gamepad_claim = shared_gamepad_claim.clone();
+        Arc::new(move || {
+            let claim = *gamepad_claim.lock().unwrap();
+            if let (Some(claim), Some(rt)) = (claim, rt_hook.upgrade()) {
+                let Ok(mut pad) = rt.gamepad.try_lock() else {
+                    return false;
+                };
+                pad.update(claim, None);
+            }
+            InputStateTracker::release_for_handoff(&held, desktop.as_ref())
+        })
+    };
+    let mut desktop_control_rx = runtime.remote_apps.register_desktop_with_hook(
+        &desktop_id,
+        &hello.client_id,
+        desktop_revoke_hook,
+    );
+    let (init_ctrl, init_gen) = desktop_control_rx.borrow().clone();
+    let mut desktop_has_control = init_ctrl.as_deref() == Some(hello.client_id.as_str());
+    let mut desktop_control_gen = init_gen;
 
     // Guard to always clear active session slot and stop video/audio streaming on exit.
     struct SessionSlotGuard {
         lease: Option<deskpane_host_core::Id>,
+        desktop_id: String,
+        client_id: String,
         senders: Vec<tokio::task::AbortHandle>,
         runtime: Arc<HostRuntime>,
         desktop: Arc<dyn DesktopBackend>,
-        held: InputStateTracker,
+        held: Arc<std::sync::Mutex<InputStateTracker>>,
         /// The video input token that everything held was accepted with.
         input_epoch: Option<u32>,
         /// This session's own claim, if it may use the gamepad.
@@ -2245,7 +2353,10 @@ async fn handle_control_session<S>(
             if let Some(claim) = self.gamepad {
                 self.runtime.gamepad.lock().unwrap().release(claim);
             }
-            self.held.release_all(self.desktop.as_ref());
+            self.held.lock().unwrap().release_all(self.desktop.as_ref());
+            self.runtime
+                .remote_apps
+                .unregister_desktop(&self.desktop_id, &self.client_id);
             #[cfg(target_os = "linux")]
             self.runtime.end_linux_share(None);
             let rt = self.runtime.clone();
@@ -2301,7 +2412,7 @@ async fn handle_control_session<S>(
             if let Some(claim) = self.gamepad {
                 self.runtime.gamepad.lock().unwrap().update(claim, None);
             }
-            self.held.release_all(self.desktop.as_ref())
+            self.held.lock().unwrap().release_all(self.desktop.as_ref())
         }
 
         fn stop_direct(&mut self) {
@@ -2321,10 +2432,12 @@ async fn handle_control_session<S>(
     }
     let mut slot_guard = SessionSlotGuard {
         lease,
+        desktop_id: desktop_id.clone(),
+        client_id: hello.client_id.clone(),
         senders: Vec::new(),
         runtime: runtime.clone(),
         desktop: runtime.desktop.clone(),
-        held: InputStateTracker::default(),
+        held: shared_held,
         input_epoch: None,
         gamepad: None,
         active_video: None,
@@ -2463,7 +2576,8 @@ async fn handle_control_session<S>(
             _ => None,
         }
     };
-    let mut client_control_active = true;
+    *shared_gamepad_claim.lock().unwrap() = slot_guard.gamepad;
+    let mut client_control_active = desktop_has_control;
     // Until such a client reports its mode, the visit counts as watching.
     // Clients with `desktop_input` did this before the capability existed.
     // Older ones may never report, so they count as controlling at once.
@@ -2567,6 +2681,12 @@ async fn handle_control_session<S>(
         file_clipboard: file_state || legacy_files,
         file_clipboard_state: file_state,
         clipboard_image: image_state,
+        remote_apps: access == Access::App
+            && hello.capabilities.remote_apps
+            && runtime.remote_app_backend.supported(),
+        remote_app_audio: access == Access::App
+            && hello.capabilities.remote_app_audio
+            && runtime.remote_app_backend.process_audio_supported(),
     };
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),
@@ -2576,7 +2696,7 @@ async fn handle_control_session<S>(
         route_ticket,
         heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
         heartbeat_timeout_ms: runtime.heartbeat_timeout.as_millis() as u32,
-        control_enabled: host_control_enabled,
+        control_enabled: host_control_enabled && desktop_has_control,
         // Report the preference without opening the relay for a watcher.
         clipboard_enabled: clipboard_enabled && policy != 0 && bridge.is_none_or(|b| b.available()),
         selected_display: selected_display_id
@@ -2585,6 +2705,8 @@ async fn handle_control_session<S>(
         displays: displays.clone(),
         terminal: None,
         file_transfer: None,
+        app_catalog: None,
+        remote_app: None,
     }));
 
     if intent.capabilities.guest_takeover {
@@ -2727,8 +2849,11 @@ async fn handle_control_session<S>(
         outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(status)));
     }
     let (reader, mut writer) = tokio::io::split(stream);
-    let partial_command = std::sync::atomic::AtomicBool::new(false);
-    let reader = crate::update::CommandReader(reader, &partial_command);
+    let reader = crate::remote_app::GenerationBoundReader::new(
+        crate::update::CommandReader(reader, &partial_command),
+        runtime.remote_apps.clone(),
+        read_started_gen.clone(),
+    );
     let next = deskpane_protocol::framing::read_next(reader);
     tokio::pin!(next);
     let mut display_save = None;
@@ -3084,7 +3209,7 @@ async fn handle_control_session<S>(
             incoming = async {
                 if can_replay {
                     if let Some(msg) = deferred.pop_front() {
-                        return Some(Ok(Some(msg)));
+                        return Some((Ok(Some(msg)), None));
                     }
                 }
                 let (reader, incoming) = if confirming {
@@ -3106,17 +3231,18 @@ async fn handle_control_session<S>(
                         incoming = &mut next => incoming,
                         msg = crate::webrtc::receive(&mut rtc) => {
                             direct = true;
-                            return Some(Ok(Some(msg)));
+                            return Some((Ok(Some(msg)), None));
                         }
                     }
                 } else {
                     (&mut next).await
                 };
-                partial_command.store(false, std::sync::atomic::Ordering::Relaxed);
+                let frame_gen = read_started_gen.swap(0, std::sync::atomic::Ordering::AcqRel);
+                partial_command.store(false, std::sync::atomic::Ordering::Release);
                 next.set(deskpane_protocol::framing::read_next(reader));
-                Some(incoming)
+                Some((incoming, Some(frame_gen)))
             } => {
-                let Some(incoming) = incoming else {
+                let Some((incoming, maybe_frame_gen)) = incoming else {
                     // No await between the final checks and transferring
                     // ownership to the already waiting installer.
                     let mut state = runtime.state.try_lock().ok();
@@ -3181,6 +3307,35 @@ async fn handle_control_session<S>(
                             if let Some(share) = &linux_share {
                                 share.update_clipboard(false, &mut clipboard_rx, None);
                             }
+                        }
+                        let takeover = matches!(msg.body, MessageBody::RemoteAppTakeover);
+                        let resume = matches!(&msg.body, MessageBody::ControlState(state) if state.active)
+                            && !runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id);
+                        if host_control_enabled && (takeover || resume) {
+                            if runtime.remote_apps.desktop_takeover(&desktop_id, &hello.client_id).is_none() {
+                                continue;
+                            }
+                            // Takeover may already have been superseded. Consume the holder
+                            // and generation together, leaving later changes pending.
+                            let (holder, generation) = desktop_control_rx.borrow_and_update().clone();
+                            desktop_control_gen = generation;
+                            desktop_has_control = holder.as_deref() == Some(hello.client_id.as_str());
+                            client_control_active = desktop_has_control;
+                            publish_control(desktop_has_control);
+                            outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
+                                text_control_epoch: announced_epoch(desktop_has_control, text_epoch),
+                                active: desktop_has_control,
+                                reason: if desktop_has_control { "ready" } else { "taken_over" }.into(),
+                            })));
+                            if !desktop_has_control {
+                                slot_guard.release_input();
+                                update.controlling = false;
+                                text_control = false;
+                                continue;
+                            }
+                        }
+                        if takeover {
+                            continue;
                         }
                         match msg.body {
                             MessageBody::RtcOffer { sdp } if webrtc_lan && !offered
@@ -3371,7 +3526,7 @@ async fn handle_control_session<S>(
                                 // not stick, and must not unplug the virtual gamepad; explicit
                                 // GamepadMessage { state: None }, ControlState, StopStream,
                                 // display retirement, and the snapshot lifetime own unplugging.
-                                let released = slot_guard.held.release_all(desktop.as_ref());
+                                let released = slot_guard.held.lock().unwrap().release_all(desktop.as_ref());
                                 tracing::debug!(released, reason = %rel.reason, "processed release_all_input");
                             }
                             MessageBody::VideoPresented(ack) if visibility => {
@@ -3379,6 +3534,7 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::Gamepad(report) => {
                                 let Some(claim) = slot_guard.gamepad else { continue };
+                                let frame_gen = maybe_frame_gen.unwrap_or(desktop_control_gen);
                                 // Held until the update is handed over, so that a
                                 // withdrawal comes either before or after it.
                                 let mut st = runtime.state.lock().await;
@@ -3394,11 +3550,120 @@ async fn handle_control_session<S>(
                                 let next = report.state.zip(permit).map(|(state, permit)| {
                                     crate::gamepad::Snapshot { state, received: last_activity, permit }
                                 });
-                                if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id)) { continue; }
-                                runtime.gamepad.lock().unwrap().update(claim, next);
+                                if desktop_control_rx.has_changed().unwrap_or(false) {
+                                    let (holder, next_gen) =
+                                        desktop_control_rx.borrow_and_update().clone();
+                                    let now_has =
+                                        holder.as_deref() == Some(hello.client_id.as_str());
+                                    if next_gen != desktop_control_gen {
+                                        slot_guard.release_input();
+                                        desktop_control_gen = next_gen;
+                                    }
+                                    if now_has != desktop_has_control {
+                                        desktop_has_control = now_has;
+                                        if !desktop_has_control {
+                                            client_control_active = false;
+                                            update.controlling = false;
+                                            text_control = false;
+                                            publish_control(false);
+                                            outbound.push(WireMessage::v1(
+                                                MessageBody::ControlState(ControlState {
+                                                    text_control_epoch: None,
+                                                    active: false,
+                                                    reason: "taken_over".into(),
+                                                }),
+                                            ));
+                                        } else if host_control_enabled {
+                                            client_control_active = true;
+                                            publish_control(true);
+                                            outbound.push(WireMessage::v1(
+                                                MessageBody::ControlState(ControlState {
+                                                    text_control_epoch: announced_epoch(
+                                                        host_control_enabled,
+                                                        text_epoch,
+                                                    ),
+                                                    active: true,
+                                                    reason: "ready".into(),
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                }
+                                match runtime.remote_apps.with_desktop_control(
+                                    &desktop_id,
+                                    &hello.client_id,
+                                    frame_gen,
+                                    || {
+                                        if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id)) {
+                                            return false;
+                                        }
+                                        runtime.gamepad.lock().unwrap().update(claim, next);
+                                        true
+                                    },
+                                ) {
+                                    crate::remote_app::ControlDispatch::Executed(true) => {}
+                                    crate::remote_app::ControlDispatch::Executed(false)
+                                    | crate::remote_app::ControlDispatch::NotController => {
+                                        slot_guard.release_input();
+                                    }
+                                    crate::remote_app::ControlDispatch::StaleGeneration => {}
+                                }
                             }
                             MessageBody::InputEvent(ev) => {
                                 if direct != rtc.is_some() || (access != Access::App && !network_selected) { continue; }
+                                let frame_gen = maybe_frame_gen.unwrap_or(desktop_control_gen);
+                                if desktop_control_rx.has_changed().unwrap_or(false) {
+                                    let (holder, next_gen) =
+                                        desktop_control_rx.borrow_and_update().clone();
+                                    let now_has =
+                                        holder.as_deref() == Some(hello.client_id.as_str());
+                                    if next_gen != desktop_control_gen {
+                                        slot_guard.release_input();
+                                        desktop_control_gen = next_gen;
+                                    }
+                                    if now_has != desktop_has_control {
+                                        desktop_has_control = now_has;
+                                        if !desktop_has_control {
+                                            client_control_active = false;
+                                            update.controlling = false;
+                                            text_control = false;
+                                            publish_control(false);
+                                            outbound.push(WireMessage::v1(
+                                                MessageBody::ControlState(ControlState {
+                                                    text_control_epoch: None,
+                                                    active: false,
+                                                    reason: "taken_over".into(),
+                                                }),
+                                            ));
+                                        } else if host_control_enabled {
+                                            client_control_active = true;
+                                            publish_control(true);
+                                            outbound.push(WireMessage::v1(
+                                                MessageBody::ControlState(ControlState {
+                                                    text_control_epoch: announced_epoch(
+                                                        host_control_enabled,
+                                                        text_epoch,
+                                                    ),
+                                                    active: true,
+                                                    reason: "ready".into(),
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                }
+                                if !runtime.remote_apps.desktop_is_controller(
+                                    &desktop_id,
+                                    &hello.client_id,
+                                    frame_gen,
+                                ) {
+                                    if !runtime
+                                        .remote_apps
+                                        .desktop_accepts_input(&desktop_id, &hello.client_id)
+                                    {
+                                        slot_guard.release_input();
+                                    }
+                                    continue;
+                                }
                                 // Serialize browser and guest input with replacement and revocation,
                                 // including commands that were buffered in SCTP.
                                 let _grant = if access != Access::App {
@@ -3433,7 +3698,7 @@ async fn handle_control_session<S>(
                                     let target = selected_display_id
                                         .as_deref()
                                         .and_then(|id| displays.iter().find(|d| d.id == id));
-                                    let result = {
+                                    let dispatch = {
                                         #[cfg(windows)]
                                         let Ok(_scope) = slot_guard.active_video.as_ref()
                                             .map(|video| video.input_scope(ev.video_epoch, independent)).transpose() else {
@@ -3445,19 +3710,49 @@ async fn handle_control_session<S>(
                                             let before = runtime.codes().before_input.take();
                                             if let Some(before) = before { before(); }
                                         }
-                                        if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id)) { continue; }
-                                        if host_scene { detector.input(&ev.event); }
-                                        slot_guard.held.apply_event(
-                                            &ev.event, target, &displays, desktop.as_ref(),
+                                        runtime.remote_apps.with_desktop_control(
+                                            &desktop_id,
+                                            &hello.client_id,
+                                            frame_gen,
+                                            || {
+                                                if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id)) {
+                                                    return None;
+                                                }
+                                                if host_scene { detector.input(&ev.event); }
+                                                // A pointer move changes no tracked keys or buttons.
+                                                // Do not hold the tracker through an OS callback
+                                                // which can synchronously transfer control.
+                                                if matches!(ev.event, deskpane_protocol::InputEvent::MouseMoveAbs { .. }) {
+                                                    if slot_guard.held.lock().unwrap().release_pending() {
+                                                        return Some(Err("previous input release still pending".into()));
+                                                    }
+                                                    return Some(InputStateTracker::default().apply_event(
+                                                        &ev.event, target, &displays, desktop.as_ref(),
+                                                    ));
+                                                }
+                                                Some(slot_guard.held.lock().unwrap().apply_event(
+                                                    &ev.event, target, &displays, desktop.as_ref(),
+                                                ))
+                                            },
                                         )
                                     };
-                                    if let Err(e) = result {
-                                        slot_guard.held.release_all(desktop.as_ref());
-                                        tracing::warn!("input injection error: {e}");
-                                    } else if let Some(peer) = &rtc {
-                                        peer.applied();
+                                    match dispatch {
+                                        crate::remote_app::ControlDispatch::Executed(Some(Ok(()))) => {
+                                            if let Some(peer) = &rtc {
+                                                peer.applied();
+                                            }
+                                            if let Some(video) = &slot_guard.active_video { video.record_input(began.elapsed()); }
+                                        }
+                                        crate::remote_app::ControlDispatch::Executed(Some(Err(e))) => {
+                                            slot_guard.held.lock().unwrap().release_all(desktop.as_ref());
+                                            tracing::warn!("input injection error: {e}");
+                                        }
+                                        crate::remote_app::ControlDispatch::Executed(None)
+                                        | crate::remote_app::ControlDispatch::StaleGeneration => {}
+                                        crate::remote_app::ControlDispatch::NotController => {
+                                            slot_guard.release_input();
+                                        }
                                     }
-                                    if let Some(video) = &slot_guard.active_video { video.record_input(began.elapsed()); }
                                 }
                             }
                             MessageBody::ClipboardToggle(toggle) if supports_clipboard => {
@@ -3592,6 +3887,7 @@ async fn handle_control_session<S>(
                                 if matches!(req.target, CaptureTarget::Window { .. }) {
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
                                             codec: None,
@@ -3626,6 +3922,7 @@ async fn handle_control_session<S>(
                                     }
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Starting,
                                             codec: None,
@@ -3683,6 +3980,7 @@ async fn handle_control_session<S>(
                                             );
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                                    window_epoch: None,
                                                     stream_id: req.stream_id,
                                                     state: VideoStreamState::Error,
                                                     codec: None,
@@ -3708,6 +4006,7 @@ async fn handle_control_session<S>(
                                     };
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
                                             codec: None,
@@ -3746,6 +4045,7 @@ async fn handle_control_session<S>(
                                 }
                                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                     VideoStreamStatus {
+                                        window_epoch: None,
                                         stream_id: stop.stream_id,
                                         state: VideoStreamState::Stopped,
                                         codec: None,
@@ -4018,6 +4318,51 @@ async fn handle_control_session<S>(
                     clipboard_files_rx = None;
                 }
             }
+            changed = desktop_control_rx.changed() => {
+                if changed.is_ok() {
+                    let (holder, next_gen) = desktop_control_rx.borrow_and_update().clone();
+                    let now_has_control = holder.as_deref() == Some(hello.client_id.as_str());
+                    if next_gen != desktop_control_gen {
+                        slot_guard.release_input();
+                        desktop_control_gen = next_gen;
+                    }
+                    if now_has_control != desktop_has_control {
+                        desktop_has_control = now_has_control;
+                        if !desktop_has_control {
+                            if rtc.take().is_some() {
+                                slot_guard.stop_direct();
+                                outbound.push(WireMessage::v1(MessageBody::RtcStop {
+                                    reason: "taken_over".into(),
+                                }));
+                            }
+                            client_control_active = false;
+                            update.controlling = false;
+                            text_control = false;
+                            publish_control(false);
+                            outbound.push(WireMessage::v1(MessageBody::ControlState(
+                                ControlState {
+                                    text_control_epoch: None,
+                                    active: false,
+                                    reason: "taken_over".into(),
+                                },
+                            )));
+                        } else if host_control_enabled {
+                            client_control_active = true;
+                            publish_control(true);
+                            outbound.push(WireMessage::v1(MessageBody::ControlState(
+                                ControlState {
+                                    text_control_epoch: announced_epoch(
+                                        host_control_enabled,
+                                        text_epoch,
+                                    ),
+                                    active: true,
+                                    reason: "ready".into(),
+                                },
+                            )));
+                        }
+                    }
+                }
+            }
             cmd = async {
                 #[cfg(test)]
                 if first == Some(control_notice_tests::First::Relay) {
@@ -4053,15 +4398,18 @@ async fn handle_control_session<S>(
                             if let Some(video) = &slot_guard.active_video {
                                 video.pause_preview();
                             }
-                            publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
+                            // Host resume never promotes a read-only viewer. The watch
+                            // notification may still be queued behind this policy edge.
+                            let ready = enabled && runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id);
+                            publish_control(ready && client_control_active && control_confirmed && !control_paused_for_display_change);
                             publish_display_control(enabled && display_control);
                             if !enabled {
                                 slot_guard.release_input();
                             }
                             if !outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
-                                text_control_epoch: announced_epoch(enabled, text_epoch),
-                                active: enabled,
-                                reason: if enabled { "ready".to_string() } else { "host_paused".to_string() },
+                                text_control_epoch: announced_epoch(ready, text_epoch),
+                                active: ready,
+                                reason: if !enabled { "host_paused" } else if ready { "ready" } else { "taken_over" }.into(),
                             }))) {
                                 break;
                             }
@@ -4254,7 +4602,7 @@ async fn handle_control_session<S>(
                             last_app=Some(app);
                         }
                     }
-                    detector.held_keys(slot_guard.held.pressed_keys());
+                    detector.held_keys(slot_guard.held.lock().unwrap().pressed_keys());
                     let next = detector.tick(now, sample, motion);
                     if reported != Some(next) {
                         video.set_scene(next);
@@ -4291,7 +4639,12 @@ async fn handle_control_session<S>(
                 if linux_share.as_ref().is_some_and(|share| !share.live()) {
                     break;
                 }
-                if slot_guard.held.release_pending() { slot_guard.held.release_all(desktop.as_ref()); }
+                {
+                    let mut held = slot_guard.held.lock().unwrap();
+                    if held.release_pending() {
+                        held.release_all(desktop.as_ref());
+                    }
+                }
                 let mut expired = false;
                 if let Some(video) = &slot_guard.active_video {
                     let health = video.health(independent);

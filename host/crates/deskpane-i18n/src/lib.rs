@@ -212,6 +212,27 @@ impl Language {
             "deskpane:control_busy" => self.control_busy(),
             "deskpane:single_window_unsupported" => self.single_window_unsupported(),
             "deskpane:app_audio_unsupported" => self.app_audio_unsupported(),
+            "deskpane:app_audio_shared_process" => self.app_audio_shared_process(),
+            "deskpane:app_audio_service_mode" => self.app_audio_service_mode(),
+            "deskpane:app_window_elevated" => self.app_window_elevated(),
+            "deskpane:app_window_protected" => self.app_window_protected(),
+            "deskpane:app_window_closed" => self.app_window_closed(),
+            "deskpane:app_window_minimized" => self.app_window_minimized(),
+            "deskpane:app_window_unavailable" => self.app_window_unavailable(),
+            "deskpane:app_window_occluded" => self.app_window_occluded(),
+            "deskpane:app_window_unfocused" => self.app_window_unfocused(),
+            "deskpane:app_capture_failed" => self.app_capture_failed(),
+            "deskpane:app_launch_failed" => self.app_launch_failed(),
+            "deskpane:app_launch_timeout" => self.app_launch_timeout(),
+            "deskpane:app_not_found" => self.app_not_found(),
+            "deskpane:app_quit_unconfirmed" => self.app_quit_unconfirmed(),
+            "deskpane:app_service_user_required" => self.app_service_user_required(),
+            "deskpane:app_unsupported_host" => self.app_unsupported_host(),
+            "deskpane:app_disabled_clipboard" => self.app_disabled_clipboard(),
+            "deskpane:app_disabled_gamepad" => self.app_disabled_gamepad(),
+            "deskpane:app_disabled_shortcuts" => self.app_disabled_shortcuts(),
+            "deskpane:app_disabled_virtual_display" => self.app_disabled_virtual_display(),
+            "deskpane:app_disabled_file_clipboard" => self.app_disabled_file_clipboard(),
             "deskpane:revoked" => self.revoked(),
             WINDOWS_INPUT_UNAVAILABLE | "deskpane:input_unavailable" => self.input_unavailable(),
             "deskpane:process_exited" => self.process_exited(),
@@ -420,6 +441,39 @@ mod tests {
                 if language != English {
                     assert!(!message.contains(English.host()), "{language:?}: {message}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn remote_app_diagnostics_resolve_in_all_three_languages() {
+        for id in [
+            "deskpane:app_audio_shared_process",
+            "deskpane:app_audio_service_mode",
+            "deskpane:app_window_elevated",
+            "deskpane:app_window_protected",
+            "deskpane:app_window_closed",
+            "deskpane:app_window_minimized",
+            "deskpane:app_window_unavailable",
+            "deskpane:app_window_occluded",
+            "deskpane:app_window_unfocused",
+            "deskpane:app_capture_failed",
+            "deskpane:app_launch_failed",
+            "deskpane:app_launch_timeout",
+            "deskpane:app_not_found",
+            "deskpane:app_quit_unconfirmed",
+            "deskpane:app_service_user_required",
+            "deskpane:app_unsupported_host",
+            "deskpane:app_disabled_clipboard",
+            "deskpane:app_disabled_gamepad",
+            "deskpane:app_disabled_shortcuts",
+            "deskpane:app_disabled_virtual_display",
+            "deskpane:app_disabled_file_clipboard",
+        ] {
+            for language in [English, Simplified, Traditional] {
+                let text = language.peer_message(id);
+                assert_ne!(text, id, "{language:?}: unresolved {id}");
+                assert!(!text.is_empty(), "{language:?}: empty {id}");
             }
         }
     }
