@@ -469,6 +469,37 @@ mod freshness {
     }
 
     #[test]
+    fn rechecking_between_reports_never_extends_the_original_sample_lifetime() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+        let channel = Channel::default();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let check = allowed.clone();
+        channel.enable(Arc::new(move || check.load(SeqCst)));
+        let start = Instant::now();
+        let clock = channel.clock.get_or_init(|| Mutex::new(start));
+        let at = |ms| *clock.lock().unwrap() = start + Duration::from_millis(ms);
+        let field = FrostedPreview::from_bgra(128, 80, 512, &vec![60; 512 * 80]).unwrap();
+        assert!(channel.report(true).is_none());
+        channel.sample(channel.begin().unwrap(), || Some(field));
+        assert_eq!(channel.report(true), Some(field));
+
+        // Only the independent connection observed this transient failure.
+        at(100);
+        allowed.store(false, SeqCst);
+        at(200);
+        allowed.store(true, SeqCst);
+        for ms in [200, 700, 1200, 1700, 2200, 2700, 2999] {
+            at(ms);
+            assert_eq!(channel.report(true), Some(field));
+            assert!(channel.begin().is_none());
+        }
+        at(3000);
+        assert!(channel.report(true).is_none());
+        assert!(channel.begin().is_some());
+    }
+
+    #[test]
     fn expired_readback_cannot_replace_a_newer_sample() {
         let channel = Channel::default();
         channel.enable(Arc::new(|| true));

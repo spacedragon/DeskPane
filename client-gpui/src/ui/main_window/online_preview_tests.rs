@@ -106,7 +106,7 @@ impl Host {
                 Manager, MemoryLedger, VirtualDisplays, mock::MockBackend,
             };
             let mut runtime =
-                HostRuntime::new(self.store.clone(), state, self.desktop.clone(), true, None);
+                HostRuntime::new(self.store.clone(), state, self.desktop.clone(), None);
             if let Some(video) = self.video.clone() {
                 runtime.video_stream_provider = Some(video);
             }
@@ -319,10 +319,22 @@ fn wait(page: &mut Page, time: Duration) {
 
 fn first(page: &mut Page, host: &mut Host) {
     // Just paired: the preview comes by itself, without opening the desktop.
-    let address = host.start();
-    let window = host.runtime().start_pairing_window(None, Duration::from_secs(45));
-    let code = shared_runtime().block_on(window);
-    page.ctrl.update(page.cx, |ctrl, _| ctrl.start_pairing(address, 0, Some(code), None));
+    host.start();
+    // Use the loopback address exchange to obtain the actual QUIC pairing.
+    // Nearby approval requires a private LAN interface.
+    let identity = host.store.load_or_generate_tls("Test").unwrap();
+    let tls = shared_runtime()
+        .block_on(deskpane_host::server::start_tls_server(
+            "127.0.0.1:0",
+            &identity,
+            host.runtime().clone(),
+        ))
+        .unwrap();
+    let code = shared_runtime()
+        .block_on(host.runtime().create_code(deskpane_code::Purpose::LongTerm, false))
+        .unwrap();
+    page.ctrl.update(page.cx, |ctrl, _| ctrl.pair_without_opening(tls.local_addr.port(), code));
+    shared_runtime().block_on(tls.shutdown());
     page.until("a preview after pairing", |p| p.preview().is_some());
     let shown = page.preview().unwrap();
     let link = page.ctrl.read_with(page.cx, |ctrl, _| ctrl.host_link().clone());
@@ -572,7 +584,6 @@ fn legacy(page: &mut Page, host: &mut Host) {
         report(c, cx, 110_000u32 as u16, None, Some(60));
         assert!(c.home_preview().is_some());
     });
-    let old = page.preview().unwrap();
     let (record, client, name, transport) = page.ctrl.read_with(page.cx, |c, _| {
         (
             c.store_data.hosts[0].clone(),
@@ -585,61 +596,92 @@ fn legacy(page: &mut Page, host: &mut Host) {
     // desktop stays open throughout. No new desktop or snapshot is requested.
     let id = host.store.load_state().unwrap().paired_clients[0].client_id.clone();
     shared_runtime().block_on(host.runtime().set_file_transfer_enabled(&id, true)).unwrap();
-    let stale = Instant::now();
-    let state = host.store.dir().join("host_state.json");
-    let saved = state.with_extension("saved");
-    std::fs::rename(&state, &saved).unwrap();
-    std::fs::create_dir(&state).unwrap();
-    let (files, events) = crate::transport::FileTransferConnection::new(
-        record.clone(),
-        client,
-        name,
-        transport.clone(),
-        Default::default(),
-    );
-    files.connect(None);
-    page.until("temporary verification refusal", |_| {
-        events.try_recv().is_ok_and(|e| {
-            matches!(
-                e.event,
-                crate::transport::FileTransferClientEvent::Disconnected {
-                    code: Some(deskpane_protocol::ErrorCode::Unauthorized),
-                    ..
-                }
-            )
-        })
-    });
-    page.until("discard after failed verification", |p| {
-        p.ctrl.read_with(p.cx, |c, _| c.preview_unverified())
-    });
-    assert!(page.preview().is_none());
-    page.ctrl.update(page.cx, |c, cx| {
-        assert!(c.desktop_access.frosted_preview && c.host_client.is_current_session(1));
-        report(c, cx, 110_001u32 as u16, None, Some(60));
-        assert!(c.home_preview().is_none(), "a queued report must not restore the image");
-    });
-    std::fs::remove_dir(&state).unwrap();
-    std::fs::rename(&saved, &state).unwrap();
-    transport.pairing_verified(&record, stale);
-    page.tick();
-    assert!(page.ctrl.read_with(page.cx, |c, _| c.preview_unverified()));
-    files.connect(None);
-    page.until("same pairing accepted on the file connection", |_| {
-        events
-            .try_recv()
-            .is_ok_and(|e| matches!(e.event, crate::transport::FileTransferClientEvent::Ready(_)))
-    });
-    page.until("verified without reconnecting the desktop", |p| {
-        p.ctrl.read_with(p.cx, |c, _| !c.preview_unverified())
-    });
-    assert!(page.preview().is_none(), "no preview until a fresh field arrives");
-    page.ctrl.update(page.cx, |c, cx| {
-        assert!(c.host_link().is_connected() && c.host_client.is_current_session(1));
-        report(c, cx, 110_001u32 as u16, None, Some(60));
-        assert!(c.home_preview().is_none());
-        report(c, cx, 110_002u32 as u16, None, Some(120));
-        assert!(!Arc::ptr_eq(&old, &c.home_preview().unwrap().0));
-    });
+    shared_runtime().block_on(host.runtime().set_terminal_enabled(&id, true)).unwrap();
+    use crate::transport::{
+        FileTransferClientEvent as FileEvent, FileTransferConnection,
+        TerminalClientEvent as ShellEvent, TerminalConnection,
+    };
+    for (terminal, base) in [(false, 110_000u32 as u16), (true, 110_010u32 as u16)] {
+        let old = page.preview().unwrap();
+        let attempt = |page: &mut Page, accepted: bool| {
+            if terminal {
+                let (shell, events) = TerminalConnection::new(
+                    record.clone(),
+                    client.clone(),
+                    name.clone(),
+                    transport.clone(),
+                );
+                shell.connect((80, 24), None);
+                page.until("terminal verification", |_| {
+                    events.try_recv().is_ok_and(|e| match e.event {
+                        ShellEvent::Ready(_) => accepted,
+                        ShellEvent::Disconnected {
+                            code: Some(deskpane_protocol::ErrorCode::Unauthorized),
+                            ..
+                        } => !accepted,
+                        _ => false,
+                    })
+                });
+            } else {
+                let (files, events) = FileTransferConnection::new(
+                    record.clone(),
+                    client.clone(),
+                    name.clone(),
+                    transport.clone(),
+                    Default::default(),
+                );
+                files.connect(None);
+                page.until("file verification", |_| {
+                    events.try_recv().is_ok_and(|e| match e.event {
+                        FileEvent::Ready(_) => accepted,
+                        FileEvent::Disconnected {
+                            code: Some(deskpane_protocol::ErrorCode::Unauthorized),
+                            ..
+                        } => !accepted,
+                        _ => false,
+                    })
+                });
+            }
+        };
+        let stale = Instant::now();
+        let state = host.store.dir().join("host_state.json");
+        let saved = state.with_extension("saved");
+        std::fs::rename(&state, &saved).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        attempt(page, false);
+        page.until("discard after failed verification", |p| {
+            p.ctrl.read_with(p.cx, |c, _| c.preview_unverified())
+        });
+        assert!(page.preview().is_none());
+        page.ctrl.update(page.cx, |c, cx| {
+            assert!(c.desktop_access.frosted_preview && c.host_client.is_current_session(1));
+            report(c, cx, base + 1, None, Some(60));
+            assert!(c.home_preview().is_none(), "a queued report must not restore the image");
+        });
+        std::fs::remove_dir(&state).unwrap();
+        std::fs::rename(&saved, &state).unwrap();
+        transport.pairing_verified(&record, stale);
+        page.tick();
+        assert!(page.ctrl.read_with(page.cx, |c, _| c.preview_unverified()));
+        attempt(page, true);
+        page.until("verified without reconnecting the desktop", |p| {
+            p.ctrl.read_with(p.cx, |c, _| !c.preview_unverified())
+        });
+        assert!(page.preview().is_none(), "no preview until a fresh report arrives");
+        page.ctrl.update(page.cx, |c, cx| {
+            assert!(c.host_link().is_connected() && c.host_client.is_current_session(1));
+            report(c, cx, base + 1, None, Some(60));
+            assert!(c.home_preview().is_none());
+            // A later report can carry identical colors until the original
+            // Host sample expires. Expiry is conveyed by an absent field.
+            report(c, cx, base + 2, None, Some(60));
+            assert!(!Arc::ptr_eq(&old, &c.home_preview().unwrap().0));
+            report(c, cx, base + 3, None, None);
+            assert!(c.home_preview().is_none());
+            report(c, cx, base + 10, None, Some(60));
+            assert!(c.home_preview().is_some());
+        });
+    }
     transport.refusal(
         &record,
         &deskpane_protocol::ErrorMessage {
@@ -654,7 +696,7 @@ fn legacy(page: &mut Page, host: &mut Host) {
     transport.pairing_verified(&record, Instant::now());
     page.tick();
     page.ctrl.update(page.cx, |c, cx| {
-        report(c, cx, 110_003u32 as u16, None, Some(190));
+        report(c, cx, 110_021u32 as u16, None, Some(190));
         assert!(c.home_preview().is_none());
         c.exit_desktop_session("return", cx);
     });

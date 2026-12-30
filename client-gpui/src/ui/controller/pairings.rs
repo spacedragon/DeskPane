@@ -305,6 +305,28 @@ pub(super) async fn saved_or_given_up(
 
 #[cfg(all(test, target_os = "macos"))]
 impl AppController {
+    /// Exercise the current long-term exchange and the production save
+    /// callback. Leave the dialog before the save completes, so this
+    /// pairing does not also request a desktop.
+    pub(in crate::ui) fn pair_without_opening(
+        &mut self,
+        port: u16,
+        code: zeroize::Zeroizing<String>,
+    ) {
+        use crate::transport::code::{Plan, Request, Way};
+        let request = Request {
+            name: self.store_data.client_name.clone(),
+            plan: Plan::New(Way::Address { host: "127.0.0.1".into(), port }),
+            code,
+        };
+        let grant = crate::transport::client::shared_runtime()
+            .block_on(self.codes.run(request))
+            .unwrap();
+        assert!(grant.visit.is_none() && grant.record.host_id.starts_with("iroh:"));
+        self.save_pairing(grant.record, Some(grant.attempt));
+        self.leave_dialog();
+    }
+
     /// Uses the files in this folder from here on.
     pub(super) fn use_files(&mut self, prefs: PathBuf, hosts: PathBuf) {
         self.prefs_store = Arc::new(ClientPrefsStore::new(prefs));

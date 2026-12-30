@@ -202,7 +202,7 @@ mod tests {
             store.save_state(&state).unwrap();
             let desktop = Arc::new(MockDesktopBackend::default());
             *desktop.preview.lock().unwrap() = source;
-            let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), false, None));
+            let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), None));
             Self { runtime, desktop, dir }
         }
 
