@@ -11,7 +11,7 @@ public enum MessagePriority: Int, Comparable, Sendable {
 
     public static func forMessage(_ msg: WireMessage) -> MessagePriority {
         switch msg.body {
-        case .pairRequest, .pairResponse, .hello, .welcome, .ping, .pong,
+        case .hello, .welcome, .ping, .pong,
              .displayState, .selectDisplay, .controlState, .releaseAllInput, .error:
             return .control
         case .inputEvent:

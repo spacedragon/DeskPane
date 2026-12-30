@@ -23,6 +23,9 @@ use deskpane_protocol::{
 };
 use tokio::time::{sleep, timeout};
 
+#[path = "support/exchange.rs"]
+mod exchange;
+
 #[tokio::test]
 async fn ticket_pair_save_reconnect_and_control() {
     #[cfg(target_os = "macos")]
@@ -33,7 +36,7 @@ async fn ticket_pair_save_reconnect_and_control() {
     let state = store.load_state().unwrap();
     let desktop = Arc::new(MockDesktopBackend::default());
     let tls = store.load_or_generate_tls("Test").unwrap();
-    let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), true, None));
+    let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), None));
     let tls_server = start_tls_server("127.0.0.1:0", &tls, runtime.clone())
         .await
         .unwrap();
@@ -60,36 +63,15 @@ async fn ticket_pair_save_reconnect_and_control() {
     let addr = format!("iroh:{ticket}");
     let bad_target = TransportTarget::new(&addr, 0, Some("00".repeat(32)));
     assert!(transport().connect(&bad_target).await.is_err());
-    let code = runtime
-        .start_pairing_window(None, Duration::from_secs(60))
-        .await;
-    let outcome = HostSessionClient::pair_async(
-        transport(),
-        addr.clone(),
-        0,
-        None,
-        "legacy".into(),
-        "Mac".into(),
-        code,
-    )
-    .await
-    .unwrap();
-    assert!(outcome.approved);
-    assert_eq!(outcome.cert_fingerprint, server.status().endpoint_id);
+    let code = runtime.create_code(deskpane_code::Purpose::LongTerm, false).await.unwrap();
+    let record = exchange::pair(transport().0.clone(), "Mac",
+        deskpane_gpui::transport::code::Way::Address { host: "127.0.0.1".into(), port: tls_server.local_addr.port() },
+        code.to_string()).await;
+    assert_eq!(record.cert_fingerprint, server.status().endpoint_id);
     let pair_store = PairingStore::new(dir.path().join("client_hosts.json"));
-    pair_store
-        .upsert_host(PairedHostRecord {
-            host_id: outcome.host_id,
-            host_name: outcome.host_name,
-            address: addr,
-            port: 0,
-            cert_fingerprint: outcome.cert_fingerprint,
-            auth_token: outcome.auth_token.unwrap(),
-            clipboard_enabled: true,
-            selected_display_id: None,
-            client_id: None,
-        }, &pair_store.load())
-        .unwrap();
+    pair_store.upsert_host(PairedHostRecord {
+        address: addr, clipboard_enabled: true, ..record
+    }, &pair_store.load()).unwrap();
     let record = pair_store.load().hosts.remove(0);
     assert_eq!(
         record.host_id,
@@ -375,7 +357,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     let store = HostStore::new(dir.path()).unwrap();
     let state = store.load_state().unwrap();
     let desktop = Arc::new(MockDesktopBackend::default());
-    let mut rt = HostRuntime::new(store, state, desktop, true, None);
+    let mut rt = HostRuntime::new(store, state, desktop, None);
     #[cfg(target_os = "macos")]
     let shade = Arc::new(std::sync::atomic::AtomicU8::new(51));
     rt.audio_stream_provider = None;
@@ -405,21 +387,14 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
         dir.path().join("client_media.key"),
     )));
     let addr = format!("iroh:{ticket}");
-    let code = runtime
-        .start_pairing_window(None, Duration::from_secs(60))
-        .await;
-    let outcome = HostSessionClient::pair_async(
-        transport.clone(),
-        addr.clone(),
-        0,
-        None,
-        "legacy".into(),
-        "MacMediaTest".into(),
-        code,
-    )
-    .await
-    .unwrap();
-    assert!(outcome.approved);
+    let identity = runtime.store.load_or_generate_tls("Test").unwrap();
+    let tls = start_tls_server("127.0.0.1:0", &identity, runtime.clone()).await.unwrap();
+    let code = runtime.create_code(deskpane_code::Purpose::LongTerm, false).await.unwrap();
+    let record = exchange::pair(transport.0.clone(), "MacMediaTest",
+        deskpane_gpui::transport::code::Way::Address { host: "127.0.0.1".into(), port: tls.local_addr.port() },
+        code.to_string()).await;
+    assert_eq!(record.cert_fingerprint, server.status().endpoint_id);
+    tls.shutdown().await;
 
     let (bridge, shared_video, frame_wakeup_rx, _bridge_ev_rx) = NativeBridge::decode_only();
     let bridge = Arc::new(bridge);
@@ -427,17 +402,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     client.set_media_bridge(bridge.clone());
 
     client.connect(
-        PairedHostRecord {
-            host_id: outcome.host_id,
-            host_name: outcome.host_name,
-            address: addr,
-            port: 0,
-            cert_fingerprint: outcome.cert_fingerprint,
-            auth_token: outcome.auth_token.unwrap(),
-            clipboard_enabled: false,
-            selected_display_id: None,
-            client_id: None,
-        },
+        PairedHostRecord { address: addr, ..record },
         "legacy".into(),
         "MacMediaTest".into(),
     );
@@ -692,7 +657,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
 
 /// Live end-to-end LAN 4K probe against a real Windows Host (e.g. Parallels Windows 11 VM).
 /// Invoke with:
-///   DESKPANE_LIVE_TICKET=endpoint... DESKPANE_LIVE_CODE=246810 \
+///   DESKPANE_LIVE_TICKET=endpoint... DESKPANE_LIVE_CODE=K7Q-2MX \
 ///     cargo test --test iroh live_vm_4k_stream_probe -- --ignored --nocapture
 #[tokio::test]
 #[ignore]
@@ -704,7 +669,7 @@ async fn live_vm_4k_stream_probe() {
     };
 
     let ticket = std::env::var("DESKPANE_LIVE_TICKET").expect("DESKPANE_LIVE_TICKET required");
-    let code = std::env::var("DESKPANE_LIVE_CODE").unwrap_or_else(|_| "246810".to_string());
+    let code = std::env::var("DESKPANE_LIVE_CODE").expect("long-term code required");
     let codec_env = std::env::var("DESKPANE_LIVE_CODECS").unwrap_or_else(|_| "hevc,h264".to_string());
     let duration_secs: u64 = std::env::var("DESKPANE_LIVE_SECS")
         .ok()
@@ -739,35 +704,9 @@ async fn live_vm_4k_stream_probe() {
         format!("iroh:{ticket}")
     };
 
-    eprintln!("[probe] pairing with {addr} code={code} ...");
-    let outcome = HostSessionClient::pair_async(
-        transport.clone(),
-        addr.clone(),
-        0,
-        None,
-        "legacy".into(),
-        "MacLiveProbe".into(),
-        code,
-    )
-    .await
-    .expect("pair_async failed");
-    eprintln!(
-        "[probe] paired! approved={} host_name={} host_id={}",
-        outcome.approved, outcome.host_name, outcome.host_id
-    );
-    assert!(outcome.approved, "pairing rejected: {:?}", outcome.reason);
-
-    let paired_record = PairedHostRecord {
-        host_id: outcome.host_id,
-        host_name: outcome.host_name,
-        address: addr,
-        port: 0,
-        cert_fingerprint: outcome.cert_fingerprint,
-        auth_token: outcome.auth_token.unwrap(),
-        clipboard_enabled: true,
-        selected_display_id: None,
-        client_id: None,
-    };
+    let mut paired_record = exchange::pair(transport.0.clone(), "MacLiveProbe",
+        deskpane_gpui::transport::code::Way::Nearby(addr), code).await;
+    paired_record.clipboard_enabled = true;
     if save_home.is_some() {
         let store = PairingStore::new(key_dir.join("client_hosts.json"));
         store.upsert_host(paired_record.clone(), &store.load()).unwrap();
@@ -1020,7 +959,7 @@ async fn end_to_end_iroh_datagram_opus_decodes_via_native_bridge() {
     let store = HostStore::new(dir.path()).unwrap();
     let state = store.load_state().unwrap();
     let desktop = Arc::new(MockDesktopBackend::default());
-    let mut rt = HostRuntime::new(store, state, desktop, true, None);
+    let mut rt = HostRuntime::new(store, state, desktop, None);
     rt.video_stream_provider = None;
     rt.audio_stream_provider = Some(Arc::new(TestOpusAudioProvider));
     let runtime = Arc::new(rt);
@@ -1043,33 +982,15 @@ async fn end_to_end_iroh_datagram_opus_decodes_via_native_bridge() {
         dir.path().join("client.key"),
     )));
     let addr = format!("iroh:{ticket}");
-    let code = runtime
-        .start_pairing_window(None, Duration::from_secs(60))
-        .await;
-    let outcome = HostSessionClient::pair_async(
-        transport.clone(),
-        addr.clone(),
-        0,
-        None,
-        "legacy".into(),
-        "Mac".into(),
-        code,
-    )
-    .await
-    .unwrap();
-    assert!(outcome.approved);
-
-    let record = PairedHostRecord {
-        host_id: outcome.host_id,
-        host_name: outcome.host_name,
-        address: addr,
-        port: 0,
-        cert_fingerprint: outcome.cert_fingerprint,
-        auth_token: outcome.auth_token.unwrap(),
-        clipboard_enabled: false,
-        selected_display_id: None,
-        client_id: None,
-    };
+    let identity = runtime.store.load_or_generate_tls("Test").unwrap();
+    let tls = start_tls_server("127.0.0.1:0", &identity, runtime.clone()).await.unwrap();
+    let code = runtime.create_code(deskpane_code::Purpose::LongTerm, false).await.unwrap();
+    let record = exchange::pair(transport.0.clone(), "Mac",
+        deskpane_gpui::transport::code::Way::Address { host: "127.0.0.1".into(), port: tls.local_addr.port() },
+        code.to_string()).await;
+    assert_eq!(record.cert_fingerprint, server.status().endpoint_id);
+    tls.shutdown().await;
+    let record = PairedHostRecord { address: addr, ..record };
 
     let (bridge, _shared_video, _frame_wakeup_rx, _bridge_ev_rx) = NativeBridge::decode_only();
     let bridge = Arc::new(bridge);

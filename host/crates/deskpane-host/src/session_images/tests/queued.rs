@@ -135,7 +135,7 @@ impl Visit {
         state.paired_clients[0].file_transfer_enabled = true;
         store.save_state(&state).unwrap();
         let board = r.board.clone();
-        let mut runtime = HostRuntime::new(store, state, board.clone(), false, None);
+        let mut runtime = HostRuntime::new(store, state, board.clone(), None);
         if relay {
             runtime.service_clipboard = Some(crate::service_clipboard::ServiceClipboard::new(true, || true));
         }

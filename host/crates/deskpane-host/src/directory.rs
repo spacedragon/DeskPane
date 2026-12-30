@@ -361,8 +361,7 @@ mod tests {
     }
     #[test]
     fn creating_on_lan_preserves_the_first_report_until_the_relay_connects() {
-        let mut codes = crate::pairing::PairingCodes::default();
-        codes.created = true;
+        let mut codes = crate::pairing::PairingCodes { created: true, ..Default::default() };
         let key = SecretKey::generate();
         let mut reporter = Reporter::default();
         assert!(!take_creation(&mut codes, false));

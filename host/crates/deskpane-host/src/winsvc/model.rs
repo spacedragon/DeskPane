@@ -3,6 +3,7 @@
 #[cfg(windows)]
 pub use crate::local::*;
 
+#[cfg(windows)]
 pub fn pairing_hint(s: &crate::local::Snapshot) -> String {
     use deskpane_i18n as tr;
     if let Some(panel) = &s.access {
@@ -12,27 +13,11 @@ pub fn pairing_hint(s: &crate::local::Snapshot) -> String {
         if s.seconds > 0 { return panel.purpose.title().into(); }
         if let Some(number) = &panel.number { return number.clone(); }
     }
-    s.retry_seconds.map(tr::code_retry).unwrap_or_else(|| {
-        if s.seconds > 0 {
-            tr::code_still_valid().into()
-        } else if let Some(name) = &s.paired {
-            tr::paired_with(name)
-        } else if s.devices.len() >= crate::local::MAX_DEVICES {
-            tr::pairing_device_limit().into()
-        } else {
-            "------".into()
-        }
-    })
-}
-
-#[test]
-fn pairing_receipt_uses_the_code_area_during_a_visit() {
-    let s = crate::local::Snapshot {
-        controller: Some("Current".into()),
-        paired: Some("New".into()),
-        ..Default::default()
-    };
-    assert_eq!(pairing_hint(&s), deskpane_i18n::paired_with("New"));
+    if s.devices.len() >= crate::local::MAX_DEVICES {
+        tr::pairing_device_limit().into()
+    } else {
+        "------".into()
+    }
 }
 
 // Ignore only session zero and listener entries (which have no user).

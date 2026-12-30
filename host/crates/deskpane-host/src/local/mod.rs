@@ -53,14 +53,9 @@ pub struct Snapshot {
     pub fingerprint: String,
     pub addresses: crate::session::HostAddresses,
     pub iroh: Option<crate::iroh_server::IrohStatus>,
-    /// Only new panel requests receive the short-lived success notice.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paired: Option<String>,
     pub code: Option<String>,
     /// Remaining validity, even on a panel that cannot read the code.
     pub seconds: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_seconds: Option<u64>,
     pub controller: Option<String>,
     pub pending: Option<(String, String)>,
     pub comparison: Option<String>,
@@ -213,14 +208,7 @@ pub fn is_pairing_info(text: &str) -> bool {
             deskpane_code::Number::canonical(n).is_ok() && c.len() == 6
                 && deskpane_code::Code::parse(c).is_ok()
         });
-    if invitation || number_code || code(text) || deskpane_protocol::session_key::is_session_key(text) {
-        return true;
-    }
-    let mut lines = text.lines();
-    lines.next().is_some_and(|code| {
-        code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
-    }) && lines.next_back().and_then(|s| s.strip_prefix("SHA256 "))
-        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    invitation || number_code || code(text) || deskpane_protocol::session_key::is_session_key(text)
 }
 
 /// A line-terminated panel query opts into the extended reply. Both
@@ -230,7 +218,6 @@ pub fn is_pairing_info(text: &str) -> bool {
 #[cfg(any(windows, test))]
 pub(crate) fn wire_request(request: &Request) -> serde_json::Result<Vec<u8>> {
     let panel = match request {
-        Request::PrivateStatus {} => Request::CodeStatus {},
         Request::AccessStatus {} => Request::PanelStatus {},
         _ => return serde_json::to_vec(request),
     };
@@ -251,38 +238,6 @@ impl Snapshot {
             .find(|id| text == *id || text == deskpane_i18n::session_diagnostic(id, false)
                 || text == deskpane_i18n::peer_message(id))
             .map(deskpane_i18n::peer_message)
-    }
-
-    /// The client accepts this block in one paste. Preserve the ticket and
-    /// certificate pin alongside the code so neither has to be retyped.
-    pub fn pairing_info(&self) -> String {
-        [
-            self.code.clone(),
-            self.addresses.lan.clone(),
-            self.addresses.ticket.clone(),
-            Some(format!("SHA256 {}", self.fingerprint)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("\r\n")
-    }
-
-    fn has_pairing_address(&self) -> bool {
-        self.addresses.lan.iter().chain(&self.addresses.ticket).any(|s| !s.trim().is_empty())
-    }
-
-    /// Use only the private writer. A failed or stale copy must never look
-    /// successful or fall back to publishing an unmarked secret.
-    pub fn copy_pairing_info<E>(
-        &self,
-        write_private: impl FnOnce(String) -> Result<(), E>,
-    ) -> Result<(), &'static str> {
-        self.code.as_ref().ok_or_else(deskpane_i18n::copy_failed)?;
-        if !self.has_pairing_address() {
-            return Err(deskpane_i18n::pairing_no_address());
-        }
-        write_private(self.pairing_info()).map_err(|_| deskpane_i18n::copy_failed())
     }
 
     /// Whether the Host is an earlier version that still withholds something
@@ -379,10 +334,6 @@ pub enum Request {
     TrayStatus {},
     PanelStatus {},
     Status {},
-    Generate {},
-    /// Only administrators may see an unspent service code.
-    CodeStatus {},
-    CancelCode {},
     /// `PanelStatus` with the temporary session.
     SessionStatus {},
     /// Makes a key for one browser session. The answer contains it.
@@ -425,7 +376,6 @@ impl Request {
             Self::VoidCode { .. } | Self::EndVisit { .. } | Self::Disconnect {}
             | Self::DisconnectDesktop { .. }
             | Self::Review { .. }
-            | Self::CancelCode {}
             | Self::WithdrawKey {}
             | Self::EndSession {}
             | Self::Pause {}
@@ -434,9 +384,8 @@ impl Request {
             #[cfg(target_os = "linux")]
             Self::OfferSessionWithAudio {} => Channel::Admin,
             // Whatever opens this computer to others.
-            Self::PrivateStatus {} | Self::ReplaceCode { .. } | Self::CreateCode { .. } | Self::ChangeNumber {} | Self::Generate {}
+            Self::PrivateStatus {} | Self::ReplaceCode { .. } | Self::CreateCode { .. } | Self::ChangeNumber {}
             | Self::OfferSession {}
-            | Self::CodeStatus {}
             | Self::Approve { .. }
             | Self::Resume {}
             | Self::SetUpSharing {}
@@ -461,7 +410,6 @@ pub fn authorize(
     let req = serde_json::from_slice::<Request>(bytes).ok()?;
     let req = match req {
         Request::PanelStatus {} if bytes.ends_with(b"\n") => Request::AccessStatus {},
-        Request::CodeStatus {} if bytes.ends_with(b"\n") => Request::PrivateStatus {},
         other => other,
     };
     (req.channel() == pipe && (pipe != Channel::Admin || admin)).then_some(req)
@@ -486,12 +434,11 @@ mod tests {
     fn service_rejects_every_unprivileged_code_read_and_creation() {
         let expected = OfferId { purpose: Use::Pair, generation: 1 };
         for request in [Request::PrivateStatus {}, Request::ChangeNumber {},
-            Request::ReplaceCode { purpose: Use::Legacy, expected, audio: false },
             Request::ReplaceCode { purpose: Use::Temporary, expected, audio: false },
             Request::ReplaceCode { purpose: Use::Pair, expected, audio: false },
             Request::CreateCode { purpose: Use::Temporary, audio: false },
             Request::CreateCode { purpose: Use::Pair, audio: false },
-            Request::CreateCode { purpose: Use::Legacy, audio: false }] {
+        ] {
             let data = serde_json::to_vec(&request).unwrap();
             for channel in [Channel::Admin, Channel::Operator, Channel::Status] {
                 assert!(authorize(&data, channel, Some(1), 1, false).is_none());
@@ -501,23 +448,25 @@ mod tests {
     }
 
     #[test]
-    fn pairing_copy_reports_a_busy_clipboard_and_never_retries_as_plain_text() {
-        let mut s = Snapshot { code: Some("482913".into()), ..Default::default() };
-        assert_eq!(s.copy_pairing_info::<()>(|_| panic!("no route")), Err(deskpane_i18n::pairing_no_address()));
-        s.addresses.lan = Some("192.0.2.7:39450".into());
-        let mut attempts = 0;
-        let result = s.copy_pairing_info(|text| {
-            attempts += 1;
-            assert_eq!(text, s.pairing_info());
-            Err("clipboard busy")
-        });
-        assert_eq!(result, Err(deskpane_i18n::copy_failed()));
-        assert_eq!(attempts, 1);
-        s.addresses.lan = None;
-        s.addresses.ticket = Some("ticket".into());
-        assert_eq!(s.copy_pairing_info(|_| Ok::<_, ()>(())), Ok(()));
-        s.code = None;
-        assert_eq!(s.copy_pairing_info::<()>(|_| panic!("stale code")), Err(deskpane_i18n::copy_failed()));
+    fn panel_and_private_requests_round_trip_on_their_own_channels() {
+        for request in [Request::AccessStatus {}, Request::PrivateStatus {}] {
+            let bytes = wire_request(&request).unwrap();
+            assert_eq!(authorize(&bytes, request.channel(), Some(1), 1, true), Some(request));
+        }
+    }
+
+    #[test]
+    fn retired_actions_cannot_create_or_read_a_code_even_as_admin() {
+        for message in [
+            r#"{"action":"Generate"}"#,
+            r#"{"action":"CodeStatus"}"#,
+            r#"{"action":"CancelCode"}"#,
+            r#"{"action":"CreateCode","purpose":"Legacy","audio":false}"#,
+        ] {
+            for channel in [Channel::Admin, Channel::Operator, Channel::Status] {
+                assert!(authorize(message.as_bytes(), channel, Some(1), 1, true).is_none());
+            }
+        }
     }
 
     #[test]
@@ -590,8 +539,6 @@ mod tests {
             assert!(!valid_device_id(bad), "{bad:?}");
         }
         for open in [
-            Request::Generate {},
-            Request::CodeStatus {},
             Request::Approve { id },
             Request::Resume {},
             Request::SetUpSharing {},
@@ -705,7 +652,6 @@ mod tests {
             Request::ClipboardImage {},
             Request::TrayStatus {},
             Request::PanelStatus {},
-            Request::CancelCode {},
             Request::Disconnect {},
             Request::DisconnectDesktop { id: "visit".into() },
         ] {

@@ -38,7 +38,7 @@ impl Visit {
         });
         store.save_state(&state).unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
-        let mut host = HostRuntime::new(store, state, desktop.clone(), false, None);
+        let mut host = HostRuntime::new(store, state, desktop.clone(), None);
         host.video_stream_provider = None;
         host.audio_stream_provider = None;
         host.scene_source = None;

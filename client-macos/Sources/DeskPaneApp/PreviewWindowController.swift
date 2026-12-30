@@ -20,7 +20,6 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
     private let hostPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let displayPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let connectButton = NSButton(title: "Connect", target: nil, action: nil)
-    private let pairButton = NSButton(title: "Pair...", target: nil, action: nil)
     private let controlToggle = NSButton(checkboxWithTitle: "Control", target: nil, action: nil)
     private let clipboardToggle = NSButton(checkboxWithTitle: "Clipboard", target: nil, action: nil)
     private let audioMuteButton = NSButton(title: "", target: nil, action: nil)
@@ -212,8 +211,6 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
 
         connectButton.target = self
         connectButton.action = #selector(connectOrDisconnectPressed)
-        pairButton.target = self
-        pairButton.action = #selector(pairPressed)
         controlToggle.target = self
         controlToggle.action = #selector(controlToggleChanged)
         clipboardToggle.target = self
@@ -240,7 +237,6 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         topBar.addArrangedSubview(NSTextField(labelWithString: "Host:"))
         topBar.addArrangedSubview(hostPopup)
         topBar.addArrangedSubview(connectButton)
-        topBar.addArrangedSubview(pairButton)
         topBar.addArrangedSubview(NSTextField(labelWithString: "Display:"))
         topBar.addArrangedSubview(displayPopup)
         topBar.addArrangedSubview(controlToggle)
@@ -593,7 +589,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
             clipboardToggle.isEnabled = false
             clipboardSync.setSessionConnected(false, initialClipboardEnabled: false)
             inputController.setHostState(connected: false, hostControlEnabled: false)
-        case .connecting, .pairing:
+        case .connecting:
             connectButton.title = "Cancel"
         }
         syncCursorControllerState()
@@ -713,65 +709,6 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
             clientId: storeData.clientId,
             clientName: storeData.clientName
         )
-    }
-
-    @objc private func pairPressed() {
-        guard let window else { return }
-        PairingSheetController.present(on: window) { [weak self] form in
-            guard let self, let form else { return }
-            let expected = self.storeData
-            self.hostStatusLabel.stringValue = "Host: Pairing with \(form.address):\(form.port)..."
-            HostConnection.pair(
-                host: form.address,
-                port: form.port,
-                expectedFingerprint: form.fingerprint,
-                clientId: self.storeData.clientId,
-                clientName: self.storeData.clientName,
-                pairingCode: form.pairingCode
-            ) { result in
-                DispatchQueue.main.async {
-                    switch result {
-                    case let .success(resp):
-                        guard resp.approved, let token = resp.authToken else {
-                            let err = NSAlert()
-                            err.messageText = "Pairing Rejected"
-                            err.informativeText = resp.reason ?? "The Windows Host denied the pairing request."
-                            err.runModal()
-                            self.hostStatusLabel.stringValue = "Host: Pairing rejected"
-                            return
-                        }
-                        let record = PairedHostRecord(
-                            hostId: resp.hostId,
-                            hostName: resp.hostName,
-                            address: form.address,
-                            port: form.port,
-                            certFingerprint: form.fingerprint,
-                            authToken: token
-                        )
-                        do {
-                            self.storeData = try self.pairingStore.upsertHost(record, expected: expected)
-                        } catch {
-                            self.hostStatusLabel.stringValue = "Host: Could not save pairing. Check the device list and try again."
-                            self.refreshPairedHostsPopup()
-                            return
-                        }
-                        self.refreshPairedHostsPopup()
-                        self.activeHostRecord = record
-                        self.hostConnection.connect(
-                            record: record,
-                            clientId: self.storeData.clientId,
-                            clientName: self.storeData.clientName
-                        )
-                    case let .failure(error):
-                        let err = NSAlert()
-                        err.messageText = "Pairing Failed"
-                        err.informativeText = error.localizedDescription
-                        err.runModal()
-                        self.hostStatusLabel.stringValue = "Host: Pairing failed"
-                    }
-                }
-            }
-        }
     }
 
     @objc private func controlToggleChanged() {

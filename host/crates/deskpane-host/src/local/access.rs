@@ -15,7 +15,6 @@ pub enum Use {
     #[default]
     Temporary,
     Pair,
-    Legacy,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,9 +120,7 @@ impl AccessPanel {
 
 impl PairingCodes {
     pub(crate) fn offer_id(&self) -> OfferId {
-        let purpose = if self.legacy_status.is_some() {
-            Use::Legacy
-        } else if self.current.is_some() && self.long_term {
+        let purpose = if self.current.is_some() && self.long_term {
             Use::Pair
         } else {
             Use::Temporary
@@ -250,21 +247,6 @@ impl AccessPanel {
                 seconds,
             });
         }
-        if let Some(status) = &codes.legacy_status {
-            panel.purpose = Use::Legacy;
-            let seconds = codes.active.as_ref().map_or(0, |w| w.remaining_secs());
-            panel.status = if *status == OfferStatus::Open && seconds == 0 {
-                OfferStatus::Expired
-            } else {
-                status.clone()
-            };
-            let text = codes
-                .active
-                .as_ref()
-                .filter(|_| seconds > 0 && private)
-                .map(|w| w.code.clone());
-            return (panel, text, seconds);
-        }
         if codes.current.is_none() {
             return (panel, None, 0);
         }
@@ -319,7 +301,6 @@ impl Snapshot {
             return false;
         }
         self.enabled && match purpose {
-            Use::Legacy => self.retry_seconds.is_none() && self.access.as_ref().is_none_or(|a| a.blocked.is_none()),
             Use::Temporary => self.access.as_ref().is_some_and(|a| a.reach != Reach::LocalOnly),
             Use::Pair => self.access.as_ref().is_some_and(|a| a.blocked.is_none()),
         }
@@ -332,10 +313,7 @@ impl Snapshot {
             || !self.allows_code(purpose) || !latest.allows_code(purpose) {
             return None;
         }
-        Some(match self.offer_id() {
-            Some(expected) => super::Request::ReplaceCode { purpose, audio: false, expected },
-            None => super::Request::Generate {},
-        })
+        Some(super::Request::ReplaceCode { purpose, audio: false, expected: self.offer_id()? })
     }
 
     pub fn offer_id(&self) -> Option<OfferId> {
@@ -344,16 +322,13 @@ impl Snapshot {
 
     #[cfg(any(windows, test))]
     pub(crate) fn review_request(&self, purpose: Use, expected: Option<OfferId>) -> Option<super::Request> {
-        match expected.or_else(|| self.offer_id()) {
-            Some(expected) => Some(super::Request::ReplaceCode { purpose, expected, audio: false }),
-            None if purpose == Use::Legacy => Some(super::Request::Generate {}),
-            None => None,
-        }
+        let expected = expected.or_else(|| self.offer_id())?;
+        Some(super::Request::ReplaceCode { purpose, expected, audio: false })
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn review_current(&self, latest: &Self) -> bool {
-        latest.enabled && latest.code == self.code && latest.offer_id() == self.offer_id()
+        self.access.is_some() && latest.enabled && latest.code == self.code && latest.offer_id() == self.offer_id()
     }
 
     fn number_state(&self) -> Option<(Option<&str>, Reach)> {
@@ -366,7 +341,7 @@ impl Snapshot {
     }
 
     pub fn selected_copy(&self, latest: &Self, link: bool, raw: bool) -> Option<String> {
-        if self.offer_id() != latest.offer_id() || self.code != latest.code
+        if self.offer_id()? != latest.offer_id()? || self.code != latest.code
             || self.seconds == 0 || latest.seconds == 0 || self.number_state() != latest.number_state() {
             return None;
         }
@@ -377,27 +352,12 @@ impl Snapshot {
 
     pub fn selected_void(&self, latest: &Self) -> Option<super::Request> {
         if self.offer_id() != latest.offer_id() { return None; }
-        Some(match self.offer_id() {
-            Some(expected) => super::Request::VoidCode { expected },
-            None => super::Request::CancelCode {},
-        })
-    }
-
-    pub fn display_code(&self) -> Option<String> {
-        let code = self.code.as_deref()?;
-        if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
-            Some(format!("{} {}", &code[..3], &code[3..]))
-        } else {
-            Some(code.into())
-        }
+        Some(super::Request::VoidCode { expected: self.offer_id()? })
     }
 
     pub fn invitation(&self, link: bool) -> Option<String> {
         let code = self.code.as_ref()?;
-        let Some(panel) = self.access.as_ref().filter(|a| a.purpose != Use::Legacy) else {
-            // An older service only supplies the original pairing block.
-            return (!link && self.has_pairing_address()).then(|| self.pairing_info());
-        };
+        let panel = self.access.as_ref()?;
         if link {
             if !panel.link_available() {
                 return None;
@@ -422,7 +382,6 @@ impl Use {
         match self {
             Self::Temporary => tr::use_temporary(),
             Self::Pair => tr::use_pair(),
-            Self::Legacy => tr::use_digits(),
         }
     }
 
@@ -430,17 +389,13 @@ impl Use {
         match self {
             Self::Temporary => tr::temporary_hint(),
             Self::Pair => tr::pair_hint_new(),
-            Self::Legacy => tr::legacy_hint(),
         }
     }
 
     pub fn request(self, audio: bool) -> super::Request {
-        match self {
-            Self::Legacy => super::Request::Generate {},
-            _ => super::Request::CreateCode {
-                purpose: self,
-                audio: audio && self == Self::Temporary,
-            },
+        super::Request::CreateCode {
+            purpose: self,
+            audio: audio && self == Self::Temporary,
         }
     }
 }
@@ -564,6 +519,24 @@ mod tests {
     use super::*;
     use deskpane_code::{Number, Purpose};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn review_requires_a_current_offer_and_never_falls_back_to_an_older_panel() {
+        let mut shown = Snapshot { enabled: true, ..Default::default() };
+        for purpose in [Use::Temporary, Use::Pair] {
+            assert!(shown.review_request(purpose, None).is_none());
+            assert!(!shown.allows_code(purpose));
+        }
+        assert!(!shown.review_current(&shown));
+        shown.access = Some(AccessPanel::default());
+        assert!(shown.review_current(&shown));
+        let mut latest = shown.clone();
+        latest.access.as_mut().unwrap().generation += 1;
+        assert!(!shown.review_current(&latest));
+        for purpose in [Use::Temporary, Use::Pair] {
+            assert!(shown.selected_code(purpose, &latest).is_none());
+        }
+    }
 
     #[test]
     fn copies_keep_the_displayed_payload_or_leave_the_clipboard_untouched() {

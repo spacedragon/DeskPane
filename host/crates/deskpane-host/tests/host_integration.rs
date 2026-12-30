@@ -128,7 +128,7 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
     state.control_enabled = false;
     let desktop = Arc::new(MockDesktopBackend::default());
     store.save_state(&state).unwrap();
-    let mut rt = HostRuntime::new(store, state, desktop.clone(), false, None);
+    let mut rt = HostRuntime::new(store, state, desktop.clone(), None);
     let gate = tokio::sync::watch::channel(true).0;
     rt.service_gate = Some(gate.clone());
     let host = Arc::new(rt);
@@ -255,70 +255,45 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
 }
 
 #[tokio::test]
-async fn pairing_input_release_clipboard_and_revoke_flow() {
+async fn rejected_digits_leave_existing_input_clipboard_and_revoke_access_intact() {
     let tmp = TempDir::new().unwrap();
     let store = HostStore::new(tmp.path()).unwrap();
-    let state = store.load_state().unwrap();
+    let mut state = store.load_state().unwrap();
+    let auth_token = "saved-token".to_owned();
+    state.paired_clients.push(serde_json::from_value(serde_json::json!({
+        "client_id": "mac-test-1", "client_name": "Test Mac",
+        "auth_token": auth_token, "paired_at_unix": 1, "clipboard_enabled": false,
+    })).unwrap());
+    store.save_state(&state).unwrap();
     let identity = store.load_or_generate_tls(&state.host_name).unwrap();
 
     let mock_desktop = Arc::new(MockDesktopBackend::default());
-    let mut rt = HostRuntime::new(store, state, mock_desktop.clone(), false, None);
+    let mut rt = HostRuntime::new(store, state, mock_desktop.clone(), None);
     rt.heartbeat_timeout = Duration::from_millis(800);
     let runtime = Arc::new(rt);
 
-    let code = runtime
-        .start_pairing_window(Some("123456".to_string()), Duration::from_secs(60))
-        .await;
     let server = start_tls_server("127.0.0.1:0", &identity, runtime.clone())
         .await
         .unwrap();
 
-    // 1. Pair over TLS with pinned fingerprint.
+    // A retired pairing request cannot overwrite an existing device.
     let mut pair_conn = connect_tls(server.local_addr, &identity.fingerprint_sha256).await;
     write_message(
         &mut pair_conn,
         &WireMessage::v1(MessageBody::PairRequest(PairRequest {
             client_id: "mac-test-1".into(),
             client_name: "Test Mac".into(),
-            pairing_code: code.clone(),
+            pairing_code: "123456".into(),
         })),
     )
     .await
     .unwrap();
 
     let pair_resp = read_message(&mut pair_conn).await.unwrap().unwrap();
-    let auth_token = match pair_resp.body {
-        MessageBody::PairResponse(resp) => {
-            assert!(resp.approved);
-            resp.auth_token.expect("auth token present")
-        }
-        other => panic!("expected pair_response, got {:?}", other),
-    };
+    assert!(matches!(pair_resp.body, MessageBody::Error(_)));
+    assert_eq!(runtime.store.load_state().unwrap().paired_clients[0].auth_token, auth_token);
     drop(pair_conn);
 
-    // Pairing is all the permission there is.
-    let paired = runtime.store.load_state().unwrap().paired_clients.remove(0);
-    assert!(paired.gamepad_enabled && paired.terminal_enabled && paired.file_transfer_enabled);
-
-    // 2. Reusing the one-time pairing code must fail.
-    let mut reuse_conn = connect_tls(server.local_addr, &identity.fingerprint_sha256).await;
-    write_message(
-        &mut reuse_conn,
-        &WireMessage::v1(MessageBody::PairRequest(PairRequest {
-            client_id: "mac-evil".into(),
-            client_name: "Evil Mac".into(),
-            pairing_code: code,
-        })),
-    )
-    .await
-    .unwrap();
-    match read_message(&mut reuse_conn).await.unwrap().unwrap().body {
-        MessageBody::PairResponse(resp) => assert!(!resp.approved),
-        other => panic!("expected rejected pair_response, got {:?}", other),
-    }
-    drop(reuse_conn);
-
-    // 3. Connect authenticated control session.
     let mut sess = connect_tls(server.local_addr, &identity.fingerprint_sha256).await;
     let hello = WireMessage::v1(MessageBody::Hello(Hello {
         client_id: "mac-test-1".into(),
@@ -581,7 +556,7 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
     let host = |state| {
         let store = HostStore::new(tmp.path()).unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
-        Arc::new(HostRuntime::new(store, state, desktop, false, None))
+        Arc::new(HostRuntime::new(store, state, desktop, None))
     };
     let running = host(state.clone());
     let identity = store.load_or_generate_tls("test").unwrap();
@@ -927,7 +902,7 @@ mod processes {
         cmd.args(["--mock-desktop", "serve"]);
         let mut host = Host::start(cmd).await;
         let notice = "Remote control PAUSED. Paired devices can still view the desktop, except on Linux where screen sharing also stops.";
-        for command in ["control off", "pair", "session-key", "code", "code --long-term"] {
+        for command in ["control off", "session-key", "code", "code --long-term"] {
             host.console(command, notice).await;
         }
         assert_eq!(devices(&dir), ["paired"]);

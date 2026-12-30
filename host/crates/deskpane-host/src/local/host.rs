@@ -138,7 +138,7 @@ pub fn revoke_offline(dir: &Path, client_id: &str) -> Result<bool> {
     };
     let store = HostStore::new(dir).map_err(io::Error::other)?;
     let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
-    let runtime = HostRuntime::new(store, state, desktop, false, None);
+    let runtime = HostRuntime::new(store, state, desktop, None);
     #[cfg(target_os = "linux")]
     let runtime = {
         let mut runtime = runtime;
@@ -290,11 +290,10 @@ impl LocalHost {
         let mut session_key = None;
         let panel = access || matches!(
             req,
-            Request::PanelStatus {} | Request::CodeStatus {} | Request::SessionStatus {}
+            Request::PanelStatus {} | Request::SessionStatus {}
         );
         let tray = panel || matches!(req, Request::TrayStatus {});
         let mut generation_error = None;
-        let show_code = !pipe || matches!(req, Request::Generate {} | Request::CodeStatus {});
         match req {
             Request::Disconnect {} | Request::DisconnectDesktop { .. } => (),
             Request::Pause {} => {
@@ -328,7 +327,7 @@ impl LocalHost {
                 drop(request);
             }
             Request::AccessStatus {} | Request::PrivateStatus {} => (),
-            Request::ReplaceCode { purpose, audio, .. } | Request::CreateCode { purpose, audio } if *gate.borrow() && purpose != Use::Legacy => {
+            Request::ReplaceCode { purpose, audio, .. } | Request::CreateCode { purpose, audio } if *gate.borrow() => {
                 if audio && (pipe || !cfg!(target_os = "linux") || purpose != Use::Temporary) {
                     return Err(denied());
                 }
@@ -360,31 +359,6 @@ impl LocalHost {
                     codes.change_at = Some(Instant::now());
                     codes.change = result.into();
                 });
-            }
-            Request::Generate {} | Request::ReplaceCode { purpose: Use::Legacy, audio: false, .. }
-                if *gate.borrow() => {
-                let state = rt.state.lock().await;
-                if !state.control_enabled { return Err(denied()); }
-                let mut codes = rt.codes();
-                if let Err(reason) = codes.check_replacement(expected) {
-                    generation_error = Some(reason);
-                } else if codes.open(None, crate::pairing::CODE_TTL).is_some() {
-                    clear(&mut pending, Decision::Cancelled);
-                } else {
-                    generation_error = codes.pairing_blocker();
-                }
-                // Generate predates withdrawal reporting. An old reader
-                // would interpret an unfamiliar refusal as success.
-                if pipe && !access && matches!(generation_error, Some("deskpane:offer_pending" | "deskpane:offer_retry")) {
-                    return Err(denied());
-                }
-                if let Some(reason) = generation_error.filter(|_| !pipe) {
-                    return Err(io::Error::other(deskpane_i18n::peer_message(reason)));
-                }
-            }
-            Request::CancelCode {} => {
-                let mut codes = rt.codes();
-                if codes.legacy_status.is_some() && codes.active.take().is_some() { codes.legacy_status = Some(OfferStatus::Withdrawn); }
             }
             Request::OfferSession {} if *gate.borrow() => {
                 let unreachable = || io::Error::other(deskpane_i18n::session_needs_relay());
@@ -440,8 +414,7 @@ impl LocalHost {
             Request::Status {}
             | Request::TrayStatus {}
             | Request::PanelStatus {}
-            | Request::SessionStatus {}
-            | Request::CodeStatus {} => (),
+            | Request::SessionStatus {} => (),
             _ => return Err(denied()),
         }
         let (active, elapsed, viewing, desktop) = {
@@ -482,13 +455,9 @@ impl LocalHost {
             (label(&st.host_name), controller, devices, visitor, details)
         };
         let pairing = rt.codes();
-        let win = pairing
-            .active
-            .as_ref()
-            .filter(|w| (panel || show_code) && w.remaining_secs() > 0);
         let (access, mut code, seconds) = match details {
             Some((access, text, seconds)) => (Some(access), text, seconds),
-            None => (None, win.filter(|_| show_code).map(|w| w.code.clone()), win.map_or(0, |w| w.remaining_secs())),
+            None => (None, None, 0),
         };
         // A rejected replacement must never return the other window's code.
         if generation_error.is_some() { code = None; }
@@ -500,7 +469,6 @@ impl LocalHost {
             desktop,
             clipboard_allowed: clipboard.allowed(),
             clipboard_active: clipboard.generation() != 0,
-            // Legacy Generate readers recognize only the raw blocker IDs.
             input_error: if let Some(reason) = generation_error {
                 Some(reason.into())
             } else if pairing.restart_required() {
@@ -513,14 +481,7 @@ impl LocalHost {
             fingerprint: self.fingerprint.clone(),
             addresses,
             iroh,
-            paired: rt
-                .last_pair
-                .borrow()
-                .as_ref()
-                .filter(|(at, _)| panel && at.elapsed() < Duration::from_secs(5))
-                .map(|(_, name)| name.clone()),
             code,
-            retry_seconds: (panel || show_code).then(|| pairing.retry_seconds()).filter(|n| *n > 0),
             seconds,
             approval_seconds: pending.as_ref().map_or(0, |p| {
                 p.until
@@ -528,7 +489,7 @@ impl LocalHost {
                     .as_millis()
                     .div_ceil(1000) as u64
             }),
-            comparison: pending.as_ref().and_then(|p| p.request.comparison.clone()),
+            comparison: pending.as_ref().map(|p| p.request.comparison.clone()),
             peer_key: pending
                 .as_ref()
                 .and_then(|p| p.request.client_id.strip_prefix("iroh:"))
@@ -618,7 +579,7 @@ mod tests {
         let store = HostStore::new(dir).unwrap();
         let state = store.load_state().unwrap();
         let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
-        let mut rt = HostRuntime::new(store, state, desktop, false, None);
+        let mut rt = HostRuntime::new(store, state, desktop, None);
         rt.system_service = true;
         rt.service_gate = Some(watch::channel(true).0);
         rt.service_clipboard = Some(crate::service_clipboard::ServiceClipboard::new(
@@ -641,7 +602,7 @@ mod tests {
         rt.unsaved.lock().unwrap().clear();
         assert!(host.retire_stalled_agent().await);
         assert!(!*rt.service_gate.as_ref().unwrap().borrow());
-        assert!(host.apply(Request::Generate {}).await.is_err());
+        assert!(host.apply(Use::Pair.request(false)).await.is_err());
     }
 
     #[tokio::test]
@@ -681,17 +642,14 @@ mod tests {
         host.runtime.codes().endpoint = crate::pairing::CodeEndpoint::from_sockets(
             deskpane_iroh::SecretKey::generate().public(), &["127.0.0.1:32123".parse().unwrap()]);
         let shown = host.apply(Request::PrivateStatus {}).await.unwrap();
-        let legacy = host.apply(Request::CodeStatus {}).await.unwrap();
-        let fallback = legacy;
+        let fallback = host.apply(Request::PanelStatus {}).await.unwrap();
         assert!(shown.selected_code(Use::Temporary, &fallback).is_none());
-        assert!(fallback.selected_code(Use::Legacy, &shown).is_none());
-        assert!(host.runtime.codes().active.is_none());
+        assert!(fallback.selected_code(Use::Pair, &shown).is_none());
         let refreshed = host.apply(Request::PrivateStatus {}).await.unwrap();
         let request = shown.selected_code(Use::Temporary, &refreshed).unwrap();
         let issued = host.apply(request).await.unwrap();
         assert_eq!(issued.access.as_ref().unwrap().purpose, Use::Temporary);
         assert!(shown.selected_code(Use::Temporary, &issued).is_none());
-        assert!(host.runtime.codes().active.is_none());
     }
 
     #[tokio::test]
@@ -710,9 +668,8 @@ mod tests {
         assert!(first.selected_copy(&second, true, false).is_none());
         assert!(first.selected_void(&second).is_none());
         host.apply(cancel).await.unwrap();
-        host.apply(Request::CancelCode {}).await.unwrap();
         for original in [&empty, &first] {
-            for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+            for purpose in [Use::Temporary, Use::Pair] {
                 let request = original.selected_code(purpose, original).unwrap();
                 let Request::ReplaceCode { expected, .. } = request else { panic!() };
                 let argument = Role::ReplaceCode(purpose, expected).argument();
@@ -725,9 +682,7 @@ mod tests {
         }
         let latest = host.apply(Request::PrivateStatus {}).await.unwrap();
         assert!(second.selected_copy(&latest, false, true).is_some());
-        let legacy = host.apply(latest.selected_code(Use::Legacy, &latest).unwrap()).await.unwrap();
-        assert!(legacy.code.is_some());
-        host.apply(Request::CancelCode {}).await.unwrap();
+        host.apply(latest.selected_void(&latest).unwrap()).await.unwrap();
         assert!(host.apply(Request::PrivateStatus {}).await.unwrap().code.is_none());
     }
 
@@ -744,98 +699,6 @@ mod tests {
         assert!(issued.generation_error().is_none());
         let current = host.apply(Request::PrivateStatus {}).await.unwrap();
         assert!(issued.selected_copy(&current, false, true).is_some());
-    }
-
-    #[tokio::test]
-    async fn older_launcher_can_copy_after_two_polls_on_both_service_versions() {
-        for legacy in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let host = managed(dir.path());
-            host.publish_addresses(Some("192.0.2.7:39450".into()));
-            let query = |request| {
-                if legacy {
-                    serde_json::from_slice(&wire_request(&request).unwrap()).unwrap()
-                } else { request }
-            };
-            let panel = host.apply(query(Request::AccessStatus {})).await.unwrap();
-            let request = panel.review_request(Use::Legacy, None).unwrap();
-            assert_eq!(matches!(request, Request::Generate {}), legacy);
-            let issued = host.apply(request).await.unwrap();
-            assert!(issued.code.is_some());
-            for _ in 0..2 {
-                let poll = host.apply(query(Request::PrivateStatus {})).await.unwrap();
-                assert!(issued.review_current(&poll));
-                assert!(issued.selected_copy(&poll, false, false).is_some());
-            }
-            let newer = host.apply(issued.review_request(Use::Legacy, None).unwrap()).await.unwrap();
-            assert!(newer.code.is_some());
-            assert!(!issued.review_current(&newer));
-            assert!(issued.selected_copy(&newer, false, false).is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn generate_refusals_are_understood_by_both_readers() {
-        const LANGUAGE: &str = "DESKPANE_TEST_GENERATE_LANGUAGE";
-        let Ok(language) = std::env::var(LANGUAGE) else {
-            for tag in ["en", "zh-Hans", "zh-Hant"] {
-                assert!(std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "local::host::tests::generate_refusals_are_understood_by_both_readers"])
-                    .env(LANGUAGE, tag).status().unwrap().success());
-            }
-            return;
-        };
-        deskpane_i18n::initialize(&language);
-        let dir = tempfile::tempdir().unwrap();
-        let host = managed(dir.path());
-        for (reason, elapsed) in [
-            ("deskpane:pair_guest_active", None),
-            ("deskpane:desktop_cleaning", Some(0)),
-            ("deskpane:desktop_cleanup_stalled", Some(16)),
-        ] {
-            {
-                let mut codes = host.runtime.codes();
-                codes.legacy_guest = elapsed.is_none();
-                codes.cleanup_started = elapsed.map(|seconds| Instant::now() - Duration::from_secs(seconds));
-            }
-            let reply = host.apply(Request::Generate {}).await.unwrap();
-            assert!(reply.code.is_none());
-            assert_eq!(reply.input_error.as_deref(), Some(reason));
-            assert_eq!(reply.generation_error(), Some(deskpane_i18n::peer_message(reason)));
-        }
-    }
-
-    #[tokio::test]
-    async fn older_service_returns_legacy_digits_only_to_the_private_panel() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = managed(dir.path());
-        host.publish_addresses(Some("192.0.2.7:39450".into()));
-        let issued = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
-        let public = host.apply(Request::PanelStatus {}).await.unwrap();
-        let private = host.apply(Request::CodeStatus {}).await.unwrap();
-        let old = |request| serde_json::from_slice::<Request>(&wire_request(&request).unwrap()).unwrap();
-        let admin = host.apply(old(Request::PrivateStatus {})).await.unwrap();
-        assert!(admin.code == private.code && admin.access.is_none());
-        assert!(admin.code.as_ref() == Some(&issued));
-        assert!(admin.invitation(false).is_some_and(|text| text.lines().next() == Some(issued.as_str())));
-        assert!(admin.invitation(true).is_none());
-        let public_request = old(Request::AccessStatus {});
-        assert_ne!(public_request.channel(), Channel::Admin);
-        let user = host.apply(public_request).await.unwrap();
-        assert!(user.code == public.code && user.access.is_none());
-        for query in [Request::PrivateStatus {}, Request::AccessStatus {}] {
-            let wire = wire_request(&query).unwrap();
-            let request = authorize(&wire, query.channel(), Some(1), 1, true).unwrap();
-            assert_eq!(query, request);
-            let panel = host.apply(request).await.unwrap();
-            assert!(panel.access.is_some());
-            assert_eq!(panel.code.is_some(), query.channel() == Channel::Admin);
-        }
-        let private = wire_request(&Request::PrivateStatus {}).unwrap();
-        assert!(authorize(&private, Channel::Admin, Some(1), 1, false).is_none());
-        assert!(authorize(&private, Channel::Status, Some(1), 1, true).is_none());
-        assert!(user.code.is_none());
-        assert!(user.invitation(false).is_none());
     }
 
     #[tokio::test]
@@ -870,14 +733,9 @@ mod tests {
         assert!(is_pairing_info(&private.invitation(true).unwrap()));
         assert!(is_pairing_info(&private.invitation(false).unwrap()));
         let pair = create(Use::Pair).await.unwrap();
-        assert!(pair.code.is_some_and(|c| c != code));
-        assert_eq!(pair.access.unwrap().purpose, Use::Pair);
-        let legacy = host.apply(Request::Generate {}).await.unwrap();
-        assert!(legacy.code.is_some());
-        assert!(host.runtime.codes().host.attempts().is_none());
-        let pair = create(Use::Pair).await.unwrap();
+        assert!(pair.code.as_ref().is_some_and(|c| c != &code));
+        assert_eq!(pair.access.as_ref().unwrap().purpose, Use::Pair);
         assert!(pair.invitation(true).is_none());
-        assert!(host.apply(Request::CodeStatus {}).await.unwrap().code.is_none());
         let expected = pair.offer_id().unwrap();
         host.apply(Request::VoidCode { expected }).await.unwrap();
         let status = host.apply(Request::PrivateStatus {}).await.unwrap();
@@ -891,7 +749,7 @@ mod tests {
         let host = managed(dir.path());
         assert!(host.apply(Request::OfferSession {}).await.is_err(), "a browser needs a relay");
         let secret = host.runtime.offer_session().await.unwrap();
-        for req in [Request::Status {}, Request::TrayStatus {}, Request::PanelStatus {}, Request::CodeStatus {}] {
+        for req in [Request::Status {}, Request::TrayStatus {}, Request::PanelStatus {}] {
             assert!(!serde_json::to_string(&host.apply(req).await.unwrap()).unwrap().contains("temporary"));
         }
         let session = |s: Snapshot| s.temporary.map(|t| (t.key, t.seconds, t.visitor)).unwrap();
@@ -910,331 +768,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_code_is_never_echoed_to_the_console_user() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = managed(dir.path());
-        let code = host
-            .apply(Request::Generate {})
-            .await
-            .unwrap()
-            .code
-            .unwrap();
-        for req in [
-            Request::Status {},
-            Request::TrayStatus {},
-            Request::PanelStatus {},
-            Request::Disconnect {},
-        ] {
-            assert!(host.apply(req).await.unwrap().code.is_none());
-        }
-        assert_eq!(
-            host.apply(Request::CodeStatus {})
-                .await
-                .unwrap()
-                .code
-                .as_ref(),
-            Some(&code)
-        );
-        let foreground = host.apply_request(Request::Status {}, false).await.unwrap();
-        assert_eq!(foreground.code, Some(code));
-    }
-
-    async fn submit(host: &LocalHost, id: &str, code: &str) -> bool {
-        response(host, id, code).await.approved
-    }
-
-    async fn response(host: &LocalHost, id: &str, code: &str) -> deskpane_protocol::PairResponse {
-        use deskpane_protocol::{
-            read_message, write_message, MessageBody, PairRequest, WireMessage,
-        };
-        let (mut client, server) = tokio::io::duplex(4096);
-        write_message(
-            &mut client,
-            &WireMessage::v1(MessageBody::PairRequest(PairRequest {
-                client_id: id.into(),
-                client_name: "Visitor".into(),
-                pairing_code: code.into(),
-            })),
-        )
-        .await
-        .unwrap();
-        crate::session::handle_peer(server, host.runtime.clone(), None, None).await;
-        let MessageBody::PairResponse(reply) =
-            read_message(&mut client).await.unwrap().unwrap().body
-        else {
-            panic!("missing pairing response")
-        };
-        assert_eq!(reply.approved, reply.auth_token.is_some());
-        reply
-    }
-
-    #[tokio::test]
-    async fn a_failed_save_never_returns_a_pairing_token() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = managed(dir.path());
-        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
-        host.runtime.store.fail_next_write();
-        let reply = response(&host, "visitor", &code).await;
-        assert_eq!(reply.reason.as_deref(), Some("pairing_save_failed"));
-        assert!(!reply.approved && reply.auth_token.is_none());
-        assert!(host.runtime.state.lock().await.paired_clients.is_empty());
-        assert!(host.runtime.store.load_state().unwrap().paired_clients.is_empty());
-    }
-
-    #[tokio::test]
-    async fn revoking_a_device_also_stops_its_pending_replacement() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = managed(dir.path());
-        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
-        assert!(submit(&host, "visitor", &code).await);
-        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
-        let started = host.runtime.store.stall_next_save();
-        let mut events = host.runtime.control_tx.subscribe();
-        let (paused, go) = tokio::sync::oneshot::channel();
-        let (paired, revoked, ()) = tokio::join!(
-            submit(&host, "visitor", &code),
-            async {
-                paused.send(started.await.unwrap()).unwrap();
-                host.runtime.revoke_client("visitor").await.unwrap()
-            },
-            async {
-                let resume = go.await.unwrap();
-                assert!(matches!(events.recv().await.unwrap(), crate::session::HostControlCommand::RevokeClient(_)));
-                drop(resume);
-            }
-        );
-        assert!(!paired && revoked);
-        assert!(host.runtime.store.load_state().unwrap().paired_clients.is_empty());
-    }
-
-    #[tokio::test]
-    async fn pairing_foreground_rejects_unaddressable_devices() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut host = managed(dir.path());
-        Arc::get_mut(&mut host.runtime).unwrap().system_service = false;
-        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
-        assert!(!submit(&host, "prefix suffix", &code).await);
-        assert!(host.apply(Request::PanelStatus {}).await.unwrap().devices.is_empty());
-    }
-
-    #[tokio::test]
-    async fn pairing_panel_can_cancel_a_hidden_code_without_reading_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = managed(dir.path());
-        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
-        let panel = host.apply(Request::PanelStatus {}).await.unwrap();
-        assert!(panel.code.is_none() && (1..=300).contains(&panel.seconds));
-        let cancel: Request = serde_json::from_str(r#"{"action":"CancelCode"}"#).unwrap();
-        assert_eq!(cancel.channel(), super::super::Channel::Operator);
-        let result = host.apply(cancel).await.unwrap();
-        assert!(result.code.is_none() && result.seconds == 0);
-        assert!(!submit(&host, "visitor", &code).await);
-    }
-
-    #[tokio::test]
-    async fn one_code_pairs_exactly_one_visitor_without_review() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = managed(dir.path());
-        let code = host
-            .apply(Request::Generate {})
-            .await
-            .unwrap()
-            .code
-            .unwrap();
-        let (a, b) = tokio::join!(submit(&host, "a", &code), submit(&host, "b", &code));
-        assert_ne!(a, b);
-        let status = host.apply(Request::CodeStatus {}).await.unwrap();
-        assert!(status.pending.is_none() && status.code.is_none());
-        assert_eq!(status.devices.len(), 1);
-        assert_eq!(status.paired.as_deref(), Some("Visitor"));
-        assert!(host
-            .apply(Request::Status {})
-            .await
-            .unwrap()
-            .paired
-            .is_none());
-        let id = status.devices[0].id.clone();
-        assert_eq!(id, if a { "a" } else { "b" });
-        assert!(host
-            .apply(Request::Revoke { id })
-            .await
-            .unwrap()
-            .devices
-            .is_empty());
-        assert!(!submit(&host, "c", &code).await);
-    }
-
-    #[tokio::test]
-    async fn service_never_grants_access_that_cannot_be_revoked_from_the_panel() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = managed(dir.path());
-        let code = host
-            .apply(Request::Generate {})
-            .await
-            .unwrap()
-            .code
-            .unwrap();
-        assert!(!submit(&host, "bad/id", &code).await);
-        assert!(!submit(&host, "a", &code).await);
-    }
-
-    async fn full_service(dir: &Path) -> LocalHost {
-        let host = managed(dir);
-        for n in 0..MAX_DEVICES {
-            let code = host
-                .apply(Request::Generate {})
-                .await
-                .unwrap()
-                .code
-                .unwrap();
-            assert!(submit(&host, &format!("visitor-{n}"), &code).await);
-        }
-        host
-    }
-
-    #[tokio::test]
-    async fn full_service_hides_tls_registration_and_counts_all_wrong_codes() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = full_service(dir.path()).await;
-        let ids = ["visitor-0", "extra"];
-        let invalid = response(&host, ids[0], "000000").await;
-        assert_eq!(invalid.reason.as_deref(), Some("pairing_code_invalid_or_expired"));
-        assert_eq!(response(&host, ids[1], "000000").await, invalid);
-        for id in ids {
-            let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
-            for n in 1..=5 {
-                assert_eq!(response(&host, id, "000000").await, invalid);
-                if n == 4 {
-                    // A valid submission at capacity cannot reset the budget.
-                    let full = response(&host, id, &code).await;
-                    assert_eq!(full.reason.as_deref(), Some("pairing_device_limit"));
-                }
-                let status = host.apply(Request::CodeStatus {}).await.unwrap();
-                assert_eq!(status.code.is_some(), n < 5);
-            }
-            assert_eq!(response(&host, id, &code).await, invalid);
-        }
-        let cooldown = host.apply(Request::Generate {}).await.unwrap();
-        assert!(cooldown.retry_seconds.is_some() && cooldown.code.is_none());
-        for id in ids {
-            assert_eq!(response(&host, id, "000000").await, invalid);
-        }
-    }
-
-    #[tokio::test]
-    async fn full_service_only_discloses_capacity_for_a_valid_code_and_keeps_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = full_service(dir.path()).await;
-        let code = host
-            .apply(Request::Generate {})
-            .await
-            .unwrap()
-            .code
-            .unwrap();
-        let full = response(&host, "extra", &code).await;
-        assert_eq!(full.reason.as_deref(), Some("pairing_device_limit"));
-        assert!(!full.approved);
-        assert_eq!(response(&host, "visitor-0", &code).await, full);
-        assert_eq!(host.apply(Request::CodeStatus {}).await.unwrap().code.as_ref(), Some(&code));
-        host.apply(Request::Revoke { id: "visitor-1".into() }).await.unwrap();
-        assert!(submit(&host, "extra", &code).await);
-        assert!(!submit(&host, "visitor-0", &code).await);
-        assert_eq!(
-            host.apply(Request::PanelStatus {})
-                .await
-                .unwrap()
-                .devices
-                .len(),
-            MAX_DEVICES
-        );
-    }
-
-    #[tokio::test]
-    async fn codes_expire_on_replacement_pause_timeout_and_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = managed(dir.path());
-        let rt = &host.runtime;
-        let code = rt
-            .start_pairing_window(None, Duration::from_secs(600))
-            .await;
-        assert!(host.apply(Request::CodeStatus {}).await.unwrap().seconds <= 300);
-        let next = rt
-            .start_pairing_window(None, Duration::from_secs(300))
-            .await;
-        assert!(!submit(&host, "a", &code).await);
-        rt.set_control_enabled(false).await.unwrap();
-        host.apply(Request::Resume {}).await.unwrap();
-        assert!(!submit(&host, "a", &next).await);
-        let expired = rt.start_pairing_window(None, Duration::ZERO).await;
-        assert!(!submit(&host, "a", &expired).await);
-        let code = host
-            .apply(Request::Generate {})
-            .await
-            .unwrap()
-            .code
-            .unwrap();
-        host.apply(Request::Pause {}).await.unwrap();
-        assert!(host.apply(Request::Generate {}).await.is_err());
-        host.apply(Request::Resume {}).await.unwrap();
-        assert!(!submit(&host, "a", &code).await);
-        let code = host
-            .apply(Request::Generate {})
-            .await
-            .unwrap()
-            .code
-            .unwrap();
-        drop(host);
-        assert!(!submit(&managed(dir.path()), "a", &code).await);
-    }
-
-    #[tokio::test]
-    async fn codes_allow_five_guesses_and_rate_limit_across_regenerations() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = managed(dir.path());
-        for _ in 0..2 {
-            let code = host
-                .apply(Request::Generate {})
-                .await
-                .unwrap()
-                .code
-                .unwrap();
-            for n in 1..=5 {
-                assert!(!submit(&host, "a", "000000").await);
-                assert_eq!(
-                    host.apply(Request::CodeStatus {})
-                        .await
-                        .unwrap()
-                        .code
-                        .is_some(),
-                    n < 5
-                );
-            }
-            assert!(!submit(&host, "a", &code).await);
-        }
-        let (responder, mut rx) = tokio::sync::oneshot::channel();
-        *host.pending.lock().await = Some(Pending {
-            id: "nearby".into(),
-            request: PendingPairingApproval {
-                verify: Box::new(|| None),
-                client_id: "peer".into(),
-                client_name: "peer".into(),
-                comparison: Some("ABCD EFFF".into()),
-                responder,
-            },
-            until: Instant::now() + Duration::from_secs(30),
-            displayed: true,
-        });
-        let attempt = host.apply(Request::Generate {}).await;
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
-        let snapshot = attempt.unwrap();
-        assert!(snapshot.code.is_none() && snapshot.pending.is_some());
-        let status = serde_json::to_value(snapshot).unwrap();
-        assert!((1..=60).contains(&status["retry_seconds"].as_u64().unwrap()));
-        assert!(serde_json::to_value(host.apply(Request::TrayStatus {}).await.unwrap())
-            .unwrap().get("retry_seconds").is_none());
-    }
-
-    #[tokio::test]
     async fn approval_during_an_outage_cannot_be_replayed_after_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let host = managed(dir.path());
@@ -1245,7 +778,7 @@ mod tests {
                 verify: Box::new(|| None),
                 client_id: "peer".into(),
                 client_name: "Peer".into(),
-                comparison: Some("ABCD EFFF".into()),
+                comparison: "ABCD EFFF".into(),
                 responder,
             },
             until: Instant::now() + Duration::from_secs(30),
@@ -1267,7 +800,7 @@ mod tests {
                     verify: Box::new(|| None),
                     client_id: "fixture".into(),
                     client_name: "fixture".into(),
-                    comparison: None,
+                    comparison: "ABCD EFFF".into(),
                     responder,
                 },
                 until: now + Duration::from_secs(30),

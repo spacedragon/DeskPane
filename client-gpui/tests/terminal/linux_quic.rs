@@ -6,9 +6,10 @@
 //! cargo test --locked --test terminal linux_quic::direct_echo_resume_and_revoke -- --ignored --exact
 
 use super::{InputRejected, Tab};
-use deskpane_gpui::model::store::PairedHostRecord;
+#[path = "../support/exchange.rs"]
+mod exchange;
 use deskpane_gpui::transport::{
-    BoxFuture, ConnectedTransport, DeskPaneTransport, HostSessionClient, HostTransport,
+    BoxFuture, ConnectedTransport, DeskPaneTransport, HostTransport,
     IrohTransport, TerminalClientEvent, TransportError, TransportTarget,
 };
 use deskpane_iroh::{Connection, approval, device_id, load_secret, parse_ticket};
@@ -143,33 +144,11 @@ async fn direct_echo_resume_and_revoke() {
     let addr = parse_ticket(ticket).expect("invalid test ticket");
     assert!(addr.id.to_string() == pin && addr.relay_urls().next().is_none());
     let address = format!("iroh:{ticket}");
-    let paired = HostSessionClient::pair_async(
-        transport.clone(),
-        address.clone(),
-        0,
-        Some(pin.into()),
-        client.clone(),
-        "Mac-Echo".into(),
-        code.into(),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("pairing failed"));
-    assert!(paired.approved && paired.cert_fingerprint == pin);
-    let record = PairedHostRecord {
-        address,
-        port: 0,
-        host_id: paired.host_id,
-        host_name: paired.host_name,
-        cert_fingerprint: paired.cert_fingerprint,
-        auth_token: paired.auth_token.unwrap(),
-        selected_display_id: None,
-        client_id: None,
-        clipboard_enabled: false,
-    };
+    let record = exchange::pair(transport.transport.0.clone(), "Mac-Echo",
+        deskpane_gpui::transport::code::Way::Nearby(address), code.into()).await;
+    assert_eq!(record.cert_fingerprint, pin);
     let open = || Tab::new(record.clone(), &client, transport.clone());
-    let denied = ErrorCode::TerminalPermissionDenied;
-    refused(&mut open(), denied).await;
-    console.step("allow");
+    console.step("paired");
     let mut tab = open();
     assert!(!tab.ready().await);
     tab.until_text("DP-READY").await;
@@ -205,23 +184,10 @@ async fn direct_echo_resume_and_revoke() {
     tab.run("SECOND");
     tab.until_text("DP-TWO").await;
     console.step("attached");
-    console.step("deny");
-    refused(&mut tab, denied).await;
-    tab.resume();
-    refused(&mut tab, denied).await;
-    refused(&mut open(), denied).await;
-    console.step("allow");
-    // Granting access again must never resurrect the original PTY.
-    tab.resume();
-    refused(&mut tab, ErrorCode::TerminalSessionNotFound).await;
-    let mut fresh = open();
-    assert!(!fresh.ready().await && session != fresh.session_id);
-    fresh.until_text("DP-READY").await;
-    console.step("attached");
     console.step("revoke");
-    refused(&mut fresh, ErrorCode::Unauthorized).await;
-    fresh.resume();
-    refused(&mut fresh, ErrorCode::Unauthorized).await;
+    refused(&mut tab, ErrorCode::Unauthorized).await;
+    tab.resume();
+    refused(&mut tab, ErrorCode::Unauthorized).await;
     refused(&mut open(), ErrorCode::Unauthorized).await;
     assert!(console.exchange("finish").trim() == "clean");
     assert!(console.ssh.wait().unwrap().success());

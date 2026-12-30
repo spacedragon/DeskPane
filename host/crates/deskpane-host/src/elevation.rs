@@ -77,10 +77,6 @@ pub struct ServeRelaunchParams {
     pub state_dir: Option<String>,
     pub mock_desktop: bool,
     pub listen: String,
-    pub open_pairing: bool,
-    pub pairing_code: Option<String>,
-    pub pairing_ttl_secs: u64,
-    pub auto_approve_pairing: bool,
     pub print_ready_json: bool,
 }
 
@@ -98,18 +94,6 @@ pub fn build_elevated_serve_args(params: &ServeRelaunchParams) -> Vec<String> {
     args.push("serve".to_string());
     args.push("--listen".to_string());
     args.push(params.listen.clone());
-    if params.open_pairing {
-        args.push("--open-pairing".to_string());
-    }
-    if let Some(code) = &params.pairing_code {
-        args.push("--pairing-code".to_string());
-        args.push(code.clone());
-    }
-    args.push("--pairing-ttl-secs".to_string());
-    args.push(params.pairing_ttl_secs.to_string());
-    if params.auto_approve_pairing {
-        args.push("--auto-approve-pairing".to_string());
-    }
     if params.print_ready_json {
         args.push("--print-ready-json".to_string());
     }
@@ -581,10 +565,6 @@ mod tests {
             state_dir: Some(r"C:\My State\DeskPane".to_string()),
             mock_desktop: true,
             listen: "0.0.0.0:39450".to_string(),
-            open_pairing: true,
-            pairing_code: Some("482913".to_string()),
-            pairing_ttl_secs: 90,
-            auto_approve_pairing: true,
             print_ready_json: true,
         });
 
@@ -597,12 +577,6 @@ mod tests {
                 "serve",
                 "--listen",
                 "0.0.0.0:39450",
-                "--open-pairing",
-                "--pairing-code",
-                "482913",
-                "--pairing-ttl-secs",
-                "90",
-                "--auto-approve-pairing",
                 "--print-ready-json",
                 "--elevated-child",
             ]

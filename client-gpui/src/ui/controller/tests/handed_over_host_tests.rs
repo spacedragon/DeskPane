@@ -79,6 +79,7 @@ fn digest(id: &EndpointId) -> String {
 struct Handed {
     address: String,
     code: String,
+    port: Option<u16>,
 }
 
 /// Prints what went over the network, whether or not the run succeeds.
@@ -313,27 +314,24 @@ fn child() {
 
     let mut app = network_app();
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
-    let (transport, id) =
-        ctrl.read_with(&app, |ctrl, _| (ctrl.host_client.transport(), ctrl.store_data.client_id.clone()));
-    let name = "Clipboard test".to_owned();
-    let pairing =
-        HostSessionClient::pair_async(transport, handed.address.clone(), 0, None, id, name, handed.code);
-    let pairing = async { tokio::time::timeout(STAGE, pairing).await };
-    let pair = crate::transport::client::shared_runtime().block_on(pairing).unwrap().unwrap();
-    assert!(pair.approved);
-    let host_id = pair.host_id.clone();
-    let mut session = Session { app: &mut app, ctrl, host: handoff };
-    session.save(&PairedHostRecord {
-        host_id: pair.host_id,
-        host_name: pair.host_name,
-        address: handed.address,
-        port: 0,
-        cert_fingerprint: pair.cert_fingerprint,
-        auth_token: pair.auth_token.unwrap(),
-        clipboard_enabled: true,
-        selected_display_id: None,
-        client_id: None,
+    use crate::transport::code::{Plan, Request, Way};
+    let codes = ctrl.read_with(&app, |ctrl, _| ctrl.codes.clone());
+    let way = if remote {
+        Way::Nearby(handed.address.clone())
+    } else {
+        Way::Address { host: "127.0.0.1".into(), port: handed.port.unwrap() }
+    };
+    let pairing = codes.run(Request {
+        plan: Plan::New(way), code: zeroize::Zeroizing::new(handed.code), name: "Clipboard test".into(),
     });
+    let pairing = async { tokio::time::timeout(STAGE, pairing).await };
+    let mut record = crate::transport::client::shared_runtime().block_on(pairing).unwrap().unwrap().record;
+    assert_eq!(record.cert_fingerprint, address.id.to_string());
+    record.address = handed.address;
+    record.clipboard_enabled = true;
+    let host_id = record.host_id.clone();
+    let mut session = Session { app: &mut app, ctrl, host: handoff };
+    session.save(&record);
     session.copy("private before the session");
     let session_start = Instant::now();
     session.connect(&host_id);
@@ -559,16 +557,14 @@ fn end_that_leaves_early(dir: &Path) -> (String, std::thread::JoinHandle<Vec<Str
         input_error: Box::new(|| None),
         ordinary: || true,
         configure: Box::new(|host| {
-            host.auto_approve_pairing = true;
             crate::platform::mock_media::install(host);
         }),
     })
     .unwrap();
-    host.call(Request::Generate {}).unwrap();
-    let status = host.call(Request::Status {}).unwrap();
+    let status = host.call(deskpane_host::local::Use::Pair.request(false)).unwrap();
     let iroh = status.iroh.unwrap();
     let address = format!("iroh:{}", iroh.ticket.unwrap());
-    let handed = serde_json::json!({ "address": address, "code": status.code.unwrap() });
+    let handed = serde_json::json!({ "address": address, "port": host.address.port(), "code": status.code.unwrap() });
     write_file(dir, "session.json", &handed.to_string());
     let dir = dir.to_owned();
     let end = std::thread::spawn(move || {
@@ -600,7 +596,7 @@ fn other_end(dir: &Path) -> (String, std::thread::JoinHandle<Vec<String>>) {
             let state = store.load_state().unwrap();
             let desktop = Arc::new(MockDesktopBackend::default());
             let mut changes = desktop.subscribe_clipboard_changes();
-            let mut host = HostRuntime::new(store.clone(), state, desktop.clone(), true, None);
+            let mut host = HostRuntime::new(store.clone(), state, desktop.clone(), None);
             crate::platform::mock_media::install(&mut host);
             let host = Arc::new(host);
             let server = IrohServer::start_with_options(host.clone(), 0, true).await.unwrap().unwrap();
@@ -609,9 +605,11 @@ fn other_end(dir: &Path) -> (String, std::thread::JoinHandle<Vec<String>>) {
             }
             let status = server.status();
             ready.send(digest(&status.endpoint_id.parse().unwrap())).unwrap();
-            let code = host.start_pairing_window(None, Duration::from_secs(45)).await;
+            let identity = store.load_or_generate_tls("Test").unwrap();
+            let tls = deskpane_host::server::start_tls_server("127.0.0.1:0", &identity, host.clone()).await.unwrap();
+            let code = host.create_code(deskpane_code::Purpose::LongTerm, false).await.unwrap().to_string();
             let address = format!("iroh:{}", status.ticket.unwrap());
-            write("session.json", &serde_json::json!({ "address": address, "code": code }).to_string());
+            write("session.json", &serde_json::json!({ "address": address, "port": tls.local_addr.port(), "code": code }).to_string());
 
             let mut seen = Vec::new();
             let mut steps = ["pause", "resume", "reopen", "revoke"].into_iter().peekable();
