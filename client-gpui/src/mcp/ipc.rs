@@ -29,7 +29,8 @@ pub fn default_socket_path() -> PathBuf {
 #[cfg(unix)]
 mod unix_ipc {
     use std::fs;
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    #[cfg(not(target_os = "linux"))]
     use std::os::unix::io::AsRawFd;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -53,6 +54,7 @@ mod unix_ipc {
 
     pub struct RunningLocalServer {
         socket_path: PathBuf,
+        socket_id: Option<(u64, u64)>,
         shutdown_tx: watch::Sender<bool>,
     }
 
@@ -62,15 +64,16 @@ mod unix_ipc {
         }
 
         pub fn stop(self) {
-            let _ = self.shutdown_tx.send(true);
-            cleanup_socket_file(&self.socket_path);
+            // Single owner: dropping `self` signals shutdown and unlinks only
+            // this instance's socket file.
+            drop(self);
         }
     }
 
     impl Drop for RunningLocalServer {
         fn drop(&mut self) {
             let _ = self.shutdown_tx.send(true);
-            cleanup_socket_file(&self.socket_path);
+            cleanup_socket_file_if_owned(&self.socket_path, self.socket_id);
         }
     }
 
@@ -86,21 +89,32 @@ mod unix_ipc {
         cleanup_socket_file(&socket_path);
 
         let std_listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
-        std_listener.set_nonblocking(true)?;
+        let socket_id = socket_inode(&socket_path);
+        if let Err(err) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)) {
+            cleanup_socket_file_if_owned(&socket_path, socket_id);
+            return Err(err);
+        }
+        if let Err(err) = std_listener.set_nonblocking(true) {
+            cleanup_socket_file_if_owned(&socket_path, socket_id);
+            return Err(err);
+        }
 
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let path_for_task = socket_path.clone();
-
-        shared_runtime().spawn(async move {
-            let listener = match UnixListener::from_std(std_listener) {
+        // Convert to tokio UnixListener synchronously before spawning so
+        // `RunningLocalServer` remains the sole owner of socket file cleanup.
+        let listener = {
+            let _enter = shared_runtime().enter();
+            match UnixListener::from_std(std_listener) {
                 Ok(l) => l,
                 Err(err) => {
-                    tracing::warn!(%err, "failed to adopt local MCP Unix listener");
-                    cleanup_socket_file(&path_for_task);
-                    return;
+                    cleanup_socket_file_if_owned(&socket_path, socket_id);
+                    return Err(err);
                 }
-            };
+            }
+        };
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        shared_runtime().spawn(async move {
             loop {
                 tokio::select! {
                     biased;
@@ -124,11 +138,14 @@ mod unix_ipc {
                     }
                 }
             }
-            cleanup_socket_file(&path_for_task);
+            // Do not unlink the socket path here: `RunningLocalServer::drop`
+            // is the sole owner of cleanup so a rapid restart never loses its
+            // new listener socket to a previous task exiting late.
         });
 
         Ok(RunningLocalServer {
             socket_path,
+            socket_id,
             shutdown_tx,
         })
     }
@@ -367,9 +384,22 @@ mod unix_ipc {
         Ok(Some(String::from_utf8_lossy(buf).into_owned()))
     }
 
+    fn socket_inode(path: &Path) -> Option<(u64, u64)> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        meta.file_type().is_socket().then(|| (meta.dev(), meta.ino()))
+    }
+
     fn cleanup_socket_file(path: &Path) {
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.file_type().is_socket()
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn cleanup_socket_file_if_owned(path: &Path, expected_id: Option<(u64, u64)>) {
+        if let Some(expected) = expected_id
+            && socket_inode(path) == Some(expected)
         {
             let _ = fs::remove_file(path);
         }

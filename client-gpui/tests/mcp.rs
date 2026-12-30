@@ -78,7 +78,7 @@ impl HostFixture {
             .into();
         let desktop = Arc::new(MockDesktopBackend::default());
         store.save_state(&state).unwrap();
-        let runtime = Arc::new(HostRuntime::new(store, state, desktop, false, None));
+        let runtime = Arc::new(HostRuntime::new(store, state, desktop, None));
         Self {
             runtime,
             fingerprint,
@@ -2253,6 +2253,7 @@ async fn owner_reclamation_natural_exit_cleanup_and_remote_resize_wrapping() {
 }
 
 struct QueuedUserTabSink {
+    mirror: Mutex<Option<Arc<TerminalMirror>>>,
     queued_writes: Mutex<Vec<(Vec<u8>, Option<OutboundGuard>)>>,
     queued_resizes: Mutex<
         Vec<(
@@ -2277,6 +2278,7 @@ struct QueuedUserTabSink {
 impl Default for QueuedUserTabSink {
     fn default() -> Self {
         Self {
+            mirror: Mutex::new(None),
             queued_writes: Mutex::new(Vec::new()),
             queued_resizes: Mutex::new(Vec::new()),
             queued_closes: Mutex::new(Vec::new()),
@@ -2289,9 +2291,16 @@ impl Default for QueuedUserTabSink {
 }
 
 impl QueuedUserTabSink {
+    fn attach_mirror(&self, mirror: Arc<TerminalMirror>) {
+        *self.mirror.lock() = Some(mirror);
+    }
+
     fn flush(&self) {
         for (cols, rows, guard, reply) in std::mem::take(&mut *self.queued_resizes.lock()) {
             let res = if guard.as_ref().is_none_or(|allow| allow()) {
+                if let Some(mirror) = self.mirror.lock().as_ref() {
+                    mirror.set_size(cols, rows);
+                }
                 self.executed_events
                     .lock()
                     .push(format!("resize({cols},{rows})"));
@@ -2573,6 +2582,7 @@ async fn delayed_ui_resize_updates_mirror_only_after_accept_and_preserves_order_
         80,
         24,
     ));
+    sink.attach_mirror(Arc::clone(&mirror));
     mirror.set_status(TerminalSessionStatus::Online, 1, Some("r1".into()), None, None);
     mcp.sessions
         .register_user_terminal_with_mirror(Arc::clone(&mirror), sink.clone());
@@ -3063,6 +3073,506 @@ async fn audit_records_all_methods_invalid_args_and_paused_desktop_control_state
     let audit_text = std::fs::read_to_string(dir.path().join("mcp_audit.jsonl")).unwrap();
     assert!(!audit_text.contains("INVALID_ARG_CANARY_88421"));
     assert!(!audit_text.contains("MALFORMED_SECRET_CANARY_99102"));
+
+    mcp.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ipc_completed_write_delivers_queued_input_while_revoke_still_blocks() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![PairedHostRecord {
+            host_id: "host-ipc-w".into(),
+            host_name: "IpcWriteHost".into(),
+            address: "127.0.0.1".into(),
+            port: 39450,
+            cert_fingerprint: "fp-ipc-w".into(),
+            auth_token: "tok-ipc-w".into(),
+            clipboard_enabled: false,
+            selected_display_id: None,
+            client_id: None,
+        }],
+    };
+    let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
+    mcp.set_enabled(true).unwrap();
+    mcp.register_agent("ipc-w-agent", "IPC Write Agent").unwrap();
+
+    let sink = Arc::new(QueuedUserTabSink::default());
+    let mirror = Arc::new(TerminalMirror::new(
+        "tab:host-ipc-w:1:1".into(),
+        "host-ipc-w".into(),
+        TerminalOwner::UserTab,
+        80,
+        24,
+    ));
+    sink.attach_mirror(Arc::clone(&mirror));
+    mirror.set_status(TerminalSessionStatus::Online, 1, Some("iw1".into()), None, None);
+    mcp.sessions
+        .register_user_terminal_with_mirror(Arc::clone(&mirror), sink.clone());
+
+    let grant = mcp
+        .grant(
+            "ipc-w-agent",
+            "host-ipc-w",
+            McpAction::TerminalWrite,
+            GrantScope::Session {
+                session_id: "tab:host-ipc-w:1:1".into(),
+            },
+        )
+        .unwrap();
+
+    let stream = UnixStream::connect(mcp.socket_path()).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // 1. Send a real IPC terminal_write whose JSON-RPC response returns BEFORE
+    //    the terminal queue drains; dropping RequestRegistration must NOT cancel it.
+    let req1 = concat!(
+        "{\"deskpaneMcpAgent\":\"ipc-w-agent\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"terminal_write\",\"arguments\":{\"host_id\":\"host-ipc-w\",\"session_id\":\"tab:host-ipc-w:1:1\",\"text\":\"ACKED_BEFORE_DRAIN_12345\",\"press_enter\":true}}}\n"
+    );
+    write_half.write_all(req1.as_bytes()).await.unwrap();
+    write_half.flush().await.unwrap();
+
+    let mut line = String::new();
+    timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let resp1: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(resp1["result"]["isError"], json!(false));
+    assert!(resp1["result"]["structuredContent"]["bytesWritten"].as_u64().unwrap() > 0);
+
+    // Allow the IPC handler task to fully complete and drop its RequestRegistration
+    // and OperationGuard BEFORE draining the queued terminal frames.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sink.flush();
+    assert_eq!(
+        sink.executed_writes.lock().clone(),
+        vec![b"ACKED_BEFORE_DRAIN_12345\r".to_vec()],
+        "normal IPC request completion must not discard already-acknowledged queued input"
+    );
+
+    // 2. Send a second write over IPC, then REVOKE the grant before draining;
+    //    grant revocation must still discard queued frames immediately.
+    let req2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"terminal_write\",\"arguments\":{\"host_id\":\"host-ipc-w\",\"session_id\":\"tab:host-ipc-w:1:1\",\"text\":\"REVOKED_BEFORE_DRAIN\",\"press_enter\":true}}}\n";
+    write_half.write_all(req2.as_bytes()).await.unwrap();
+    write_half.flush().await.unwrap();
+    line.clear();
+    timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let resp2: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(resp2["result"]["isError"], json!(false));
+
+    mcp.revoke_grant(&grant.grant_id).unwrap();
+    sink.flush();
+    assert_eq!(
+        sink.executed_writes.lock().clone(),
+        vec![b"ACKED_BEFORE_DRAIN_12345\r".to_vec()],
+        "explicit grant revocation must still discard queued frames"
+    );
+
+    mcp.shutdown();
+}
+
+async fn start_stall_proxy(host_port: u16) -> (u16, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stall = Arc::new(AtomicBool::new(false));
+    let stall_bg = Arc::clone(&stall);
+    tokio::spawn(async move {
+        while let Ok((client_stream, _)) = listener.accept().await {
+            let stall_conn = Arc::clone(&stall_bg);
+            tokio::spawn(async move {
+                let Ok(host_stream) = TcpStream::connect(("127.0.0.1", host_port)).await else {
+                    return;
+                };
+                let (mut cr, mut cw) = client_stream.into_split();
+                let (mut hr, mut hw) = host_stream.into_split();
+                let stall_c2h = Arc::clone(&stall_conn);
+                let c2h = tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = cr.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        if stall_c2h.load(Ordering::SeqCst) {
+                            // Hold the socket open without forwarding to Host so
+                            // `end_shell` hits CLOSE_TIMEOUT cleanly.
+                            std::future::pending::<()>().await;
+                        }
+                        if hw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let stall_h2c = Arc::clone(&stall_conn);
+                let h2c = tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = hr.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        if stall_h2c.load(Ordering::SeqCst) {
+                            std::future::pending::<()>().await;
+                        }
+                        if cw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let _ = tokio::join!(c2h, h2c);
+            });
+        }
+    });
+    (port, stall)
+}
+
+#[tokio::test]
+async fn terminal_close_reports_unconfirmed_on_disconnect_and_timeout_on_stall() {
+    if host_running_elevated_windows() {
+        return;
+    }
+
+    let host = HostFixture::new();
+    let server = host.listen().await;
+    let host_port = server.local_addr.port();
+
+    // 1. Disconnect case: cut proxy before closing -> must report `close_unconfirmed`,
+    //    never `closed: true`.
+    let (cut_port, cut_tx) = start_cut_proxy(host_port).await;
+    let dir1 = tempfile::tempdir().unwrap();
+    let store1 = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![host.record("host-disc", cut_port, "mac")],
+    };
+    let mcp1 = isolated_service(
+        &dir1,
+        &store1,
+        Some(host.transport()),
+        Arc::new(UnavailableRemoteAppProvider),
+    );
+    enable_mcp(&mcp1);
+    mcp1.register_agent("disc-agent", "Disconnect Agent").unwrap();
+    mcp1.grant("disc-agent", "host-disc", McpAction::TerminalOpen, GrantScope::Host)
+        .unwrap();
+
+    let opened1 = mcp1
+        .dispatcher
+        .call_tool(
+            Some("disc-agent"),
+            "terminal_open",
+            json!({ "host_id": "host-disc" }),
+        )
+        .await;
+    assert!(!is_tool_error(&opened1), "open failed: {opened1}");
+    let sid1 = opened1["structuredContent"]["session"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    mcp1.grant(
+        "disc-agent",
+        "host-disc",
+        McpAction::TerminalClose,
+        GrantScope::Session {
+            session_id: sid1.clone(),
+        },
+    )
+    .unwrap();
+
+    // Cut the network link and wait for the client mirror to leave Online.
+    let _ = cut_tx.send(1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sessions = mcp1.sessions.list_all_terminal_sessions_for_ui();
+        if sessions
+            .iter()
+            .find(|s| s.session_id == sid1)
+            .is_some_and(|s| s.status != "online")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "session did not detect disconnect");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let close_disc = mcp1
+        .dispatcher
+        .call_tool(
+            Some("disc-agent"),
+            "terminal_close",
+            json!({ "host_id": "host-disc", "session_id": sid1 }),
+        )
+        .await;
+    assert!(
+        is_tool_error(&close_disc),
+        "disconnected close must not report success: {close_disc}"
+    );
+    assert_eq!(reason_code(&close_disc), "close_unconfirmed");
+    mcp1.shutdown();
+
+    // 2. Timeout case: blackhole proxy keeps TCP open after close -> `end_shell`
+    //    hits CLOSE_TIMEOUT -> must report `terminal_timeout`, never `closed: true`.
+    let (stall_port, stall_flag) = start_stall_proxy(host_port).await;
+    let dir2 = tempfile::tempdir().unwrap();
+    let store2 = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![host.record("host-stall", stall_port, "mac")],
+    };
+    let mcp2 = isolated_service(
+        &dir2,
+        &store2,
+        Some(host.transport()),
+        Arc::new(UnavailableRemoteAppProvider),
+    );
+    enable_mcp(&mcp2);
+    mcp2.register_agent("stall-agent", "Stall Agent").unwrap();
+    mcp2.grant("stall-agent", "host-stall", McpAction::TerminalOpen, GrantScope::Host)
+        .unwrap();
+
+    let opened2 = mcp2
+        .dispatcher
+        .call_tool(
+            Some("stall-agent"),
+            "terminal_open",
+            json!({ "host_id": "host-stall" }),
+        )
+        .await;
+    assert!(!is_tool_error(&opened2), "open failed: {opened2}");
+    let sid2 = opened2["structuredContent"]["session"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    mcp2.grant(
+        "stall-agent",
+        "host-stall",
+        McpAction::TerminalClose,
+        GrantScope::Session {
+            session_id: sid2.clone(),
+        },
+    )
+    .unwrap();
+
+    // Freeze forwarding so TerminalClose is never confirmed by the Host.
+    stall_flag.store(true, Ordering::SeqCst);
+    let close_timeout = mcp2
+        .dispatcher
+        .call_tool(
+            Some("stall-agent"),
+            "terminal_close",
+            json!({ "host_id": "host-stall", "session_id": sid2 }),
+        )
+        .await;
+    assert!(
+        is_tool_error(&close_timeout),
+        "timed-out close must not report success: {close_timeout}"
+    );
+    assert_eq!(reason_code(&close_timeout), "terminal_timeout");
+    mcp2.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rapid_mcp_restart_keeps_new_unix_socket_reachable() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![],
+    };
+    let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
+    mcp.register_agent("restart-agent", "Restart Agent").unwrap();
+
+    for _ in 0..8 {
+        mcp.set_enabled(true).unwrap();
+        mcp.set_enabled(false).unwrap();
+    }
+    mcp.set_enabled(true).unwrap();
+    // Give any previously stopped accept tasks time to wind down and confirm
+    // none of them unlinked the active listener's socket file.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        mcp.socket_path().exists(),
+        "new listener socket must not be deleted by prior listener teardown"
+    );
+
+    let stream = UnixStream::connect(mcp.socket_path()).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    write_half
+        .write_all(b"{\"deskpaneMcpAgent\":\"restart-agent\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    write_half.flush().await.unwrap();
+    let mut line = String::new();
+    timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(resp["id"], json!(1));
+    assert_eq!(resp["result"], json!({}));
+    mcp.shutdown();
+}
+
+#[tokio::test]
+async fn out_of_order_resize_acknowledgements_do_not_overwrite_newer_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![PairedHostRecord {
+            host_id: "host-ooo".into(),
+            host_name: "OooHost".into(),
+            address: "127.0.0.1".into(),
+            port: 39450,
+            cert_fingerprint: "fp-ooo".into(),
+            auth_token: "tok-ooo".into(),
+            clipboard_enabled: false,
+            selected_display_id: None,
+            client_id: None,
+        }],
+    };
+    let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
+    enable_mcp(&mcp);
+    mcp.register_agent("ooo-agent", "OOO Agent").unwrap();
+
+    let sink = Arc::new(QueuedUserTabSink::default());
+    let mirror = Arc::new(TerminalMirror::new(
+        "tab:host-ooo:1:1".into(),
+        "host-ooo".into(),
+        TerminalOwner::UserTab,
+        80,
+        24,
+    ));
+    sink.attach_mirror(Arc::clone(&mirror));
+    mirror.set_status(TerminalSessionStatus::Online, 1, Some("o1".into()), None, None);
+    mcp.sessions
+        .register_user_terminal_with_mirror(Arc::clone(&mirror), sink.clone());
+    mcp.grant(
+        "ooo-agent",
+        "host-ooo",
+        McpAction::TerminalWrite,
+        GrantScope::Session {
+            session_id: "tab:host-ooo:1:1".into(),
+        },
+    )
+    .unwrap();
+
+    let mcp_a = Arc::clone(&mcp);
+    let task_a = tokio::spawn(async move {
+        mcp_a
+            .dispatcher
+            .call_tool(
+                Some("ooo-agent"),
+                "terminal_write",
+                json!({
+                    "host_id": "host-ooo",
+                    "session_id": "tab:host-ooo:1:1",
+                    "resize": { "cols": 30, "rows": 10 }
+                }),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(2), async {
+        while sink.queued_resizes.lock().len() < 1 {
+            sink.queue_notify.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mcp_b = Arc::clone(&mcp);
+    let task_b = tokio::spawn(async move {
+        mcp_b
+            .dispatcher
+            .call_tool(
+                Some("ooo-agent"),
+                "terminal_write",
+                json!({
+                    "host_id": "host-ooo",
+                    "session_id": "tab:host-ooo:1:1",
+                    "resize": { "cols": 55, "rows": 22 }
+                }),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(2), async {
+        while sink.queued_resizes.lock().len() < 2 {
+            sink.queue_notify.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Apply A then B in serialized sink order, but deliver B's reply BEFORE A's
+    // so task_a finishes after task_b. Mirror must stay at (55, 22).
+    let mut queued = std::mem::take(&mut *sink.queued_resizes.lock());
+    let (cols_b, rows_b, _, reply_b) = queued.pop().unwrap();
+    let (cols_a, rows_a, _, reply_a) = queued.pop().unwrap();
+    mirror.set_size(cols_a, rows_a);
+    mirror.set_size(cols_b, rows_b);
+    let _ = reply_b.unwrap().send(Ok(()));
+    let res_b = timeout(Duration::from_secs(2), task_b).await.unwrap().unwrap();
+    assert!(!is_tool_error(&res_b));
+    let _ = reply_a.unwrap().send(Ok(()));
+    let res_a = timeout(Duration::from_secs(2), task_a).await.unwrap().unwrap();
+    assert!(!is_tool_error(&res_a));
+
+    let snap = mirror.snapshot(None);
+    assert_eq!((snap.cols, snap.rows), (55, 22));
+    mcp.shutdown();
+}
+
+#[tokio::test]
+async fn register_agent_rolls_back_in_memory_state_when_save_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![],
+    };
+    let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
+    mcp.register_agent("agent-rb", "Original Label").unwrap();
+
+    // Block policy persistence by replacing the file path with a directory.
+    let policy_path = dir.path().join("mcp_policy.json");
+    let _ = std::fs::remove_file(&policy_path);
+    std::fs::create_dir(&policy_path).unwrap();
+
+    // Updating an existing agent must roll back its label on save error.
+    assert!(mcp.register_agent("agent-rb", "Mutated Label").is_err());
+    let agents = mcp.policy.snapshot().agents;
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].agent_id, "agent-rb");
+    assert_eq!(agents[0].label, "Original Label");
+
+    // Registering a brand-new agent must roll back the insertion on save error.
+    assert!(mcp.register_agent("agent-ghost", "Ghost").is_err());
+    let agents = mcp.policy.snapshot().agents;
+    assert_eq!(agents.len(), 1);
+    assert!(!agents.iter().any(|a| a.agent_id == "agent-ghost"));
 
     mcp.shutdown();
 }

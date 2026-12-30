@@ -30,8 +30,8 @@ pub use file_transfer::{
     FileTransferClientEvent, FileTransferCommand, FileTransferConnection, FileTransferEvent,
 };
 pub use terminal::{
-    InputRejected, OutboundGuard, TerminalClientEvent, TerminalConnection, TerminalEvent,
-    TerminalResumeState,
+    InputRejected, OutboundGuard, TerminalClientEvent, TerminalCloseOutcome, TerminalConnection,
+    TerminalEvent, TerminalResumeState,
 };
 pub use tls::TlsTcpTransport;
 

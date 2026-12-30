@@ -116,7 +116,10 @@ enum UserTerminalCommand {
         tab_id: u64,
         session_id: String,
         allow: OutboundGuard,
-        reply: Option<tokio::sync::oneshot::Sender<Result<(), TerminalOpError>>>,
+        /// `Ok(true)` when the shell had already exited before closing the tab;
+        /// `Ok(false)` when an online tab was removed and the caller must await
+        /// wire-level close confirmation from `TerminalConnection::wait_closed`.
+        reply: Option<tokio::sync::oneshot::Sender<Result<bool, TerminalOpError>>>,
     },
 }
 
@@ -208,10 +211,19 @@ impl TerminalSink for UserTerminalSink {
                     reply: Some(tx),
                 })
                 .map_err(|_| TerminalOpError::SessionNotFound)?;
-            rx.await.unwrap_or(Err(TerminalOpError::SessionNotFound))?;
-            // Wait until the Host has ended the remote shell and hung up the stream.
-            self.connection.wait_closed().await;
-            Ok(())
+            let already_exited = rx.await.unwrap_or(Err(TerminalOpError::SessionNotFound))?;
+            if already_exited {
+                return Ok(());
+            }
+            // Wait until the Host confirms shell closure (or report transport
+            // failure / timeout instead of falsely claiming `closed = true`).
+            match self.connection.wait_closed().await {
+                crate::transport::TerminalCloseOutcome::Confirmed => Ok(()),
+                crate::transport::TerminalCloseOutcome::TransportFailed => {
+                    Err(TerminalOpError::CloseUnconfirmed)
+                }
+                crate::transport::TerminalCloseOutcome::TimedOut => Err(TerminalOpError::Timeout),
+            }
         })
     }
 }
@@ -588,13 +600,26 @@ impl TerminalWorkspaceView {
                 // Re-check authorization on the UI thread immediately before closing.
                 let res = if !allow() {
                     Err(TerminalOpError::Cancelled(CancelReason::Revoked))
-                } else if self
+                } else if let Some(tab) = self
                     .tabs
                     .iter()
-                    .any(|tab| tab.id == tab_id && tab.mcp_mirror.session_id == session_id)
+                    .find(|tab| tab.id == tab_id && tab.mcp_mirror.session_id == session_id)
                 {
-                    self.close_tab(tab_id, window, cx);
-                    Ok(())
+                    match tab.status {
+                        TerminalStatus::Exited => {
+                            self.close_tab(tab_id, window, cx);
+                            Ok(true)
+                        }
+                        TerminalStatus::Online => {
+                            self.close_tab(tab_id, window, cx);
+                            Ok(false)
+                        }
+                        // Cannot confirm remote shell termination while disconnected
+                        // or still connecting; do not falsely report `closed = true`.
+                        TerminalStatus::Connecting
+                        | TerminalStatus::Reconnecting
+                        | TerminalStatus::Error => Err(TerminalOpError::CloseUnconfirmed),
+                    }
                 } else {
                     Err(TerminalOpError::SessionNotFound)
                 };
@@ -1585,7 +1610,6 @@ mod mcp_ui_tests {
             store,
             state,
             Arc::new(MockDesktopBackend::default()),
-            false,
             None,
         ));
         let host_server = crate::transport::client::shared_runtime()

@@ -854,7 +854,9 @@ impl McpDispatcher {
         let on_ended: EndedCallback = Arc::new(move |h: &str, s: &str| {
             let _ = policy_for_end.revoke_session(h, s);
             activity_for_end.cancel_matching(CancelReason::SessionClosed, |op| {
-                op.host_id.as_deref() == Some(h) && op.session_id.as_deref() == Some(s)
+                op.host_id.as_deref() == Some(h)
+                    && op.session_id.as_deref() == Some(s)
+                    && op.action != McpAction::TerminalClose
             });
         });
 

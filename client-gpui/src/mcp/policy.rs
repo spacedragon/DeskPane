@@ -552,10 +552,18 @@ impl McpPolicyEngine {
 
         let mut guard = self.state.write();
         if let Some(existing) = guard.agents.iter_mut().find(|a| a.agent_id == agent_id) {
+            let prev_label = existing.label.clone();
+            let prev_enabled = existing.enabled;
             existing.label = label;
             existing.enabled = true;
             let cloned = existing.clone();
-            self.persist_and_bump(&guard)?;
+            if let Err(err) = self.persist_and_bump(&guard) {
+                if let Some(existing) = guard.agents.iter_mut().find(|a| a.agent_id == agent_id) {
+                    existing.label = prev_label;
+                    existing.enabled = prev_enabled;
+                }
+                return Err(err);
+            }
             return Ok(cloned);
         }
 
@@ -566,7 +574,10 @@ impl McpPolicyEngine {
             created_at_unix_ms: now_unix_ms(),
         };
         guard.agents.push(reg.clone());
-        self.persist_and_bump(&guard)?;
+        if let Err(err) = self.persist_and_bump(&guard) {
+            guard.agents.pop();
+            return Err(err);
+        }
         Ok(reg)
     }
 

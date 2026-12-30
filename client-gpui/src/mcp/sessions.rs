@@ -116,6 +116,7 @@ pub enum TerminalOpError {
     InputTooLarge,
     HostRefused(Option<ErrorCode>),
     Timeout,
+    CloseUnconfirmed,
     Cancelled(CancelReason),
     TransportUnavailable,
 }
@@ -129,6 +130,7 @@ impl TerminalOpError {
             Self::InputTooLarge => "terminal_input_too_large",
             Self::HostRefused(_) => "host_refused",
             Self::Timeout => "terminal_timeout",
+            Self::CloseUnconfirmed => "close_unconfirmed",
             Self::Cancelled(reason) => reason.reason_code(),
             Self::TransportUnavailable => "transport_unavailable",
         }
@@ -142,6 +144,7 @@ impl TerminalOpError {
             Self::InputTooLarge => "Terminal input exceeds the 1 MiB limit",
             Self::HostRefused(_) => "Host refused the terminal request",
             Self::Timeout => "Timed out waiting for the remote terminal",
+            Self::CloseUnconfirmed => "Remote terminal close could not be confirmed on the Host",
             Self::Cancelled(reason) => reason.message(),
             Self::TransportUnavailable => "Client transport is not available",
         }
@@ -1026,17 +1029,17 @@ impl SessionRegistry {
         }
         let cols = cols.clamp(20, 500);
         let rows = rows.clamp(5, 200);
-        let result = tokio::select! {
+        // The sink updates `mirror.set_size` on its serialized UI/driver thread
+        // at the exact point the resize is applied, so an older confirmation
+        // waking up late can never overwrite a newer resize's dimensions.
+        tokio::select! {
             biased;
             reason = cancel.cancelled() => Err(TerminalOpError::Cancelled(reason)),
             res = tokio::time::timeout(
                 CONTROL_CONFIRM_TIMEOUT,
                 sink.resize_guarded(cols, rows, allow),
             ) => res.unwrap_or(Err(TerminalOpError::Timeout)),
-        }?;
-        // Mirror is updated only after the sink/UI confirmed the resize.
-        mirror.set_size(cols, rows);
-        Ok(result)
+        }
     }
 
     /// Awaits UI/driver confirmation that the terminal tab and shell were
@@ -1055,18 +1058,23 @@ impl SessionRegistry {
         if !allow() {
             return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
         }
-        tokio::select! {
+        let outcome = tokio::select! {
             biased;
             reason = cancel.cancelled() => return Err(TerminalOpError::Cancelled(reason)),
             res = tokio::time::timeout(
                 CONTROL_CONFIRM_TIMEOUT,
                 sink.close_guarded(allow),
-            ) => res.unwrap_or(Err(TerminalOpError::Timeout))?,
-        }
-        if mirror.owner == TerminalOwner::Mcp {
+            ) => res.unwrap_or(Err(TerminalOpError::Timeout)),
+        };
+        if mirror.owner == TerminalOwner::Mcp
+            && matches!(
+                outcome,
+                Ok(()) | Err(TerminalOpError::CloseUnconfirmed | TerminalOpError::Timeout)
+            )
+        {
             self.unregister_terminal(session_id);
         }
-        Ok(())
+        outcome
     }
 }
 
@@ -1138,10 +1146,26 @@ impl TerminalSink for McpTerminalSink {
             if !allow() {
                 return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
             }
+            let status = self.mirror.status();
             let _ = self.stop_tx.send(true);
-            self.connection.close_and_wait().await;
+            if status == TerminalSessionStatus::Exited {
+                self.mirror.mark_closed();
+                return Ok(());
+            }
+            if status != TerminalSessionStatus::Online {
+                self.connection.close();
+                self.mirror.mark_closed();
+                return Err(TerminalOpError::CloseUnconfirmed);
+            }
+            let outcome = self.connection.close_and_wait().await;
             self.mirror.mark_closed();
-            Ok(())
+            match outcome {
+                crate::transport::TerminalCloseOutcome::Confirmed => Ok(()),
+                crate::transport::TerminalCloseOutcome::TransportFailed => {
+                    Err(TerminalOpError::CloseUnconfirmed)
+                }
+                crate::transport::TerminalCloseOutcome::TimedOut => Err(TerminalOpError::Timeout),
+            }
         })
     }
 }

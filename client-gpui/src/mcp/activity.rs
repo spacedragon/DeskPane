@@ -106,6 +106,19 @@ impl CancellationHandle {
             }
         }
     }
+
+    /// Waits for an explicit cancellation reason. Returns `None` if all
+    /// senders drop normally without ever sending a `CancelReason`.
+    pub async fn explicit_cancel(&mut self) -> Option<CancelReason> {
+        loop {
+            if let Some(reason) = *self.rx.borrow() {
+                return Some(reason);
+            }
+            if self.rx.changed().await.is_err() {
+                return *self.rx.borrow();
+            }
+        }
+    }
 }
 
 pub struct OperationGuard {
@@ -310,8 +323,12 @@ impl ActivityTracker {
         {
             let tx = cancel_tx.clone();
             crate::transport::client::shared_runtime().spawn(async move {
-                let reason = parent.cancelled().await;
-                let _ = tx.send(Some(reason));
+                // Only forward explicit cancellation; normal request completion
+                // drops the parent sender without setting a reason and must not
+                // discard already-acknowledged queued terminal frames.
+                if let Some(reason) = parent.explicit_cancel().await {
+                    let _ = tx.send(Some(reason));
+                }
             });
         }
         let info = ActiveOperationInfo {
