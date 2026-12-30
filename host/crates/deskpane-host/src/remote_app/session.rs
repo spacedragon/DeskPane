@@ -753,9 +753,10 @@ pub async fn handle_remote_app_session<S>(
         .as_ref()
         .is_some_and(|i| i.foreground_in_tree);
     let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
+    let mut publish_geometry = false;
 
     let size_changed = |prev: &RemoteWindowInfo, next: &RemoteWindowInfo| {
-        (prev.width, prev.height) != (next.width, next.height)
+        (prev.width, prev.height, prev.dpi_scale) != (next.width, next.height, next.dpi_scale)
     };
 
     // A translation needs fresh absolute coordinates, but WGC does not
@@ -769,7 +770,7 @@ pub async fn handle_remote_app_session<S>(
                 resources.release_all();
                 return Some(video.window_resized());
             }
-        } else if (prev.x, prev.y) != (next.x, next.y) {
+        } else if prev.main_rect() != next.main_rect() || prev.effective_rect() != next.effective_rect() {
             *captured_composite_rect.lock().unwrap() = None;
         }
         None
@@ -979,7 +980,8 @@ pub async fn handle_remote_app_session<S>(
                         last_pointer_norm = None;
                     }
                 }
-                let changed = next_lifecycle != current_lifecycle
+                let changed = std::mem::take(&mut publish_geometry)
+                    || next_lifecycle != current_lifecycle
                     || insp.foreground_in_tree != current_focused
                     || insp.info != current_window
                     || audio_changed;
@@ -1635,6 +1637,26 @@ pub async fn handle_remote_app_session<S>(
                                 }
                                 let effective_rect = resolve_effective_rect(&insp.info);
 
+                                // Hit testing alone cannot detect a different control underneath
+                                // the same absolute point. Keep the original mapping immutable
+                                // through activation and synchronous cursor callbacks.
+                                let mut changed_window = None;
+                                let mut mapping_current = |require_focus: bool| {
+                                    let Some(cur) = runtime.remote_app_backend.inspect_window(&window_id) else {
+                                        return false;
+                                    };
+                                    if cur.info.main_rect() != insp.info.main_rect()
+                                        || cur.info.dpi_scale != insp.info.dpi_scale
+                                        || cur.info.effective_rect() != insp.info.effective_rect()
+                                        || resolve_effective_rect(&cur.info) != effective_rect
+                                    {
+                                        changed_window = Some(cur.info);
+                                        return false;
+                                    }
+                                    cur.info.attachable && !cur.info.minimized
+                                        && (!require_focus || cur.foreground_in_tree)
+                                };
+
                                 match ev.event {
                                     InputEvent::MouseMoveAbs { x, y } => {
                                         last_pointer_norm = Some((x, y));
@@ -1665,7 +1687,7 @@ pub async fn handle_remote_app_session<S>(
                                         pressed: true,
                                     } => {
                                         if let Some((nx, ny)) = last_pointer_norm {
-                                            let Some(mut pt) =
+                                            let Some(pt) =
                                                 map_normalized_to_window_virtual_desktop(
                                                     nx,
                                                     ny,
@@ -1688,40 +1710,15 @@ pub async fn handle_remote_app_session<S>(
                                                     &hello.client_id, frame_gen,
                                                     || runtime.remote_app_backend.focus_window(&window_id, false),
                                                 );
-                                                let Some(refreshed) = runtime
-                                                    .remote_app_backend
-                                                    .inspect_window(&window_id)
-                                                else {
-                                                    resources.release_all();
-                                                    continue;
-                                                };
-                                                if !refreshed.info.attachable
-                                                    || refreshed.info.minimized
-                                                {
-                                                    resources.release_all();
-                                                    continue;
-                                                }
-                                                // Hit-test fresh geometry without consuming the
-                                                // focus transition before it is published.
                                                 poll_tick.reset_immediately();
-                                                let fresh_rect =
-                                                    resolve_effective_rect(&refreshed.info);
-                                                let Some(fresh_pt) =
-                                                    map_normalized_to_window_virtual_desktop(
-                                                        nx,
-                                                        ny,
-                                                        fresh_rect,
-                                                        &displays,
+                                                hit = if mapping_current(false) {
+                                                    runtime.remote_app_backend.hit_test(
+                                                        &window_id, pt.desktop_x, pt.desktop_y,
                                                     )
-                                                else {
-                                                    continue;
+                                                } else {
+                                                    resources.release_all();
+                                                    HitTestOutcome::OutsideWindowTree
                                                 };
-                                                pt = fresh_pt;
-                                                hit = runtime.remote_app_backend.hit_test(
-                                                    &window_id,
-                                                    pt.desktop_x,
-                                                    pt.desktop_y,
-                                                );
                                             }
                                             match hit {
                                                 HitTestOutcome::Allowed { .. } => {
@@ -1736,29 +1733,21 @@ pub async fn handle_remote_app_session<S>(
                                                                     &window_id, pt.desktop_x, pt.desktop_y,
                                                                 ),
                                                                 HitTestOutcome::Allowed { .. }
-                                                            ) || !picture_ready()
+                                                            ) || !mapping_current(false) || !picture_ready()
                                                                 || runtime.desktop.inject_mouse_move(pt).is_err()
                                                                 || !runtime.remote_apps.is_controller(&hello.client_id, frame_gen)
                                                             {
                                                                 return false;
                                                             }
-                                                            let Some(cur) = runtime
-                                                                .remote_app_backend
-                                                                .inspect_window(&window_id)
-                                                            else {
-                                                                return false;
-                                                            };
-                                                            if !cur.info.attachable
-                                                                || cur.info.minimized
-                                                                || !picture_ready()
-                                                                || !verify_cursor_landed(
+                                                            if !verify_cursor_landed(
                                                                     runtime.desktop.as_ref(),
                                                                     runtime
                                                                         .remote_app_backend
                                                                         .as_ref(),
                                                                     &window_id,
                                                                     pt,
-                                                                )
+                                                                ) || !mapping_current(false) || !picture_ready()
+                                                                || !runtime.remote_apps.is_controller(&hello.client_id, frame_gen)
                                                             {
                                                                 return false;
                                                             }
@@ -1927,28 +1916,19 @@ pub async fn handle_remote_app_session<S>(
                                                             &window_id, pt.desktop_x, pt.desktop_y,
                                                         ),
                                                         HitTestOutcome::Allowed { .. }
-                                                    ) || !picture_ready()
+                                                    ) || !mapping_current(true) || !picture_ready()
                                                         || runtime.desktop.inject_mouse_move(pt).is_err()
                                                         || !runtime.remote_apps.is_controller(&hello.client_id, frame_gen)
                                                     {
                                                         return;
                                                     }
-                                                    let Some(cur) = runtime
-                                                        .remote_app_backend
-                                                        .inspect_window(&window_id)
-                                                    else {
-                                                        return;
-                                                    };
-                                                    if !cur.info.attachable
-                                                        || cur.info.minimized
-                                                        || !cur.foreground_in_tree
-                                                        || !picture_ready()
-                                                        || !verify_cursor_landed(
+                                                    if !verify_cursor_landed(
                                                             runtime.desktop.as_ref(),
                                                             runtime.remote_app_backend.as_ref(),
                                                             &window_id,
                                                             pt,
-                                                        )
+                                                        ) || !mapping_current(true) || !picture_ready()
+                                                        || !runtime.remote_apps.is_controller(&hello.client_id, frame_gen)
                                                     {
                                                         return;
                                                     }
@@ -1965,6 +1945,20 @@ pub async fn handle_remote_app_session<S>(
                                             }
                                         }
                                     }
+                                }
+                                if let Some(updated) = changed_window {
+                                    // Invalidate now, before another queued input can run. Let
+                                    // the poll publish focus and lifecycle with the fresh bounds.
+                                    resources.release_all();
+                                    last_pointer_norm = None;
+                                    *captured_composite_rect.lock().unwrap() = None;
+                                    if let Some(generation) = geometry_changed(&current_window, &updated, &resources) {
+                                        video_input_allowed = false;
+                                        min_video_gen = generation;
+                                    }
+                                    current_window = updated;
+                                    publish_geometry = true;
+                                    poll_tick.reset_immediately();
                                 }
                             }
                             _ => {}

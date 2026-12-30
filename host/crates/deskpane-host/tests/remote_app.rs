@@ -1047,6 +1047,67 @@ async fn strict_input_guards_block_pointerless_wheel_and_unheld_unfocused_releas
         .any(|e| matches!(e, RecordedInput::MouseWheel { delta_y: 120, .. })));
 }
 
+fn cover_until_activation(apps: &MockRemoteAppBackend, next: RemoteWindowRect) {
+    let mut state = apps.state.lock().unwrap();
+    let mut cover = state.nodes[0].clone();
+    cover.hwnd = 0x3333;
+    cover.pid = 9001;
+    cover.thread_id = 901;
+    state.foreground_hwnd = cover.hwnd;
+    state.nodes.insert(0, cover);
+    state.next_focus_rect = Some(next);
+}
+
+async fn pointer_event(s: &mut DuplexStream, stream_id: u16, seq: u64, event: InputEvent, video_epoch: Option<u32>) {
+    write_message(s, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+        seq, event, video_epoch, target: InputTarget::Window { stream_id },
+    }))).await.unwrap();
+}
+
+#[tokio::test]
+async fn activation_and_cursor_callbacks_cannot_redirect_a_click_within_the_same_window() {
+    for (next, center) in [
+        (RemoteWindowRect { x: 240, y: 180, width: 960, height: 640 }, (720, 500)),
+        (RemoteWindowRect { x: 120, y: 90, width: 1280, height: 760 }, (760, 470)),
+    ] {
+        let (rt, apps, desktop) = make_runtime();
+        let mut s = spawn_session(rt);
+        write_message(&mut s, &app_hello("mac-a", "tok-a", SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+            stream_id: Some(24),
+        })).await.unwrap();
+        assert!(matches!(recv(&mut s).await, MessageBody::Welcome(_)));
+        cover_until_activation(&apps, next);
+        let center_move = || InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 };
+        let down = || InputEvent::MouseButton { button: MouseButton::Left, pressed: true };
+        pointer_event(&mut s, 24, 1, center_move(), None).await;
+        pointer_event(&mut s, 24, 2, down(), None).await;
+        while !matches!(recv(&mut s).await, MessageBody::RemoteAppState(st)
+            if st.focused && st.window.as_ref().is_some_and(|w| w.main_rect() == next)) {}
+        key_barrier(&mut s).await;
+        // (600,410) remains inside both rectangles, over a different control.
+        assert!(desktop.recorded_inputs().is_empty());
+        pointer_event(&mut s, 24, 3, center_move(), None).await;
+        key_barrier(&mut s).await;
+        assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::MouseMove(p))
+            if (p.desktop_x, p.desktop_y) == center));
+
+        let callback_apps = apps.clone();
+        desktop.set_on_mouse_move(Some(Box::new(move |_| {
+            callback_apps.state.lock().unwrap().nodes[0].rect.x += 10;
+        })));
+        pointer_event(&mut s, 24, 4, down(), None).await;
+        key_barrier(&mut s).await;
+        desktop.set_on_mouse_move(None);
+        assert!(desktop.recorded_inputs().iter().all(|e| matches!(e, RecordedInput::MouseMove(_))));
+        pointer_event(&mut s, 24, 5, center_move(), None).await;
+        pointer_event(&mut s, 24, 6, down(), None).await;
+        key_barrier(&mut s).await;
+        assert!(matches!(desktop.recorded_inputs().last(),
+            Some(RecordedInput::MouseButton { pressed: true, .. })));
+    }
+}
+
 #[tokio::test]
 async fn occlusion_recovery_moves_cursor_before_mousedown_and_tracks_window_moves() {
     let (rt, mock_apps, desktop) = make_runtime();
@@ -4780,6 +4841,51 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     press_key(&mut client_stream, 52, 9, KeyCode::KeyC).await;
     key_barrier(&mut client_stream).await;
     assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { key: KeyCode::KeyC, pressed: true, .. })));
+
+    // A focus-triggered resize must retire the old ticket before the
+    // producer announces a replacement. Running only proves local send.
+    let epoch = MediaDatagramHeader::decode(&pkt[..MEDIA_HEADER_LEN]).unwrap().video_epoch().unwrap();
+    let before_focus = sink.window_capture_generation().unwrap();
+    cover_until_activation(&mock_apps, RemoteWindowRect { x: 500, y: 300, width: 1280, height: 760 });
+    desktop.clear_recorded_inputs();
+    pointer_event(&mut client_stream, 52, 10, InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 }, Some(epoch)).await;
+    pointer_event(&mut client_stream, 52, 11, InputEvent::MouseButton {
+        button: MouseButton::Left, pressed: true,
+    }, Some(epoch)).await;
+    while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(st)
+        if st.focused && st.window.as_ref().is_some_and(|w| w.width == 1280)) {}
+    assert!(!before_focus.current());
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 110_000, width: 1024, height: 768, annex_b: vec![0x66; 40],
+    }, before_focus)));
+    press_key(&mut client_stream, 52, 12, KeyCode::KeyB).await;
+    key_barrier(&mut client_stream).await;
+    assert!(desktop.recorded_inputs().iter().all(|e| matches!(e, RecordedInput::Key { pressed: false, .. })));
+    assert!(sink.push(StreamPipelineEvent::Started {
+        stream_id: 52, codec: VideoCodec::Hevc, tier: EncoderTier::Nvenc, width: 1280,
+        height: 760, fps: 60,
+    }));
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 120_000, width: 1280, height: 760, annex_b: vec![0x55; 40],
+    }, sink.window_capture_generation().unwrap())));
+    let mut uni = timeout(Duration::from_secs(2), client_conn.accept_uni()).await.unwrap().unwrap();
+    let packet = uni.read_to_end(1024 * 1024).await.unwrap();
+    assert!(packet.ends_with(&[0x55; 40]));
+    let fresh = MediaDatagramHeader::decode(&packet[..MEDIA_HEADER_LEN]).unwrap().video_epoch().unwrap();
+    assert_ne!(fresh, epoch);
+    while !matches!(recv(&mut client_stream).await, MessageBody::VideoStreamStatus(v)
+        if v.state == VideoStreamState::Running && v.window_epoch == Some(fresh)) {}
+    desktop.clear_recorded_inputs();
+    let center_move = || InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 };
+    pointer_event(&mut client_stream, 52, 13, center_move(), Some(epoch)).await;
+    key_barrier(&mut client_stream).await;
+    assert!(desktop.recorded_inputs().is_empty());
+    pointer_event(&mut client_stream, 52, 14, center_move(), Some(fresh)).await;
+    key_barrier(&mut client_stream).await;
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::MouseMove(p))
+        if (p.desktop_x, p.desktop_y) == (1140, 680)));
 
     drop(client_stream);
     ep_a.close().await;

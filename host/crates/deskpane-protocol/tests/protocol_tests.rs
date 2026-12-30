@@ -1658,3 +1658,33 @@ fn a_snapshot_is_only_a_blurred_field_and_its_request_is_unknown_to_older_hosts(
         assert!(serde_json::from_str::<WireMessage>(&json).is_err());
     }
 }
+
+#[test]
+fn window_epoch_round_trips_with_legacy_video_status_readers() {
+    use deskpane_protocol::VideoStreamState;
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct LegacyRunning {
+        stream_id: u16,
+        state: VideoStreamState,
+        width: u32,
+        height: u32,
+    }
+    let legacy = serde_json::json!({
+        "version": 1, "type": "video_stream_status",
+        "payload": {"stream_id": 52, "state": "running", "width": 960, "height": 640}
+    });
+    let mut current: WireMessage = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&current).unwrap(), legacy);
+    let MessageBody::VideoStreamStatus(status) = &mut current.body else { panic!() };
+    assert_eq!(status.window_epoch, None);
+    status.window_epoch = Some(42);
+    let mut encoded = serde_json::to_value(&current).unwrap();
+    assert_eq!(encoded["payload"]["window_epoch"], 42);
+    assert_eq!(serde_json::from_value::<WireMessage>(encoded.clone()).unwrap(), current);
+
+    // Read a new payload with the pre-epoch shape and send it back.
+    let old: LegacyRunning = serde_json::from_value(encoded["payload"].take()).unwrap();
+    encoded["payload"] = serde_json::to_value(old).unwrap();
+    let received: WireMessage = serde_json::from_value(encoded).unwrap();
+    assert_eq!(serde_json::to_value(received).unwrap(), legacy);
+}
