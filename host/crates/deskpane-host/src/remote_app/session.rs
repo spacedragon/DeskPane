@@ -1028,17 +1028,14 @@ pub async fn handle_remote_app_session<S>(
                                         } else {
                                             RemoteAppLifecycleState::Active
                                         };
-                                        if next_lifecycle != RemoteAppLifecycleState::Active {
+                                        // Let the poll path publish lifecycle transitions and
+                                        // restart capture together. Overwriting the snapshot
+                                        // here hid a successful restore from the client.
+                                        if next_lifecycle != current_lifecycle {
                                             resources.release_all();
+                                            poll_tick.reset_immediately();
+                                            continue;
                                         }
-                                        if let Some(video) = &resources.active_video {
-                                            let active = next_lifecycle == RemoteAppLifecycleState::Active;
-                                            if !active || current_lifecycle != next_lifecycle {
-                                                video_input_allowed = false;
-                                                min_video_gen = video.set_window_available(active);
-                                            }
-                                        }
-                                        current_lifecycle = next_lifecycle;
                                         current_focused = insp.foreground_in_tree;
                                         current_window = insp.info;
                                     }

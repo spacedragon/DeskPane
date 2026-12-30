@@ -454,6 +454,26 @@ async fn simultaneous_launch_and_attach_disconnect_keeps_app_and_quit_requires_c
 }
 
 #[tokio::test]
+async fn restore_notifies_the_client_even_if_the_window_geometry_is_unchanged() {
+    let (rt, apps, _) = make_runtime();
+    let mut stream = spawn_session(rt);
+    write_message(&mut stream, &app_hello("mac-a", "tok-a", SessionRequest::RemoteApp {
+        target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+        stream_id: Some(23),
+    })).await.unwrap();
+    assert!(matches!(recv(&mut stream).await, MessageBody::Welcome(_)));
+    apps.state.lock().unwrap().nodes[0].is_minimized = true;
+    while !matches!(recv(&mut stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Minimized) {}
+    write_message(&mut stream, &WireMessage::v1(MessageBody::RemoteAppFocus(
+        RemoteAppFocus { stream_id: 23, restore: true },
+    ))).await.unwrap();
+    while !matches!(recv(&mut stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Active && s.stream_id == 23
+            && s.window.as_ref().is_some_and(|w| !w.minimized)) {}
+}
+
+#[tokio::test]
 async fn owned_dialog_cannot_be_directly_attached_even_with_fabricated_window_id() {
     let (rt, mock_apps, _) = make_runtime();
     let dialog_id = mock_apps.add_window(
