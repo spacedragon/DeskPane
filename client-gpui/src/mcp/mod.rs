@@ -55,6 +55,8 @@ pub struct McpService {
     pub remote_apps: Arc<dyn RemoteAppProvider>,
     pub dispatcher: Arc<McpDispatcher>,
     socket_path: PathBuf,
+    // Serialize deferred activation with pairing changes, socket binding and shutdown.
+    lifecycle: Mutex<()>,
     server: Mutex<Option<RunningLocalServer>>,
 }
 
@@ -78,14 +80,31 @@ impl McpService {
             Arc::new(UnavailableRemoteAppProvider),
             default_socket_path(),
         );
+        service.resume_listener();
+        service
+    }
+
+    /// Called by the controller tick. Never wait for the outgoing instance
+    /// here: it needs this window's first frame before it can shut down.
+    pub fn retry_policy_handoff(&self) {
+        if self.policy.availability() != Err(policy::PolicyUnavailable::Waiting) {
+            return;
+        }
+        let _guard = self.lifecycle.lock();
+        if self.policy.availability() == Err(policy::PolicyUnavailable::Waiting) {
+            self.policy.reconcile_pairings(&self.sessions.pairing_bindings());
+            self.resume_listener();
+        }
+    }
+
+    fn resume_listener(&self) {
         // Only start listening if the user explicitly enabled MCP in an earlier
         // session and has not triggered emergency stop. If the local listener
         // cannot bind (e.g. unsupported platform or socket failure), fail
         // closed so policy matches actual listener state.
-        if service.policy.is_enabled() && service.ensure_server_running().is_err() {
-            let _ = service.policy.set_enabled(false);
+        if self.policy.is_enabled() && self.ensure_server_running().is_err() {
+            let _ = self.policy.set_enabled(false);
         }
-        service
     }
 
     pub fn with_components(
@@ -112,6 +131,7 @@ impl McpService {
             remote_apps,
             dispatcher,
             socket_path,
+            lifecycle: Mutex::new(()),
             server: Mutex::new(None),
         })
     }
@@ -163,7 +183,11 @@ impl McpService {
     /// stops the socket, cancels in-flight ops, disconnects agents, closes
     /// MCP-owned terminals (preserving user tabs), and surfaces any save error.
     pub fn set_enabled(&self, enabled: bool) -> Result<(), PolicyError> {
+        let _guard = self.lifecycle.lock();
         if enabled {
+            // Binding may unlink an existing socket. Never touch the owner's
+            // listener while waiting for its final checkpoint.
+            self.policy.availability()?;
             self.ensure_server_running().map_err(PolicyError::Io)?;
             if let Err(err) = self.policy.set_enabled(true) {
                 self.stop_server();
@@ -339,6 +363,7 @@ impl McpService {
     /// in-flight operations, and closes MCP terminals for any Host that was
     /// unpaired or re-paired with different credentials.
     pub fn sync_paired_hosts(&self, store_data: &ClientStoreData) {
+        let _guard = self.lifecycle.lock();
         let invalidated = self.sessions.update_pairings(store_data, |host_id| {
             if self.policy.revoke_host(host_id).is_err() {
                 self.audit.record_control_event(
@@ -380,6 +405,7 @@ impl McpService {
     /// invalidate the current service epoch, close MCP-owned shells, and purge
     /// ephemeral session-scoped grants.
     pub fn shutdown(&self) {
+        let _guard = self.lifecycle.lock();
         self.policy.invalidate_service_epoch();
         self.stop_server();
         self.activity.cancel_all(CancelReason::McpDisabled);

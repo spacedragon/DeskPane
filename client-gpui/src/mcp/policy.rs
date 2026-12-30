@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use parking_lot::RwLock;
+use parking_lot::{MappedRwLockWriteGuard, RwLock, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -227,6 +227,7 @@ pub struct McpPolicyState {
 /// Snapshot read by the UI and runtime without holding the policy lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicySnapshot {
+    pub unavailable: Option<PolicyUnavailable>,
     pub persistence_failed: bool,
     pub enabled: bool,
     pub emergency_stopped: bool,
@@ -294,8 +295,22 @@ impl DenialReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyUnavailable {
+    #[error("waiting for another DeskPane instance to release MCP policy")]
+    Waiting,
+    #[error("could not lock or read MCP policy")]
+    Read,
+    #[error("invalid MCP policy file")]
+    Invalid,
+    #[error("MCP has shut down")]
+    Closed,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
+    #[error(transparent)]
+    Unavailable(#[from] PolicyUnavailable),
     #[error("agent_id must be a non-empty identifier")]
     InvalidAgentId,
     #[error("host_id must be non-empty")]
@@ -309,7 +324,7 @@ pub enum PolicyError {
     },
     #[error("unknown agent")]
     UnknownAgent,
-    #[error("I/O error persisting MCP policy: {0}")]
+    #[error("MCP policy I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     Json(#[from] serde_json::Error),
@@ -336,14 +351,40 @@ impl McpPolicyStore {
         &self.file_path
     }
 
-    pub fn load(&self) -> McpPolicyState {
-        match fs::read(&self.file_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => McpPolicyState::default(),
+    // The policy itself is atomically replaced on every save. Keep a stable
+    // sibling inode for the entire ownership interval, including shutdown.
+    fn try_lock(&self) -> std::io::Result<Option<fs::File>> {
+        if let Some(parent) = self.file_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.file_path.with_added_extension("lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
         }
     }
 
-    pub fn save(&self, state: &McpPolicyState) -> std::io::Result<()> {
+    pub fn load(&self) -> Result<McpPolicyState, PolicyError> {
+        match fs::symlink_metadata(&self.file_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(McpPolicyState::default());
+            }
+            Err(err) => return Err(err.into()),
+            Ok(meta) if !meta.is_file() => {
+                return Err(std::io::Error::other("expected a regular MCP policy file").into());
+            }
+            Ok(_) => {}
+        }
+        Ok(serde_json::from_slice(&fs::read(&self.file_path)?)?)
+    }
+
+    fn save(&self, state: &McpPolicyState) -> std::io::Result<()> {
         use std::io::Write;
         let parent = self.file_path.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
@@ -369,10 +410,16 @@ impl McpPolicyStore {
     }
 }
 
+struct LivePolicy {
+    policy: McpPolicyState,
+    // A disk-backed policy becomes writable only after a successful load.
+    ownership: Result<Option<fs::File>, PolicyUnavailable>,
+}
+
 /// Thread-safe policy engine with monotonic revision tracking, permanent
 /// per-grant and per-service-epoch revocation tokens, and instant notifications.
 pub struct McpPolicyEngine {
-    state: RwLock<McpPolicyState>,
+    state: RwLock<LivePolicy>,
     tokens: RwLock<LeaseTokens>,
     store: Option<McpPolicyStore>,
     persistence_failed: AtomicBool,
@@ -447,32 +494,38 @@ impl LeaseTokens {
 
 impl McpPolicyEngine {
     pub fn open(store: McpPolicyStore) -> Self {
-        let state = store.load();
-        // No stored grant may authorize a call before pairing reconciliation.
-        let tokens = LeaseTokens::from_state(&McpPolicyState::default());
+        Self::new(Some(store))
+    }
+
+    pub fn in_memory() -> Self {
+        Self::new(None)
+    }
+
+    fn new(store: Option<McpPolicyStore>) -> Self {
+        let policy = McpPolicyState::default();
+        let tokens = LeaseTokens::from_state(&policy);
         let (revision_tx, _) = watch::channel(1);
+        let ownership = if store.is_some() { Err(PolicyUnavailable::Waiting) } else { Ok(None) };
         Self {
-            state: RwLock::new(state),
+            state: RwLock::new(LivePolicy { policy, ownership }),
             tokens: RwLock::new(tokens),
-            store: Some(store),
+            store,
             persistence_failed: AtomicBool::new(false),
             revision: AtomicU64::new(1),
             revision_tx,
         }
     }
 
-    pub fn in_memory() -> Self {
-        let state = McpPolicyState::default();
-        let tokens = LeaseTokens::from_state(&state);
-        let (revision_tx, _) = watch::channel(1);
-        Self {
-            state: RwLock::new(state),
-            tokens: RwLock::new(tokens),
-            store: None,
-            persistence_failed: AtomicBool::new(false),
-            revision: AtomicU64::new(1),
-            revision_tx,
+    pub(super) fn availability(&self) -> Result<(), PolicyUnavailable> {
+        self.state.read().ownership.as_ref().map(|_| ()).map_err(|e| *e)
+    }
+
+    fn writable(&self) -> Result<MappedRwLockWriteGuard<'_, McpPolicyState>, PolicyError> {
+        let state = self.state.write();
+        if let Err(error) = state.ownership {
+            return Err(error.into());
         }
+        Ok(RwLockWriteGuard::map(state, |state| &mut state.policy))
     }
 
     pub fn revision(&self) -> u64 {
@@ -484,8 +537,10 @@ impl McpPolicyEngine {
     }
 
     pub fn snapshot(&self) -> PolicySnapshot {
-        let guard = self.state.read();
+        let state = self.state.read();
+        let guard = &state.policy;
         PolicySnapshot {
+            unavailable: state.ownership.as_ref().err().copied(),
             persistence_failed: self.persistence_failed.load(Ordering::SeqCst),
             enabled: guard.enabled,
             emergency_stopped: guard.emergency_stopped,
@@ -496,12 +551,12 @@ impl McpPolicyEngine {
     }
 
     pub fn is_enabled(&self) -> bool {
-        let guard = self.state.read();
+        let guard = &self.state.read().policy;
         guard.enabled && !guard.emergency_stopped
     }
 
     pub fn is_emergency_stopped(&self) -> bool {
-        self.state.read().emergency_stopped
+        self.state.read().policy.emergency_stopped
     }
 
     fn save(&self, state: &McpPolicyState) -> Result<(), PolicyError> {
@@ -521,10 +576,27 @@ impl McpPolicyEngine {
     /// running file cannot restore stale permissions after an unsuccessful
     /// revoke, even when the filesystem refuses every subsequent write.
     pub(super) fn reconcile_pairings(&self, bindings: &HashMap<String, [u8; 32]>) {
-        if self.store.is_none() {
+        let Some(store) = &self.store else { return };
+        let mut live = self.state.write();
+        if !matches!(live.ownership, Err(PolicyUnavailable::Waiting)) {
             return;
         }
-        let mut state = self.state.write();
+        let loaded = store.try_lock().map_err(PolicyError::from).and_then(|lock| {
+            lock.map(|file| store.load().map(|policy| (file, policy))).transpose()
+        });
+        let (file, mut state) = match loaded {
+            Ok(None) => return,
+            Ok(Some(loaded)) => loaded,
+            Err(error) => {
+                tracing::error!(%error, "Could not open local MCP policy");
+                live.ownership = Err(match error {
+                    PolicyError::Json(_) => PolicyUnavailable::Invalid,
+                    _ => PolicyUnavailable::Read,
+                });
+                self.bump();
+                return;
+            }
+        };
         let needs_save = state.enabled || !state.grants.is_empty();
         if !state.clean_shutdown {
             state.enabled = false;
@@ -543,33 +615,44 @@ impl McpPolicyEngine {
             state.grants.clear();
         }
         *self.tokens.write() = LeaseTokens::from_state(&state);
+        live.policy = state;
+        live.ownership = Ok(Some(file));
+        self.bump();
     }
 
     pub(super) fn save_shutdown_checkpoint(&self) {
-        let state = self.state.read();
+        let mut live = self.state.write();
+        // Fence late callbacks even if they retain an Arc after shutdown.
+        let ownership = std::mem::replace(&mut live.ownership, Err(PolicyUnavailable::Closed));
+        let Ok(Some(_lock)) = ownership else { return };
+        let state = &mut live.policy;
         if state.enabled
             || !state.grants.is_empty()
             || self.persistence_failed.load(Ordering::SeqCst)
         {
-            let mut checkpoint = state.clone();
-            checkpoint.clean_shutdown = true;
-            let _ = self.save(&checkpoint);
+            state.clean_shutdown = true;
+            let _ = self.save(state);
         }
+        state.enabled = false;
+        self.tokens.write().invalidate_service_epoch();
     }
 
     fn persist_and_bump(&self, guard: &McpPolicyState) -> Result<u64, PolicyError> {
         self.save(guard)?;
+        Ok(self.bump())
+    }
+
+    fn bump(&self) -> u64 {
         let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.revision_tx.send(rev);
-        Ok(rev)
+        self.revision_tx.send_replace(rev);
+        rev
     }
 
     /// Commits a protective in-memory policy restriction (disable, emergency
     /// stop, revocation) and bumps the revision FIRST so runtime enforcement is
     /// immediate even if persisting to disk fails.
     fn bump_then_persist(&self, guard: &McpPolicyState) -> Result<u64, PolicyError> {
-        let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.revision_tx.send(rev);
+        let rev = self.bump();
         self.save(guard)?;
         Ok(rev)
     }
@@ -581,7 +664,7 @@ impl McpPolicyEngine {
     /// reports enabled when activation failed. On disable, the current service
     /// epoch token is permanently invalidated before persisting.
     pub fn set_enabled(&self, enabled: bool) -> Result<u64, PolicyError> {
-        let mut guard = self.state.write();
+        let mut guard = self.writable()?;
         if enabled {
             let prev_enabled = guard.enabled;
             let prev_stopped = guard.emergency_stopped;
@@ -616,7 +699,7 @@ impl McpPolicyEngine {
     /// bumps the revision BEFORE persisting so runtime enforcement is guaranteed
     /// even if disk persistence fails.
     pub fn emergency_stop_all(&self) -> Result<u64, PolicyError> {
-        let mut guard = self.state.write();
+        let mut guard = self.writable()?;
         guard.enabled = false;
         guard.emergency_stopped = true;
         self.tokens.write().invalidate_service_epoch();
@@ -639,7 +722,7 @@ impl McpPolicyEngine {
             label
         };
 
-        let mut guard = self.state.write();
+        let mut guard = self.writable()?;
         if let Some(existing) = guard.agents.iter_mut().find(|a| a.agent_id == agent_id) {
             let prev_label = existing.label.clone();
             let prev_enabled = existing.enabled;
@@ -672,7 +755,7 @@ impl McpPolicyEngine {
 
     /// Immediately disables and removes an agent along with all of its grants.
     pub fn revoke_agent(&self, agent_id: &str) -> Result<bool, PolicyError> {
-        let mut guard = self.state.write();
+        let mut guard = self.writable()?;
         self.tokens.write().revoke_finishing_reads(|g| g.agent_id == agent_id);
         let before_agents = guard.agents.len();
         let before_grants = guard.grants.len();
@@ -701,7 +784,7 @@ impl McpPolicyEngine {
         if !scope.matches_action(action) {
             return Err(PolicyError::InvalidScope { action, scope });
         }
-        let mut guard = self.state.write();
+        let mut guard = self.writable()?;
         if !guard
             .agents
             .iter()
@@ -744,7 +827,7 @@ impl McpPolicyEngine {
 
     /// Revokes one grant by ID.
     pub fn revoke_grant(&self, grant_id: &str) -> Result<Option<AgentGrant>, PolicyError> {
-        let mut guard = self.state.write();
+        let mut guard = self.writable()?;
         let Some(pos) = guard.grants.iter().position(|g| g.grant_id == grant_id) else {
             return Ok(self.tokens.write().revoke_finishing_reads(|g| g.grant_id == grant_id));
         };
@@ -762,7 +845,7 @@ impl McpPolicyEngine {
         action: McpAction,
         scope: &GrantScope,
     ) -> Result<bool, PolicyError> {
-        let mut guard = self.state.write();
+        let mut guard = self.writable()?;
         let finishing = self.tokens.write().revoke_finishing_reads(|g| {
             g.agent_id == agent_id && g.host_id == host_id && g.action == action && &g.scope == scope
         });
@@ -784,7 +867,7 @@ impl McpPolicyEngine {
     /// Revokes all grants targeting a Host (e.g. when the Host is unpaired or
     /// its pairing identity changes).
     pub fn revoke_host(&self, host_id: &str) -> Result<usize, PolicyError> {
-        let mut guard = self.state.write();
+        let mut guard = self.writable()?;
         self.tokens.write().revoke_finishing_reads(|g| g.host_id == host_id);
         let before = guard.grants.len();
         guard.grants.retain(|g| g.host_id != host_id);
@@ -809,7 +892,7 @@ impl McpPolicyEngine {
         session_id: &str,
         natural_exit: bool,
     ) -> Result<usize, PolicyError> {
-        let mut guard = self.state.write();
+        let mut guard = self.writable()?;
         let mut tokens = self.tokens.write();
         let target = |g: &AgentGrant| {
             g.host_id == host_id && g.scope.session_id() == Some(session_id)
@@ -841,7 +924,7 @@ impl McpPolicyEngine {
     /// startup/shutdown so grants tied to sessions from a prior process never
     /// linger after those sessions are gone).
     pub fn purge_ephemeral_session_grants(&self) -> Result<usize, PolicyError> {
-        let mut guard = self.state.write();
+        let mut guard = self.writable()?;
         self.tokens.write().revoke_finishing_reads(|_| true);
         let before = guard.grants.len();
         guard.grants.retain(|g| g.scope.session_id().is_none());
@@ -866,7 +949,7 @@ impl McpPolicyEngine {
         if !scope.matches_action(action) {
             return Err(DenialReason::ScopeMismatch);
         }
-        let guard = self.state.read();
+        let guard = &self.state.read().policy;
         if guard.emergency_stopped {
             return Err(DenialReason::EmergencyStopped);
         }
@@ -921,7 +1004,7 @@ impl McpPolicyEngine {
         if !matches!(action, McpAction::QueryDevices | McpAction::QuerySessions) {
             return Err(DenialReason::ScopeMismatch);
         }
-        let guard = self.state.read();
+        let guard = &self.state.read().policy;
         if guard.emergency_stopped {
             return Err(DenialReason::EmergencyStopped);
         }
@@ -956,7 +1039,7 @@ impl McpPolicyEngine {
     /// `(host_id, session_id)`. Used to stop MCP-owned sessions from resuming
     /// after all grants to them are withdrawn.
     pub fn has_any_session_grant(&self, host_id: &str, session_id: &str) -> bool {
-        let guard = self.state.read();
+        let guard = &self.state.read().policy;
         if !guard.enabled || guard.emergency_stopped {
             return false;
         }

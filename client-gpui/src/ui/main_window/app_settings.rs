@@ -467,7 +467,7 @@ impl MainWindowView {
                 tr::mcp_enable_label(),
                 tr::mcp_enable_hint(),
                 status.policy.enabled && status.local_ipc_supported,
-                !status.local_ipc_supported,
+                !status.local_ipc_supported || status.policy.unavailable.is_some(),
                 cx.listener(|this, on: &bool, _, cx| {
                     let _ = this
                         .controller
@@ -475,6 +475,19 @@ impl MainWindowView {
                 }),
             ))
             .child(status_line)
+            .when_some(status.policy.unavailable, |card, reason| {
+                use crate::mcp::policy::PolicyUnavailable;
+                match reason {
+                    PolicyUnavailable::Waiting => card.child(setting_hint(tr::mcp_policy_waiting())),
+                    PolicyUnavailable::Read => card.child(
+                        setting_hint(tr::mcp_policy_read_failed()).text_color(rgb(tokens::DANGER_FG)),
+                    ),
+                    PolicyUnavailable::Invalid => card.child(
+                        setting_hint(tr::mcp_policy_invalid()).text_color(rgb(tokens::DANGER_FG)),
+                    ),
+                    PolicyUnavailable::Closed => card,
+                }
+            })
             .when(status.policy.persistence_failed, |card| {
                 card.child(setting_hint(tr::mcp_policy_save_failed()).text_color(rgb(tokens::DANGER_FG)))
             })
@@ -500,6 +513,10 @@ impl MainWindowView {
                 card.child(ops)
             })
             .child(setting_hint(tr::mcp_scope_separation_note()));
+
+        if status.policy.unavailable.is_some() {
+            return card;
+        }
 
         // Agent registration section
         let mut agents_box = div()

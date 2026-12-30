@@ -5027,6 +5027,18 @@ message!(mcp_action_failed,
     "Could not update local MCP settings.",
     "未能更新本地 MCP 设置。",
     "無法更新本機 MCP 設定。");
+message!(mcp_policy_waiting,
+    "Waiting for another DeskPane instance to release MCP settings.",
+    "正在等待另一个 DeskPane 实例释放 MCP 设置。",
+    "正在等候另一個 DeskPane 執行個體釋放 MCP 設定。");
+message!(mcp_policy_read_failed,
+    "MCP is off. Could not lock or read mcp_policy.json. Check profile access and restart DeskPane.",
+    "MCP 已关闭。无法锁定或读取 mcp_policy.json。请检查配置目录权限并重启 DeskPane。",
+    "MCP 已關閉。無法鎖定或讀取 mcp_policy.json。請檢查設定目錄權限並重新啟動 DeskPane。");
+message!(mcp_policy_invalid,
+    "MCP is off. Check the format of mcp_policy.json and restart DeskPane. The file was left unchanged.",
+    "MCP 已关闭。请检查 mcp_policy.json 的格式并重启 DeskPane。原文件未改动。",
+    "MCP 已關閉。請檢查 mcp_policy.json 的格式並重新啟動 DeskPane。原始檔案未變更。");
 message!(mcp_policy_save_failed,
     "Could not save MCP permissions. Revoked access remains blocked. Check profile storage before restarting.",
     "无法保存 MCP 权限。已撤销的访问仍被阻止。请在重启前检查配置目录的存储状态。",

@@ -134,10 +134,19 @@ fn isolated_service(
     transport: Option<Arc<dyn HostTransport>>,
     remote_apps: Arc<dyn RemoteAppProvider>,
 ) -> Arc<McpService> {
+    isolated_service_at(dir.path(), store_data, transport, remote_apps)
+}
+
+fn isolated_service_at(
+    dir: &std::path::Path,
+    store_data: &ClientStoreData,
+    transport: Option<Arc<dyn HostTransport>>,
+    remote_apps: Arc<dyn RemoteAppProvider>,
+) -> Arc<McpService> {
     let policy = Arc::new(McpPolicyEngine::open(McpPolicyStore::new(
-        dir.path().join("mcp_policy.json"),
+        dir.join("mcp_policy.json"),
     )));
-    let audit = Arc::new(AuditLogger::open(dir.path().join("mcp_audit.jsonl")));
+    let audit = Arc::new(AuditLogger::open(dir.join("mcp_audit.jsonl")));
     let sessions = Arc::new(SessionRegistry::new(
         store_data.client_id.clone(),
         store_data.client_name.clone(),
@@ -149,7 +158,7 @@ fn isolated_service(
         audit,
         sessions,
         remote_apps,
-        dir.path().join("mcp.sock"),
+        dir.join("mcp.sock"),
     )
 }
 
@@ -4197,6 +4206,142 @@ mod close_confirmation {
             .dispatcher
             .call_tool(Some("test"), "list_devices", json!({}))
             .await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn policy_update_handoff() {
+        use deskpane_gpui::mcp::policy::PolicyUnavailable;
+        use deskpane_gpui::update::install::READY;
+        use std::{fs, process::Command, time::Instant};
+
+        const CHILD: &str = "DESKPANE_TEST_MCP_REPLACEMENT";
+        let store = scripted_store();
+        if let Some(path) = std::env::var_os(CHILD) {
+            let root = std::path::Path::new(&path);
+            let replacement = isolated_service_at(root, &store, None, Arc::new(UnavailableRemoteAppProvider));
+            replacement.retry_policy_handoff();
+            assert_eq!(replacement.policy.snapshot().unavailable, Some(PolicyUnavailable::Waiting));
+            assert!(!replacement.is_listening());
+            assert!(replacement.set_enabled(true).is_err());
+            assert!(replacement.register_agent("early", "Early").is_err());
+            assert!(is_tool_error(&query(&replacement).await));
+            if root.join("rollback").exists() {
+                replacement.shutdown();
+                return;
+            }
+
+            // Model the first frame without invoking update cleanup or launching the app.
+            fs::write(root.join("ready"), b"").unwrap();
+            let start = Instant::now();
+            while replacement.policy.snapshot().unavailable == Some(PolicyUnavailable::Waiting) {
+                assert!(start.elapsed() < READY);
+                sleep(Duration::from_millis(10)).await;
+                replacement.retry_policy_handoff();
+            }
+            assert!(replacement.is_listening());
+            assert!(!is_tool_error(&query(&replacement).await));
+            let live = replacement.policy.snapshot();
+            let persisted = McpPolicyStore::new(root.join("mcp_policy.json")).load().unwrap();
+            assert!(live.enabled && persisted.enabled);
+            assert_eq!(live.grants, persisted.grants);
+            assert_eq!(live.agents, persisted.agents);
+            assert_eq!(live.agents[0].label, "Final");
+            replacement.revoke_grant(&live.grants[0].grant_id).unwrap();
+            replacement.shutdown();
+            return;
+        }
+
+        for rollback in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let owner = restart(&dir, &store);
+            owner.set_enabled(true).unwrap();
+            owner.register_agent("test", "Test").unwrap();
+            owner.grant("test", "host", McpAction::QueryDevices, GrantScope::Host).unwrap();
+            let path = root.join("mcp_policy.json");
+            let before = fs::read(&path).unwrap();
+            if rollback {
+                fs::write(root.join("rollback"), b"").unwrap();
+            }
+            let start = Instant::now();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "close_confirmation::policy_update_handoff"])
+                .env(CHILD, root)
+                .spawn().unwrap();
+            while !root.join("ready").exists() {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(rollback && status.success());
+                    break;
+                }
+                if start.elapsed() >= READY {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("replacement missed the readiness deadline");
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert!(start.elapsed() < READY);
+            assert_eq!(root.join("ready").exists(), !rollback);
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(owner.socket_path().exists());
+            assert!(!is_tool_error(&query(&owner).await));
+            owner.register_agent("test", "Final").unwrap();
+            owner.shutdown();
+            assert!(child.wait().unwrap().success());
+            assert!(owner.set_enabled(true).is_err());
+            owner.shutdown();
+
+            let checkpoint = McpPolicyStore::new(path.clone()).load().unwrap();
+            let next = restart(&dir, &store);
+            let live = next.policy.snapshot();
+            assert!(live.enabled && checkpoint.enabled);
+            assert_eq!(live.agents[0].label, "Final");
+            assert_eq!(live.agents, checkpoint.agents);
+            assert_eq!(live.grants, checkpoint.grants);
+            assert_eq!(live.grants.len(), usize::from(rollback));
+            assert_eq!(is_tool_error(&query(&next).await), !rollback);
+            let running = McpPolicyStore::new(path).load().unwrap();
+            assert_eq!(running.grants, live.grants);
+            assert_eq!(running.enabled, live.enabled);
+            next.shutdown();
+        }
+    }
+
+    #[test]
+    fn policy_load_errors_preserve_original() {
+        use deskpane_gpui::mcp::policy::PolicyUnavailable;
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = scripted_store();
+        let path = dir.path().join("mcp_policy.json");
+        let missing = restart(&dir, &store);
+        assert_eq!(missing.policy.snapshot().unavailable, None);
+        missing.shutdown();
+        assert!(!path.exists());
+
+        for reason in [PolicyUnavailable::Invalid, PolicyUnavailable::Read] {
+            let original = br#"{"enabled":true,"cleanShutdown":true,"grants":["#;
+            let sentinel = if reason == PolicyUnavailable::Read {
+                fs::create_dir(&path).unwrap();
+                path.join("original")
+            } else {
+                path.clone()
+            };
+            fs::write(&sentinel, original).unwrap();
+            let service = restart(&dir, &store);
+            service.retry_policy_handoff();
+            assert_eq!(service.policy.snapshot().unavailable, Some(reason));
+            assert!(!service.policy.is_enabled());
+            assert!(service.set_enabled(true).is_err());
+            assert!(!service.is_listening());
+            assert!(service.register_agent("test", "Test").is_err());
+            assert!(service.policy.emergency_stop_all().is_err());
+            service.shutdown();
+            assert_eq!(fs::read(&sentinel).unwrap(), original);
+            fs::remove_file(sentinel).unwrap();
+        }
     }
 
     #[tokio::test]

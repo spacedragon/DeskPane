@@ -936,6 +936,7 @@ impl AppController {
     }
 
     fn sync_mcp_runtime(&mut self) -> bool {
+        self.mcp.retry_policy_handoff();
         // Only report a desktop session while a desktop session is actually
         // open; standby preview also populates `media_host_id`.
         let desktop = mcp_desktop_session_snapshot(
