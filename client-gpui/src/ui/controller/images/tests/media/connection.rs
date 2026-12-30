@@ -118,17 +118,21 @@ impl Link {
 /// An open session window in control, with a live picture from a capture card
 /// and no connection yet.
 fn offline(run: impl FnOnce(&mut AppController, &mut Cx<AppController>, &Net)) {
+    offline_app(|app, controller, net| controller.update(app, |c, cx| run(c, cx, net)));
+}
+
+fn offline_app(run: impl FnOnce(&mut TestAppContext, &gpui_kit::Entity<AppController>, &Net)) {
     NativeBridge::isolate_test_process();
     assert!(deskpane_iroh::loopback_only() && !NativeBridge::clipboard_supported());
     let _runtime = shared_runtime().enter();
     let mut app = TestAppContext::single();
     app.update(gpui_kit::init);
     let controller = app.new(|cx| AppController::new(None, None, cx));
-    controller.update(&mut app, |c, cx| {
+    let dir = tempfile::tempdir().unwrap();
+    let net = controller.update(&mut app, |c, _| {
         assert!(c.video_devices.is_empty() && c.current_frame.is_none());
         let (tx, peers) = async_channel::unbounded();
         let (client, events) = HostSessionClient::new(Arc::new(Pipe(tx)));
-        let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("pairs")).unwrap();
         let hosts = dir.path().join("pairs").join("hosts");
         std::fs::write(&hosts, serde_json::to_vec(&ClientStoreData {
@@ -152,9 +156,10 @@ fn offline(run: impl FnOnce(&mut AppController, &mut Cx<AppController>, &Net)) {
         c.lifecycle.desired_control_state = Mode::Controlling;
         c.set_session_window_focused(true);
         c.input_controller.set_video_signal_active(true);
-        run(c, cx, &Net { peers, events });
-        c.host_client.disconnect();
+        Net { peers, events }
     });
+    run(&mut app, &controller, &net);
+    controller.update(&mut app, |c, _| c.host_client.disconnect());
 }
 
 fn off() -> MessageBody {
@@ -308,6 +313,127 @@ fn one_display_request(c: &AppController) -> deskpane_protocol::VirtualDisplayRe
     let sent = c.host_client.memory_sent();
     let [MessageBody::VirtualDisplay(req)] = &sent[..] else { panic!("{sent:?}") };
     req.clone()
+}
+
+#[test]
+fn display_edits_long_errors_keep_the_switch_clickable() {
+    use crate::ui::session_window::SessionWindowView;
+    use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext, point, px, size};
+    offline_app(|app, controller, _| {
+        controller.update(app, |c, cx| {
+            let (mut vd, _mock) = display_edit_session(c, cx);
+            let mode = deskpane_protocol::DisplayMode::new(3440, 1440, 100);
+            let failed = vd.request("client", Some(mode), Instant::now());
+            assert_eq!(failed.reason.as_deref(), Some("deskpane:vd_mode_unsupported"));
+            assert!(!failed.modes.is_empty());
+            c.handle_host_event(HostClientEvent::VirtualDisplayStatus(1, failed), cx);
+            c.hud_visible = true;
+        });
+        let (_view, cx) = app.add_window_view(|w, cx| SessionWindowView::new(controller.clone(), w, cx));
+        cx.simulate_resize(size(px(720.), px(480.)));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        draw(cx);
+        let row = cx.debug_bounds("virtual-display-row").unwrap();
+        let position = point(row.left() + px(60.), px(260.));
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-52.))),
+            ..Default::default()
+        });
+        draw(cx);
+        // A long status once pushed the switch past the right edge of the row.
+        let row = cx.debug_bounds("virtual-display-row").unwrap();
+        let at = point(row.right() - px(18.), row.center().y);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.simulate_click(at, Modifiers::none());
+        draw(cx);
+        controller.read_with(cx, |c, _| {
+            assert!(!c.virtual_display_pref("host").enabled);
+            let sent = c.host_client.memory_sent();
+            assert_eq!(sent.iter().filter(|m| matches!(m, MessageBody::VirtualDisplay(r) if r.mode.is_none())).count(), 1);
+        });
+    });
+}
+
+#[test]
+fn display_edits_reopen_after_pending_physical_restoration() {
+    use deskpane_protocol::{DisplayMode, VirtualDisplayLayout::Replace, VirtualDisplayState::*};
+    let starting = |mode: Option<DisplayMode>| serde_json::from_value(serde_json::json!({
+        "state": "starting", "requested": mode
+    })).unwrap();
+    for legacy in [true, false] {
+        offline(|c, cx, _| {
+            let (mut vd, mock) = display_edit_session(c, cx);
+            let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
+            let mut pref = c.virtual_display_pref("host");
+            pref.layout = Replace;
+            pref.mode = DisplayMode::new(2560, 1440, 120);
+            c.save_virtual_display_pref("host", pref);
+            c.request_virtual_display_in(Some(pref.mode), pref.layout);
+            let req = one_display_request(c);
+            let active = vd.request_in("client", 1, req.mode, req.layout, Instant::now());
+            assert_eq!(active.layout, Some(Replace));
+            c.handle_host_event(event(active), cx);
+
+            mock.state().fail_restore = 20;
+            mock.state().fail_database = 10;
+            c.set_virtual_display_enabled("host", false);
+            let remove = one_display_request(c);
+            assert!(remove.mode.is_none());
+            c.handle_host_event(event(starting(remove.mode)), cx);
+            let failed = vd.request_in("client", 1, remove.mode, remove.layout, Instant::now());
+            assert_eq!(failed.reason.as_deref(), Some("deskpane:vd_restore_failed"));
+            assert!(failed.requested.is_none() && failed.display_id.is_some());
+            c.handle_host_event(event(failed), cx);
+            // Apply while the failed removal still leaves the switch visible.
+            c.request_virtual_display_in(Some(pref.mode), pref.layout);
+            let retry = one_display_request(c);
+            assert_eq!(retry, req);
+            c.handle_host_event(event(starting(retry.mode)), cx);
+            let mut refusal = vd.request_in("client", 1, retry.mode, retry.layout, Instant::now());
+            assert_eq!((refusal.state, refusal.reason.as_deref()), (Failed, Some("deskpane:vd_restore_failed")));
+            if legacy {
+                refusal.requested = None;
+            } else {
+                assert_eq!(refusal.requested, retry.mode);
+            }
+            c.handle_host_event(event(refusal.clone()), cx);
+            c.handle_host_event(event(refusal.clone()), cx);
+            mock.state().fail_restore = 0;
+            mock.state().fail_database = 0;
+            let off = vd.tick(Instant::now() + Duration::from_secs(60)).unwrap();
+            assert_eq!(off.state, Off);
+            c.handle_host_event(event(off.clone()), cx);
+            c.handle_host_event(event(off.clone()), cx);
+            assert!(c.host_client.memory_sent().is_empty());
+            assert!(!c.virtual_display_pref("host").enabled && !mock.state().enabled);
+
+            c.set_virtual_display_enabled("host", true);
+            let reopen = one_display_request(c);
+            assert_eq!(reopen, retry);
+            c.handle_host_event(HostClientEvent::VirtualDisplayStatus(2, refusal), cx);
+            c.handle_host_event(event(off), cx);
+            assert!(c.host_client.memory_sent().is_empty());
+            let active = vd.request_in("client", 1, reopen.mode, reopen.layout, Instant::now());
+            assert_eq!(active.state, Active);
+            c.handle_host_event(event(active.clone()), cx);
+            c.handle_host_event(event(active), cx);
+            assert!(c.virtual_display_pref("host").enabled && mock.state().enabled);
+            c.set_virtual_display_enabled("host", false);
+            let remove = one_display_request(c);
+            assert!(remove.mode.is_none());
+            let off = vd.request_in("client", 1, remove.mode, remove.layout, Instant::now());
+            assert_eq!(off.state, Off);
+            c.handle_host_event(event(off), cx);
+            assert!(!mock.state().enabled);
+            assert!(!mock.state().went_dark);
+            assert!(c.host_client.memory_sent().is_empty());
+        });
+    }
 }
 
 #[test]
@@ -510,43 +636,57 @@ fn display_edits_hold_a_close_through_an_idless_failure() {
 #[test]
 fn display_edits_accept_headless_extend_when_a_monitor_returns_during_setup() {
     use deskpane_protocol::VirtualDisplayLayout::{Extend, ReplaceOnly};
-    offline(|c, cx, _| {
-        let (mut vd, mock) = display_edit_session(c, cx);
-        let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
-        let old = vd.current();
-        c.set_virtual_display_layout_for("host", ReplaceOnly);
-        c.set_virtual_display_enabled("host", false);
-        let req = one_display_request(c);
-        c.handle_host_event(event(old.clone()), cx);
-        assert!(c.host_client.memory_sent().is_empty());
-        {
-            let mut state = mock.state();
-            state.monitor_after_mode = state.physical.pop();
-        }
-        let ack = vd.request_in("client", 1, req.mode, req.layout, Instant::now());
-        // The old and new reports have identical modes and final layouts.
-        assert_eq!(ack.requested, old.requested);
-        assert_eq!(ack.layout, Some(Extend));
-        assert_eq!(old.requested_layout, Some(Extend));
-        assert_eq!(ack.requested_layout, Some(ReplaceOnly));
-        assert!(!ack.alone);
-        c.handle_host_event(event(ack.clone()), cx);
-        c.handle_host_event(event(ack), cx);
-        let remove = one_display_request(c);
-        assert!(remove.mode.is_none());
-        vd.request_in("client", 1, remove.mode, remove.layout, Instant::now());
-        assert!(!mock.state().enabled);
-    });
+    for legacy in [false, true] {
+        offline(|c, cx, _| {
+            let (mut vd, mock) = display_edit_session(c, cx);
+            let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
+            let mut old = vd.current();
+            if legacy { old.requested_layout = None; }
+            c.set_virtual_display_layout_for("host", ReplaceOnly);
+            c.set_virtual_display_enabled("host", false);
+            let req = one_display_request(c);
+            c.handle_host_event(event(old.clone()), cx);
+            assert!(c.host_client.memory_sent().is_empty());
+            {
+                let mut state = mock.state();
+                state.monitor_after_mode = state.physical.pop();
+            }
+            let mut ack = vd.request_in("client", 1, req.mode, req.layout, Instant::now());
+            // The old and new reports have identical modes and final layouts.
+            assert_eq!(ack.requested, old.requested);
+            assert_eq!(ack.layout, Some(Extend));
+            assert_eq!(old.requested_layout, (!legacy).then_some(Extend));
+            assert_eq!(ack.requested_layout, Some(ReplaceOnly));
+            assert!(!ack.alone);
+            if legacy { ack.requested_layout = None; }
+            c.handle_host_event(event(ack.clone()), cx);
+            c.handle_host_event(event(ack.clone()), cx);
+            if legacy {
+                // Repeated indistinguishable Active reports cannot advance
+                // the queue. An explicit second close can still supersede it.
+                assert!(c.host_client.memory_sent().is_empty());
+                c.set_virtual_display_enabled("host", false);
+            }
+            c.handle_host_event(event(ack), cx);
+            let remove = one_display_request(c);
+            assert!(remove.mode.is_none());
+            let off = vd.request_in("client", 1, remove.mode, remove.layout, Instant::now());
+            c.handle_host_event(event(off), cx);
+            assert!(c.host_client.memory_sent().is_empty());
+            assert!(!mock.state().enabled);
+        });
+    }
 }
 
 #[test]
 fn display_edits_wait_for_the_requested_layout_or_a_real_fallback() {
     use deskpane_protocol::{DisplayMode, VirtualDisplayLayout::{Extend, Mirror, ReplaceOnly}};
-    for layout in [ReplaceOnly, Mirror] {
+    for (layout, legacy) in [(ReplaceOnly, false), (Mirror, false), (Mirror, true)] {
         offline(|c, cx, _| {
             let (mut vd, mock) = display_edit_session(c, cx);
             let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
-            let old = vd.current();
+            let mut old = vd.current();
+            if legacy { old.requested_layout = None; }
             c.set_virtual_display_layout_for("host", layout);
             let latest = DisplayMode::new(2560, 1440, 120);
             if layout == Mirror {
@@ -559,7 +699,8 @@ fn display_edits_wait_for_the_requested_layout_or_a_real_fallback() {
             c.handle_host_event(event(old), cx);
             assert!(c.host_client.memory_sent().is_empty());
             mock.state().refuses_mirror = true;
-            let ack = vd.request_in("client", 1, req.mode, req.layout, Instant::now());
+            let mut ack = vd.request_in("client", 1, req.mode, req.layout, Instant::now());
+            if legacy { ack.requested_layout = None; }
             if layout == Mirror {
                 assert_eq!(ack.layout, Some(Extend));
                 assert_eq!(ack.reason.as_deref(), Some("deskpane:vd_mirror_unavailable"));

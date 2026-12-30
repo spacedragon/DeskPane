@@ -671,7 +671,13 @@ impl Manager {
                         s
                     }
                     // Removing the display failed too: it can be removed again.
-                    None if self.cleanup_retry.is_some() => return self.pending(),
+                    None if self.cleanup_retry.is_some() => {
+                        // Keep the cleanup reason and visible display, but
+                        // identify the start that failed, unlike a tick.
+                        let mut pending = self.pending();
+                        pending.requested = Some(mode);
+                        return pending;
+                    }
                     None => status(VirtualDisplayState::Failed, None),
                 };
                 s.reason = Some(f.reason.to_owned());

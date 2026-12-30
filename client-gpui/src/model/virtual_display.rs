@@ -53,6 +53,7 @@ impl Choice {
     }
 }
 
+const RESTORE_FAILED: &str = "deskpane:vd_restore_failed";
 const CLEANUP_PENDING: &str = "deskpane:vd_cleanup_pending";
 
 /// Whether the panel offers Remove: while the display is being added or is
@@ -138,6 +139,10 @@ pub struct AutoApply {
     leased: bool,
     // One outstanding operation and the latest explicit intent behind it.
     pending: Option<VirtualDisplayRequest>,
+    // Older Hosts may omit the requested mode during cleanup, or the
+    // requested layout when a monitor comes back during a start.
+    retrying_restore: bool,
+    ambiguous_layout: bool,
     queued: Option<VirtualDisplayRequest>,
 }
 
@@ -149,6 +154,12 @@ impl AutoApply {
     pub fn manual_request(&mut self, mode: Option<DisplayMode>, layout: VirtualDisplayLayout) {
         self.connect_done = true;
         self.manual_closed = mode.is_none();
+        // On an older Host the same Active can mean a late report or a
+        // completed fallback. Only a fresh user action may supersede it.
+        if self.ambiguous_layout {
+            self.pending = None;
+            self.ambiguous_layout = false;
+        }
         let request = VirtualDisplayRequest { mode, layout, exit: false };
         // An explicit reopen can withdraw a queued close. Reverting to
         // the request already in flight needs no second round trip.
@@ -203,6 +214,7 @@ impl AutoApply {
     /// renewed control. An unsuccessful first start leaves no lease.
     pub fn observe_status(&mut self, status: &VirtualDisplayStatus) -> bool {
         use VirtualDisplayState::{Active, Failed, Off, Starting, Unavailable};
+        self.ambiguous_layout = false;
         if status.state == Unavailable {
             self.pending = None;
             self.queued = None;
@@ -212,10 +224,19 @@ impl AutoApply {
         }
         if let Some(request) = &self.pending {
             let complete = match status.state {
-                Active => Self::matches_active(request, status),
-                Failed => request.mode == status.requested
-                    || status.reason.as_deref() == Some(CLEANUP_PENDING)
-                    || (request.mode.is_none() && status.reason.as_deref() == Some("deskpane:vd_only_display")),
+                Active => {
+                    let matched = Self::matches_active(request, status);
+                    self.ambiguous_layout = !matched && status.requested_layout.is_none()
+                        && request.mode.is_some() && request.mode == status.requested;
+                    matched
+                }
+                Failed => {
+                    let reason = status.reason.as_deref();
+                    let legacy_cleanup = status.requested.is_none()
+                        && (reason == Some(CLEANUP_PENDING) || (self.retrying_restore && reason == Some(RESTORE_FAILED)));
+                    request.mode == status.requested || legacy_cleanup
+                        || (request.mode.is_none() && reason == Some("deskpane:vd_only_display"))
+                }
                 Off => request.mode.is_none(),
                 Starting | Unavailable => false,
             };
@@ -267,6 +288,10 @@ impl AutoApply {
         {
             return None;
         }
+        // A mode-less restoration failure can also be an unsolicited
+        // cleanup tick. Only accept it for a retry made during restoration.
+        self.retrying_restore = status.is_some_and(|s| s.state == VirtualDisplayState::Failed
+            && s.reason.as_deref() == Some(RESTORE_FAILED));
         if let Some(request) = self.queued.take() {
             if request.mode.is_none() && !self.leased && !removable(status) {
                 return None;
@@ -736,6 +761,50 @@ mod tests {
         active.alone = false;
         active.layout = Some(Mirror);
         assert!(AutoApply::matches_active(&request(Replace), &active));
+    }
+
+    #[test]
+    fn only_a_fresh_manual_action_can_supersede_an_ambiguous_legacy_layout() {
+        use VirtualDisplayLayout::{Extend, ReplaceOnly};
+        let pref = VirtualDisplayPreference::default();
+        let legacy = VirtualDisplayStatus {
+            requested: Some(pref.mode), layout: Some(Extend), ..status(VirtualDisplayState::Active)
+        };
+        let mut auto = AutoApply::default();
+        auto.observe_status(&legacy);
+        auto.manual_request(Some(pref.mode), ReplaceOnly);
+        assert_eq!(auto.next_request(Some(&legacy), pref, true).unwrap().layout, ReplaceOnly);
+        auto.manual_request(Some(DisplayMode::new(2560, 1440, 120)), ReplaceOnly);
+        for _ in 0..2 {
+            assert!(!auto.observe_status(&legacy));
+            assert!(auto.next_request(Some(&legacy), pref, true).is_none());
+        }
+        auto.manual_request(None, Extend);
+        assert!(auto.next_request(Some(&legacy), pref, true).unwrap().mode.is_none());
+        assert!(!auto.observe_status(&legacy));
+        assert!(auto.next_request(Some(&legacy), pref, true).is_none());
+    }
+
+    #[test]
+    fn a_late_cleanup_failure_does_not_complete_an_unrelated_start() {
+        use VirtualDisplayLayout::Extend;
+        use VirtualDisplayState::{Active, Failed, Off};
+        let pref = VirtualDisplayPreference::default();
+        let mut auto = AutoApply::default();
+        auto.manual_request(Some(pref.mode), Extend);
+        assert!(auto.next_request(Some(&status(Off)), pref, true).is_some());
+        auto.manual_request(None, Extend);
+        for mode in [None, Some(DisplayMode::new(2560, 1440, 120))] {
+            let failed = VirtualDisplayStatus {
+                requested: mode, reason: Some(RESTORE_FAILED.into()), ..status(Failed)
+            };
+            assert!(!auto.observe_status(&failed));
+            assert!(!auto.observe_status(&status(Off)));
+            assert!(auto.next_request(Some(&status(Off)), pref, true).is_none());
+        }
+        let active = VirtualDisplayStatus { requested: Some(pref.mode), ..status(Active) };
+        assert!(auto.observe_status(&active));
+        assert!(auto.next_request(Some(&active), pref, true).unwrap().mode.is_none());
     }
 
     #[test]

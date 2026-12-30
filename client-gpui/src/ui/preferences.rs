@@ -439,6 +439,7 @@ pub fn virtual_display_panel(
         .gap(px(8.))
         .child(
             div()
+                .debug_selector(|| "virtual-display-row".into())
                 .flex()
                 .items_center()
                 .justify_between()
