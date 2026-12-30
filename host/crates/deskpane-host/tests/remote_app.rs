@@ -2228,6 +2228,39 @@ async fn key_barrier(stream: &mut DuplexStream) {
 }
 
 #[tokio::test]
+async fn stale_fragmented_quit_does_not_revoke_the_current_grant() {
+    let (rt, apps, desktop) = make_runtime();
+    let (mut app, _) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
+    let (_other, _, _) = rt.remote_apps.register_app(
+        "other".into(), "mac-b".into(), "b".into(), None,
+    ).unwrap();
+    let quit = deskpane_protocol::encode_frame(&WireMessage::v1(MessageBody::RemoteAppQuit(
+        RemoteAppQuit { stream_id: 31, confirm: true },
+    ))).unwrap();
+    // One byte of capacity proves the frame began under the original grant.
+    app.write_all(&quit[..6]).await.unwrap();
+    for (holder, expected) in [("mac-b", true), ("mac-a", false)] {
+        rt.remote_apps.takeover(holder).unwrap();
+        let MessageBody::RemoteAppState(state) = recv(&mut app).await else {
+            panic!("expected ownership notification");
+        };
+        assert_eq!(state.read_only, expected);
+    }
+    app.write_all(&quit[6..]).await.unwrap();
+    assert!(matches!(recv(&mut app).await, MessageBody::RemoteAppQuitResult(r) if !r.accepted));
+    assert!(apps.state.lock().unwrap().quit_requests.is_empty());
+    write_message(&mut app, &WireMessage::v1(MessageBody::RemoteAppMove(
+        RemoteAppMove { stream_id: 31, x: 200, y: 300 },
+    ))).await.unwrap();
+    assert!(matches!(recv(&mut app).await, MessageBody::RemoteAppState(s) if !s.read_only));
+    press_key(&mut app, 31, 1, KeyCode::KeyC).await;
+    key_barrier(&mut app).await;
+    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key {
+        key: KeyCode::KeyC, pressed: true, ..
+    })));
+}
+
+#[tokio::test]
 async fn shell_shortcuts_cannot_switch_or_close_the_bound_window() {
     let (rt, _, desktop) = make_runtime();
     let (mut stream, _) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
@@ -4378,6 +4411,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         panic!("expected initial Running status");
     };
     assert_eq!(vs1.state, VideoStreamState::Running);
+    assert_eq!(vs1.window_epoch, hdr1.video_epoch());
 
     let old_run = sink.window_capture_generation().unwrap();
     // Part A (reveal_before_idr): Hide window node via poll_tick ONLY (no explicit WindowUnavailable),
@@ -4508,6 +4542,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     for _ in 0..4 {
         if let MessageBody::VideoStreamStatus(vs) = recv(&mut client_stream).await {
             if vs.state == VideoStreamState::Running {
+                assert_eq!(vs.window_epoch, hdr2.video_epoch());
                 saw_running2 = true;
                 break;
             }
