@@ -2422,7 +2422,7 @@ impl AppController {
                 if !self.host_client.is_current_session(session) {
                     return;
                 }
-                self.vd_auto_apply.observe_status(&status);
+                let advance = self.vd_auto_apply.observe_status(&status);
                 let follow = (status.state == State::Active && !self.vd_auto_apply.manually_closed())
                     .then(|| status.display_id.clone()).flatten();
                 if let Some(id) = follow.filter(|id| self.followed_virtual_id.as_ref() != Some(id)) {
@@ -2449,7 +2449,9 @@ impl AppController {
                     self.push_session_toast(NoticeLevel::Warning, warning);
                 }
                 self.virtual_display = Some(status);
-                self.maybe_auto_apply_virtual_display();
+                if advance {
+                    self.maybe_auto_apply_virtual_display();
+                }
             }
             event @ (HostClientEvent::ControlStateChanged(..)
                 | HostClientEvent::ClipboardUpdate(..) | HostClientEvent::ClipboardAck(..)) => {

@@ -134,6 +134,8 @@ pub struct AutoApply {
     alone_done: bool,
     manual_closed: bool,
     blocked: bool,
+    // Starting and Failed may both omit the ID of an existing lease.
+    leased: bool,
     // One outstanding operation and the latest explicit intent behind it.
     pending: Option<VirtualDisplayRequest>,
     queued: Option<VirtualDisplayRequest>,
@@ -174,38 +176,73 @@ impl AutoApply {
             .map(|_| layout_for_mode(status, pref))
     }
 
-    pub fn observe_status(&mut self, status: &VirtualDisplayStatus) {
+    /// An Active report describes the resulting layout, which is not
+    /// necessarily the one requested. Mirror may explicitly fall back to
+    /// Extend, Replace can mirror, and a headless Host can only extend.
+    fn matches_active(request: &VirtualDisplayRequest, status: &VirtualDisplayStatus) -> bool {
+        use VirtualDisplayLayout::{Extend, Mirror, Replace};
+        if request.mode.is_none() || request.mode != status.requested {
+            return false;
+        }
+        match status.layout {
+            None => true, // Detached or legacy display with no layout.
+            Some(layout) if request.layout == layout => true,
+            Some(Mirror) => request.layout == Replace,
+            Some(Extend) => status.alone || (request.layout == Mirror
+                && matches!(status.reason.as_deref(), Some("deskpane:vd_mirror_unavailable" | "deskpane:vd_restore_failed"))),
+            _ => false,
+        }
+    }
+
+    /// Whether this status can advance the queue. An ID-less failure
+    /// after a mode change leaves us waiting for a visible display or
+    /// renewed control. An unsuccessful first start leaves no lease.
+    pub fn observe_status(&mut self, status: &VirtualDisplayStatus) -> bool {
         use VirtualDisplayState::{Active, Failed, Off, Starting, Unavailable};
         if status.state == Unavailable {
             self.pending = None;
             self.queued = None;
+            self.leased = false;
             self.blocked = true;
-            return;
+            return false;
         }
         if let Some(request) = &self.pending {
-            // Off can race a start. Active for the previous mode can
-            // arrive after an edit. The Host echoes the requested mode
-            // even on a failed change that leaves the old display up.
             let complete = match status.state {
-                Active => request.mode.is_some() && request.mode == status.requested,
-                Failed => request.mode.is_none() || request.mode == status.requested
-                    || status.reason.as_deref() == Some(CLEANUP_PENDING),
+                Active => Self::matches_active(request, status),
+                Failed => request.mode == status.requested
+                    || status.reason.as_deref() == Some(CLEANUP_PENDING)
+                    || (request.mode.is_none() && status.reason.as_deref() == Some("deskpane:vd_only_display")),
                 Off => request.mode.is_none(),
                 Starting | Unavailable => false,
             };
             if !complete {
-                return;
+                return false;
             }
             self.pending = None;
         }
         match status.state {
-            Failed => self.blocked = true,
-            Active | Off if !status.alone => self.alone_done = false,
+            Failed => {
+                self.blocked = true;
+                self.leased |= removable(Some(status));
+                if self.manual_closed && !removable(Some(status)) {
+                    if !self.leased {
+                        self.queued = None;
+                    }
+                    return false;
+                }
+            }
+            Active | Off => {
+                self.leased = status.state == Active;
+                if !self.leased && self.manual_closed {
+                    self.queued = None;
+                }
+                if !status.alone {
+                    self.alone_done = false;
+                }
+            }
             _ => {}
         }
-        if self.manual_closed && !removable(Some(status)) {
-            self.queued = None;
-        }
+        true
     }
 
     /// Hold the next change until the current operation finishes and
@@ -222,7 +259,7 @@ impl AutoApply {
             return None;
         }
         if let Some(request) = self.queued.take() {
-            if request.mode.is_none() && !removable(status) {
+            if request.mode.is_none() && !self.leased && !removable(status) {
                 return None;
             }
             self.pending = Some(request);
@@ -669,6 +706,38 @@ mod tests {
         let mut pending = status(VirtualDisplayState::Failed);
         pending.reason = Some(CLEANUP_PENDING.into());
         assert!(removable(Some(&pending)));
+    }
+
+    #[test]
+    fn an_idless_failure_cannot_transfer_a_close_to_another_display() {
+        use VirtualDisplayLayout::Extend;
+        use VirtualDisplayState::{Active, Failed, Off};
+        let pref = VirtualDisplayPreference::default();
+        let old = VirtualDisplayStatus {
+            requested: Some(pref.mode), layout: Some(Extend), display_id: Some("first".into()), ..status(Active)
+        };
+        let new_mode = DisplayMode::new(2560, 1440, 120);
+        let failed = VirtualDisplayStatus { requested: Some(new_mode), ..status(Failed) };
+        for boundary in ["first start", "off", "disconnect", "reopen"] {
+            let mut auto = AutoApply::default();
+            let initial = if boundary == "first start" { status(Off) } else { old.clone() };
+            auto.observe_status(&initial);
+            auto.manual_request(Some(new_mode), Extend);
+            assert_eq!(auto.next_request(Some(&initial), pref, true).unwrap().mode, Some(new_mode));
+            auto.manual_request(None, Extend);
+            assert!(!auto.observe_status(&failed));
+            match boundary {
+                "off" => { auto.observe_status(&status(Off)); }
+                "disconnect" => auto.reset(),
+                "reopen" => {
+                    auto.manual_request(Some(pref.mode), Extend);
+                    assert_eq!(auto.next_request(Some(&failed), pref, true).unwrap().mode, Some(pref.mode));
+                }
+                _ => {}
+            }
+            auto.observe_status(&old);
+            assert!(auto.next_request(Some(&old), pref, true).is_none(), "{boundary}");
+        }
     }
 
     #[test]

@@ -271,25 +271,35 @@ fn decoder_pressure_across_same_stream_repairs_changes_the_wire_policy() {
     }
 }
 
-fn display_edit_session(c: &mut AppController) -> (
-    deskpane_host::virtual_display::Manager,
-    deskpane_host::virtual_display::mock::MockBackend,
+fn display_client(c: &mut AppController) -> (
+    crate::model::store::VirtualDisplayPreference,
+    async_channel::Receiver<HostClientEvent>,
 ) {
-    use deskpane_host::virtual_display::{Manager, MemoryLedger, mock::MockBackend};
-    let (client, _events) = HostSessionClient::memory_text_session(None);
+    let (client, events) = HostSessionClient::memory_text_session(None);
     c.host_client = Arc::new(client);
     c.lifecycle.active_host_id = Some("host".into());
     c.lifecycle.host_link = HostLink::Connected { quality: Default::default(), transport: TransportKind::Iroh };
+    c.desktop_access.input = true;
     c.host_control_enabled = true;
     c.host_virtual_display = true;
     let mut pref = c.virtual_display_pref("host");
     pref.enabled = true;
     pref.layout = deskpane_protocol::VirtualDisplayLayout::Extend;
     c.save_virtual_display_pref("host", pref);
+    (pref, events)
+}
+
+fn display_edit_session(c: &mut AppController, cx: &mut Cx<AppController>) -> (
+    deskpane_host::virtual_display::Manager,
+    deskpane_host::virtual_display::mock::MockBackend,
+) {
+    use deskpane_host::virtual_display::{Manager, MemoryLedger, mock::MockBackend};
+    let (pref, _events) = display_client(c);
     let mock = MockBackend::default();
     let mut vd = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
     vd.appear_timeout = Duration::ZERO;
-    c.virtual_display = Some(vd.request_in("client", 1, Some(pref.mode), pref.layout, Instant::now()));
+    let active = vd.request_in("client", 1, Some(pref.mode), pref.layout, Instant::now());
+    c.handle_host_event(HostClientEvent::VirtualDisplayStatus(1, active), cx);
     assert!(c.virtual_display.as_ref().unwrap().display_id.is_some());
     (vd, mock)
 }
@@ -305,7 +315,7 @@ fn display_edits_keep_only_the_latest_mode_and_layout() {
     use deskpane_protocol::{DisplayMode, VirtualDisplayLayout::{Extend, ReplaceOnly}};
     for layout in [Extend, ReplaceOnly] {
         offline(|c, cx, _| {
-            let (mut vd, mock) = display_edit_session(c);
+            let (mut vd, mock) = display_edit_session(c, cx);
             let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
             let first = DisplayMode::new(2560, 1440, 60);
             let latest = DisplayMode::new(2560, 1440, 120);
@@ -347,7 +357,7 @@ fn display_edits_cannot_swallow_a_close_even_when_a_change_fails() {
         (unsupported, false, false), (unsupported, true, true),
     ] {
         offline(|c, cx, _| {
-            let (mut vd, mock) = display_edit_session(c);
+            let (mut vd, mock) = display_edit_session(c, cx);
             let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
             let old = c.virtual_display.clone().unwrap();
             c.set_virtual_display_mode("host", mode);
@@ -384,21 +394,151 @@ fn display_edits_cannot_swallow_a_close_even_when_a_change_fails() {
 }
 
 #[test]
+fn display_edits_hold_a_close_through_an_idless_failure() {
+    use deskpane_host::virtual_display::{Manager, MemoryLedger, SessionRequests, VirtualDisplays, mock::MockBackend};
+    use deskpane_protocol::{DisplayMode, VirtualDisplayState as State};
+    for (existing, refused) in [(false, false), (true, false), (true, true)] {
+        offline(|c, cx, _| {
+            let (pref, events) = display_client(c);
+            let control = |c: &mut AppController, cx: &mut Cx<AppController>, active| {
+                c.host_client.memory_receive(MessageBody::ControlState(deskpane_protocol::ControlState {
+                    active, text_control_epoch: None, reason: if active { "ready" } else { "host_paused" }.into(),
+                }));
+                c.handle_host_event(events.try_recv().unwrap(), cx);
+                assert_eq!(c.host_control_enabled, active);
+            };
+            let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
+            let mock = MockBackend::default();
+            let vd = VirtualDisplays::new(Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default())));
+            // Submit and revoke on one thread before the worker can run.
+            let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            rt.block_on(async {
+                let session = SessionRequests::new(vd.clone(), "client".into());
+                session.control(true);
+                if existing {
+                    let active = vd.request("client".into(), Some(pref.mode)).await;
+                    c.handle_host_event(event(active), cx);
+                    assert!(session.resume().await.is_some());
+                }
+                c.set_virtual_display_mode("host", DisplayMode::new(2560, 1440, 120));
+                if !existing {
+                    c.handle_host_event(event(vd.current().await), cx);
+                }
+                let req = one_display_request(c);
+                c.set_virtual_display_enabled("host", false);
+                mock.state().vanishes_after_mode = !refused;
+                let mut updates = vd.subscribe();
+                assert!(session.submit(req.mode, req.layout));
+                let starting = updates.borrow_and_update().status.clone();
+                assert_eq!(starting.state, State::Starting);
+                if refused {
+                    session.control(false);
+                    control(c, cx, false);
+                    assert!(c.host_client.memory_sent().iter().all(|m| matches!(m, MessageBody::ReleaseAllInput(_))));
+                }
+                c.handle_host_event(event(starting), cx);
+                tokio::time::timeout(Duration::from_secs(5), updates.changed()).await.unwrap().unwrap();
+                let failed = updates.borrow_and_update().status.clone();
+                assert_eq!(failed.state, State::Failed);
+                assert_eq!(failed.display_id, None);
+                assert_eq!(failed.reason.as_deref(), Some(if refused {
+                    "deskpane:vd_controller_only"
+                } else {
+                    "deskpane:vd_mode_failed"
+                }));
+                c.handle_host_event(event(failed.clone()), cx);
+                c.handle_host_event(event(failed), cx);
+                assert!(c.host_client.memory_sent().is_empty());
+                assert_eq!(mock.state().enabled, existing);
+                assert!(!c.virtual_display_pref("host").enabled);
+                if !existing {
+                    return;
+                }
+                if refused {
+                    // Resuming control may not announce the display again.
+                    session.control(true);
+                    control(c, cx, true);
+                    assert!(!updates.has_changed().unwrap());
+                } else {
+                    mock.state().vanishes_after_mode = false;
+                    mock.state().appear();
+                    vd.tick().await;
+                    let back = updates.borrow_and_update().status.clone();
+                    c.handle_host_event(HostClientEvent::VirtualDisplayStatus(2, back.clone()), cx);
+                    assert!(c.host_client.memory_sent().is_empty());
+                    assert_eq!(back.state, State::Active);
+                    assert!(back.display_id.is_some());
+                    c.handle_host_event(event(back.clone()), cx);
+                    c.handle_host_event(event(back), cx);
+                }
+                let sent = c.host_client.memory_sent();
+                let mut requests = sent.iter().filter_map(|m| match m {
+                    MessageBody::VirtualDisplay(req) => Some(req),
+                    _ => None,
+                });
+                let remove = requests.next().unwrap_or_else(|| panic!("{sent:?}"));
+                assert!(requests.next().is_none() && remove.mode.is_none() && !remove.exit);
+                c.handle_host_event(event(vd.current().await), cx);
+                assert!(c.host_client.memory_sent().is_empty());
+                let off = vd.request("client".into(), remove.mode).await;
+                assert_eq!(off.state, State::Off);
+                c.handle_host_event(event(off), cx);
+                assert!(!mock.state().enabled && !c.virtual_display_pref("host").enabled);
+                assert!(c.host_client.memory_sent().is_empty());
+            });
+        });
+    }
+}
+
+#[test]
+fn display_edits_wait_for_the_requested_layout_or_a_real_fallback() {
+    use deskpane_protocol::{DisplayMode, VirtualDisplayLayout::{Extend, Mirror, ReplaceOnly}};
+    for layout in [ReplaceOnly, Mirror] {
+        offline(|c, cx, _| {
+            let (mut vd, mock) = display_edit_session(c, cx);
+            let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
+            let old = vd.current();
+            c.set_virtual_display_layout_for("host", layout);
+            let latest = DisplayMode::new(2560, 1440, 120);
+            if layout == Mirror {
+                c.set_virtual_display_enabled("host", false);
+            } else {
+                c.set_virtual_display_mode("host", latest);
+            }
+            let req = one_display_request(c);
+            assert_eq!(req.mode, old.requested);
+            c.handle_host_event(event(old), cx);
+            assert!(c.host_client.memory_sent().is_empty());
+            mock.state().refuses_mirror = true;
+            let ack = vd.request_in("client", 1, req.mode, req.layout, Instant::now());
+            if layout == Mirror {
+                assert_eq!(ack.layout, Some(Extend));
+                assert_eq!(ack.reason.as_deref(), Some("deskpane:vd_mirror_unavailable"));
+            } else {
+                assert_eq!(ack.layout, Some(layout));
+            }
+            c.handle_host_event(event(ack.clone()), cx);
+            c.handle_host_event(event(ack), cx);
+            let change = one_display_request(c);
+            if layout == Mirror {
+                assert_eq!(c.virtual_display_pref("host").layout, Mirror);
+                assert!(change.mode.is_none());
+                let off = vd.request_in("client", 1, change.mode, change.layout, Instant::now());
+                c.handle_host_event(event(off), cx);
+                assert!(!mock.state().enabled && c.host_client.memory_sent().is_empty());
+            } else {
+                assert_eq!((change.mode, change.layout), (Some(latest), layout));
+            }
+        });
+    }
+}
+
+#[test]
 fn closing_an_unconfirmed_virtual_display_removes_only_that_request() {
     use deskpane_host::virtual_display::{Manager, MemoryLedger, VirtualDisplays, mock::MockBackend};
-    use deskpane_protocol::{VirtualDisplayLayout, VirtualDisplayState as State};
+    use deskpane_protocol::VirtualDisplayState as State;
     offline(|c, cx, _| {
-        let (client, _events) = HostSessionClient::memory_text_session(None);
-        c.host_client = Arc::new(client);
-        c.lifecycle.active_host_id = Some("host".into());
-        c.lifecycle.host_link = HostLink::Connected { quality: Default::default(), transport: TransportKind::Iroh };
-        c.host_control_enabled = true;
-        c.host_virtual_display = true;
-        let mut pref = c.virtual_display_pref("host");
-        pref.enabled = true;
-        pref.layout = VirtualDisplayLayout::Extend;
-        c.save_virtual_display_pref("host", pref);
-
+        let (pref, _events) = display_client(c);
         let mock = MockBackend::with(|s| s.owned_config = true);
         let vd = VirtualDisplays::new(Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default())));
         let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
