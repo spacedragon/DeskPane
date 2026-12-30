@@ -230,6 +230,7 @@ impl Language {
             "deskpane:app_unsupported_host" => self.app_unsupported_host(),
             "deskpane:app_disabled_clipboard" => self.app_disabled_clipboard(),
             "deskpane:app_disabled_gamepad" => self.app_disabled_gamepad(),
+            "deskpane:app_disabled_shortcuts" => self.app_disabled_shortcuts(),
             "deskpane:app_disabled_virtual_display" => self.app_disabled_virtual_display(),
             "deskpane:app_disabled_file_clipboard" => self.app_disabled_file_clipboard(),
             "deskpane:revoked" => self.revoked(),
@@ -465,6 +466,7 @@ mod tests {
             "deskpane:app_unsupported_host",
             "deskpane:app_disabled_clipboard",
             "deskpane:app_disabled_gamepad",
+            "deskpane:app_disabled_shortcuts",
             "deskpane:app_disabled_virtual_display",
             "deskpane:app_disabled_file_clipboard",
         ] {
