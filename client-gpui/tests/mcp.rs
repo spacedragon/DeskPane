@@ -3180,7 +3180,278 @@ async fn ipc_completed_write_delivers_queued_input_while_revoke_still_blocks() {
         "explicit grant revocation must still discard queued frames"
     );
 
+    // 3. Real loopback PTY over the real Unix socket: 8 consecutive IPC writes
+    //    plus a direct-call control on the same PTY must all produce both
+    //    terminal output AND marker lines in an isolated temp file.
+    if !host_running_elevated_windows() {
+        let host = HostFixture::new();
+        let server = host.listen().await;
+        let pty_dir = tempfile::tempdir().unwrap();
+        let marker_file = pty_dir.path().join("markers.txt");
+        let pty_store = ClientStoreData {
+            client_id: "mac".into(),
+            client_name: "Mac".into(),
+            hosts: vec![host.record("host-pty-ipc", server.local_addr.port(), "mac")],
+        };
+        let pty_mcp = isolated_service(
+            &pty_dir,
+            &pty_store,
+            Some(host.transport()),
+            Arc::new(UnavailableRemoteAppProvider),
+        );
+        pty_mcp.set_enabled(true).unwrap();
+        pty_mcp.register_agent("pty-ipc-agent", "PTY IPC Agent").unwrap();
+        pty_mcp
+            .grant(
+                "pty-ipc-agent",
+                "host-pty-ipc",
+                McpAction::TerminalOpen,
+                GrantScope::Host,
+            )
+            .unwrap();
+
+        let pty_stream = UnixStream::connect(pty_mcp.socket_path()).await.unwrap();
+        let (p_read, mut p_write) = pty_stream.into_split();
+        let mut p_reader = BufReader::new(p_read);
+        p_write
+            .write_all(b"{\"deskpaneMcpAgent\":\"pty-ipc-agent\"}\n")
+            .await
+            .unwrap();
+
+        // Open real PTY via IPC
+        let open_req = json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": { "name": "terminal_open", "arguments": { "host_id": "host-pty-ipc" } }
+        });
+        p_write
+            .write_all(format!("{open_req}\n").as_bytes())
+            .await
+            .unwrap();
+        p_write.flush().await.unwrap();
+        let mut p_line = String::new();
+        timeout(Duration::from_secs(10), p_reader.read_line(&mut p_line))
+            .await
+            .unwrap()
+            .unwrap();
+        let open_resp: Value = serde_json::from_str(&p_line).unwrap();
+        assert_eq!(open_resp["result"]["isError"], json!(false));
+        let sid = open_resp["result"]["structuredContent"]["session"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        for action in [
+            McpAction::TerminalRead,
+            McpAction::TerminalWrite,
+            McpAction::TerminalClose,
+        ] {
+            pty_mcp
+                .grant(
+                    "pty-ipc-agent",
+                    "host-pty-ipc",
+                    action,
+                    GrantScope::Session {
+                        session_id: sid.clone(),
+                    },
+                )
+                .unwrap();
+        }
+
+        // Send 8 consecutive terminal_write calls over the real Unix socket.
+        for i in 1..=8u32 {
+            let cmd = format!(
+                "printf 'IPC_MK_%s\\n' '{i}' | tee -a '{}'",
+                marker_file.display()
+            );
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 100 + i,
+                "method": "tools/call",
+                "params": {
+                    "name": "terminal_write",
+                    "arguments": {
+                        "host_id": "host-pty-ipc",
+                        "session_id": sid,
+                        "text": cmd,
+                        "press_enter": true
+                    }
+                }
+            });
+            p_write
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            p_write.flush().await.unwrap();
+            p_line.clear();
+            timeout(Duration::from_secs(5), p_reader.read_line(&mut p_line))
+                .await
+                .unwrap()
+                .unwrap();
+            let resp: Value = serde_json::from_str(&p_line).unwrap();
+            assert_eq!(resp["result"]["isError"], json!(false), "write {i} failed: {resp}");
+            assert!(resp["result"]["structuredContent"]["bytesWritten"].as_u64().unwrap() > 0);
+        }
+
+        // Direct dispatcher control write on the same PTY.
+        let ctrl_cmd = format!(
+            "printf 'DIRECT_CTRL_%s\\n' 'OK' | tee -a '{}'",
+            marker_file.display()
+        );
+        let ctrl_resp = pty_mcp
+            .dispatcher
+            .call_tool(
+                Some("pty-ipc-agent"),
+                "terminal_write",
+                json!({
+                    "host_id": "host-pty-ipc",
+                    "session_id": sid,
+                    "text": ctrl_cmd,
+                    "press_enter": true
+                }),
+            )
+            .await;
+        assert!(!is_tool_error(&ctrl_resp));
+
+        // Verify all 8 IPC markers + direct control marker arrived in BOTH the
+        // isolated file AND terminal output.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let content = std::fs::read_to_string(&marker_file).unwrap_or_default();
+            let all_present = (1..=8).all(|i| content.contains(&format!("IPC_MK_{i}")))
+                && content.contains("DIRECT_CTRL_OK");
+            if all_present {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "missing markers in file: {content:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let read_resp = pty_mcp
+            .dispatcher
+            .call_tool(
+                Some("pty-ipc-agent"),
+                "terminal_read",
+                json!({ "host_id": "host-pty-ipc", "session_id": sid }),
+            )
+            .await;
+        assert!(!is_tool_error(&read_resp));
+        let recent = read_resp["structuredContent"]["recentOutput"]
+            .as_str()
+            .unwrap_or("");
+        for i in 1..=8 {
+            assert!(
+                recent.contains(&format!("IPC_MK_{i}")),
+                "terminal output missing IPC_MK_{i}"
+            );
+        }
+        assert!(recent.contains("DIRECT_CTRL_OK"));
+
+        let close_resp = pty_mcp
+            .dispatcher
+            .call_tool(
+                Some("pty-ipc-agent"),
+                "terminal_close",
+                json!({ "host_id": "host-pty-ipc", "session_id": sid }),
+            )
+            .await;
+        assert!(!is_tool_error(&close_resp));
+        assert_eq!(close_resp["structuredContent"]["closed"], json!(true));
+        pty_mcp.shutdown();
+    }
+
     mcp.shutdown();
+}
+
+struct FailWriteStream {
+    inner: deskpane_gpui::transport::BoxedHostStream,
+    fail_writes: Arc<AtomicBool>,
+}
+
+impl tokio::io::AsyncRead for FailWriteStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for FailWriteStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected write failure during close",
+            )));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected flush failure during close",
+            )));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct FailWriteTransport {
+    inner: Arc<dyn HostTransport>,
+    fail_writes: Arc<AtomicBool>,
+}
+
+impl HostTransport for FailWriteTransport {
+    fn name(&self) -> &'static str {
+        "fail-write-test"
+    }
+
+    fn connect<'a>(
+        &'a self,
+        target: &'a deskpane_gpui::transport::TransportTarget,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        deskpane_gpui::transport::ConnectedTransport,
+                        deskpane_gpui::transport::TransportError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let inner = Arc::clone(&self.inner);
+        let fail_writes = Arc::clone(&self.fail_writes);
+        Box::pin(async move {
+            let mut connected = inner.connect(target).await?;
+            connected.stream = Box::new(FailWriteStream {
+                inner: connected.stream,
+                fail_writes,
+            });
+            Ok(connected)
+        })
+    }
 }
 
 async fn start_stall_proxy(host_port: u16) -> (u16, Arc<AtomicBool>) {
@@ -3387,6 +3658,73 @@ async fn terminal_close_reports_unconfirmed_on_disconnect_and_timeout_on_stall()
     );
     assert_eq!(reason_code(&close_timeout), "terminal_timeout");
     mcp2.shutdown();
+
+    // 3. Write BrokenPipe case: inject BrokenPipe right when TerminalClose is
+    //    written -> must report `close_unconfirmed`, never `closed: true`.
+    let fail_writes = Arc::new(AtomicBool::new(false));
+    let fail_transport: Arc<dyn HostTransport> = Arc::new(FailWriteTransport {
+        inner: host.transport(),
+        fail_writes: Arc::clone(&fail_writes),
+    });
+    let dir3 = tempfile::tempdir().unwrap();
+    let store3 = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![host.record("host-broken", host_port, "mac")],
+    };
+    let mcp3 = isolated_service(
+        &dir3,
+        &store3,
+        Some(fail_transport),
+        Arc::new(UnavailableRemoteAppProvider),
+    );
+    enable_mcp(&mcp3);
+    mcp3.register_agent("broken-agent", "Broken Agent").unwrap();
+    mcp3.grant(
+        "broken-agent",
+        "host-broken",
+        McpAction::TerminalOpen,
+        GrantScope::Host,
+    )
+    .unwrap();
+    let opened3 = mcp3
+        .dispatcher
+        .call_tool(
+            Some("broken-agent"),
+            "terminal_open",
+            json!({ "host_id": "host-broken" }),
+        )
+        .await;
+    assert!(!is_tool_error(&opened3), "open failed: {opened3}");
+    let sid3 = opened3["structuredContent"]["session"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    mcp3.grant(
+        "broken-agent",
+        "host-broken",
+        McpAction::TerminalClose,
+        GrantScope::Session {
+            session_id: sid3.clone(),
+        },
+    )
+    .unwrap();
+
+    fail_writes.store(true, Ordering::SeqCst);
+    let close_broken = mcp3
+        .dispatcher
+        .call_tool(
+            Some("broken-agent"),
+            "terminal_close",
+            json!({ "host_id": "host-broken", "session_id": sid3 }),
+        )
+        .await;
+    assert!(
+        is_tool_error(&close_broken),
+        "BrokenPipe close must not report success: {close_broken}"
+    );
+    assert_eq!(reason_code(&close_broken), "close_unconfirmed");
+    mcp3.shutdown();
 }
 
 #[cfg(unix)]

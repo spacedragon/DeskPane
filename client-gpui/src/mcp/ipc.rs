@@ -15,9 +15,17 @@ use super::activity::ActivityTracker;
 #[cfg(not(unix))]
 use super::protocol::McpDispatcher;
 
-/// Whether this platform supports the local owner-only Unix socket MCP listener.
+/// Whether this platform supports the local owner-only Unix socket MCP
+/// listener with verified peer UID checks.
 pub const fn local_ipc_supported() -> bool {
-    cfg!(unix)
+    cfg!(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
 }
 
 /// Default local Unix domain socket path inside the active DeskPane profile

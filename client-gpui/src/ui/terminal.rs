@@ -130,6 +130,38 @@ struct UserTerminalSink {
     tab_id: u64,
 }
 
+/// Disarms a queued UI command if its awaiting future is dropped (e.g. on
+/// timeout or cancellation) before the UI thread confirms it.
+struct CancelCommandOnDrop {
+    active: Arc<std::sync::atomic::AtomicBool>,
+    disarmed: bool,
+}
+
+impl CancelCommandOnDrop {
+    fn new() -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        (
+            Self {
+                active: Arc::clone(&active),
+                disarmed: false,
+            },
+            active,
+        )
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for CancelCommandOnDrop {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.active.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 impl TerminalSink for UserTerminalSink {
     fn send_input(&self, bytes: &[u8]) -> Result<(), InputRejected> {
         if self.mirror.status() != TerminalSessionStatus::Online {
@@ -170,6 +202,10 @@ impl TerminalSink for UserTerminalSink {
             if !allow() {
                 return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
             }
+            let (mut drop_guard, cmd_alive) = CancelCommandOnDrop::new();
+            let guarded_allow: OutboundGuard = Arc::new(move || {
+                cmd_alive.load(std::sync::atomic::Ordering::SeqCst) && allow()
+            });
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.cmd_tx
                 .try_send(UserTerminalCommand::Resize {
@@ -177,11 +213,15 @@ impl TerminalSink for UserTerminalSink {
                     session_id: self.mirror.session_id.clone(),
                     cols,
                     rows,
-                    allow,
+                    allow: guarded_allow,
                     reply: Some(tx),
                 })
                 .map_err(|_| TerminalOpError::SessionNotFound)?;
-            rx.await.unwrap_or(Err(TerminalOpError::SessionNotFound))
+            let res = rx.await.unwrap_or(Err(TerminalOpError::SessionNotFound));
+            if res.is_ok() {
+                drop_guard.disarm();
+            }
+            res
         })
     }
 
@@ -202,16 +242,21 @@ impl TerminalSink for UserTerminalSink {
             if !allow() {
                 return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
             }
+            let (mut drop_guard, cmd_alive) = CancelCommandOnDrop::new();
+            let guarded_allow: OutboundGuard = Arc::new(move || {
+                cmd_alive.load(std::sync::atomic::Ordering::SeqCst) && allow()
+            });
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.cmd_tx
                 .try_send(UserTerminalCommand::Close {
                     tab_id: self.tab_id,
                     session_id: self.mirror.session_id.clone(),
-                    allow,
+                    allow: guarded_allow,
                     reply: Some(tx),
                 })
                 .map_err(|_| TerminalOpError::SessionNotFound)?;
             let already_exited = rx.await.unwrap_or(Err(TerminalOpError::SessionNotFound))?;
+            drop_guard.disarm();
             if already_exited {
                 return Ok(());
             }
@@ -1913,5 +1958,24 @@ mod mcp_ui_tests {
             "Host PTY shell must already be terminated when terminal_close returns closed=true"
         );
         mcp.shutdown();
+    }
+
+    #[::core::prelude::v1::test]
+    fn dropped_close_or_resize_future_invalidates_unconsumed_ui_command() {
+        let (guard, alive) = CancelCommandOnDrop::new();
+        assert!(alive.load(std::sync::atomic::Ordering::SeqCst));
+        drop(guard);
+        assert!(
+            !alive.load(std::sync::atomic::Ordering::SeqCst),
+            "dropping an unconfirmed UI command future must cancel it before UI drains"
+        );
+
+        let (mut guard2, alive2) = CancelCommandOnDrop::new();
+        guard2.disarm();
+        drop(guard2);
+        assert!(
+            alive2.load(std::sync::atomic::Ordering::SeqCst),
+            "disarming after UI confirmation must keep outbound wire frames allowed"
+        );
     }
 }
