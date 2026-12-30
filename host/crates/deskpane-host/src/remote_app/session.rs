@@ -566,6 +566,7 @@ pub async fn handle_remote_app_session<S>(
     let initial_grant = *grant_rx.borrow();
     let mut read_only = initial_grant.read_only;
     let mut control_generation = initial_grant.generation;
+    let mut reply_grant = false;
 
     let can_video = iroh_conn.is_some()
         && hello.capabilities.video_stream
@@ -796,7 +797,11 @@ pub async fn handle_remote_app_session<S>(
                 write_error(&mut writer, ErrorCode::Unauthorized, diag("deskpane:revoked")).await;
                 break;
             }
-            changed = grant_rx.changed() => {
+            // The sole consumer of ownership updates. A rejected stale frame
+            // is not a revocation and must not overwrite a newer grant.
+            changed = async {
+                if reply_grant { Ok(()) } else { grant_rx.changed().await }
+            } => {
                 if changed.is_err() {
                     break;
                 }
@@ -805,7 +810,7 @@ pub async fn handle_remote_app_session<S>(
                     resources.release_all();
                     control_generation = grant.generation;
                 }
-                if grant.read_only != read_only {
+                if std::mem::take(&mut reply_grant) || grant.read_only != read_only {
                     read_only = grant.read_only;
                     if read_only {
                         resources.release_all();
@@ -1023,36 +1028,9 @@ pub async fn handle_remote_app_session<S>(
                                 resources.release_all();
                             }
                             MessageBody::RemoteAppTakeover => {
-                                if runtime.remote_apps.takeover(&hello.client_id).is_some() {
-                                    // A competing takeover may already have superseded ours.
-                                    let grant = *grant_rx.borrow_and_update();
-                                    control_generation = grant.generation;
-                                    read_only = grant.read_only;
-                                    outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
-                                        RemoteAppStateUpdate {
-                                            stream_id,
-                                            state: current_lifecycle,
-                                            window: Some(current_window.clone()),
-                                            audio_isolation: format_audio_isolation(
-                                                current_audio_isolation.clone(),
-                                                diagnostic_ids,
-                                            ),
-                                            read_only,
-                                            focused: current_focused,
-                                            reason: None,
-                                        },
-                                    )));
-                                }
+                                reply_grant = runtime.remote_apps.takeover(&hello.client_id).is_some();
                             }
                             MessageBody::RemoteAppFocus(focus) if focus.stream_id == stream_id => {
-                                if grant_rx.has_changed().unwrap_or(false) {
-                                    let grant = *grant_rx.borrow_and_update();
-                                    if grant.generation != control_generation {
-                                        resources.release_all();
-                                        control_generation = grant.generation;
-                                    }
-                                    read_only = grant.read_only;
-                                }
                                 if !read_only
                                     && client_control_active
                                     && matches!(runtime.remote_apps.with_app_control(
@@ -1162,7 +1140,6 @@ pub async fn handle_remote_app_session<S>(
                                         }),
                                     ));
                                 } else if !has_control {
-                                    read_only = true;
                                     resources.release_all();
                                     outbound.push(WireMessage::v1(
                                         MessageBody::RemoteAppQuitResult(RemoteAppQuitResult {
@@ -1226,6 +1203,7 @@ pub async fn handle_remote_app_session<S>(
                                     resources.release_all();
                                     outbound.push(WireMessage::v1(
                                         MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                            window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
                                             codec: None,
@@ -1273,6 +1251,7 @@ pub async fn handle_remote_app_session<S>(
                                             tracing::warn!(stream_id, %err, "single-window video start failed");
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                                    window_epoch: None,
                                                     stream_id,
                                                     state: VideoStreamState::Error,
                                                     codec: None,
@@ -1295,6 +1274,7 @@ pub async fn handle_remote_app_session<S>(
                                     resources.release_all();
                                     outbound.push(WireMessage::v1(
                                         MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                            window_epoch: None,
                                             stream_id,
                                             state: VideoStreamState::Unsupported,
                                             codec: None,
@@ -1319,6 +1299,7 @@ pub async fn handle_remote_app_session<S>(
                                 *captured_composite_rect.lock().unwrap() = None;
                                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                     VideoStreamStatus {
+                                        window_epoch: None,
                                         stream_id,
                                         state: VideoStreamState::Stopped,
                                         codec: None,
@@ -1605,31 +1586,6 @@ pub async fn handle_remote_app_session<S>(
                                     _ => {}
                                 }
 
-                                if grant_rx.has_changed().unwrap_or(false) {
-                                    let grant = *grant_rx.borrow_and_update();
-                                    if grant.generation != control_generation {
-                                        resources.release_all();
-                                        control_generation = grant.generation;
-                                    }
-                                    if grant.read_only != read_only {
-                                        read_only = grant.read_only;
-                                        outbound.push(WireMessage::v1(
-                                            MessageBody::RemoteAppState(RemoteAppStateUpdate {
-                                                stream_id,
-                                                state: current_lifecycle,
-                                                window: Some(current_window.clone()),
-                                                audio_isolation: format_audio_isolation(
-                                                    current_audio_isolation.clone(),
-                                                    diagnostic_ids,
-                                                ),
-                                                read_only,
-                                                focused: current_focused,
-                                                reason: None,
-                                            }),
-                                        ));
-                                    }
-                                }
-
                                 // Every input message is bound to `frame_gen`, the exact
                                 // ownership generation in effect when reading of this frame
                                 // began. Reject pre-handoff frames even across A -> B -> A or
@@ -1641,14 +1597,13 @@ pub async fn handle_remote_app_session<S>(
                                     if runtime.remote_apps.controller_client_id().as_deref()
                                         != Some(hello.client_id.as_str())
                                     {
-                                        read_only = true;
                                         resources.release_all();
                                     }
                                     continue;
                                 }
                                 let picture_ready = || video_input_allowed
                                     && resources.active_video.as_ref().is_none_or(|video|
-                                        video.window_ready(min_video_gen));
+                                        video.accepts_window_input(min_video_gen, ev.video_epoch));
                                 if read_only
                                     || !client_control_active
                                     || !picture_ready()
@@ -1823,7 +1778,6 @@ pub async fn handle_remote_app_session<S>(
                                                         }
                                                         ControlDispatch::StaleGeneration => {}
                                                         ControlDispatch::NotController => {
-                                                            read_only = true;
                                                             resources.release_all();
                                                         }
                                                     }
@@ -1930,7 +1884,6 @@ pub async fn handle_remote_app_session<S>(
                                             }
                                             ControlDispatch::StaleGeneration => {}
                                             ControlDispatch::NotController => {
-                                                read_only = true;
                                                 resources.release_all();
                                             }
                                         }
@@ -2007,7 +1960,6 @@ pub async fn handle_remote_app_session<S>(
                                                 ControlDispatch::Executed(())
                                                 | ControlDispatch::StaleGeneration => {}
                                                 ControlDispatch::NotController => {
-                                                    read_only = true;
                                                     resources.release_all();
                                                 }
                                             }

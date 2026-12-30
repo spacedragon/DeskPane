@@ -333,6 +333,7 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
             reason: "packet_loss".into(),
         })),
         WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+            window_epoch: None,
             stream_id: 0,
             state: VideoStreamState::SecureDesktopProtected,
             codec: Some(VideoCodec::Hevc),
@@ -373,6 +374,7 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
     assert!(!reencoded.contains("encoder_diagnostics"));
 
     let diag_msg = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        window_epoch: None,
         stream_id: 0,
         state: VideoStreamState::Running,
         codec: Some(VideoCodec::Hevc),
@@ -881,6 +883,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
     assert_eq!(decode_frame(&encode_frame(&policy).unwrap()).unwrap(), policy);
 
     let status_444 = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        window_epoch: None,
         stream_id: 0,
         state: VideoStreamState::Running,
         codec: Some(VideoCodec::Hevc),
@@ -899,6 +902,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
     );
 
     let status_fallback = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        window_epoch: None,
         stream_id: 0,
         state: VideoStreamState::Running,
         codec: Some(VideoCodec::Hevc),

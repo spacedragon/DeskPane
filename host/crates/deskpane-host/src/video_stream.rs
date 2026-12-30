@@ -1125,7 +1125,8 @@ impl Gate {
             let _ = tx.send((token, self.window_generation,
                 status(stream_id, VideoStreamState::Starting, Some("deskpane:app_capture_failed".into()))));
         } else if idr && !self.window_ready {
-            if let Some(format) = self.format.clone() {
+            if let Some(mut format) = self.format.clone() {
+                format.window_epoch = Some(epoch);
                 self.window_ready = tx.send((token, generation, format)).is_ok();
             }
         }
@@ -1490,6 +1491,7 @@ pub struct VideoSink {
 
 fn status(stream_id: u16, state: VideoStreamState, reason: Option<String>) -> VideoStreamStatus {
     VideoStreamStatus {
+        window_epoch: None,
         stream_id,
         state,
         reason,
@@ -1629,6 +1631,7 @@ impl VideoSink {
                 let chroma = g.chroma;
                 let chroma_reason = g.effective_chroma_reason();
                 g.format = Some(VideoStreamStatus {
+                    window_epoch: None,
                     stream_id,
                     state: VideoStreamState::Running,
                     codec: Some(codec),
@@ -2040,6 +2043,11 @@ impl ActiveVideoStream {
     pub fn window_ready(&self, generation: u64) -> bool {
         let g = lock_gate(&self.gate, "window_ready");
         g.window_ready && g.window_generation == generation
+    }
+
+    pub(crate) fn accepts_window_input(&self, generation: u64, epoch: Option<u32>) -> bool {
+        let g = lock_gate(&self.gate, "window_input");
+        g.window_ready && g.window_generation == generation && epoch.is_none_or(|id| id == g.epoch)
     }
 
     /// Retire the old picture before acknowledging an actual change to

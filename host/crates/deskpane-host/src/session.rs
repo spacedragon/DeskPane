@@ -3862,6 +3862,7 @@ async fn handle_control_session<S>(
                                 if matches!(req.target, CaptureTarget::Window { .. }) {
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
                                             codec: None,
@@ -3896,6 +3897,7 @@ async fn handle_control_session<S>(
                                     }
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Starting,
                                             codec: None,
@@ -3953,6 +3955,7 @@ async fn handle_control_session<S>(
                                             );
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                                    window_epoch: None,
                                                     stream_id: req.stream_id,
                                                     state: VideoStreamState::Error,
                                                     codec: None,
@@ -3978,6 +3981,7 @@ async fn handle_control_session<S>(
                                     };
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
                                             codec: None,
@@ -4016,6 +4020,7 @@ async fn handle_control_session<S>(
                                 }
                                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                     VideoStreamStatus {
+                                        window_epoch: None,
                                         stream_id: stop.stream_id,
                                         state: VideoStreamState::Stopped,
                                         codec: None,

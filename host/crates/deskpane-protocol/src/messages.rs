@@ -979,6 +979,10 @@ pub struct VideoEncoderDiagnostics {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoStreamStatus {
+    /// The media epoch of the keyframe successfully sent for this window.
+    /// Absent for desktop streams, legacy peers and non-running states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_epoch: Option<u32>,
     #[serde(default)]
     pub stream_id: u16,
     pub state: VideoStreamState,
