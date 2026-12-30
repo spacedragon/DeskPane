@@ -1637,3 +1637,24 @@ fn remote_app_protocol_roundtrip_validation_and_backward_compat() {
         (rect.x + rect.width as i32 - 1, rect.y + rect.height as i32 - 1)
     );
 }
+
+#[test]
+fn a_snapshot_is_only_a_blurred_field_and_its_request_is_unknown_to_older_hosts() {
+    use deskpane_protocol::{DesktopSnapshot, FrostedPreview, SessionRequest};
+    let request = serde_json::to_value(SessionRequest::Snapshot).unwrap();
+    assert_eq!(request, serde_json::json!({ "kind": "snapshot" }));
+    // Older Hosts have no such variant. Any unknown kind fails to parse, so
+    // they never fall back to a desktop session.
+    assert!(serde_json::from_str::<SessionRequest>(r#"{"kind":"future"}"#).is_err());
+
+    let preview = FrostedPreview::from_bgra(128, 80, 512, &[90; 128 * 80 * 4]).unwrap();
+    let message = WireMessage::v1(MessageBody::DesktopSnapshot(DesktopSnapshot { preview }));
+    let json = serde_json::to_string(&message).unwrap();
+    assert!(json.len() < 500 && json.contains(&preview.encode()));
+    assert_eq!(serde_json::from_str::<WireMessage>(&json).unwrap(), message);
+    // A picture file or an unknown format is no answer at all.
+    for other in ["/9j/4AAQSkZJRg==", &preview.encode().replace("frost1:", "frost2:")] {
+        let json = json.replace(&preview.encode(), other);
+        assert!(serde_json::from_str::<WireMessage>(&json).is_err());
+    }
+}

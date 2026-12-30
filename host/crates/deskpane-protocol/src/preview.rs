@@ -21,12 +21,16 @@ impl FrostedPreview {
     pub const WIDTH: u32 = W as u32;
     pub const HEIGHT: u32 = H as u32;
 
+    /// Applies to the original display as well as any intermediate bitmap.
+    pub fn supports_source(width: u32, height: u32) -> bool {
+        (Self::WIDTH * 8..=16384).contains(&width) && (Self::HEIGHT * 8..=16384).contains(&height)
+    }
+
     /// Top-down BGRA. Only a fresh frame of an authorized, unlocked and
     /// unmasked display may be submitted. Never fall back to a smaller input.
     pub fn from_bgra(width: u32, height: u32, stride: usize, pixels: &[u8]) -> Option<Self> {
         let (w, h) = (width as usize, height as usize);
-        if !(W * 8..=16384).contains(&w)
-            || !(H * 8..=16384).contains(&h)
+        if !Self::supports_source(width, height)
             || stride < w * 4
             || pixels.len() < stride.checked_mul(h)?
         {

@@ -273,6 +273,8 @@ pub enum MessageBody {
     RemoteAppQuit(RemoteAppQuit),
     RemoteAppQuitResult(RemoteAppQuitResult),
     RemoteAppTakeover,
+    DesktopSnapshot(DesktopSnapshot),
+    SnapshotAllowed,
     Error(ErrorMessage),
 }
 
@@ -563,6 +565,11 @@ pub enum SessionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stream_id: Option<u16>,
     },
+    /// One frosted preview of the desktop, then the connection ends. Hosts that
+    /// do not know it refuse the whole Hello and start nothing.
+    Snapshot,
+    /// Check whether a previously sent still is still authorized. No capture.
+    CheckSnapshot,
 }
 
 impl SessionRequest {
@@ -574,8 +581,16 @@ impl SessionRequest {
             | Self::ClipboardImage { .. }
             | Self::AppCatalog
             | Self::RemoteApp { .. } => None,
+            | Self::Snapshot
+            | Self::CheckSnapshot => None,
         }
     }
+}
+
+/// The answer to `SessionRequest::Snapshot`. The Host has blurred it already.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopSnapshot {
+    pub preview: crate::FrostedPreview,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1195,6 +1210,8 @@ pub enum ErrorCode {
     RemoteAppLaunchFailed,
     RemoteAppWindowRestricted,
     RemoteAppClosed,
+    /// No preview right now, for example while the screen is locked.
+    SnapshotUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
