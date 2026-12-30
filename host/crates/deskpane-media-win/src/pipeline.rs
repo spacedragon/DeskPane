@@ -1302,19 +1302,20 @@ fn run_windows_display_pipeline<F>(
 /// on static screens and services an explicit `force_idr` request from the last
 /// converted surface when available.
 #[cfg(any(windows, test))]
-fn drain_window_idle_step<S, F, E>(
+fn drain_window_idle_step<C: ?Sized, S, F, E>(
+    ctx: &mut C,
     force_idr: &AtomicBool,
     last_surface: Option<&S>,
-    encode_idr: impl FnOnce(&S) -> Result<Vec<F>, E>,
-    drain_ready: impl FnOnce() -> Result<Vec<F>, E>,
+    encode_idr: impl FnOnce(&mut C, &S) -> Result<Vec<F>, E>,
+    drain_ready: impl FnOnce(&mut C) -> Result<Vec<F>, E>,
 ) -> Result<Vec<F>, E> {
     if force_idr.load(Ordering::Acquire) {
         if let Some(surface) = last_surface {
             force_idr.store(false, Ordering::Release);
-            return encode_idr(surface);
+            return encode_idr(ctx, surface);
         }
     }
-    drain_ready()
+    drain_ready(ctx)
 }
 
 /// Isolated single-window WGC capture -> D3D11 NV12 -> hardware/MFT encoder pipeline.
@@ -1470,10 +1471,11 @@ fn run_windows_window_pipeline<F>(
                     // and fulfill an explicit IDR request from the last converted surface.
                     let last_nv12 = converter.last_output_texture().cloned();
                     let pending = drain_window_idle_step(
+                        &mut encoder,
                         &force_idr,
                         last_nv12.as_ref(),
-                        |surface| encoder.encode_nv12(surface, monotonic_us(), true),
-                        || encoder.drain_ready(),
+                        |enc, surface| enc.encode_nv12(surface, monotonic_us(), true),
+                        |enc| enc.drain_ready(),
                     );
                     match pending {
                         Ok(frames) => {
@@ -1933,10 +1935,11 @@ fn window_idle_step_drains_delayed_final_frame_and_services_static_idr() {
 
     // Static screen (`acquire_frame` returned `Ok(None)`): delayed encoder frame must still drain.
     let drained = drain_window_idle_step(
+        &mut delayed_queue,
         &force_idr,
         Some(&"last_nv12"),
-        |_| -> Result<Vec<u32>, &'static str> { panic!("unexpected IDR encode") },
-        || Ok(std::mem::take(&mut delayed_queue)),
+        |_, _| -> Result<Vec<u32>, &'static str> { panic!("unexpected IDR encode") },
+        |q| Ok(std::mem::take(q)),
     )
     .unwrap();
     assert_eq!(drained, vec![42]);
@@ -1945,13 +1948,14 @@ fn window_idle_step_drains_delayed_final_frame_and_services_static_idr() {
     // Explicit `force_idr` on a static screen re-encodes from the last surface and clears flag.
     force_idr.store(true, Ordering::Release);
     let idr_frames = drain_window_idle_step(
+        &mut delayed_queue,
         &force_idr,
         Some(&"last_nv12"),
-        |surface| {
+        |_, surface| {
             assert_eq!(*surface, "last_nv12");
             Ok::<_, &'static str>(vec![99u32])
         },
-        || Ok(Vec::new()),
+        |_| Ok(Vec::new()),
     )
     .unwrap();
     assert_eq!(idr_frames, vec![99]);
@@ -1959,11 +1963,12 @@ fn window_idle_step_drains_delayed_final_frame_and_services_static_idr() {
 
     // When no previous surface exists yet, `force_idr` stays armed while draining ready output.
     force_idr.store(true, Ordering::Release);
-    let no_surface = drain_window_idle_step::<&str, u32, &'static str>(
+    let no_surface = drain_window_idle_step::<Vec<u32>, &str, u32, &'static str>(
+        &mut delayed_queue,
         &force_idr,
         None,
-        |_| panic!("cannot re-encode without surface"),
-        || Ok(vec![7]),
+        |_, _| panic!("cannot re-encode without surface"),
+        |_| Ok(vec![7]),
     )
     .unwrap();
     assert_eq!(no_surface, vec![7]);
