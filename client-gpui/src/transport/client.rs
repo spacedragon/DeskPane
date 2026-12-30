@@ -928,6 +928,7 @@ impl HostSessionClient {
     pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, opening: Opening) -> u64 {
         let Opening { explicit, take_over, frosted_preview, expected_update_host, transport } = opening;
         let transport = transport.unwrap_or_else(|| self.transport.clone());
+        let record = record.effective_pairing(&client_id).into_owned();
         let client_id = record.client_id(client_id);
         self.disconnect();
         let previous = self.wait_for_closing(Some(&record.host_id));
@@ -1003,6 +1004,9 @@ impl HostSessionClient {
                 } => match res {
                     Ok(c) => c,
                     Err(e) => {
+                        if matches!(e, super::TransportError::FingerprintMismatch { .. }) {
+                            transport.identity_changed(&record);
+                        }
                         emit(HostClientEvent::Disconnected {
                             session_id,
                             reason: e.to_string(),
@@ -1020,6 +1024,7 @@ impl HostSessionClient {
             let transport_kind = connected.transport_kind;
             let client_id = connected.client_id(client_id);
             if !is_same_host(&record, &connected) {
+                transport.identity_changed(&record);
                 emit(HostClientEvent::Disconnected {
                     session_id,
                     reason: tr::host_identity_changed().into(),
@@ -1027,6 +1032,7 @@ impl HostSessionClient {
                 .await;
                 return;
             }
+            transport.watch_close(&record, &mut connected);
             if let Some(guard) = &mut connected.endpoint {
                 guard.ending = ending.clone();
             }
@@ -1107,6 +1113,7 @@ impl HostSessionClient {
                 Ok(Ok(Some(msg))) => match msg.body {
                     MessageBody::Welcome(w) => w,
                     MessageBody::Error(err) => {
+                        transport.refusal(&record, &err);
                         let message = tr::peer_message(&err.message).to_owned();
                         use deskpane_protocol::ErrorCode::{SessionBusy, Unauthorized};
                         let why = match (err.code, guest) {
@@ -1161,6 +1168,7 @@ impl HostSessionClient {
             // different Host state. Reject it before adopting routes, enabling
             // control or accepting any messages from that desktop.
             if expected_update_host.is_some_and(|expected| expected != welcome.host_id) {
+                transport.identity_changed(&record);
                 emit(HostClientEvent::Disconnected {
                     session_id,
                     reason: tr::host_identity_changed().into(),
@@ -1489,6 +1497,7 @@ impl HostSessionClient {
                                         emit(HostClientEvent::AudioStreamStatus(status)).await;
                                     }
                                     MessageBody::Error(err) => {
+                                        transport.refusal(&record, &err);
                                         let fatal = err.fatal;
                                         let msg_text = tr::peer_message(&err.message).to_owned();
                                         emit(HostClientEvent::HostError {
@@ -1551,7 +1560,10 @@ impl HostSessionClient {
                             write_message(&mut writer, &msg).await?;
                         }
                         writer.shutdown().await?;
-                        while let (reader, Ok(Some(_))) = (&mut next).await {
+                        while let (reader, Ok(Some(message))) = (&mut next).await {
+                            if let MessageBody::Error(error) = message.body {
+                                transport.refusal(&record, &error);
+                            }
                             next.set(deskpane_protocol::framing::read_next(reader));
                             // A continuously ready peer must not starve the timer.
                             tokio::task::yield_now().await;

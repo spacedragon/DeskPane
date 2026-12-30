@@ -164,6 +164,8 @@ where
         displays: Vec::new(),
         terminal: Some(attachment.welcome.clone()),
         file_transfer: None,
+        app_catalog: None,
+        remote_app: None,
         route_ticket: None,
     }));
     tracing::info!(
@@ -235,6 +237,9 @@ async fn supervise(
             },
             _ = attached.changed() => {
                 if !attachment.instance.is_attached(attachment.id) {
+                    if let Err(rejection) = runtime.authorize_terminal(hello).await {
+                        return End::Revoked(rejection);
+                    }
                     return End::Replaced;
                 }
             }

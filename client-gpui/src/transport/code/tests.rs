@@ -858,6 +858,40 @@ pub(crate) async fn relay() -> (iroh_relay::server::Server, RelayUrl) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_short_code_preview_uses_the_saved_relay_without_a_desktop() {
+    use crate::transport::{presence, snapshot};
+    let (_relay, url) = relay().await;
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let samples = Arc::new(AtomicUsize::new(0));
+    let count = samples.clone();
+    *desktop.preview.lock().unwrap() = Some(Box::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(deskpane_host::preview::frost_bgra(128, 80, 512, &[100; 128 * 80 * 4]).unwrap())
+    }));
+    let mut host = Host::prepare("Office", |rt| rt.desktop = desktop.clone()).await;
+    host.use_relay(&url).await;
+    let mut app = App::new();
+    let code = host.code(Purpose::LongTerm).await;
+    let granted = app.enter(host.way(), &code).await.unwrap();
+    // Leave only the same relay route a number supplies. The new process
+    // has neither a cached direct address nor a directory to ask.
+    let mut saved = granted.record;
+    let address = EndpointAddr::new(host.key().public()).with_relay_url(url);
+    saved.address = format!("{PREFIX}{}", EndpointTicket::new(address));
+    app.restart(None);
+    let target = presence::Target { host: saved.clone(), hint: None };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    presence::check(vec![target], move |_, reach| tx.send(reach).unwrap()).await;
+    assert_eq!(rx.recv().await, Some(presence::Reach::Online));
+    snapshot::fetch(Arc::new(app.codes.device.clone()), saved, "client".into(), "Client".into())
+        .await.unwrap();
+    assert_eq!(samples.load(Ordering::SeqCst), 1);
+    assert!(host.rt.active_session_client_id.lock().await.is_none());
+    assert_eq!(desktop.wakes(), 0);
+    assert!(desktop.recorded_inputs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_number_leads_through_the_directory_and_its_relay() {
     let (_relay, url) = relay().await;
     let host = Peer::start(ALPN, Some(url.clone()), "K7Q-2MX", Purpose::LongTerm, Reply::Accept).await;
@@ -1280,6 +1314,8 @@ async fn sessions(relay: RelayUrl) -> (Endpoint, SecretKey, Arc<parking_lot::Mut
                             buffer_start_seq: 0,
                             next_output_seq: 0,
                         }),
+                        app_catalog: None,
+                        remote_app: None,
                     }),
                 };
                 let _ = write_message(&mut send, &WireMessage::v1(body)).await;

@@ -58,7 +58,7 @@ One candidate-free `rtc_offer` and one `rtc_answer` carry SDP (up to 32 KiB each
   - `client_name`: string
   - `auth_token`: string
   - `capabilities`: `Capabilities` (`keyboard`, `mouse_absolute`, `mouse_relative`, `clipboard_text`, `terminal`, and the optional ones described in sections 2, 6 and 7)
-  - `session`: optional. Absent or `{ "kind": "desktop" }` starts the control session, `{ "kind": "terminal", ... }` an [independent terminal](#5-independent-terminal).
+  - `session`: optional. Absent or `{ "kind": "desktop" }` starts the control session, `{ "kind": "terminal", ... }` an [independent terminal](#5-independent-terminal), `{ "kind": "snapshot" }` asks for one [blurred desktop preview](#11-desktop-snapshot).
 - `welcome`: Host authenticates client and establishes a new session.
   - `session_id`: string
   - `host_id`: string
@@ -339,6 +339,19 @@ Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabili
   - Outbound control queue priority order: `Control` (including `file_transfer_cancel`) > `Input` > `Clipboard` > `FileTransfer`.
   - Bulk file transfer chunks stay strictly bounded (`8..=48 KiB`) and dynamically reduce chunk size and send rate (with AIMD recovery) whenever active video queueing delay rises or a keyframe (IDR) is in flight. Cancelling a transfer or dropping a file-transfer connection does not affect desktop control, video, audio, terminals, or other transfers.
 
+### 11. Desktop Snapshot
+
+`hello.session = { "kind": "snapshot" }` asks for one blurred still of the display that a session would show first. There is no `welcome`. The Host answers with one message and ends the connection:
+
+- `desktop_snapshot`: `{ "preview" }`, a string of `frost1:` and 240 bytes in Base64: 16 × 10 color cells in RGB444. The Host averages and blurs the desktop before sending. There is no other format to ask for.
+- `error` with `snapshot_unavailable` (the ordinary desktop is locked, blank or not shown, or this device asked less than 10 seconds ago), `control_disabled` (remote access is off), `unauthorized` (unverified or unpaired) or `unsupported`.
+
+A client with a still uses `hello.session = { "kind": "check_snapshot" }` to recheck authorization about once a minute while the window is visible. The Host answers `snapshot_allowed` or an error. A client can also send this check when a transfer disconnects before the final refusal is read. This check cannot acquire an image and does not consume the capture allowance.
+
+During pairing verification, both requests return `unauthorized` with `deskpane:pairing_verification_failed`. Discard the still and retry after 15 seconds, then once a minute. A confirmed `deskpane:invalid_token` or `deskpane:revoked` ends eligibility for the pairing, including across offline transitions. Losing file transfer permission alone leaves preview access unchanged.
+
+Both requests need a permanent app pairing. Guests and browsers cannot use them. QUIC uses the authenticated endpoint identity. TLS uses the saved device ID for a code exchange or the installation ID for an older pairing. It takes no control slot, starts no video or audio, injects no input and wakes no display, and an open desktop session does not prevent it. The Host checks the saved pairing and the remote access switch before and after the capture. Clients ask once each time the Host comes online and keep the answer in memory only. After transient failures, including temporary refusals, they wait 15 seconds and then at least 60 seconds between attempts. A definitive revocation, including the QUIC close reason `revoked`, invalidates the image and in-flight replies for that pairing across connectivity and session changes. Losing only terminal or file permissions does not revoke the pairing. Hosts without this feature reject the unknown `kind` with `invalid_message`. Clients then stop asking.
+
 ## One-time code exchange v1
 
 The Host accepts one exchange on the first bidirectional QUIC stream with
@@ -541,3 +554,25 @@ and names the Host by it, never by the `host_id` that it is told. Previously
 saved identities retain their IDs and tokens. A Host that is full lets a
 device replace its own pairing only if an exchange, or
 QUIC, has proven the key behind its ID.
+
+### 11. Remote Single-Application Sessions
+
+Both `remote_apps` and `remote_app_audio` are optional capabilities in `Capabilities` (absent means `false`). Existing peers omit these fields and remain fully compatible. Only paired app clients (`Access::App`) are authorized; temporary guests and paired browsers are refused.
+
+- **Catalog session** (`hello.session = { "kind": "app_catalog" }`):
+  - Uses its own authenticated connection without occupying the desktop control slot.
+  - `welcome.app_catalog`: `{ "session_id", "apps": [RemoteAppEntry], "windows": [RemoteWindowInfo] }`.
+  - Clients refresh the catalog and running window list with `list_remote_apps`, answered by `remote_apps_list`.
+  - `RemoteAppEntry.app_id` and `RemoteWindowInfo.window_id` are opaque Host-issued identifiers. Clients never supply raw file paths, executable names, or command-line arguments.
+- **Single-application session** (`hello.session = { "kind": "remote_app", "target": { "mode": "launch", "app_id" } | { "mode": "attach", "window_id" }, "stream_id": optional u16 }`):
+  - Every attached or launched independent main window uses its own connection and session (ADR-0002), with a unique `stream_id` in `1..=65534`.
+  - Owned menus and child dialogs belong to their main window's session and never create an additional session or connection.
+  - `welcome.remote_app`: `{ "session_id", "stream_id", "window", "audio_isolation", "disabled_features", "read_only" }`.
+  - Video uses `start_stream` with `CaptureTarget::Window { hwnd, pid, include_popups }` and the bound `stream_id`. The Host validates `hwnd`, `pid`, and `stream_id` against the bound window and never falls back to full-desktop capture.
+  - A running window stream can carry `video_stream_status.window_epoch` after the Host has locally sent the new keyframe. This optional field confirms local send only. The Client must independently decode a frame from that epoch before displaying it or sending input with the matching `video_epoch`. Older readers ignore the field. Desktop streams omit it.
+  - A move with unchanged extent updates the coordinate mapping. A resize retires the prior capture until a new keyframe is sent. The Host discards a click if activation or cursor placement changes its mapping.
+  - Input uses `input_event` with `InputTarget::Window { stream_id }`. Coordinates map strictly within the bound window (and active owned popups/dialogs), verified against focus and occlusion before injection.
+  - Audio uses `start_audio_stream` with `AudioCaptureMode::ProcessLoopback { pid }` and the bound `stream_id` only when the Host confirms `audio_isolation = { "status": "available", "pid" }`. If several independent main windows share the same process or process loopback is unavailable, the Host stays silent (`audio_isolation = { "status": "unavailable", "reason" }`) and never falls back to `SystemAll`.
+  - Unisolatable capabilities (text/file/image clipboard, gamepad, virtual display) are disabled and reported in `disabled_features`.
+  - Lifecycle messages: `remote_app_state` (Host push), `remote_app_focus`, `remote_app_resize`, `remote_app_move`, `remote_app_takeover`, `remote_app_quit` (requires `confirm: true`; sends graceful close to preserve save prompts), and `remote_app_quit_result`.
+  - Disconnecting stops media streams and releases held input while keeping the remote application running.

@@ -2,7 +2,7 @@ use crate::clipboard_image::{ClipboardImage, EncodedImage};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
+use deskpane_protocol::{DisplayInfo, FrostedPreview, KeyCode, MouseButton, VirtualPoint};
 use tokio::sync::broadcast;
 
 use super::DesktopBackend;
@@ -25,10 +25,18 @@ pub enum RecordedInput {
     },
 }
 
+pub type MouseMoveHook = Box<dyn FnMut(VirtualPoint) + Send>;
+/// Runs for every preview, so that a test can act during the capture.
+pub type PreviewSource = Box<dyn Fn() -> Result<FrostedPreview, String> + Send>;
+
 /// Deterministic in-memory desktop backend for automated tests and macOS loopback smoke tests.
 pub struct MockDesktopBackend {
     displays: Mutex<Vec<DisplayInfo>>,
     inputs: Mutex<Vec<RecordedInput>>,
+    cursor_pos: Mutex<Option<(i32, i32)>>,
+    constrained_cursor: Mutex<Option<(i32, i32)>>,
+    on_mouse_move: Mutex<Option<MouseMoveHook>>,
+    reject_key_up: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) on_key: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     clipboard_text: Mutex<Option<String>>,
@@ -49,6 +57,8 @@ pub struct MockDesktopBackend {
     /// Fails image writes, as when another program holds the clipboard.
     pub clipboard_busy: std::sync::atomic::AtomicBool,
     wakes: std::sync::atomic::AtomicUsize,
+    /// What `preview` returns. Without one, previews are not supported.
+    pub preview: Mutex<Option<PreviewSource>>,
 }
 
 impl Default for MockDesktopBackend {
@@ -79,6 +89,10 @@ impl Default for MockDesktopBackend {
                 },
             ]),
             inputs: Mutex::new(Vec::new()),
+            cursor_pos: Mutex::new(None),
+            constrained_cursor: Mutex::new(None),
+            on_mouse_move: Mutex::new(None),
+            reject_key_up: Default::default(),
             #[cfg(test)]
             on_key: Default::default(),
             clipboard_text: Mutex::new(None),
@@ -96,6 +110,7 @@ impl Default for MockDesktopBackend {
             after_image_read: Default::default(),
             clipboard_busy: Default::default(),
             wakes: Default::default(),
+            preview: Mutex::new(None),
         }
     }
 }
@@ -129,6 +144,24 @@ impl MockDesktopBackend {
         self.inputs.lock().unwrap().clear();
     }
 
+    /// Simulates OS cursor clamping (e.g. `ClipCursor` or elevated boundary)
+    /// where `inject_mouse_move` succeeds (`Ok(())`) yet `cursor_position()`
+    /// remains constrained at a different coordinate.
+    pub fn set_constrained_cursor(&self, pos: Option<(i32, i32)>) {
+        *self.constrained_cursor.lock().unwrap() = pos;
+    }
+
+    /// Installs an optional deterministic callback invoked during `inject_mouse_move`
+    /// (for testing mid-input control handoffs without re-entrant deadlocks).
+    pub fn set_on_mouse_move(&self, hook: Option<MouseMoveHook>) {
+        *self.on_mouse_move.lock().unwrap() = hook;
+    }
+
+    /// Simulate a temporarily inaccessible desktop during a handoff.
+    pub fn reject_key_up(&self, reject: bool) {
+        self.reject_key_up.store(reject, std::sync::atomic::Ordering::Release);
+    }
+
     /// Simulates a user on the Windows desktop copying new text (`WM_CLIPBOARDUPDATE`).
     pub fn simulate_local_clipboard_copy(&self, text: impl Into<String>) {
         let text = text.into();
@@ -160,6 +193,14 @@ impl DesktopBackend for MockDesktopBackend {
         true
     }
 
+    fn preview_supported(&self) -> bool {
+        self.preview.lock().unwrap().is_some()
+    }
+
+    fn preview(&self, _display_id: &str) -> Result<FrostedPreview, String> {
+        self.preview.lock().unwrap().as_ref().expect("supported")()
+    }
+
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
         Ok(self.displays.lock().unwrap().clone())
     }
@@ -176,6 +217,9 @@ impl DesktopBackend for MockDesktopBackend {
                 check();
             }
         }
+        if !pressed && self.reject_key_up.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("desktop temporarily inaccessible".into());
+        }
         self.inputs.lock().unwrap().push(RecordedInput::Key {
             key,
             pressed,
@@ -185,11 +229,29 @@ impl DesktopBackend for MockDesktopBackend {
     }
 
     fn inject_mouse_move(&self, point: VirtualPoint) -> Result<(), String> {
+        let mut hook = self.on_mouse_move.lock().unwrap().take();
+        if let Some(ref mut cb) = hook {
+            cb(point);
+        }
+        if let Some(cb) = hook {
+            let mut slot = self.on_mouse_move.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(cb);
+            }
+        }
+        *self.cursor_pos.lock().unwrap() = Some((point.desktop_x, point.desktop_y));
         self.inputs
             .lock()
             .unwrap()
             .push(RecordedInput::MouseMove(point));
         Ok(())
+    }
+
+    fn cursor_position(&self) -> Result<Option<(i32, i32)>, String> {
+        if let Some(pos) = *self.constrained_cursor.lock().unwrap() {
+            return Ok(Some(pos));
+        }
+        Ok(*self.cursor_pos.lock().unwrap())
     }
 
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), String> {

@@ -21,6 +21,7 @@ tempfile = "3"
 deskpane-iroh = { path = "../deskpane-iroh" }
 deskpane-media-win = { path = "../deskpane-media-win" }
 deskpane-protocol = { path = "../deskpane-protocol" }
+parking_lot = "0.12"
 png = "0.18"
 clap = { version = "4", features = ["derive"] }
 rand = "0.8"
@@ -46,6 +47,7 @@ libc = "0.2"
 vigem-client = "0.1.4"
 windows = { version = "0.58", features = [
     "Foundation_Collections", "Media_Control", "Win32_System_WinRT",
+    "Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem",
     "Win32_UI_Input_XboxController", "Win32_Storage_Packaging_Appx", "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_System_Threading"
 ] }
@@ -55,6 +57,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",

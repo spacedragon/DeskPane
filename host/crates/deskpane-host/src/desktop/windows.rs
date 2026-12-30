@@ -11,7 +11,7 @@ use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
 use tokio::sync::broadcast;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, BOOL, ERROR_ACCESS_DENIED, HANDLE, HGLOBAL, HWND,
-    LPARAM, LRESULT, RECT, WPARAM,
+    LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
@@ -39,9 +39,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, GetWindowThreadProcessId, KillTimer, RegisterClassW, SetTimer, TranslateMessage,
-    HWND_MESSAGE, MSG, WM_CLIPBOARDUPDATE, WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer, RegisterClassW,
+    SetTimer, TranslateMessage, HWND_MESSAGE, MSG, WM_CLIPBOARDUPDATE, WM_TIMER, WNDCLASSW,
 };
 
 use crate::elevation::{is_process_elevated, UipiWarnRateLimiter};
@@ -192,6 +192,14 @@ impl DesktopBackend for WindowsDesktopBackend {
         Ok(displays)
     }
 
+    fn preview_supported(&self) -> bool {
+        true
+    }
+
+    fn preview(&self, display_id: &str) -> Result<deskpane_protocol::FrostedPreview, String> {
+        deskpane_media_win::capture::still::frosted(display_id)
+    }
+
     fn wake_displays(&self) {
         // The pointer moves by one pixel and back.
         for dx in [1, -1] {
@@ -254,6 +262,15 @@ impl DesktopBackend for WindowsDesktopBackend {
             },
         };
         self.send_input(input)
+    }
+
+    fn cursor_position(&self) -> Result<Option<(i32, i32)>, String> {
+        let mut pt = POINT { x: 0, y: 0 };
+        let ok = unsafe { GetCursorPos(&mut pt) };
+        if ok == 0 {
+            return Err("GetCursorPos failed".into());
+        }
+        Ok(Some((pt.x, pt.y)))
     }
 
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), String> {

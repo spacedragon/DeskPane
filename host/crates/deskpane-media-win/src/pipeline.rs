@@ -11,7 +11,7 @@ mod budget;
 mod cadence;
 mod pacing;
 mod generation;
-pub use generation::CaptureGeneration;
+pub use generation::{CaptureGeneration, WindowCapture};
 #[cfg(windows)]
 mod capture_worker;
 #[cfg(any(windows, target_os = "linux", test))]
@@ -83,6 +83,7 @@ impl RecoveryControl {
 
 #[derive(Debug, Clone)]
 pub struct StreamPipelineConfig {
+    pub window_capture: Option<WindowCapture>,
     pub recovery: Option<Arc<RecoveryControl>>,
     pub stream_id: u16,
     pub target: CaptureTarget,
@@ -187,6 +188,23 @@ pub enum StreamPipelineEvent {
         stream_id: u16,
         reason: String,
     },
+    /// Updated effective virtual-desktop capture bounds for a single-window stream
+    /// (covering the main window plus any composited owned menus/dialogs).
+    CompositeRect {
+        stream_id: u16,
+        rect: deskpane_protocol::RemoteWindowRect,
+    },
+    /// Bound single window is temporarily minimized, protected, or uncapturable.
+    /// Picture and input must pause; never falls back to full desktop.
+    WindowUnavailable {
+        stream_id: u16,
+        reason: String,
+    },
+    /// Bound single window closed or its handle was recycled.
+    WindowClosed {
+        stream_id: u16,
+        reason: String,
+    },
     Error {
         stream_id: u16,
         message: String,
@@ -235,28 +253,39 @@ pub fn spawn_display_stream_pipeline<F>(
 where
     F: FnMut(StreamPipelineEvent) -> bool + Send + 'static,
 {
-    let display_id = match &config.target {
-        CaptureTarget::Display { display_id } => display_id.clone(),
-        CaptureTarget::Window { .. } => {
-            return Err("CaptureTarget::Window is reserved for M4 and unsupported in M1".into());
-        }
-    };
-
     let stop = Arc::new(AtomicBool::new(false));
     let force_idr = Arc::new(AtomicBool::new(true));
     let stop_thread = stop.clone();
     let idr_thread = force_idr.clone();
 
+    let target = config.target.clone();
     let join = std::thread::Builder::new()
         .name(format!("deskpane-encode-s{}", config.stream_id))
-        .spawn(move || {
-            run_windows_display_pipeline(
-                config,
-                display_id,
-                stop_thread,
-                idr_thread,
-                &mut on_event,
-            );
+        .spawn(move || match target {
+            CaptureTarget::Display { display_id } => {
+                run_windows_display_pipeline(
+                    config,
+                    display_id,
+                    stop_thread,
+                    idr_thread,
+                    &mut on_event,
+                );
+            }
+            CaptureTarget::Window {
+                hwnd,
+                pid,
+                include_popups,
+            } => {
+                run_windows_window_pipeline(
+                    config,
+                    hwnd,
+                    pid,
+                    include_popups,
+                    stop_thread,
+                    idr_thread,
+                    &mut on_event,
+                );
+            }
         })
         .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
 
@@ -1270,6 +1299,356 @@ fn run_windows_display_pipeline<F>(
     }
 }
 
+/// Strictly monotonic timestamp wrapper over the capture backend's QPC time base
+/// so moving captured frames and static-screen IDR keyframes share one clock origin
+/// and never jump backward.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct MonotonicCaptureClock {
+    last_ts_us: u64,
+}
+
+#[cfg(any(windows, test))]
+impl MonotonicCaptureClock {
+    fn next(&mut self, sample_us: u64) -> u64 {
+        let ts = if self.last_ts_us == 0 {
+            sample_us
+        } else {
+            sample_us.max(self.last_ts_us.saturating_add(1))
+        };
+        self.last_ts_us = ts;
+        ts
+    }
+}
+
+/// Idle-tick helper for single-window pipelines: drains delayed encoder outputs
+/// on static screens and services an explicit `force_idr` request from the last
+/// converted surface when available.
+#[cfg(any(windows, test))]
+fn drain_window_idle_step<C: ?Sized, S, F, E>(
+    ctx: &mut C,
+    force_idr: &AtomicBool,
+    last_surface: Option<&S>,
+    encode_idr: impl FnOnce(&mut C, &S) -> Result<Vec<F>, E>,
+    drain_ready: impl FnOnce(&mut C) -> Result<Vec<F>, E>,
+) -> Result<Vec<F>, E> {
+    if force_idr.load(Ordering::Acquire) {
+        if let Some(surface) = last_surface {
+            force_idr.store(false, Ordering::Release);
+            return encode_idr(ctx, surface);
+        }
+    }
+    drain_ready(ctx)
+}
+
+/// Isolated single-window WGC capture -> D3D11 NV12 -> hardware/MFT encoder pipeline.
+/// Never falls back to full-desktop DXGI capture on any error, minimize, or protection state.
+#[cfg(windows)]
+fn run_windows_window_pipeline<F>(
+    config: StreamPipelineConfig,
+    hwnd: u64,
+    pid: u32,
+    include_popups: bool,
+    stop: Arc<AtomicBool>,
+    force_idr: Arc<AtomicBool>,
+    on_event: &mut F,
+) where
+    F: FnMut(StreamPipelineEvent) -> bool,
+{
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    use crate::{
+        capture::{wgc::WgcCaptureBackend, CaptureBackend, CaptureError},
+        color::d3d11_nv12::D3d11Nv12Converter,
+        encode::{create_encoder_with_diagnostics, policy},
+    };
+
+    let Some(capture) = config.window_capture.as_ref() else {
+        let _ = on_event(StreamPipelineEvent::Error {
+            stream_id: config.stream_id,
+            message: "missing window capture permit".into(),
+        });
+        return;
+    };
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let com_initialized = com_hr.is_ok();
+    let stream_id = config.stream_id;
+    let fps = config.max_fps.clamp(15, 120);
+    let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+    let mut last_unavailable_reason: Option<String> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        // Bind before creating the frame pool. On retirement drop the pool,
+        // converter, cached surface and codec together, including delayed output.
+        let Some(generation) = capture.snapshot() else {
+            std::thread::sleep(Duration::from_millis(16));
+            continue;
+        };
+        let mut backend = match WgcCaptureBackend::new(
+            stream_id,
+            hwnd,
+            pid,
+            include_popups,
+            config.cursor_mode,
+        ) {
+            Ok(b) => {
+                last_unavailable_reason = None;
+                b
+            }
+            Err(CaptureError::WindowClosed(_)) => {
+                let _ = on_event(StreamPipelineEvent::WindowClosed {
+                    stream_id,
+                    reason: "deskpane:app_window_closed".into(),
+                });
+                break;
+            }
+            Err(err) => {
+                let reason = match err {
+                    CaptureError::WindowMinimized(_) => "deskpane:app_window_minimized",
+                    CaptureError::WindowProtected(_) => "deskpane:app_window_protected",
+                    _ => "deskpane:app_capture_failed",
+                }
+                .to_string();
+                if last_unavailable_reason.as_deref() != Some(reason.as_str()) {
+                    last_unavailable_reason = Some(reason.clone());
+                    if !on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason }) {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(180));
+                continue;
+            }
+        };
+
+        let (mut cur_w, mut cur_h) = backend.dimensions();
+        let initial_bps = |tier: EncoderTier| {
+            config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
+                quality::initial_target(ctrl.target_bps.load(Ordering::Acquire), tier)
+            })
+        };
+
+        let open_encode = |backend: &WgcCaptureBackend, w: u32, h: u32| {
+            let conv = D3d11Nv12Converter::new(
+                backend.device(),
+                backend.context(),
+                w,
+                h,
+                config.color_matrix,
+            )?;
+            let (enc, diag) = create_encoder_with_diagnostics(
+                backend.device(),
+                (w, h),
+                fps,
+                &config.codec_prefs,
+                config.recovery.is_some(),
+                config.color_matrix,
+                policy::PixelFormat::Nv12,
+                None,
+                initial_bps,
+            )
+            .map_err(|(e, _)| e.to_string())?;
+            Ok::<_, String>((conv, enc, diag))
+        };
+
+        let (mut converter, mut encoder, diag) = match open_encode(&backend, cur_w, cur_h) {
+            Ok(ok) => ok,
+            Err(err) => {
+                tracing::warn!(stream_id, %err, "single-window encoder open failed");
+                if !on_event(StreamPipelineEvent::WindowUnavailable {
+                    stream_id,
+                    reason: "deskpane:app_capture_failed".into(),
+                }) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
+
+        if !on_event(StreamPipelineEvent::EncoderDiagnostics {
+            stream_id,
+            diagnostics: diag.to_wire(),
+        }) {
+            break;
+        }
+        let mut started = false;
+        let mut last_rect = None;
+        let mut next_due = Instant::now();
+        let mut capture_clock = MonotonicCaptureClock::default();
+        let mut closed = false;
+        while generation.current() && !stop.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now < next_due {
+                std::thread::sleep((next_due - now).min(Duration::from_millis(4)));
+                continue;
+            }
+            next_due = now + frame_interval;
+
+            let frame = match backend.acquire_frame(16) {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    // Drain any delayed encoder output even on a static screen,
+                    // and fulfill an explicit IDR request from the last converted surface
+                    // using the same QPC capture time base as moving frames.
+                    let last_nv12 = converter.last_output_texture().cloned();
+                    let static_ts_us = backend.now_capture_ts_us();
+                    let pending = drain_window_idle_step(
+                        &mut encoder,
+                        &force_idr,
+                        last_nv12.as_ref(),
+                        |enc, surface| {
+                            let ts = capture_clock.next(static_ts_us);
+                            enc.encode_nv12(surface, ts, true)
+                        },
+                        |enc| enc.drain_ready(),
+                    );
+                    match pending {
+                        Ok(frames) => {
+                            for encoded in frames {
+                                if !on_event(StreamPipelineEvent::CapturedFrame(encoded, generation.clone())) {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            if closed {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(stream_id, %err, "single-window idle drain failed");
+                            let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                                stream_id,
+                                reason: "deskpane:app_capture_failed".into(),
+                            });
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Err(CaptureError::WindowClosed(_)) => {
+                    let _ = on_event(StreamPipelineEvent::WindowClosed {
+                        stream_id,
+                        reason: "deskpane:app_window_closed".into(),
+                    });
+                    closed = true;
+                    break;
+                }
+                Err(err) => {
+                    let reason = match err {
+                        CaptureError::WindowMinimized(_) => "deskpane:app_window_minimized",
+                        CaptureError::WindowProtected(_) => "deskpane:app_window_protected",
+                        _ => "deskpane:app_capture_failed",
+                    }
+                    .to_string();
+                    last_unavailable_reason = Some(reason.clone());
+                    let _ = on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason });
+                    break;
+                }
+            };
+
+            if !generation.current() {
+                break;
+            }
+            let rect = backend.composite_rect();
+            if Some(rect) != last_rect {
+                last_rect = Some(rect);
+                if !on_event(StreamPipelineEvent::CompositeRect { stream_id, rect }) {
+                    closed = true;
+                    break;
+                }
+            }
+
+            if (frame.width, frame.height) != (cur_w, cur_h) {
+                cur_w = frame.width;
+                cur_h = frame.height;
+                match open_encode(&backend, cur_w, cur_h) {
+                    Ok((next_conv, next_enc, next_diag)) => {
+                        converter = next_conv;
+                        encoder = next_enc;
+                        force_idr.store(true, Ordering::Release);
+                        let _ = on_event(StreamPipelineEvent::EncoderDiagnostics {
+                            stream_id,
+                            diagnostics: next_diag.to_wire(),
+                        });
+                        started = false;
+                    }
+                    Err(err) => {
+                        tracing::warn!(stream_id, %err, "single-window resize encoder reopen failed");
+                        let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                            stream_id,
+                            reason: "deskpane:app_capture_failed".into(),
+                        });
+                        break;
+                    }
+                }
+            }
+
+            // Announce the actual canvas once the first frame is known.
+            // A resize can retire this run, even for identical coded dimensions.
+            if !started {
+                if !on_event(StreamPipelineEvent::Started {
+                    stream_id,
+                    codec: encoder.codec(),
+                    tier: encoder.tier(),
+                    width: cur_w,
+                    height: cur_h,
+                    fps,
+                }) {
+                    closed = true;
+                    break;
+                }
+                if !generation.current() {
+                    break;
+                }
+                started = true;
+            }
+            let nv12 = match converter.convert(&frame.texture, None) {
+                Ok(tex) => tex,
+                Err(err) => {
+                    tracing::warn!(stream_id, %err, "single-window NV12 convert failed");
+                    let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                        stream_id,
+                        reason: "deskpane:app_capture_failed".into(),
+                    });
+                    break;
+                }
+            };
+            let need_idr = frame.force_idr || force_idr.swap(false, Ordering::AcqRel);
+            let frame_ts_us = capture_clock.next(frame.capture_ts_us);
+            match encoder.encode_nv12(&nv12, frame_ts_us, need_idr) {
+                Ok(frames) => {
+                    for encoded in frames {
+                        if !on_event(StreamPipelineEvent::CapturedFrame(encoded, generation.clone())) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if closed {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(stream_id, %err, "single-window encode failed");
+                    let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                        stream_id,
+                        reason: "deskpane:app_capture_failed".into(),
+                    });
+                    break;
+                }
+            }
+        }
+        if closed {
+            break;
+        }
+    }
+
+    let _ = on_event(StreamPipelineEvent::Stopped { stream_id });
+    if com_initialized {
+        unsafe { CoUninitialize() };
+    }
+}
+
 // Use the codec's sample-time field as a unique submission ID, in real
 // microseconds to preserve codec timing. Capture times need not be ordered
 // or unique and are restored before any output leaves the codec boundary.
@@ -1598,4 +1977,71 @@ fn repairs_keep_their_request_until_current_pixels_exist() {
     let frame = pacer.resolve(start + std::time::Duration::from_millis(9), force, None,None,|_|false);
     assert_eq!(frame.frame, Some(2));
     assert!(!pacer.has_waiting());
+}
+
+#[test]
+fn window_idle_step_drains_delayed_final_frame_and_services_static_idr() {
+    let force_idr = AtomicBool::new(false);
+    let mut delayed_queue = vec![42u32];
+
+    // Static screen (`acquire_frame` returned `Ok(None)`): delayed encoder frame must still drain.
+    let drained = drain_window_idle_step(
+        &mut delayed_queue,
+        &force_idr,
+        Some(&"last_nv12"),
+        |_, _| -> Result<Vec<u32>, &'static str> { panic!("unexpected IDR encode") },
+        |q| Ok(std::mem::take(q)),
+    )
+    .unwrap();
+    assert_eq!(drained, vec![42]);
+    assert!(delayed_queue.is_empty());
+
+    // Explicit `force_idr` on a static screen re-encodes from the last surface and clears flag.
+    force_idr.store(true, Ordering::Release);
+    let idr_frames = drain_window_idle_step(
+        &mut delayed_queue,
+        &force_idr,
+        Some(&"last_nv12"),
+        |_, surface| {
+            assert_eq!(*surface, "last_nv12");
+            Ok::<_, &'static str>(vec![99u32])
+        },
+        |_| Ok(Vec::new()),
+    )
+    .unwrap();
+    assert_eq!(idr_frames, vec![99]);
+    assert!(!force_idr.load(Ordering::Acquire));
+
+    // When no previous surface exists yet, `force_idr` stays armed while draining ready output.
+    force_idr.store(true, Ordering::Release);
+    let no_surface = drain_window_idle_step::<Vec<u32>, &str, u32, &'static str>(
+        &mut delayed_queue,
+        &force_idr,
+        None,
+        |_, _| panic!("cannot re-encode without surface"),
+        |_| Ok(vec![7]),
+    )
+    .unwrap();
+    assert_eq!(no_surface, vec![7]);
+    assert!(force_idr.load(Ordering::Acquire));
+
+    // Verify QPC-origin timestamps remain strictly monotonic across moving -> static IDR -> moving frames.
+    let mut clock = MonotonicCaptureClock::default();
+    let t1 = clock.next(500_000_000_000);
+    let t2 = clock.next(500_000_016_667);
+    let mut static_ts = 0u64;
+    force_idr.store(true, Ordering::Release);
+    let _ = drain_window_idle_step(
+        &mut delayed_queue,
+        &force_idr,
+        Some(&"last_nv12"),
+        |_, _| {
+            static_ts = clock.next(500_000_016_667); // same QPC tick on idle still strictly advances
+            Ok::<_, &'static str>(vec![1u32])
+        },
+        |_| Ok(Vec::new()),
+    )
+    .unwrap();
+    let t3 = clock.next(500_000_033_334);
+    assert!(t1 < t2 && t2 < static_ts && static_ts < t3);
 }

@@ -333,6 +333,7 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
             reason: "packet_loss".into(),
         })),
         WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+            window_epoch: None,
             stream_id: 0,
             state: VideoStreamState::SecureDesktopProtected,
             codec: Some(VideoCodec::Hevc),
@@ -373,6 +374,7 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
     assert!(!reencoded.contains("encoder_diagnostics"));
 
     let diag_msg = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        window_epoch: None,
         stream_id: 0,
         state: VideoStreamState::Running,
         codec: Some(VideoCodec::Hevc),
@@ -887,6 +889,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
     assert_eq!(decode_frame(&encode_frame(&policy).unwrap()).unwrap(), policy);
 
     let status_444 = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        window_epoch: None,
         stream_id: 0,
         state: VideoStreamState::Running,
         codec: Some(VideoCodec::Hevc),
@@ -905,6 +908,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
     );
 
     let status_fallback = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        window_epoch: None,
         stream_id: 0,
         state: VideoStreamState::Running,
         codec: Some(VideoCodec::Hevc),
@@ -1419,4 +1423,274 @@ fn host_window_source_updates_are_optional_and_distinct_from_capture() {
         assert_eq!((legacy.captured, legacy.sent), (30, 29));
         assert_eq!(serde_json::from_value::<HostWindow>(json).unwrap(), new);
     }
+}
+
+#[test]
+fn remote_app_protocol_roundtrip_validation_and_backward_compat() {
+    use deskpane_protocol::{
+        map_normalized_to_window_virtual_desktop, AppCatalogWelcome, Capabilities, Hello,
+        RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppFocus, RemoteAppLifecycleState,
+        RemoteAppQuit, RemoteAppResize, RemoteAppStateUpdate, RemoteAppTarget, RemoteAppWelcome,
+        RemoteWindowInfo, RemoteWindowRect, SessionRequest, Welcome,
+    };
+
+    // Default capabilities omit remote_apps and remote_app_audio for legacy compatibility.
+    let default_caps = serde_json::to_value(Capabilities::default()).unwrap();
+    assert!(default_caps.get("remote_apps").is_none());
+    assert!(default_caps.get("remote_app_audio").is_none());
+
+    // Valid opaque IDs pass; arbitrary paths / commands / shell injection are rejected at wire validation.
+    let valid_launch = WireMessage::v1(MessageBody::Hello(Hello {
+        client_id: "mac-1".into(),
+        client_name: "Mac".into(),
+        auth_token: "tok".into(),
+        capabilities: Capabilities {
+            remote_apps: true,
+            remote_app_audio: true,
+            video_stream: true,
+            audio_stream: true,
+            ..Default::default()
+        },
+        session: Some(SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Launch {
+                app_id: "app:notepad_01ab".into(),
+            },
+            stream_id: Some(7),
+        }),
+    }));
+    let encoded = encode_frame(&valid_launch).unwrap();
+    assert_eq!(decode_frame(&encoded).unwrap(), valid_launch);
+
+    for bad_id in [
+        "",
+        "C:\\Windows\\System32\\cmd.exe",
+        "/bin/sh -c id",
+        "../evil",
+        "notepad.exe /A",
+        "app;calc",
+    ] {
+        let bad = WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: "mac-1".into(),
+            client_name: "Mac".into(),
+            auth_token: "tok".into(),
+            capabilities: Capabilities::default(),
+            session: Some(SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Launch {
+                    app_id: bad_id.into(),
+                },
+                stream_id: Some(1),
+            }),
+        }));
+        assert!(
+            matches!(encode_frame(&bad), Err(FrameError::Validation(_))),
+            "disallowed app_id must fail validation: {bad_id:?}"
+        );
+    }
+
+    // Stream ID 0 (display) and 65535 (broadcast) are rejected for single-app sessions.
+    for bad_stream in [0u16, u16::MAX] {
+        let bad_resize = WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+            stream_id: bad_stream,
+            width: 1280,
+            height: 720,
+        }));
+        assert!(matches!(
+            encode_frame(&bad_resize),
+            Err(FrameError::Validation(_))
+        ));
+    }
+
+    // Welcome with remote_app / app_catalog roundtrips and omits optional fields when None.
+    let win = RemoteWindowInfo {
+        window_id: "win:00010a20:4242:99".into(),
+        hwnd: 0x00010a20,
+        pid: 4242,
+        app_id: Some("app:notepad_01ab".into()),
+        app_name: "Notepad".into(),
+        title: "notes.txt - Notepad".into(),
+        x: -1200,
+        y: 120,
+        width: 960,
+        height: 640,
+        dpi_scale: 1.5,
+        minimized: false,
+        elevated: false,
+        protected: false,
+        attachable: true,
+        unavailable_reason: None,
+        composite_rect: Some(RemoteWindowRect {
+            x: -1200,
+            y: 120,
+            width: 1040,
+            height: 700,
+        }),
+    };
+    let catalog_welcome = Welcome {
+        route_ticket: None,
+        session_id: "cat-1".into(),
+        host_id: "host-1".into(),
+        host_name: "WinHost".into(),
+        capabilities: Capabilities {
+            remote_apps: true,
+            ..Default::default()
+        },
+        heartbeat_interval_ms: 2000,
+        heartbeat_timeout_ms: 6000,
+        control_enabled: true,
+        clipboard_enabled: false,
+        selected_display: None,
+        displays: vec![],
+        terminal: None,
+        file_transfer: None,
+        app_catalog: Some(Box::new(AppCatalogWelcome {
+            session_id: "cat-1".into(),
+            apps: vec![RemoteAppEntry {
+                app_id: "app:notepad_01ab".into(),
+                name: "Notepad".into(),
+                publisher: Some("Microsoft".into()),
+                category: Some("Accessories".into()),
+                launchable: true,
+            }],
+            windows: vec![win.clone()],
+        })),
+        remote_app: None,
+    };
+    let msg = WireMessage::v1(MessageBody::Welcome(catalog_welcome));
+    let raw = encode_frame(&msg).unwrap();
+    assert_eq!(decode_frame(&raw).unwrap(), msg);
+
+    for body in [
+        MessageBody::ListRemoteApps,
+        MessageBody::RemoteAppFocus(RemoteAppFocus {
+            stream_id: 3,
+            restore: true,
+        }),
+        MessageBody::RemoteAppResize(RemoteAppResize {
+            stream_id: 3,
+            width: 1024,
+            height: 768,
+        }),
+        MessageBody::RemoteAppQuit(RemoteAppQuit {
+            stream_id: 3,
+            confirm: true,
+        }),
+        MessageBody::RemoteAppTakeover,
+        MessageBody::RemoteAppState(RemoteAppStateUpdate {
+            stream_id: 3,
+            state: RemoteAppLifecycleState::Active,
+            window: Some(win.clone()),
+            audio_isolation: RemoteAppAudioIsolation::Unavailable {
+                reason: "deskpane:app_audio_shared_process".into(),
+            },
+            read_only: false,
+            focused: true,
+            reason: None,
+        }),
+    ] {
+        let m = WireMessage::v1(body);
+        assert_eq!(
+            deskpane_protocol::MessagePriority::for_message(&m),
+            deskpane_protocol::MessagePriority::Control
+        );
+        let framed = encode_frame(&m).unwrap();
+        assert_eq!(decode_frame(&framed).unwrap(), m);
+    }
+
+    // RemoteAppWelcome roundtrip.
+    let app_welcome = RemoteAppWelcome {
+        session_id: "app-s1".into(),
+        stream_id: 3,
+        window: win.clone(),
+        audio_isolation: RemoteAppAudioIsolation::Available { pid: 4242 },
+        disabled_features: vec!["deskpane:app_disabled_clipboard".into()],
+        read_only: false,
+    };
+    let val = serde_json::to_value(&app_welcome).unwrap();
+    assert_eq!(
+        serde_json::from_value::<RemoteAppWelcome>(val).unwrap(),
+        app_welcome
+    );
+
+    // Coordinate mapping strictly clamps inside the bound window across negative multi-monitor coordinates.
+    let displays = vec![
+        DisplayInfo {
+            id: "LEFT".into(),
+            name: "Left".into(),
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi_scale: 1.5,
+            is_primary: false,
+        },
+        DisplayInfo {
+            id: "MAIN".into(),
+            name: "Main".into(),
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            dpi_scale: 1.0,
+            is_primary: true,
+        },
+    ];
+    let rect = win.effective_rect();
+    let tl = map_normalized_to_window_virtual_desktop(0.0, 0.0, rect, &displays).unwrap();
+    assert_eq!((tl.desktop_x, tl.desktop_y), (-1200, 120));
+    let br = map_normalized_to_window_virtual_desktop(2.0, 2.0, rect, &displays).unwrap();
+    assert_eq!(
+        (br.desktop_x, br.desktop_y),
+        (rect.x + rect.width as i32 - 1, rect.y + rect.height as i32 - 1)
+    );
+}
+
+#[test]
+fn a_snapshot_is_only_a_blurred_field_and_its_request_is_unknown_to_older_hosts() {
+    use deskpane_protocol::{DesktopSnapshot, FrostedPreview, SessionRequest};
+    let request = serde_json::to_value(SessionRequest::Snapshot).unwrap();
+    assert_eq!(request, serde_json::json!({ "kind": "snapshot" }));
+    // Older Hosts have no such variant. Any unknown kind fails to parse, so
+    // they never fall back to a desktop session.
+    assert!(serde_json::from_str::<SessionRequest>(r#"{"kind":"future"}"#).is_err());
+
+    let preview = FrostedPreview::from_bgra(128, 80, 512, &[90; 128 * 80 * 4]).unwrap();
+    let message = WireMessage::v1(MessageBody::DesktopSnapshot(DesktopSnapshot { preview }));
+    let json = serde_json::to_string(&message).unwrap();
+    assert!(json.len() < 500 && json.contains(&preview.encode()));
+    assert_eq!(serde_json::from_str::<WireMessage>(&json).unwrap(), message);
+    // A picture file or an unknown format is no answer at all.
+    for other in ["/9j/4AAQSkZJRg==", &preview.encode().replace("frost1:", "frost2:")] {
+        let json = json.replace(&preview.encode(), other);
+        assert!(serde_json::from_str::<WireMessage>(&json).is_err());
+    }
+}
+
+#[test]
+fn window_epoch_round_trips_with_legacy_video_status_readers() {
+    use deskpane_protocol::VideoStreamState;
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct LegacyRunning {
+        stream_id: u16,
+        state: VideoStreamState,
+        width: u32,
+        height: u32,
+    }
+    let legacy = serde_json::json!({
+        "version": 1, "type": "video_stream_status",
+        "payload": {"stream_id": 52, "state": "running", "width": 960, "height": 640}
+    });
+    let mut current: WireMessage = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&current).unwrap(), legacy);
+    let MessageBody::VideoStreamStatus(status) = &mut current.body else { panic!() };
+    assert_eq!(status.window_epoch, None);
+    status.window_epoch = Some(42);
+    let mut encoded = serde_json::to_value(&current).unwrap();
+    assert_eq!(encoded["payload"]["window_epoch"], 42);
+    assert_eq!(serde_json::from_value::<WireMessage>(encoded.clone()).unwrap(), current);
+
+    // Read a new payload with the pre-epoch shape and send it back.
+    let old: LegacyRunning = serde_json::from_value(encoded["payload"].take()).unwrap();
+    encoded["payload"] = serde_json::to_value(old).unwrap();
+    let received: WireMessage = serde_json::from_value(encoded).unwrap();
+    assert_eq!(serde_json::to_value(received).unwrap(), legacy);
 }

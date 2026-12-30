@@ -23,6 +23,7 @@ pub mod linux;
 pub mod local;
 mod logging;
 pub mod pairing;
+pub mod remote_app;
 pub mod preview {
     use deskpane_protocol::FrostedPreview;
 
@@ -41,6 +42,7 @@ pub mod session;
 mod temporary;
 mod webrtc;
 mod session_images;
+mod snapshot;
 pub mod terminal;
 pub mod update;
 pub mod video_stream;

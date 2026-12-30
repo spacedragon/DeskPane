@@ -913,6 +913,7 @@ dependencies = [
  "evdev",
  "libc",
  "openh264-sys2",
+ "parking_lot",
  "png",
  "portable-pty",
  "rand 0.8.8",

@@ -1027,6 +1027,7 @@ impl HostRuntime {
                     let _ = self.disable_linux_share(Some(&old.client_id), false);
                     self.terminals.close_client(&old.client_id);
                     self.file_transfers.close_client(&old.client_id);
+                    self.remote_apps.close_client(&old.client_id);
                     self.file_clipboard_offers.clear_client(&old.client_id);
                     self.image_transfers.clear_client(&old.client_id);
                     if let Some(relay) = &self.service_clipboard {
@@ -1077,6 +1078,7 @@ impl HostRuntime {
                 let _ = self.disable_linux_share(None, false);
                 self.terminals.close_all();
                 self.file_transfers.close_all();
+                self.remote_apps.pause();
                 self.file_clipboard_offers.clear_all();
                 self.image_transfers.withdraw();
                 if let Some(relay) = &self.service_clipboard {
@@ -1086,6 +1088,8 @@ impl HostRuntime {
                 if let Some(gate) = &self.service_gate {
                     gate.send_if_modified(std::mem::take);
                 }
+            } else {
+                self.remote_apps.resume();
             }
             let _ = self
                 .control_tx

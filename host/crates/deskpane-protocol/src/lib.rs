@@ -8,6 +8,7 @@ pub mod media;
 pub mod messages;
 pub mod priority;
 mod preview;
+pub mod remote_app;
 pub mod session_key;
 pub use preview::FrostedPreview;
 
@@ -54,7 +55,7 @@ pub use messages::{
     HostUpdate, HostUpdateStatus, UpdateFailure,
     AppScene, Scene, HostWindow, VideoPolicy, VideoHealth, VideoPresented, VideoStartup,
     AudioCaptureMode, AudioCodec, AudioStreamState, AudioStreamStatus, Capabilities, CaptureTarget,
-    ClipboardAck, ClipboardToggle, ClipboardUpdate, ControlState, DisplayState, ErrorCode,
+    ClipboardAck, ClipboardToggle, ClipboardUpdate, ControlState, DesktopSnapshot, DisplayState, ErrorCode,
     ErrorMessage, Hello, InputEvent, InputEventMessage, InputTarget, MessageBody, PairRequest,
     PairResponse, Ping, Pong, ReleaseAllInput, RequestIdr, SelectDisplay, SessionRequest,
     StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, TerminalClose,
@@ -67,3 +68,14 @@ pub use messages::{
 };
 pub use messages::{decode_terminal_bytes, encode_terminal_bytes, GamepadMessage, GamepadState};
 pub use priority::{MessagePriority, PrioritizedOutboundQueue};
+pub use remote_app::{
+    map_normalized_to_window_virtual_desktop, validate_opaque_remote_id,
+    validate_remote_app_resize, validate_remote_app_stream_id, AppCatalogWelcome,
+    RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppFocus, RemoteAppLifecycleState,
+    RemoteAppMove, RemoteAppQuit, RemoteAppQuitResult, RemoteAppResize, RemoteAppStateUpdate,
+    RemoteAppTarget, RemoteAppWelcome, RemoteAppsList, RemoteWindowInfo, RemoteWindowRect,
+    REMOTE_APP_MAX_CATALOG_ENTRIES, REMOTE_APP_MAX_HEIGHT, REMOTE_APP_MAX_ID_BYTES,
+    REMOTE_APP_MAX_STREAM_ID, REMOTE_APP_MAX_TEXT_BYTES, REMOTE_APP_MAX_WIDTH,
+    REMOTE_APP_MAX_WINDOWS, REMOTE_APP_MIN_HEIGHT, REMOTE_APP_MIN_STREAM_ID,
+    REMOTE_APP_MIN_WIDTH,
+};
