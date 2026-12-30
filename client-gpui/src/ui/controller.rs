@@ -204,6 +204,7 @@ pub struct AppController {
     pub shared_video: Arc<SharedBridgeState>,
     pub host_client: Arc<HostSessionClient>,
     pub mcp: Arc<crate::mcp::McpService>,
+    mcp_desktop_pairing: Option<uuid::Uuid>,
     mcp_ui_digest: (u64, usize, usize, u64, u64),
     pub(crate) pairings: Arc<Pairings>,
     _pairing_task: Task<()>,
@@ -627,6 +628,7 @@ impl AppController {
             shared_video,
             host_client,
             mcp,
+            mcp_desktop_pairing: None,
             mcp_ui_digest: (0, 0, 0, 0, 0),
             pairings,
             _pairing_task: pairing_task,
@@ -939,6 +941,7 @@ impl AppController {
         let desktop = mcp_desktop_session_snapshot(
             self.is_session_open(),
             self.session_host_id(),
+            self.mcp_desktop_pairing,
             self.effective_control_state(),
         );
         self.mcp.set_desktop_session(desktop);
@@ -3129,6 +3132,7 @@ impl AppController {
         let expected = self.host_update.expected_identity(Some(&record.host_id));
         let recovering = expected.is_some();
         let frosted_preview = self.legacy_preview(&record);
+        self.mcp_desktop_pairing = self.mcp.sessions.pairing_for(&record, &self.store_data.client_id);
         self.previews.session = (!crate::model::store::is_visit(&record.host_id))
             .then(|| record.effective_pairing(&self.store_data.client_id).into_owned());
         let session = self.host_client.connect_desktop(
@@ -3171,6 +3175,7 @@ impl AppController {
     }
 
     fn clear_desktop_access(&mut self) {
+        self.mcp_desktop_pairing = None;
         self.previews.session = None;
         self.desktop_access = DesktopAccess::default();
         self.host_control_enabled = false;
@@ -4825,12 +4830,15 @@ fn missing_name(host: &PairedHostRecord, welcome_name: &str) -> Option<Change> {
 fn mcp_desktop_session_snapshot(
     session_open: bool,
     session_host_id: Option<&str>,
+    pairing: Option<uuid::Uuid>,
     control_state: ControlState,
 ) -> Option<crate::mcp::sessions::DesktopSessionSnapshot> {
+    let pairing_generation = pairing?;
     session_open
         .then_some(session_host_id)
         .flatten()
         .map(|host_id| crate::mcp::sessions::DesktopSessionSnapshot {
+            pairing_generation,
             host_id: host_id.to_string(),
             control_state,
         })
@@ -5014,12 +5022,14 @@ mod tests {
         assert!(super::mcp_desktop_session_snapshot(
             false,
             Some("host-standby"),
+            Some(uuid::Uuid::new_v4()),
             super::ControlState::Controlling,
         )
         .is_none());
         let open = super::mcp_desktop_session_snapshot(
             true,
             Some("host-open"),
+            Some(uuid::Uuid::new_v4()),
             super::ControlState::Paused,
         )
         .expect("open desktop session must be reported");

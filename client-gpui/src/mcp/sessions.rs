@@ -153,6 +153,7 @@ impl TerminalOpError {
 
 #[derive(Debug, Clone)]
 pub struct DesktopSessionSnapshot {
+    pub pairing_generation: Uuid,
     pub host_id: String,
     pub control_state: ControlState,
 }
@@ -622,12 +623,60 @@ impl SessionRegistry {
                 invalidated.push(host_id.clone());
             }
         }
+        // Unpublish all stale state before exposing the replacement pairing.
+        // Only MCP owns a shell's lifetime. Detach user mirrors without
+        // touching the user's live terminal connection or desktop.
+        let mut managed = Vec::new();
+        if !invalidated.is_empty() {
+            if state
+                .desktop
+                .as_ref()
+                .is_some_and(|d| invalidated.contains(&d.host_id))
+            {
+                state.desktop = None;
+            }
+            state.terminals.retain(|_, entry| {
+                if !invalidated.contains(&entry.mirror.host_id) {
+                    return true;
+                }
+                if entry.mirror.owner == TerminalOwner::Mcp {
+                    managed.push((entry.mirror.clone(), entry.sink.clone()));
+                }
+                false
+            });
+        }
         state.hosts = next;
+        drop(state);
+        for (mirror, sink) in managed {
+            mirror.mark_closed();
+            sink.close();
+        }
         invalidated
     }
 
     pub fn set_desktop_session(&self, snapshot: Option<DesktopSessionSnapshot>) {
-        self.state.lock().desktop = snapshot;
+        let mut state = self.state.lock();
+        if let Some(desktop) = &snapshot
+            && state
+                .hosts
+                .get(&desktop.host_id)
+                .is_none_or(|entry| entry.generation != desktop.pairing_generation)
+        {
+            return;
+        }
+        state.desktop = snapshot;
+    }
+
+    /// Capture once when a desktop dial or terminal workspace starts. A late
+    /// report must never obtain a fresh generation just by naming a Host.
+    pub fn pairing_for(&self, record: &PairedHostRecord, client_id: &str) -> Option<Uuid> {
+        let pairing = record.effective_pairing(client_id);
+        self.state
+            .lock()
+            .hosts
+            .get(&record.host_id)
+            .filter(|entry| entry.record.same_pairing(&pairing))
+            .map(|entry| entry.generation)
     }
 
     pub fn is_host_paired(&self, host_id: &str) -> bool {
@@ -747,10 +796,19 @@ impl SessionRegistry {
     /// a caller-constructed `TerminalMirror` shared with the tab's sink.
     pub fn register_user_terminal_with_mirror(
         &self,
+        pairing_generation: Uuid,
         mirror: Arc<TerminalMirror>,
         sink: Arc<dyn TerminalSink>,
     ) {
-        self.state.lock().terminals.insert(
+        let mut state = self.state.lock();
+        if state
+            .hosts
+            .get(&mirror.host_id)
+            .is_none_or(|h| h.generation != pairing_generation)
+        {
+            return;
+        }
+        state.terminals.insert(
             mirror.session_id.clone(),
             RegisteredTerminal {
                 mirror,
@@ -760,40 +818,25 @@ impl SessionRegistry {
         );
     }
 
-    /// Convenience helper for tests and callers that do not need the mirror
-    /// inside their sink.
-    pub fn register_user_terminal(
-        &self,
-        host_id: String,
-        tab_id: u64,
-        cols: u16,
-        rows: u16,
-        sink: Arc<dyn TerminalSink>,
-    ) -> Arc<TerminalMirror> {
-        let session_id = format!("tab:{host_id}:{tab_id}");
-        let mirror = Arc::new(TerminalMirror::new(
-            session_id,
-            host_id,
-            TerminalOwner::UserTab,
-            cols,
-            rows,
-        ));
-        self.register_user_terminal_with_mirror(Arc::clone(&mirror), sink);
-        mirror
-    }
-
-    /// Replaces a reopened user tab's shell with a brand-new session ID and
-    /// fresh mirror, marking the old mirror closed to wake any pending reads.
+    /// Reopening a tab can only replace its own still-registered mirror. An
+    /// old workspace cannot publish a new shell after pairing invalidation.
     pub fn replace_user_terminal(
         &self,
-        old_session_id: &str,
+        old_mirror: &Arc<TerminalMirror>,
         new_mirror: Arc<TerminalMirror>,
         new_sink: Arc<dyn TerminalSink>,
     ) {
         let mut state = self.state.lock();
-        if let Some(old) = state.terminals.remove(old_session_id) {
-            old.mirror.mark_closed();
+        if old_mirror.host_id != new_mirror.host_id
+            || !state
+                .terminals
+                .get(&old_mirror.session_id)
+                .is_some_and(|old| Arc::ptr_eq(&old.mirror, old_mirror))
+        {
+            return;
         }
+        state.terminals.remove(&old_mirror.session_id);
+        old_mirror.mark_closed();
         state.terminals.insert(
             new_mirror.session_id.clone(),
             RegisteredTerminal {

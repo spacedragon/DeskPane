@@ -354,7 +354,6 @@ impl McpService {
                 });
         });
         for host_id in invalidated {
-            self.sessions.close_all_mcp_terminals(Some(&host_id));
             self.audit.record_control_event(
                 "host_invalidated",
                 Some(&host_id),

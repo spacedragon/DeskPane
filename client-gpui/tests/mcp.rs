@@ -852,8 +852,11 @@ async fn stop_all_cancels_in_flight_blocks_new_calls_and_preserves_user_tabs() {
         30,
     ));
     user_mirror.set_status(TerminalSessionStatus::Online, 1, Some("r1".into()), None, None);
-    mcp.sessions
-        .register_user_terminal_with_mirror(Arc::clone(&user_mirror), user_sink.clone());
+    mcp.sessions.register_user_terminal_with_mirror(
+        mcp.sessions.pairing_for(&store.hosts[0], &store.client_id).unwrap(),
+        Arc::clone(&user_mirror),
+        user_sink.clone(),
+    );
 
     mcp.grant(
         "agent-stop",
@@ -1642,8 +1645,11 @@ async fn reopened_user_tab_shell_gets_fresh_session_id_and_mirror_after_high_seq
         24,
     );
     mirror1.set_status(TerminalSessionStatus::Exited, 1, None, Some(7), None);
-    mcp.sessions
-        .register_user_terminal_with_mirror(Arc::clone(&mirror1), sink1);
+    mcp.sessions.register_user_terminal_with_mirror(
+        mcp.sessions.pairing_for(&store.hosts[0], &store.client_id).unwrap(),
+        Arc::clone(&mirror1),
+        sink1,
+    );
 
     mcp.grant(
         "agent-reopen",
@@ -1665,7 +1671,7 @@ async fn reopened_user_tab_shell_gets_fresh_session_id_and_mirror_after_high_seq
         24,
     ));
     mcp.sessions.replace_user_terminal(
-        "tab:host-reopen:1:1",
+        &mirror1,
         Arc::clone(&mirror2),
         sink2,
     );
@@ -1781,8 +1787,11 @@ async fn stop_all_completes_runtime_cleanup_and_preserves_user_tabs_on_policy_sa
         30,
     ));
     user_mirror.set_status(TerminalSessionStatus::Online, 1, Some("u1".into()), None, None);
-    mcp.sessions
-        .register_user_terminal_with_mirror(Arc::clone(&user_mirror), user_sink.clone());
+    mcp.sessions.register_user_terminal_with_mirror(
+        mcp.sessions.pairing_for(&store.hosts[0], &store.client_id).unwrap(),
+        Arc::clone(&user_mirror),
+        user_sink.clone(),
+    );
     mcp.grant(
         "agent-fs",
         "host-fail-save",
@@ -1897,8 +1906,11 @@ async fn concurrent_terminal_close_wakes_long_read_immediately() {
         24,
     ));
     mirror.set_status(TerminalSessionStatus::Online, 1, Some("w1".into()), None, None);
-    mcp.sessions
-        .register_user_terminal_with_mirror(Arc::clone(&mirror), sink);
+    mcp.sessions.register_user_terminal_with_mirror(
+        mcp.sessions.pairing_for(&store.hosts[0], &store.client_id).unwrap(),
+        Arc::clone(&mirror),
+        sink,
+    );
 
     mcp.grant(
         "agent-wake",
@@ -2448,8 +2460,11 @@ async fn queued_user_tab_actions_stay_cancelled_across_regrant_and_reenable_and_
         24,
     ));
     mirror.set_status(TerminalSessionStatus::Online, 1, Some("q1".into()), None, None);
-    mcp.sessions
-        .register_user_terminal_with_mirror(Arc::clone(&mirror), sink.clone());
+    mcp.sessions.register_user_terminal_with_mirror(
+        mcp.sessions.pairing_for(&store.hosts[0], &store.client_id).unwrap(),
+        Arc::clone(&mirror),
+        sink.clone(),
+    );
 
     let write_grant_1 = mcp
         .grant(
@@ -2607,8 +2622,11 @@ async fn delayed_ui_resize_updates_mirror_only_after_accept_and_preserves_order_
     ));
     sink.attach_mirror(Arc::clone(&mirror));
     mirror.set_status(TerminalSessionStatus::Online, 1, Some("r1".into()), None, None);
-    mcp.sessions
-        .register_user_terminal_with_mirror(Arc::clone(&mirror), sink.clone());
+    mcp.sessions.register_user_terminal_with_mirror(
+        mcp.sessions.pairing_for(&store.hosts[0], &store.client_id).unwrap(),
+        Arc::clone(&mirror),
+        sink.clone(),
+    );
 
     let write_grant = mcp
         .grant(
@@ -2977,6 +2995,7 @@ async fn audit_records_all_methods_invalid_args_and_paused_desktop_control_state
     let effective_paused = ControlState::effective(ControlState::Controlling, true, true, false);
     assert_eq!(effective_paused, ControlState::Paused);
     mcp.set_desktop_session(Some(DesktopSessionSnapshot {
+        pairing_generation: mcp.sessions.pairing_for(&store.hosts[0], &store.client_id).unwrap(),
         host_id: "host-aud".into(),
         control_state: effective_paused,
     }));
@@ -3136,8 +3155,11 @@ async fn ipc_completed_write_delivers_queued_input_while_revoke_still_blocks() {
     ));
     sink.attach_mirror(Arc::clone(&mirror));
     mirror.set_status(TerminalSessionStatus::Online, 1, Some("iw1".into()), None, None);
-    mcp.sessions
-        .register_user_terminal_with_mirror(Arc::clone(&mirror), sink.clone());
+    mcp.sessions.register_user_terminal_with_mirror(
+        mcp.sessions.pairing_for(&store.hosts[0], &store.client_id).unwrap(),
+        Arc::clone(&mirror),
+        sink.clone(),
+    );
 
     let grant = mcp
         .grant(
@@ -3844,8 +3866,11 @@ async fn out_of_order_resize_acknowledgements_do_not_overwrite_newer_dimensions(
     ));
     sink.attach_mirror(Arc::clone(&mirror));
     mirror.set_status(TerminalSessionStatus::Online, 1, Some("o1".into()), None, None);
-    mcp.sessions
-        .register_user_terminal_with_mirror(Arc::clone(&mirror), sink.clone());
+    mcp.sessions.register_user_terminal_with_mirror(
+        mcp.sessions.pairing_for(&store.hosts[0], &store.client_id).unwrap(),
+        Arc::clone(&mirror),
+        sink.clone(),
+    );
     mcp.grant(
         "ooo-agent",
         "host-ooo",
@@ -4014,6 +4039,143 @@ mod close_confirmation {
                 client_id: None,
             }],
         }
+    }
+
+    #[tokio::test]
+    async fn replacement_pairing_never_inherits_desktop_or_user_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = scripted_store();
+        let mut other = store.hosts[0].clone();
+        other.host_id = "other".into();
+        other.client_id = Some("fixed".into());
+        store.hosts.push(other);
+        let service = restart(&dir, &store);
+        service.policy.set_enabled(true).unwrap();
+        service.register_agent("test", "Test").unwrap();
+        let grant_lists = |host| {
+            for action in [McpAction::QueryDevices, McpAction::QuerySessions] {
+                service
+                    .grant("test", host, action, GrantScope::Host)
+                    .unwrap();
+            }
+        };
+        grant_lists("host");
+        grant_lists("other");
+        let original = store.hosts[0].clone();
+        let pairing = service
+            .sessions
+            .pairing_for(&original, &store.client_id)
+            .unwrap();
+        let unaffected = service
+            .sessions
+            .pairing_for(&store.hosts[1], &store.client_id)
+            .unwrap();
+        let desktop = DesktopSessionSnapshot {
+            pairing_generation: pairing,
+            host_id: "host".into(),
+            control_state: ControlState::ViewOnly,
+        };
+        service.set_desktop_session(Some(desktop.clone()));
+        let tab = |id: &str, host: &str| {
+            Arc::new(TerminalMirror::new(
+                id.into(),
+                host.into(),
+                TerminalOwner::UserTab,
+                80,
+                24,
+            ))
+        };
+        let old = tab("old-tab", "host");
+        let old_sink = Arc::new(RecordingUserTabSink::default());
+        let other_sink = Arc::new(RecordingUserTabSink::default());
+        service
+            .sessions
+            .register_user_terminal_with_mirror(pairing, old.clone(), old_sink.clone());
+        service.sessions.register_user_terminal_with_mirror(
+            unaffected,
+            tab("other-tab", "other"),
+            other_sink.clone(),
+        );
+        let list = |args| {
+            service
+                .dispatcher
+                .call_tool(Some("test"), "list_sessions", args)
+        };
+
+        // Freezing the inherited ID explicitly and changing the route keep the
+        // existing desktop and user tab available under their original grants.
+        store.hosts[0].client_id = Some(store.client_id.clone());
+        store.hosts[0].port = 42;
+        service.sync_paired_hosts(&store);
+        let kept = list(json!({"host_id":"host"})).await;
+        assert_eq!(
+            kept["structuredContent"]["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            service
+                .sessions
+                .pairing_for(&store.hosts[0], &store.client_id),
+            Some(pairing)
+        );
+
+        store.hosts[0].client_id = Some("replacement".into());
+        service.sync_paired_hosts(&store);
+        grant_lists("host");
+        assert!(
+            service
+                .sessions
+                .pairing_for(&original, &store.client_id)
+                .is_none()
+        );
+        // The original workspace and desktop may continue publishing updates.
+        // Neither can register against the new identity, even on shell rotation.
+        service.set_desktop_session(Some(desktop.clone()));
+        service
+            .sessions
+            .register_user_terminal_with_mirror(pairing, old.clone(), old_sink.clone());
+        service
+            .sessions
+            .replace_user_terminal(&old, tab("late-tab", "host"), old_sink.clone());
+        let filtered = list(json!({"host_id":"host"})).await;
+        assert_eq!(filtered["structuredContent"]["sessions"], json!([]));
+        let all = list(json!({})).await;
+        let sessions = all["structuredContent"]["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["sessionId"], "other-tab");
+        let ui = service.sessions.list_all_terminal_sessions_for_ui();
+        assert_eq!(ui.len(), 1);
+        assert_eq!(ui[0].session_id, "other-tab");
+        let devices = query(&service).await;
+        let devices = &devices["structuredContent"]["devices"];
+        assert_eq!(devices[0]["hostId"], "host");
+        assert_eq!(devices[0]["desktopSessionOpen"], false);
+        assert_eq!(devices[0]["terminalSessionCount"], 0);
+        assert_eq!(devices[1]["terminalSessionCount"], 1);
+
+        // A new dial can report the replacement desktop. A delayed report
+        // from the old dial must neither overwrite nor clear the new one.
+        let fresh = service
+            .sessions
+            .pairing_for(&store.hosts[0], &store.client_id)
+            .unwrap();
+        service.set_desktop_session(Some(DesktopSessionSnapshot {
+            pairing_generation: fresh,
+            host_id: "host".into(),
+            control_state: ControlState::Paused,
+        }));
+        service.set_desktop_session(Some(desktop));
+        let current = list(json!({"host_id":"host"})).await;
+        assert_eq!(
+            current["structuredContent"]["sessions"][0]["status"],
+            "paused"
+        );
+        assert!(!old_sink.closed.load(Ordering::SeqCst));
+        assert!(!other_sink.closed.load(Ordering::SeqCst));
+        service.shutdown();
     }
 
     fn restart(dir: &tempfile::TempDir, store: &ClientStoreData) -> Arc<McpService> {

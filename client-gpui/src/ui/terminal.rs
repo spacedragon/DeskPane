@@ -348,12 +348,12 @@ pub struct TerminalWorkspaceView {
     client_name: String,
     transport: Arc<dyn HostTransport>,
     mcp: Arc<McpService>,
+    mcp_pairing: Option<uuid::Uuid>,
     mcp_cmd_tx: async_channel::Sender<UserTerminalCommand>,
     _mcp_cmd_task: Task<()>,
     tabs: Vec<TerminalTab>,
     active_tab: usize,
     next_tab_id: u64,
-    next_shell_generation: u64,
     focus_handle: FocusHandle,
     font_size: f32,
     /// Text an input method is still composing. It has not been sent.
@@ -456,6 +456,7 @@ impl TerminalWorkspaceView {
             }
         });
         let mut view = Self {
+            mcp_pairing: mcp.sessions.pairing_for(&host, &client_id),
             host,
             client_id,
             client_name,
@@ -466,7 +467,6 @@ impl TerminalWorkspaceView {
             tabs: Vec::new(),
             active_tab: 0,
             next_tab_id: 1,
-            next_shell_generation: 1,
             focus_handle,
             font_size: DEFAULT_FONT_SIZE,
             marked_text: None,
@@ -506,8 +506,7 @@ impl TerminalWorkspaceView {
             }
         });
         let (cols, rows) = self.grid.map_or(INITIAL_SIZE, |grid| grid.size());
-        let shell_gen = self.next_shell_generation;
-        self.next_shell_generation += 1;
+        let shell_gen = uuid::Uuid::new_v4().simple();
         let mcp_mirror = Arc::new(TerminalMirror::new(
             format!("tab:{}:{id}:{shell_gen}", self.host.host_id),
             self.host.host_id.clone(),
@@ -521,9 +520,11 @@ impl TerminalWorkspaceView {
             cmd_tx: self.mcp_cmd_tx.clone(),
             tab_id: id,
         });
-        self.mcp
-            .sessions
-            .register_user_terminal_with_mirror(Arc::clone(&mcp_mirror), sink);
+        if let Some(pairing) = self.mcp_pairing {
+            self.mcp.sessions.register_user_terminal_with_mirror(
+                pairing, Arc::clone(&mcp_mirror), sink,
+            );
+        }
         let mut tab = TerminalTab {
             used: Instant::now(),
             id,
@@ -676,8 +677,7 @@ impl TerminalWorkspaceView {
     }
 
     fn rotate_tab_mirror(&mut self, id: u64) {
-        let shell_gen = self.next_shell_generation;
-        self.next_shell_generation += 1;
+        let shell_gen = uuid::Uuid::new_v4().simple();
         let host_id = self.host.host_id.clone();
         let cmd_tx = self.mcp_cmd_tx.clone();
         let mcp = Arc::clone(&self.mcp);
@@ -700,7 +700,7 @@ impl TerminalWorkspaceView {
             tab_id: id,
         });
         mcp.sessions
-            .replace_user_terminal(&old_session_id, Arc::clone(&new_mirror), new_sink);
+            .replace_user_terminal(&tab.mcp_mirror, Arc::clone(&new_mirror), new_sink);
         mcp.notify_terminal_closed(&host_id, &old_session_id);
         tab.mcp_mirror = new_mirror;
         tab.shell_initialized = false;

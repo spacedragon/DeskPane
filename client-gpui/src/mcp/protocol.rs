@@ -1859,6 +1859,10 @@ mod tests {
                 .grant("agent", "host", action, GrantScope::Host)
                 .unwrap();
             service.set_desktop_session(Some(DesktopSessionSnapshot {
+                pairing_generation: service
+                    .sessions
+                    .pairing_for(&store.hosts[0], &store.client_id)
+                    .unwrap(),
                 host_id: "host".into(),
                 control_state: ControlState::ViewOnly,
             }));
@@ -1884,7 +1888,6 @@ mod tests {
                 store.client_id = "new-client".into();
                 store.hosts[0].host_name = "Replacement".into();
                 changed.sync_paired_hosts(&store);
-                changed.set_desktop_session(None);
                 changed
                     .grant("agent", "host", action, GrantScope::Host)
                     .unwrap();
@@ -1895,6 +1898,10 @@ mod tests {
             assert!(!stale.to_string().contains("Original"));
             let fresh = list().await;
             if action == McpAction::QueryDevices {
+                assert_eq!(
+                    fresh["structuredContent"][field][0]["desktopSessionOpen"],
+                    false
+                );
                 assert_eq!(
                     fresh["structuredContent"][field][0]["hostName"],
                     "Replacement"
