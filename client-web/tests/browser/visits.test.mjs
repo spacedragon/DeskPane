@@ -196,6 +196,9 @@ for (const fault of ['finish', 'result']) {
 test('check digits, refusal before proof, wrong code, paired and temporary storage failures', async (t) => {
   const { page, host, lookups } = await setup(t);
   const code = await host('code', 'long');
+  await enter(page, '123456');
+  await problem(page, /six letters and digits/);
+  assert.equal(lookups.length, 0);
   await enter(page, code, '482913057');
   await problem(page, /nine digits/);
   assert.equal(lookups.length, 0);

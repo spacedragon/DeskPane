@@ -216,7 +216,7 @@ impl Visit {
         };
         let desktop = Arc::new(MockDesktopBackend::default());
         let identity = store.load_or_generate_tls("test").unwrap();
-        let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+        let mut runtime = HostRuntime::new(store, state, desktop.clone(), None);
         if upgrade_rc5 {
             let root = dir.path().join("files");
             fs::create_dir(&root).unwrap();
@@ -770,7 +770,7 @@ async fn a_press_queued_during_setup_never_reaches_a_device_after_its_desktop_en
 fn other_runtime(visit: &Visit) -> HostRuntime {
     let store = HostStore::new(visit.dir.path()).unwrap();
     let state = store.load_state().unwrap();
-    HostRuntime::new(store, state, visit.desktop.clone(), false, None)
+    HostRuntime::new(store, state, visit.desktop.clone(), None)
 }
 
 #[tokio::test]

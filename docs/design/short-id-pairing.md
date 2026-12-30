@@ -2,7 +2,7 @@
 
 Status: approved by the owner on 2026-12-28, not implemented yet. Written against `main` at `0f0ae9b`, [#80](https://github.com/spacedragon/DeskPane/pull/80) at `0d9b09b` and [#81](https://github.com/spacedragon/DeskPane/pull/81) at `48875dc`. Line numbers refer to `main`.
 
-A Host creates a six-character **one-time code**. Whoever enters it first is let in, and the code is used up. The Host decides when it creates the code what this grants: a **temporary visit** or a **long-term pairing**. The code works in three places: together with the nine-digit **short number**, for a Host found by **automatic discovery**, and with a **manual IP** address. This replaces the long connection code (Ticket), the six-digit pairing code and the session key of the browser.
+A Host creates a six-character **one-time code**. Whoever enters it first is let in, and the code is used up. The Host decides when it creates the code what this grants: a **temporary visit** or a **long-term pairing**. The code works in three places: together with the nine-digit **short number**, for a Host found by **automatic discovery**, and with a **manual IP** address.
 
 Labels used below: **[source]** was read in this repository or in the source of the named dependency, **[docs]** was read in official documentation, **[inferred]** follows from those but was not tested, **[measured]** was measured locally in phase 1. Nothing else was compiled or run for this document.
 
@@ -35,23 +35,21 @@ All rows **[source]**.
 | Part | Location | Plan |
 | --- | --- | --- |
 | Pairing dialog with three methods | [`main_window.rs:55`](../../client-gpui/src/ui/main_window.rs#L55), submit at `:467`, rendering at `:2272` | Replace the Ticket method by the short number. All three methods use the same code |
-| Pasted pairing block | [`main_window/pairing.rs:10`](../../client-gpui/src/ui/main_window/pairing.rs#L10) | Keep for the transition, then delete |
-| Pairing request of the client | [`transport/client.rs:1733`](../../client-gpui/src/transport/client.rs#L1733), `:1808`, `:2019` | Keep for nearby approval and old Hosts, add a mode for codes |
+| Client pairing | [`transport/code.rs`](../../client-gpui/src/transport/code.rs) and [`transport/client.rs`](../../client-gpui/src/transport/client.rs) | Code exchange and nearby approval |
 | Client connection over QUIC | [`transport/iroh.rs:34`](../../client-gpui/src/transport/iroh.rs#L34), one custom relay set per endpoint at `:74` | Reuse, add a second route lookup |
 | Learning routes after Welcome | [`transport/routes.rs:33`](../../client-gpui/src/transport/routes.rs#L33) | Reuse as the only writer of routes |
 | Saved Hosts | [`model/store.rs:17`](../../client-gpui/src/model/store.rs#L17) | Reuse the format unchanged |
 | Ticket parsing and relay checks | [`deskpane-iroh/src/lib.rs:534`](../../host/crates/deskpane-iroh/src/lib.rs#L534), `:561` | Reuse. The saved address stays a Ticket internally |
 | Device key | [`identity.rs:10`](../../host/crates/deskpane-iroh/src/identity.rs#L10), file `host_iroh.key` | Reuse to sign directory records |
-| Six-digit code | [`pairing.rs:18`](../../host/crates/deskpane-host/src/pairing.rs#L18): 5 minutes, one use, 5 attempts, 10 failures a minute | Keep for old clients during the transition, then delete |
 | Host pairing transaction | [`session.rs:1613`](../../host/crates/deskpane-host/src/session.rs#L1613) | Reuse for saving, withdrawal and the device limit |
 | Session key text | [`session_key.rs`](../../host/crates/deskpane-protocol/src/session_key.rs) | Replace, then delete. Keep `END_CODE` |
 | Temporary session | [`temporary.rs:21`](../../host/crates/deskpane-host/src/temporary.rs#L21) (3 minutes), `:83`, `:140`, `:162` | Rework into admitted guests |
 | TLS listener and its client | [`server.rs:58`](../../host/crates/deskpane-host/src/server.rs#L58), [`tls.rs:91`](../../client-gpui/src/transport/tls.rs#L91) | Add `locate`, later the exchange over TLS |
 | Nearby approval | [`approval.rs`](../../host/crates/deskpane-iroh/src/approval.rs), [`session.rs:1537`](../../host/crates/deskpane-host/src/session.rs#L1537) | Keep the protocol, allow it next to a code |
-| Local requests to the Host | [`local/mod.rs:308`](../../host/crates/deskpane-host/src/local/mod.rs#L308), [`local/host.rs:189`](../../host/crates/deskpane-host/src/local/host.rs#L189) | Add requests, keep old ones for older trays |
+| Local requests to the Host | [`local/mod.rs:308`](../../host/crates/deskpane-host/src/local/mod.rs#L308), [`local/host.rs:189`](../../host/crates/deskpane-host/src/local/host.rs#L189) | Use explicit requests for each purpose |
 | Code and device cards in the app | [`local_host.rs:855`](../../client-gpui/src/ui/local_host.rs#L855), `:904`, `:979` | Redesign |
 | Windows tray panel | [`winsvc/ui.rs:721`](../../host/crates/deskpane-host/src/winsvc/ui.rs#L721), elevation at [`local/windows.rs:338`](../../host/crates/deskpane-host/src/local/windows.rs#L338) | Show number, code and purpose |
-| Console Host | [`cli.rs:551`](../../host/crates/deskpane-host/src/cli.rs#L551) `pair`, `:569` `session-key` | Add `code` with `--long-term`, and `code-cancel` |
+| Console Host | [`cli.rs`](../../host/crates/deskpane-host/src/cli.rs) | `code`, `code --long-term`, `code-cancel` and `session-key` |
 | Browser identity and redemption | [`link.rs:72`](../../client-web/wasm/src/link.rs#L72), `:171` | Replace redemption, allow a restored identity |
 | Browser home page | [`index.html:39`](../../client-web/web/index.html#L39), [`main.js:75`](../../client-web/web/js/main.js#L75) | Redesign |
 | Unpairing on the Host | [`session.rs:902`](../../host/crates/deskpane-host/src/session.rs#L902), ends sessions through [`policy.rs:594`](../../host/crates/deskpane-host/src/policy.rs#L594) | Reuse for browsers |
@@ -59,8 +57,6 @@ All rows **[source]**.
 
 ### 2.2 Corrections to the starting point
 
-- **The two old codes are weaker once a number is public.** Today the EndpointId is only in a Ticket or a LAN announcement. A short number makes it possible for a stranger to dial a Host and try six-digit codes on the normal ALPN. Section 11 therefore limits the old code to a short transition.
-- **The six digits do not prove the Host today.** Manual IP without a fingerprint accepts any certificate ([`tls.rs:23`](../../client-gpui/src/transport/tls.rs#L23)) and then sends the code. [pairing.md](../pairing.md) says so. The new code closes this gap.
 - **Manual IP has no network picture today.** A session over TLS never gets video or sound from the Host ([`session.rs:2267`](../../host/crates/deskpane-host/src/session.rs#L2267)), and a TLS pairing never learns a QUIC route ([`routes.rs:33`](../../client-gpui/src/transport/routes.rs#L33)). Such a device has terminal, files and control with a capture card.
 - **A code and nearby approval exclude each other today.** While a code is active, the Host answers every nearby request with "busy" ([`session.rs:1575`](../../host/crates/deskpane-host/src/session.rs#L1575)), and creating a code cancels a waiting request ([`local/host.rs:279`](../../host/crates/deskpane-host/src/local/host.rs#L279)). Both must change, or the two ways cannot stand side by side.
 - **The present failure budget is shared by all codes.** Ten wrong guesses in a minute also stop the Host from creating a code ([`pairing.rs:43`](../../host/crates/deskpane-host/src/pairing.rs#L43)). A stranger could use that to block pairing.
@@ -119,7 +115,7 @@ A code only decides **who** gets in. Its purpose decides **what** the Host grant
 
 **Guessing.** Ten blind guesses against 2^30 codes succeed with a probability of about 1 in 107 million, five from outside with about 1 in 215 million. Guessing offline is impossible because of the key exchange in section 6.
 
-**Codes with digits only are drawn again.** About 1 in 1,070 random codes has no letter. Such a code would look like an old six-digit code. Drawing again costs 0.001 bits and gives a firm rule: six digits are always an old code, and a code with a letter is never sent in the old way, which would reveal it to the other side.
+**Codes with digits only are drawn again.** Each code must contain at least one letter after normalization.
 
 **Why one unused code.** The Host does not have to be told which record an exchange is for, and it never checks one attempt against two codes. The user sees one code and one countdown.
 
@@ -201,7 +197,7 @@ Measures without a limit: the Host shows every guest with its name, state, durat
 
 **A guest sees the screen of the Host**, so it could read a long-term code there, or create one itself while it has control. Nearby approval already refuses every request while a desktop session is open ([`session.rs:1574`](../../host/crates/deskpane-host/src/session.rs#L1574)), but creating a code has no such check today **[source]**. Therefore:
 
-- **While a guest has the desktop open, the Host creates no long-term codes**, neither in the interface nor in the console nor through the service pipe. This includes old six-digit codes, which always pair for the long term. The user has to disconnect the guest first. **The rule holds until the cleanup of the guest's session is done**, also after a forced end, because until then the session may still have control or show the screen.
+- **While a guest has the desktop open, the Host creates no long-term codes**, neither in the interface nor in the console nor through the service pipe. The user has to disconnect the guest first. **The rule holds until the cleanup of the guest's session is done**, also after a forced end, because until then the session may still have control or show the screen.
 - **When a guest connects, also when it reconnects, an unused long-term code becomes invalid.** Both rules are checked under the state lock, in the same step that gives the guest the desktop. So either the code comes first and is voided, or the guest comes first and the code is refused. No picture is sent before.
 - A pairing whose client has already proven the code (CLAIMING) is completed, unless the user revokes it. **If saving it fails, the code is void** and does not become active again while the guest watches the screen (section 4.2).
 - Temporary codes can still be created. Someone who reads one gets no more than the guest already has.
@@ -462,7 +458,7 @@ Client                                                          Host
 - **The key from `location` is verified by the exchange**, because it is part of the context. Someone who answers with their own key gets one guess and learns nothing else. The optional fingerprint field is no longer needed.
 - `pass` is random, valid once and for one minute. It proves that the client reached the TCP port of the Host, for networks that are not recognized as LAN, for example a VPN.
 - `location` contains nothing secret. The LAN announcement already publishes key and port. The Host answers whenever remote access is on, so the answer says nothing about codes.
-- An old Host answers `locate` with "invalid message" ([`session.rs:1343`](../../host/crates/deskpane-host/src/session.rs#L1343)), see section 11.
+- If a Host cannot handle `locate`, ask the user to update it.
 
 **If only TCP works.** The client gives QUIC 3 seconds, including the time to list its networks and to open a socket, and then runs the same exchange on the open TLS connection. It does so at once if the system allows no UDP socket. The context then contains the word `tls`, the SHA-256 of the Host's certificate and the exporter of this TLS connection instead of the QUIC values. rustls offers the exporter **[source]**. TLS 1.3 is required, although the present configuration also allows 1.2. There is no fresh key here: the client proves its saved device key with the `device` signature.
 
@@ -717,7 +713,6 @@ Text comes from the shared catalog in English, Simplified and Traditional Chines
 - **请求批准** is disabled with a reason if the Host is not in the same physical network. If the Host has no review window, the answer says 「此主机不支持批准，请输入码」.
 - After a **long-term** code: 「已连接，此主机已保存到“我的设备”」. The Host appears in the list.
 - After a **temporary** code: 「临时连接，不会保存此主机。断开超过 5 分钟后需要新的码」.
-- During the transition the number field also accepts old pairing info (section 11).
 
 | Situation | Text |
 | --- | --- |
@@ -732,8 +727,7 @@ Text comes from the shared catalog in English, Simplified and Traditional Chines
 | Only TCP, long-term | 已配对。此网络只允许 TCP 连接，因此没有画面和声音，可使用终端和文件 |
 | Only TCP, temporary | 此网络只允许 TCP 连接，无法显示画面。请改用短号，或允许 UDP 39450。此码仍有效 |
 | Device limit reached | 主机的已配对设备已满，请先在主机上移除一台。此码仍有效 |
-| Old Host, code entered | 此主机版本较旧，请先更新主机，或输入主机上显示的 6 位数字码 |
-| Six digits, new Host | 这是给旧版客户端用的码，请在主机上重新生成 |
+| Unsupported Host | Ask the user to update the Host. |
 
 ### 10.2 Host, 本机被控
 
@@ -760,7 +754,6 @@ One area for the code. First the purpose, then the code:
 │  只能接入一个客户端。短号、自动发现、手动 IP 都可用。    │
 │  [复制网址]  [复制短号和码]  [重新生成]  [撤销]          │
 │                                                          │
-│  ▸ 连接旧版客户端                                        │  旧版 6 位数字码（第 11 节）
 └──────────────────────────────────────────────────────────┘
 
 ┌─ 临时访问 ───────────────────────────────────────────────┐
@@ -778,7 +771,7 @@ One area for the code. First the purpose, then the code:
 - If a code is unused, creating another one says 「上一个码将作废」 next to the button, without a question. The purpose of an existing code cannot be changed.
 - As soon as a code is used, the area shows 「已被“Chrome · Windows”使用」 with the purpose, and **重新生成**. The other states are 「已过期」, 「已撤销」, 「错误次数过多，已作废」 and 「外网尝试过多，此码现在只能在局域网内使用」.
 - The states of number and link are in section 7.6. The code area is never hidden because of them.
-- While a guest has the desktop open, **长期配对** and the old code are disabled: 「请先断开临时访客」. If a guest connects while a long-term code is unused, the area shows 「有临时访客接入，长期配对码已作废」 (section 4.5).
+- While a guest has the desktop open, **Long-term pairing** is disabled: 「请先断开临时访客」. If a guest connects while a long-term code is unused, the area shows 「有临时访客接入，长期配对码已作废」 (section 4.5).
 - Removing asks once: 「移除“Chrome · Windows”？正在进行的连接会立即断开，之后需要新的码。」
 - Linux keeps its choice about sound as a checkbox for temporary use: 「允许听到此电脑的声音」.
 - With the Windows service, creating a code still needs an administrator, and ordinary users see only purpose and time left. The device menu, the tray and the console show the same states.
@@ -842,42 +835,19 @@ The guest after a takeover:
 | The 5 minutes are over | 重新连接的时间已过，请向主机要一个新的码 |
 | Paired device finds another paired device | 其他设备正在控制, as today |
 
-### 10.5 Keeping new and old codes apart
+### 10.5 Code entry
 
-The new code and the old six digits have the same length. These measures prevent confusion:
-
-- In the new interface there is **one code for all three tabs**, so there is no wrong field for it.
-- New codes always contain a letter and are shown as `K7Q-2MX`. Old codes contain only digits and are shown as `482 913`.
-- The Host shows an old code only after **连接旧版客户端**, with the title 「旧版 6 位数字码」 and the note 「仅用于尚未更新的 DeskPane 客户端」. It replaces an unused new code, so there are never two codes on the screen.
-- The client recognizes the kind from the characters and answers with a precise text (table in 10.1).
-- A code typed into the number field is recognized by its letters: 「这是码，请填在下一栏」.
+All three tabs use one code field. Display codes in two groups of three, for example `K7Q-2MX`. Reject all-digit input.
 
 ## 11. Compatibility
 
-| | New Host | Old Host |
-| --- | --- | --- |
-| **New app** | Everything | Manual IP with the six digits of the Host. Discovery with **请求批准**. Old pairing info pasted into the number field |
-| **Old app** | Saved pairings, nearby approval. New pairing with manual IP or old pairing info, if the Host offers an old code | As today |
-| **New page** | Both purposes and links | Pasted session keys (`deskpanekey…`) |
-| **Old page copy** | None. Load a new one | As today |
-
 **Paired devices keep working without any action.** File formats, tokens, keys and the normal ALPNs stay the same. The new Host fields have defaults. An old version drops them when it saves, which loses the short number until the next report returns it.
 
-**The old six-digit code** exists only for mixed versions:
-
-- **A new Host offers it** only after **连接旧版客户端 → 生成旧版码**. It lasts 5 minutes, allows 5 attempts and always pairs for the long term, as today. It takes the place of the one unused code: creating one kind voids the other. It works over TLS and, for pasted old pairing info, over QUIC, but only while it is active. At all other times the Host refuses six digits.
-- **Until phases 7 and 8 are both in**, the present **Create pairing code** counts as this choice, and a new client accepts six digits for a new Host too, over TLS and QUIC as today. So every version in between can pair, also with TCP only. The last of the two phases to land removes this exception. The rules below apply from then on.
-- **A new client uses it** only for a Host that does not know the new messages, and only if the user typed six digits. The client first tries the new way. It never sends a code with a letter in the old way, even if someone in the network pretends to be an old Host. Only for old Hosts does manual IP show the optional fingerprint field, because there the old weakness remains.
-- With an old Host found by discovery, the client does not accept six digits, because the announced key would be unverified. Nearby approval compares digits and is safe.
-- **Removal:** two more stable releases and at least 90 days after the first release that contains phases 1 to 8. Phase 9 then removes the six digits, Tickets in the dialog, old pairing info and session keys at both ends. An app that is older then can still use saved pairings and nearby approval, and has to be updated for a new pairing with a code.
-
-Other points:
-
 - Hosts predating browser pairing ignore the separate browser records. A configuration save in an old version can drop those records, requiring another pairing after upgrading. A browser never becomes a full-access app through a rollback.
-- The service pipe rejects unknown fields, so new data goes only into answers to new requests, as `temporary` does today. Old requests stay for old trays.
+- The service pipe rejects unknown fields, so new data goes only into answers to new requests, as `temporary` does today.
 - **Relay turned off** (`relay_url: "off"`): no report, no link, and the number is shown as unavailable. Without reports the periods in section 3 run on: an existing number is reserved for 365 days after the last report, **not without limit**. For up to 180 days others can still look it up, but the Host does not answer. When the relay is turned on again, the Host reports at once and section 3 decides whether it keeps the number. Codes work in the LAN all the time. **Own relay:** codes work in the app, but the published page cannot contact that relay.
 - **QUIC turned off** (`enabled: false` in `iroh.json`): `location` contains no key, and the client uses the TLS fallback of section 7.3 at once, without waiting for QUIC. Only long-term pairing is possible.
-- The Swift client in `client-macos/` has its own dialog with Ticket and six digits. It is not changed. It needs an old code from the Host and loses new pairings with phase 9.
+- The Swift client in `client-macos/` can reconnect to saved devices.
 
 ## 12. Phases
 
@@ -891,13 +861,12 @@ Each phase is one pull request that can be merged alone. No phase shows a featur
 | 4 | **App.** Three tabs with one code, both purposes, temporary key in memory, takeover, lookup for paired Hosts with a new relay | `main_window.rs`, `main_window/pairing.rs`, `transport/`, `controller.rs`, catalog | Every way works with a console Host for both purposes. Nothing of a temporary visit remains on disk. No lookup from `presence.rs`. The cases for phase 4 in 12.2 |
 | 5 | **Browser, temporary.** Link, both fields, `sessionStorage`, tab lock, session keys still accepted. Stops before KE3 for long-term codes | `client-web/`, `package-web.sh`, `docs/web-client.md` | Reload continues the visit, a duplicated tab does not. The link leaves the address before the page's code starts any request, also with an empty cache (section 7.4). A page that only loads uses up nothing. The cases for phase 5 in 12.2 |
 | 6 | **Browser, long-term.** IndexedDB, list, unpairing, access kind instead of `guest`, takeover | `client-web/`, `session.rs`, `policy.rs`, `local/` | WebRTC works for paired browsers. Terminal, files and updates are refused. Removing it on the Host ends the session at once. The cases for phase 6 in 12.2 |
-| 7 | **Host interface.** One code area, purpose, countdown, link, guests, devices, old code, tray, elevation | `local_host.rs`, `local/`, `winsvc/`, catalog, `docs/pairing.md` | All states of 7.6 and 10.2 on Windows, Linux and macOS in three languages. Old trays work with the new service. The cases for phase 7 in 12.2 |
+| 7 | **Host interface.** One code area, purpose, countdown, link, guests, devices, tray, elevation | `local_host.rs`, `local/`, `winsvc/`, catalog, `docs/pairing.md` | All states of 7.6 and 10.2 on Windows, Linux and macOS in three languages. Old trays work with the new service. The cases for phase 7 in 12.2 |
 | 8 | **Only TCP.** The exchange over TLS for long-term pairing | `server.rs`, `session.rs`, `transport/tls.rs`, `deskpane-code` | **New** pairings of two updated sides work with UDP blocked and, as a separate test, with QUIC turned off on the Host. The certificate is saved. Reconnecting an existing pair is tested separately. Temporary codes are refused and stay valid. Retries after a restart follow the order in section 7.3 |
-| 9 | **Removal** of the six digits, Tickets in the interface and session keys | As above | No earlier than section 11 says, and after phase 8 |
 
-1 and 2 are independent. 3 needs both, and #80 and #81. 4 and 5 need 3 and can run in parallel. 6 needs 5. 7 needs 4 to 6. 8 needs 4 and can run in parallel with 5 to 7. 9 needs 7 and 8.
+1 and 2 are independent. 3 needs both, and #80 and #81. 4 and 5 need 3 and can run in parallel. 6 needs 5. 7 needs 4 to 6. 8 needs 4 and can run in parallel with 5 to 7.
 
-**The first release of short numbers needs phases 1 to 8.** Without phase 8, two updated sides could not pair on a network that allows only TCP, or with QUIC turned off. Today the six digits make this possible.
+**The first release of short numbers needs phases 1 to 8.** Without phase 8, two updated sides could not pair on a network that allows only TCP, or with QUIC turned off.
 
 ### 12.1 Tests that decide
 
@@ -944,7 +913,7 @@ Ways to connect:
   - *Finish still on its way:* `code_finish` is held back and arrives after the retry. The retry gets `retry_unknown`, and the late message saves nothing. The same over QUIC in phase 3.
 - Over TLS, a new attempt with the right code and a wrong signature is refused. The code stays valid and one attempt is used.
 - Opening a temporary link with an empty cache and a delayed `link.js`: until the fragment is removed, only the page and static files of the same origin are requested, and no request contains number, code or referrer. WebAssembly, directory, relay and WebRTC come later. If `link.js` cannot be loaded, the fragment is removed and none of them is requested.
-- Mixed versions as in section 11. A new client never sends a code with a letter to an old or pretended old Host.
+- The client never sends a code to a Host without the code exchange.
 
 Guests and control:
 
@@ -957,8 +926,8 @@ Guests and control:
 - `take_over` from a guest, and from a paired device against another one, has no effect.
 - Every other race of 5.4. A failed takeover leaves neither a reservation nor an occupied place.
 - Each row of section 5.1, with a guest in both states, WebRTC and a terminal of a paired app.
-- The Host ends a guest by force, or a takeover does, while the cleanup is held up: the desktop stays in use, and long-term and old codes are refused until the cleanup is done. After a takeover the 5 minutes count from the end of the connection.
-- While a guest has the desktop, the Host creates no long-term and no old code, through interface, tray, console and pipe. When a guest connects or reconnects, an unused one is void before the first picture. Both orders of creating and connecting at the same moment, repeated.
+- The Host ends a guest by force, or a takeover does, while the cleanup is held up: the desktop stays in use, and long-term codes are refused until the cleanup is done. After a takeover the 5 minutes count from the end of the connection.
+- While a guest has the desktop, the Host creates no long-term code, through interface, tray, console and pipe. When a guest connects or reconnects, an unused one is void before the first picture. Both orders of creating and connecting at the same moment, repeated.
 
 General:
 
@@ -980,7 +949,7 @@ A phase is done when its own cases pass. It does not wait for clients that are b
 | 4 | App: place of the key for both purposes, restart during a long-term pairing with the device key and other pairings untouched, also with two attempts at the same Host, false Host in the LAN, old Hosts, a click for takeover, short loss of network, terminal and file transfer during a takeover, restart of a paired app, nothing left of a temporary visit |
 | 5 | Browser: place of the temporary key, reload and retry of an unconfirmed record in `sessionStorage`, a new code of the same purpose next to it, link with an empty cache, takeover from a guest with WebRTC, no automatic return after it, address and requests |
 | 6 | Browser: place of the long-term key, reload and retry of an unconfirmed record in IndexedDB, a new code with a change of purpose in both directions, takeover by a paired browser, restart of a paired browser |
-| 7 | Interface and tray: every state, no long-term and no old code while a guest has the desktop, message for a changed number |
+| 7 | Interface and tray: every state, no long-term code while a guest has the desktop, message for a changed number |
 | 8 | Only TCP: new pairing, reconnecting, and a restart with a missing finish, a missing reply, a wrong device, a save still pending and a late finish |
 | First release | All cases together, mixed versions and the real devices |
 

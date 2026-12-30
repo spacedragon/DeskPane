@@ -58,7 +58,7 @@ def run(host, root, client, echo):
         assert clients[0]["terminal_enabled"] is allowed
 
     ready = json.loads(host.stdout.readline())
-    assert ready["listen_addr"].startswith("127.0.0.1:") and not ready["pairing_code"]
+    assert ready["listen_addr"].startswith("127.0.0.1:")
     verify_shell()
     counts(0, 0)
     info = ready["iroh"]
@@ -68,35 +68,26 @@ def run(host, root, client, echo):
         time.sleep(0.1)
         info = json.loads(command("ticket"))
     assert info["ticket"] and not info["relay_url"]
-    code = re.match(r"New pairing code: (\d{6}) ", command("pair"))
+    code = re.match(r"Code ([A-Z0-9]{3}-[A-Z0-9]{3}) ", command("code --long-term"))
     assert code
     # stdout is the private SSH pipe to the test, never a test log.
     print(info["endpoint_id"], info["ticket"], code[1], flush=True)
-    expected = f"Pairing request from 'Mac-Echo' ({client}). Type 'approve' or 'deny':"
-    assert host.stdout.readline().strip() == expected
-    assert command("approve") == "Approved 'Mac-Echo'."
 
     pid_file = root / "pid"
-    for step in ("allow", "attached", "detached", "attached", "deny", "allow", "attached", "revoke"):
+    for step in ("paired", "attached", "detached", "attached", "revoke"):
         assert input() == step
-        if step == "allow":
+        if step == "paired":
             verify_shell()
-            check_device(False)
             counts(0, 0)
             assert not pid_file.exists()
-            assert command(f"terminal allow {client}").startswith("Terminal allowed for ")
             check_device(True)
         elif step in ("attached", "detached"):
             counts(int(step == "attached"), int(step == "detached"))
             pid = int(pid_file.read_text())
             assert str(echo).encode() in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
         else:
-            if step == "deny":
-                assert command(f"terminal deny {client}").startswith("Terminal denied for ")
-                check_device(False)
-            else:
-                assert command(f"revoke {client}") == f"Revoked {client}"
-                assert not json.loads((root / "host_state.json").read_text())["paired_clients"]
+            assert command(f"revoke {client}") == f"Revoked {client}"
+            assert not json.loads((root / "host_state.json").read_text())["paired_clients"]
             counts(0, 0)
             for _ in range(60):
                 if not Path(f"/proc/{pid}").exists():
@@ -127,7 +118,7 @@ def main():
         (root / "iroh.json").write_text('{"bind_port":0,"relay_url":"off"}')
         host = subprocess.Popen(
             [binary, "--state-dir", root, "serve", "--listen", "127.0.0.1:0",
-             "--pairing-ttl-secs", "30", "--print-ready-json"],
+             "--print-ready-json"],
             cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
             env=dict(HOME=directory, HOSTNAME="DP-Echo", SHELL=str(echo),
                      PATH="/usr/bin:/bin", LANG="C.UTF-8", RUST_LOG="off"),

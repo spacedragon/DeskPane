@@ -2851,11 +2851,6 @@ impl AppController {
                 }
                 self.sync_native_control_hooks();
             }
-            HostClientEvent::PairApprovalNeeded(id) => {
-                if self.pair_generation == id && self.pairing_in_progress {
-                    self.pairing_status = Some(Ok(tr::approve_on_host().into()));
-                }
-            }
             HostClientEvent::PairWaiting(id, tag) => {
                 if self.pair_generation == id && self.pairing_in_progress {
                     self.pairing_status = Some(Ok(tr::compare_tag(&tag)));
@@ -2903,7 +2898,6 @@ impl AppController {
                 Some("pairing_busy") => tr::pairing_busy(),
                 Some("pairing_device_limit") => tr::pairing_device_limit(),
                 Some("pairing_save_failed") => tr::pairing_save_failed(),
-                Some("pairing_code_invalid_or_expired") => tr::pairing_code_invalid(),
                 Some(text) => text,
                 _ => tr::pairing_incomplete(),
             }.to_string();
@@ -3269,11 +3263,10 @@ impl AppController {
         .detach_and_log_err(cx);
     }
 
-    pub fn start_pairing(
+    pub fn start_nearby_pairing(
         &mut self,
         address: String,
         port: u16,
-        pairing_code: Option<String>,
         fingerprint: Option<String>,
     ) {
         if self.pairing_in_progress {
@@ -3284,13 +3277,11 @@ impl AppController {
         self.pairing_status = None;
         self.code_failure = None;
         self.pending_pair_target = Some(PendingPair::new(address.clone(), port));
-        self.host_client.pair(
+        self.host_client.pair_nearby(
             address,
             port,
             fingerprint,
-            self.store_data.client_id.clone(),
             self.store_data.client_name.clone(),
-            pairing_code,
             self.pair_generation,
         );
     }

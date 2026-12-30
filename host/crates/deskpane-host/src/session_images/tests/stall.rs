@@ -36,7 +36,7 @@ async fn session(dir: &std::path::Path) -> (Arc<MockDesktopBackend>, Arc<HostRun
     let mut state = store.load_state().unwrap();
     state.paired_clients = r.images.runtime.state.lock().await.paired_clients.clone();
     store.save_state(&state).unwrap();
-    let runtime = Arc::new(HostRuntime::new(store, state, r.board.clone(), false, None));
+    let runtime = Arc::new(HostRuntime::new(store, state, r.board.clone(), None));
     let (mut stream, server) = tokio::io::duplex(64 * 1024);
     tokio::spawn(crate::session::handle_connection(server, runtime.clone()));
     let mut hello = r.images.hello.clone();

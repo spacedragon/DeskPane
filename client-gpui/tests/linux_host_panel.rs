@@ -49,7 +49,7 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
     // newer action has completed. A stale result cannot restore the offer.
     use deskpane_host::local::{OfferStatus, Use};
     let mut controls = deskpane_gpui::model::local_host::OfferControls::default();
-    for purpose in [Use::Legacy, Use::Pair] {
+    for purpose in [Use::Pair, Use::Temporary] {
         controls.purpose = purpose;
         host.request(controls.purpose.request(false)).unwrap();
         let shown = snapshot();

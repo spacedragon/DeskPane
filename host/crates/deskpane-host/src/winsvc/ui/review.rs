@@ -96,7 +96,7 @@ pub(super) fn open(id: String) {
 }
 
 fn current(s: &Snapshot, id: &str) -> bool {
-    s.enabled && s.approval_seconds > 0 && s.pending.as_ref().is_some_and(|p| p.0 == id)
+    s.enabled && s.comparison.is_some() && s.approval_seconds > 0 && s.pending.as_ref().is_some_and(|p| p.0 == id)
 }
 
 unsafe fn present(hwnd: HWND, requested: bool) {
@@ -276,11 +276,11 @@ unsafe fn content(dc: HDC, review: &Review, scale: i32, draw: bool) -> i32 {
         if s.code.is_none() {
             y = row(y + px(8), 24, tr::replace_offer(), 15, INK, false);
         }
-        if let Some(code) = s.display_code() {
+        if let Some(code) = s.code.as_deref() {
             if let Some(number) = s.access.as_ref().and_then(|a| a.number.as_deref()) {
                 y = row(y + px(4), 24, number, 18, INK, false);
             }
-            y = row(y + px(8), 44, &code, 30, BLUE, true);
+            y = row(y + px(8), 44, code, 30, BLUE, true);
             y = row(
                 y,
                 24,
@@ -301,17 +301,14 @@ unsafe fn content(dc: HDC, review: &Review, scale: i32, draw: bool) -> i32 {
     y = row(
         y + px(28),
         22,
-        &tr::device_id(s.peer_key.as_deref().unwrap_or(tr::legacy_code())),
+        &tr::device_id(s.peer_key.as_deref().unwrap_or("—")),
         13,
         MUTED,
         false,
     ) + px(4);
-    y = if let Some(tag) = &s.comparison {
-        let end = row(y, 42, &tr::verification_code(tag), 23, BLUE, true);
-        row(end, 23, tr::verify_warning(), 14, INK, false)
-    } else {
-        row(y, 65, tr::verified_code(), 15, BLUE, true)
-    };
+    let tag = s.comparison.as_deref().unwrap_or("—");
+    y = row(y, 42, &tr::verification_code(tag), 23, BLUE, true);
+    y = row(y, 23, tr::verify_warning(), 14, INK, false);
     y = row(y + px(6), 24, tr::pairing_is_trust(), 14, INK, false);
     y = row(y, 24, tr::all_users(), 14, RED, false);
     y = row(y, 22, tr::remember_device(), 14, MUTED, false);
@@ -344,8 +341,7 @@ fn button_text(allow: bool) -> &'static str {
         let v = slot.as_ref().unwrap();
         match (v.id.is_some(), allow) {
             (false, false) => tr::close(),
-            (false, true) if v.snapshot.code.is_some() => tr::copy_pairing_info(),
-            (false, true) if v.purpose == Use::Legacy => tr::make_digits(),
+            (false, true) if v.snapshot.code.is_some() => tr::copy_invite(),
             (false, true) => tr::make_code(),
             (true, false) => tr::deny(),
             (true, true) if v.admin => tr::allow_pairing(),
@@ -551,11 +547,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                                 return 0;
                             }
                         };
-                        if let Some(seconds) = s.retry_seconds.filter(|_| purpose == Use::Legacy) {
-                            error(&tr::code_retry(seconds));
-                            DestroyWindow(hwnd);
-                            return 0;
-                        }
                         CURRENT.with_borrow_mut(|v| v.as_mut().unwrap().snapshot = s);
                         SetWindowTextW(l as HWND, wide(button_text(true)).as_ptr());
                         // A second click must not accidentally copy the secret.
@@ -653,7 +644,7 @@ pub(in crate::winsvc) fn show_code(purpose: Use, expected: Option<OfferId>) -> R
 }
 
 pub(in crate::winsvc) fn show(id: Option<String>, elevated: bool) -> Result<()> {
-    show_review(id, elevated, Use::Legacy, None)
+    show_review(id, elevated, Use::Pair, None)
 }
 
 fn show_review(id: Option<String>, elevated: bool, purpose: Use, expected: Option<OfferId>) -> Result<()> {
@@ -662,7 +653,7 @@ fn show_review(id: Option<String>, elevated: bool, purpose: Use, expected: Optio
     let snapshot = call(if id.is_none() { Request::AccessStatus {} } else { Request::Status {} })?;
     if !match &id {
         Some(id) => current(&snapshot, id),
-        None => elevated && snapshot.enabled && snapshot.code.is_none(),
+        None => elevated && snapshot.allows_code(purpose) && snapshot.code.is_none(),
     } {
         return Ok(());
     }
@@ -737,12 +728,11 @@ mod tests {
                 for (label, size, bold, width, height) in [
                     (tr::review_title(), 20, true, body, 32),
                     (tr::all_users(), 14, false, body, 24),
-                    (tr::verified_code(), 15, true, body, 65),
                     (tr::verify_warning(), 14, false, body, 23),
                     (tr::remember_device(), 14, false, body, 22),
                     (tr::deny(), 16, true, deny, BUTTON_HEIGHT),
-                    (tr::generate_code(), 16, true, allow, BUTTON_HEIGHT),
-                    (tr::copy_pairing_info(), 16, true, allow, BUTTON_HEIGHT),
+                    (tr::make_code(), 16, true, allow, BUTTON_HEIGHT),
+                    (tr::copy_invite(), 16, true, allow, BUTTON_HEIGHT),
                     (tr::review_admin(), 16, true, allow, BUTTON_HEIGHT),
                     (tr::allow_pairing(), 16, true, allow, BUTTON_HEIGHT),
                 ] {
@@ -788,15 +778,12 @@ mod tests {
 
     fn copy_offer(renewed: bool) -> Snapshot {
         Snapshot {
-            addresses: crate::session::HostAddresses {
-                lan: Some("192.0.2.7:39450".into()), ticket: None,
-            },
             enabled: true,
-            code: Some("123456".into()),
+            code: Some("K7Q-2MX".into()),
             seconds: 30,
-            access: renewed.then(|| AccessPanel {
+            access: Some(AccessPanel {
                 purpose: Use::Pair, status: crate::local::OfferStatus::Open,
-                reach: crate::local::Reach::Ready, number: Some("482 913 053".into()),
+                reach: crate::local::Reach::Ready, number: renewed.then(|| "482 913 053".into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -808,7 +795,7 @@ mod tests {
 
         CURRENT.set(Some(Review {
             id: None,
-            purpose: Use::Legacy,
+            purpose: Use::Pair,
             expected: None,
             snapshot: shown.clone(),
             admin: true,
@@ -821,7 +808,7 @@ mod tests {
         let (release, delayed) = mpsc::channel();
         let writes = Arc::new(AtomicUsize::new(0));
         let written = writes.clone();
-        let expected = shown.pairing_info();
+        let expected = shown.invitation(false).unwrap();
         unsafe {
             let hwnd = create().unwrap();
             let owner = hwnd as usize;
@@ -904,27 +891,6 @@ mod tests {
     }
 
     #[test]
-    fn elevated_legacy_copy_requires_a_route_on_both_service_versions() {
-        for extended in [false, true] {
-            let mut shown = copy_offer(false);
-            if extended {
-                shown.access = Some(AccessPanel { purpose: Use::Legacy, ..Default::default() });
-            }
-            close_during_copy(shown.clone(), false, false, 1);
-            shown.addresses.lan = None;
-            close_during_copy(shown.clone(), false, false, 0);
-            shown.addresses.lan = Some("  ".into());
-            shown.addresses.ticket = Some("\t".into());
-            close_during_copy(shown.clone(), false, false, 0);
-            shown.addresses.lan = None;
-            let id = deskpane_iroh::SecretKey::generate().public();
-            let addr = deskpane_iroh::EndpointAddr::new(id).with_ip_addr("127.0.0.1:39450".parse().unwrap());
-            shown.addresses.ticket = Some(deskpane_iroh::EndpointTicket::new(addr).to_string());
-            close_during_copy(shown, false, false, 1);
-        }
-    }
-
-    #[test]
     fn hidden_review_geometry_and_stale_requests() {
         let s = Snapshot {
             enabled: true,
@@ -952,7 +918,7 @@ mod tests {
         CURRENT.with_borrow_mut(|v| {
             *v = Some(Review {
                 id: Some("fake".into()),
-                purpose: Use::Legacy,
+                purpose: Use::Pair,
                 expected: None,
                 snapshot: s,
                 admin: true,

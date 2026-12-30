@@ -6,7 +6,7 @@ use crate::{
     session::handle_from,
 };
 use deskpane_protocol::{
-    read_message, write_message, Capabilities, Hello, MessageBody, PairRequest, WireMessage,
+    read_message, write_message, Capabilities, Hello, MessageBody, WireMessage,
 };
 use std::time::Duration;
 use tokio::{
@@ -44,7 +44,7 @@ impl Desk {
         store.save_state(&state).unwrap();
         state.temporary.push(client("visitor"));
         let desktop = Arc::new(MockDesktopBackend::default());
-        let runtime = Arc::new(HostRuntime::new(store, state, desktop, false, None));
+        let runtime = Arc::new(HostRuntime::new(store, state, desktop, None));
         Self { _dir: dir, identity, runtime, arrivals: Arrivals::default() }
     }
 
@@ -97,15 +97,6 @@ async fn say_hello<S: AsyncWrite + Unpin>(stream: &mut S, id: &str, token: &str)
 async fn welcomed<S: AsyncRead + Unpin>(stream: &mut S) {
     let answer = read_message(stream).await.unwrap().unwrap().body;
     assert!(matches!(answer, MessageBody::Welcome(_)), "{answer:?}");
-}
-
-async fn ask_to_pair<S: AsyncWrite + Unpin>(stream: &mut S, code: String) {
-    let request = MessageBody::PairRequest(PairRequest {
-        client_id: "new".into(),
-        client_name: "New".into(),
-        pairing_code: code,
-    });
-    write_message(stream, &WireMessage::v1(request)).await.unwrap();
 }
 
 async fn ping<S: AsyncWrite + Unpin>(stream: &mut S, seq: u64) {
@@ -196,62 +187,14 @@ async fn slowly(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpi
     tokio::join!(send, deliver);
 }
 
-/// The Host takes minutes to finish the pairing, while others keep coming.
-#[tokio::test(start_paused = true)]
-async fn a_pairing_under_way_is_neither_cut_off_nor_replaced() {
-    let desk = Desk::new();
-    let code = desk.runtime.start_pairing_window(None, crate::pairing::CODE_TTL).await;
-    let (tx, redeemed) = oneshot::channel();
-    *desk.runtime.saves.redeemed.lock().unwrap() = Some(tx);
-    let (stream, _task) = desk.arrive();
-    let mut stream = desk.secure(stream).await;
-    ask_to_pair(&mut stream, code).await;
-    let resume = redeemed.await.unwrap();
-    let crowd: Vec<_> = (0..200).map(|_| desk.arrive()).collect();
-    sleep(Duration::from_secs(300)).await;
-    drop(crowd);
-    resume.send(()).unwrap();
-    let answer = read_message(&mut stream).await.unwrap().unwrap().body;
-    assert!(matches!(answer, MessageBody::PairResponse(answer) if answer.approved));
-}
-
-/// A device can be back while the disk still writes its pairing.
-#[tokio::test(start_paused = true)]
-async fn a_device_that_waits_for_a_slow_disk_is_neither_cut_off_nor_replaced() {
-    let desk = Desk::new();
-    let code = desk.runtime.start_pairing_window(None, crate::pairing::CODE_TTL).await;
-    let stall = desk.runtime.store.stall_next_save();
-    let (stream, _pairing) = desk.arrive();
-    let mut pairing = desk.secure(stream).await;
-    ask_to_pair(&mut pairing, code).await;
-    let resume = stall.await.unwrap();
-    let token = desk.runtime.pending_pairings().remove(0).auth_token;
-    let (stream, task) = desk.arrive();
-    let mut stream = desk.secure(stream).await;
-    say_hello(&mut stream, "new", &token).await;
-    sleep(Duration::from_secs(60)).await;
-    assert_eq!(desk.arrivals.len(), 1, "only the pairing still counts");
-    let crowd: Vec<_> = (0..200).map(|_| desk.arrive()).collect();
-    sleep(Duration::from_secs(60)).await;
-    drop(crowd);
-    assert!(!task.is_finished());
-    drop(resume);
-    welcomed(&mut stream).await;
-}
-
 /// Its place was taken in the very moment in which its message was read.
 #[tokio::test(start_paused = true)]
 async fn a_connection_that_was_replaced_starts_nothing() {
-    for pairs in [true, false] {
+    {
         let desk = Desk::new();
-        let code = desk.runtime.start_pairing_window(None, crate::pairing::CODE_TTL).await;
         let (mut near, far) = duplex(1 << 16);
         let (arrival, closed) = desk.arrivals.enter([127, 0, 0, 1].into()).unwrap();
-        if pairs {
-            ask_to_pair(&mut near, code.clone()).await;
-        } else {
-            say_hello(&mut near, "paired", "token").await;
-        }
+        say_hello(&mut near, "paired", "token").await;
         let crowd: Vec<_> = (0..100)
             .map(|_| desk.arrivals.enter([127, 0, 0, 1].into()).unwrap())
             .collect();
@@ -262,12 +205,6 @@ async fn a_connection_that_was_replaced_starts_nothing() {
         assert!(read_message(&mut near).await.unwrap().is_none(), "no answer");
         assert_eq!(desk.arrivals.len(), count);
         drop((arrival, crowd));
-        // The code was not used up.
-        let (stream, _task) = desk.arrive();
-        let mut stream = desk.secure(stream).await;
-        ask_to_pair(&mut stream, code).await;
-        let answer = read_message(&mut stream).await.unwrap().unwrap().body;
-        assert!(matches!(answer, MessageBody::PairResponse(answer) if answer.approved));
     }
 }
 

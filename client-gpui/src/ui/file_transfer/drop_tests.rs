@@ -70,7 +70,7 @@ impl Host {
         }];
         store.save_state(&state).unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
-        let mut runtime = HostRuntime::new(store, state, desktop, false, None);
+        let mut runtime = HostRuntime::new(store, state, desktop, None);
         runtime.file_transfer_root = Some(files.path().to_path_buf());
         let runtime = Arc::new(runtime);
         let server = tokio

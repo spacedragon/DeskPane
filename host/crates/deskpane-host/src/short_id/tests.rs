@@ -30,7 +30,7 @@ impl Fixture {
         state.host_name = "Test\u{200e} host".into();
         store.save_state(&state).unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
-        let mut runtime = HostRuntime::new(store, state, desktop.clone(), true, None);
+        let mut runtime = HostRuntime::new(store, state, desktop.clone(), None);
         if managed {
             runtime.system_service = true;
             runtime.service_gate = Some(watch::channel(true).0);
@@ -236,7 +236,7 @@ async fn guest_end_during_directory_wait() {
 }
 
 #[tokio::test]
-async fn cancel_legacy_window_preserves_guest_reconnect() {
+async fn cancelling_an_unused_code_preserves_guest_reconnect() {
     let f = Fixture::new().await;
     let ep = endpoint().await;
     let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
@@ -251,21 +251,12 @@ async fn cancel_legacy_window_preserves_guest_reconnect() {
     })
     .await
     .unwrap();
-    let legacy =
-        f.rt.start_pairing_window(None, crate::pairing::CODE_TTL)
-            .await;
-    assert_eq!(legacy.len(), 6);
+    f.rt.create_code(Purpose::LongTerm, false).await.unwrap();
     assert_eq!(
         f.rt.revoke_code().await,
         deskpane_host_core::Revocation::Done
     );
-    assert!(f
-        .rt
-        .pairing_codes
-        .lock()
-        .unwrap()
-        .redeem(&legacy, false)
-        .is_err());
+    assert!(f.rt.codes().host.attempts().is_none());
     assert!(matches!(
         f.desktop(&ep, &visit, false, false).await.1,
         MessageBody::Welcome(_)
@@ -336,11 +327,6 @@ async fn quic_retry_and_takeover() {
         let (_first, response) = f.desktop(&guest, &ephemeral, false, false).await;
         assert!(matches!(response, MessageBody::Welcome(_)));
         assert!(f.rt.create_code(Purpose::LongTerm, false).await.is_none());
-        assert!(f
-            .rt
-            .start_pairing_window(None, Duration::from_secs(30))
-            .await
-            .is_empty());
         let (_, response) = f.desktop(&paired, &saved, true, true).await;
         assert!(matches!(response, MessageBody::Error(_)));
         let (release, wait) = tokio::sync::oneshot::channel();
@@ -608,14 +594,6 @@ async fn quic_two_clients_and_code_replacement() {
         f.rt.pairing_codes.lock().unwrap().host.attempts(),
         Some((0, 0))
     );
-    assert!(!f
-        .rt
-        .start_pairing_window(None, Duration::from_secs(60))
-        .await
-        .is_empty());
-    assert_eq!(f.rt.pairing_codes.lock().unwrap().host.attempts(), None);
-    f.rt.create_code(Purpose::Temporary, false).await.unwrap();
-    assert!(f.rt.pairing_codes.lock().unwrap().active.is_none());
 }
 
 #[tokio::test]
@@ -1550,7 +1528,6 @@ async fn quic_restart_forgets_visits() {
         store,
         state,
         f.desktop.clone(),
-        true,
         None,
     ));
     f._server = IrohServer::start_with_options(f.rt.clone(), 0, true)
@@ -1911,7 +1888,7 @@ async fn quic_cancelled_takeovers_release_only_after_cleanup() {
 
 #[tokio::test]
 async fn paired_cleanup_blocks_pairing_without_reporting_a_guest() {
-    use crate::local::{LocalHost, Request};
+    use crate::local::LocalHost;
     let f = Fixture::configured(None, true).await;
     let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
     let owner = endpoint().await;
@@ -1928,7 +1905,7 @@ async fn paired_cleanup_blocks_pairing_without_reporting_a_guest() {
             tokio::task::yield_now().await;
         }
         assert!(!f.rt.codes().host.guest_open());
-        let reply = panel.apply(Request::Generate {}).await.unwrap();
+        let reply = panel.apply(crate::local::Use::Pair.request(false)).await.unwrap();
         assert!(reply.code.is_none());
         assert_eq!(reply.generation_error(), Some(deskpane_i18n::desktop_cleaning()));
         assert_eq!(
@@ -1954,7 +1931,7 @@ async fn managed_guest_blocks_pipe_and_console() {
     let code = f.rt.create_code(Purpose::Temporary, false).await.unwrap();
     let visitor = token(f.exchange(&guest, &code, None, Some(f.pass())).await.1);
     assert!(panel
-        .apply(Request::Generate {})
+        .apply(crate::local::Use::Pair.request(false))
         .await
         .unwrap()
         .code
@@ -1962,32 +1939,26 @@ async fn managed_guest_blocks_pipe_and_console() {
     let (_conn, response) = f.desktop(&guest, &visitor, false, false).await;
     assert!(matches!(response, MessageBody::Welcome(_)));
     assert!(panel
-        .apply(Request::CodeStatus {})
+        .apply(Request::PrivateStatus {})
         .await
         .unwrap()
         .code
         .is_none());
-    let reply = panel.apply(Request::Generate {}).await.unwrap();
-    assert!(reply.code.is_none());
     let rejected = panel.apply(Request::CreateCode { purpose: crate::local::Use::Pair, audio: false }).await.unwrap();
     assert_eq!(rejected.input_error.as_deref(), Some("deskpane:pair_guest_active"));
     assert_eq!(rejected.generation_error(), Some(deskpane_i18n::pair_guest_active()));
     let view = panel.apply(Request::AccessStatus {}).await.unwrap().access.unwrap();
     assert_eq!(view.blocked, Some(crate::local::Block::Guest));
     assert!(view.visitors.iter().any(|v| v.connected));
-    assert_eq!(
-        reply.generation_error(),
-        Some(deskpane_i18n::pair_guest_active())
-    );
     let reason = panel
-        .apply_request(Request::Generate {}, false)
+        .apply_request(crate::local::Use::Pair.request(false), false)
         .await
         .err()
         .unwrap();
     assert_eq!(reason.to_string(), deskpane_i18n::pair_guest_active());
     assert_eq!(
         f.rt.try_create_code(Purpose::LongTerm, false).await.err(),
-        reply.generation_error()
+        rejected.generation_error()
     );
     f.rt.end_session(Some(&deskpane_iroh::device_id(guest.id())))
         .await;
@@ -2461,33 +2432,29 @@ async fn review_unknown_hello_skips_disk() {
 async fn review_rejection_hides_host() {
     let f = Fixture::new().await;
     let ep = endpoint().await;
-    for pairing_code in [
-        "123456".to_owned(),
-        deskpane_protocol::session_key::Secret::new([7; 16]).redeem_code(),
-    ] {
-        let conn = ep
-            .connect(f.addr.clone(), deskpane_iroh::ALPN)
-            .await
-            .unwrap();
-        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-        let req = deskpane_protocol::PairRequest {
-            client_id: deskpane_iroh::device_id(ep.id()),
-            client_name: "Peer".into(),
-            pairing_code,
-        };
-        deskpane_protocol::write_message(&mut tx, &WireMessage::v1(MessageBody::PairRequest(req)))
-            .await
-            .unwrap();
-        let MessageBody::PairResponse(r) = deskpane_protocol::read_message(&mut rx)
-            .await
-            .unwrap()
-            .unwrap()
-            .body
-        else {
-            panic!()
-        };
-        assert!(!r.approved && r.host_id.is_empty() && r.host_name.is_empty());
-    }
+    let pairing_code = deskpane_protocol::session_key::Secret::new([7; 16]).redeem_code();
+    let conn = ep
+        .connect(f.addr.clone(), deskpane_iroh::ALPN)
+        .await
+        .unwrap();
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    let req = deskpane_protocol::PairRequest {
+        client_id: deskpane_iroh::device_id(ep.id()),
+        client_name: "Peer".into(),
+        pairing_code,
+    };
+    deskpane_protocol::write_message(&mut tx, &WireMessage::v1(MessageBody::PairRequest(req)))
+        .await
+        .unwrap();
+    let MessageBody::PairResponse(r) = deskpane_protocol::read_message(&mut rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .body
+    else {
+        panic!()
+    };
+    assert!(!r.approved && r.host_id.is_empty() && r.host_name.is_empty());
 }
 
 #[tokio::test]
@@ -2512,10 +2479,10 @@ async fn review_undelivered_approval_leaves_no_pairing() {
     let _ =
         f.rt.pair(
             c,
-            Some(crate::policy::Nearby {
+            crate::policy::Nearby {
                 check: Arc::new(|| true),
                 ready,
-            }),
+            },
             grant,
         )
         .await;
@@ -2864,12 +2831,11 @@ async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write(
         let receipt = pending.access.unwrap();
         assert_eq!(receipt.status, OfferStatus::Withdrawing);
         assert_eq!(receipt.tray_notice().as_deref(), Some(deskpane_i18n::offer_saving()));
-        for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+        for purpose in [Use::Temporary, Use::Pair] {
             let denied = panel.apply(Request::ReplaceCode { purpose, expected, audio: false }).await.unwrap();
             assert_eq!(denied.generation_error(), Some(deskpane_i18n::offer_pending()));
             assert_eq!(denied.offer_id(), Some(expected));
         }
-        assert!(panel.apply(Request::Generate {}).await.is_err());
         assert!(pending.code.is_none());
         f.rt.codes().fail_rollback = true;
         release.send(()).unwrap();
@@ -2879,10 +2845,7 @@ async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write(
     let failed = panel.apply(Request::AccessStatus {}).await.unwrap();
     assert_eq!(failed.access.as_ref().unwrap().status, OfferStatus::RemovalFailed);
     assert_eq!(failed.access.as_ref().unwrap().tray_notice().as_deref(), Some(deskpane_i18n::offer_retry()));
-    assert!(panel.apply(Request::Generate {}).await.is_err());
-    let refused = panel.apply(Request::ReplaceCode { purpose: Use::Legacy, expected, audio: false }).await.unwrap();
-    assert_eq!(refused.generation_error(), Some(deskpane_i18n::offer_retry()));
-    for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+    for purpose in [Use::Temporary, Use::Pair] {
         assert!(!failed.allows_code(purpose));
         let _ = panel.apply(purpose.request(false)).await;
         let retained = panel.apply(Request::AccessStatus {}).await.unwrap().access.unwrap();
@@ -2892,7 +2855,7 @@ async fn panel_withdrawal_waits_for_durable_rollback_and_retries_a_failed_write(
     assert_eq!(f.rt.store.load_state().unwrap().paired_clients.len(), 1);
     assert!(f.rt.state.lock().await.paired_clients.is_empty());
     assert_eq!(cancel().await.unwrap().access.unwrap().status, OfferStatus::Withdrawn);
-    assert!(panel.apply(Request::Generate {}).await.unwrap().code.is_some());
+    assert!(panel.apply(Use::Pair.request(false)).await.unwrap().code.is_some());
     assert!(f.rt.store.load_state().unwrap().paired_clients.is_empty());
 }
 
@@ -2901,7 +2864,7 @@ async fn stale_panel_cannot_invalidate_a_replacement_of_any_purpose() {
     use crate::local::{LocalHost, OfferStatus, Request, Use};
     let f = Fixture::configured(None, true).await;
     let panel = LocalHost::new(f.rt.clone(), String::new(), None, || None);
-    for purpose in [Use::Temporary, Use::Pair, Use::Legacy] {
+    for purpose in [Use::Temporary, Use::Pair] {
         let previous = panel.apply(Use::Temporary.request(false)).await.unwrap();
         let expected = previous.offer_id().unwrap();
         let generation = expected.generation;

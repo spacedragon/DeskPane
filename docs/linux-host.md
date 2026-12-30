@@ -50,7 +50,7 @@ To only see the capabilities declared by the current binary:
 
 Enter `status` in the running console, or call `HostRuntime::status().await` in a sharing interface, to read the control switch, the device ID of the control connection, the numbers of connected terminals and of terminals waiting to be resumed, the current capabilities and the stream states `portal_video_active` and `portal_audio_active`. A stream is marked active only after the first encoded packet has arrived. The snapshot contains no tokens, pairing codes or terminal content. `capabilities` only queries what the build and the running user can do and does not mean that a connection exists.
 
-Both `deskpane --host` and `deskpane-host` default to `serve`. Starting either one leaves pairing closed, even with no stdin. Use the interactive `pair` command or explicitly start with `serve --open-pairing`. The test option `--pairing-code` also opens pairing. The compatibility options `--auto-approve-pairing`, `approve` and `deny` are unnecessary. Keep the console and its logs private.
+Both `deskpane --host` and `deskpane-host` default to `serve`. They start without an active code. Use `code` for a temporary visit or `code --long-term` for a saved pairing. Keep the console and its logs private.
 
 For an old ID containing spaces or special characters, copy the exact quoted `client_id` JSON string from `devices` into the running console, for example `revoke "old device"`. This ends that device's sessions. The command never uses just the first word as the ID.
 
@@ -58,7 +58,7 @@ The default state directory is `$HOME/.deskpane`. Automated tests and temporary 
 
 ## Trying It on Loopback
 
-The following example only listens on the loopback address and uses a temporary state directory and a fixed test pairing code. Do not use a real pairing code on a network reachable by unauthorized devices.
+The following example uses a temporary state directory and listens only on loopback.
 
 ```bash
 STATE="$(mktemp -d)" || exit 1
@@ -67,11 +67,10 @@ printf '%s\n' '{"enabled":false}' > "$STATE/iroh.json" || exit 1
 ./target/debug/deskpane-host \
   --state-dir "$STATE" \
   serve --listen 127.0.0.1:39450 \
-  --open-pairing --pairing-code 482913 \
   --print-ready-json
 ```
 
-Enter the code on the test client to complete pairing. For everyday use, type `pair` for a fresh random code. The default and maximum lifetime is 300 seconds. `--auto-approve-pairing` remains accepted for older scripts. The device can now [use the terminal](pairing.md). Look up device IDs with:
+Type `code --long-term` in the Host console. Use a disposable test client profile and enter the code under **Manual IP** with `127.0.0.1:39450`. The paired device can now [use the terminal](pairing.md). Look up device IDs with the following command.
 
 ```bash
 ./target/debug/deskpane-host --state-dir "$STATE" devices

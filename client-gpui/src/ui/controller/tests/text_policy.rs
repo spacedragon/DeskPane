@@ -328,7 +328,7 @@ fn one_new_generation_retires_queued_and_unseen_text() {
         let locked = rt.block_on(host.state.lock());
         let store = HostStore::new(host.store.dir()).unwrap();
         let state = store.load_state().unwrap();
-        let mut writer = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+        let mut writer = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
         writer.video_stream_provider = None;
         writer.audio_stream_provider = None;
         writer.scene_source = None;

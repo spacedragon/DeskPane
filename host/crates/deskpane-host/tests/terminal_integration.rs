@@ -123,7 +123,7 @@ fn fixture_with_backend(
         device("denied", false),
     ];
     store.save_state(&state).unwrap();
-    let mut runtime = HostRuntime::new(store, state, desktop, false, None);
+    let mut runtime = HostRuntime::new(store, state, desktop, None);
     runtime.heartbeat_timeout = Duration::from_secs(60);
     runtime.terminals = TerminalRegistry::new(retention);
     change(&mut runtime);
@@ -962,7 +962,7 @@ fn second_host(fixture: &Fixture) -> HostRuntime {
     let store = HostStore::new(fixture.runtime.store.dir()).unwrap();
     let state = store.load_state().unwrap();
     let desktop = Arc::new(MockDesktopBackend::default());
-    HostRuntime::new(store, state, desktop, false, None)
+    HostRuntime::new(store, state, desktop, None)
 }
 
 #[tokio::test(flavor = "multi_thread")]

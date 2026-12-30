@@ -5,7 +5,6 @@ import Security
 public enum HostConnectionState: Equatable, Sendable {
     case disconnected
     case connecting(address: String)
-    case pairing(address: String)
     case connected(Welcome)
     case failed(String)
 
@@ -20,8 +19,6 @@ public enum HostConnectionState: Equatable, Sendable {
             return "Host Disconnected"
         case let .connecting(addr):
             return "Connecting to \(addr)..."
-        case let .pairing(addr):
-            return "Pairing with \(addr)..."
         case let .connected(w):
             return "Connected: \(w.hostName)"
         case let .failed(reason):
@@ -69,76 +66,6 @@ public final class HostConnection {
         }
     }
 
-    /// Performs one-time pairing against a Host over TLS verified by `expectedFingerprint`.
-    public static func pair(
-        host: String,
-        port: UInt16,
-        expectedFingerprint: String,
-        clientId: String,
-        clientName: String,
-        pairingCode: String,
-        timeoutSeconds: TimeInterval = 30,
-        completion: @escaping (Result<PairResponse, Error>) -> Void
-    ) {
-        let conn = HostConnection()
-        var settled = false
-        let finish: (Result<PairResponse, Error>) -> Void = { result in
-            guard !settled else { return }
-            settled = true
-            conn.disconnect()
-            completion(result)
-        }
-
-        let workItem = DispatchWorkItem {
-            finish(.failure(NSError(
-                domain: "DeskPane",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Pairing timed out"]
-            )))
-        }
-        conn.queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: workItem)
-
-        conn.onMessage = { msg in
-            switch msg.body {
-            case let .pairResponse(resp):
-                workItem.cancel()
-                finish(.success(resp))
-            case let .error(err):
-                workItem.cancel()
-                finish(.failure(NSError(
-                    domain: "DeskPane",
-                    code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: err.message]
-                )))
-            default:
-                break
-            }
-        }
-
-        conn.onStateChange = { st in
-            if case let .failed(reason) = st {
-                workItem.cancel()
-                finish(.failure(NSError(
-                    domain: "DeskPane",
-                    code: -3,
-                    userInfo: [NSLocalizedDescriptionKey: reason]
-                )))
-            }
-        }
-
-        conn.openTLSConnection(
-            host: host,
-            port: port,
-            expectedFingerprint: expectedFingerprint,
-            initialMessage: WireMessage.v1(.pairRequest(PairRequest(
-                clientId: clientId,
-                clientName: clientName,
-                pairingCode: pairingCode
-            ))),
-            isPairing: true
-        )
-    }
-
     public func connect(
         record: PairedHostRecord,
         clientId: String,
@@ -154,8 +81,7 @@ public final class HostConnection {
                 clientName: clientName,
                 authToken: record.authToken,
                 capabilities: capabilities
-            ))),
-            isPairing: false
+            )))
         )
     }
 
@@ -177,12 +103,11 @@ public final class HostConnection {
         host: String,
         port: UInt16,
         expectedFingerprint: String,
-        initialMessage: WireMessage,
-        isPairing: Bool
+        initialMessage: WireMessage
     ) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.teardownLocked(newState: isPairing ? .pairing(address: "\(host):\(port)") : .connecting(address: "\(host):\(port)"))
+            self.teardownLocked(newState: .connecting(address: "\(host):\(port)"))
 
             guard let nwPort = NWEndpoint.Port(rawValue: port) else {
                 self.state = .failed("Invalid port \(port)")

@@ -264,7 +264,7 @@ impl Host {
         });
         store.save_state(&state).unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
-        let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), false, None));
+        let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), None));
         Self { runtime, desktop, _dir: dir }
     }
 

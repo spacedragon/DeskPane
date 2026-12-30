@@ -347,7 +347,7 @@ async fn run() {
         let stage = stage.clone();
         let audio = silent.is_empty();
         async move {
-            let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+            let mut runtime = HostRuntime::new(store, state, desktop.clone(), None);
             runtime.video_stream_provider = Some(Arc::new(Scene(stage.clone())));
             runtime.audio_stream_provider = None;
             if audio {

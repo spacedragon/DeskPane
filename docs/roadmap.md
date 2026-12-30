@@ -49,7 +49,7 @@ flowchart LR
   Several media streams within one session may use the connection of that session. Every session has its own number, permissions, data channels and cleanup logic, and only releases its own input and resources when it closes.
   Deliberately disconnecting a whole Host or revoking a device ends all sessions of that client on that Host.
 - **Client and Host are upgraded together.** P0 does not support mixing old and new sides. With an incompatible old protocol, the session is refused, and the newer side should say that the other side needs an upgrade.
-  [LAN discovery, Ticket, manual IP and pairing approval](../README.md) stay as they are, and iroh and TLS keep their separate paired identities.
+  [LAN discovery, short numbers, manual IP and pairing approval](../README.md) stay as they are, and iroh and TLS keep their separate paired identities.
   After confirming that the protocols are compatible, both sides go on to negotiate transport and Host backend capabilities, and the Host checks each permission.
   Existing network audio and video require iroh. A manual direct TLS connection does not gain media capabilities automatically.
 - **[Graphical input control is exclusive per desktop](adr/0001-concurrent-host-sessions.md).** At most one remote client controls a given remote desktop.
@@ -88,7 +88,7 @@ The following scenarios are to be verified on Windows and Linux with the same se
 
 ### P1 Headless Host and Independent Terminal
 
-On a headless Linux Host, systemd manages a process of an ordinary user. It is reached through mDNS discovery or a Ticket. The local Host console issues one-time pairing codes and lets you list and revoke devices.
+On a headless Linux Host, systemd manages a process of an ordinary user. It is reached through mDNS discovery, a short number or a manual address. The local Host console issues one-time pairing codes and lets you list and revoke devices.
 Pairings should survive a restart of the service, and revoked devices cannot reconnect.
 
 A maintainer who wants to read the log of a Linux build machine from the Mac simply opens a terminal. Every remote terminal tab has its own independent terminal session and connection.
