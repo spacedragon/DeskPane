@@ -1,0 +1,1507 @@
+//! Standard MCP JSON-RPC 2.0 dispatcher enforcing default-deny authorization,
+//! immediate in-flight revocation cancellation, P4 target validation, and
+//! redacted audit logging on every tool call.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::activity::{ActivityTracker, CancelReason};
+use super::audit::{AuditLogger, AuditOutcome};
+use super::policy::{DenialReason, GrantScope, McpAction, McpPolicyEngine};
+use super::remote_app::{
+    MouseButton, RemoteAppError, RemoteAppProvider, WindowKeyEvent, WindowMouseEvent,
+};
+use super::sessions::{ResumeGate, SessionKind, SessionRegistry, TerminalOpError};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct JsonRpcRequest {
+    #[serde(default)]
+    pub jsonrpc: Option<String>,
+    #[serde(default)]
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: String,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl JsonRpcResponse {
+    fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    fn err(id: Value, code: i64, message: impl Into<String>, data: Option<Value>) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code,
+                message: message.into(),
+                data,
+            }),
+        }
+    }
+}
+
+pub struct McpDispatcher {
+    policy: Arc<McpPolicyEngine>,
+    audit: Arc<AuditLogger>,
+    activity: Arc<ActivityTracker>,
+    sessions: Arc<SessionRegistry>,
+    remote_apps: Arc<dyn RemoteAppProvider>,
+}
+
+impl McpDispatcher {
+    pub fn new(
+        policy: Arc<McpPolicyEngine>,
+        audit: Arc<AuditLogger>,
+        activity: Arc<ActivityTracker>,
+        sessions: Arc<SessionRegistry>,
+        remote_apps: Arc<dyn RemoteAppProvider>,
+    ) -> Self {
+        Self {
+            policy,
+            audit,
+            activity,
+            sessions,
+            remote_apps,
+        }
+    }
+
+    pub fn tool_definitions(&self) -> Vec<Value> {
+        let p4_note = if self.remote_apps.is_available() {
+            "Requires explicit single-application authorization; never falls back to full desktop."
+        } else {
+            "Requires explicit single-application authorization. Remote single-application backend is not yet connected on this client (depends on P3 single-app client integration)."
+        };
+
+        vec![
+            json!({
+                "name": "list_devices",
+                "description": "List paired DeskPane Hosts authorized for query by this agent. Never returns credentials or raw addresses.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "list_sessions",
+                "description": "List active DeskPane sessions on Hosts authorized for session queries by this agent.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "host_id": { "type": "string", "description": "Optional Host ID filter." }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "terminal_open",
+                "description": "Open a new independent remote terminal session on an authorized paired Host, reusing DeskPane's terminal transport. Opening a terminal does not automatically grant read, write, or close permissions.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["host_id"],
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "cols": { "type": "integer", "minimum": 20, "maximum": 500 },
+                        "rows": { "type": "integer", "minimum": 5, "maximum": 200 }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "terminal_read",
+                "description": "Read visible screen text and recent output from one specifically authorized independent terminal session.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["host_id", "session_id"],
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "session_id": { "type": "string" },
+                        "after_seq": { "type": "integer", "minimum": 0 },
+                        "wait_ms": { "type": "integer", "minimum": 0, "maximum": 10000 }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "terminal_write",
+                "description": "Send input text or resize one specifically authorized independent terminal session. Never writes while disconnected or to other tabs.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["host_id", "session_id"],
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "session_id": { "type": "string" },
+                        "text": { "type": "string" },
+                        "press_enter": { "type": "boolean" },
+                        "resize": {
+                            "type": "object",
+                            "required": ["cols", "rows"],
+                            "properties": {
+                                "cols": { "type": "integer", "minimum": 20, "maximum": 500 },
+                                "rows": { "type": "integer", "minimum": 5, "maximum": 200 }
+                            }
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "terminal_close",
+                "description": "Close one specifically authorized independent terminal session and end its remote shell.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["host_id", "session_id"],
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "session_id": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "list_apps",
+                "description": format!("List remote applications and open windows on an authorized Host. {p4_note}"),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["host_id"],
+                    "properties": {
+                        "host_id": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "launch_app",
+                "description": format!("Launch one authorized remote application on a Host. {p4_note}"),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["host_id", "app_id"],
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "app_id": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "attach_window",
+                "description": format!("Attach one authorized remote application window on a Host. {p4_note}"),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["host_id", "window_id"],
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "window_id": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "capture_window",
+                "description": format!("Capture a screenshot of one specifically authorized remote application window. Never implies keyboard or mouse permission. {p4_note}"),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["host_id", "session_id", "window_id"],
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "session_id": { "type": "string" },
+                        "window_id": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "mouse_click",
+                "description": format!("Send a mouse click to one specifically authorized remote application window matching target_generation. Refused if focus changed. {p4_note}"),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["host_id", "session_id", "window_id", "target_generation", "x", "y"],
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "session_id": { "type": "string" },
+                        "window_id": { "type": "string" },
+                        "target_generation": { "type": "integer", "minimum": 1 },
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" },
+                        "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                        "double_click": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "key_press",
+                "description": format!("Send a key event to one specifically authorized remote application window matching target_generation. Refused if focus changed. {p4_note}"),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["host_id", "session_id", "window_id", "target_generation", "key"],
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "session_id": { "type": "string" },
+                        "window_id": { "type": "string" },
+                        "target_generation": { "type": "integer", "minimum": 1 },
+                        "key": { "type": "string" },
+                        "pressed": { "type": "boolean" },
+                        "repeat": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+        ]
+    }
+
+    /// Dispatches one JSON-RPC 2.0 request for a bound local `agent_id`.
+    /// Returns `None` for notifications (no `id`).
+    pub async fn handle_request(
+        &self,
+        agent_id: Option<&str>,
+        request: JsonRpcRequest,
+    ) -> Option<JsonRpcResponse> {
+        let id = request.id?;
+        match request.method.as_str() {
+            "initialize" => {
+                if !self.policy.is_enabled() {
+                    let reason = if self.policy.is_emergency_stopped() {
+                        DenialReason::EmergencyStopped
+                    } else {
+                        DenialReason::McpDisabled
+                    };
+                    self.audit.record_agent_action(
+                        agent_id,
+                        None,
+                        None,
+                        "initialize",
+                        AuditOutcome::Denied,
+                        reason.reason_code(),
+                    );
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32001,
+                        reason.message(),
+                        Some(json!({ "reasonCode": reason.reason_code() })),
+                    ));
+                }
+                self.audit.record_agent_action(
+                    agent_id,
+                    None,
+                    None,
+                    "initialize",
+                    AuditOutcome::Allowed,
+                    "ok",
+                );
+                Some(JsonRpcResponse::ok(
+                    id,
+                    json!({
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {
+                            "tools": { "listChanged": false }
+                        },
+                        "serverInfo": {
+                            "name": "deskpane-local-mcp",
+                            "version": deskpane_host::VERSION
+                        }
+                    }),
+                ))
+            }
+            "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
+            "tools/list" => {
+                if !self.policy.is_enabled() {
+                    let reason = if self.policy.is_emergency_stopped() {
+                        DenialReason::EmergencyStopped
+                    } else {
+                        DenialReason::McpDisabled
+                    };
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32001,
+                        reason.message(),
+                        Some(json!({ "reasonCode": reason.reason_code() })),
+                    ));
+                }
+                Some(JsonRpcResponse::ok(
+                    id,
+                    json!({ "tools": self.tool_definitions() }),
+                ))
+            }
+            "tools/call" => {
+                let Some(tool_name) = request.params.get("name").and_then(Value::as_str) else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        "Missing required tool name",
+                        None,
+                    ));
+                };
+                let args = request
+                    .params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let result = self.call_tool(agent_id, tool_name, args).await;
+                Some(JsonRpcResponse::ok(id, result))
+            }
+            _ => Some(JsonRpcResponse::err(
+                id,
+                -32601,
+                "Method not found",
+                None,
+            )),
+        }
+    }
+
+    pub async fn call_tool(&self, agent_id: Option<&str>, tool_name: &str, args: Value) -> Value {
+        let Some(agent_id) = agent_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.audit.record_agent_action(
+                None,
+                None,
+                None,
+                static_tool_name(tool_name),
+                AuditOutcome::Denied,
+                DenialReason::UnknownAgent.reason_code(),
+            );
+            return tool_error(
+                DenialReason::UnknownAgent.reason_code(),
+                DenialReason::UnknownAgent.message(),
+            );
+        };
+
+        match tool_name {
+            "list_devices" => self.tool_list_devices(agent_id).await,
+            "list_sessions" => self.tool_list_sessions(agent_id, args).await,
+            "terminal_open" => self.tool_terminal_open(agent_id, args).await,
+            "terminal_read" => self.tool_terminal_read(agent_id, args).await,
+            "terminal_write" => self.tool_terminal_write(agent_id, args).await,
+            "terminal_close" => self.tool_terminal_close(agent_id, args).await,
+            "list_apps" => self.tool_list_apps(agent_id, args).await,
+            "launch_app" => self.tool_launch_app(agent_id, args).await,
+            "attach_window" => self.tool_attach_window(agent_id, args).await,
+            "capture_window" => self.tool_capture_window(agent_id, args).await,
+            "mouse_click" => self.tool_mouse_click(agent_id, args).await,
+            "key_press" => self.tool_key_press(agent_id, args).await,
+            _ => {
+                self.audit.record_agent_action(
+                    Some(agent_id),
+                    None,
+                    None,
+                    "unknown_tool",
+                    AuditOutcome::Denied,
+                    "unknown_tool",
+                );
+                tool_error("unknown_tool", "Unknown MCP tool")
+            }
+        }
+    }
+
+    async fn tool_list_devices(&self, agent_id: &str) -> Value {
+        let allowed_hosts = match self
+            .policy
+            .authorized_hosts_for_query(agent_id, McpAction::QueryDevices)
+        {
+            Ok(hosts) => hosts,
+            Err(reason) => {
+                self.audit.record_agent_action(
+                    Some(agent_id),
+                    None,
+                    None,
+                    McpAction::QueryDevices.as_str(),
+                    AuditOutcome::Denied,
+                    reason.reason_code(),
+                );
+                return tool_error(reason.reason_code(), reason.message());
+            }
+        };
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            None,
+            None,
+            None,
+            McpAction::QueryDevices,
+        );
+        if let Some(reason) = guard.cancel_reason() {
+            return self.audit_cancel(agent_id, None, None, McpAction::QueryDevices, reason);
+        }
+
+        let devices = self.sessions.list_public_devices(&allowed_hosts);
+        self.audit.record_agent_action(
+            Some(agent_id),
+            None,
+            None,
+            McpAction::QueryDevices.as_str(),
+            AuditOutcome::Allowed,
+            "ok",
+        );
+        tool_ok(json!({ "devices": devices }))
+    }
+
+    async fn tool_list_sessions(&self, agent_id: &str, args: Value) -> Value {
+        let filter_host = args
+            .get("host_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let allowed_hosts = if let Some(host_id) = &filter_host {
+            if let Err(reason) = self.policy.authorize(
+                agent_id,
+                host_id,
+                McpAction::QuerySessions,
+                &GrantScope::Host,
+            ) {
+                self.audit.record_agent_action(
+                    Some(agent_id),
+                    Some(host_id),
+                    None,
+                    McpAction::QuerySessions.as_str(),
+                    AuditOutcome::Denied,
+                    reason.reason_code(),
+                );
+                return tool_error(reason.reason_code(), reason.message());
+            }
+            vec![host_id.clone()]
+        } else {
+            match self
+                .policy
+                .authorized_hosts_for_query(agent_id, McpAction::QuerySessions)
+            {
+                Ok(hosts) => hosts,
+                Err(reason) => {
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        None,
+                        None,
+                        McpAction::QuerySessions.as_str(),
+                        AuditOutcome::Denied,
+                        reason.reason_code(),
+                    );
+                    return tool_error(reason.reason_code(), reason.message());
+                }
+            }
+        };
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            filter_host.clone(),
+            None,
+            None,
+            McpAction::QuerySessions,
+        );
+        if let Some(reason) = guard.cancel_reason() {
+            return self.audit_cancel(
+                agent_id,
+                filter_host.as_deref(),
+                None,
+                McpAction::QuerySessions,
+                reason,
+            );
+        }
+
+        let mut sessions = self.sessions.list_public_sessions(&allowed_hosts);
+        if self.remote_apps.is_available() {
+            for app_session in self.remote_apps.list_remote_app_sessions() {
+                if allowed_hosts.contains(&app_session.host_id) {
+                    sessions.push(super::sessions::PublicSessionInfo {
+                        session_id: app_session.session_id,
+                        host_id: app_session.host_id,
+                        kind: SessionKind::SingleApp,
+                        owner: None,
+                        status: if app_session.focused {
+                            "focused".to_string()
+                        } else {
+                            "attached".to_string()
+                        },
+                        cols: None,
+                        rows: None,
+                        output_seq: None,
+                        connection_generation: Some(app_session.target_generation),
+                    });
+                }
+            }
+        }
+        self.audit.record_agent_action(
+            Some(agent_id),
+            filter_host.as_deref(),
+            None,
+            McpAction::QuerySessions.as_str(),
+            AuditOutcome::Allowed,
+            "ok",
+        );
+        tool_ok(json!({ "sessions": sessions }))
+    }
+
+    async fn tool_terminal_open(&self, agent_id: &str, args: Value) -> Value {
+        let Some(host_id) = required_str(&args, "host_id") else {
+            return tool_error("invalid_arguments", "Missing required host_id");
+        };
+        let cols = args.get("cols").and_then(Value::as_u64).map(|v| v as u16);
+        let rows = args.get("rows").and_then(Value::as_u64).map(|v| v as u16);
+
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::TerminalOpen, &GrantScope::Host)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                None,
+                McpAction::TerminalOpen.as_str(),
+                AuditOutcome::Denied,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+
+        if !self.sessions.is_host_paired(&host_id) {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                None,
+                McpAction::TerminalOpen.as_str(),
+                AuditOutcome::Denied,
+                DenialReason::HostNotPaired.reason_code(),
+            );
+            return tool_error(
+                DenialReason::HostNotPaired.reason_code(),
+                DenialReason::HostNotPaired.message(),
+            );
+        }
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            Some(host_id.clone()),
+            None,
+            None,
+            McpAction::TerminalOpen,
+        );
+
+        let policy_for_resume = Arc::clone(&self.policy);
+        let agent_for_resume = agent_id.to_string();
+        let resume_gate: ResumeGate = Arc::new(move |h: &str, s: &str| {
+            policy_for_resume.is_enabled()
+                && (policy_for_resume.has_any_session_grant(h, s)
+                    || policy_for_resume
+                        .authorize(&agent_for_resume, h, McpAction::TerminalOpen, &GrantScope::Host)
+                        .is_ok())
+        });
+
+        match self
+            .sessions
+            .open_mcp_terminal(&host_id, cols, rows, resume_gate, guard.cancellation())
+            .await
+        {
+            Ok(session) => {
+                // Re-check authorization after dialing in case revocation raced with connect.
+                if let Err(reason) = self.policy.authorize(
+                    agent_id,
+                    &host_id,
+                    McpAction::TerminalOpen,
+                    &GrantScope::Host,
+                ) {
+                    let _ = self
+                        .sessions
+                        .close_terminal(&host_id, &session.session_id, &guard.cancellation());
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        Some(&host_id),
+                        Some(&session.session_id),
+                        McpAction::TerminalOpen.as_str(),
+                        AuditOutcome::Cancelled,
+                        reason.reason_code(),
+                    );
+                    return tool_error(reason.reason_code(), reason.message());
+                }
+                self.audit.record_agent_action(
+                    Some(agent_id),
+                    Some(&host_id),
+                    Some(&session.session_id),
+                    McpAction::TerminalOpen.as_str(),
+                    AuditOutcome::Allowed,
+                    "ok",
+                );
+                tool_ok(json!({ "session": session }))
+            }
+            Err(err) => self.audit_terminal_error(
+                agent_id,
+                &host_id,
+                None,
+                McpAction::TerminalOpen,
+                err,
+            ),
+        }
+    }
+
+    async fn tool_terminal_read(&self, agent_id: &str, args: Value) -> Value {
+        let Some(host_id) = required_str(&args, "host_id") else {
+            return tool_error("invalid_arguments", "Missing required host_id");
+        };
+        let Some(session_id) = required_str(&args, "session_id") else {
+            return tool_error("invalid_arguments", "Missing required session_id");
+        };
+        let after_seq = args.get("after_seq").and_then(Value::as_u64);
+        let wait_ms = args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0);
+
+        let scope = GrantScope::Session {
+            session_id: session_id.clone(),
+        };
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::TerminalRead, &scope)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                Some(&session_id),
+                McpAction::TerminalRead.as_str(),
+                AuditOutcome::Denied,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            Some(host_id.clone()),
+            Some(session_id.clone()),
+            None,
+            McpAction::TerminalRead,
+        );
+
+        match self
+            .sessions
+            .read_terminal(&host_id, &session_id, after_seq, wait_ms, guard.cancellation())
+            .await
+        {
+            Ok(snapshot) => {
+                // Re-validate before returning any output bytes to the agent.
+                if let Err(reason) =
+                    self.policy
+                        .authorize(agent_id, &host_id, McpAction::TerminalRead, &scope)
+                {
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        Some(&host_id),
+                        Some(&session_id),
+                        McpAction::TerminalRead.as_str(),
+                        AuditOutcome::Cancelled,
+                        reason.reason_code(),
+                    );
+                    return tool_error(reason.reason_code(), reason.message());
+                }
+                self.audit.record_agent_action(
+                    Some(agent_id),
+                    Some(&host_id),
+                    Some(&session_id),
+                    McpAction::TerminalRead.as_str(),
+                    AuditOutcome::Allowed,
+                    "ok",
+                );
+                tool_ok(json!(snapshot))
+            }
+            Err(err) => self.audit_terminal_error(
+                agent_id,
+                &host_id,
+                Some(&session_id),
+                McpAction::TerminalRead,
+                err,
+            ),
+        }
+    }
+
+    async fn tool_terminal_write(&self, agent_id: &str, args: Value) -> Value {
+        let Some(host_id) = required_str(&args, "host_id") else {
+            return tool_error("invalid_arguments", "Missing required host_id");
+        };
+        let Some(session_id) = required_str(&args, "session_id") else {
+            return tool_error("invalid_arguments", "Missing required session_id");
+        };
+        let text = args.get("text").and_then(Value::as_str);
+        let press_enter = args
+            .get("press_enter")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let resize = args.get("resize").and_then(|v| {
+            let cols = v.get("cols")?.as_u64()? as u16;
+            let rows = v.get("rows")?.as_u64()? as u16;
+            Some((cols, rows))
+        });
+
+        if text.is_none() && !press_enter && resize.is_none() {
+            return tool_error(
+                "invalid_arguments",
+                "Provide text, press_enter, or resize",
+            );
+        }
+
+        let scope = GrantScope::Session {
+            session_id: session_id.clone(),
+        };
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::TerminalWrite, &scope)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                Some(&session_id),
+                McpAction::TerminalWrite.as_str(),
+                AuditOutcome::Denied,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            Some(host_id.clone()),
+            Some(session_id.clone()),
+            None,
+            McpAction::TerminalWrite,
+        );
+        let cancel = guard.cancellation();
+
+        // Re-check authorization immediately before transmitting to the Host.
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::TerminalWrite, &scope)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                Some(&session_id),
+                McpAction::TerminalWrite.as_str(),
+                AuditOutcome::Cancelled,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+
+        if let Some((cols, rows)) = resize
+            && let Err(err) = self
+                .sessions
+                .resize_terminal(&host_id, &session_id, cols, rows, &cancel)
+        {
+            return self.audit_terminal_error(
+                agent_id,
+                &host_id,
+                Some(&session_id),
+                McpAction::TerminalWrite,
+                err,
+            );
+        }
+
+        let mut payload = Vec::new();
+        if let Some(text) = text {
+            payload.extend_from_slice(text.as_bytes());
+        }
+        if press_enter {
+            payload.push(b'\r');
+        }
+
+        let bytes_written = if payload.is_empty() {
+            0
+        } else {
+            match self
+                .sessions
+                .write_terminal(&host_id, &session_id, &payload, &cancel)
+            {
+                Ok(n) => n,
+                Err(err) => {
+                    return self.audit_terminal_error(
+                        agent_id,
+                        &host_id,
+                        Some(&session_id),
+                        McpAction::TerminalWrite,
+                        err,
+                    );
+                }
+            }
+        };
+
+        self.audit.record_agent_action(
+            Some(agent_id),
+            Some(&host_id),
+            Some(&session_id),
+            McpAction::TerminalWrite.as_str(),
+            AuditOutcome::Allowed,
+            "ok",
+        );
+        tool_ok(json!({
+            "sessionId": session_id,
+            "bytesWritten": bytes_written
+        }))
+    }
+
+    async fn tool_terminal_close(&self, agent_id: &str, args: Value) -> Value {
+        let Some(host_id) = required_str(&args, "host_id") else {
+            return tool_error("invalid_arguments", "Missing required host_id");
+        };
+        let Some(session_id) = required_str(&args, "session_id") else {
+            return tool_error("invalid_arguments", "Missing required session_id");
+        };
+
+        let scope = GrantScope::Session {
+            session_id: session_id.clone(),
+        };
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::TerminalClose, &scope)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                Some(&session_id),
+                McpAction::TerminalClose.as_str(),
+                AuditOutcome::Denied,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            Some(host_id.clone()),
+            Some(session_id.clone()),
+            None,
+            McpAction::TerminalClose,
+        );
+
+        match self
+            .sessions
+            .close_terminal(&host_id, &session_id, &guard.cancellation())
+        {
+            Ok(()) => {
+                let _ = self.policy.revoke_session(&host_id, &session_id);
+                self.audit.record_agent_action(
+                    Some(agent_id),
+                    Some(&host_id),
+                    Some(&session_id),
+                    McpAction::TerminalClose.as_str(),
+                    AuditOutcome::Allowed,
+                    "ok",
+                );
+                tool_ok(json!({ "closed": true, "sessionId": session_id }))
+            }
+            Err(err) => self.audit_terminal_error(
+                agent_id,
+                &host_id,
+                Some(&session_id),
+                McpAction::TerminalClose,
+                err,
+            ),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // P4 Remote Single-Application Tools (strictly separated from terminal and
+    // full desktop; fail-closed until P3 single-app client integration lands).
+    // -------------------------------------------------------------------------
+
+    async fn tool_list_apps(&self, agent_id: &str, args: Value) -> Value {
+        let Some(host_id) = required_str(&args, "host_id") else {
+            return tool_error("invalid_arguments", "Missing required host_id");
+        };
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::AppList, &GrantScope::Host)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                None,
+                McpAction::AppList.as_str(),
+                AuditOutcome::Denied,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+        if !self.sessions.is_host_paired(&host_id) {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                None,
+                McpAction::AppList.as_str(),
+                AuditOutcome::Denied,
+                DenialReason::HostNotPaired.reason_code(),
+            );
+            return tool_error(
+                DenialReason::HostNotPaired.reason_code(),
+                DenialReason::HostNotPaired.message(),
+            );
+        }
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            Some(host_id.clone()),
+            None,
+            None,
+            McpAction::AppList,
+        );
+        let mut cancel = guard.cancellation();
+        tokio::select! {
+            biased;
+            reason = cancel.cancelled() => {
+                self.audit_cancel(agent_id, Some(&host_id), None, McpAction::AppList, reason)
+            }
+            res = self.remote_apps.list_remote_apps(&host_id) => match res {
+                Ok(catalog) => {
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        Some(&host_id),
+                        None,
+                        McpAction::AppList.as_str(),
+                        AuditOutcome::Allowed,
+                        "ok",
+                    );
+                    tool_ok(json!(catalog))
+                }
+                Err(err) => self.audit_remote_app_error(agent_id, &host_id, None, McpAction::AppList, err),
+            }
+        }
+    }
+
+    async fn tool_launch_app(&self, agent_id: &str, args: Value) -> Value {
+        let Some(host_id) = required_str(&args, "host_id") else {
+            return tool_error("invalid_arguments", "Missing required host_id");
+        };
+        let Some(app_id) = required_str(&args, "app_id") else {
+            return tool_error("invalid_arguments", "Missing required app_id");
+        };
+        let scope = GrantScope::App {
+            app_id: app_id.clone(),
+        };
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::AppLaunch, &scope)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                None,
+                McpAction::AppLaunch.as_str(),
+                AuditOutcome::Denied,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+        if !self.sessions.is_host_paired(&host_id) {
+            return tool_error(
+                DenialReason::HostNotPaired.reason_code(),
+                DenialReason::HostNotPaired.message(),
+            );
+        }
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            Some(host_id.clone()),
+            None,
+            None,
+            McpAction::AppLaunch,
+        );
+        let mut cancel = guard.cancellation();
+        tokio::select! {
+            biased;
+            reason = cancel.cancelled() => {
+                self.audit_cancel(agent_id, Some(&host_id), None, McpAction::AppLaunch, reason)
+            }
+            res = self.remote_apps.launch_remote_app(&host_id, &app_id) => match res {
+                Ok(session) => {
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        Some(&host_id),
+                        Some(&session.session_id),
+                        McpAction::AppLaunch.as_str(),
+                        AuditOutcome::Allowed,
+                        "ok",
+                    );
+                    tool_ok(json!({ "session": session }))
+                }
+                Err(err) => self.audit_remote_app_error(agent_id, &host_id, None, McpAction::AppLaunch, err),
+            }
+        }
+    }
+
+    async fn tool_attach_window(&self, agent_id: &str, args: Value) -> Value {
+        let Some(host_id) = required_str(&args, "host_id") else {
+            return tool_error("invalid_arguments", "Missing required host_id");
+        };
+        let Some(window_id) = required_str(&args, "window_id") else {
+            return tool_error("invalid_arguments", "Missing required window_id");
+        };
+        let scope = GrantScope::Window {
+            window_id: window_id.clone(),
+        };
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::AppAttachWindow, &scope)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                None,
+                McpAction::AppAttachWindow.as_str(),
+                AuditOutcome::Denied,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+        if !self.sessions.is_host_paired(&host_id) {
+            return tool_error(
+                DenialReason::HostNotPaired.reason_code(),
+                DenialReason::HostNotPaired.message(),
+            );
+        }
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            Some(host_id.clone()),
+            None,
+            Some(window_id.clone()),
+            McpAction::AppAttachWindow,
+        );
+        let mut cancel = guard.cancellation();
+        tokio::select! {
+            biased;
+            reason = cancel.cancelled() => {
+                self.audit_cancel(agent_id, Some(&host_id), None, McpAction::AppAttachWindow, reason)
+            }
+            res = self.remote_apps.attach_remote_window(&host_id, &window_id) => match res {
+                Ok(session) => {
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        Some(&host_id),
+                        Some(&session.session_id),
+                        McpAction::AppAttachWindow.as_str(),
+                        AuditOutcome::Allowed,
+                        "ok",
+                    );
+                    tool_ok(json!({ "session": session }))
+                }
+                Err(err) => self.audit_remote_app_error(agent_id, &host_id, None, McpAction::AppAttachWindow, err),
+            }
+        }
+    }
+
+    async fn tool_capture_window(&self, agent_id: &str, args: Value) -> Value {
+        let Some(host_id) = required_str(&args, "host_id") else {
+            return tool_error("invalid_arguments", "Missing required host_id");
+        };
+        let Some(session_id) = required_str(&args, "session_id") else {
+            return tool_error("invalid_arguments", "Missing required session_id");
+        };
+        let Some(window_id) = required_str(&args, "window_id") else {
+            return tool_error("invalid_arguments", "Missing required window_id");
+        };
+
+        let scope = GrantScope::WindowSession {
+            session_id: session_id.clone(),
+            window_id: window_id.clone(),
+        };
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::WindowCapture, &scope)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                Some(&session_id),
+                McpAction::WindowCapture.as_str(),
+                AuditOutcome::Denied,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            Some(host_id.clone()),
+            Some(session_id.clone()),
+            Some(window_id.clone()),
+            McpAction::WindowCapture,
+        );
+        let mut cancel = guard.cancellation();
+        tokio::select! {
+            biased;
+            reason = cancel.cancelled() => {
+                self.audit_cancel(agent_id, Some(&host_id), Some(&session_id), McpAction::WindowCapture, reason)
+            }
+            res = self.remote_apps.capture_window_frame(&session_id, &window_id) => match res {
+                Ok(frame) => {
+                    // Re-check before returning screenshot bytes.
+                    if let Err(reason) = self.policy.authorize(agent_id, &host_id, McpAction::WindowCapture, &scope) {
+                        self.audit.record_agent_action(
+                            Some(agent_id),
+                            Some(&host_id),
+                            Some(&session_id),
+                            McpAction::WindowCapture.as_str(),
+                            AuditOutcome::Cancelled,
+                            reason.reason_code(),
+                        );
+                        return tool_error(reason.reason_code(), reason.message());
+                    }
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        Some(&host_id),
+                        Some(&session_id),
+                        McpAction::WindowCapture.as_str(),
+                        AuditOutcome::Allowed,
+                        "ok",
+                    );
+                    tool_ok(json!(frame))
+                }
+                Err(err) => self.audit_remote_app_error(agent_id, &host_id, Some(&session_id), McpAction::WindowCapture, err),
+            }
+        }
+    }
+
+    async fn tool_mouse_click(&self, agent_id: &str, args: Value) -> Value {
+        let Some(host_id) = required_str(&args, "host_id") else {
+            return tool_error("invalid_arguments", "Missing required host_id");
+        };
+        let Some(session_id) = required_str(&args, "session_id") else {
+            return tool_error("invalid_arguments", "Missing required session_id");
+        };
+        let Some(window_id) = required_str(&args, "window_id") else {
+            return tool_error("invalid_arguments", "Missing required window_id");
+        };
+        let Some(target_generation) = args.get("target_generation").and_then(Value::as_u64) else {
+            return tool_error("invalid_arguments", "Missing required target_generation");
+        };
+        let Some(x) = args.get("x").and_then(Value::as_i64).map(|v| v as i32) else {
+            return tool_error("invalid_arguments", "Missing required x coordinate");
+        };
+        let Some(y) = args.get("y").and_then(Value::as_i64).map(|v| v as i32) else {
+            return tool_error("invalid_arguments", "Missing required y coordinate");
+        };
+        let button = match args.get("button").and_then(Value::as_str).unwrap_or("left") {
+            "left" => MouseButton::Left,
+            "right" => MouseButton::Right,
+            "middle" => MouseButton::Middle,
+            _ => return tool_error("invalid_arguments", "Invalid mouse button"),
+        };
+        let double_click = args
+            .get("double_click")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let scope = GrantScope::WindowSession {
+            session_id: session_id.clone(),
+            window_id: window_id.clone(),
+        };
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::WindowInput, &scope)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                Some(&session_id),
+                "mouse_click",
+                AuditOutcome::Denied,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            Some(host_id.clone()),
+            Some(session_id.clone()),
+            Some(window_id.clone()),
+            McpAction::WindowInput,
+        );
+        let mut cancel = guard.cancellation();
+        let event = WindowMouseEvent {
+            x,
+            y,
+            button,
+            double_click,
+        };
+        tokio::select! {
+            biased;
+            reason = cancel.cancelled() => {
+                self.remote_apps.release_window_input(&session_id, reason.reason_code()).await;
+                self.audit.record_agent_action(
+                    Some(agent_id),
+                    Some(&host_id),
+                    Some(&session_id),
+                    "mouse_click",
+                    AuditOutcome::Cancelled,
+                    reason.reason_code(),
+                );
+                tool_error(reason.reason_code(), reason.message())
+            }
+            res = self.remote_apps.send_window_mouse(&session_id, &window_id, target_generation, event) => match res {
+                Ok(()) => {
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        Some(&host_id),
+                        Some(&session_id),
+                        "mouse_click",
+                        AuditOutcome::Allowed,
+                        "ok",
+                    );
+                    tool_ok(json!({ "ok": true }))
+                }
+                Err(err) => {
+                    let outcome = if err == RemoteAppError::Unavailable {
+                        AuditOutcome::Unavailable
+                    } else {
+                        AuditOutcome::Error
+                    };
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        Some(&host_id),
+                        Some(&session_id),
+                        "mouse_click",
+                        outcome,
+                        err.reason_code(),
+                    );
+                    tool_error(err.reason_code(), err.message())
+                }
+            }
+        }
+    }
+
+    async fn tool_key_press(&self, agent_id: &str, args: Value) -> Value {
+        let Some(host_id) = required_str(&args, "host_id") else {
+            return tool_error("invalid_arguments", "Missing required host_id");
+        };
+        let Some(session_id) = required_str(&args, "session_id") else {
+            return tool_error("invalid_arguments", "Missing required session_id");
+        };
+        let Some(window_id) = required_str(&args, "window_id") else {
+            return tool_error("invalid_arguments", "Missing required window_id");
+        };
+        let Some(target_generation) = args.get("target_generation").and_then(Value::as_u64) else {
+            return tool_error("invalid_arguments", "Missing required target_generation");
+        };
+        let Some(key) = required_str(&args, "key") else {
+            return tool_error("invalid_arguments", "Missing required key");
+        };
+        let pressed = args.get("pressed").and_then(Value::as_bool).unwrap_or(true);
+        let repeat = args.get("repeat").and_then(Value::as_bool).unwrap_or(false);
+
+        let scope = GrantScope::WindowSession {
+            session_id: session_id.clone(),
+            window_id: window_id.clone(),
+        };
+        if let Err(reason) =
+            self.policy
+                .authorize(agent_id, &host_id, McpAction::WindowInput, &scope)
+        {
+            self.audit.record_agent_action(
+                Some(agent_id),
+                Some(&host_id),
+                Some(&session_id),
+                "key_press",
+                AuditOutcome::Denied,
+                reason.reason_code(),
+            );
+            return tool_error(reason.reason_code(), reason.message());
+        }
+
+        let guard = self.activity.begin_operation(
+            agent_id,
+            Some(host_id.clone()),
+            Some(session_id.clone()),
+            Some(window_id.clone()),
+            McpAction::WindowInput,
+        );
+        let mut cancel = guard.cancellation();
+        let event = WindowKeyEvent {
+            key,
+            pressed,
+            repeat,
+        };
+        tokio::select! {
+            biased;
+            reason = cancel.cancelled() => {
+                self.remote_apps.release_window_input(&session_id, reason.reason_code()).await;
+                self.audit.record_agent_action(
+                    Some(agent_id),
+                    Some(&host_id),
+                    Some(&session_id),
+                    "key_press",
+                    AuditOutcome::Cancelled,
+                    reason.reason_code(),
+                );
+                tool_error(reason.reason_code(), reason.message())
+            }
+            res = self.remote_apps.send_window_key(&session_id, &window_id, target_generation, event) => match res {
+                Ok(()) => {
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        Some(&host_id),
+                        Some(&session_id),
+                        "key_press",
+                        AuditOutcome::Allowed,
+                        "ok",
+                    );
+                    tool_ok(json!({ "ok": true }))
+                }
+                Err(err) => {
+                    let outcome = if err == RemoteAppError::Unavailable {
+                        AuditOutcome::Unavailable
+                    } else {
+                        AuditOutcome::Error
+                    };
+                    self.audit.record_agent_action(
+                        Some(agent_id),
+                        Some(&host_id),
+                        Some(&session_id),
+                        "key_press",
+                        outcome,
+                        err.reason_code(),
+                    );
+                    tool_error(err.reason_code(), err.message())
+                }
+            }
+        }
+    }
+
+    fn audit_cancel(
+        &self,
+        agent_id: &str,
+        host_id: Option<&str>,
+        session_id: Option<&str>,
+        action: McpAction,
+        reason: CancelReason,
+    ) -> Value {
+        self.audit.record_agent_action(
+            Some(agent_id),
+            host_id,
+            session_id,
+            action.as_str(),
+            AuditOutcome::Cancelled,
+            reason.reason_code(),
+        );
+        tool_error(reason.reason_code(), reason.message())
+    }
+
+    fn audit_terminal_error(
+        &self,
+        agent_id: &str,
+        host_id: &str,
+        session_id: Option<&str>,
+        action: McpAction,
+        err: TerminalOpError,
+    ) -> Value {
+        let outcome = match err {
+            TerminalOpError::Cancelled(_) => AuditOutcome::Cancelled,
+            TerminalOpError::HostNotPaired => AuditOutcome::Denied,
+            _ => AuditOutcome::Error,
+        };
+        self.audit.record_agent_action(
+            Some(agent_id),
+            Some(host_id),
+            session_id,
+            action.as_str(),
+            outcome,
+            err.reason_code(),
+        );
+        tool_error(err.reason_code(), err.message())
+    }
+
+    fn audit_remote_app_error(
+        &self,
+        agent_id: &str,
+        host_id: &str,
+        session_id: Option<&str>,
+        action: McpAction,
+        err: RemoteAppError,
+    ) -> Value {
+        let outcome = if err == RemoteAppError::Unavailable {
+            AuditOutcome::Unavailable
+        } else {
+            AuditOutcome::Error
+        };
+        self.audit.record_agent_action(
+            Some(agent_id),
+            Some(host_id),
+            session_id,
+            action.as_str(),
+            outcome,
+            err.reason_code(),
+        );
+        tool_error(err.reason_code(), err.message())
+    }
+}
+
+fn required_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn static_tool_name(name: &str) -> &'static str {
+    match name {
+        "list_devices" => "list_devices",
+        "list_sessions" => "list_sessions",
+        "terminal_open" => "terminal_open",
+        "terminal_read" => "terminal_read",
+        "terminal_write" => "terminal_write",
+        "terminal_close" => "terminal_close",
+        "list_apps" => "list_apps",
+        "launch_app" => "launch_app",
+        "attach_window" => "attach_window",
+        "capture_window" => "capture_window",
+        "mouse_click" => "mouse_click",
+        "key_press" => "key_press",
+        _ => "unknown_tool",
+    }
+}
+
+fn tool_ok(payload: Value) -> Value {
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    json!({
+        "isError": false,
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": payload
+    })
+}
+
+fn tool_error(reason_code: &'static str, message: &'static str) -> Value {
+    let payload = json!({
+        "error": message,
+        "reasonCode": reason_code
+    });
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| message.to_string());
+    json!({
+        "isError": true,
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": payload
+    })
+}

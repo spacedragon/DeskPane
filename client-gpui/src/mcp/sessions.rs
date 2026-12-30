@@ -1,0 +1,1120 @@
+//! Live session registry shared between the GPUI app, user terminal tabs, and
+//! the local MCP service.
+//!
+//! Reuses `TerminalConnection` and `TerminalEmulator` directly for both
+//! user-opened terminal tabs and MCP-opened independent terminal sessions.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use deskpane_protocol::ErrorCode;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, mpsc, watch};
+use uuid::Uuid;
+
+use crate::model::state::ControlState;
+use crate::model::store::{ClientStoreData, PairedHostRecord, is_visit};
+use crate::model::terminal::{TerminalEmulator, refusal_ends_shell};
+use crate::transport::client::shared_runtime;
+use crate::transport::{
+    HostTransport, InputRejected, TerminalClientEvent, TerminalConnection, TerminalResumeState,
+};
+
+use super::activity::{CancelReason, CancellationHandle};
+
+const DEFAULT_COLS: u16 = 100;
+const DEFAULT_ROWS: u16 = 30;
+const MAX_OUTPUT_HISTORY_BYTES: usize = 128 * 1024;
+const OPEN_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_READ_WAIT: Duration = Duration::from_secs(10);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    Terminal,
+    Desktop,
+    SingleApp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalOwner {
+    /// Interactive terminal tab opened by the user in DeskPane.
+    UserTab,
+    /// Independent terminal opened by an authorized local MCP agent.
+    Mcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalSessionStatus {
+    Connecting,
+    Online,
+    Reconnecting,
+    Exited,
+    Disconnected,
+}
+
+/// Credential-free Host descriptor returned by `list_devices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicDeviceInfo {
+    pub host_id: String,
+    pub host_name: String,
+    pub connection_path: String,
+    pub desktop_session_open: bool,
+    pub terminal_session_count: usize,
+}
+
+/// Credential-free session descriptor returned by `list_sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicSessionInfo {
+    pub session_id: String,
+    pub host_id: String,
+    pub kind: SessionKind,
+    pub owner: Option<TerminalOwner>,
+    pub status: String,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    pub output_seq: Option<u64>,
+    pub connection_generation: Option<u64>,
+}
+
+/// Snapshot returned by `terminal_read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalReadSnapshot {
+    pub session_id: String,
+    pub host_id: String,
+    pub status: TerminalSessionStatus,
+    pub cols: u16,
+    pub rows: u16,
+    pub output_seq: u64,
+    pub truncated: bool,
+    pub exit_code: Option<i32>,
+    pub visible_text: String,
+    pub recent_output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalOpError {
+    HostNotPaired,
+    SessionNotFound,
+    NotConnected,
+    InputTooLarge,
+    HostRefused(Option<ErrorCode>),
+    Timeout,
+    Cancelled(CancelReason),
+    TransportUnavailable,
+}
+
+impl TerminalOpError {
+    pub const fn reason_code(&self) -> &'static str {
+        match self {
+            Self::HostNotPaired => "host_not_paired",
+            Self::SessionNotFound => "session_not_found",
+            Self::NotConnected => "terminal_not_connected",
+            Self::InputTooLarge => "terminal_input_too_large",
+            Self::HostRefused(_) => "host_refused",
+            Self::Timeout => "terminal_timeout",
+            Self::Cancelled(reason) => reason.reason_code(),
+            Self::TransportUnavailable => "transport_unavailable",
+        }
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::HostNotPaired => "Host is not paired with DeskPane",
+            Self::SessionNotFound => "Terminal session was not found",
+            Self::NotConnected => "Terminal session is not connected",
+            Self::InputTooLarge => "Terminal input exceeds the 1 MiB limit",
+            Self::HostRefused(_) => "Host refused the terminal request",
+            Self::Timeout => "Timed out waiting for the remote terminal",
+            Self::Cancelled(reason) => reason.message(),
+            Self::TransportUnavailable => "Client transport is not available",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopSessionSnapshot {
+    pub host_id: String,
+    pub control_state: ControlState,
+}
+
+#[derive(Debug, Clone)]
+struct OutputChunk {
+    seq: u64,
+    text: String,
+}
+
+/// Shared terminal state updated either by `TerminalWorkspaceView` (for user tabs)
+/// or by the MCP terminal task (for MCP-opened independent terminals).
+pub struct TerminalMirror {
+    pub session_id: String,
+    pub host_id: String,
+    pub owner: TerminalOwner,
+    inner: Mutex<TerminalMirrorInner>,
+    notify: Notify,
+}
+
+struct TerminalMirrorInner {
+    status: TerminalSessionStatus,
+    cols: u16,
+    rows: u16,
+    remote_session_id: Option<String>,
+    connection_generation: u64,
+    output_seq: u64,
+    truncated: bool,
+    exit_code: Option<i32>,
+    refusal_code: Option<ErrorCode>,
+    visible_text: String,
+    chunks: VecDeque<OutputChunk>,
+    chunks_bytes: usize,
+}
+
+impl TerminalMirror {
+    pub fn new(
+        session_id: String,
+        host_id: String,
+        owner: TerminalOwner,
+        cols: u16,
+        rows: u16,
+    ) -> Self {
+        Self {
+            session_id,
+            host_id,
+            owner,
+            inner: Mutex::new(TerminalMirrorInner {
+                status: TerminalSessionStatus::Connecting,
+                cols: cols.max(1),
+                rows: rows.max(1),
+                remote_session_id: None,
+                connection_generation: 0,
+                output_seq: 0,
+                truncated: false,
+                exit_code: None,
+                refusal_code: None,
+                visible_text: String::new(),
+                chunks: VecDeque::new(),
+                chunks_bytes: 0,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn set_status(
+        &self,
+        status: TerminalSessionStatus,
+        generation: u64,
+        remote_session_id: Option<String>,
+        exit_code: Option<i32>,
+        refusal_code: Option<ErrorCode>,
+    ) {
+        let mut inner = self.inner.lock();
+        inner.status = status;
+        if generation > 0 {
+            inner.connection_generation = generation;
+        }
+        if remote_session_id.is_some() {
+            inner.remote_session_id = remote_session_id;
+        }
+        if exit_code.is_some() {
+            inner.exit_code = exit_code;
+        }
+        if refusal_code.is_some() {
+            inner.refusal_code = refusal_code;
+        }
+        drop(inner);
+        self.notify.notify_waiters();
+    }
+
+    pub fn set_size(&self, cols: u16, rows: u16) {
+        let mut inner = self.inner.lock();
+        inner.cols = cols.max(1);
+        inner.rows = rows.max(1);
+    }
+
+    pub fn record_output(
+        &self,
+        seq: u64,
+        bytes: &[u8],
+        truncated: bool,
+        visible_text: String,
+        cols: u16,
+        rows: u16,
+    ) {
+        let mut inner = self.inner.lock();
+        if seq <= inner.output_seq {
+            return;
+        }
+        inner.output_seq = seq;
+        inner.cols = cols.max(1);
+        inner.rows = rows.max(1);
+        if truncated {
+            inner.truncated = true;
+            inner.chunks.clear();
+            inner.chunks_bytes = 0;
+        }
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        if !text.is_empty() {
+            inner.chunks_bytes += text.len();
+            inner.chunks.push_back(OutputChunk { seq, text });
+            while inner.chunks_bytes > MAX_OUTPUT_HISTORY_BYTES {
+                if let Some(dropped) = inner.chunks.pop_front() {
+                    inner.chunks_bytes = inner.chunks_bytes.saturating_sub(dropped.text.len());
+                    inner.truncated = true;
+                } else {
+                    break;
+                }
+            }
+        }
+        inner.visible_text = visible_text;
+        drop(inner);
+        self.notify.notify_waiters();
+    }
+
+    pub fn status(&self) -> TerminalSessionStatus {
+        self.inner.lock().status
+    }
+
+    pub fn output_seq(&self) -> u64 {
+        self.inner.lock().output_seq
+    }
+
+    pub fn refusal_code(&self) -> Option<ErrorCode> {
+        self.inner.lock().refusal_code
+    }
+
+    pub fn public_info(&self) -> PublicSessionInfo {
+        let inner = self.inner.lock();
+        PublicSessionInfo {
+            session_id: self.session_id.clone(),
+            host_id: self.host_id.clone(),
+            kind: SessionKind::Terminal,
+            owner: Some(self.owner),
+            status: status_label(inner.status).to_string(),
+            cols: Some(inner.cols),
+            rows: Some(inner.rows),
+            output_seq: Some(inner.output_seq),
+            connection_generation: Some(inner.connection_generation),
+        }
+    }
+
+    pub fn snapshot(&self, after_seq: Option<u64>) -> TerminalReadSnapshot {
+        let inner = self.inner.lock();
+        let after = after_seq.unwrap_or(0);
+        let mut recent_output = String::new();
+        for chunk in &inner.chunks {
+            if chunk.seq > after {
+                recent_output.push_str(&chunk.text);
+            }
+        }
+        TerminalReadSnapshot {
+            session_id: self.session_id.clone(),
+            host_id: self.host_id.clone(),
+            status: inner.status,
+            cols: inner.cols,
+            rows: inner.rows,
+            output_seq: inner.output_seq,
+            truncated: inner.truncated,
+            exit_code: inner.exit_code,
+            visible_text: inner.visible_text.clone(),
+            recent_output,
+        }
+    }
+
+    pub async fn wait_for_change(&self) {
+        self.notify.notified().await;
+    }
+}
+
+const fn status_label(status: TerminalSessionStatus) -> &'static str {
+    match status {
+        TerminalSessionStatus::Connecting => "connecting",
+        TerminalSessionStatus::Online => "online",
+        TerminalSessionStatus::Reconnecting => "reconnecting",
+        TerminalSessionStatus::Exited => "exited",
+        TerminalSessionStatus::Disconnected => "disconnected",
+    }
+}
+
+/// Abstract terminal control sink shared by user tabs and MCP-opened sessions.
+pub trait TerminalSink: Send + Sync {
+    fn send_input(&self, bytes: &[u8]) -> Result<(), InputRejected>;
+    fn resize(&self, cols: u16, rows: u16);
+    fn close(&self);
+}
+
+struct RegisteredTerminal {
+    mirror: Arc<TerminalMirror>,
+    sink: Arc<dyn TerminalSink>,
+}
+
+struct PairedHostEntry {
+    record: PairedHostRecord,
+    grant_digest: [u8; 32],
+}
+
+fn host_grant_digest(record: &PairedHostRecord) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(record.host_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(record.cert_fingerprint.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(record.auth_token.as_bytes());
+    hasher.finalize().into()
+}
+
+struct RegistryState {
+    client_id: String,
+    client_name: String,
+    hosts: HashMap<String, PairedHostEntry>,
+    desktop: Option<DesktopSessionSnapshot>,
+    terminals: HashMap<String, RegisteredTerminal>,
+}
+
+/// Callback used by the MCP runtime to know whether a disconnected MCP-owned
+/// terminal session is still permitted to auto-resume.
+pub type ResumeGate = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+pub struct SessionRegistry {
+    state: Mutex<RegistryState>,
+    transport: Mutex<Option<Arc<dyn HostTransport>>>,
+    next_session_num: AtomicU64,
+}
+
+impl Default for SessionRegistry {
+    fn default() -> Self {
+        Self::new(String::new(), "Mac".to_string(), None)
+    }
+}
+
+impl SessionRegistry {
+    pub fn new(
+        client_id: String,
+        client_name: String,
+        transport: Option<Arc<dyn HostTransport>>,
+    ) -> Self {
+        Self {
+            state: Mutex::new(RegistryState {
+                client_id,
+                client_name,
+                hosts: HashMap::new(),
+                desktop: None,
+                terminals: HashMap::new(),
+            }),
+            transport: Mutex::new(transport),
+            next_session_num: AtomicU64::new(1),
+        }
+    }
+
+    pub fn set_transport(&self, transport: Arc<dyn HostTransport>) {
+        *self.transport.lock() = Some(transport);
+    }
+
+    /// Synchronizes paired Hosts from `ClientStoreData`.
+    /// Returns the list of Host IDs whose pairing was removed OR whose pairing
+    /// identity/token changed (so the caller can immediately revoke grants).
+    pub fn sync_paired_hosts(&self, data: &ClientStoreData) -> Vec<String> {
+        let mut state = self.state.lock();
+        state.client_id = data.client_id.clone();
+        state.client_name = data.client_name.clone();
+
+        let mut next = HashMap::new();
+        for host in &data.hosts {
+            // Never expose temporary guest visits to local MCP agents.
+            if is_visit(&host.host_id) {
+                continue;
+            }
+            next.insert(
+                host.host_id.clone(),
+                PairedHostEntry {
+                    grant_digest: host_grant_digest(host),
+                    record: host.clone(),
+                },
+            );
+        }
+
+        let mut invalidated = Vec::new();
+        for (host_id, old) in &state.hosts {
+            match next.get(host_id) {
+                None => invalidated.push(host_id.clone()),
+                Some(new_entry) if new_entry.grant_digest != old.grant_digest => {
+                    invalidated.push(host_id.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        state.hosts = next;
+        invalidated
+    }
+
+    pub fn set_desktop_session(&self, snapshot: Option<DesktopSessionSnapshot>) {
+        self.state.lock().desktop = snapshot;
+    }
+
+    pub fn is_host_paired(&self, host_id: &str) -> bool {
+        self.state.lock().hosts.contains_key(host_id)
+    }
+
+    pub fn paired_host_digest(&self, host_id: &str) -> Option<[u8; 32]> {
+        self.state
+            .lock()
+            .hosts
+            .get(host_id)
+            .map(|entry| entry.grant_digest)
+    }
+
+    pub fn list_public_devices(&self, allowed_host_ids: &[String]) -> Vec<PublicDeviceInfo> {
+        let state = self.state.lock();
+        let mut out = Vec::new();
+        for host_id in allowed_host_ids {
+            let Some(entry) = state.hosts.get(host_id) else {
+                continue;
+            };
+            let terminal_session_count = state
+                .terminals
+                .values()
+                .filter(|t| t.mirror.host_id == *host_id)
+                .count();
+            let desktop_session_open = state
+                .desktop
+                .as_ref()
+                .is_some_and(|d| d.host_id == *host_id);
+            out.push(PublicDeviceInfo {
+                host_id: entry.record.host_id.clone(),
+                host_name: entry.record.host_name.clone(),
+                connection_path: entry.record.connection_path_label().to_string(),
+                desktop_session_open,
+                terminal_session_count,
+            });
+        }
+        out.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+        out
+    }
+
+    pub fn list_public_sessions(&self, allowed_host_ids: &[String]) -> Vec<PublicSessionInfo> {
+        let state = self.state.lock();
+        let mut out = Vec::new();
+        for host_id in allowed_host_ids {
+            if !state.hosts.contains_key(host_id) {
+                continue;
+            }
+            if let Some(desktop) = &state.desktop
+                && desktop.host_id == *host_id
+            {
+                let status = match desktop.control_state {
+                    ControlState::Controlling => "controlling",
+                    ControlState::ViewOnly => "view_only",
+                    ControlState::Paused => "paused",
+                };
+                out.push(PublicSessionInfo {
+                    session_id: format!("desktop:{host_id}"),
+                    host_id: host_id.clone(),
+                    kind: SessionKind::Desktop,
+                    owner: None,
+                    status: status.to_string(),
+                    cols: None,
+                    rows: None,
+                    output_seq: None,
+                    connection_generation: None,
+                });
+            }
+            for term in state.terminals.values() {
+                if term.mirror.host_id == *host_id {
+                    out.push(term.mirror.public_info());
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.host_id
+                .cmp(&b.host_id)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        out
+    }
+
+    /// Returns all currently known terminal sessions across all paired Hosts
+    /// (used by the local DeskPane settings UI for granting per-session access).
+    pub fn list_all_terminal_sessions_for_ui(&self) -> Vec<PublicSessionInfo> {
+        let state = self.state.lock();
+        let mut out: Vec<_> = state
+            .terminals
+            .values()
+            .map(|t| t.mirror.public_info())
+            .collect();
+        out.sort_by(|a, b| {
+            a.host_id
+                .cmp(&b.host_id)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        out
+    }
+
+    /// Registers a user-opened terminal tab from `TerminalWorkspaceView` using
+    /// a caller-constructed `TerminalMirror` shared with the tab's sink.
+    pub fn register_user_terminal_with_mirror(
+        &self,
+        mirror: Arc<TerminalMirror>,
+        sink: Arc<dyn TerminalSink>,
+    ) {
+        self.state.lock().terminals.insert(
+            mirror.session_id.clone(),
+            RegisteredTerminal { mirror, sink },
+        );
+    }
+
+    /// Convenience helper for tests and callers that do not need the mirror
+    /// inside their sink.
+    pub fn register_user_terminal(
+        &self,
+        host_id: String,
+        tab_id: u64,
+        cols: u16,
+        rows: u16,
+        sink: Arc<dyn TerminalSink>,
+    ) -> Arc<TerminalMirror> {
+        let session_id = format!("tab:{host_id}:{tab_id}");
+        let mirror = Arc::new(TerminalMirror::new(
+            session_id,
+            host_id,
+            TerminalOwner::UserTab,
+            cols,
+            rows,
+        ));
+        self.register_user_terminal_with_mirror(Arc::clone(&mirror), sink);
+        mirror
+    }
+
+    /// Unregisters a terminal session.
+    pub fn unregister_terminal(&self, session_id: &str) -> Option<(String, TerminalOwner)> {
+        self.state
+            .lock()
+            .terminals
+            .remove(session_id)
+            .map(|entry| (entry.mirror.host_id.clone(), entry.mirror.owner))
+    }
+
+    /// Closes and removes all MCP-owned terminal sessions (never touches user tabs).
+    /// Returns `(host_id, session_id)` pairs that were closed.
+    pub fn close_all_mcp_terminals(&self, host_filter: Option<&str>) -> Vec<(String, String)> {
+        let to_close: Vec<(String, String, Arc<dyn TerminalSink>)> = {
+            let mut state = self.state.lock();
+            let ids: Vec<(String, String)> = state
+                .terminals
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.mirror.owner == TerminalOwner::Mcp
+                        && host_filter.is_none_or(|h| entry.mirror.host_id == h)
+                })
+                .map(|(id, entry)| (entry.mirror.host_id.clone(), id.clone()))
+                .collect();
+            let mut sinks = Vec::with_capacity(ids.len());
+            for (host_id, id) in ids {
+                if let Some(entry) = state.terminals.remove(&id) {
+                    sinks.push((host_id, id, entry.sink));
+                }
+            }
+            sinks
+        };
+        let mut closed = Vec::with_capacity(to_close.len());
+        for (host_id, id, sink) in to_close {
+            sink.close();
+            closed.push((host_id, id));
+        }
+        closed
+    }
+
+    /// Closes MCP-owned terminals whose predicate returns `false`.
+    pub fn retain_mcp_terminals(&self, keep: impl Fn(&str, &str) -> bool) -> Vec<(String, String)> {
+        let to_close: Vec<(String, String, Arc<dyn TerminalSink>)> = {
+            let mut state = self.state.lock();
+            let ids: Vec<(String, String)> = state
+                .terminals
+                .iter()
+                .filter(|(id, entry)| {
+                    entry.mirror.owner == TerminalOwner::Mcp && !keep(&entry.mirror.host_id, id)
+                })
+                .map(|(id, entry)| (entry.mirror.host_id.clone(), id.clone()))
+                .collect();
+            let mut sinks = Vec::with_capacity(ids.len());
+            for (host_id, id) in ids {
+                if let Some(entry) = state.terminals.remove(&id) {
+                    sinks.push((host_id, id, entry.sink));
+                }
+            }
+            sinks
+        };
+        let mut closed = Vec::with_capacity(to_close.len());
+        for (host_id, id, sink) in to_close {
+            sink.close();
+            closed.push((host_id, id));
+        }
+        closed
+    }
+
+    /// Looks up a terminal session and confirms it belongs to `host_id`.
+    fn lookup_terminal(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> Result<(Arc<TerminalMirror>, Arc<dyn TerminalSink>), TerminalOpError> {
+        let state = self.state.lock();
+        if !state.hosts.contains_key(host_id) {
+            return Err(TerminalOpError::HostNotPaired);
+        }
+        let Some(entry) = state.terminals.get(session_id) else {
+            return Err(TerminalOpError::SessionNotFound);
+        };
+        if entry.mirror.host_id != host_id {
+            return Err(TerminalOpError::SessionNotFound);
+        }
+        Ok((Arc::clone(&entry.mirror), Arc::clone(&entry.sink)))
+    }
+
+    /// Opens a brand-new independent terminal session on `host_id` reusing the
+    /// real `TerminalConnection` and `TerminalEmulator`.
+    pub async fn open_mcp_terminal(
+        self: &Arc<Self>,
+        host_id: &str,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        resume_gate: ResumeGate,
+        mut cancel: CancellationHandle,
+    ) -> Result<PublicSessionInfo, TerminalOpError> {
+        let (record, client_id, client_name, expected_digest) = {
+            let state = self.state.lock();
+            let Some(entry) = state.hosts.get(host_id) else {
+                return Err(TerminalOpError::HostNotPaired);
+            };
+            (
+                entry.record.clone(),
+                state.client_id.clone(),
+                state.client_name.clone(),
+                entry.grant_digest,
+            )
+        };
+        let transport = self
+            .transport
+            .lock()
+            .clone()
+            .ok_or(TerminalOpError::TransportUnavailable)?;
+
+        let cols = cols.unwrap_or(DEFAULT_COLS).clamp(20, 500);
+        let rows = rows.unwrap_or(DEFAULT_ROWS).clamp(5, 200);
+        let seq_num = self.next_session_num.fetch_add(1, Ordering::SeqCst);
+        let session_id = format!("mcp-term:{seq_num}:{}", Uuid::new_v4().simple());
+
+        let (connection, events) =
+            TerminalConnection::new(record, client_id, client_name, transport);
+        let connection = Arc::new(connection);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+
+        let mirror = Arc::new(TerminalMirror::new(
+            session_id.clone(),
+            host_id.to_string(),
+            TerminalOwner::Mcp,
+            cols,
+            rows,
+        ));
+        let sink = Arc::new(McpTerminalSink {
+            connection: Arc::clone(&connection),
+            mirror: Arc::clone(&mirror),
+            stop_tx,
+            cmd_tx,
+        });
+
+        self.state.lock().terminals.insert(
+            session_id.clone(),
+            RegisteredTerminal {
+                mirror: Arc::clone(&mirror),
+                sink: sink.clone(),
+            },
+        );
+
+        connection.connect((cols, rows), None);
+
+        let driver = McpTerminalDriver {
+            registry: Arc::clone(self),
+            session_id: session_id.clone(),
+            host_id: host_id.to_string(),
+            expected_digest,
+            connection: Arc::clone(&connection),
+            mirror: Arc::clone(&mirror),
+            emulator: TerminalEmulator::new(cols, rows),
+            resume_gate,
+            remote_session_id: None,
+            last_output_seq: 0,
+            retention: Duration::ZERO,
+            lost_at: None,
+            attempts: 0,
+        };
+        shared_runtime().spawn(driver.run(events, stop_rx, cmd_rx));
+
+        // Wait until the Host sends TerminalWelcome or refuses/cancels.
+        let deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
+        loop {
+            match mirror.status() {
+                TerminalSessionStatus::Online => return Ok(mirror.public_info()),
+                TerminalSessionStatus::Exited | TerminalSessionStatus::Disconnected => {
+                    let code = mirror.refusal_code();
+                    sink.close();
+                    self.unregister_terminal(&session_id);
+                    return Err(TerminalOpError::HostRefused(code));
+                }
+                TerminalSessionStatus::Connecting | TerminalSessionStatus::Reconnecting => {}
+            }
+            tokio::select! {
+                biased;
+                reason = cancel.cancelled() => {
+                    sink.close();
+                    self.unregister_terminal(&session_id);
+                    return Err(TerminalOpError::Cancelled(reason));
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    sink.close();
+                    self.unregister_terminal(&session_id);
+                    return Err(TerminalOpError::Timeout);
+                }
+                () = mirror.wait_for_change() => {}
+            }
+        }
+    }
+
+    /// Reads visible text and recent output from a terminal session, optionally
+    /// waiting up to `wait_ms` for new output past `after_seq` while racing
+    /// immediately against revocation cancellation.
+    pub async fn read_terminal(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        after_seq: Option<u64>,
+        wait_ms: u64,
+        mut cancel: CancellationHandle,
+    ) -> Result<TerminalReadSnapshot, TerminalOpError> {
+        let (mirror, _) = self.lookup_terminal(host_id, session_id)?;
+        let wait = Duration::from_millis(wait_ms).min(MAX_READ_WAIT);
+        if let Some(after) = after_seq
+            && wait > Duration::ZERO
+            && mirror.output_seq() <= after
+        {
+            let deadline = tokio::time::Instant::now() + wait;
+            while mirror.output_seq() <= after {
+                if matches!(
+                    mirror.status(),
+                    TerminalSessionStatus::Exited | TerminalSessionStatus::Disconnected
+                ) {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    reason = cancel.cancelled() => return Err(TerminalOpError::Cancelled(reason)),
+                    () = tokio::time::sleep_until(deadline) => break,
+                    () = mirror.wait_for_change() => {}
+                }
+            }
+        }
+        if let Some(reason) = cancel.reason() {
+            return Err(TerminalOpError::Cancelled(reason));
+        }
+        Ok(mirror.snapshot(after_seq))
+    }
+
+    /// Writes input bytes to an online terminal session. Refuses if the session
+    /// is disconnected/reconnecting (never buffers across reconnect).
+    pub fn write_terminal(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        bytes: &[u8],
+        cancel: &CancellationHandle,
+    ) -> Result<usize, TerminalOpError> {
+        if let Some(reason) = cancel.reason() {
+            return Err(TerminalOpError::Cancelled(reason));
+        }
+        let (mirror, sink) = self.lookup_terminal(host_id, session_id)?;
+        if mirror.status() != TerminalSessionStatus::Online {
+            return Err(TerminalOpError::NotConnected);
+        }
+        sink.send_input(bytes).map_err(|err| match err {
+            InputRejected::NotConnected => TerminalOpError::NotConnected,
+            InputRejected::TooLarge => TerminalOpError::InputTooLarge,
+        })?;
+        Ok(bytes.len())
+    }
+
+    pub fn resize_terminal(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+        cancel: &CancellationHandle,
+    ) -> Result<(), TerminalOpError> {
+        if let Some(reason) = cancel.reason() {
+            return Err(TerminalOpError::Cancelled(reason));
+        }
+        let (mirror, sink) = self.lookup_terminal(host_id, session_id)?;
+        if mirror.status() != TerminalSessionStatus::Online {
+            return Err(TerminalOpError::NotConnected);
+        }
+        let cols = cols.clamp(20, 500);
+        let rows = rows.clamp(5, 200);
+        mirror.set_size(cols, rows);
+        sink.resize(cols, rows);
+        Ok(())
+    }
+
+    pub fn close_terminal(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        cancel: &CancellationHandle,
+    ) -> Result<(), TerminalOpError> {
+        if let Some(reason) = cancel.reason() {
+            return Err(TerminalOpError::Cancelled(reason));
+        }
+        let (_, sink) = self.lookup_terminal(host_id, session_id)?;
+        sink.close();
+        self.unregister_terminal(session_id);
+        Ok(())
+    }
+}
+
+enum McpDriverCmd {
+    Resize(u16, u16),
+}
+
+struct McpTerminalSink {
+    connection: Arc<TerminalConnection>,
+    mirror: Arc<TerminalMirror>,
+    stop_tx: watch::Sender<bool>,
+    cmd_tx: mpsc::UnboundedSender<McpDriverCmd>,
+}
+
+impl TerminalSink for McpTerminalSink {
+    fn send_input(&self, bytes: &[u8]) -> Result<(), InputRejected> {
+        if self.mirror.status() != TerminalSessionStatus::Online {
+            return Err(InputRejected::NotConnected);
+        }
+        self.connection.send_input(bytes)
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        let _ = self.cmd_tx.send(McpDriverCmd::Resize(cols, rows));
+        self.connection.resize(cols, rows);
+    }
+
+    fn close(&self) {
+        let _ = self.stop_tx.send(true);
+        self.connection.close();
+    }
+}
+
+struct McpTerminalDriver {
+    registry: Arc<SessionRegistry>,
+    session_id: String,
+    host_id: String,
+    expected_digest: [u8; 32],
+    connection: Arc<TerminalConnection>,
+    mirror: Arc<TerminalMirror>,
+    emulator: TerminalEmulator,
+    resume_gate: ResumeGate,
+    remote_session_id: Option<String>,
+    last_output_seq: u64,
+    retention: Duration,
+    lost_at: Option<Instant>,
+    attempts: u32,
+}
+
+impl McpTerminalDriver {
+    fn can_resume(&self) -> bool {
+        self.registry.paired_host_digest(&self.host_id) == Some(self.expected_digest)
+            && (self.resume_gate)(&self.host_id, &self.session_id)
+    }
+
+    async fn run(
+        mut self,
+        events: async_channel::Receiver<crate::transport::TerminalEvent>,
+        mut stop_rx: watch::Receiver<bool>,
+        mut cmd_rx: mpsc::UnboundedReceiver<McpDriverCmd>,
+    ) {
+        let mut reconnect_at: Option<tokio::time::Instant> = None;
+
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                Some(cmd) = cmd_rx.recv() => {
+                    match cmd {
+                        McpDriverCmd::Resize(cols, rows) => {
+                            self.emulator.resize(cols, rows);
+                        }
+                    }
+                }
+                () = async {
+                    if let Some(deadline) = reconnect_at {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    reconnect_at = None;
+                    if !self.can_resume() {
+                        self.mirror.set_status(
+                            TerminalSessionStatus::Disconnected,
+                            0,
+                            None,
+                            None,
+                            None,
+                        );
+                        break;
+                    }
+                    let resume = self.remote_session_id.clone().map(|session_id| {
+                        TerminalResumeState {
+                            session_id,
+                            after_output_seq: self.last_output_seq,
+                        }
+                    });
+                    self.connection.connect(self.emulator.size(), resume);
+                }
+                event = events.recv() => {
+                    let Ok(event) = event else {
+                        break;
+                    };
+                    if !self.connection.is_current(event.generation) {
+                        continue;
+                    }
+                    match event.event {
+                        TerminalClientEvent::Connecting => {
+                            if self.lost_at.is_none() {
+                                self.mirror.set_status(
+                                    TerminalSessionStatus::Connecting,
+                                    event.generation,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                        TerminalClientEvent::Ready(welcome) => {
+                            if !self.can_resume() {
+                                self.connection.close();
+                                self.mirror.set_status(
+                                    TerminalSessionStatus::Disconnected,
+                                    event.generation,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                break;
+                            }
+                            if !welcome.resumed {
+                                self.emulator.reset();
+                                self.last_output_seq = 0;
+                            }
+                            self.remote_session_id = Some(welcome.session_id.clone());
+                            self.retention = Duration::from_millis(welcome.retention_ms);
+                            self.lost_at = None;
+                            self.attempts = 0;
+                            self.mirror.set_size(welcome.cols, welcome.rows);
+                            self.mirror.set_status(
+                                TerminalSessionStatus::Online,
+                                event.generation,
+                                Some(welcome.session_id),
+                                None,
+                                None,
+                            );
+                        }
+                        TerminalClientEvent::Output { seq, bytes, truncated } => {
+                            if seq <= self.last_output_seq {
+                                continue;
+                            }
+                            self.last_output_seq = seq;
+                            if truncated {
+                                self.emulator.reset();
+                            }
+                            let replies = self.emulator.process(&bytes);
+                            if !replies.is_empty() {
+                                let _ = self.connection.send_input(&replies);
+                            }
+                            let (cols, rows) = self.emulator.size();
+                            self.mirror.record_output(
+                                seq,
+                                &bytes,
+                                truncated,
+                                self.emulator.visible_text(),
+                                cols,
+                                rows,
+                            );
+                        }
+                        TerminalClientEvent::Exit(exit) => {
+                            self.remote_session_id = None;
+                            self.lost_at = None;
+                            self.mirror.set_status(
+                                TerminalSessionStatus::Exited,
+                                event.generation,
+                                None,
+                                exit.exit_code,
+                                None,
+                            );
+                            break;
+                        }
+                        TerminalClientEvent::Disconnected { code, retryable, .. } => {
+                            if code.is_some_and(refusal_ends_shell) {
+                                self.remote_session_id = None;
+                            }
+                            let can_retry = retryable
+                                && self.remote_session_id.is_some()
+                                && self.can_resume();
+                            if can_retry {
+                                let lost_at = *self.lost_at.get_or_insert_with(Instant::now);
+                                if lost_at.elapsed() < self.retention {
+                                    let delay = Duration::from_millis(
+                                        250u64.saturating_mul(1u64 << self.attempts.min(4)),
+                                    )
+                                    .min(MAX_RECONNECT_DELAY);
+                                    self.attempts = self.attempts.saturating_add(1);
+                                    self.mirror.set_status(
+                                        TerminalSessionStatus::Reconnecting,
+                                        event.generation,
+                                        None,
+                                        None,
+                                        code,
+                                    );
+                                    reconnect_at = Some(tokio::time::Instant::now() + delay);
+                                    continue;
+                                }
+                            }
+                            self.remote_session_id = None;
+                            self.mirror.set_status(
+                                TerminalSessionStatus::Disconnected,
+                                event.generation,
+                                None,
+                                None,
+                                code,
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.connection.close();
+    }
+}

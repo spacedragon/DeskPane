@@ -1,0 +1,51 @@
+# Local MCP (AI Agent Access)
+
+DeskPane's macOS client provides an optional local Model Context Protocol (MCP) service so local AI agents can inspect explicitly authorized Hosts and sessions and operate explicitly authorized independent terminals.
+
+## Security Model
+
+- **Off by default.** Local MCP is disabled until the user explicitly turns it on in **Settings → Local MCP (AI Agent Access)**.
+- **Local only, no network management port.** DeskPane listens exclusively on a private Unix domain socket (`~/.deskpane/mcp.sock`, or `$DESKPANE_PROFILE_DIR/mcp.sock` in isolated profiles) with `0600` owner-only permissions and verifies the peer effective UID (`getpeereid` / `SO_PEERCRED`) on every connection. No TCP, UDP, or HTTP listener is opened.
+- **Reuses existing pairing and Host permissions.** Agents cannot pair devices, bypass Host-side checks (`terminal_enabled`, remote control state, pairing revocation), or view Host credentials. Tokens, certificate fingerprints, private keys, and raw Host addresses are never returned by MCP tools.
+- **Default deny with independent scopes.** Permissions are granted per `(agent, host, session, action)`:
+  - Query actions (`list_devices`, `list_sessions`) never imply terminal or application actions.
+  - Opening a terminal (`terminal_open`) never automatically grants `terminal_read`, `terminal_write`, or `terminal_close` on the opened tab.
+  - Session grants (`terminal_read`, `terminal_write`, `terminal_close`) apply strictly to one exact `session_id`; granting write on Tab 1 leaves Tab 2 refused.
+  - Query, independent terminal, remote single-application, and full-desktop control are completely separate scopes and never auto-expand. Full-desktop control is never granted through MCP.
+- **Immediate revocation and one-click Stop All.**
+  - Revoking a grant, revoking an agent, unpairing or re-pairing a Host, disabling MCP, or clicking **Stop all agents** takes effect immediately, including cancelling in-flight waits/calls, dropping local agent connections, refusing writes while disconnected, and blocking unauthorized reconnects or resumes.
+  - **Stop all agents** latches an emergency stop so neither queued nor new calls can run until the user explicitly re-enables local MCP. MCP-opened terminals are closed, while the user's own interactive sessions and terminal tabs continue uninterrupted.
+- **Redacted audit log.** Every MCP call and control action is appended to `<profile_dir>/mcp_audit.jsonl` (`0600` permissions) with timestamp, hashed/redacted caller, Host, and session references, fixed action name, outcome, and machine-readable reason code. Terminal input, terminal output, keystrokes, screenshots, Host addresses, and credentials are never written to the audit log.
+
+## Delivery Status
+
+### P2 — Delivered (Verified End-to-End)
+
+P2 reuses DeskPane's existing `TerminalConnection` and `TerminalEmulator` pipeline and exposes both user-opened terminal tabs and MCP-opened independent terminals under explicit per-session authorization:
+
+| Tool | Required Grant Scope | Behavior |
+| --- | --- | --- |
+| `list_devices` | `(agent, host, QueryDevices, Host)` | Returns credential-free metadata for authorized paired Hosts only. |
+| `list_sessions` | `(agent, host, QuerySessions, Host)` | Lists active sessions on authorized Hosts. |
+| `terminal_open` | `(agent, host, TerminalOpen, Host)` | Opens a new independent remote terminal on an authorized Host. Does not auto-grant read, write, or close. |
+| `terminal_read` | `(agent, host, TerminalRead, Session(session_id))` | Reads visible text and recent output from one authorized terminal session (optional bounded wait interrupted immediately on revocation). |
+| `terminal_write` | `(agent, host, TerminalWrite, Session(session_id))` | Sends input or resize to one authorized online terminal session. Refused while disconnected; never buffers input across reconnects. |
+| `terminal_close` | `(agent, host, TerminalClose, Session(session_id))` | Closes one authorized terminal session and ends its remote shell. |
+
+### P4 — Authorization Boundary Ready, Remote Single-Application Backend Pending
+
+P4 tools (`list_apps`, `launch_app`, `attach_window`, `capture_window`, `mouse_click`, `key_press`) enforce independent per-app and per-window authorization, `target_generation` focus validation (expired clicks or keys after a focus change never hit another window or the desktop), in-flight cancellation, and key release on Stop All.
+
+In this PR, the production client wires `UnavailableRemoteAppProvider`, which fails closed with `single_app_unavailable` because the P3 remote single-application client service (`client-gpui/src/remote_app/`) is being developed in parallel and has not landed yet. Simulated single-application capability is never reported as delivered. Once `client-gpui/src/remote_app/` lands, it will plug directly into the coordinated `RemoteAppProvider` trait in `client-gpui/src/mcp/remote_app.rs`.
+
+## Connecting a Local MCP Client (Stdio Bridge)
+
+1. Open DeskPane and enable **Settings → Local MCP (AI Agent Access)**.
+2. Register an agent ID (for example `local-agent`) and grant only the specific Host and session permissions it needs.
+3. Configure your local MCP client to launch DeskPane's stdio bridge (no GUI window is opened):
+
+```bash
+/Applications/DeskPane.app/Contents/MacOS/deskpane-gpui --mcp-stdio --agent local-agent
+```
+
+For isolated testing, set `DESKPANE_PROFILE_DIR` or pass `--socket /path/to/mcp.sock` so test state never touches your personal DeskPane profile or sessions.

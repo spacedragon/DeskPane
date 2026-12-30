@@ -1,0 +1,453 @@
+//! Local-only Unix domain socket server and stdio MCP bridge.
+//!
+//! No TCP, UDP, or HTTP management port is ever opened. On Unix (including
+//! macOS), the socket is created with `0o600` owner-only permissions and every
+//! accepted connection has its peer effective UID checked against `geteuid()`.
+
+use std::path::PathBuf;
+#[cfg(not(unix))]
+use std::path::Path;
+#[cfg(not(unix))]
+use std::sync::Arc;
+
+#[cfg(not(unix))]
+use super::activity::ActivityTracker;
+#[cfg(not(unix))]
+use super::protocol::McpDispatcher;
+
+/// Default local Unix domain socket path inside the active DeskPane profile
+/// directory (respects `DESKPANE_PROFILE_DIR` for isolated testing).
+pub fn default_socket_path() -> PathBuf {
+    crate::platform::profile_dir().join("mcp.sock")
+}
+
+#[cfg(unix)]
+mod unix_ipc {
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Serialize};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::sync::{mpsc, watch};
+
+    use crate::mcp::activity::ActivityTracker;
+    use crate::mcp::protocol::{JsonRpcRequest, McpDispatcher};
+    use crate::transport::client::shared_runtime;
+
+    const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LocalAgentHandshake {
+        pub deskpane_mcp_agent: String,
+    }
+
+    pub struct RunningLocalServer {
+        socket_path: PathBuf,
+        shutdown_tx: watch::Sender<bool>,
+    }
+
+    impl RunningLocalServer {
+        pub fn socket_path(&self) -> &Path {
+            &self.socket_path
+        }
+
+        pub fn stop(self) {
+            let _ = self.shutdown_tx.send(true);
+            cleanup_socket_file(&self.socket_path);
+        }
+    }
+
+    impl Drop for RunningLocalServer {
+        fn drop(&mut self) {
+            let _ = self.shutdown_tx.send(true);
+            cleanup_socket_file(&self.socket_path);
+        }
+    }
+
+    pub fn start_local_server(
+        socket_path: PathBuf,
+        dispatcher: Arc<McpDispatcher>,
+        activity: Arc<ActivityTracker>,
+    ) -> std::io::Result<RunningLocalServer> {
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        cleanup_socket_file(&socket_path);
+
+        let std_listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        std_listener.set_nonblocking(true)?;
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let path_for_task = socket_path.clone();
+
+        shared_runtime().spawn(async move {
+            let listener = match UnixListener::from_std(std_listener) {
+                Ok(l) => l,
+                Err(err) => {
+                    tracing::warn!(%err, "failed to adopt local MCP Unix listener");
+                    cleanup_socket_file(&path_for_task);
+                    return;
+                }
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            continue;
+                        };
+                        if !peer_matches_current_user(&stream) {
+                            tracing::warn!("rejected local MCP connection from different UID");
+                            continue;
+                        }
+                        let dispatcher = Arc::clone(&dispatcher);
+                        let activity = Arc::clone(&activity);
+                        let shutdown = shutdown_rx.clone();
+                        tokio::spawn(handle_connection(stream, dispatcher, activity, shutdown));
+                    }
+                }
+            }
+            cleanup_socket_file(&path_for_task);
+        });
+
+        Ok(RunningLocalServer {
+            socket_path,
+            shutdown_tx,
+        })
+    }
+
+    async fn handle_connection(
+        stream: UnixStream,
+        dispatcher: Arc<McpDispatcher>,
+        activity: Arc<ActivityTracker>,
+        mut server_shutdown: watch::Receiver<bool>,
+    ) {
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+
+        let writer_task = tokio::spawn(async move {
+            while let Some(line) = out_rx.recv().await {
+                if write_half.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if write_half.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                if write_half.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut bound_agent: Option<String> = None;
+        let mut conn_guard = None;
+        let mut buf = Vec::new();
+
+        loop {
+            buf.clear();
+            let mut disconnect = conn_guard
+                .as_ref()
+                .map(crate::mcp::activity::ConnectionGuard::disconnect_signal);
+            let read_result = tokio::select! {
+                biased;
+                changed = server_shutdown.changed() => {
+                    if changed.is_err() || *server_shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                _ = async {
+                    if let Some(sig) = &mut disconnect {
+                        sig.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    break;
+                }
+                res = read_bounded_line(&mut reader, &mut buf) => res,
+            };
+
+            let Ok(Some(line)) = read_result else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            if bound_agent.is_none()
+                && let Ok(handshake) = serde_json::from_str::<LocalAgentHandshake>(trimmed)
+            {
+                let id = handshake.deskpane_mcp_agent.trim().to_string();
+                if !id.is_empty() {
+                    conn_guard = Some(activity.register_connection(id.clone()));
+                    bound_agent = Some(id);
+                }
+                continue;
+            }
+
+            let request = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+                Ok(req) => req,
+                Err(_) => {
+                    let err = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": serde_json::Value::Null,
+                        "error": { "code": -32700, "message": "Parse error" }
+                    });
+                    let _ = out_tx.send(err.to_string());
+                    continue;
+                }
+            };
+
+            // Allow standard MCP clients connecting directly to identify via
+            // `initialize.params.clientInfo.name` when no stdio bridge header was sent.
+            if bound_agent.is_none() && request.method == "initialize" {
+                let candidate = request
+                    .params
+                    .get("clientInfo")
+                    .and_then(|v| v.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(id) = candidate {
+                    conn_guard = Some(activity.register_connection(id.clone()));
+                    bound_agent = Some(id);
+                }
+            }
+
+            let dispatcher = Arc::clone(&dispatcher);
+            let out_tx = out_tx.clone();
+            let agent_id = bound_agent.clone();
+            // Dispatch each request concurrently so cancellation or Stop All can
+            // interrupt long waits immediately and clients can pipeline requests.
+            tokio::spawn(async move {
+                if let Some(response) = dispatcher.handle_request(agent_id.as_deref(), request).await
+                    && let Ok(json) = serde_json::to_string(&response)
+                {
+                    let _ = out_tx.send(json);
+                }
+            });
+        }
+
+        drop(out_tx);
+        drop(conn_guard);
+        let _ = writer_task.await;
+    }
+
+    async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+        reader: &mut R,
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<Option<String>> {
+        let mut total = 0usize;
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if total == 0 {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if total + take > MAX_LINE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "MCP frame exceeds maximum size",
+                    ));
+                }
+                buf.extend_from_slice(&available[..take]);
+                reader.consume(take);
+                break;
+            }
+            let len = available.len();
+            if total + len > MAX_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MCP frame exceeds maximum size",
+                ));
+            }
+            buf.extend_from_slice(available);
+            total += len;
+            reader.consume(len);
+        }
+        Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+    }
+
+    fn cleanup_socket_file(path: &Path) {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_socket()
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    fn peer_matches_current_user(stream: &UnixStream) -> bool {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+        rc == 0 && uid == unsafe { libc::geteuid() }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn peer_matches_current_user(stream: &UnixStream) -> bool {
+        stream
+            .peer_cred()
+            .is_ok_and(|cred| cred.uid() == unsafe { libc::geteuid() })
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    fn peer_matches_current_user(_stream: &UnixStream) -> bool {
+        false
+    }
+
+    /// Runs the standalone local stdio-to-Unix-socket MCP bridge
+    /// (`deskpane-gpui --mcp-stdio --agent <agent_id>`).
+    pub fn run_stdio_bridge(agent_id: &str, socket_path: &Path) -> Result<(), String> {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            return Err("Missing required --agent <id> for --mcp-stdio".to_string());
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("Failed to start local MCP bridge runtime: {err}"))?;
+
+        let result = rt.block_on(async move {
+            let stream = UnixStream::connect(socket_path).await.map_err(|_| {
+                "Local MCP is disabled or DeskPane is not running. Enable Local MCP in DeskPane Settings first."
+                    .to_string()
+            })?;
+            let (read_half, mut write_half) = stream.into_split();
+
+            let handshake = serde_json::to_string(&LocalAgentHandshake {
+                deskpane_mcp_agent: agent_id.to_string(),
+            })
+            .map_err(|err| format!("Failed to serialize handshake: {err}"))?;
+            write_half
+                .write_all(handshake.as_bytes())
+                .await
+                .map_err(|err| format!("Failed to send local MCP handshake: {err}"))?;
+            write_half
+                .write_all(b"\n")
+                .await
+                .map_err(|err| format!("Failed to send handshake newline: {err}"))?;
+            write_half
+                .flush()
+                .await
+                .map_err(|err| format!("Failed to flush local MCP handshake: {err}"))?;
+
+            let mut stdin = BufReader::new(tokio::io::stdin());
+            let mut stdout = tokio::io::stdout();
+            let mut sock_in = BufReader::new(read_half);
+
+            let to_socket = async {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match stdin.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if write_half.write_all(line.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if write_half.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+
+            let from_socket = async {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match sock_in.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if stdout.write_all(line.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if stdout.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+
+            tokio::select! {
+                () = to_socket => {}
+                () = from_socket => {}
+            }
+            Ok(())
+        });
+        // `tokio::io::stdin()` uses a blocking read thread that stays parked
+        // until stdin closes; exit promptly when the local socket disconnects.
+        rt.shutdown_background();
+        result
+    }
+}
+
+#[cfg(unix)]
+pub use unix_ipc::{LocalAgentHandshake, RunningLocalServer, run_stdio_bridge, start_local_server};
+
+#[cfg(not(unix))]
+pub struct RunningLocalServer {
+    socket_path: PathBuf,
+}
+
+#[cfg(not(unix))]
+impl RunningLocalServer {
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn stop(self) {}
+}
+
+#[cfg(not(unix))]
+pub fn start_local_server(
+    _socket_path: PathBuf,
+    _dispatcher: Arc<McpDispatcher>,
+    _activity: Arc<ActivityTracker>,
+) -> std::io::Result<RunningLocalServer> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Local Unix socket MCP transport is supported on macOS and Unix",
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn run_stdio_bridge(_agent_id: &str, _socket_path: &Path) -> Result<(), String> {
+    Err("Local MCP stdio bridge is supported on macOS and Unix".to_string())
+}

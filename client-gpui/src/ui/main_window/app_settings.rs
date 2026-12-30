@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp::policy::{GrantScope, McpAction};
 use crate::ui::updates::{Phase, explain};
 use crate::ui::theme::{build_details, format_date_time};
 use crate::update::{self, Release};
@@ -110,6 +111,7 @@ impl MainWindowView {
             // Keep input values, selection and focus intact across a locale change.
             for (input, hint) in [
                 (&self.search_input, tr::search_devices()),
+                (&self.mcp_agent_input, tr::mcp_agent_placeholder()),
             ]
             .into_iter()
             .chain(self.pairing.hints())
@@ -351,6 +353,351 @@ impl MainWindowView {
         }
     }
 
+    pub(super) fn mcp_sidebar_banner(&self, cx: &Context<Self>) -> Option<Div> {
+        let status = self.controller.read(cx).mcp.status_snapshot();
+        let active_ops = status.activity.active_operations.len();
+        if !status.policy.enabled && active_ops == 0 {
+            return None;
+        }
+        Some(
+            div()
+                .mb(px(8.))
+                .p(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(tokens::BORDER))
+                .bg(rgb(tokens::BG))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(tokens::FG))
+                        .child(
+                            div()
+                                .size(px(7.))
+                                .rounded(px(4.))
+                                .bg(rgb(tokens::SUCCESS_BRIGHT)),
+                        )
+                        .child(tr::mcp_sidebar_active(active_ops)),
+                )
+                .child(
+                    Button::new("sidebar-mcp-stop-all")
+                        .label(tr::mcp_stop_all())
+                        .xsmall()
+                        .danger()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller.update(cx, |ctrl, cx| ctrl.mcp_stop_all(cx));
+                        })),
+                ),
+        )
+    }
+
+    fn mcp_card(&self, cx: &Context<Self>) -> Div {
+        let ctrl = self.controller.read(cx);
+        let status = ctrl.mcp.status_snapshot();
+        let hosts: Vec<(String, String)> = ctrl
+            .store_data
+            .hosts
+            .iter()
+            .filter(|h| !crate::model::store::is_visit(&h.host_id))
+            .map(|h| (h.host_id.clone(), h.host_name.clone()))
+            .collect();
+
+        let status_line = if status.policy.emergency_stopped {
+            setting_hint(tr::mcp_emergency_stopped()).text_color(rgb(tokens::DANGER_FG))
+        } else if status.policy.enabled && status.listening {
+            setting_hint(tr::mcp_status_listening(status.socket_path.display()))
+        } else {
+            setting_hint(tr::mcp_status_off())
+        };
+
+        let mut card = settings_card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(section_title(LucideIcon::Shield, tr::mcp_section_title()))
+                    .when(
+                        status.policy.enabled
+                            || !status.activity.active_operations.is_empty()
+                            || !status.activity.connected_agents.is_empty(),
+                        |row| {
+                            row.child(
+                                Button::new("mcp-stop-all")
+                                    .label(tr::mcp_stop_all())
+                                    .small()
+                                    .danger()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller
+                                            .update(cx, |ctrl, cx| ctrl.mcp_stop_all(cx));
+                                    })),
+                            )
+                        },
+                    ),
+            )
+            .child(setting_switch(
+                "local-mcp-enabled",
+                tr::mcp_enable_label(),
+                tr::mcp_enable_hint(),
+                status.policy.enabled,
+                cx.listener(|this, on: &bool, _, cx| {
+                    let _ = this
+                        .controller
+                        .update(cx, |ctrl, cx| ctrl.set_mcp_enabled(*on, cx));
+                }),
+            ))
+            .child(status_line)
+            .child(setting_hint(tr::mcp_activity_summary(
+                status.activity.connected_agents.len(),
+                status.activity.active_operations.len(),
+            )))
+            .child(setting_hint(tr::mcp_scope_separation_note()));
+
+        // Agent registration section
+        let mut agents_box = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr::mcp_agents_heading()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(Input::new(&self.mcp_agent_input).small()))
+                    .child(
+                        Button::new("mcp-add-agent")
+                            .label(tr::mcp_add_agent())
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let raw = this.mcp_agent_input.read(cx).value().to_string();
+                                let trimmed = raw.trim().to_string();
+                                if !trimmed.is_empty()
+                                    && this
+                                        .controller
+                                        .update(cx, |ctrl, cx| ctrl.mcp_register_agent(&trimmed, cx))
+                                {
+                                    this.mcp_agent_input
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
+                                }
+                            })),
+                    ),
+            );
+
+        if status.policy.agents.is_empty() {
+            agents_box = agents_box.child(setting_hint(tr::mcp_no_agents()));
+        } else {
+            for (agent_idx, agent) in status.policy.agents.iter().enumerate() {
+                let agent_id = agent.agent_id.clone();
+                let revoke_id = agent.agent_id.clone();
+                let mut agent_block = div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(tokens::BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(agent.agent_id.clone()),
+                            )
+                            .child(
+                                Button::new(("mcp-revoke-agent", agent_idx))
+                                    .label(tr::mcp_revoke())
+                                    .xsmall()
+                                    .danger()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = revoke_id.clone();
+                                        this.controller
+                                            .update(cx, |ctrl, cx| ctrl.mcp_revoke_agent(&id, cx));
+                                    })),
+                            ),
+                    );
+
+                if hosts.is_empty() {
+                    agent_block = agent_block.child(setting_hint(tr::mcp_no_paired_hosts()));
+                } else {
+                    agent_block = agent_block.child(setting_hint(tr::mcp_host_queries_label()));
+                    for (host_idx, (host_id, host_name)) in hosts.iter().enumerate() {
+                        let host_actions = [
+                            (McpAction::QueryDevices, "list_devices"),
+                            (McpAction::QuerySessions, "list_sessions"),
+                            (McpAction::TerminalOpen, "terminal_open"),
+                        ];
+                        let mut host_row = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(host_name.clone()),
+                            );
+                        for (act_idx, (action, label)) in host_actions.into_iter().enumerate() {
+                            let has_grant = status.policy.grants.iter().any(|g| {
+                                g.agent_id == agent_id
+                                    && g.host_id == *host_id
+                                    && g.action == action
+                                    && g.scope == GrantScope::Host
+                            });
+                            let aid = agent_id.clone();
+                            let hid = host_id.clone();
+                            let btn_id = agent_idx * 1000 + host_idx * 10 + act_idx;
+                            host_row = host_row.child(
+                                Button::new(("mcp-host-grant", btn_id))
+                                    .label(label)
+                                    .xsmall()
+                                    .when(has_grant, |b| b.primary())
+                                    .when(!has_grant, |b| b.outline())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let aid = aid.clone();
+                                        let hid = hid.clone();
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.mcp_toggle_grant(
+                                                &aid,
+                                                &hid,
+                                                action,
+                                                GrantScope::Host,
+                                                cx,
+                                            );
+                                        });
+                                    })),
+                            );
+                        }
+                        agent_block = agent_block.child(host_row);
+
+                        let host_sessions: Vec<_> = status
+                            .sessions
+                            .iter()
+                            .filter(|s| s.host_id == *host_id)
+                            .collect();
+                        if !host_sessions.is_empty() {
+                            agent_block =
+                                agent_block.child(setting_hint(tr::mcp_session_grants_label()));
+                            for (sess_idx, session) in host_sessions.into_iter().enumerate() {
+                                let session_actions = [
+                                    (McpAction::TerminalRead, "terminal_read"),
+                                    (McpAction::TerminalWrite, "terminal_write"),
+                                    (McpAction::TerminalClose, "terminal_close"),
+                                ];
+                                let mut sess_row = div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .pl(px(12.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(tokens::SECONDARY_FG))
+                                            .child(format!(
+                                                "{} ({})",
+                                                session.session_id, session.status
+                                            )),
+                                    );
+                                for (act_idx, (action, label)) in
+                                    session_actions.into_iter().enumerate()
+                                {
+                                    let scope = GrantScope::Session {
+                                        session_id: session.session_id.clone(),
+                                    };
+                                    let has_grant = status.policy.grants.iter().any(|g| {
+                                        g.agent_id == agent_id
+                                            && g.host_id == *host_id
+                                            && g.action == action
+                                            && g.scope == scope
+                                    });
+                                    let aid = agent_id.clone();
+                                    let hid = host_id.clone();
+                                    let scope_click = scope.clone();
+                                    let btn_id = agent_idx * 100_000
+                                        + host_idx * 1000
+                                        + sess_idx * 10
+                                        + act_idx;
+                                    sess_row = sess_row.child(
+                                        Button::new(("mcp-sess-grant", btn_id))
+                                            .label(label)
+                                            .xsmall()
+                                            .when(has_grant, |b| b.primary())
+                                            .when(!has_grant, |b| b.outline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let aid = aid.clone();
+                                                let hid = hid.clone();
+                                                let sc = scope_click.clone();
+                                                this.controller.update(cx, |ctrl, cx| {
+                                                    ctrl.mcp_toggle_grant(
+                                                        &aid, &hid, action, sc, cx,
+                                                    );
+                                                });
+                                            })),
+                                    );
+                                }
+                                agent_block = agent_block.child(sess_row);
+                            }
+                        } else {
+                            agent_block =
+                                agent_block.child(setting_hint(tr::mcp_no_terminal_sessions()));
+                        }
+                    }
+                }
+
+                agents_box = agents_box.child(agent_block);
+            }
+        }
+
+        card = card.child(agents_box);
+
+        // Redacted audit preview
+        let mut audit_box = div().flex().flex_col().gap(px(4.)).child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(tr::mcp_audit_heading()),
+        );
+        if status.recent_audit.is_empty() {
+            audit_box = audit_box.child(setting_hint(tr::mcp_no_audit_entries()));
+        } else {
+            for record in status.recent_audit.iter().take(8) {
+                audit_box = audit_box.child(setting_hint(format!(
+                    "#{} · {} · {} · {} · {:?} ({})",
+                    record.event_id,
+                    record.caller_ref,
+                    record.host_ref,
+                    record.action,
+                    record.outcome,
+                    record.reason_code
+                )));
+            }
+        }
+
+        card.child(audit_box)
+    }
+
     pub(super) fn render_app_settings(&self, cx: &Context<Self>) -> Div {
         div()
             .flex_1()
@@ -399,6 +746,7 @@ impl MainWindowView {
                     .gap(px(20.))
                     .child(self.language_card(cx))
                     .child(self.privacy_card(cx))
+                    .child(self.mcp_card(cx))
                     .child(self.about_card(cx)),
             )
     }

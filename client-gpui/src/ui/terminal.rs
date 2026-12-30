@@ -10,6 +10,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::bridge::NativeBridge;
+use crate::mcp::McpService;
+use crate::mcp::sessions::{TerminalMirror, TerminalSessionStatus, TerminalSink};
 use crate::model::store::PairedHostRecord;
 use crate::model::terminal::{
     CellPosition, CellRun, DEFAULT_BG, DEFAULT_FG, TerminalEmulator, TerminalModifiers,
@@ -98,10 +100,36 @@ impl TerminalDetail {
     }
 }
 
+struct UserTerminalSink {
+    connection: Arc<TerminalConnection>,
+    mirror: Arc<TerminalMirror>,
+    close_tx: async_channel::Sender<u64>,
+    tab_id: u64,
+}
+
+impl TerminalSink for UserTerminalSink {
+    fn send_input(&self, bytes: &[u8]) -> Result<(), InputRejected> {
+        if self.mirror.status() != TerminalSessionStatus::Online {
+            return Err(InputRejected::NotConnected);
+        }
+        self.connection.send_input(bytes)
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        self.connection.resize(cols, rows);
+    }
+
+    fn close(&self) {
+        let _ = self.close_tx.try_send(self.tab_id);
+    }
+}
+
 struct TerminalTab {
     used: Instant,
     id: u64,
-    connection: TerminalConnection,
+    connection: Arc<TerminalConnection>,
+    mcp: Arc<McpService>,
+    mcp_mirror: Arc<TerminalMirror>,
     emulator: TerminalEmulator,
     status: TerminalStatus,
     detail: TerminalDetail,
@@ -116,6 +144,15 @@ struct TerminalTab {
     reconnect: Option<Task<()>>,
     resize: Option<Task<()>>,
     _events: Task<()>,
+}
+
+impl Drop for TerminalTab {
+    fn drop(&mut self) {
+        let session_id = self.mcp_mirror.session_id.clone();
+        let host_id = self.mcp_mirror.host_id.clone();
+        self.mcp.sessions.unregister_terminal(&session_id);
+        self.mcp.notify_terminal_closed(&host_id, &session_id);
+    }
 }
 
 impl TerminalTab {
@@ -149,6 +186,9 @@ pub struct TerminalWorkspaceView {
     client_id: String,
     client_name: String,
     transport: Arc<dyn HostTransport>,
+    mcp: Arc<McpService>,
+    mcp_close_tx: async_channel::Sender<u64>,
+    _mcp_close_task: Task<()>,
     tabs: Vec<TerminalTab>,
     active_tab: usize,
     next_tab_id: u64,
@@ -229,16 +269,38 @@ impl TerminalWorkspaceView {
         client_id: String,
         client_name: String,
         transport: Arc<dyn HostTransport>,
+        mcp: Arc<McpService>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let (mcp_close_tx, mcp_close_rx) = async_channel::unbounded::<u64>();
+        let window_handle = window.window_handle();
+        let mcp_close_task = cx.spawn(async move |this, cx| {
+            while let Ok(tab_id) = mcp_close_rx.recv().await {
+                let alive = cx.update(|cx| {
+                    window_handle
+                        .update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |view, cx| {
+                                view.close_tab(tab_id, window, cx);
+                            });
+                        })
+                        .is_ok()
+                });
+                if !alive {
+                    break;
+                }
+            }
+        });
         let mut view = Self {
             host,
             client_id,
             client_name,
             transport,
+            mcp,
+            mcp_close_tx,
+            _mcp_close_task: mcp_close_task,
             tabs: Vec::new(),
             active_tab: 0,
             next_tab_id: 1,
@@ -269,6 +331,7 @@ impl TerminalWorkspaceView {
             self.client_name.clone(),
             self.transport.clone(),
         );
+        let connection = Arc::new(connection);
         let events = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let alive = this
@@ -280,10 +343,28 @@ impl TerminalWorkspaceView {
             }
         });
         let (cols, rows) = self.grid.map_or(INITIAL_SIZE, |grid| grid.size());
+        let mcp_mirror = Arc::new(TerminalMirror::new(
+            format!("tab:{}:{id}", self.host.host_id),
+            self.host.host_id.clone(),
+            crate::mcp::sessions::TerminalOwner::UserTab,
+            cols,
+            rows,
+        ));
+        let sink = Arc::new(UserTerminalSink {
+            connection: Arc::clone(&connection),
+            mirror: Arc::clone(&mcp_mirror),
+            close_tx: self.mcp_close_tx.clone(),
+            tab_id: id,
+        });
+        self.mcp
+            .sessions
+            .register_user_terminal_with_mirror(Arc::clone(&mcp_mirror), sink);
         let mut tab = TerminalTab {
             used: Instant::now(),
             id,
             connection,
+            mcp: Arc::clone(&self.mcp),
+            mcp_mirror,
             emulator: TerminalEmulator::new(cols, rows),
             status: TerminalStatus::Connecting,
             detail: TerminalDetail::Label(tr::terminal_connecting),
@@ -377,6 +458,13 @@ impl TerminalWorkspaceView {
                 if tab.lost_at.is_none() {
                     tab.status = TerminalStatus::Connecting;
                     tab.detail = TerminalDetail::Label(tr::terminal_connecting);
+                    tab.mcp_mirror.set_status(
+                        TerminalSessionStatus::Connecting,
+                        event.generation,
+                        None,
+                        None,
+                        None,
+                    );
                 }
             }
             TerminalClientEvent::Ready(welcome) => {
@@ -385,6 +473,7 @@ impl TerminalWorkspaceView {
                     tab.selection = None;
                     tab.last_output_seq = 0;
                 }
+                let remote_sid = welcome.session_id.clone();
                 tab.session_id = Some(welcome.session_id);
                 tab.retention = Duration::from_millis(welcome.retention_ms);
                 tab.lost_at = None;
@@ -400,6 +489,14 @@ impl TerminalWorkspaceView {
                 if (cols, rows) != (welcome.cols, welcome.rows) {
                     tab.connection.resize(cols, rows);
                 }
+                tab.mcp_mirror.set_size(cols, rows);
+                tab.mcp_mirror.set_status(
+                    TerminalSessionStatus::Online,
+                    event.generation,
+                    Some(remote_sid),
+                    None,
+                    None,
+                );
             }
             TerminalClientEvent::Output {
                 seq,
@@ -419,6 +516,15 @@ impl TerminalWorkspaceView {
                 if !replies.is_empty() {
                     let _ = tab.connection.send_input(&replies);
                 }
+                let (cols, rows) = tab.emulator.size();
+                tab.mcp_mirror.record_output(
+                    seq,
+                    &bytes,
+                    truncated,
+                    tab.emulator.visible_text(),
+                    cols,
+                    rows,
+                );
                 // A selection names cells. Drop it once they show other text.
                 if selected.is_some() && tab.selected_text() != selected {
                     tab.selection = None;
@@ -429,10 +535,18 @@ impl TerminalWorkspaceView {
                 }
             }
             TerminalClientEvent::Exit(exit) => {
+                let exit_code = exit.exit_code;
                 tab.status = TerminalStatus::Exited;
                 tab.detail = TerminalDetail::Exit(exit);
                 tab.session_id = None;
                 tab.lost_at = None;
+                tab.mcp_mirror.set_status(
+                    TerminalSessionStatus::Exited,
+                    event.generation,
+                    None,
+                    exit_code,
+                    None,
+                );
             }
             TerminalClientEvent::Disconnected {
                 reason,
@@ -446,6 +560,13 @@ impl TerminalWorkspaceView {
                     tab.attempts += 1;
                     tab.status = TerminalStatus::Reconnecting;
                     tab.detail = TerminalDetail::Retry(reason, delay.as_secs());
+                    tab.mcp_mirror.set_status(
+                        TerminalSessionStatus::Reconnecting,
+                        event.generation,
+                        None,
+                        None,
+                        code,
+                    );
                     tab.reconnect = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(delay).await;
                         let _ = this.update(cx, |view, cx| {
@@ -462,6 +583,13 @@ impl TerminalWorkspaceView {
                         tab.session_id = None;
                     }
                     tab.detail = TerminalDetail::Failure(code, reason);
+                    tab.mcp_mirror.set_status(
+                        TerminalSessionStatus::Disconnected,
+                        event.generation,
+                        None,
+                        None,
+                        code,
+                    );
                 }
             }
         }

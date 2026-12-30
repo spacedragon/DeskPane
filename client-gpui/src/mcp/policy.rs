@@ -1,0 +1,694 @@
+//! Granular, default-deny authorization policy for the local MCP service.
+//!
+//! Permissions are granted strictly per `(agent_id, host_id, action, scope)`.
+//! Querying, reading terminal output, writing terminal input, closing a
+//! terminal, single-application screenshots, and single-application input are
+//! completely independent actions that never imply one another and never expand
+//! to full-desktop control.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+/// Distinct capability domains enforced by the authorization model.
+/// Permissions in one domain never grant or expand into another domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeDomain {
+    Query,
+    Terminal,
+    SingleApp,
+    /// Explicitly modeled so tests and checks can prove MCP never expands
+    /// into full-desktop control.
+    DesktopControl,
+}
+
+/// Every MCP action has its own explicit permission. None implies another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAction {
+    // P2: Read-only discovery queries
+    QueryDevices,
+    QuerySessions,
+
+    // P2: Independent terminal actions
+    TerminalOpen,
+    TerminalRead,
+    TerminalWrite,
+    TerminalClose,
+
+    // P4: Remote single-application actions (separate from terminal and desktop)
+    AppList,
+    AppLaunch,
+    AppAttachWindow,
+    WindowCapture,
+    WindowInput,
+}
+
+impl McpAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QueryDevices => "list_devices",
+            Self::QuerySessions => "list_sessions",
+            Self::TerminalOpen => "terminal_open",
+            Self::TerminalRead => "terminal_read",
+            Self::TerminalWrite => "terminal_write",
+            Self::TerminalClose => "terminal_close",
+            Self::AppList => "list_apps",
+            Self::AppLaunch => "launch_app",
+            Self::AppAttachWindow => "attach_window",
+            Self::WindowCapture => "capture_window",
+            Self::WindowInput => "window_input",
+        }
+    }
+
+    pub const fn domain(self) -> ScopeDomain {
+        match self {
+            Self::QueryDevices | Self::QuerySessions => ScopeDomain::Query,
+            Self::TerminalOpen | Self::TerminalRead | Self::TerminalWrite | Self::TerminalClose => {
+                ScopeDomain::Terminal
+            }
+            Self::AppList
+            | Self::AppLaunch
+            | Self::AppAttachWindow
+            | Self::WindowCapture
+            | Self::WindowInput => ScopeDomain::SingleApp,
+        }
+    }
+
+    pub const fn is_p2(self) -> bool {
+        matches!(
+            self,
+            Self::QueryDevices
+                | Self::QuerySessions
+                | Self::TerminalOpen
+                | Self::TerminalRead
+                | Self::TerminalWrite
+                | Self::TerminalClose
+        )
+    }
+
+    pub const fn requires_session_scope(self) -> bool {
+        matches!(
+            self,
+            Self::TerminalRead | Self::TerminalWrite | Self::TerminalClose
+        )
+    }
+
+    pub const fn requires_window_session_scope(self) -> bool {
+        matches!(self, Self::WindowCapture | Self::WindowInput)
+    }
+}
+
+/// Target scope attached to a grant. Session- and window-level actions never
+/// accept wildcard grants.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GrantScope {
+    /// Applies to host-level actions (`QueryDevices`, `QuerySessions`, `TerminalOpen`, `AppList`).
+    Host,
+    /// Applies strictly to one terminal session ID on the authorized Host.
+    Session { session_id: String },
+    /// Applies strictly to launching one Host-issued opaque `app_id`.
+    App { app_id: String },
+    /// Applies strictly to attaching one Host-issued `window_id`.
+    Window { window_id: String },
+    /// Applies strictly to one attached single-app session and its specific window.
+    WindowSession {
+        session_id: String,
+        window_id: String,
+    },
+}
+
+impl GrantScope {
+    pub fn matches_action(&self, action: McpAction) -> bool {
+        match (action, self) {
+            (
+                McpAction::QueryDevices
+                | McpAction::QuerySessions
+                | McpAction::TerminalOpen
+                | McpAction::AppList,
+                Self::Host,
+            ) => true,
+            (
+                McpAction::TerminalRead | McpAction::TerminalWrite | McpAction::TerminalClose,
+                Self::Session { session_id },
+            ) => !session_id.trim().is_empty(),
+            (McpAction::AppLaunch, Self::App { app_id }) => !app_id.trim().is_empty(),
+            (McpAction::AppAttachWindow, Self::Window { window_id }) => {
+                !window_id.trim().is_empty()
+            }
+            (
+                McpAction::WindowCapture | McpAction::WindowInput,
+                Self::WindowSession {
+                    session_id,
+                    window_id,
+                },
+            ) => !session_id.trim().is_empty() && !window_id.trim().is_empty(),
+            _ => false,
+        }
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Session { session_id } | Self::WindowSession { session_id, .. } => {
+                Some(session_id.as_str())
+            }
+            Self::Host | Self::App { .. } | Self::Window { .. } => None,
+        }
+    }
+
+    pub fn window_id(&self) -> Option<&str> {
+        match self {
+            Self::Window { window_id } | Self::WindowSession { window_id, .. } => {
+                Some(window_id.as_str())
+            }
+            Self::Host | Self::Session { .. } | Self::App { .. } => None,
+        }
+    }
+}
+
+/// A registered local agent identity. Unknown agents are denied by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRegistration {
+    pub agent_id: String,
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub created_at_unix_ms: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One explicit, revocable permission entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGrant {
+    pub grant_id: String,
+    pub agent_id: String,
+    pub host_id: String,
+    pub action: McpAction,
+    pub scope: GrantScope,
+    pub granted_at_unix_ms: u64,
+}
+
+/// Persisted local MCP policy (`<profile_dir>/mcp_policy.json`).
+/// Defaults strictly to OFF with no agents and no grants.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPolicyState {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub emergency_stopped: bool,
+    #[serde(default)]
+    pub agents: Vec<AgentRegistration>,
+    #[serde(default)]
+    pub grants: Vec<AgentGrant>,
+}
+
+/// Snapshot read by the UI and runtime without holding the policy lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicySnapshot {
+    pub enabled: bool,
+    pub emergency_stopped: bool,
+    pub revision: u64,
+    pub agents: Vec<AgentRegistration>,
+    pub grants: Vec<AgentGrant>,
+}
+
+/// Proof of authorization at a specific policy revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizationLease {
+    pub grant_id: String,
+    pub policy_revision: u64,
+}
+
+/// Structured, safe denial reasons (never contain secrets or terminal text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenialReason {
+    McpDisabled,
+    EmergencyStopped,
+    UnknownAgent,
+    AgentDisabled,
+    HostNotPaired,
+    ScopeMismatch,
+    PermissionDenied,
+    Revoked,
+}
+
+impl DenialReason {
+    pub const fn reason_code(self) -> &'static str {
+        match self {
+            Self::McpDisabled => "mcp_disabled",
+            Self::EmergencyStopped => "emergency_stopped",
+            Self::UnknownAgent => "unknown_agent",
+            Self::AgentDisabled => "agent_disabled",
+            Self::HostNotPaired => "host_not_paired",
+            Self::ScopeMismatch => "scope_mismatch",
+            Self::PermissionDenied => "permission_denied",
+            Self::Revoked => "revoked",
+        }
+    }
+
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::McpDisabled => "Local MCP access is disabled in DeskPane",
+            Self::EmergencyStopped => "All AI agent activity has been stopped by the user",
+            Self::UnknownAgent => "Agent is not registered in DeskPane",
+            Self::AgentDisabled => "Agent access has been disabled or revoked",
+            Self::HostNotPaired => "Host is not paired with this DeskPane client",
+            Self::ScopeMismatch => "Grant scope does not match the requested action",
+            Self::PermissionDenied => "Permission denied for this agent, host, session, and action",
+            Self::Revoked => "Authorization was revoked",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyError {
+    #[error("agent_id must be a non-empty identifier")]
+    InvalidAgentId,
+    #[error("host_id must be non-empty")]
+    InvalidHostId,
+    #[error("scope {scope:?} is not valid for action {action:?}")]
+    InvalidScope {
+        action: McpAction,
+        scope: GrantScope,
+    },
+    #[error("unknown agent")]
+    UnknownAgent,
+    #[error("I/O error persisting MCP policy: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub struct McpPolicyStore {
+    file_path: PathBuf,
+}
+
+impl McpPolicyStore {
+    pub fn new(file_path: PathBuf) -> Self {
+        Self { file_path }
+    }
+
+    pub fn default_path() -> PathBuf {
+        crate::platform::profile_dir().join("mcp_policy.json")
+    }
+
+    pub fn open_default() -> Self {
+        Self::new(Self::default_path())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.file_path
+    }
+
+    pub fn load(&self) -> McpPolicyState {
+        match fs::read(&self.file_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => McpPolicyState::default(),
+        }
+    }
+
+    pub fn save(&self, state: &McpPolicyState) -> std::io::Result<()> {
+        use std::io::Write;
+        let parent = self.file_path.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        let json = serde_json::to_vec_pretty(state)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = temp
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        temp.write_all(&json)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&self.file_path).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+/// Thread-safe policy engine with monotonic revision tracking and instant
+/// revocation notifications.
+pub struct McpPolicyEngine {
+    state: RwLock<McpPolicyState>,
+    store: Option<McpPolicyStore>,
+    revision: AtomicU64,
+    revision_tx: watch::Sender<u64>,
+}
+
+impl McpPolicyEngine {
+    pub fn open(store: McpPolicyStore) -> Self {
+        let state = store.load();
+        let (revision_tx, _) = watch::channel(1);
+        Self {
+            state: RwLock::new(state),
+            store: Some(store),
+            revision: AtomicU64::new(1),
+            revision_tx,
+        }
+    }
+
+    pub fn in_memory() -> Self {
+        let (revision_tx, _) = watch::channel(1);
+        Self {
+            state: RwLock::new(McpPolicyState::default()),
+            store: None,
+            revision: AtomicU64::new(1),
+            revision_tx,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.revision_tx.subscribe()
+    }
+
+    pub fn snapshot(&self) -> PolicySnapshot {
+        let guard = self.state.read();
+        PolicySnapshot {
+            enabled: guard.enabled,
+            emergency_stopped: guard.emergency_stopped,
+            revision: self.revision(),
+            agents: guard.agents.clone(),
+            grants: guard.grants.clone(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        let guard = self.state.read();
+        guard.enabled && !guard.emergency_stopped
+    }
+
+    pub fn is_emergency_stopped(&self) -> bool {
+        self.state.read().emergency_stopped
+    }
+
+    fn persist_and_bump(&self, guard: &McpPolicyState) -> Result<u64, PolicyError> {
+        if let Some(store) = &self.store {
+            store.save(guard)?;
+        }
+        let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.revision_tx.send(rev);
+        Ok(rev)
+    }
+
+    /// Explicitly enables or disables local MCP. Enabling clears an earlier
+    /// emergency-stop latch only when the user intentionally re-enables.
+    pub fn set_enabled(&self, enabled: bool) -> Result<u64, PolicyError> {
+        let mut guard = self.state.write();
+        guard.enabled = enabled;
+        if enabled {
+            guard.emergency_stopped = false;
+        }
+        self.persist_and_bump(&guard)
+    }
+
+    /// One-click emergency stop: latches `emergency_stopped = true`, disables
+    /// MCP immediately, and bumps the revision so all in-flight operations
+    /// observe cancellation.
+    pub fn emergency_stop_all(&self) -> Result<u64, PolicyError> {
+        let mut guard = self.state.write();
+        guard.enabled = false;
+        guard.emergency_stopped = true;
+        self.persist_and_bump(&guard)
+    }
+
+    pub fn register_agent(
+        &self,
+        agent_id: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Result<AgentRegistration, PolicyError> {
+        let agent_id = agent_id.into().trim().to_string();
+        if agent_id.is_empty() || agent_id.len() > 128 {
+            return Err(PolicyError::InvalidAgentId);
+        }
+        let label = label.into().trim().to_string();
+        let label = if label.is_empty() {
+            agent_id.clone()
+        } else {
+            label
+        };
+
+        let mut guard = self.state.write();
+        if let Some(existing) = guard.agents.iter_mut().find(|a| a.agent_id == agent_id) {
+            existing.label = label;
+            existing.enabled = true;
+            let cloned = existing.clone();
+            self.persist_and_bump(&guard)?;
+            return Ok(cloned);
+        }
+
+        let reg = AgentRegistration {
+            agent_id,
+            label,
+            enabled: true,
+            created_at_unix_ms: now_unix_ms(),
+        };
+        guard.agents.push(reg.clone());
+        self.persist_and_bump(&guard)?;
+        Ok(reg)
+    }
+
+    /// Immediately disables and removes an agent along with all of its grants.
+    pub fn revoke_agent(&self, agent_id: &str) -> Result<bool, PolicyError> {
+        let mut guard = self.state.write();
+        let before_agents = guard.agents.len();
+        let before_grants = guard.grants.len();
+        guard.agents.retain(|a| a.agent_id != agent_id);
+        guard.grants.retain(|g| g.agent_id != agent_id);
+        let changed = guard.agents.len() != before_agents || guard.grants.len() != before_grants;
+        if changed {
+            self.persist_and_bump(&guard)?;
+        }
+        Ok(changed)
+    }
+
+    /// Adds one narrow grant. Rejects invalid or mismatched scopes.
+    pub fn grant(
+        &self,
+        agent_id: &str,
+        host_id: &str,
+        action: McpAction,
+        scope: GrantScope,
+    ) -> Result<AgentGrant, PolicyError> {
+        if host_id.trim().is_empty() {
+            return Err(PolicyError::InvalidHostId);
+        }
+        if !scope.matches_action(action) {
+            return Err(PolicyError::InvalidScope { action, scope });
+        }
+        let mut guard = self.state.write();
+        if !guard
+            .agents
+            .iter()
+            .any(|a| a.agent_id == agent_id && a.enabled)
+        {
+            return Err(PolicyError::UnknownAgent);
+        }
+        if let Some(existing) = guard.grants.iter().find(|g| {
+            g.agent_id == agent_id
+                && g.host_id == host_id
+                && g.action == action
+                && g.scope == scope
+        }) {
+            return Ok(existing.clone());
+        }
+        let grant = AgentGrant {
+            grant_id: Uuid::new_v4().to_string(),
+            agent_id: agent_id.to_string(),
+            host_id: host_id.to_string(),
+            action,
+            scope,
+            granted_at_unix_ms: now_unix_ms(),
+        };
+        guard.grants.push(grant.clone());
+        self.persist_and_bump(&guard)?;
+        Ok(grant)
+    }
+
+    /// Revokes one grant by ID.
+    pub fn revoke_grant(&self, grant_id: &str) -> Result<Option<AgentGrant>, PolicyError> {
+        let mut guard = self.state.write();
+        let Some(pos) = guard.grants.iter().position(|g| g.grant_id == grant_id) else {
+            return Ok(None);
+        };
+        let removed = guard.grants.remove(pos);
+        self.persist_and_bump(&guard)?;
+        Ok(Some(removed))
+    }
+
+    /// Revokes one grant by its exact tuple `(agent_id, host_id, action, scope)`.
+    pub fn revoke_exact(
+        &self,
+        agent_id: &str,
+        host_id: &str,
+        action: McpAction,
+        scope: &GrantScope,
+    ) -> Result<bool, PolicyError> {
+        let mut guard = self.state.write();
+        let before = guard.grants.len();
+        guard.grants.retain(|g| {
+            !(g.agent_id == agent_id
+                && g.host_id == host_id
+                && g.action == action
+                && &g.scope == scope)
+        });
+        let changed = guard.grants.len() != before;
+        if changed {
+            self.persist_and_bump(&guard)?;
+        }
+        Ok(changed)
+    }
+
+    /// Revokes all grants targeting a Host (e.g. when the Host is unpaired or
+    /// its pairing identity changes).
+    pub fn revoke_host(&self, host_id: &str) -> Result<usize, PolicyError> {
+        let mut guard = self.state.write();
+        let before = guard.grants.len();
+        guard.grants.retain(|g| g.host_id != host_id);
+        let removed = before - guard.grants.len();
+        if removed > 0 {
+            self.persist_and_bump(&guard)?;
+        }
+        Ok(removed)
+    }
+
+    /// Revokes all session-scoped grants when a terminal or window session ends.
+    pub fn revoke_session(&self, host_id: &str, session_id: &str) -> Result<usize, PolicyError> {
+        let mut guard = self.state.write();
+        let before = guard.grants.len();
+        guard.grants.retain(|g| {
+            !(g.host_id == host_id && g.scope.session_id() == Some(session_id))
+        });
+        let removed = before - guard.grants.len();
+        if removed > 0 {
+            self.persist_and_bump(&guard)?;
+        }
+        Ok(removed)
+    }
+
+    /// Checks whether an agent currently has an exact grant for `(host_id, action, scope)`.
+    /// Always fail-closed: disabled MCP, emergency stop, unknown agent, or missing grant
+    /// immediately returns `Err(DenialReason)`.
+    pub fn authorize(
+        &self,
+        agent_id: &str,
+        host_id: &str,
+        action: McpAction,
+        scope: &GrantScope,
+    ) -> Result<AuthorizationLease, DenialReason> {
+        if !scope.matches_action(action) {
+            return Err(DenialReason::ScopeMismatch);
+        }
+        let guard = self.state.read();
+        if guard.emergency_stopped {
+            return Err(DenialReason::EmergencyStopped);
+        }
+        if !guard.enabled {
+            return Err(DenialReason::McpDisabled);
+        }
+        let Some(agent) = guard.agents.iter().find(|a| a.agent_id == agent_id) else {
+            return Err(DenialReason::UnknownAgent);
+        };
+        if !agent.enabled {
+            return Err(DenialReason::AgentDisabled);
+        }
+        let Some(grant) = guard.grants.iter().find(|g| {
+            g.agent_id == agent_id
+                && g.host_id == host_id
+                && g.action == action
+                && &g.scope == scope
+        }) else {
+            return Err(DenialReason::PermissionDenied);
+        };
+        Ok(AuthorizationLease {
+            grant_id: grant.grant_id.clone(),
+            policy_revision: self.revision(),
+        })
+    }
+
+    /// Returns the Host IDs that an agent is explicitly permitted to see for a
+    /// host-level query action (`QueryDevices` or `QuerySessions`).
+    pub fn authorized_hosts_for_query(
+        &self,
+        agent_id: &str,
+        action: McpAction,
+    ) -> Result<Vec<String>, DenialReason> {
+        if !matches!(action, McpAction::QueryDevices | McpAction::QuerySessions) {
+            return Err(DenialReason::ScopeMismatch);
+        }
+        let guard = self.state.read();
+        if guard.emergency_stopped {
+            return Err(DenialReason::EmergencyStopped);
+        }
+        if !guard.enabled {
+            return Err(DenialReason::McpDisabled);
+        }
+        let Some(agent) = guard.agents.iter().find(|a| a.agent_id == agent_id) else {
+            return Err(DenialReason::UnknownAgent);
+        };
+        if !agent.enabled {
+            return Err(DenialReason::AgentDisabled);
+        }
+        let mut hosts: Vec<String> = guard
+            .grants
+            .iter()
+            .filter(|g| g.agent_id == agent_id && g.action == action && g.scope == GrantScope::Host)
+            .map(|g| g.host_id.clone())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        if hosts.is_empty() {
+            return Err(DenialReason::PermissionDenied);
+        }
+        Ok(hosts)
+    }
+
+    /// Returns whether any enabled agent currently holds any grant for a given
+    /// `(host_id, session_id)`. Used to stop MCP-owned sessions from resuming
+    /// after all grants to them are withdrawn.
+    pub fn has_any_session_grant(&self, host_id: &str, session_id: &str) -> bool {
+        let guard = self.state.read();
+        if !guard.enabled || guard.emergency_stopped {
+            return false;
+        }
+        guard.grants.iter().any(|g| {
+            g.host_id == host_id
+                && g.scope.session_id() == Some(session_id)
+                && guard
+                    .agents
+                    .iter()
+                    .any(|a| a.agent_id == g.agent_id && a.enabled)
+        })
+    }
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

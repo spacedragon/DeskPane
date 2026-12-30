@@ -204,6 +204,8 @@ pub struct AppController {
     pub bridge: Arc<NativeBridge>,
     pub shared_video: Arc<SharedBridgeState>,
     pub host_client: Arc<HostSessionClient>,
+    pub mcp: Arc<crate::mcp::McpService>,
+    mcp_ui_digest: (u64, usize, usize, u64),
     pub(crate) pairings: Arc<Pairings>,
     _pairing_task: Task<()>,
     #[cfg(all(test, target_os = "macos"))]
@@ -582,6 +584,7 @@ impl AppController {
         let host_client = Arc::new(host_client);
 
         let store_data = pairings.shown();
+        let mcp = crate::mcp::McpService::open_default(&store_data, host_client.transport());
         let initial_host = store_data.hosts.first();
         let selected_host_id = initial_host.map(|h| h.host_id.clone());
         let selected_display_id = initial_host.and_then(|h| h.selected_display_id.clone());
@@ -623,6 +626,8 @@ impl AppController {
             bridge,
             shared_video,
             host_client,
+            mcp,
+            mcp_ui_digest: (0, 0, 0, 0),
             pairings,
             _pairing_task: pairing_task,
             #[cfg(all(test, target_os = "macos"))]
@@ -863,13 +868,17 @@ impl AppController {
                         ctrl.on_periodic_tick(ticks);
                         ctrl.expire_unfinished(cx);
                         let pruned = ctrl.prune_preview(cx);
+                        let mcp_changed = ctrl.sync_mcp_runtime();
                         if ticks.is_multiple_of(50) {
                             ctrl.picture_cleanup.retry();
                         }
                         if should_exit {
                             ctrl.quit(cx);
                         }
-                        ctrl.notify_ui(pruned || ctrl.presented_frames != shown, cx);
+                        ctrl.notify_ui(
+                            pruned || mcp_changed || ctrl.presented_frames != shown,
+                            cx,
+                        );
                     })
                     .is_ok();
                 if !alive || should_exit {
@@ -910,7 +919,102 @@ impl AppController {
         self.bridge.set_cursor_hidden(false);
         self.bridge.set_key_capture(false, false);
         self.bridge.stop_video();
+        self.mcp.shutdown();
         self.host_client.wait_for_shutdown()
+    }
+
+    fn sync_mcp_runtime(&mut self) -> bool {
+        let desktop = self.session_host_id().map(|host_id| {
+            crate::mcp::sessions::DesktopSessionSnapshot {
+                host_id: host_id.to_string(),
+                control_state: self.lifecycle.desired_control_state,
+            }
+        });
+        self.mcp.set_desktop_session(desktop);
+        let activity = self.mcp.activity.snapshot();
+        let latest_audit = self
+            .mcp
+            .audit
+            .recent(1)
+            .first()
+            .map_or(0, |record| record.event_id);
+        let digest = (
+            self.mcp.policy.revision(),
+            activity.connected_agents.len(),
+            activity.active_operations.len(),
+            latest_audit,
+        );
+        if digest != self.mcp_ui_digest {
+            self.mcp_ui_digest = digest;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_mcp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        let res = self.mcp.set_enabled(enabled).map_err(|err| err.to_string());
+        if res.is_err() {
+            self.push_notice(NoticeLevel::Error, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
+        res
+    }
+
+    pub fn mcp_stop_all(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.mcp.emergency_stop_all() {
+            tracing::warn!(%err, "failed to persist MCP emergency stop");
+            self.push_notice(NoticeLevel::Error, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn mcp_register_agent(&mut self, agent_id: &str, cx: &mut Context<Self>) -> bool {
+        let ok = self.mcp.register_agent(agent_id, agent_id).is_ok();
+        if !ok {
+            self.push_notice(NoticeLevel::Warning, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
+        ok
+    }
+
+    pub fn mcp_revoke_agent(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        if let Err(err) = self.mcp.revoke_agent(agent_id) {
+            tracing::warn!(%err, "failed to revoke MCP agent");
+            self.push_notice(NoticeLevel::Error, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn mcp_toggle_grant(
+        &mut self,
+        agent_id: &str,
+        host_id: &str,
+        action: crate::mcp::policy::McpAction,
+        scope: crate::mcp::policy::GrantScope,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.mcp.policy.snapshot();
+        let existing = snapshot.grants.into_iter().find(|g| {
+            g.agent_id == agent_id && g.host_id == host_id && g.action == action && g.scope == scope
+        });
+        let result = match existing {
+            Some(grant) => self.mcp.revoke_grant(&grant.grant_id).map(|_| ()),
+            None => self.mcp.grant(agent_id, host_id, action, scope).map(|_| ()),
+        };
+        if let Err(err) = result {
+            tracing::warn!(%err, "failed to update MCP grant");
+            self.push_notice(NoticeLevel::Error, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn mcp_revoke_grant(&mut self, grant_id: &str, cx: &mut Context<Self>) {
+        if let Err(err) = self.mcp.revoke_grant(grant_id) {
+            tracing::warn!(%err, "failed to revoke MCP grant");
+            self.push_notice(NoticeLevel::Error, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
     }
 
     // MARK: - Queries
@@ -3232,6 +3336,7 @@ impl AppController {
         let client_id = self.store_data.client_id.clone();
         let client_name = self.store_data.client_name.clone();
         let transport = self.host_client.transport();
+        let mcp = self.mcp.clone();
         let controller = cx.entity().clone();
         let map_host_id = host.host_id.clone();
         let bounds = Bounds::centered(None, size(px(1120.0), px(740.0)), cx);
@@ -3258,6 +3363,7 @@ impl AppController {
                     client_id,
                     client_name,
                     transport,
+                    mcp,
                     window,
                     cx,
                 )
@@ -3608,6 +3714,7 @@ impl AppController {
             DesktopAfterUnpair::Keep => {}
         }
         self.store_data = updated;
+        self.mcp.sync_paired_hosts(&self.store_data);
         close_host_windows(
             host_id,
             [&mut self.terminal_windows, &mut self.file_transfer_windows],
