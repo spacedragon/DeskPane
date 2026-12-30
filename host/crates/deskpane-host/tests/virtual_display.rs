@@ -1142,3 +1142,40 @@ async fn handoff_during_in_flight_request_never_lets_old_session_remove_new_owne
     assert_eq!(mock.state().ours.as_ref().unwrap().width, 2560);
     drop(new_session);
 }
+
+#[tokio::test]
+async fn application_handoff_cancels_a_start_even_if_control_returns_before_the_driver_runs() {
+    let host = host();
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    status(&mut client, |s| s.state == VirtualDisplayState::Off).await;
+    let registry = &host.runtime.remote_apps;
+    let (_app, grant, _cancel) = registry
+        .register_app("app".into(), "other".into(), "win:1".into(), None)
+        .unwrap();
+    assert!(grant.borrow().read_only);
+
+    // Keep the manager busy until after both changes of ownership.
+    let gate = host.mock.hold_manager(host.vd.clone()).await;
+    let mode = Some(DisplayMode::new(1920, 1080, 60));
+    request(&mut client, mode).await;
+    status(&mut client, |s| s.state == VirtualDisplayState::Starting).await;
+    registry.takeover("other").unwrap();
+    next(&mut client, |m| matches!(m, MessageBody::ControlState(s) if !s.active && s.reason == "taken_over")).await;
+    request(&mut client, mode).await;
+    let late = status(&mut client, |s| s.state == VirtualDisplayState::Failed).await;
+    assert_eq!(late.reason.as_deref(), Some(reason::CONTROLLER_ONLY));
+    assert!(!grant.borrow().read_only);
+
+    take_control(&mut client).await;
+    next(&mut client, |m| matches!(m, MessageBody::ControlState(s) if s.active)).await;
+    drop(gate);
+    let queued = status(&mut client, |s| s.state == VirtualDisplayState::Failed).await;
+    assert_eq!(queued.reason.as_deref(), Some(reason::CONTROLLER_ONLY));
+    assert!(host.mock.state().toggles.is_empty());
+    assert!(host.vd.subscribe().borrow().owner.is_none());
+
+    request(&mut client, mode).await;
+    status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    assert_eq!(host.mock.state().toggles, [true]);
+}

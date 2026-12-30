@@ -2287,12 +2287,15 @@ async fn handle_control_session<S>(
         Arc::new(std::sync::Mutex::new(None));
     let partial_command = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let read_started_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let display_grant = crate::virtual_display::DisplayGrant::default();
     let desktop_revoke_hook: crate::remote_app::ControlRevokeHook = {
         let held = shared_held.clone();
         let desktop = runtime.desktop.clone();
         let rt_hook = Arc::downgrade(&runtime);
         let gamepad_claim = shared_gamepad_claim.clone();
+        let grant = display_grant.clone();
         Arc::new(move || {
+            grant.set(false);
             let claim = *gamepad_claim.lock().unwrap();
             if let (Some(claim), Some(rt)) = (claim, rt_hook.upgrade()) {
                 let Ok(mut pad) = rt.gamepad.try_lock() else {
@@ -2766,18 +2769,10 @@ async fn handle_control_session<S>(
     // still gives the display back.
     let virtual_requests = virtual_display
         .as_ref()
-        .map(|vd| crate::virtual_display::SessionRequests::new(vd.clone(), hello.client_id.clone()));
+        .map(|vd| crate::virtual_display::SessionRequests::with_grant(vd.clone(), hello.client_id.clone(), display_grant.clone()));
     let publish_control = |active| {
         if let Some(session) = runtime.desktop_session.lock().unwrap().as_mut() {
             session.control(active, Instant::now());
-        }
-    };
-    // The virtual display belongs to the visitor in control, also while input
-    // pauses because the displays change or the picture restarts, which the
-    // display itself may cause. Its mode is only restored during that time.
-    let publish_display_control = |active| {
-        if let Some(q) = virtual_requests.as_ref() {
-            q.control(active);
         }
     };
     // Input pauses while the displays change, so that a moved or resized
@@ -2791,7 +2786,6 @@ async fn handle_control_session<S>(
     };
     let mut display_control = control_confirmed;
     publish_control(host_control_enabled && control_confirmed);
-    publish_display_control(host_control_enabled && display_control);
     let mut control_paused_for_display_change = false;
     let mut last_activity = Instant::now();
 
@@ -2870,6 +2864,19 @@ async fn handle_control_session<S>(
     let mut offered = false;
 
     loop {
+        // A desktop user's intent survives a temporary input pause. A
+        // different client taking the graphical grant revokes the display
+        // queue synchronously, even before the session reads taken_over.
+        let wants_display = host_control_enabled && desktop_has_control && display_control;
+        if !wants_display && display_grant.active() {
+            display_grant.set(false);
+        } else if wants_display && virtual_display.is_some() && !display_grant.active() {
+            looking = None;
+            runtime.remote_apps.with_desktop_control(
+                &desktop_id, &hello.client_id, desktop_control_gen, || display_grant.set(true),
+            );
+            look_for_display |= virtual_id.is_none();
+        }
         let mut check_clipboard = std::mem::take(&mut check_files);
         if control_paused_for_display_change && !client_control_active {
             text_control = false;
@@ -3140,7 +3147,7 @@ async fn handle_control_session<S>(
                 return;
             }
         }
-        if !look_for_display || vd_manually_removed || !host_control_enabled || !display_control {
+        if !look_for_display || vd_manually_removed || !display_grant.active() {
             looking = None;
         } else if let Some(vd) = virtual_display.as_ref().filter(|_| looking.is_none()) {
             // Both path queries run off the session loop. A slow driver must
@@ -3149,7 +3156,12 @@ async fn handle_control_session<S>(
                 looking = Some(Box::pin(vd.display_returned()));
             } else {
                 let desktop = desktop.clone();
-                looking = Some(Box::pin(vd.without_display(hello.client_id.clone(), move || desktop.wake_displays())));
+                let grant = &display_grant;
+                looking = Some(Box::pin(vd.without_display(hello.client_id.clone(), move || {
+                    if grant.active() {
+                        desktop.wake_displays();
+                    }
+                })));
             }
         }
 
@@ -3437,30 +3449,36 @@ async fn handle_control_session<S>(
                                     })));
                                     continue;
                                 };
-                                // Only the visitor with control may change displays.
-                                if !(host_control_enabled && display_control) {
-                                    let mut refused = vd.subscribe().borrow().status.clone();
-                                    refused.state = deskpane_protocol::VirtualDisplayState::Failed;
-                                    refused.requested = request.mode;
-                                    refused.reason = Some(diagnostic(crate::virtual_display::reason::CONTROLLER_ONLY));
-                                    outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(refused)));
-                                    continue;
-                                }
-                                if request.exit && request.mode.is_none() {
-                                    explicit_exit = true;
-                                    break;
-                                }
-                                look_for_display = false;
-                                vd_manually_removed = request.mode.is_none();
-                                // Runs apart from this loop, which must keep
-                                // answering heartbeats. The result arrives as an update.
-                                if !virtual_requests.as_ref().is_some_and(|q| q.submit(request.mode, request.layout)) {
-                                    let mut busy = vd.subscribe().borrow().status.clone();
-                                    busy.state = deskpane_protocol::VirtualDisplayState::Failed;
-                                    busy.requested = request.mode;
-                                    busy.reason = Some(diagnostic(crate::virtual_display::reason::BUSY));
-                                    outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(busy)));
-                                }
+                                // Serialize only admission, never driver work, with a
+                                // handoff. A fragmented request also needs its original grant.
+                                use crate::remote_app::ControlDispatch;
+                                let exit = request.exit && request.mode.is_none();
+                                let result = if display_grant.active() {
+                                    runtime.remote_apps.with_desktop_control(
+                                        &desktop_id, &hello.client_id, maybe_frame_gen.unwrap_or(desktop_control_gen),
+                                        || exit || virtual_requests.as_ref().is_some_and(|q| q.submit(request.mode, request.layout)),
+                                    )
+                                } else {
+                                    ControlDispatch::NotController
+                                };
+                                let reason = match result {
+                                    ControlDispatch::Executed(true) if exit => {
+                                        explicit_exit = true;
+                                        break;
+                                    }
+                                    ControlDispatch::Executed(true) => {
+                                        look_for_display = false;
+                                        vd_manually_removed = request.mode.is_none();
+                                        continue;
+                                    }
+                                    ControlDispatch::Executed(false) => crate::virtual_display::reason::BUSY,
+                                    _ => crate::virtual_display::reason::CONTROLLER_ONLY,
+                                };
+                                let mut refused = vd.subscribe().borrow().status.clone();
+                                refused.state = deskpane_protocol::VirtualDisplayState::Failed;
+                                refused.requested = request.mode;
+                                refused.reason = Some(diagnostic(reason));
+                                outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(refused)));
                             }
                             MessageBody::ControlState(state) => {
                                 if !state.active && rtc.take().is_some() {
@@ -3522,7 +3540,6 @@ async fn handle_control_session<S>(
                                 client_control_active = state.active;
                                 control_confirmed = true;
                                 publish_control(host_control_enabled && state.active);
-                                publish_display_control(host_control_enabled && display_control);
                                 if state.active {
                                     control_paused_for_display_change = false;
                                 } else {
@@ -3704,7 +3721,6 @@ async fn handle_control_session<S>(
                                         control_confirmed = true;
                                         display_control = true;
                                         publish_control(true);
-                                        publish_display_control(true);
                                     }
                                     let began = Instant::now();
                                     let target = selected_display_id
@@ -4414,7 +4430,6 @@ async fn handle_control_session<S>(
                             // notification may still be queued behind this policy edge.
                             let ready = enabled && runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id);
                             publish_control(ready && client_control_active && control_confirmed && !control_paused_for_display_change);
-                            publish_display_control(enabled && display_control);
                             if !enabled {
                                 slot_guard.release_input();
                             }
@@ -4566,7 +4581,7 @@ async fn handle_control_session<S>(
                 }
             } => {
                 look_for_display = false;
-                if let Some(mut status) = topology {
+                if let Some(mut status) = topology.filter(|_| display_grant.active()) {
                     alone_reported = status.alone;
                     if let Some(reason) = status.reason.take() {
                         status.reason = Some(session_diagnostic(reason.as_str(), diagnostic_ids).to_owned());

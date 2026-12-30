@@ -1359,3 +1359,5 @@ fn a_refused_resume_needs_the_user(c: &mut AppController, cx: &mut Cx<AppControl
     assert!(matches!(&replies[..], [MessageBody::ClipboardAck(ack)] if ack.applied), "{replies:?}");
     assert_eq!(link.copy_on_host("from the Host"), ["from the Host"]);
 }
+
+mod display_control;

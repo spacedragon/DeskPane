@@ -118,7 +118,7 @@ A desktop client requests `capabilities.host_update` with an empty string and `c
 - `control_state`: Bidirectional session control gate notification (e.g. Host toggled remote control, Client paused/blurred/lost video signal).
   - `active`: bool
   - `reason`: string (`user_toggle`, `window_blur`, `signal_lost`, `display_changed`, `host_paused`, `ready`, `awaiting_picture`)
-  - `awaiting_picture` from the client, with `active: false`: the visitor took control, but there is no picture yet. Input stays paused. The visitor may already manage the virtual display. Older Hosts treat it as watching.
+  - `awaiting_picture` from the client, with `active: false`: the visitor took control, but there is no picture yet. Input stays paused. The visitor may already manage the virtual display. Older Hosts treat it as watching. This message cannot transfer graphical control from another client. After a takeover, display management requires the desktop client to regain the graphical grant.
   - `display_changed` from the Host pauses input for the old layout only. It lasts until the client confirms control with `active: true` or selects a display; the Host sends nothing when it ends.
   - A client with the optional capability `control_state` (absent means false) sends this after every `welcome` from a Host that accepts input, also when it only watches. Until then, or until it sends accepted input, the Host shows the visit as watching and announces no control. Clients with `desktop_input` or a negotiated `virtual_display` are treated the same. The Host assumes that any other client controls from the start. The initial control indication does not change which input is accepted. Virtual display requests always require confirmed control.
 

@@ -200,6 +200,10 @@ CASES = {
         "a_new_picture_confirms_control_or_ends_the_session",
         "a_refused_click_can_be_repeated",
     )},
+    **{name: ("deskpane_gpui", IMAGES + "media::connection::display_control::" + name, 1) for name in (
+        "display_edits_require_the_desktop_grant_during_application_handoff",
+        "display_edits_cancel_requests_on_both_sides_of_the_host_queue",
+    )},
     **{name: ("deskpane_gpui", IMAGES + "media::connection::" + name, 1) for name in (
         "desktop_exit_stops_media_and_releases_input_before_display_removal",
         "closing_an_unconfirmed_virtual_display_removes_only_that_request",

@@ -246,6 +246,22 @@ impl MockBackend {
         mock
     }
 
+    /// Hold a manager read until the guard drops. A failed assertion must
+    /// also release the blocking worker before the test runtime shuts down.
+    pub async fn hold_manager(&self, reader: Arc<super::VirtualDisplays>) -> impl Drop {
+        struct Release(Arc<(tokio::sync::Notify, std::sync::Barrier)>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.1.wait();
+            }
+        }
+        let gate = Arc::new((tokio::sync::Notify::new(), std::sync::Barrier::new(2)));
+        self.state().block_read = Some(gate.clone());
+        tokio::spawn(async move { reader.current().await });
+        tokio::time::timeout(Duration::from_secs(5), gate.0.notified()).await.unwrap();
+        Release(gate)
+    }
+
     fn before_read(&self) {
         let gate = self.state().block_read.take();
         if let Some(gate) = gate {

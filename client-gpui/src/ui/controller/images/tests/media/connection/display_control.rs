@@ -1,0 +1,243 @@
+//! A desktop and an application share a simulated Host. Keep the desktop
+//! controller in the loop so a notification and a request are counted separately.
+use super::*;
+use deskpane_host::remote_app::MockRemoteAppBackend;
+use deskpane_host::virtual_display::{Manager, MemoryLedger, VirtualDisplays, mock::MockBackend};
+use deskpane_protocol::{DisplayMode, RemoteAppTarget, SessionRequest, VirtualDisplayLayout, VirtualDisplayState};
+
+async fn send(stream: &mut DuplexStream, body: MessageBody) {
+    write_message(stream, &WireMessage::v1(body)).await.unwrap();
+}
+
+async fn receive(stream: &mut DuplexStream) -> MessageBody {
+    read_message(stream).await.unwrap().unwrap().body
+}
+
+async fn connect(rt: &Arc<HostRuntime>, id: &str, app: bool) -> DuplexStream {
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    tokio::spawn(handle_connection(server, rt.clone()));
+    send(&mut client, MessageBody::Hello(Hello {
+        client_id: id.into(), client_name: id.into(), auth_token: "token".into(),
+        capabilities: Capabilities {
+            keyboard: true, mouse_absolute: true, control_state: true, diagnostic_ids: true,
+            virtual_display: !app, remote_apps: app, video_stream: app, ..Default::default()
+        },
+        session: app.then(|| SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+            stream_id: Some(29),
+        }),
+    })).await;
+    let MessageBody::Welcome(w) = receive(&mut client).await else { panic!("missing welcome") };
+    if app {
+        assert_eq!(w.remote_app.unwrap().read_only, id != "client");
+    } else {
+        assert!(w.control_enabled && w.capabilities.virtual_display);
+    }
+    client
+}
+
+async fn display_host() -> (Host, MockBackend, Arc<VirtualDisplays>) {
+    let mut host = Host::new();
+    let mock = MockBackend::default();
+    let mut manager = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
+    manager.settle = Duration::ZERO;
+    let vd = VirtualDisplays::new(manager);
+    let rt = Arc::get_mut(&mut host.runtime).unwrap();
+    rt.remote_app_backend = Arc::new(MockRemoteAppBackend::with_sample_apps());
+    rt.virtual_display = Some(vd.clone());
+    rt.display_poll_interval = Duration::from_millis(50);
+    {
+        let mut state = rt.state.lock().await;
+        let mut other = state.paired_clients[0].clone();
+        other.client_id = "other".into();
+        state.paired_clients.push(other);
+        rt.store.save_state(&state).unwrap();
+    }
+    (host, mock, vd)
+}
+
+async fn take_over(app: &mut DuplexStream) {
+    send(app, MessageBody::RemoteAppTakeover).await;
+    let MessageBody::RemoteAppState(s) = receive(app).await else { panic!("missing grant") };
+    assert!(!s.read_only);
+}
+
+#[derive(Default)]
+struct Traffic {
+    alone: usize,
+    waiting: usize,
+    starts: usize,
+    refusals: usize,
+    requests: Vec<deskpane_protocol::VirtualDisplayRequest>,
+}
+
+impl Traffic {
+    // Bound each read by a Pong. Only the mock display poll and driver
+    // worker run asynchronously with respect to these rounds.
+    async fn exchange(
+        &mut self, desk: &mut DuplexStream, c: &mut AppController, cx: &mut Cx<'_, AppController>,
+        events: &async_channel::Receiver<HostClientEvent>,
+    ) {
+        for seq in 1..=12 {
+            for msg in c.host_client.memory_sent() {
+                if matches!(&msg, MessageBody::ControlState(cs) if !cs.active && cs.reason == "awaiting_picture") {
+                    self.waiting += 1;
+                }
+                if let MessageBody::VirtualDisplay(req) = &msg {
+                    self.requests.push(req.clone());
+                }
+                send(desk, msg).await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            send(desk, MessageBody::Ping(Ping { seq, sent_at_ms: 0 })).await;
+            loop {
+                match receive(desk).await {
+                    MessageBody::Pong(p) if p.seq == seq => break,
+                    MessageBody::VirtualDisplayStatus(s) => {
+                        self.starts += usize::from(s.state == VirtualDisplayState::Starting);
+                        self.refusals += usize::from(s.reason.as_deref() == Some("deskpane:vd_controller_only"));
+                        self.alone += usize::from(s.alone && s.state == VirtualDisplayState::Off);
+                        c.handle_host_event(HostClientEvent::VirtualDisplayStatus(1, s), cx);
+                    }
+                    msg @ MessageBody::ControlState(_) => {
+                        c.host_client.memory_receive(msg);
+                        c.handle_host_event(events.try_recv().unwrap(), cx);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn display_edits_require_the_desktop_grant_during_application_handoff() {
+    for case in ["same", "view", "other", "closed", "dark"] {
+        offline(|c, cx, _| wait(async {
+            let (mut pref, events) = display_client(c);
+            pref.enabled = false;
+            pref.mode = DisplayMode::new(2560, 1440, 120);
+            pref.layout = VirtualDisplayLayout::ReplaceOnly;
+            c.save_virtual_display_pref("host", pref);
+            let (host, mock, vd) = display_host().await;
+            let mut desk = connect(&host.runtime, "client", false).await;
+            c.input_controller.set_host_state(true, true);
+            c.set_control_state(Mode::Controlling);
+            let mut traffic = Traffic::default();
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            let mut app = connect(&host.runtime, if case == "same" { "client" } else { "other" }, true).await;
+            if case == "closed" {
+                c.set_virtual_display_enabled("host", true);
+                traffic.exchange(&mut desk, c, cx, &events).await;
+                c.set_virtual_display_enabled("host", false);
+                traffic.exchange(&mut desk, c, cx, &events).await;
+                assert_eq!(mock.state().toggles, [true, false]);
+                traffic = Traffic::default();
+            }
+            if matches!(case, "other" | "closed" | "dark") {
+                take_over(&mut app).await;
+            } else if case == "view" {
+                c.set_control_state(Mode::ViewOnly);
+            }
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            assert_eq!(c.can_manage_virtual_display(), case == "same");
+            assert_eq!((host.desktop.wakes(), traffic.alone, traffic.requests.len()), (0, 0, 0));
+            if case == "dark" {
+                // Losing the picture is not a request to take control.
+                let lost = c.input_controller.set_video_signal_active(false);
+                c.send_control(lost);
+            }
+            mock.state().physical.clear();
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            let during = (host.desktop.wakes(), traffic.alone, traffic.requests.len());
+            let owner = vd.subscribe().borrow().owner.clone();
+            let enabled = mock.state().enabled;
+            println!("{case} loss: {during:?} owner={owner:?} enabled={enabled}");
+            c.set_control_state(Mode::Controlling);
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            if case == "dark" {
+                // The UI can only ask to wait for a picture here. This is
+                // distinct from an explicit protocol takeover.
+                assert_eq!(traffic.waiting, 1);
+                assert_eq!(host.runtime.remote_apps.controller_client_id().as_deref(), Some("other"));
+                assert_eq!((host.desktop.wakes(), traffic.alone, traffic.requests.len()), (0, 0, 0));
+                send(&mut desk, MessageBody::RemoteAppTakeover).await;
+                traffic.exchange(&mut desk, c, cx, &events).await;
+            }
+            let after = (host.desktop.wakes(), traffic.alone, traffic.requests.len());
+            println!("{case} reclaim: {after:?} owner={:?} enabled={}", vd.subscribe().borrow().owner, mock.state().enabled);
+            assert_eq!(host.runtime.remote_apps.controller_client_id().as_deref(), Some("client"));
+            if case == "closed" {
+                assert_eq!((during, after), ((0, 0, 0), (0, 0, 0)));
+                assert_eq!(mock.state().toggles, [true, false]);
+                assert!(vd.subscribe().borrow().owner.is_none());
+                return;
+            }
+            assert_eq!(after, (1, 1, 1));
+            assert_eq!(vd.subscribe().borrow().owner.as_deref(), Some("client"));
+            assert_eq!(mock.state().toggles, [true]);
+            assert_eq!(traffic.requests[0].mode, Some(pref.mode));
+            assert_eq!(traffic.requests[0].layout, VirtualDisplayLayout::Extend);
+            assert!(!c.virtual_display_pref("host").enabled);
+            let count = usize::from(case == "same");
+            assert_eq!(during, (count, count, count));
+            assert_eq!(owner.is_some(), case == "same");
+            assert_eq!(enabled, case == "same");
+        }));
+    }
+}
+
+#[test]
+fn display_edits_cancel_requests_on_both_sides_of_the_host_queue() {
+    for queued in [false, true] {
+        offline(|c, cx, _| wait(async {
+            let (mut pref, events) = display_client(c);
+            pref.enabled = false;
+            c.save_virtual_display_pref("host", pref);
+            let (host, mock, vd) = display_host().await;
+            let mut desk = connect(&host.runtime, "client", false).await;
+            c.input_controller.set_host_state(true, true);
+            c.set_control_state(Mode::Controlling);
+            let mut traffic = Traffic::default();
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            let mut app = connect(&host.runtime, "other", true).await;
+            c.request_virtual_display_in(Some(pref.mode), pref.layout);
+            let pending = one_display_request(c);
+            // Hold the manager, not the session loop. The application can
+            // finish its takeover while a previously accepted start waits.
+            let gate = if queued {
+                let guard = mock.hold_manager(vd.clone()).await;
+                send(&mut desk, MessageBody::VirtualDisplay(pending.clone())).await;
+                traffic.exchange(&mut desk, c, cx, &events).await;
+                Some(guard)
+            } else {
+                None
+            };
+            take_over(&mut app).await;
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            drop(gate);
+            if !queued {
+                send(&mut desk, MessageBody::VirtualDisplay(pending)).await;
+            }
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            assert!(!c.can_manage_virtual_display());
+            assert_eq!(host.runtime.remote_apps.controller_client_id().as_deref(), Some("other"));
+            println!("queued={queued} starts={} refusals={} owner={:?} enabled={}", traffic.starts, traffic.refusals, vd.subscribe().borrow().owner, mock.state().enabled);
+            assert!(mock.state().toggles.is_empty());
+            assert!(vd.subscribe().borrow().owner.is_none());
+            assert_eq!((traffic.starts, traffic.refusals), (usize::from(queued), 1));
+
+            c.set_control_state(Mode::Controlling);
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            assert!(c.can_manage_virtual_display());
+            c.request_virtual_display_in(Some(pref.mode), pref.layout);
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            assert_eq!(vd.subscribe().borrow().owner.as_deref(), Some("client"));
+            assert_eq!(mock.state().toggles, [true]);
+            c.set_virtual_display_enabled("host", false);
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            assert_eq!(mock.state().toggles, [true, false]);
+            assert!(vd.subscribe().borrow().owner.is_none());
+        }));
+    }
+}
