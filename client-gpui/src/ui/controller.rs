@@ -2220,6 +2220,7 @@ impl AppController {
                     caps.virtual_display = false;
                     caps.host_update = None;
                 }
+                self.preview.connected();
                 self.desktop_access = DesktopAccess::negotiated(&welcome.capabilities, !welcome.displays.is_empty());
                 if !self.desktop_access.input {
                     self.lifecycle.desired_control_state = ControlState::ViewOnly;
@@ -2582,10 +2583,9 @@ impl AppController {
                         self.reset_video(Some(h.epoch), h.input_epoch);
                     }
                     self.stream.update(h, at, input);
-                    if let (Some(field), Some(seq)) = (preview, h.latest)
-                        && self.preview_permitted(session)
-                    {
-                        self.preview.show(field, session, h.epoch, seq);
+                    if let Some(seq) = h.latest {
+                        let eligible = preview.filter(|_| self.preview_permitted(session));
+                        self.preview.report(eligible, session, h.epoch, seq, at);
                     }
                     // The bounded control queue can evict messages. Reconcile the
                     // peer echo on stats windows, including after a reconnect.
@@ -2596,6 +2596,8 @@ impl AppController {
                     if h.repair && self.stream.hevc_recovery {
                         self.recover_video(Request::Gap(h.epoch));
                     }
+                } else if let Some(seq) = h.latest {
+                    self.preview.report(None, session, h.epoch, seq, at);
                 }
             }
             HostClientEvent::VideoStreamStatus(status) => {

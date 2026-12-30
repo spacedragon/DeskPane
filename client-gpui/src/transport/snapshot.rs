@@ -162,6 +162,11 @@ fn every_answer_has_one_meaning() {
 pub(crate) enum Decision {
     Revoked,
     Denied,
+    VerificationPending(std::time::Instant),
+    Verified {
+        started: std::time::Instant,
+        confirmed: std::time::Instant,
+    },
     /// A transport failure can obscure the final message.
     Recheck,
 }
@@ -185,6 +190,11 @@ impl HostTransport for Observed {
         self.transport.connect(target)
     }
 
+    fn pairing_verified(&self, host: &PairedHostRecord, started: std::time::Instant) {
+        let decision = Decision::Verified { started, confirmed: std::time::Instant::now() };
+        let _ = self.decisions.try_send((host.clone(), decision));
+    }
+
     fn recheck_pairing(&self, host: &PairedHostRecord) {
         let _ = self.decisions.try_send((host.clone(), Decision::Recheck));
     }
@@ -202,10 +212,19 @@ impl HostTransport for Observed {
     fn refusal(&self, host: &PairedHostRecord, error: &ErrorMessage) {
         if unpaired(error) {
             let _ = self.decisions.try_send((host.clone(), Decision::Revoked));
-        } else if error.code == ErrorCode::ControlDisabled
-            || error.message == "deskpane:pairing_verification_failed"
-        {
+        } else if error.code == ErrorCode::ControlDisabled {
             self.identity_changed(host);
+        } else if error.code == ErrorCode::Unauthorized
+            && (error.message == "deskpane:pairing_verification_failed"
+                || error.message
+                    == deskpane_i18n::session_diagnostic(
+                        "deskpane:pairing_verification_failed",
+                        false,
+                    ))
+        {
+            let _ = self
+                .decisions
+                .try_send((host.clone(), Decision::VerificationPending(std::time::Instant::now())));
         }
     }
 

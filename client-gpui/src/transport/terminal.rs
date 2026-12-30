@@ -339,6 +339,7 @@ impl Attempt {
         } = connected;
         let (mut reader, mut writer) = tokio::io::split(stream);
 
+        let started = Instant::now();
         let welcome = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             self.handshake(client_id, &mut reader, &mut writer),
@@ -352,6 +353,7 @@ impl Attempt {
         if close_rx.try_recv().is_ok() {
             return self.end_shell(reader, writer).await;
         }
+        self.transport.pairing_verified(&self.record, started);
         self.ready.store(true, Ordering::SeqCst);
         self.emit(TerminalClientEvent::Ready(welcome)).await;
 

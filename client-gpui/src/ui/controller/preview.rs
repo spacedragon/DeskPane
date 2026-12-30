@@ -5,7 +5,7 @@ use super::{AppController, NETWORK_VIDEO_DEVICE_ID, PixelBuffer, VideoSourceRout
 
 use deskpane_protocol::FrostedPreview;
 use gpui_kit::{App, RenderImage};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 #[derive(Default)]
 pub(super) struct Preview {
@@ -15,6 +15,8 @@ pub(super) struct Preview {
     // the producer resumes with the same epoch.
     last_frame: Option<(u64, u32, u16)>,
     needs_fresh_frame: bool,
+    unverified_since: Option<Instant>,
+    accept_after: Option<Instant>,
 }
 
 impl Preview {
@@ -26,22 +28,63 @@ impl Preview {
 
     pub(super) fn protect(&mut self) {
         self.needs_fresh_frame = true;
+        self.accept_after = Some(Instant::now());
         self.clear();
     }
 
-    pub(super) fn show(&mut self, field: FrostedPreview, session: u64, epoch: u32, seq: u16) {
+    pub(super) fn connected(&mut self) {
+        self.clear();
+        self.last_frame = None;
+        self.needs_fresh_frame = false;
+        self.unverified_since = None;
+        self.accept_after = None;
+    }
+
+    pub(super) fn verification_pending(&mut self, now: Instant) {
+        self.protect();
+        self.unverified_since = Some(now);
+    }
+
+    pub(super) fn verified(&mut self, started: Instant, confirmed: Instant) {
+        // A successful handshake that was already in flight at the time
+        // of the failure cannot restore access.
+        if self.unverified_since.is_some_and(|since| started > since) {
+            self.unverified_since = None;
+            self.accept_after = Some(confirmed);
+        }
+    }
+
+    pub(super) fn report(
+        &mut self,
+        field: Option<FrostedPreview>,
+        session: u64,
+        epoch: u32,
+        seq: u16,
+        at: Instant,
+    ) {
+        // Track ordered health even while no preview is attached. A long
+        // gap between fields can span multiple sequence wraps.
         if let Some((old_session, old_epoch, old_seq)) = self.last_frame
-            && session == old_session && epoch == old_epoch
+            && session == old_session
         {
-            // A static desktop can repeat a report. After protection it
-            // must advance at least once, including across sequence wrap.
-            let advance = seq.wrapping_sub(old_seq);
-            if advance >= 0x8000 || (advance == 0 && self.needs_fresh_frame) {
-                return;
+            // Host video epochs are a wrapping 24-bit counter.
+            if epoch != old_epoch {
+                if epoch.wrapping_sub(old_epoch) & 0xff_ffff >= 0x80_0000 {
+                    return;
+                }
+            } else {
+                let advance = seq.wrapping_sub(old_seq);
+                if advance >= 0x8000 || (advance == 0 && self.needs_fresh_frame) {
+                    return;
+                }
             }
         }
-        self.needs_fresh_frame = false;
         self.last_frame = Some((session, epoch, seq));
+        let Some(field) = field else { return };
+        if self.unverified_since.is_some() || self.accept_after.is_some_and(|cutoff| at <= cutoff) {
+            return;
+        }
+        self.needs_fresh_frame = false;
         self.shown = Some((session, crate::model::last_picture::render(&field)));
     }
 
@@ -57,6 +100,11 @@ impl Preview {
 }
 
 impl AppController {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(in crate::ui) fn preview_unverified(&self) -> bool {
+        self.preview.unverified_since.is_some()
+    }
+
     pub(in crate::ui) fn keeps_last_picture(&self) -> bool {
         !self.prefs.skip_last_picture && !self.prefs_store.previews_blocked()
     }
@@ -153,6 +201,29 @@ fn local_source(router: &VideoSourceRouter, sequence: u64) -> bool {
 mod tests {
     use super::*;
     use crate::model::state::VideoSourcePreference;
+
+    #[test]
+    fn an_old_epoch_or_late_report_cannot_restore_a_picture() {
+        use std::time::Duration;
+        let mut p = Preview::default();
+        let field = deskpane_host::preview::frost_bgra(128, 80, 512, &[30; 128 * 80 * 4]).unwrap();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let fresh = later + Duration::from_secs(1);
+        p.report(Some(field), 1, 7, 8, now);
+        assert!(p.shown.is_some());
+        p.verification_pending(now);
+        p.verified(now, later);
+        p.report(Some(field), 1, 7, 9, later);
+        assert!(p.shown.is_none());
+        p.verified(later, fresh);
+        p.report(Some(field), 1, 7, 10, later);
+        assert!(p.shown.is_none());
+        p.report(Some(field), 1, 6, 11, fresh + Duration::from_secs(1));
+        assert!(p.shown.is_none());
+        p.report(Some(field), 1, 8, 1, fresh + Duration::from_secs(1));
+        assert!(p.shown.is_some());
+    }
 
     #[test]
     fn a_withdrawn_preview_asks_for_one_immediate_draw() {

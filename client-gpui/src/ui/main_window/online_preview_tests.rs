@@ -493,29 +493,29 @@ fn legacy(page: &mut Page, host: &mut Host) {
     });
     page.ctrl.update(page.cx, |c, cx| c.open_or_focus_session_window(ControlState::ViewOnly, cx));
     page.until("legacy desktop", |p| p.ctrl.read_with(p.cx, |c, _| c.host_link().is_connected()));
+    let report = |c: &mut AppController,
+                  cx: &mut gpui_kit::Context<AppController>,
+                  seq,
+                  ordinary,
+                  shade: Option<u8>| {
+        c.input_controller.set_video_signal_active(true);
+        let health = VideoHealth {
+            epoch: 7,
+            latest: Some(seq),
+            input_epoch: Some(3),
+            window: None,
+            repair: false,
+            ordinary,
+            preview: shade.and_then(|s| frost_bgra(128, 80, 512, &[s; 128 * 80 * 4])),
+        };
+        c.handle_host_event(
+            HostClientEvent::VideoHealth(Box::new(health), Instant::now(), 0, 1),
+            cx,
+        );
+    };
     page.ctrl.update(page.cx, |c, cx| {
         assert!(c.desktop_access.frosted_preview && c.host_client.is_current_session(1));
         c.set_display_hz(60);
-        let report = |c: &mut AppController,
-                      cx: &mut gpui_kit::Context<AppController>,
-                      seq,
-                      ordinary,
-                      shade: Option<u8>| {
-            c.input_controller.set_video_signal_active(true);
-            let health = VideoHealth {
-                epoch: 7,
-                latest: Some(seq),
-                input_epoch: Some(3),
-                window: None,
-                repair: false,
-                ordinary,
-                preview: shade.and_then(|s| frost_bgra(128, 80, 512, &[s; 128 * 80 * 4])),
-            };
-            c.handle_host_event(
-                HostClientEvent::VideoHealth(Box::new(health), Instant::now(), 0, 1),
-                cx,
-            );
-        };
         // The first health report resets video for the new epoch. Model
         // decoder readiness before the eligible report that follows it.
         report(c, cx, 7, None, None);
@@ -552,8 +552,113 @@ fn legacy(page: &mut Page, host: &mut Host) {
         assert!(c.home_preview().is_some());
         report(c, cx, 11, None, Some(180));
         assert!(c.home_preview().is_some(), "a fresh static frame may be renewed");
+        report(c, cx, 12, None, None);
+        report(c, cx, 12, Some(false), None);
+        report(c, cx, 12, None, Some(180));
+        assert!(c.home_preview().is_none(), "a protected sequence cannot be replayed");
+        for seq in (12..=39992).step_by(10) {
+            report(c, cx, seq, Some(false), None);
+        }
+        report(c, cx, 40002, None, Some(90));
+        assert!(c.home_preview().is_some());
+        report(c, cx, 65535, Some(false), None);
+        report(c, cx, 0, None, Some(120));
+        assert!(c.home_preview().is_some());
+        // Keep video moving for more than one complete 16-bit wrap while
+        // the Host sends no fields. The next eligible one must still work.
+        for seq in (1000..110_000).step_by(1000) {
+            report(c, cx, seq as u16, None, None);
+        }
+        report(c, cx, 110_000u32 as u16, None, Some(60));
+        assert!(c.home_preview().is_some());
+    });
+    let old = page.preview().unwrap();
+    let (record, client, name, transport) = page.ctrl.read_with(page.cx, |c, _| {
+        (
+            c.store_data.hosts[0].clone(),
+            c.store_data.client_id.clone(),
+            c.store_data.client_name.clone(),
+            c.host_client.transport(),
+        )
+    });
+    // A second QUIC connection fails the Host's disk check. The original
+    // desktop stays open throughout. No new desktop or snapshot is requested.
+    let id = host.store.load_state().unwrap().paired_clients[0].client_id.clone();
+    shared_runtime().block_on(host.runtime().set_file_transfer_enabled(&id, true)).unwrap();
+    let stale = Instant::now();
+    let state = host.store.dir().join("host_state.json");
+    let saved = state.with_extension("saved");
+    std::fs::rename(&state, &saved).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    let (files, events) = crate::transport::FileTransferConnection::new(
+        record.clone(),
+        client,
+        name,
+        transport.clone(),
+        Default::default(),
+    );
+    files.connect(None);
+    page.until("temporary verification refusal", |_| {
+        events.try_recv().is_ok_and(|e| {
+            matches!(
+                e.event,
+                crate::transport::FileTransferClientEvent::Disconnected {
+                    code: Some(deskpane_protocol::ErrorCode::Unauthorized),
+                    ..
+                }
+            )
+        })
+    });
+    page.until("discard after failed verification", |p| {
+        p.ctrl.read_with(p.cx, |c, _| c.preview_unverified())
+    });
+    assert!(page.preview().is_none());
+    page.ctrl.update(page.cx, |c, cx| {
+        assert!(c.desktop_access.frosted_preview && c.host_client.is_current_session(1));
+        report(c, cx, 110_001u32 as u16, None, Some(60));
+        assert!(c.home_preview().is_none(), "a queued report must not restore the image");
+    });
+    std::fs::remove_dir(&state).unwrap();
+    std::fs::rename(&saved, &state).unwrap();
+    transport.pairing_verified(&record, stale);
+    page.tick();
+    assert!(page.ctrl.read_with(page.cx, |c, _| c.preview_unverified()));
+    files.connect(None);
+    page.until("same pairing accepted on the file connection", |_| {
+        events
+            .try_recv()
+            .is_ok_and(|e| matches!(e.event, crate::transport::FileTransferClientEvent::Ready(_)))
+    });
+    page.until("verified without reconnecting the desktop", |p| {
+        p.ctrl.read_with(p.cx, |c, _| !c.preview_unverified())
+    });
+    assert!(page.preview().is_none(), "no preview until a fresh field arrives");
+    page.ctrl.update(page.cx, |c, cx| {
+        assert!(c.host_link().is_connected() && c.host_client.is_current_session(1));
+        report(c, cx, 110_001u32 as u16, None, Some(60));
+        assert!(c.home_preview().is_none());
+        report(c, cx, 110_002u32 as u16, None, Some(120));
+        assert!(!Arc::ptr_eq(&old, &c.home_preview().unwrap().0));
+    });
+    transport.refusal(
+        &record,
+        &deskpane_protocol::ErrorMessage {
+            code: deskpane_protocol::ErrorCode::Unauthorized,
+            message: "deskpane:revoked".into(),
+            fatal: true,
+        },
+    );
+    page.until("confirmed revocation", |p| {
+        p.ctrl.read_with(p.cx, |c, _| !c.desktop_access.frosted_preview)
+    });
+    transport.pairing_verified(&record, Instant::now());
+    page.tick();
+    page.ctrl.update(page.cx, |c, cx| {
+        report(c, cx, 110_003u32 as u16, None, Some(190));
+        assert!(c.home_preview().is_none());
         c.exit_desktop_session("return", cx);
     });
+    assert_eq!(host.taken.load(SeqCst), 0);
 }
 
 /// Revoking just one feature leaves the still; removing the pairing while

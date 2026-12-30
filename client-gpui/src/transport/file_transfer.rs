@@ -535,6 +535,7 @@ impl Attempt {
             }),
         }));
 
+        let started = Instant::now();
         let hello = send_frame(&mut writer, &hello, self.basis.as_ref());
         if let Err(e) = tokio::time::timeout(HANDSHAKE_TIMEOUT, hello)
             .await
@@ -639,6 +640,7 @@ impl Attempt {
         if let Some(guard) = &mut connected.endpoint {
             guard.accepted();
         }
+        self.transport.pairing_verified(&self.record, started);
         self.ready.store(true, Ordering::SeqCst);
         self.emit(FileTransferClientEvent::Ready(ft_welcome)).await;
 

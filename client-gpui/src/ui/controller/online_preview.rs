@@ -265,7 +265,19 @@ impl AppController {
                             }
                             return;
                         }
-                        ctrl.withdraw_preview(&record, reason == snapshot::Decision::Revoked);
+                        if let snapshot::Decision::Verified { started, confirmed } = reason {
+                            if ctrl
+                                .previews
+                                .session
+                                .as_ref()
+                                .is_some_and(|s| s.same_pairing(&record))
+                                && ctrl.legacy_preview(&record)
+                            {
+                                ctrl.preview.verified(started, confirmed);
+                            }
+                            return;
+                        }
+                        ctrl.withdraw_preview(&record, reason);
                         let _ = ctrl.prune_preview(cx);
                         cx.notify();
                     })
@@ -279,17 +291,23 @@ impl AppController {
         Arc::new(observed)
     }
 
-    fn withdraw_preview(&mut self, host: &PairedHostRecord, revoked: bool) {
+    fn withdraw_preview(&mut self, host: &PairedHostRecord, reason: snapshot::Decision) {
         if self
             .store_data
             .hosts
             .iter()
             .any(|saved| saved.effective_pairing(&self.store_data.client_id).same_pairing(host))
         {
-            self.previews.invalidate(host, revoked, Instant::now());
+            self.previews.invalidate(host, reason == snapshot::Decision::Revoked, Instant::now());
             if self.previews.session.as_ref().is_some_and(|s| s.same_pairing(host)) {
-                self.preview.clear();
-                self.desktop_access.frosted_preview = false;
+                if let snapshot::Decision::VerificationPending(at) = reason
+                    && self.legacy_preview(host)
+                {
+                    self.preview.verification_pending(at);
+                } else {
+                    self.preview.clear();
+                    self.desktop_access.frosted_preview = false;
+                }
             }
         }
     }
@@ -367,7 +385,7 @@ impl AppController {
                     // Revocation belongs to the credentials, even if this
                     // request expired, previews were turned off or we reconnected.
                     if matches!(answer, Err(SnapshotError::Revoked)) {
-                        ctrl.withdraw_preview(&pairing, true);
+                        ctrl.withdraw_preview(&pairing, snapshot::Decision::Revoked);
                         let _ = ctrl.prune_preview(cx);
                         cx.notify();
                         return;
