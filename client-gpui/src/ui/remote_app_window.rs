@@ -7,7 +7,7 @@
 //! quitting the remote application requires explicit confirmation.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use deskpane_i18n as tr;
 use deskpane_protocol::{
@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
-    Icon, Sizable as _,
+    Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 
@@ -137,6 +137,33 @@ struct RenderedFrame {
     height: u32,
 }
 
+const RESIZE_INTERVAL: Duration = Duration::from_millis(180);
+
+#[derive(Default)]
+struct ResizeThrottle {
+    last: Option<(u32, u32)>,
+    pending: Option<(u32, u32)>,
+    timer_running: bool,
+}
+
+impl ResizeThrottle {
+    // The first change starts one timer. All further changes replace its
+    // trailing size, including a drag back to the size already sent.
+    fn request(&mut self, size: (u32, u32)) -> Option<(u32, u32)> {
+        self.pending = (self.last != Some(size)).then_some(size);
+        if self.timer_running { None } else { self.tick() }
+    }
+
+    fn tick(&mut self) -> Option<(u32, u32)> {
+        let next = self.pending.take();
+        self.timer_running = next.is_some();
+        if next.is_some() {
+            self.last = next;
+        }
+        next
+    }
+}
+
 pub struct RemoteAppWindowView {
     controller: Entity<AppController>,
     session: Arc<RemoteAppSessionHandle>,
@@ -146,8 +173,7 @@ pub struct RemoteAppWindowView {
     current_frame: Option<RenderedFrame>,
     displayed: Option<(u32, u32, u32)>,
     canvas_size: SizeF,
-    last_sent_resize: Option<(u32, u32)>,
-    last_resize_at: Instant,
+    resize: ResizeThrottle,
     disconnected_reason: Option<String>,
     quit_confirm_open: bool,
     info_open: bool,
@@ -180,7 +206,7 @@ impl RemoteAppWindowView {
         });
 
         let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
-            this.maybe_send_resize(window);
+            this.maybe_send_resize(window, cx);
             cx.notify();
         });
 
@@ -265,8 +291,7 @@ impl RemoteAppWindowView {
                 width: 960.0,
                 height: 640.0,
             },
-            last_sent_resize: None,
-            last_resize_at: Instant::now() - Duration::from_secs(1),
+            resize: ResizeThrottle::default(),
             disconnected_reason: None,
             quit_confirm_open: false,
             info_open: false,
@@ -288,6 +313,9 @@ impl RemoteAppWindowView {
             RemoteAppSessionEvent::Ready(summary)
             | RemoteAppSessionEvent::StateUpdated(summary) => {
                 self.summary = summary;
+                if !self.can_resize() {
+                    self.resize.pending = None;
+                }
                 if self.summary.lifecycle != RemoteAppLifecycleState::Active {
                     self.current_frame = None;
                 }
@@ -337,25 +365,36 @@ impl RemoteAppWindowView {
         cx.notify();
     }
 
-    fn maybe_send_resize(&mut self, window: &Window) {
-        if self.summary.read_only
-            || self.disconnected_reason.is_some()
-            || self.summary.lifecycle != RemoteAppLifecycleState::Active
-        {
-            return;
-        }
-        if self.last_resize_at.elapsed() < Duration::from_millis(180) {
+    fn can_resize(&self) -> bool {
+        self.disconnected_reason.is_none()
+            && !self.summary.read_only
+            && self.summary.lifecycle == RemoteAppLifecycleState::Active
+    }
+
+    fn maybe_send_resize(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.can_resize() {
             return;
         }
         let vp = window.viewport_size();
-        let w = (f64::from(vp.width).round().max(160.0)) as u32;
-        let h = ((f64::from(vp.height) - BAR_HEIGHT).round().max(120.0)) as u32;
-        if self.last_sent_resize == Some((w, h)) {
-            return;
-        }
-        self.last_sent_resize = Some((w, h));
-        self.last_resize_at = Instant::now();
+        let w = f64::from(vp.width).round().max(160.0) as u32;
+        let h = (f64::from(vp.height) - BAR_HEIGHT).round().max(120.0) as u32;
+        let Some((w, h)) = self.resize.request((w, h)) else { return };
         let _ = self.session.resize(w, h);
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(RESIZE_INTERVAL).await;
+                let again = weak.update(cx, |this, _| {
+                    if !this.can_resize() {
+                        this.resize = ResizeThrottle::default();
+                        return false;
+                    }
+                    let Some((w, h)) = this.resize.tick() else { return false };
+                    let _ = this.session.resize(w, h);
+                    true
+                });
+                if !matches!(again, Ok(true)) { break; }
+            }
+        }).detach();
     }
 
     fn point_to_canvas(&self, pos: Point<Pixels>) -> PointF {
@@ -602,7 +641,9 @@ impl RemoteAppWindowView {
             )
             .child(
                 Button::new("btn-rapp-quit")
+                    .debug_selector(|| "rapp-quit".into())
                     .label(tr::remote_app_quit())
+                    .disabled(self.session.quit_pending())
                     .danger()
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -811,6 +852,7 @@ impl Render for RemoteAppWindowView {
                                                 )
                                                 .child(
                                                     Button::new("btn-rapp-quit-confirm")
+                                                        .debug_selector(|| "rapp-quit-confirm".into())
                                                         .label(tr::remote_app_quit_confirm_action())
                                                         .danger()
                                                         .small()

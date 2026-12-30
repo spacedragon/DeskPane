@@ -45,6 +45,8 @@ pub enum RemoteAppError {
     Unavailable(String),
     #[error("quitting a remote application requires explicit confirmation")]
     QuitUnconfirmed,
+    #[error("a quit request is still pending for this remote application")]
+    QuitPending,
     #[error("transport error: {0}")]
     Transport(String),
 }
@@ -65,7 +67,7 @@ async fn connect_paired(
     target.wanted = true;
     let changed = || {
         transport.identity_changed(record);
-        RemoteAppError::Restricted(deskpane_i18n::terminal_identity_changed().into())
+        RemoteAppError::Restricted(deskpane_i18n::host_identity_changed().into())
     };
     let mut connected = match tokio::time::timeout(timeout, transport.connect(&target)).await {
         Ok(Ok(c)) => c,

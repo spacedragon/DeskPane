@@ -142,7 +142,10 @@ struct SessionRuntimeState {
     summary: RemoteAppSessionSummary,
     connected: bool,
     input_negotiated: bool,
+    // Snapshots invalidate our estimate of what the Host holds. They do
+    // not acknowledge more recent key-downs still in flight.
     modifiers: AppModifiers,
+    owed_key_ups: AppModifiers,
     audio_requested: bool,
     audio_codec: Option<deskpane_protocol::AudioCodec>,
     terminal: Option<RemoteAppSessionEvent>,
@@ -248,6 +251,7 @@ impl RemoteAppSessionHandle {
                 connected: false,
                 input_negotiated: false,
                 modifiers: AppModifiers::default(),
+                owed_key_ups: AppModifiers::default(),
                 audio_requested: false,
                 audio_codec: None,
                 terminal: None,
@@ -370,6 +374,7 @@ impl RemoteAppSessionHandle {
             | MessageBody::ControlState(ControlState { active: false, .. }))
         {
             st.modifiers = AppModifiers::default();
+            st.owed_key_ups = AppModifiers::default();
         }
         self.enqueue(st, std::iter::once(body))
     }
@@ -427,15 +432,19 @@ impl RemoteAppSessionHandle {
         let mut batch = Vec::with_capacity(N + 3);
         if let Some(next) = modifiers {
             let held = guard.modifiers;
-            for (key, was, pressed) in [
-                (KeyCode::ShiftLeft, held.shift, next.shift),
-                (KeyCode::ControlLeft, held.control, next.control),
-                (KeyCode::AltLeft, held.alt, next.alt),
+            let owed = guard.owed_key_ups;
+            for (key, assumed, pending, pressed) in [
+                (KeyCode::ShiftLeft, held.shift, owed.shift, next.shift),
+                (KeyCode::ControlLeft, held.control, owed.control, next.control),
+                (KeyCode::AltLeft, held.alt, owed.alt, next.alt),
             ] {
-                if was != pressed {
+                // An old loss of focus may arrive after a newer press.
+                // Redundant releases are ignored by the Host.
+                if (pressed && !assumed) || (!pressed && pending) {
                     batch.push(InputEvent::Key { key, pressed, repeat: false });
                 }
             }
+            guard.owed_key_ups = next;
             guard.modifiers = next;
         }
         batch.extend(events);
@@ -567,40 +576,46 @@ impl RemoteAppSessionHandle {
         self.bridge.set_stream_audio_muted(self.stream_id, muted);
     }
 
-    /// Requests the remote application to quit gracefully (`WM_CLOSE`).
-    /// `confirm` MUST be `true` or this call fails closed with `QuitUnconfirmed`.
-    pub fn request_quit(&self, confirm: bool) -> Result<(), RemoteAppError> {
+    pub(crate) fn quit_pending(&self) -> bool {
+        self.state.lock().pending_quit.is_some()
+    }
+
+    fn begin_quit(
+        &self,
+        confirm: bool,
+    ) -> Result<oneshot::Receiver<Result<RemoteAppQuitResult, RemoteAppError>>, RemoteAppError> {
         if !confirm {
             return Err(RemoteAppError::QuitUnconfirmed);
         }
-        let stream_id = self.state.lock().summary.stream_id;
-        self.send_wire(MessageBody::RemoteAppQuit(RemoteAppQuit {
+        let mut st = self.state.lock();
+        if !st.connected {
+            return Err(RemoteAppError::NotConnected);
+        }
+        if st.pending_quit.is_some() {
+            return Err(RemoteAppError::QuitPending);
+        }
+        let (tx, rx) = oneshot::channel();
+        let stream_id = st.summary.stream_id;
+        st.pending_quit = Some(tx);
+        self.enqueue(st, std::iter::once(MessageBody::RemoteAppQuit(RemoteAppQuit {
             stream_id,
             confirm: true,
-        }))
+        })))?;
+        Ok(rx)
     }
 
-    /// Async confirmed quit awaiting the Host's `RemoteAppQuitResult`.
+    /// Ask the Host to close this window. The UI receives the reply as an event.
+    pub fn request_quit(&self, confirm: bool) -> Result<(), RemoteAppError> {
+        self.begin_quit(confirm).map(drop)
+    }
+
+    /// Quit results have no request ID. A timeout or cancelled waiter leaves
+    /// the slot occupied until its reply arrives or the connection ends.
     pub async fn request_quit_wait(
         &self,
         confirm: bool,
     ) -> Result<RemoteAppQuitResult, RemoteAppError> {
-        if !confirm {
-            return Err(RemoteAppError::QuitUnconfirmed);
-        }
-        let (tx, rx) = oneshot::channel();
-        let stream_id = {
-            let mut st = self.state.lock();
-            if !st.connected {
-                return Err(RemoteAppError::NotConnected);
-            }
-            st.pending_quit = Some(tx);
-            st.summary.stream_id
-        };
-        self.send_wire(MessageBody::RemoteAppQuit(RemoteAppQuit {
-            stream_id,
-            confirm: true,
-        }))?;
+        let rx = self.begin_quit(confirm)?;
         tokio::time::timeout(Duration::from_secs(5), rx)
             .await
             .map_err(|_| RemoteAppError::Transport("quit request timed out".into()))?
@@ -1113,9 +1128,8 @@ impl RemoteAppSessionHandle {
                 self.emit(RemoteAppSessionEvent::AudioStatus(status));
             }
             MessageBody::RemoteAppQuitResult(res) if res.stream_id == self.summary().stream_id => {
-                if let Some(tx) = self.state.lock().pending_quit.take() {
-                    let _ = tx.send(Ok(res.clone()));
-                }
+                let Some(tx) = self.state.lock().pending_quit.take() else { return };
+                let _ = tx.send(Ok(res.clone()));
                 self.emit(RemoteAppSessionEvent::QuitResult(res));
             }
             MessageBody::Error(err) => {
@@ -1162,7 +1176,8 @@ impl RemoteAppSessionHandle {
         let mut st = self.state.lock();
         let read_only = update.read_only || !st.input_negotiated;
         // Welcome omits focus. The first positive confirmation can follow
-        // accepted key-downs, so only forget them on a Host release.
+        // accepted key-downs. A loss invalidates assumed holds but never
+        // cancels the matching releases.
         if read_only || !update.focused || update.state != RemoteAppLifecycleState::Active {
             st.modifiers = AppModifiers::default();
         }

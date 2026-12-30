@@ -220,6 +220,21 @@ async fn expect_one_disconnect(rx: &deskpane_gpui::remote_app::RemoteAppEvents) 
     .unwrap()
 }
 
+async fn expect_quit(reader: &mut tokio::io::DuplexStream) {
+    use deskpane_protocol::{MessageBody, read_message};
+    timeout(Duration::from_secs(3), async {
+        loop {
+            match read_message(reader).await.unwrap().unwrap().body {
+                MessageBody::Ping(_) => continue,
+                MessageBody::RemoteAppQuit(q) if q.confirm && q.stream_id == 77 => break,
+                other => panic!("unexpected message {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once() {
     use deskpane_gpui::model::state::TransportKind;
@@ -285,6 +300,7 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
         "missing_flags",
         "initial",
         "malformed",
+        "quit",
         "stalled_ui",
         "supported",
     ] {
@@ -492,6 +508,83 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
                     other => panic!("unexpected command {other:?}"),
                 }
             }
+            if mode == "quit" {
+                use deskpane_protocol::RemoteAppQuitResult;
+                let reply = |closed| {
+                    WireMessage::v1(MessageBody::RemoteAppQuitResult(RemoteAppQuitResult {
+                        stream_id: 77,
+                        accepted: true,
+                        closed,
+                        reason: None,
+                    }))
+                };
+                // Only the requesting task uses the paused clock. The session
+                // reader and writer run on the shared transport runtime.
+                tokio::time::pause();
+                let first = app.request_quit_wait(true);
+                tokio::pin!(first);
+                tokio::select! {
+                    biased;
+                    result = &mut first => panic!("early quit result: {result:?}"),
+                    _ = std::future::ready(()) => {}
+                }
+                assert!(matches!(
+                    app.request_quit(true),
+                    Err(RemoteAppError::QuitPending)
+                ));
+                assert!(matches!(
+                    app.request_quit_wait(true).await,
+                    Err(RemoteAppError::QuitPending)
+                ));
+                tokio::time::advance(Duration::from_secs(6)).await;
+                assert!(matches!(first.await, Err(RemoteAppError::Transport(_))));
+                tokio::time::resume();
+                // There is no request ID. Until the delayed reply is drained,
+                // neither the UI nor the API may issue another Quit.
+                assert!(matches!(
+                    app.request_quit(true),
+                    Err(RemoteAppError::QuitPending)
+                ));
+                assert!(matches!(
+                    app.request_quit_wait(true).await,
+                    Err(RemoteAppError::QuitPending)
+                ));
+                expect_quit(&mut from_client).await;
+                write_message(&mut to_client, &reply(false)).await.unwrap();
+                assert!(
+                    matches!(events.recv().await.unwrap(), RemoteAppSessionEvent::QuitResult(result) if !result.closed)
+                );
+
+                // Two confirmed UI calls still issue just one command.
+                app.request_quit(true).unwrap();
+                assert!(matches!(
+                    app.request_quit(true),
+                    Err(RemoteAppError::QuitPending)
+                ));
+                assert!(matches!(
+                    app.request_quit_wait(true).await,
+                    Err(RemoteAppError::QuitPending)
+                ));
+                expect_quit(&mut from_client).await;
+                write_message(&mut to_client, &reply(false)).await.unwrap();
+                assert!(
+                    matches!(events.recv().await.unwrap(), RemoteAppSessionEvent::QuitResult(result) if !result.closed)
+                );
+
+                let retry = app.clone();
+                let pending = tokio::spawn(async move { retry.request_quit_wait(true).await });
+                expect_quit(&mut from_client).await;
+                assert!(matches!(
+                    app.request_quit_wait(true).await,
+                    Err(RemoteAppError::QuitPending)
+                ));
+                assert!(!pending.is_finished());
+                write_message(&mut to_client, &reply(true)).await.unwrap();
+                assert!(pending.await.unwrap().unwrap().closed);
+                assert!(
+                    matches!(events.recv().await.unwrap(), RemoteAppSessionEvent::QuitResult(result) if result.closed)
+                );
+            }
             if mode == "stalled_ui" {
                 // Leave the event receiver entirely idle, including through
                 // fatal shutdown. An older Host may report Running without
@@ -668,7 +761,61 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             Pin::new(&mut self.stream).poll_shutdown(cx)
         }
     }
-    struct Link(Arc<DeskPaneTransport>, Arc<AtomicBool>);
+    // Forward control frames in order. Pause only the Host-to-client half
+    // of B at a real loss of focus, while B can still send input.
+    #[derive(Default)]
+    struct Lag {
+        armed: AtomicBool,
+        held: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+        keys: std::sync::Mutex<Vec<(KeyCode, bool)>>,
+    }
+
+    impl Lag {
+        fn relay(self: Arc<Self>, stream: BoxedHostStream) -> BoxedHostStream {
+            use deskpane_protocol::{MessageBody, read_message, write_message};
+            let (client, proxy) = tokio::io::duplex(65536);
+            let (mut from_host, mut to_host) = tokio::io::split(stream);
+            let (mut from_client, mut to_client) = tokio::io::split(proxy);
+            let replies = self.clone();
+            tokio::spawn(async move {
+                let mut wait_for_return = false;
+                while let Ok(Some(msg)) = read_message(&mut from_host).await {
+                    if matches!(&msg.body, MessageBody::RemoteAppState(state) if !state.focused)
+                        && replies.armed.swap(false, Ordering::AcqRel)
+                    {
+                        replies.held.notify_one();
+                        replies.release.notified().await;
+                        wait_for_return = true;
+                    } else if wait_for_return
+                        && matches!(&msg.body,
+                        MessageBody::RemoteAppState(state) if state.focused)
+                    {
+                        replies.resume.notified().await;
+                        wait_for_return = false;
+                    }
+                    if write_message(&mut to_client, &msg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Ok(Some(msg)) = read_message(&mut from_client).await {
+                    if let MessageBody::InputEvent(input) = &msg.body
+                        && let InputEvent::Key { key, pressed, .. } = &input.event
+                    {
+                        self.keys.lock().unwrap().push((*key, *pressed));
+                    }
+                    if write_message(&mut to_host, &msg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Box::new(client)
+        }
+    }
+    struct Link(Arc<DeskPaneTransport>, Arc<AtomicBool>, Option<Arc<Lag>>);
     impl HostTransport for Link {
         fn name(&self) -> &'static str {
             "test-link"
@@ -679,6 +826,9 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
             Box::pin(async move {
                 let mut connection = self.0.connect(target).await?;
+                if let Some(lag) = &self.2 {
+                    connection.stream = lag.clone().relay(connection.stream);
+                }
                 connection.stream = Box::new(StalledWrites {
                     stream: connection.stream,
                     stall: self.1.clone(),
@@ -887,13 +1037,14 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         .unwrap();
     let stall_a = Arc::new(AtomicBool::new(false));
     let stall_b = Arc::new(AtomicBool::new(false));
+    let lag = Arc::new(Lag::default());
     let (a, rx_a) = manager
         .attach_remote_window(
             record.clone(),
             "mac".into(),
             "Mac".into(),
             "win:00001000:4100:1".into(),
-            Arc::new(Link(transport.clone(), stall_a.clone())),
+            Arc::new(Link(transport.clone(), stall_a.clone(), None)),
         )
         .unwrap();
     let sa = wait_ready(&rx_a).await;
@@ -929,7 +1080,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             "mac".into(),
             "Mac".into(),
             "app:calculator".into(),
-            Arc::new(Link(transport.clone(), stall_b.clone())),
+            Arc::new(Link(transport.clone(), stall_b.clone(), Some(lag.clone()))),
         )
         .unwrap();
     let sb = wait_ready(&rx_b).await;
@@ -1067,35 +1218,93 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     })
     .await
     .unwrap();
-    b.send_modified_input(initial, Some(Default::default()), [])
+    let release_then_a = || async {
+        b.send_modified_input(initial, Some(Default::default()), [])
+            .unwrap();
+        b.send_key(KeyCode::KeyA, true, false).unwrap();
+        b.send_key(KeyCode::KeyA, false, false).unwrap();
+        timeout(Duration::from_secs(4), async {
+            while !matches!(
+                desktop.recorded_inputs().last(),
+                Some(RecordedInput::Key {
+                    key: KeyCode::KeyA,
+                    pressed: false,
+                    ..
+                })
+            ) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
         .unwrap();
-    b.send_key(KeyCode::KeyA, true, false).unwrap();
-    b.send_key(KeyCode::KeyA, false, false).unwrap();
-    timeout(Duration::from_secs(4), async {
-        while !matches!(
-            desktop.recorded_inputs().last(),
-            Some(RecordedInput::Key {
-                key: KeyCode::KeyA,
-                pressed: false,
-                ..
-            })
-        ) {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        desktop.recorded_inputs(),
-        [
-            down.clone(),
-            up.clone(),
-            key_input(KeyCode::KeyA, true),
-            key_input(KeyCode::KeyA, false),
-        ]
-    );
-    desktop.clear_recorded_inputs();
+        assert_eq!(
+            desktop.recorded_inputs(),
+            [
+                down.clone(),
+                up.clone(),
+                key_input(KeyCode::KeyA, true),
+                key_input(KeyCode::KeyA, false),
+            ]
+        );
+        desktop.clear_recorded_inputs();
+    };
+    release_then_a().await;
 
+    // The old loss is still in flight when the Host regains focus and
+    // accepts a new Shift. Release it between the ordered false and true updates,
+    // then repeat with the release after both updates.
+    for between in [true, false] {
+        let sibling_frame = frame(&sa).unwrap().sequence;
+        lag.keys.lock().unwrap().clear();
+        lag.armed.store(true, Ordering::Release);
+        apps.state.lock().unwrap().foreground_hwnd = sa.window.hwnd;
+        timeout(Duration::from_secs(4), lag.held.notified())
+            .await
+            .unwrap();
+        assert!(b.summary().focused);
+        b.focus(false).unwrap();
+        timeout(Duration::from_secs(4), async {
+            while apps.state.lock().unwrap().foreground_hwnd != sb.window.hwnd {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        b.send_modified_input(initial, Some(held), []).unwrap();
+        wait_for_keys(1).await;
+        assert_eq!(desktop.recorded_inputs(), [down.clone()]);
+        lag.release.notify_one();
+        timeout(Duration::from_secs(4), async {
+            while b.summary().focused {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if between {
+            release_then_a().await;
+        }
+        lag.resume.notify_one();
+        timeout(Duration::from_secs(4), async {
+            while !b.summary().focused || !frame(&sa).is_some_and(|f| f.sequence > sibling_frame) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if !between {
+            release_then_a().await;
+        }
+        assert_eq!(
+            *lag.keys.lock().unwrap(),
+            [
+                (KeyCode::ShiftLeft, true),
+                (KeyCode::ShiftLeft, false),
+                (KeyCode::KeyA, true),
+                (KeyCode::KeyA, false),
+            ]
+        );
+    }
     // Actual loss of foreground releases Shift on the Host. The same
     // physical hold must be sent again after focus returns, in this epoch.
     b.send_modified_input(initial, Some(held), []).unwrap();
@@ -1356,7 +1565,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             "mac".into(),
             "Mac".into(),
             sa.window.window_id.clone(),
-            Arc::new(Link(transport, stall_a)),
+            Arc::new(Link(transport, stall_a, None)),
         )
         .unwrap();
     let restored = wait_ready(&rx_again).await;

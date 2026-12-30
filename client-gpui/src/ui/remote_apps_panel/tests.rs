@@ -48,10 +48,14 @@ impl Render for LaunchProbe {
     }
 }
 
-#[test]
-fn launch_clicks_coalesce_until_welcome_and_allow_another_instance_or_retry() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = HostStore::new(dir.path()).unwrap();
+fn sample_host(
+    dir: &std::path::Path,
+) -> (
+    PairedHostRecord,
+    Arc<HostRuntime>,
+    Arc<MockRemoteAppBackend>,
+) {
+    let store = HostStore::new(dir).unwrap();
     let mut state = HostState::default();
     state.paired_clients.push(PairedClient {
         kind: deskpane_protocol::code::Kind::App,
@@ -81,6 +85,13 @@ fn launch_clicks_coalesce_until_welcome_and_allow_another_instance_or_retry() {
     let mut host = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
     host.remote_app_backend = apps.clone();
     let host = Arc::new(host);
+    (record, host, apps)
+}
+
+#[test]
+fn launch_clicks_coalesce_until_welcome_and_allow_another_instance_or_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (record, host, apps) = sample_host(dir.path());
     let (bridge, _, _, _) = NativeBridge::decode_only();
     let manager = Arc::new(RemoteAppManager::with_favorites(
         Arc::new(bridge),
@@ -327,6 +338,33 @@ async fn respond(mut peer: tokio::io::DuplexStream, token: &str) {
 }
 
 #[cfg(target_os = "macos")]
+fn isolated_child(name: &str) -> bool {
+    // A separate process gives AppController an empty profile and no access
+    // to the user's desktop, preferences or existing pairings.
+    const CHILD: &str = "REMOTE_APP_UI_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok(name) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("profile")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!("ui::remote_apps_panel::tests::{name}"))
+            .arg("--nocapture")
+            .env(CHILD, name)
+            .env(crate::platform::PROFILE_VAR, dir.path().join("profile"))
+            .env("HOME", dir.path())
+            .env("DESKPANE_LOOPBACK_ONLY", "1")
+            .env_remove("DESKPANE_PASTEBOARD")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return false;
+    }
+    NativeBridge::isolate_test_process();
+    true
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn replacing_a_pairing_automatically_refreshes_the_visible_card() {
     use crate::transport::{
@@ -335,25 +373,9 @@ fn replacing_a_pairing_automatically_refreshes_the_visible_card() {
     };
     use gpui_kit::AppContext as _;
 
-    // A separate process gives AppController an empty profile and no access
-    // to the user's desktop, preferences or existing pairings.
-    const CHILD: &str = "CATALOG_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("profile")).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "ui::remote_apps_panel::tests::replacing_a_pairing_automatically_refreshes_the_visible_card", "--nocapture"])
-            .env(CHILD, "1")
-            .env(crate::platform::PROFILE_VAR, dir.path().join("profile"))
-            .env("HOME", dir.path())
-            .env("DESKPANE_LOOPBACK_ONLY", "1")
-            .env_remove("DESKPANE_PASTEBOARD")
-            .output().unwrap();
-        let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+    if !isolated_child("replacing_a_pairing_automatically_refreshes_the_visible_card") {
         return;
     }
-    NativeBridge::isolate_test_process();
     struct CatalogPipe(Pipe, String);
     impl HostTransport for CatalogPipe {
         fn name(&self) -> &'static str {
@@ -446,4 +468,148 @@ fn replacing_a_pairing_automatically_refreshes_the_visible_card() {
         "new"
     );
     assert!(peers.is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
+    use crate::ui::remote_app_window::RemoteAppWindowView;
+    use gpui_kit::AppContext as _;
+    if !isolated_child("window_flushes_last_resize_and_blocks_overlapping_quit_clicks") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (record, host, apps) = sample_host(dir.path());
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let manager = ctrl.read_with(&app, |c, _| c.remote_app_manager.clone());
+    let (tx, peers) = async_channel::unbounded();
+    let (session, events) = manager
+        .launch_remote_app(
+            record,
+            "mac".into(),
+            "Mac".into(),
+            "app:calculator".into(),
+            Arc::new(Pipe(tx)),
+        )
+        .unwrap();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    let wait_for = |test: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !test() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Settle the handshake before creating the view. The virtual window
+    // has no OS focus, so the test activates control explicitly below.
+    shared_runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (host_stream, proxy) = tokio::io::duplex(65536);
+            let (mut replies, mut requests) = tokio::io::split(proxy);
+            let (mut client, mut view) = tokio::io::split(peers.recv().await.unwrap());
+            tokio::spawn(handle_connection(host_stream, host));
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut client, &mut requests).await;
+            });
+            tokio::spawn(async move {
+                use deskpane_protocol::{MessageBody, read_message, write_message};
+                let mut paused = Some(paused);
+                while let Ok(Some(msg)) = read_message(&mut replies).await {
+                    if matches!(msg.body, MessageBody::RemoteAppQuitResult(_))
+                        && let Some(wait) = paused.take()
+                    {
+                        let _ = wait.await;
+                    }
+                    if write_message(&mut view, &msg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            loop {
+                match events.recv().await.unwrap() {
+                    crate::remote_app::RemoteAppSessionEvent::Connecting => {}
+                    crate::remote_app::RemoteAppSessionEvent::Ready(_) => break,
+                    other => panic!("unexpected event {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    });
+    let (_, cx) = app.add_window_view(|window, cx| {
+        RemoteAppWindowView::new(ctrl, session.clone(), events, window, cx)
+    });
+    cx.run_until_parked();
+    session.set_control_active(true, "test");
+    let sent = || {
+        apps.state
+            .lock()
+            .unwrap()
+            .resize_requests
+            .iter()
+            .map(|(_, w, h)| (*w, *h))
+            .collect::<Vec<_>>()
+    };
+    // A move acknowledgement is a barrier on this session's control wire.
+    let barrier = |x| {
+        session.move_window(x, 90).unwrap();
+        wait_for(&|| session.summary().window.x == x);
+    };
+    cx.simulate_resize(size(px(932.), px(654.)));
+    cx.run_until_parked();
+    barrier(201);
+    assert_eq!(sent(), [(932, 614)]);
+    cx.executor().advance_clock(Duration::from_millis(40));
+    cx.simulate_resize(size(px(970.), px(688.)));
+    cx.simulate_resize(size(px(1010.), px(720.)));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(139));
+    cx.run_until_parked();
+    barrier(202);
+    assert_eq!(sent(), [(932, 614)]);
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    barrier(203);
+    assert_eq!(sent(), [(932, 614), (1010, 680)]);
+    cx.simulate_resize(size(px(920.), px(720.)));
+    cx.simulate_resize(size(px(1010.), px(720.)));
+    cx.executor().advance_clock(Duration::from_millis(180));
+    cx.run_until_parked();
+    barrier(204);
+    assert_eq!(sent(), [(932, 614), (1010, 680)]);
+    // The mock application prompts to save. Hold that answer so the user
+    // can click again before the first request has completed.
+    #[cfg(debug_assertions)]
+    {
+        apps.state
+            .lock()
+            .unwrap()
+            .quit_prompts_save
+            .insert(session.summary().window.window_id, true);
+        let quit = cx.debug_bounds("rapp-quit").unwrap().center();
+        cx.simulate_click(quit, Modifiers::none());
+        cx.run_until_parked();
+        let confirm = cx.debug_bounds("rapp-quit-confirm").unwrap().center();
+        cx.simulate_click(confirm, Modifiers::none());
+        cx.run_until_parked();
+        wait_for(&|| !apps.state.lock().unwrap().quit_requests.is_empty());
+        assert!(session.quit_pending());
+        cx.simulate_click(quit, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rapp-quit-confirm").is_none());
+        assert!(matches!(
+            session.request_quit(true),
+            Err(crate::remote_app::RemoteAppError::QuitPending)
+        ));
+    }
+    let _ = resume.send(());
+    barrier(205);
+    #[cfg(debug_assertions)]
+    {
+        assert!(!session.quit_pending());
+        assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 1);
+    }
+    session.disconnect();
 }
