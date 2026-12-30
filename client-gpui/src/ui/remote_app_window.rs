@@ -468,7 +468,6 @@ impl RemoteAppWindowView {
             (KeyCode::ShiftLeft, self.held_modifiers.shift, next.shift),
             (KeyCode::ControlLeft, self.held_modifiers.control, next.control),
             (KeyCode::AltLeft, self.held_modifiers.alt, next.alt),
-            (KeyCode::MetaLeft, self.held_modifiers.platform, next.platform),
         ] {
             if was != now {
                 let _ = self.session.send_key(code, now, false);
@@ -487,7 +486,9 @@ impl RemoteAppWindowView {
             self.disconnect_and_close(window, cx);
             return;
         }
-        if !self.input_allowed() {
+        // Command shortcuts belong to the local Mac. Never synthesize the
+        // Windows key or leak a shortcut's letter into the remote window.
+        if !self.input_allowed() || ev.keystroke.modifiers.platform {
             return;
         }
         self.sync_modifiers(window.modifiers());
@@ -523,7 +524,7 @@ impl RemoteAppWindowView {
             RemoteAppAudioIsolation::Available { .. } if audio_available => tr::remote_app_audio_isolated().to_string(),
             RemoteAppAudioIsolation::Available { .. } => self.summary.audio_error.clone()
                 .unwrap_or_else(|| tr::remote_app_audio_unavailable().into()),
-            RemoteAppAudioIsolation::Unavailable { reason } => reason.clone(),
+            RemoteAppAudioIsolation::Unavailable { reason } => tr::peer_message(reason).to_string(),
         };
         let title = if self.summary.window.title.is_empty() {
             self.summary.window.app_name.clone()
@@ -761,12 +762,14 @@ impl Render for RemoteAppWindowView {
                     .when(self.info_open, |canvas| {
                         let mut lines = vec![tr::remote_app_isolated_notice().to_string()];
                         for feature in &self.summary.disabled_features {
-                            lines.push(format!("• {feature}"));
+                            lines.push(format!("• {}", tr::peer_message(feature)));
                         }
                         if let RemoteAppAudioIsolation::Unavailable { reason } =
                             &self.summary.audio_isolation
                         {
-                            lines.push(format!("• {reason}"));
+                            lines.push(format!("• {}", tr::peer_message(reason)));
+                        } else if let Some(error) = &self.summary.audio_error {
+                            lines.push(format!("• {error}"));
                         }
                         canvas.child(
                             div()

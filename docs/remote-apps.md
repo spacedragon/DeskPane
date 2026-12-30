@@ -1,16 +1,25 @@
-# Remote Single-Application Sessions
+# Remote applications on Mac
 
-DeskPane lets a paired Mac client open individual applications from a Windows Host in separate local Mac windows, without streaming or falling back to the full remote desktop.
+A paired Mac can open a Windows application in its own local window. This feature needs a Windows Host with single-window capture and a paired connection that supports network video over iroh. A legacy connection can still use its existing desktop features.
 
-## How It Works
+## Open a window
 
-- **Authorized catalog and running windows**: From a paired Host's detail page, DeskPane queries an independent `app_catalog` session to list Host-enumerated launchable applications and attachable top-level windows. Clients only ever send opaque Host-issued `app_id` or `window_id` tokens; arbitrary paths or commands are never accepted.
-- **One connection per main window**: Launching a new application or attaching an existing window opens its own authenticated `remote_app` session and QUIC/TLS connection with a dedicated `stream_id` (`1..=65534`). You can run a newly launched app and an already-running app simultaneously in separate Mac windows, alongside full desktop, terminal, or file transfer sessions.
-- **Menus and child dialogs**: Owned menus (`#32768`, popups) and child dialogs (`GW_OWNER` / `GA_ROOTOWNER`) stay bound to their main window's session and never create extra sessions or connections. Two independent main windows of the same application remain separate sessions.
-- **Native Windows single-window capture**: Windows Hosts capture strictly the bound window using Windows Graphics Capture (`IGraphicsCaptureItemInterop::CreateForWindow`). If the window is minimized, protected (`WDA_EXCLUDEFROMCAPTURE` / `WDA_MONITOR`), elevated, closed, or capture fails, picture and input pause with a clear notice. DeskPane never falls back to full-desktop capture.
-- **Process audio isolation**: Windows Hosts use WASAPI Process Loopback (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) for the bound process tree. If multiple independent main windows share the same process (so audio cannot be isolated to one window) or process loopback is unavailable, the session stays silent and displays the reason instead of falling back to system-wide audio.
-- **Strict isolation of other features**: System-wide clipboard sync, file clipboard, gamepad forwarding, and virtual display controls are disabled in single-application sessions and reported explicitly.
-- **Disconnect vs. Quit**:
-  - Closing the Mac window or clicking **Disconnect** stops capture, audio, and input and releases held keys while **keeping the remote application running**.
-  - Clicking **Quit App…** and confirming sends a graceful close (`WM_CLOSE`) to the remote main window so unsaved-work prompts remain visible.
-- **Backward compatibility**: Capability negotiation uses optional `remote_apps` and `remote_app_audio` flags (absent means `false`). Older Hosts and older clients remain unaffected, and unsupported Hosts report that an upgrade is required.
+1. Select the paired Host and open **Remote Applications**. Refresh the list if a window has just opened. Favorites belong to the selected Host.
+2. Choose **Launch** for an application in the Host catalog or **Attach** for an existing window. The Host resolves its own application and window IDs. The client cannot specify an executable, arguments or command.
+3. Open a second application the same way. Each main window has its own authenticated session. The Host can assign a different stream ID from the one requested. The client routes that stream to its own local decoder and audio player.
+
+The Host checks the foreground window and pointer location before sending input. Control is shared by sessions belonging to the same controlling client. A different client starts read-only and can request takeover. A focus request can be denied by Windows. If a window has been restored but has no focus, activate it again.
+
+## What stays in the window
+
+- Windows Graphics Capture targets the selected window. Owned menus and dialogs can appear within the same picture. Independent windows stay separate, including windows of the same program. Ambiguous popups are excluded.
+- Moving a window changes its screen coordinates. A change in its actual size also retires the previous picture. After capture loss or a resize, the Host waits for successful local transmission of a new keyframe before accepting input. The Mac additionally waits for a decoded picture. The Host does not receive a decode acknowledgement.
+- When capture is unavailable, the session pauses picture and input. It never substitutes the desktop. Use **Restore** for a minimized window.
+- Process loopback audio is available only when it can be isolated. Another main window in the same process can turn off audio. There is no system-mix fallback. The audio control and information panel explain unavailable features.
+- Clipboard synchronization, file clipboard, gamepad forwarding and virtual display controls are unavailable. Command shortcuts stay on the Mac. The Host blocks the Windows key and system chords such as Alt+Tab and Alt+F4.
+
+## Disconnect or quit
+
+Close the local window or choose **Disconnect** to stop media and release held input. This leaves the application running on the Host. Attach to its existing window to reconnect.
+
+Choose **Quit App** and confirm to request a graceful close of that window. The application can still prompt to save or cancel the close. Disconnecting another session or removing a pairing never sends a quit request.
