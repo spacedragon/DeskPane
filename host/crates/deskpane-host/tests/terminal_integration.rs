@@ -596,13 +596,14 @@ async fn slow_reader_loses_nothing_and_detached_output_is_bounded() {
 async fn close_exit_and_expiry_end_the_whole_process_tree() {
     let fixture = fixture(Duration::from_millis(1500));
     require_console!(fixture);
-    let (mut closed, _) = Client::connect(&fixture, open(200, 24)).await;
+    let (mut closed, welcome) = Client::connect(&fixture, open(200, 24)).await;
     let pids = closed.pids().await;
     closed
         .send(MessageBody::TerminalClose(TerminalClose {
             reason: "tab_closed".into(),
         }))
         .await;
+    assert_eq!(closed.until_exit().await.session_id, welcome.session_id);
     assert_gone(&pids).await;
     assert_eq!(fixture.runtime.terminals.session_count(), 0);
 

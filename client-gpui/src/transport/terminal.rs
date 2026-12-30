@@ -71,8 +71,7 @@ pub enum InputRejected {
 /// Outcome of closing a terminal connection with the Host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalCloseOutcome {
-    /// Host confirmed shell termination by closing the stream after
-    /// `TerminalClose`, or the shell had already exited / never opened.
+    /// The Host sent TerminalExit for the attached shell.
     Confirmed,
     /// Writing `TerminalClose` failed or the transport broke before close
     /// confirmation arrived.
@@ -277,7 +276,7 @@ impl TerminalConnection {
     pub async fn wait_closed(&self) -> TerminalCloseOutcome {
         let done_rx = self.last_done.lock().clone();
         let Some(mut done_rx) = done_rx else {
-            return TerminalCloseOutcome::Confirmed;
+            return TerminalCloseOutcome::TransportFailed;
         };
         match tokio::time::timeout(CLOSE_TIMEOUT + Duration::from_millis(500), async {
             let _ = done_rx.wait_for(Option::is_some).await;
@@ -358,8 +357,8 @@ impl Attempt {
     ) -> TerminalCloseOutcome {
         self.emit(TerminalClientEvent::Connecting).await;
         let connected = tokio::select! {
-            // No shell was requested yet, so there is nothing to end.
-            () = closed(&mut close_rx) => return TerminalCloseOutcome::Confirmed,
+            // A cancelled dial cannot confirm exit (especially on resume).
+            () = closed(&mut close_rx) => return TerminalCloseOutcome::TransportFailed,
             connected = self.dial() => connected,
         };
         let result = match connected {
@@ -433,16 +432,15 @@ impl Attempt {
         if let Some(guard) = &mut endpoint {
             guard.accepted();
         }
-        // A tab closed during the handshake still has to end the new shell.
-        if close_rx.try_recv().is_ok() {
-            return Ok(self.end_shell(reader, writer).await);
-        }
-        self.ready.store(true, Ordering::SeqCst);
-        self.emit(TerminalClientEvent::Ready(welcome)).await;
-
+        let session_id = welcome.session_id.clone();
         let last_rx = Mutex::new(Instant::now());
-        {
-            let receive = self.receive(&mut reader, &last_rx);
+        // read_message may already have consumed part of the next frame when
+        // transmit returns. Keep polling this exact future through close.
+        let receive = self.receive(&mut reader, &last_rx, &session_id);
+        tokio::pin!(receive);
+        if close_rx.try_recv().is_err() {
+            self.ready.store(true, Ordering::SeqCst);
+            self.emit(TerminalClientEvent::Ready(welcome)).await;
             let transmit = self.transmit(&mut writer, outbound_rx, close_rx);
             let watchdog = async {
                 let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -454,12 +452,27 @@ impl Attempt {
                 }
             };
             tokio::select! {
-                result = receive => return result.map(|()| TerminalCloseOutcome::Confirmed),
+                result = &mut receive => return result.map(|()| TerminalCloseOutcome::Confirmed),
                 result = transmit => result?,
                 () = watchdog => return Err(Failure::Lost(tr::terminal_heartbeat_timeout().into())),
             }
         }
-        Ok(self.end_shell(reader, writer).await)
+        self.ready.store(false, Ordering::SeqCst);
+        let close = WireMessage::v1(MessageBody::TerminalClose(TerminalClose {
+            reason: "tab_closed".into(),
+        }));
+        Ok(match tokio::time::timeout(CLOSE_TIMEOUT, async {
+            write_message(&mut writer, &close)
+                .await
+                .map_err(|error| Failure::Lost(tr::terminal_send_failed(&error)))?;
+            receive.await
+        })
+        .await
+        {
+            Ok(Ok(())) => TerminalCloseOutcome::Confirmed,
+            Ok(Err(_)) => TerminalCloseOutcome::TransportFailed,
+            Err(_) => TerminalCloseOutcome::TimedOut,
+        })
     }
 
     async fn handshake(
@@ -517,6 +530,7 @@ impl Attempt {
         &self,
         reader: &mut (impl AsyncRead + Unpin),
         last_rx: &Mutex<Instant>,
+        session_id: &str,
     ) -> Result<(), Failure> {
         loop {
             let message = match read_message(reader).await {
@@ -535,11 +549,14 @@ impl Attempt {
                     .await;
                 }
                 MessageBody::TerminalExit(exit) => {
+                    if exit.session_id != session_id {
+                        return Err(Failure::Permanent(tr::terminal_identity_changed().into()));
+                    }
                     self.ready.store(false, Ordering::SeqCst);
                     self.emit(TerminalClientEvent::Exit(exit)).await;
                     return Ok(());
                 }
-                MessageBody::Error(error) if error.fatal => {
+                MessageBody::Error(error) if error.fatal || !self.ready.load(Ordering::SeqCst) => {
                     return Err(Failure::Refused(error.code, error.message));
                 }
                 _ => {}
@@ -594,35 +611,6 @@ impl Attempt {
                 .await
                 .map_err(|error| Failure::Lost(tr::terminal_send_failed(&error)))?;
             self.queued_input.fetch_sub(input, Ordering::SeqCst);
-        }
-    }
-
-    /// Wait for the Host to hang up. Dropping a QUIC connection right after
-    /// writing could discard the request and leave the shell to expire.
-    async fn end_shell(
-        &self,
-        mut reader: impl AsyncRead + Unpin,
-        mut writer: impl AsyncWrite + Unpin,
-    ) -> TerminalCloseOutcome {
-        let close = WireMessage::v1(MessageBody::TerminalClose(TerminalClose {
-            reason: "tab_closed".into(),
-        }));
-        match tokio::time::timeout(CLOSE_TIMEOUT, async {
-            if write_message(&mut writer, &close).await.is_err() {
-                return TerminalCloseOutcome::TransportFailed;
-            }
-            loop {
-                match read_message(&mut reader).await {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => return TerminalCloseOutcome::Confirmed,
-                    Err(_) => return TerminalCloseOutcome::TransportFailed,
-                }
-            }
-        })
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(_) => TerminalCloseOutcome::TimedOut,
         }
     }
 }

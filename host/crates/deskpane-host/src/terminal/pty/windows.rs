@@ -567,7 +567,9 @@ pub(super) fn spawn(size: PtySize) -> Result<SpawnedPty, String> {
     let input_tx = pump_input(input.into_file())?;
     let process = pty.process.clone();
     let exit_rx = watch_exit(move || unsafe {
-        WaitForSingleObject(process.0, INFINITE);
+        if WaitForSingleObject(process.0, INFINITE) != WAIT_OBJECT_0 {
+            return None;
+        }
         let mut code = 0u32;
         (GetExitCodeProcess(process.0, &mut code) != 0).then_some(code as i32)
     })?;

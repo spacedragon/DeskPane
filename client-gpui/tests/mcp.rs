@@ -3314,41 +3314,56 @@ async fn ipc_completed_write_delivers_queued_input_while_revoke_still_blocks() {
             .await;
         assert!(!is_tool_error(&ctrl_resp));
 
-        // Verify all 8 IPC markers + direct control marker arrived in BOTH the
-        // isolated file AND terminal output.
+        // The shell can finish every tee before the last PTY frames reach
+        // the mirror. Check execution and observation independently, within
+        // one deadline. Acknowledgement or a command echo alone cannot pass.
+        let markers: Vec<_> = (1..=8)
+            .map(|i| format!("IPC_MK_{i}"))
+            .chain(std::iter::once("DIRECT_CTRL_OK".to_string()))
+            .collect();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         loop {
             let content = std::fs::read_to_string(&marker_file).unwrap_or_default();
-            let all_present = (1..=8).all(|i| content.contains(&format!("IPC_MK_{i}")))
-                && content.contains("DIRECT_CTRL_OK");
-            if all_present {
+            if content.lines().eq(markers.iter().map(String::as_str)) {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "missing markers in file: {content:?}"
+                "expected all nine commands to execute once in order, got {content:?}"
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(25)).await;
         }
-        let read_resp = pty_mcp
-            .dispatcher
-            .call_tool(
-                Some("pty-ipc-agent"),
-                "terminal_read",
-                json!({ "host_id": "host-pty-ipc", "session_id": sid }),
-            )
-            .await;
-        assert!(!is_tool_error(&read_resp));
-        let recent = read_resp["structuredContent"]["recentOutput"]
-            .as_str()
-            .unwrap_or("");
-        for i in 1..=8 {
-            assert!(
-                recent.contains(&format!("IPC_MK_{i}")),
-                "terminal output missing IPC_MK_{i}"
-            );
-        }
-        assert!(recent.contains("DIRECT_CTRL_OK"));
+
+        let mut after = 0;
+        let mut recent = String::new();
+        let observed = tokio::time::timeout_at(deadline, async {
+            while !markers.iter().all(|marker| recent.contains(marker)) {
+                let response = pty_mcp
+                    .dispatcher
+                    .call_tool(
+                        Some("pty-ipc-agent"),
+                        "terminal_read",
+                        json!({
+                            "host_id": "host-pty-ipc",
+                            "session_id": sid,
+                            "after_seq": after,
+                            "wait_ms": 500
+                        }),
+                    )
+                    .await;
+                assert!(!is_tool_error(&response), "{response}");
+                let snapshot = &response["structuredContent"];
+                assert_eq!(snapshot["truncated"], false);
+                after = snapshot["outputSeq"].as_u64().unwrap();
+                recent.push_str(snapshot["recentOutput"].as_str().unwrap());
+            }
+        })
+        .await;
+        let missing: Vec<_> = markers.iter().filter(|m| !recent.contains(*m)).collect();
+        assert!(
+            observed.is_ok() && missing.is_empty(),
+            "commands executed but PTY output missing {missing:?} at sequence {after}"
+        );
 
         let close_resp = pty_mcp
             .dispatcher
@@ -3481,7 +3496,7 @@ async fn start_stall_proxy(host_port: u16) -> (u16, Arc<AtomicBool>) {
                         }
                         if stall_c2h.load(Ordering::SeqCst) {
                             // Hold the socket open without forwarding to Host so
-                            // `end_shell` hits CLOSE_TIMEOUT cleanly.
+                            // the close confirmation deadline expires.
                             std::future::pending::<()>().await;
                         }
                         if hw.write_all(&buf[..n]).await.is_err() {
@@ -3913,4 +3928,210 @@ async fn register_agent_rolls_back_in_memory_state_when_save_fails() {
     assert!(!agents.iter().any(|a| a.agent_id == "agent-ghost"));
 
     mcp.shutdown();
+}
+
+mod close_confirmation {
+    use super::*;
+    use deskpane_gpui::model::state::TransportKind;
+    use deskpane_gpui::transport::{ConnectedTransport, TransportError, TransportTarget};
+    use deskpane_protocol::{
+        ErrorCode, ErrorMessage, MessageBody, TerminalExit, TerminalOutput, TerminalWelcome,
+        Welcome, WireMessage, encode_frame, encode_terminal_bytes, read_message, write_message,
+    };
+    use tokio::io::{AsyncWriteExt, DuplexStream};
+
+    struct OneStream(Mutex<Option<DuplexStream>>);
+
+    impl HostTransport for OneStream {
+        fn name(&self) -> &'static str {
+            "scripted-terminal"
+        }
+
+        fn connect<'a>(
+            &'a self,
+            _: &'a TransportTarget,
+        ) -> deskpane_gpui::transport::BoxFuture<'a, Result<ConnectedTransport, TransportError>>
+        {
+            Box::pin(async move {
+                Ok(ConnectedTransport {
+                    stream: Box::new(self.0.lock().take().unwrap()),
+                    transport_kind: TransportKind::Lan,
+                    peer_fingerprint: "test".into(),
+                    endpoint: None,
+                    iroh_connection: None,
+                })
+            })
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Reply {
+        Exit,
+        FragmentedOutputThenExit,
+        BareEof,
+        ErrorThenEof,
+        TruncatedHeader,
+        WrongSession,
+    }
+
+    async fn close_with(reply: Reply) -> Value {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClientStoreData {
+            client_id: "mac".into(),
+            client_name: "Mac".into(),
+            hosts: vec![PairedHostRecord {
+                host_id: "host".into(),
+                host_name: "Host".into(),
+                address: "127.0.0.1".into(),
+                port: 0,
+                cert_fingerprint: "test".into(),
+                auth_token: "test".into(),
+                clipboard_enabled: false,
+                selected_display_id: None,
+                client_id: None,
+            }],
+        };
+        // A one-byte pipe makes writing the prefix a deterministic barrier:
+        // the reader must have consumed the header before we ask to close.
+        let (client, mut host) = tokio::io::duplex(1);
+        let service = isolated_service(
+            &dir,
+            &store,
+            Some(Arc::new(OneStream(Mutex::new(Some(client))))),
+            Arc::new(UnavailableRemoteAppProvider),
+        );
+        enable_mcp(&service);
+        service.register_agent("test", "Test").unwrap();
+        service
+            .grant("test", "host", McpAction::TerminalOpen, GrantScope::Host)
+            .unwrap();
+        let open =
+            service
+                .dispatcher
+                .call_tool(Some("test"), "terminal_open", json!({"host_id": "host"}));
+        let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
+            session_id: "remote".into(),
+            host_id: "host".into(),
+            host_name: "Host".into(),
+            capabilities: Default::default(),
+            heartbeat_interval_ms: 2000,
+            heartbeat_timeout_ms: 8000,
+            control_enabled: false,
+            clipboard_enabled: false,
+            selected_display: None,
+            displays: vec![],
+            route_ticket: None,
+            file_transfer: None,
+            terminal: Some(TerminalWelcome {
+                session_id: "remote".into(),
+                resumed: false,
+                cols: 80,
+                rows: 24,
+                retention_ms: 5000,
+                buffer_start_seq: 1,
+                next_output_seq: 1,
+            }),
+        }));
+        let (opened, ()) = tokio::join!(open, async {
+            assert!(matches!(
+                read_message(&mut host).await.unwrap().unwrap().body,
+                MessageBody::Hello(_)
+            ));
+            write_message(&mut host, &welcome).await.unwrap();
+        });
+        assert!(!is_tool_error(&opened), "{opened}");
+        let sid = opened["structuredContent"]["session"]["sessionId"]
+            .as_str()
+            .unwrap();
+        service
+            .grant(
+                "test",
+                "host",
+                McpAction::TerminalClose,
+                GrantScope::Session {
+                    session_id: sid.into(),
+                },
+            )
+            .unwrap();
+        let output = encode_frame(&WireMessage::v1(MessageBody::TerminalOutput(
+            TerminalOutput {
+                session_id: "remote".into(),
+                seq: 1,
+                data: encode_terminal_bytes(b"partial"),
+                replay: false,
+                truncated: false,
+            },
+        )))
+        .unwrap();
+        if matches!(reply, Reply::FragmentedOutputThenExit) {
+            host.write_all(&output[..9]).await.unwrap();
+        }
+        let close = service.dispatcher.call_tool(
+            Some("test"),
+            "terminal_close",
+            json!({"host_id": "host", "session_id": sid}),
+        );
+        let (result, ()) = tokio::join!(close, async move {
+            while !matches!(
+                read_message(&mut host).await.unwrap().unwrap().body,
+                MessageBody::TerminalClose(_)
+            ) {}
+            match reply {
+                Reply::BareEof => return,
+                Reply::TruncatedHeader => {
+                    host.write_all(&[0, 0]).await.unwrap();
+                    return;
+                }
+                Reply::ErrorThenEof => {
+                    let error = WireMessage::v1(MessageBody::Error(ErrorMessage {
+                        code: ErrorCode::TerminalClosed,
+                        message: "replaced".into(),
+                        fatal: true,
+                    }));
+                    write_message(&mut host, &error).await.unwrap();
+                    return;
+                }
+                Reply::FragmentedOutputThenExit => host.write_all(&output[9..]).await.unwrap(),
+                Reply::Exit | Reply::WrongSession => {}
+            }
+            let session = if matches!(reply, Reply::WrongSession) {
+                "other"
+            } else {
+                "remote"
+            };
+            let exit = WireMessage::v1(MessageBody::TerminalExit(TerminalExit {
+                session_id: session.into(),
+                reason: "exited".into(),
+                exit_code: Some(0),
+            }));
+            write_message(&mut host, &exit).await.unwrap();
+        });
+        service.shutdown();
+        result
+    }
+
+    #[tokio::test]
+    async fn only_the_attached_shell_exit_confirms_close() {
+        for reply in [Reply::Exit, Reply::FragmentedOutputThenExit] {
+            let result = timeout(WAIT, close_with(reply)).await.unwrap();
+            assert_eq!(
+                result["structuredContent"]["closed"], true,
+                "{reply:?}: {result}"
+            );
+        }
+        for reply in [
+            Reply::BareEof,
+            Reply::TruncatedHeader,
+            Reply::ErrorThenEof,
+            Reply::WrongSession,
+        ] {
+            let result = timeout(WAIT, close_with(reply)).await.unwrap();
+            assert!(is_tool_error(&result), "{reply:?}: {result}");
+            assert_eq!(
+                reason_code(&result),
+                "close_unconfirmed",
+                "{reply:?}: {result}"
+            );
+        }
+    }
 }

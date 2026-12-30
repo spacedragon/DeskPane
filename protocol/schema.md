@@ -185,7 +185,7 @@ Each terminal uses its own connection. It carries no media, does not count as a 
   - `data`: base64 of at most 32768 raw bytes. A UTF-8 character or escape sequence may span messages.
   - `replay`: bool, produced before this connection attached
   - `truncated`: bool, earlier output was dropped. The client resets its screen before applying this chunk.
-- `terminal_exit` (Host): `session_id`, optional `exit_code` (i32), `reason`. Sent after all output.
+- `terminal_exit` (Host): `session_id`, optional `exit_code` (i32), `reason`. Sent after the shell exits and output drains, including after `terminal_close`. Only this frame for the attached terminal confirms termination. Older Hosts may disconnect without sending it. EOF, transport failure and timeout leave termination unconfirmed.
 
 Rules:
 

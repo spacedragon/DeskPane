@@ -19,7 +19,7 @@ DeskPane's macOS client provides an optional local Model Context Protocol (MCP) 
 
 ## Delivery Status
 
-### P2 — Delivered (Verified End-to-End)
+### P2 — Host queries and independent terminals
 
 P2 reuses DeskPane's existing `TerminalConnection` and `TerminalEmulator` pipeline and exposes both user-opened terminal tabs and MCP-opened independent terminals under explicit per-session authorization:
 
@@ -30,7 +30,9 @@ P2 reuses DeskPane's existing `TerminalConnection` and `TerminalEmulator` pipeli
 | `terminal_open` | `(agent, host, TerminalOpen, Host)` | Opens a new independent remote terminal on an authorized Host. Does not auto-grant read, write, or close. |
 | `terminal_read` | `(agent, host, TerminalRead, Session(session_id))` | Reads visible text and recent output from one authorized terminal session (optional bounded wait interrupted immediately on revocation). |
 | `terminal_write` | `(agent, host, TerminalWrite, Session(session_id))` | Sends input or resize to one authorized online terminal session. Refused while disconnected; never buffers input across reconnects. |
-| `terminal_close` | `(agent, host, TerminalClose, Session(session_id))` | Closes one authorized terminal session and ends its remote shell. |
+| `terminal_close` | `(agent, host, TerminalClose, Session(session_id))` | Requests termination of one authorized shell. Returns `closed: true` only after a matching Host `terminal_exit`. |
+
+A tab can disappear locally before the Host confirms termination. An error, a lost connection, an incomplete frame or an older Host disconnecting without confirmation yields `close_unconfirmed`. A stalled close yields `terminal_timeout`. In either case the shell may still be running. Check it on the Host before retrying the work.
 
 ### P4 — Authorization Boundary Ready, Remote Single-Application Backend Pending
 

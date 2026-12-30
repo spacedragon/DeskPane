@@ -1087,6 +1087,35 @@ enum McpDriverCmd {
     ),
 }
 
+impl McpDriverCmd {
+    fn apply(
+        self,
+        emulator: &mut TerminalEmulator,
+        mirror: &TerminalMirror,
+        connection: &TerminalConnection,
+    ) {
+        let Self::Resize(cols, rows, allow, reply) = self;
+        // Both driver drains must discard requests whose waiter was dropped
+        // by the timeout or cancellation branch before the driver ran.
+        if reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            return;
+        }
+        let result = if allow.as_ref().is_some_and(|guard| !guard()) {
+            Err(TerminalOpError::Cancelled(CancelReason::Revoked))
+        } else {
+            emulator.resize(cols, rows);
+            mirror.set_size(cols, rows);
+            if let Some(guard) = allow {
+                connection.resize_guarded(cols, rows, guard);
+            }
+            Ok(())
+        };
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
+        }
+    }
+}
+
 struct McpTerminalSink {
     connection: Arc<TerminalConnection>,
     mirror: Arc<TerminalMirror>,
@@ -1213,30 +1242,7 @@ impl McpTerminalDriver {
                     }
                 }
                 Some(cmd) = cmd_rx.recv() => {
-                    match cmd {
-                        McpDriverCmd::Resize(cols, rows, allow, reply) => {
-                            let res = match allow {
-                                Some(guard) => {
-                                    if guard() {
-                                        self.emulator.resize(cols, rows);
-                                        self.mirror.set_size(cols, rows);
-                                        self.connection.resize_guarded(cols, rows, guard);
-                                        Ok(())
-                                    } else {
-                                        Err(TerminalOpError::Cancelled(CancelReason::Revoked))
-                                    }
-                                }
-                                None => {
-                                    self.emulator.resize(cols, rows);
-                                    self.mirror.set_size(cols, rows);
-                                    Ok(())
-                                }
-                            };
-                            if let Some(reply) = reply {
-                                let _ = reply.send(res);
-                            }
-                        }
-                    }
+                    cmd.apply(&mut self.emulator, &self.mirror, &self.connection);
                 }
                 () = async {
                     if let Some(deadline) = reconnect_at {
@@ -1317,27 +1323,8 @@ impl McpTerminalDriver {
                         }
                         TerminalClientEvent::Output { seq, bytes, truncated } => {
                             // Apply any queued remote resize before wrapping the next output.
-                            while let Ok(McpDriverCmd::Resize(cols, rows, allow, reply)) = cmd_rx.try_recv() {
-                                let res = match allow {
-                                    Some(guard) => {
-                                        if guard() {
-                                            self.emulator.resize(cols, rows);
-                                            self.mirror.set_size(cols, rows);
-                                            self.connection.resize_guarded(cols, rows, guard);
-                                            Ok(())
-                                        } else {
-                                            Err(TerminalOpError::Cancelled(CancelReason::Revoked))
-                                        }
-                                    }
-                                    None => {
-                                        self.emulator.resize(cols, rows);
-                                        self.mirror.set_size(cols, rows);
-                                        Ok(())
-                                    }
-                                };
-                                if let Some(reply) = reply {
-                                    let _ = reply.send(res);
-                                }
+                            while let Ok(cmd) = cmd_rx.try_recv() {
+                                cmd.apply(&mut self.emulator, &self.mirror, &self.connection);
                             }
                             if seq <= self.last_output_seq {
                                 continue;
@@ -1415,5 +1402,69 @@ impl McpTerminalDriver {
         self.connection.close();
         self.registry.unregister_terminal(&self.session_id);
         (self.on_ended)(&self.host_id, &self.session_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn mcp_driver_discards_unconsumed_resize_after_timeout() {
+        let (connection, _) = TerminalConnection::new(
+            PairedHostRecord {
+                host_id: "test".into(),
+                host_name: "Test".into(),
+                address: "127.0.0.1".into(),
+                port: 0,
+                cert_fingerprint: "test".into(),
+                auth_token: "test".into(),
+                clipboard_enabled: false,
+                selected_display_id: None,
+                client_id: None,
+            },
+            "test".into(),
+            "Test".into(),
+            Arc::new(crate::transport::TlsTcpTransport),
+        );
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let sink = McpTerminalSink {
+            connection: Arc::new(connection),
+            mirror: Arc::new(TerminalMirror::new(
+                "tab".into(),
+                "test".into(),
+                TerminalOwner::Mcp,
+                80,
+                24,
+            )),
+            stop_tx: watch::channel(false).0,
+            cmd_tx,
+        };
+        let mut emulator = TerminalEmulator::new(80, 24);
+        let request = sink.resize_guarded(120, 40, Arc::new(|| true));
+        assert!(
+            tokio::time::timeout(CONTROL_CONFIRM_TIMEOUT, request)
+                .await
+                .is_err()
+        );
+        cmd_rx
+            .try_recv()
+            .unwrap()
+            .apply(&mut emulator, &sink.mirror, &sink.connection);
+        let snapshot = sink.mirror.snapshot(None);
+        assert_eq!((snapshot.cols, snapshot.rows), (80, 24));
+        assert_eq!(emulator.size(), (80, 24));
+
+        let (result, ()) = tokio::join!(sink.resize_guarded(100, 32, Arc::new(|| true)), async {
+            cmd_rx
+                .recv()
+                .await
+                .unwrap()
+                .apply(&mut emulator, &sink.mirror, &sink.connection);
+        });
+        result.unwrap();
+        let snapshot = sink.mirror.snapshot(None);
+        assert_eq!((snapshot.cols, snapshot.rows), (100, 32));
+        assert_eq!(emulator.size(), (100, 32));
     }
 }

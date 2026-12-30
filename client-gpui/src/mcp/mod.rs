@@ -130,6 +130,12 @@ impl McpService {
     }
 
     fn ensure_server_running(&self) -> std::io::Result<()> {
+        if !Self::local_ipc_supported() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Local MCP requires a Unix socket with peer UID verification",
+            ));
+        }
         let mut guard = self.server.lock();
         if guard.is_some() {
             return Ok(());
@@ -159,12 +165,6 @@ impl McpService {
     /// MCP-owned terminals (preserving user tabs), and surfaces any save error.
     pub fn set_enabled(&self, enabled: bool) -> Result<(), PolicyError> {
         if enabled {
-            if !Self::local_ipc_supported() {
-                return Err(PolicyError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "Local Unix socket MCP transport is supported on macOS and Unix",
-                )));
-            }
             self.ensure_server_running().map_err(PolicyError::Io)?;
             if let Err(err) = self.policy.set_enabled(true) {
                 self.stop_server();
