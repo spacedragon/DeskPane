@@ -260,7 +260,7 @@ mod control_notice_tests {
                 paired_at_unix: 1,
             });
             store.save_state(&state).unwrap();
-            let mut runtime = HostRuntime::new(store, state, desktop, false, None);
+            let mut runtime = HostRuntime::new(store, state, desktop, None);
             configure(&mut runtime);
             let runtime = Arc::new(runtime);
             let (stream, server) = tokio::io::duplex(64 * 1024);
@@ -417,33 +417,22 @@ mod control_notice_tests {
     async fn revocation_during_pairing_is_immediate_and_survives_the_save() {
         let visit = Visit::start(Capabilities::default()).await;
         let host = visit.runtime.clone();
-        let code = host.start_pairing_window(None, Duration::from_secs(60)).await;
         let started = host.store.stall_next_save();
-        let (mut client, server) = tokio::io::duplex(4096);
-        tokio::spawn(handle_connection(server, host.clone()));
-        write_message(&mut client, &WireMessage::v1(MessageBody::PairRequest(
-            deskpane_protocol::PairRequest {
-                client_id: "second".into(),
-                client_name: "Second".into(),
-                pairing_code: code,
-            },
-        ))).await.unwrap();
-        let resume = started.await.unwrap();
+        let writer = host.clone();
+        let mut response = tokio::spawn(async move { writer.save_test_pairing("second").await });
+        let resume = tokio::time::timeout(Duration::from_secs(5), started).await.unwrap().unwrap();
         let mut events = host.control_tx.subscribe();
         let revoke = tokio::spawn(async move { host.revoke_client("visitor").await });
         let event = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap();
         assert!(matches!(event, HostControlCommand::RevokeClient(id) if id == "visitor"));
         assert!(visit.runtime.state.lock().await.paired_clients.is_empty());
-        let response = read_message(&mut client);
-        tokio::pin!(response);
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut response).await.is_err());
         drop(resume);
-        let MessageBody::PairResponse(pair) = response.await.unwrap().unwrap().body else { panic!() };
-        assert!(pair.approved);
+        let token = response.await.unwrap().unwrap();
         assert!(revoke.await.unwrap().unwrap());
         let saved = visit.runtime.store.load_state().unwrap();
         assert_eq!(saved.paired_clients.len(), 1);
-        assert_eq!(saved.paired_clients[0].auth_token, pair.auth_token.unwrap());
+        assert_eq!(saved.paired_clients[0].auth_token, token);
         assert_eq!(visit.runtime.state.lock().await.paired_clients.len(), 1);
     }
 
@@ -627,7 +616,7 @@ mod control_notice_tests {
             // reads. This session sees only the final enabled state.
             let store = HostStore::new(visit.runtime.store.dir()).unwrap();
             let state = store.load_state().unwrap();
-            let other = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+            let other = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
             other.set_clipboard_allowed(false).await.unwrap();
             other.set_clipboard_allowed(true).await.unwrap();
             visit.runtime.refresh_state().await.unwrap();
@@ -751,9 +740,6 @@ pub struct HostRuntime {
     pub desktop: Arc<dyn DesktopBackend>,
     pub(crate) pairing_codes: std::sync::Mutex<PairingCodes>,
     pub(crate) temporary: std::sync::Mutex<crate::temporary::Temporary>,
-    pub(crate) last_pair: tokio::sync::watch::Sender<Option<(Instant, String)>>,
-    /// Legacy unattended mode disables nearby prompts. Codes never use them.
-    pub auto_approve_pairing: bool,
     /// Permanent revocation independent of the pause/resume service switch.
     pub panel_closed: Option<tokio::sync::watch::Receiver<bool>>,
     pub approval_tx: Option<mpsc::Sender<PendingPairingApproval>>,
@@ -812,7 +798,6 @@ impl HostRuntime {
         store: HostStore,
         state: HostState,
         desktop: Arc<dyn DesktopBackend>,
-        auto_approve_pairing: bool,
         approval_tx: Option<mpsc::Sender<PendingPairingApproval>>,
     ) -> Self {
         let (control_tx, _) = broadcast::channel(32);
@@ -829,10 +814,8 @@ impl HostRuntime {
             desktop,
             pairing_codes: std::sync::Mutex::new(codes),
             temporary: Default::default(),
-            last_pair: tokio::sync::watch::channel(None).0,
             lan_prompts: Default::default(),
             lan_slot: tokio::sync::Semaphore::new(1),
-            auto_approve_pairing,
             panel_closed: None,
             approval_tx,
             active_session_client_id: Mutex::new(None),
@@ -884,24 +867,6 @@ impl HostRuntime {
         }
         static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *PROBED.get_or_init(deskpane_media_win::probe_hevc_444_support)
-    }
-
-    fn code_active(&self) -> bool {
-        self.codes()
-            .active
-            .as_ref()
-            .is_some_and(|w| w.remaining_secs() > 0)
-    }
-
-    /// An empty result means access is paused or too many guesses failed.
-    pub async fn start_pairing_window(&self, code: Option<String>, ttl: Duration) -> String {
-        let state = self.state.lock().await;
-        if !state.control_enabled {
-            return String::new();
-        }
-        self.codes()
-            .open(code, ttl)
-            .unwrap_or_default()
     }
 
     /// Returns whether the device was paired. After an error the device stays
@@ -1409,12 +1374,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
     let diagnostic_ids = matches!(&first_msg.body,
         MessageBody::Hello(hello) if hello.capabilities.diagnostic_ids);
     let identity_ok = match &first_msg.body {
-        // A code of six digits proves no device, so it cannot give a name
-        // that stands for a proven one.
-        MessageBody::PairRequest(req) => {
-            matches_peer(peer, &req.client_id)
-                && !req.client_id.starts_with(deskpane_code::TLS_PREFIX)
-        }
+        MessageBody::PairRequest(req) => peer.is_some() && matches_peer(peer, &req.client_id),
         MessageBody::Hello(hello) => matches_peer(peer, &hello.client_id),
         _ => true,
     };
@@ -1436,34 +1396,24 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
             if arrival.is_some_and(|arrival| !arrival.keep()) {
                 return;
             }
-            // Only iroh proves who redeems the key.
-            let secret = peer.and_then(|_| Secret::from_redeem_code(&req.pairing_code));
-            if let Some(secret) = secret {
-                let answer = runtime.redeem_session(&req.client_id, &req.client_name, &secret).await;
-                let answer = match answer {
-                    Ok(answer) => answer,
-                    Err(reason) => {
-                        deskpane_protocol::PairResponse {
-                            approved: false,
-                            host_id: String::new(),
-                            host_name: String::new(),
-                            auth_token: None,
-                            reason: Some(reason.into()),
-                        }
-                    }
-                };
-                let answer = WireMessage::v1(MessageBody::PairResponse(answer));
-                let _ = write_message(&mut stream, &answer).await;
+            // PairRequest is reserved for browser session keys on an authenticated connection.
+            let Some(secret) = Secret::from_redeem_code(&req.pairing_code) else {
+                let _ = write_message(&mut stream, &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                    code: ErrorCode::InvalidMessage,
+                    message: session_diagnostic("deskpane:invalid_request", false).into(),
+                    fatal: true,
+                }))).await;
                 return;
-            }
-            complete_pairing(
-                &mut stream,
-                &runtime,
-                req.client_id,
-                req.client_name,
-                Pairing::Code(req.pairing_code),
-            )
-            .await;
+            };
+            let answer = runtime.redeem_session(&req.client_id, &req.client_name, &secret).await
+                .unwrap_or_else(|reason| deskpane_protocol::PairResponse {
+                    approved: false,
+                    host_id: String::new(),
+                    host_name: String::new(),
+                    auth_token: None,
+                    reason: Some(reason.into()),
+                });
+            let _ = write_message(&mut stream, &WireMessage::v1(MessageBody::PairResponse(answer))).await;
         }
         MessageBody::Hello(hello) => {
             #[cfg(feature = "browser-tests")]
@@ -1527,16 +1477,13 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-enum Pairing {
-    Code(String),
-    Nearby(Option<&'static str>, crate::policy::RouteCheck),
-}
+struct NearbyApproval(Option<&'static str>, crate::policy::RouteCheck);
 
 async fn ask(
     runtime: &HostRuntime,
     id: &str,
     name: &str,
-    comparison: Option<String>,
+    comparison: String,
     conn: deskpane_iroh::Connection,
 ) -> Decision {
     let Some(tx) = runtime.approval_tx.as_ref() else {
@@ -1625,8 +1572,7 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
 ) {
     use deskpane_iroh::approval;
     use tokio::io::AsyncReadExt;
-    if rt.auto_approve_pairing
-        || rt.approval_tx.is_none()
+    if rt.approval_tx.is_none()
         || !rt.service_gate.as_ref().is_some_and(|s| *s.borrow())
     {
         return;
@@ -1656,7 +1602,6 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let decision = if slot.is_none()
         || rt.active_session_client_id.lock().await.is_some()
-        || rt.code_active()
         || rt
             .state
             .lock()
@@ -1670,7 +1615,7 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         let (stop, interrupted) = tokio::sync::oneshot::channel();
         rt.lan_prompts.lock().unwrap().reviewing = Some((id.clone(), stop));
-        let pending = ask(rt, &id, &name, Some(tag), conn.clone());
+        let pending = ask(rt, &id, &name, tag, conn.clone());
         tokio::pin!(pending);
         tokio::select! {
             biased;
@@ -1691,7 +1636,7 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
         Decision::Allow(path) => approval::approval_path(&conn, Some(path)) == Some(path),
         _ => approval::verified(&conn).is_some(),
     };
-    complete_pairing(stream, rt, id, name, Pairing::Nearby(decision.reason(), Arc::new(valid))).await
+    complete_pairing(stream, rt, id, name, NearbyApproval(decision.reason(), Arc::new(valid))).await
 }
 
 /// Renames within the current step of this task. A slow disk then holds up only
@@ -1711,9 +1656,8 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     runtime: &Arc<HostRuntime>,
     client_id: String,
     client_name: String,
-    method: Pairing,
+    NearbyApproval(reason, check): NearbyApproval,
 ) {
-    // Redeem under the policy lock. Saving and network writes can take time.
     let current = runtime.state.lock().await;
     let host_id = current.host_id.clone();
     let host_name = current.host_name.clone();
@@ -1721,41 +1665,23 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     use tokio::io::AsyncReadExt;
     let full = runtime.slots_reserved(&current, &client_id);
     let nearby_idle = || {
-        let Pairing::Nearby(_, check) = &method else { return None };
         if !check() || runtime.service_gate.as_ref().is_some_and(|gate| !*gate.borrow()) {
             return None;
         }
         let codes = runtime.codes();
-        (codes.live.is_none() && !codes.legacy_guest && codes.reservation.is_none()).then_some(codes)
+        (codes.live.is_none() && !codes.session_key_guest && codes.reservation.is_none()).then_some(codes)
     };
     let retry = || runtime.retry_nearby(&client_id);
-    let reason = match &method {
-        Pairing::Code(code) => runtime.codes().redeem(code, full).err(),
-        Pairing::Nearby(reason, _) => {
-            if nearby_idle().is_none() {
-                if reason.is_none() {
-                    retry();
-                }
-                drop(current);
-                return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
-            }
-            reason.or_else(|| full.then_some("pairing_device_limit"))
+    if nearby_idle().is_none() {
+        if reason.is_none() {
+            retry();
         }
-    };
-    if let Some(reason) = reason {
         drop(current);
-        let _ = write_message(
-            stream,
-            &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
-                approved: false,
-                host_id: String::new(),
-                host_name: String::new(),
-                auth_token: None,
-                reason: Some(reason.into()),
-            })),
-        )
-        .await;
-        return;
+        return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
+    }
+    if let Some(reason) = reason.or_else(|| full.then_some("pairing_device_limit")) {
+        drop(current);
+        return reject_lan(stream, reason).await;
     }
 
     if !current.control_enabled || runtime.service_gate.as_ref().is_some_and(|s| !*s.borrow()) {
@@ -1768,8 +1694,6 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
         client_id: client_id.clone(), auth_token: token.clone(),
     }), Some(Arc::downgrade(&request)));
     drop(current);
-    #[cfg(test)]
-    crate::policy::pause_at(&runtime.saves.redeemed).await;
     let client = PairedClient {
         kind: Default::default(),
         client_id: client_id.clone(),
@@ -1790,13 +1714,9 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
         auth_token: Some(token),
         reason: None,
     }));
-    // The transaction outlives the request so a committed code grant is
-    // published, and an undelivered nearby grant is rolled back.
+    // The transaction outlives the request to roll back an undelivered grant.
     let (ready, handoff) = tokio::sync::oneshot::channel();
-    let nearby = match &method {
-        Pairing::Code(_) => None,
-        Pairing::Nearby(_, check) => Some(Nearby { check: check.clone(), ready }),
-    };
+    let nearby = Nearby { check: check.clone(), ready };
     let host = runtime.clone();
     let grant = generation.clone();
     let mut saved = tokio::spawn(async move { host.pair(client, nearby, grant).await });
@@ -1804,9 +1724,7 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
         biased;
         _ = stream.read_u8() => {
             // Before commit there is no rollback to restore the retry.
-            if matches!(method, Pairing::Nearby(..)) {
-                retry();
-            }
+            retry();
             return;
         }
         Some((Handoff { staged, receipt }, current)) = async {
@@ -1857,12 +1775,7 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     drop(request);
     drop(generation);
     match result.unwrap_or_else(|e| Err(e.to_string())) {
-        Ok(PairOutcome::Saved) => {
-            if matches!(method, Pairing::Code(_)) {
-                runtime.last_pair.send_replace(Some((Instant::now(), crate::local::label(&client_name))));
-                let _ = write_message(stream, &response).await;
-            }
-        }
+        Ok(PairOutcome::Saved) => {}
         Ok(PairOutcome::Undelivered) => return,
         Ok(PairOutcome::RouteChanged) => {
             retry();
@@ -1872,21 +1785,8 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             if let Err(e) = failure {
                 tracing::error!("failed to save paired client: {e}");
             }
-            if matches!(method, Pairing::Nearby(..)) {
-                retry();
-                return reject_lan(stream, "pairing_save_failed").await;
-            }
-            let _ = write_message(
-                stream,
-                &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
-                    approved: false,
-                    host_id: String::new(),
-                    host_name: String::new(),
-                    auth_token: None,
-                    reason: Some("pairing_save_failed".into()),
-                })),
-            ).await;
-            return;
+            retry();
+            return reject_lan(stream, "pairing_save_failed").await;
         }
     }
     tracing::info!(%client_id, %client_name, "approved pairing request");
@@ -2367,7 +2267,7 @@ async fn handle_control_session<S>(
                 if codes.live.as_ref().map(|(id,..)| *id) != lease {return}
                 *rt.desktop_session.lock().unwrap() = None;
                 *active = None;
-                codes.legacy_guest = false;
+                codes.session_key_guest = false;
                 codes.cleanup_started = None;
                 if let Some(id) = lease {
                     codes.live = None;
@@ -4492,7 +4392,7 @@ async fn approval_must_survive_store_commit_and_credential_handoff() {
             true
         };
         let (mut out, mut peer) = tokio::io::duplex(4096);
-        complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(valid))).await;
+        complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(valid))).await;
         let msg = read_message(&mut peer).await.unwrap().unwrap();
         let MessageBody::PairResponse(response) = msg.body else { panic!() };
         assert!(!response.approved && response.auth_token.is_none() && response.host_id.is_empty());
@@ -4512,9 +4412,8 @@ async fn nearby_approval_keeps_unused_short_code() {
         &[(std::net::Ipv4Addr::LOCALHOST, 1).into()],
     );
     let _code = rt.create_code(deskpane_code::Purpose::Temporary, false).await.unwrap();
-    assert!(!rt.code_active());
     let (mut out, mut peer) = tokio::io::duplex(4096);
-    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true))).await;
     assert!(matches!(read_message(&mut peer).await.unwrap().unwrap().body, MessageBody::PairResponse(r) if r.approved));
     assert_eq!(rt.codes().host.attempts(), Some((0, 0)));
 }
@@ -4523,7 +4422,7 @@ async fn nearby_approval_keeps_unused_short_code() {
 fn pairing_runtime(store: HostStore) -> HostRuntime {
     let state = store.load_state().unwrap();
     let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
-    HostRuntime::new(store, state, desktop, false, None)
+    HostRuntime::new(store, state, desktop, None)
 }
 
 #[cfg(target_os = "linux")]
@@ -4535,18 +4434,13 @@ async fn first_nearby_pairing_cannot_save_while_another_host_holds_the_lock() {
     other.lock_offline().unwrap();
     let rt = Arc::new(pairing_runtime(store.clone()));
     let (mut out, mut peer) = tokio::io::duplex(4096);
-    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true))).await;
     let msg = read_message(&mut peer).await.unwrap().unwrap();
     let MessageBody::PairResponse(response) = msg.body else { panic!() };
     assert_eq!(response.reason.as_deref(), Some("pairing_save_failed"));
     assert!(!response.approved && response.auth_token.is_none());
     assert!(store.read_state().unwrap().paired_clients.is_empty());
     assert!(rt.state.lock().await.paired_clients.is_empty());
-
-    // A first code-based grant needs no rollback after the save.
-    let code = rt.start_pairing_window(None, Duration::from_secs(60)).await;
-    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Code(code)).await;
-    assert_eq!(store.read_state().unwrap().paired_clients.len(), 1);
 }
 
 #[tokio::test]
@@ -4564,13 +4458,13 @@ async fn failed_nearby_handoff_allows_the_same_device_after_restart() {
         }
         true
     };
-    complete_pairing(&mut stalled, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(check))).await;
+    complete_pairing(&mut stalled, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(check))).await;
     assert!(rt.state.lock().await.paired_clients.is_empty());
     drop(rt);
     let restarted = Arc::new(pairing_runtime(store.clone()));
     assert!(restarted.state.lock().await.paired_clients.is_empty());
     let (mut out, mut peer) = tokio::io::duplex(4096);
-    complete_pairing(&mut out, &restarted, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    complete_pairing(&mut out, &restarted, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true))).await;
     let msg = read_message(&mut peer).await.unwrap().unwrap();
     let MessageBody::PairResponse(response) = msg.body else { panic!() };
     assert!(response.approved && response.auth_token.is_some());
@@ -4593,7 +4487,7 @@ async fn nearby_disconnect_before_commit_allows_only_the_same_peer_to_retry() {
         let pause = rt.store.stall_next_save();
         let mut pair = Box::pin(complete_pairing(
             &mut stream, &rt, "peer".into(), "Peer".into(),
-            Pairing::Nearby(None, Arc::new(move || check.load(Ordering::Acquire))),
+            NearbyApproval(None, Arc::new(move || check.load(Ordering::Acquire))),
         ));
         let resume = tokio::select! {
             _ = &mut pair => panic!("ended before commit"),
@@ -4623,7 +4517,7 @@ async fn cancelling_nearby_before_handoff_releases_the_lock_and_reservation() {
         let (mut out, _peer) = tokio::io::duplex(4096);
         let stall = rt.store.stall_next_save();
         let mut pair = Box::pin(complete_pairing(
-            &mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true)),
+            &mut out, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true)),
         ));
         let resume = tokio::select! {
             _ = &mut pair => panic!("ended before commit"),
@@ -4678,7 +4572,7 @@ async fn a_failed_nearby_response_keeps_the_slot_until_its_removal_is_saved() {
     let (mut full, _peer) = tokio::io::duplex(1);
     let stall = rt.store.stall_next_save();
     let mut pair = Box::pin(complete_pairing(
-        &mut full, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true)),
+        &mut full, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true)),
     ));
     let resume = tokio::select! {
         _ = &mut pair => panic!("ended before commit"),
@@ -4723,12 +4617,12 @@ async fn nearby_rechecks_desktop_after_the_last_route_check() {
     let check = move || {
         // A desktop starts during the route check just after the rename.
         if checks.fetch_add(1, Ordering::Relaxed) + 1 == 5 {
-            runtime.codes().legacy_guest = true;
+            runtime.codes().session_key_guest = true;
         }
         true
     };
     let (mut out, mut peer) = tokio::io::duplex(4096);
-    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(check))).await;
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(check))).await;
     let msg = read_message(&mut peer).await.unwrap().unwrap();
     let MessageBody::PairResponse(response) = msg.body else { panic!() };
     assert!(!response.approved && response.auth_token.is_none());
@@ -4745,7 +4639,7 @@ async fn nearby_client_can_leave_before_publication() {
     let (mut out, mut peer) = tokio::io::duplex(4096);
     let runtime = rt.clone();
     let pair = tokio::spawn(async move {
-        complete_pairing(&mut out, &runtime, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+        complete_pairing(&mut out, &runtime, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true))).await;
     });
     let publish = answered.await.unwrap();
     let msg = read_message(&mut peer).await.unwrap().unwrap();
@@ -4784,7 +4678,7 @@ async fn no_token_follows_a_disconnect_that_has_finished() {
         true
     };
     let (mut out, mut peer) = tokio::io::duplex(4096);
-    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(valid))).await;
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(valid))).await;
     let msg = read_message(&mut peer).await.unwrap().unwrap();
     let MessageBody::PairResponse(response) = msg.body else { panic!() };
     assert!(!response.approved && response.auth_token.is_none());
@@ -4803,7 +4697,7 @@ async fn shutdown_retries_a_rollback_that_fails_while_it_waits() {
     let (mut full, _peer) = tokio::io::duplex(1);
     let stall = rt.store.stall_next_save();
     let mut pair = Box::pin(complete_pairing(
-        &mut full, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true)),
+        &mut full, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true)),
     ));
     let resume = tokio::select! {
         _ = &mut pair => panic!("ended before commit"),
@@ -4832,14 +4726,10 @@ async fn shutdown_retries_a_rollback_that_fails_while_it_waits() {
 
 #[tokio::test]
 async fn a_received_token_survives_a_crash_of_the_host() {
-    for nearby in [false, true] {
+    {
         let dir = tempfile::tempdir().unwrap();
         let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
-        let method = if nearby {
-            Pairing::Nearby(None, Arc::new(|| true))
-        } else {
-            Pairing::Code(rt.start_pairing_window(None, Duration::from_secs(60)).await)
-        };
+        let method = NearbyApproval(None, Arc::new(|| true));
         let (mut out, mut peer) = tokio::io::duplex(4096);
         let pair = complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), method);
         tokio::pin!(pair);
@@ -4864,7 +4754,7 @@ async fn nearby_pairing_works_on_a_multi_threaded_runtime() {
     let runtime = rt.clone();
     let (mut out, mut peer) = tokio::io::duplex(4096);
     tokio::spawn(async move {
-        complete_pairing(&mut out, &runtime, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+        complete_pairing(&mut out, &runtime, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true))).await;
     }).await.unwrap();
     let msg = read_message(&mut peer).await.unwrap().unwrap();
     let MessageBody::PairResponse(response) = msg.body else { panic!() };
@@ -4880,7 +4770,7 @@ async fn stalled_session_ends_on_heartbeat_timeout_without_connection_close() {
     rt.heartbeat_timeout = Duration::from_millis(50);
     let rt = Arc::new(rt);
     let (mut out, mut peer) = tokio::io::duplex(4096);
-    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true))).await;
     let msg = read_message(&mut peer).await.unwrap().unwrap();
     let MessageBody::PairResponse(response) = msg.body else { panic!() };
     let token = response.auth_token.unwrap();
@@ -4910,10 +4800,9 @@ async fn stalled_session_ends_on_heartbeat_timeout_without_connection_close() {
 async fn a_device_back_before_its_pairing_is_listed_waits_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
-    let code = rt.start_pairing_window(None, Duration::from_secs(60)).await;
     let (mut out, _peer) = tokio::io::duplex(4096);
     let stall = rt.store.stall_next_save();
-    let pair = complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Code(code));
+    let pair = complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true)));
     tokio::pin!(pair);
     let resume = tokio::select! {
         _ = &mut pair => panic!("ended before commit"),
@@ -4953,7 +4842,7 @@ async fn a_nearby_device_back_right_after_the_answer_waits_and_can_be_removed() 
         let (mut out, mut peer) = tokio::io::duplex(4096);
         let runtime = rt.clone();
         let pair = tokio::spawn(async move {
-            complete_pairing(&mut out, &runtime, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+            complete_pairing(&mut out, &runtime, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true))).await;
         });
         let publish = answered.await.unwrap();
         let msg = read_message(&mut peer).await.unwrap().unwrap();
@@ -5009,7 +4898,7 @@ async fn nearby_sends_no_token_if_the_last_step_of_the_save_fails() {
     let (mut out, mut peer) = tokio::io::duplex(4096);
     let stall = rt.store.stall_next_save();
     let mut pair = Box::pin(complete_pairing(
-        &mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true)),
+        &mut out, &rt, "peer".into(), "Peer".into(), NearbyApproval(None, Arc::new(|| true)),
     ));
     let resume = tokio::select! {
         _ = &mut pair => panic!("ended before commit"),

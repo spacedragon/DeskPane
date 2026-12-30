@@ -1,5 +1,7 @@
 # Phase 3 Host integration
 
+This report records the phase 3 results. See [Pairing](../pairing.md) for current instructions.
+
 Review [#92](https://github.com/spacedragon/DeskPane/pull/92) and [#94](https://github.com/spacedragon/DeskPane/pull/94) together. The second draft completes the cancellation, reconciliation and media lifetime work. Do not ship the first draft on its own. This report covers the combined tree with the [approved design](../design/short-id-pairing.md), the updated Host core and the directory smoke test isolation from #91.
 
 ## Wiring checklist
@@ -33,7 +35,7 @@ Paths below are relative to `host/crates/deskpane-host/src`. Integration test na
 | 23 | An idle-only request slot prevents queued clicks. `finish_change` reports failure, limit or success. The number cache refreshes before notification. Only an ambiguous rotation suspends the last number. A failed pre-send save cancels a click and preserves PUT backoff. Staleness is a warning. | `unsent_change_keeps_number_but_lost_reply_hides_it`, `one_click_gets_one_answer_even_on_clock_or_conflict`, `local_directory_and_number_retry`, core `randomized_clicks_are_single_use_and_puts_survive` |
 | 24 | Relay-off prevents reporter startup and writes a disabled marker. Missing routes pass None. A restored marker signals re-enable once. Only a durably acknowledged ordinary PUT clears it. | `only_explicit_reenable_reports_again`, `background_directory` inside the local relay test, core `reenable_put_survives_restart` |
 | 25 | `server.rs` passes the canonical source IP. `short_id::initial` caps requests per source, selects the matching address family's UDP port and retains key and port on pass exhaustion. | `locate_uses_only_the_tls_peer_address_family`, `locate_exhaustion_and_frame_limit`, `tls_locate_to_quic_and_outside_budget` |
-| 26 | Deferred to phase 8. Only QUIC can run the new code exchange. TLS carries locate and legacy requests. | `tls_locate_to_quic_and_outside_budget` |
+| 26 | Deferred to phase 8. In phase 3 only QUIC supported the new code exchange. TLS carried locate requests and a pairing request that has since been retired. | `tls_locate_to_quic_and_outside_budget` |
 | 27 | The client finish and Host result both use protocol name cleanup. | `quic_retry_and_takeover`, protocol `sanitize_before_client_finish`, `cleaned_host_names_fit_the_result_frame` |
 | 28 | `display_name` prefixes iroh names with kind and eight key characters. Device and guest JSON include kind and the full identifier. Legacy TLS identifiers have no verified iroh key. | `browser_scope_and_host_diagnostics`, `console_ends_only_named_guest` |
 
@@ -71,7 +73,7 @@ The following cases failed on the earlier implementation. The input tests exerci
 | A standalone viewer reconnects with input paused | `review_pause_allows_paired_viewers` checks disabled control in Welcome. `control_on_restores_input_for_a_paired_viewer` checks suppressed input while paused and restored input on the same connection after `control on`. Managed shutdown retains its separate access gate. |
 | Route selection is incomplete | Up to eight discoveries can wait four seconds for selection and neighbor verification. `non_lan_discovery_returns_without_charging` checks immediate rejection of a selected loopback route without spending an attempt. |
 | An unknown Hello queues behind storage | `review_unknown_hello_skips_disk` stalls a real write and requires rejection before releasing it. External additions become visible through the policy watcher. |
-| A failed legacy request discloses the Host | `review_rejection_hides_host` checks both identity fields on six-digit and session-key rejection. |
+| A rejected request discloses the Host | In phase 3, `review_rejection_hides_host` checked both identity fields on rejected pairing and session key requests. It now covers session keys. `invalid_codes_and_unauthenticated_messages_never_grant_access` checks rejection of the retired request. |
 | A duplicate withdrawal replaces the pending operation | Policy `review_repeated_withdrawal_waits_for_disk` verifies the stored value. `stale_removal_after_watcher_and_repair` independently protects replacement credentials. |
 | A failed handoff leaves a core pairing | `review_undelivered_approval_leaves_no_pairing` drops the receiver and checks the core index. |
 | Input holds the pairing lock | `quic_input_takeover` and `rtc_input_takeover` probe the mutex inside key injection, stall the sender, submit late input and verify exactly one press and release. The gamepad branch uses the same short check. |

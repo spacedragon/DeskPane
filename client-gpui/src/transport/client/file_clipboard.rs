@@ -102,7 +102,7 @@ async fn exercise(managed: bool) {
     });
     store.save_state(&state).unwrap();
     let desktop = Arc::new(MockDesktopBackend::default());
-    let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+    let mut runtime = HostRuntime::new(store, state, desktop.clone(), None);
     runtime.file_transfer_root = Some(root.path().to_owned());
     runtime.service_clipboard = Some(ServiceClipboard::new(false, || true));
     if managed {
@@ -362,7 +362,7 @@ async fn no_clipboard_capability_without_a_local_clipboard() {
     let store = HostStore::new(root.path()).unwrap();
     let state = store.load_state().unwrap();
     let desktop = Arc::new(MockDesktopBackend::default());
-    let runtime = Arc::new(HostRuntime::new(store, state, desktop, false, None));
+    let runtime = Arc::new(HostRuntime::new(store, state, desktop, None));
     for supported in [false, true] {
         let (tx, wire) = async_channel::unbounded();
         let (client, _events) = HostSessionClient::new(Arc::new(Loopback(tx, runtime.clone())));

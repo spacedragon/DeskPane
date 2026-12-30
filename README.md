@@ -99,19 +99,19 @@ Run the Windows Host helper on Windows (or with `--mock-desktop` for explicit si
 
 ```bash
 cd host
-cargo run -p deskpane-host -- serve --listen 0.0.0.0:39450 --open-pairing
+cargo run -p deskpane-host -- serve --listen 0.0.0.0:39450
 ```
 
-Starting the Host without a subcommand behaves like `serve`. To issue a code, type `pair` in the console or pass `serve --open-pairing` explicitly. Keep console output private.
+Starting the Host without a subcommand behaves like `serve`. Type `code` for a temporary visit or `code --long-term` for a saved pairing. Keep console output private.
 
 Interactive console commands while serving
-`ticket` | `pair` | `session-key` | `session-end` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
+`ticket` | `code` | `code --long-term` | `code-status` | `code-cancel` | `session-key` | `session-end` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
 
 On a standalone console Host, `control off` pauses remote input. Paired devices can still view the desktop except on Linux, where screen sharing also stops. Use `control on` to resume or `quit` to stop all access. See [console commands](docs/pairing.md#console).
 
 #### One-time codes on the console Host
 
-These commands need a client that speaks [the one-time code protocol](protocol/schema.md#one-time-code-exchange-v1). For released clients, keep using `pair`, nearby approval or a session key.
+The app and browser use the [one-time code protocol](protocol/schema.md#one-time-code-exchange-v1).
 
 | Command | Effect |
 | --- | --- |
@@ -122,23 +122,23 @@ These commands need a client that speaks [the one-time code protocol](protocol/s
 | `devices` and `revoke <id>` | List saved devices and remove a pairing. |
 | `number` and `change-number` | Show the confirmed short number or request a replacement once. If the result is uncertain, check the number again before sharing it. |
 
-A new code lasts ten minutes. Generating another code, including a legacy six-digit code, replaces the unused one. Short number, nearby discovery and manual IP share the same code and attempt counts. A guest can reconnect for five minutes after disconnecting. Only one desktop can be open. A paired device can explicitly take over from a guest. Automatic reconnect cannot take over. Wait for guest cleanup before creating a long-term code.
+A new code lasts ten minutes. Generating another code replaces the unused one. Short number, nearby discovery and manual IP share the same code and attempt counts. A guest can reconnect for five minutes after disconnecting. Only one desktop can be open. A paired device can explicitly take over from a guest. Automatic reconnect cannot take over. Wait for guest cleanup before creating a long-term code.
 
 The Host reports its public key and home relay to `https://id.deskpane.app` when registering or maintaining a number. Configure `directory_url` in `iroh.json` and restart to use another HTTPS service. Set it to `"off"` to disable reporting. Disabling the relay also stops reporting. LAN pairing remains available during directory outages. Remove paired browsers before downgrading to a version that discards device types.
 
 #### GPUI pairing over iroh or TLS
 
-The Windows Host also runs an iroh listener by default. In DeskPane, click **+** to add a Host. Choose **Discover** (自动发现) to select a nearby Host and compare its EndpointId with the Host console, **Connection code** (连接码) to paste an `endpoint…` string received through a trusted channel, or **Manual IP** (手动 IP) to use the existing TLS address, port and optional certificate pin. On macOS, allow local network access for discovery.
+Click **+** and enter the Host's short number and code. You can also select a Host under **Discover** or enter an address and port under **Manual IP**. All three methods use the same code. On macOS, allow local network access for discovery.
 
-For Windows and Linux Hosts running the app on a directly connected private IPv4 LAN, selecting a nearby Host sends a pairing request. Compare both groups of digits on the two screens and approve on the Host only if they match. The request expires after 30 seconds and can stay open across a brief network change. If the connection breaks, compare the new digits when you try again. With the Windows service, approval requires an administrator and grants access across users, including login and elevated desktops where Windows permits it.
+For Windows and Linux Hosts running the app on a directly connected private IPv4 LAN, choosing **Request approval** for a nearby Host sends a pairing request. Compare both groups of digits on the two screens and approve on the Host only if they match. The request expires after 30 seconds and can stay open across a brief network change. If the connection breaks, compare the new digits when you try again. With the Windows service, approval requires an administrator and grants access across users, including login and elevated desktops where Windows permits it.
 
-For manual addresses and tickets, run `pair` on the Host and enter the six digits on the client. No further approval is needed on updated Hosts. Prefer a trusted ticket or a pinned certificate. See [Pairing](docs/pairing.md) for the five-minute limit, security and older Hosts.
+If only TCP is available, use **Manual IP** with a long-term code. See [Pairing](docs/pairing.md) for the access each option grants.
 
-Run `ticket` for fresh routes. Copy just the `ticket` value, never the ready JSON containing the pairing code. The ticket includes the public EndpointId and network addresses, which can reveal LAN addresses. For remote access check that `relay_url` is populated. The Host may still be joining a relay when it first prints the banner. The default QUIC UDP port follows the TCP listen port (normally 39450). An explicit `bind_port` in the Host configuration overrides it. Zero selects an ephemeral port. If the fixed UDP port is in use or the system denies it, the Host selects a free port and logs the actual UDP port for each address family in a startup warning. Permit UDP traffic on the intended private network.
+Run `ticket` for fresh routes. Treat the route information as private. The ticket includes the public EndpointId and network addresses, which can reveal LAN addresses. For remote access check that `relay_url` is populated. The Host may still be joining a relay when it first prints the banner. The default QUIC UDP port follows the TCP listen port (normally 39450). An explicit `bind_port` in the Host configuration overrides it. Zero selects an ephemeral port. If the fixed UDP port is in use or the system denies it, the Host selects a free port and logs the actual UDP port for each address family in a startup warning. Permit UDP traffic on the intended private network.
 
 **Discovery and reconnect.** Both ends use `_deskpane-v2._udp` DNS-SD on available IPv4 and IPv6 interfaces. They also support the original `_deskpane._udp` announcements. Only IP hints are accepted from multicast. Automatic announcements exclude recognized tunnels and the 198.18.0.0/15 benchmark range used by some proxies. Manual routes and trusted VPN addresses remain usable.
 
-Entering the desktop starts one connection for the paired identity. It tries the saved addresses and known relays while LAN discovery runs. QUIC prefers direct paths. Closing the session cancels the dial. Successful authentication refreshes the saved routes using the working direct address and, with upgraded Hosts, an optional Ticket in `Welcome`. This can add a relay for later remote use. If the saved Ticket lacks a relay and the Host is unreachable on all other paths, obtain a current Ticket through a trusted channel. The client never guesses a relay from the public pool.
+Entering the desktop starts one connection for the paired identity. It tries the saved addresses and known relays while LAN discovery runs. QUIC prefers direct paths. Closing the session cancels the dial. Successful authentication refreshes the saved routes using the working direct address and, with upgraded Hosts, an optional Ticket in `Welcome`. This can add a relay for later remote use. If the saved Ticket lacks a relay and the Host is unreachable on all other paths, connect on the same network to refresh the routes. The client never guesses a relay from the public pool.
 
 Configure iroh separately by placing `iroh.json` next to `host_state.json` in the Host state directory (normally `%APPDATA%\DeskPane`) and restarting the Host.
 
@@ -210,22 +210,20 @@ Or package a standalone macOS `.app` bundle (recommended so macOS grants UVC cap
 open dist/legacy/DeskPane.app
 ```
 
-### 3. End-to-End Local TLS Smoke Test (Rust Host <-> Swift Client)
+### 3. End-to-End Local TLS Smoke Test
 
-Terminal 1 (start Rust Host in mock desktop mode on localhost):
+Start a mock Host with a disposable profile.
 ```bash
 cd host
 STATE="$(mktemp -d)" || exit 1
 printf '%s\n' '{"enabled":false}' > "$STATE/iroh.json" || exit 1
 cargo run -p deskpane-host -- --state-dir "$STATE" --mock-desktop serve \
-  --listen 127.0.0.1:39450 --pairing-code 482913 --print-ready-json
+  --listen 127.0.0.1:39450 --print-ready-json
 ```
 
-Terminal 2 (pair, connect over TLS with SHA-256 certificate pinning, test ping/input/release/clipboard):
-```bash
-cd client-macos
-swift run DeskPaneCLI smoke --host 127.0.0.1 --port 39450 --fingerprint <cert_fingerprint_from_json> --code 482913
-```
+Type `code --long-term` in the Host console. Use a test profile in the desktop app to connect to `127.0.0.1:39450` with **Manual IP** and the displayed code. Type `quit` when finished.
+
+The Swift client can reconnect to saved devices. The [CI smoke test](.github/workflows/ci.yml) seeds an isolated `swift-smoke` device and passes its token to DeskPaneCLI through `DESKPANE_SMOKE_TOKEN` to test pinned TLS, input and clipboard sync.
 
 ## Releasing
 

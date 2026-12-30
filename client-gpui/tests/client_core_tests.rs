@@ -513,6 +513,9 @@ fn session_lifecycle_auto_disconnects_on_exit_and_guards_stale_events() {
     assert_eq!(lifecycle.host_link, HostLink::Connecting);
 }
 
+#[path = "support/exchange.rs"]
+mod exchange;
+
 #[tokio::test]
 async fn end_to_end_tls13_pair_connect_and_control_against_real_deskpane_host() {
     let tmp = tempfile::tempdir().unwrap();
@@ -535,10 +538,7 @@ async fn end_to_end_tls13_pair_connect_and_control_against_real_deskpane_host() 
     };
     let desktop = Arc::new(MockDesktopBackend::default());
     store.save_state(&state).unwrap();
-    let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), true, None));
-    let pairing_code = runtime
-        .start_pairing_window(Some("123456".into()), Duration::from_secs(60))
-        .await;
+    let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), None));
 
     let server = start_tls_server("127.0.0.1:0", &identity, runtime.clone())
         .await
@@ -556,36 +556,18 @@ async fn end_to_end_tls13_pair_connect_and_control_against_real_deskpane_host() 
     let err = transport.connect(&bad_target).await.err().unwrap();
     assert!(matches!(err, TransportError::FingerprintMismatch { .. }));
 
-    // 2. Pair with valid 6-digit code & pinned SHA-256 fingerprint.
-    let pair_out = HostSessionClient::pair_async(
-        transport.clone(),
-        "127.0.0.1".into(),
-        port,
-        Some(host_fp.clone()),
-        "client-gpui-test".into(),
-        "MacTest".into(),
-        pairing_code,
-    )
-    .await
-    .unwrap();
-    assert!(pair_out.approved);
-    assert_eq!(pair_out.host_name, "TEST-ExampleHost");
-    let token = pair_out.auth_token.expect("missing auth token");
-
-    // 3. Connect full control session and verify Welcome + InputEvent + SelectDisplay + Pong.
+    // Pair by address and reconnect with the device identity proven over TLS.
+    let code = runtime.create_code(deskpane_code::Purpose::LongTerm, false).await.unwrap();
+    let mut record = exchange::pair(
+        deskpane_gpui::transport::IrohTransport::new(tmp.path().join("client.key")),
+        "MacTest", deskpane_gpui::transport::code::Way::Address { host: "127.0.0.1".into(), port },
+        code.to_string()).await;
+    assert_eq!(record.cert_fingerprint, host_fp);
+    assert_eq!(record.host_name, "TEST-ExampleHost");
+    record.clipboard_enabled = true;
     let (client, event_rx) = HostSessionClient::new(transport);
     client.connect(
-        PairedHostRecord {
-            host_id: pair_out.host_id,
-            host_name: pair_out.host_name,
-            address: "127.0.0.1".into(),
-            port,
-            cert_fingerprint: host_fp,
-            auth_token: token,
-            clipboard_enabled: true,
-            selected_display_id: None,
-            client_id: None,
-        },
+        record,
         "client-gpui-test".into(),
         "MacTest".into(),
     );
@@ -693,10 +675,7 @@ async fn end_to_end_session_lifecycle_binds_tls_host_link_to_desktop_session() {
     };
     let desktop = Arc::new(MockDesktopBackend::default());
     store.save_state(&state).unwrap();
-    let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), true, None));
-    let pairing_code = runtime
-        .start_pairing_window(Some("654321".into()), Duration::from_secs(60))
-        .await;
+    let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), None));
 
     let server = start_tls_server("127.0.0.1:0", &identity, runtime.clone())
         .await
@@ -704,30 +683,13 @@ async fn end_to_end_session_lifecycle_binds_tls_host_link_to_desktop_session() {
     let port = server.local_addr.port();
     let transport: Arc<dyn HostTransport> = Arc::new(TlsTcpTransport);
 
-    let pair_out = HostSessionClient::pair_async(
-        transport.clone(),
-        "127.0.0.1".into(),
-        port,
-        Some(host_fp.clone()),
-        "client-auto-test".into(),
-        "MacAutoTest".into(),
-        pairing_code,
-    )
-    .await
-    .unwrap();
-    assert!(pair_out.approved);
-
-    let record = PairedHostRecord {
-        host_id: pair_out.host_id,
-        host_name: pair_out.host_name,
-        address: "127.0.0.1".into(),
-        port,
-        cert_fingerprint: host_fp,
-        auth_token: pair_out.auth_token.expect("missing auth token"),
-        clipboard_enabled: true,
-        selected_display_id: Some("DISPLAY1".into()),
-        client_id: None,
-    };
+    let code = runtime.create_code(deskpane_code::Purpose::LongTerm, false).await.unwrap();
+    let mut record = exchange::pair(
+        deskpane_gpui::transport::IrohTransport::new(tmp.path().join("client.key")),
+        "MacAutoTest", deskpane_gpui::transport::code::Way::Address { host: "127.0.0.1".into(), port },
+        code.to_string()).await;
+    assert_eq!(record.cert_fingerprint, host_fp);
+    record.clipboard_enabled = true;
 
     let (client, event_rx) = HostSessionClient::new(transport);
     let mut lifecycle = SessionLifecycle::new();

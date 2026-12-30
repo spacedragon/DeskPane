@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_channel::{Receiver, Sender};
 use deskpane_protocol::{
     AudioStreamStatus, Capabilities, ClipboardAck, ClipboardUpdate,
-    ControlState as WireControlState, DisplayInfo, DisplayState, Hello, MessageBody, PairRequest,
+    ControlState as WireControlState, DisplayInfo, DisplayState, Hello, MessageBody,
     Ping, PrioritizedOutboundQueue, VideoStreamStatus, Welcome, WireMessage, read_message,
     write_message,
 };
@@ -212,7 +212,6 @@ pub enum HostClientEvent {
         reason: String,
     },
     PairWaiting(u64, String),
-    PairApprovalNeeded(u64),
     PairFinished(u64, Result<PairOutcome, String>),
     /// After a failure also with the attempts that are still on disk.
     CodeFinished(
@@ -1938,15 +1937,12 @@ impl HostSessionClient {
         }
     }
 
-    /// Runs a one-shot pairing request asynchronously and emits `HostClientEvent::PairFinished`.
-    pub fn pair(
+    /// Ask the selected nearby Host to compare a verification tag.
+    pub fn pair_nearby(
         &self,
         address: String,
-        port: u16,
-        expected_fingerprint: Option<String>,
-        client_id: String,
+        pin: String,
         client_name: String,
-        pairing_code: Option<String>,
         generation: u64,
     ) {
         self.cancel_pairing();
@@ -1956,14 +1952,10 @@ impl HostSessionClient {
             let res = perform_pairing(
                 transport,
                 address,
-                port,
-                expected_fingerprint,
-                client_id,
+                pin,
                 client_name,
-                pairing_code.map_or_else(
-                    || PairMode::Lan(generation, event_tx.clone()),
-                    |code| PairMode::Code(code, Some((generation, event_tx.clone()))),
-                ),
+                generation,
+                event_tx.clone(),
             )
             .await;
             let _ = event_tx
@@ -2001,28 +1993,6 @@ impl HostSessionClient {
             task.abort();
         }
     }
-
-    /// Blocking/async helper for tests and direct callers.
-    pub async fn pair_async(
-        transport: Arc<dyn HostTransport>,
-        address: String,
-        port: u16,
-        expected_fingerprint: Option<String>,
-        client_id: String,
-        client_name: String,
-        pairing_code: String,
-    ) -> Result<PairOutcome, String> {
-        perform_pairing(
-            transport,
-            address,
-            port,
-            expected_fingerprint,
-            client_id,
-            client_name,
-            PairMode::Code(pairing_code, None),
-        )
-        .await
-    }
 }
 
 impl Drop for HostSessionClient {
@@ -2032,33 +2002,24 @@ impl Drop for HostSessionClient {
     }
 }
 
-enum PairMode {
-    Code(String, Option<(u64, Sender<HostClientEvent>)>),
-    Lan(u64, Sender<HostClientEvent>),
-}
-
 async fn perform_pairing(
     transport: Arc<dyn HostTransport>,
     address: String,
-    port: u16,
-    expected_fingerprint: Option<String>,
-    client_id: String,
+    pin: String,
     client_name: String,
-    mode: PairMode,
+    generation: u64,
+    tx: Sender<HostClientEvent>,
 ) -> Result<PairOutcome, String> {
-    let mut target = TransportTarget::new(address, port, expected_fingerprint);
-    target.lan_approval = matches!(mode, PairMode::Lan(..));
-    if target.lan_approval
-        && (!target.address.starts_with(deskpane_iroh::PREFIX)
-            || target.expected_fingerprint.is_none())
-    {
+    let mut target = TransportTarget::new(address, 0, Some(pin));
+    target.lan_approval = true;
+    if !target.address.starts_with(deskpane_iroh::PREFIX) {
         return Err(tr::reselect_lan_device().into());
     }
-    let first = pair_once(&*transport, &target, &client_id, &client_name, &mode).await?;
+    let first = pair_once(&*transport, &target, &client_name, generation, &tx).await?;
     // Only a pinned peer's explicit pre-review failure is safe to redial.
     // The first endpoint has already been dropped. No retry on EOF or a decision.
-    if target.lan_approval && first.route_pending() {
-        return pair_once(&*transport, &target, &client_id, &client_name, &mode).await;
+    if first.route_pending() {
+        return pair_once(&*transport, &target, &client_name, generation, &tx).await;
     }
     Ok(first)
 }
@@ -2101,69 +2062,6 @@ fn only_a_negative_pre_review_route_result_permits_redial() {
     outcome.approved = false;
     outcome.auth_token = Some(String::new());
     assert!(!outcome.route_pending());
-}
-
-#[tokio::test]
-async fn a_slow_legacy_host_can_approve_the_original_code_request() {
-    use crate::transport::{BoxFuture, TransportError};
-    struct Legacy;
-    impl HostTransport for Legacy {
-        fn name(&self) -> &'static str {
-            "legacy"
-        }
-        fn connect<'a>(
-            &'a self,
-            _: &'a TransportTarget,
-        ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
-            Box::pin(async {
-                let (client, mut host) = tokio::io::duplex(4096);
-                tokio::spawn(async move {
-                    let request = read_message(&mut host).await.unwrap().unwrap();
-                    assert!(
-                        matches!(request.body, MessageBody::PairRequest(r) if r.pairing_code == "123456")
-                    );
-                    let reply = deskpane_protocol::PairResponse {
-                        approved: true,
-                        host_id: "legacy".into(),
-                        host_name: "Host".into(),
-                        auth_token: Some("token".into()),
-                        reason: None,
-                    };
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    write_message(
-                        &mut host,
-                        &WireMessage::v1(MessageBody::PairResponse(reply)),
-                    )
-                    .await
-                    .unwrap();
-                });
-                Ok(ConnectedTransport {
-                    stream: Box::new(client),
-                    transport_kind: TransportKind::Lan,
-                    peer_fingerprint: "ab".repeat(32),
-                    endpoint: None,
-                    iroh_connection: None,
-                })
-            })
-        }
-    }
-    let (client, events) = HostSessionClient::new(Arc::new(Legacy));
-    client.pair(
-        "localhost".into(),
-        39450,
-        None,
-        "id".into(),
-        "Visitor".into(),
-        Some("123456".into()),
-        7,
-    );
-    assert!(matches!(
-        events.recv().await,
-        Ok(HostClientEvent::PairApprovalNeeded(7))
-    ));
-    assert!(
-        matches!(events.recv().await, Ok(HostClientEvent::PairFinished(7, Ok(r))) if r.approved)
-    );
 }
 
 // The stream can still contain a complete authenticated frame after QUIC
@@ -2251,100 +2149,54 @@ mod nearby_final {
 async fn pair_once(
     transport: &dyn HostTransport,
     target: &TransportTarget,
-    client_id: &str,
     client_name: &str,
-    mode: &PairMode,
+    generation: u64,
+    tx: &Sender<HostClientEvent>,
 ) -> Result<PairOutcome, String> {
     let mut connected = transport.connect(target).await.map_err(|e| e.to_string())?;
     let cert_fingerprint = connected.peer_fingerprint.clone();
 
-    let mut lan_path = None;
-    match mode {
-        PairMode::Lan(generation, tx) => {
-            let c = connected
-                .iroh_connection
-                .as_ref()
-                .ok_or(tr::lan_unverifiable())?;
-            if c.remote_id().to_string() != cert_fingerprint
-                || target.expected_fingerprint.as_ref() != Some(&cert_fingerprint)
-            {
-                return Err(tr::lan_identity_changed().into());
-            }
-            let path = deskpane_iroh::approval::verified_path(c).ok_or(tr::lan_direct_lost())?;
-            let sa = path.peer();
-            let addr = deskpane_iroh::parse_ticket(
-                target
-                    .address
-                    .strip_prefix(deskpane_iroh::PREFIX)
-                    .ok_or(tr::rediscover_device())?,
-            )?;
-            if addr.id != c.remote_id() || !addr.ip_addrs().any(|a| *a == sa) {
-                return Err(tr::lan_address_mismatch().into());
-            }
-            lan_path = Some((c, deskpane_iroh::approval::Review::client(path)));
-            let tag = deskpane_iroh::approval::send(&mut connected.stream, c, client_name).await?;
-            tx.send(HostClientEvent::PairWaiting(*generation, tag))
-                .await
-                .map_err(|_| tr::pairing_cancelled_here())?;
-        }
-        PairMode::Code(pairing_code, _) => {
-            let clean_code: String = pairing_code
-                .trim()
-                .chars()
-                .filter(|c| *c != '-' && !c.is_whitespace())
-                .collect();
-
-            if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(tr::enter_six_digits().into());
-            }
-            let req = WireMessage::v1(MessageBody::PairRequest(PairRequest {
-                client_id: connected.client_id(client_id.to_owned()),
-                client_name: client_name.to_owned(),
-                pairing_code: clean_code,
-            }));
-            write_message(&mut connected.stream, &req)
-                .await
-                .map_err(|e| tr::pair_send_failed(&e))?;
-        }
+    let c = connected
+        .iroh_connection
+        .as_ref()
+        .ok_or(tr::lan_unverifiable())?;
+    if c.remote_id().to_string() != cert_fingerprint
+        || target.expected_fingerprint.as_ref() != Some(&cert_fingerprint)
+    {
+        return Err(tr::lan_identity_changed().into());
     }
+    let path = deskpane_iroh::approval::verified_path(c).ok_or(tr::lan_direct_lost())?;
+    let sa = path.peer();
+    let addr = deskpane_iroh::parse_ticket(
+        target
+            .address
+            .strip_prefix(deskpane_iroh::PREFIX)
+            .ok_or(tr::rediscover_device())?,
+    )?;
+    if addr.id != c.remote_id() || !addr.ip_addrs().any(|a| *a == sa) {
+        return Err(tr::lan_address_mismatch().into());
+    }
+    let mut review = deskpane_iroh::approval::Review::client(path);
+    let tag = deskpane_iroh::approval::send(&mut connected.stream, c, client_name).await?;
+    tx.send(HostClientEvent::PairWaiting(generation, tag))
+        .await
+        .map_err(|_| tr::pairing_cancelled_here())?;
     let response =
         tokio::time::timeout(Duration::from_secs(65), read_message(&mut connected.stream));
-    let msg = if let Some((conn, review)) = &mut lan_path {
-        nearby_reply(response, review.watch(conn)).await?
-    } else if let PairMode::Code(_, Some((generation, tx))) = mode {
-        // rc.5 has no intermediate response. If the reply is slow, show a
-        // hint while continuing the same read, even across a partial frame.
-        tokio::pin!(response);
-        tokio::select! {
-            biased;
-            result = &mut response => result,
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                let _ = tx.try_send(HostClientEvent::PairApprovalNeeded(*generation));
-                response.await
-            }
-        }
-    } else {
-        response.await
-    }
+    let msg = nearby_reply(response, review.watch(c)).await?
     .map_err(|_| tr::pair_confirm_timeout().to_string())?
-    .map_err(|e| if target.lan_approval {
+    .map_err(|_| {
         tracing::warn!("nearby pairing: reply read failed");
         tr::lan_path_lost().to_string()
-    } else {
-        tr::pair_read_failed(&e)
     })?
-    .ok_or_else(|| if target.lan_approval {
+    .ok_or_else(|| {
         tracing::warn!("nearby pairing: stream ended before reply");
         tr::lan_pair_closed_early().to_string()
-    } else {
-        tr::host_closed_before_paired().to_string()
     })?;
 
     // Trust the pinned stream and the host's checked handoff. Use only
     // evidence gathered during review, never a fresh sample after delivery.
-    if let Some((_, review)) = lan_path
-        && matches!(&msg.body, MessageBody::PairResponse(r) if r.approved)
-    {
+    if matches!(&msg.body, MessageBody::PairResponse(r) if r.approved) {
         tracing::info!(path = ?review.reply_path(), "nearby pairing: received approval");
         if *review.reply_path() == deskpane_iroh::approval::ReplyPath::Changed {
             tracing::warn!("nearby pairing: unverified path change during review");
@@ -2354,13 +2206,7 @@ async fn pair_once(
     match msg.body {
         MessageBody::PairResponse(resp) => Ok(PairOutcome {
             approved: resp.approved,
-            host_id: if connected.transport_kind == TransportKind::Iroh {
-                format!("iroh:{cert_fingerprint}")
-            } else if resp.host_id.starts_with(deskpane_iroh::PREFIX) {
-                return Err(tr::tls_identity_invalid().into());
-            } else {
-                resp.host_id
-            },
+            host_id: format!("iroh:{cert_fingerprint}"),
             host_name: resp.host_name,
             auth_token: resp.auth_token,
             cert_fingerprint,

@@ -527,13 +527,13 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const problem = () => page.locator('#key-status').textContent();
     for (const [text, reason] of [
       ['hello', /not a complete session key/], [key.slice(0, -1), /not a complete session key/],
-      ['endpointabc', /for pairing the DeskPane app/], [`123456 192.168.1.5:39400`, /for pairing the DeskPane app/],
+      ['endpointabc', /not a complete session key/], [`123456 192.168.1.5:39400`, /not a complete session key/],
     ]) {
       await page.fill('#key', text);
       assert.match(await problem(), reason);
     }
     await page.selectOption('#language', 'zh-Hans');
-    assert.match(await problem(), /用于配对 DeskPane 应用/);
+    assert.match(await problem(), /不是完整的会话密钥/);
     await page.selectOption('#language', 'en');
     await page.fill('#key', '');
     await page.click('#go');

@@ -419,14 +419,6 @@ message!(pairing_cancelled_here,
     "Pairing was cancelled",
     "已取消配对",
     "已取消配對");
-message!(enter_six_digits,
-    "Enter the 6-digit pairing code",
-    "请输入 6 位数字配对码",
-    "請輸入 6 位數配對碼");
-message!(pair_send_failed(e: Display),
-    "Could not send the pairing request: {e}",
-    "发送配对请求失败: {e}",
-    "傳送配對要求失敗：{e}");
 message!(lan_path_lost,
     "The direct LAN connection was interrupted. Start pairing again once the network is stable",
     "局域网直连已中断，请在网络稳定后重新发起配对",
@@ -435,22 +427,10 @@ message!(pair_confirm_timeout,
     "The Host did not confirm the pairing in time",
     "等待主机确认配对超时",
     "等待主機確認配對逾時");
-message!(pair_read_failed(e: Display),
-    "Could not read the pairing reply: {e}",
-    "读取配对响应失败: {e}",
-    "讀取配對回應失敗：{e}");
 message!(lan_pair_closed_early,
     "The LAN pairing connection closed before a decision arrived. Check the Host and the direct network, then search again",
     "局域网配对连接提前关闭，未收到审批结果，请检查主机服务和直连网络后重新发现",
     "區域網路配對連線提前關閉，未收到審核結果，請檢查主機服務和網路後重新探索");
-message!(host_closed_before_paired,
-    "The Host closed the connection before pairing finished",
-    "主机在配对完成前关闭了连接",
-    "主機在配對完成前關閉了連線");
-message!(tls_identity_invalid,
-    "The TLS identity of the Host is invalid",
-    "主机的 TLS 身份无效",
-    "主機的 TLS 身分無效");
 message!(pair_reply_unexpected,
     "Unexpected pairing reply. Check the Host version",
     "收到异常配对响应，请检查主机版本",
@@ -912,10 +892,6 @@ message!(pairing_save_failed,
     "The Host could not save the pairing. Check the Host and try again",
     "主机未能保存配对，请检查主机状态后重试",
     "主機未能儲存配對，請檢查主機狀態後重試");
-message!(pairing_code_invalid,
-    "The pairing code is wrong or has expired. Get a new one",
-    "配对码错误或已失效，请重新获取",
-    "配對碼錯誤或已失效，請重新取得");
 message!(pairing_incomplete,
     "Pairing did not finish. Check the message on the Host",
     "配对未完成，请核对主机的提示",
@@ -1116,10 +1092,6 @@ message!(generate_again,
     "New code",
     "重新生成",
     "重新產生");
-message!(generate_code,
-    "Create pairing code",
-    "生成配对码",
-    "產生配對碼");
 message!(pair_new_device,
     "Pair a new device",
     "配对新设备",
@@ -1128,34 +1100,14 @@ message!(expires_in(minutes: Display, seconds: Display),
     "Expires in {minutes}:{seconds:02}",
     "{minutes}:{seconds:02} 后失效",
     "{minutes}:{seconds:02} 後失效");
-message!(paired_with(name: Display),
-    "Paired with {name}",
-    "已与 {name} 配对",
-    "已與 {name} 配對");
 message!(service_code_warning,
     "Once paired, this device can control the entire computer, including the lock screen and administrator windows.",
     "配对后，对方可控制整台电脑，包括锁屏和管理员窗口。",
     "配對後，對方可控制整台電腦，包括鎖定畫面和系統管理員視窗。");
-message!(code_secret,
-    "Anyone with this code can pair. Keep it private.",
-    "拿到配对码即可配对，请勿泄露。",
-    "取得配對碼即可配對，請勿外洩。");
 message!(code_unavailable,
     "Cannot create a code. Check remote access and try again in a minute.",
     "无法生成配对码。请检查本机被控开关，一分钟后重试。",
     "無法產生配對碼。請檢查本機被控開關，一分鐘後重試。");
-message!(approve_on_host,
-    "If the Host shows a request, approve it there",
-    "如果主机弹出请求，请在主机上批准",
-    "如果主機顯示要求，請在主機上核准");
-message!(code_retry(seconds: Display),
-    "Too many attempts. Retry in {seconds}s",
-    "尝试过多，{seconds} 秒后重试",
-    "嘗試過多，{seconds} 秒後重試");
-message!(code_still_valid,
-    "Pairing code still valid",
-    "配对码仍有效",
-    "配對碼仍有效");
 message!(cancel_code,
     "Invalidate code",
     "作废配对码",
@@ -1172,10 +1124,6 @@ message!(desktop_cleanup_stalled,
     "Desktop cleanup did not finish. Restart the Host.",
     "桌面清理未完成，请重启主机程序。",
     "桌面清理未完成，請重新啟動主機程式。");
-message!(pair_hint,
-    "Create a one-time pairing code, or choose this computer in the LAN list of the other device and approve it here.",
-    "生成一次性配对码，或在另一台设备的局域网列表中选择本机后在此批准。",
-    "產生一次性配對碼，或在另一台裝置的區域網路清單中選擇本機，然後在此核准。");
 message!(pairing_is_trust,
     "Once paired, a device can view and control this computer, including its files and terminal.",
     "配对后，对方可以查看和控制这台电脑，包括文件和终端。",
@@ -1188,10 +1136,6 @@ message!(service_withholds,
     "The installed service is an earlier version that still limits some paired devices. Update it to give paired devices full access.",
     "已安装的服务是旧版本，仍限制了部分已配对设备。更新服务后，已配对的设备即可使用全部功能。",
     "已安裝的服務是舊版本，仍限制了部分已配對裝置。更新服務後，已配對的裝置即可使用全部功能。");
-message!(copy_pairing_info,
-    "Copy pairing info",
-    "复制配对信息",
-    "複製配對資訊");
 message!(copy_ticket,
     "Copy connection address",
     "复制连接地址",
@@ -1200,14 +1144,6 @@ message!(lan_address,
     "LAN address",
     "局域网地址",
     "區域網路位址");
-message!(computer_name,
-    "Computer name",
-    "本机名称",
-    "本機名稱");
-message!(certificate_fingerprint,
-    "Certificate fingerprint",
-    "证书指纹",
-    "憑證指紋");
 message!(paired_devices,
     "Paired devices",
     "已配对设备",
@@ -1476,10 +1412,6 @@ message!(address_hint,
     "e.g. 192.168.1.20 or 100.64.0.20",
     "例如 192.168.1.20 或 100.64.0.20",
     "例如 192.168.1.20 或 100.64.0.20");
-message!(fingerprint_hint,
-    "Optional fingerprint (saved on pairing if blank)",
-    "可选：SHA-256 证书指纹（留空则配对时固定）",
-    "選填：SHA-256 憑證指紋（留空則配對時固定）");
 message!(control_started(name: Display),
     "“{name}” started controlling this computer",
     "「{name}」开始控制本机",
@@ -2008,14 +1940,6 @@ message!(port,
     "Port",
     "端口",
     "連線埠");
-message!(optional_fingerprint,
-    "TLS 1.3 certificate SHA-256 fingerprint (optional)",
-    "TLS 1.3 证书 SHA-256 指纹（可选校验）",
-    "TLS 1.3 憑證 SHA-256 指紋（選擇性驗證）");
-message!(required_fingerprint,
-    "TLS 1.3 certificate SHA-256 fingerprint, as shown on the Host",
-    "主机上显示的 TLS 1.3 证书 SHA-256 指纹",
-    "主機上顯示的 TLS 1.3 憑證 SHA-256 指紋");
 message!(cancel_request,
     "Cancel request",
     "取消申请",
@@ -2080,10 +2004,6 @@ message!(code_used_retry,
     "This code has been used. If you used it for the last connection, choose “Retry last connection”",
     "此码已被使用。如果是上次连接用的码，请选择“重试上次连接”",
     "此碼已被使用。如果是上次連線用的碼，請選擇「重試上次連線」");
-message!(code_for_old_clients,
-    "This code is for older clients. Create a new one on the Host",
-    "这是给旧版客户端用的码，请在主机上重新生成",
-    "這是給舊版用戶端用的碼，請在主機上重新產生");
 message!(host_busy,
     "The Host is busy. Try again later",
     "主机正忙，请稍后重试",
@@ -2152,18 +2072,10 @@ message!(pairing_not_completed,
     "The code is correct, but the Host did not complete the connection. Check that “Remote access” is on there, then try again with a new code",
     "码正确，但主机没有完成配对。请确认主机已开启“本机被控”，然后用新码重试",
     "碼正確，但主機沒有完成配對。請確認主機已開啟「本機受控」，然後用新碼重試");
-message!(host_outdated_address,
-    "This Host is older. Update it first. Or enter the 6-digit code and the fingerprint that it shows, or use “Request approval” under “Discover”",
-    "此主机版本较旧，请先更新主机。也可以输入主机上显示的 6 位数字码和指纹，或在“自动发现”中使用“请求批准”",
-    "此主機版本較舊，請先更新主機。也可以輸入主機上顯示的 6 位數字碼和指紋，或在「自動探索」中使用「要求核准」");
 message!(host_outdated,
     "This Host is older. Update DeskPane on it, then try again",
     "此主机版本较旧，请先更新主机上的 DeskPane，然后重试",
     "此主機版本較舊，請先更新主機上的 DeskPane，然後重試");
-message!(fingerprint_needed,
-    "Compare the SHA-256 fingerprint on the Host and enter it here. Or use “Request approval” under “Discover”",
-    "请核对主机上显示的 SHA-256 指纹并填写在这里，或在“自动发现”中使用“请求批准”",
-    "請核對主機上顯示的 SHA-256 指紋並填寫在這裡，或在「自動探索」中使用「要求核准」");
 message!(host_outdated_nearby,
     "This Host is older. Update it first, or use “Request approval”",
     "此主机版本较旧，请先更新主机，或使用“请求批准”",
@@ -2388,10 +2300,6 @@ message!(copied,
     "Selection copied",
     "已复制选中内容",
     "已複製選取的內容");
-message!(pairing_no_address,
-    "No address is available. Check the Host network and try copying again.",
-    "没有可用的地址，请检查主机网络后重新复制。",
-    "沒有可用的位址，請檢查主機網路後重新複製。");
 message!(session_title,
     "Open in a browser",
     "在浏览器中打开",
@@ -2824,10 +2732,6 @@ message!(device_id(id: Display),
     "Device ID   {id}",
     "设备标识   {id}",
     "裝置識別碼   {id}");
-message!(legacy_code,
-    "Legacy pairing code",
-    "旧版配对码申请",
-    "舊版配對碼要求");
 message!(verification_code(tag: Display),
     "Verification code   {tag}",
     "核对标识   {tag}",
@@ -2836,10 +2740,6 @@ message!(verify_warning,
     "Compare codes. Deny unknown requests or mismatches.",
     "请与发起端核对。不一致或不认识的申请请拒绝。",
     "請與發起端核對。不一致或不認識的要求請拒絕。");
-message!(verified_code,
-    "One-time code verified. Check that you made this request.",
-    "已验证一次性配对码。请确认是你发起的申请。",
-    "已驗證一次性配對碼。請確認是你發起的要求。");
 message!(all_users,
     "This allows control of all users, sign-in and administrator screens.",
     "允许后，该设备可远控所有用户、登录屏幕和管理员桌面。",
@@ -4591,18 +4491,6 @@ message!(use_pair,
     "Long-term pairing",
     "长期配对",
     "長期配對");
-message!(use_legacy,
-    "Older apps",
-    "连接旧版客户端",
-    "連線到舊版用戶端");
-message!(use_digits,
-    "Legacy six-digit code",
-    "旧版 6 位数字码",
-    "舊版 6 位數字碼");
-message!(make_digits,
-    "Create legacy code",
-    "生成旧版码",
-    "產生舊版碼");
 message!(make_code,
     "Create code",
     "生成码",
@@ -4619,10 +4507,6 @@ message!(pair_hint_new,
     "One device can connect anytime until removed. Only pair a device you trust.",
     "只能配对一台设备，配对后可随时连接，直到移除。请只配对可信设备。",
     "只能配對一台裝置，配對後可隨時連線，直到移除。請只配對可信裝置。");
-message!(legacy_hint,
-    "Only for older DeskPane apps. Pairing lasts until removed.",
-    "仅用于尚未更新的 DeskPane 客户端，配对后可随时连接，直到移除。",
-    "僅供尚未更新的 DeskPane 用戶端使用，配對後可隨時連線，直到移除。");
 message!(visit_audio,
     "Allow the guest to hear this computer’s sound",
     "允许访客听到此电脑的声音",

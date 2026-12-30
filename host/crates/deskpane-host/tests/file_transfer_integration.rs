@@ -60,7 +60,7 @@ fn make_fixture(clients: Vec<PairedClient>) -> Fixture {
     store.save_state(&state).unwrap();
 
     let desktop = Arc::new(MockDesktopBackend::default());
-    let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+    let mut runtime = HostRuntime::new(store, state, desktop.clone(), None);
     runtime.file_transfer_root = Some(root_dir.path().to_path_buf());
     Fixture {
         runtime: Arc::new(runtime),

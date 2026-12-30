@@ -178,8 +178,7 @@ impl LocalHostControl {
             } else {
                 query
             };
-            // A single negotiated query. A failed exchange cannot select
-            // the legacy buttons, even during a service upgrade.
+            // Only a negotiated access panel can enable code actions.
             self.direct(owner, query).ok().map(|mut snapshot| {
                 // An older service rejects the question.
                 if snapshot.access.is_none() && matches!(owner, HostOwner::Service(_)) && !upgrade {

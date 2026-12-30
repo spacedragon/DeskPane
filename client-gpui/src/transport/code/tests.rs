@@ -51,7 +51,7 @@ impl Host {
         store.save_state(&state).unwrap();
         let identity = store.load_or_generate_tls(name).unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
-        let mut rt = HostRuntime::new(store, state, desktop, false, None);
+        let mut rt = HostRuntime::new(store, state, desktop, None);
         rt.video_stream_provider = None;
         rt.audio_stream_provider = None;
         rt.scene_source = None;
@@ -685,11 +685,7 @@ async fn a_false_host_in_the_lan_learns_nothing() {
 async fn six_digits_never_enter_the_new_exchange() {
     let (host, app) = (Host::start("Office").await, App::new());
     for code in ["123456", "123 456", "123-456"] {
-        assert!(is_old_code(code));
-        assert!(matches!(app.enter(host.way(), code).await, Err(Failure::OldCode)));
-    }
-    for code in ["12345", "1234567", "12345O", "K7Q2MX"] {
-        assert!(!is_old_code(code));
+        assert!(matches!(app.enter(host.way(), code).await, Err(Failure::WrongCode)));
     }
     assert!(matches!(app.enter(host.way(), "K7Q2MX").await, Err(Failure::WrongCode)));
 }

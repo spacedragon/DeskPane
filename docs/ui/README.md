@@ -295,7 +295,7 @@ Source: [Local.dc.html](mockups/Local.dc.html). A single window with a fixed siz
 
 - **Top**: logo, “local Host” (本机 Host), service status tag.
 - **Status strip** (height 120): light blue while waiting, with “service running · waiting for connections” (服务运行中 · 等待连接) and “disconnect and pause control” (断开并暂停控制). When paused, the button becomes “allow remote control” (允许远程控制).
-- **Pair a new device** shows the LAN address, Ticket and certificate fingerprint. With the service installed, only an administrator can create or read the six-digit code and copy the pairing information. The ordinary panel shows the countdown and lets the user invalidate the code.
+- **Connect to this computer** shows the short number, **Temporary** and **Long-term pairing** options, then **Create code**. An administrator authorizes generation in service mode. The panel can invalidate a code without revealing it.
 - **Windows service**: install, start or stop the service, uninstall the service.
 - **Pairing warning** explains the access a paired device gets. A pending nearby request replaces this warning (see section 9).
 
@@ -374,11 +374,10 @@ Being controlled (本机被控中)                          disabled, dynamic st
 Network connection · … (网络连接 · …)                  disabled, shown when enabled
 ──────────
 Open DeskPane (打开 DeskPane)                         default item
-Copy pairing code (复制配对码)                         when the code is visible to this user
-Create pairing code (生成配对码)                       requires administrator approval in service mode
-Invalidate code                                      while a code is active
-Copy pairing information / address / Ticket          hidden when unavailable
-  (复制配对信息 / 复制地址 / 复制 Ticket)
+Copy pairing code / Copy number and code            while a code is active
+Temporary / Long-term pairing                       requires administrator approval in service mode
+Invalidate code                                     while a code is active
+Copy address / Ticket                               hidden when unavailable
 ──────────
 ✓ Allow remote control (允许远程控制)
 Disconnect now                                      Disconnect all for terminal-only visits

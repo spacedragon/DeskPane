@@ -3,7 +3,7 @@
 ## Transport & Framing
 
 - **Transport**: TCP + TLS 1.2/1.3 or one reliable bidirectional iroh QUIC stream per connection (ALPN `deskpane/control/1`). Both transports use the same frames.
-- **iroh identity**: The client verifies the ticket's EndpointId during QUIC establishment. For both `pair_request` and `hello`, the Host requires `client_id` to equal `iroh:` followed by the verified remote EndpointId in lowercase hex. TLS cannot use this namespace. Discovery and tickets convey no authorization. Pairing requires a valid one-time code or the separate nearby approval exchange. Earlier Hosts may also request approval after code entry. Control requires the saved token for that identity.
+- **iroh identity**: The client verifies the ticket's EndpointId during QUIC establishment. For both `pair_request` and `hello`, the Host requires `client_id` to equal `iroh:` followed by the verified remote EndpointId in lowercase hex. TLS cannot use this namespace. Discovery and tickets convey no authorization. Pairing requires a valid one-time code or the separate nearby approval exchange. Control requires the saved token for that identity.
 - **TLS certificate verification**: Host presents a self-signed X.509 certificate. Client pins the SHA-256 fingerprint of the leaf certificate DER bytes (canonicalized as 64 lowercase hexadecimal characters).
 - **Framing**: Every message is framed as:
   - 4-byte unsigned big-endian integer `length` (byte length of payload).
@@ -43,15 +43,15 @@ One candidate-free `rtc_offer` and one `rtc_answer` carry SDP (up to 32 KiB each
 
 ### 1. Pairing & Session Handshake
 
-- `pair_request`: Client requests pairing with a time-limited one-time code, or a temporary session with the secret of a [session key](#temporary-session-keys).
-  - `client_id`: string (legacy UUID or verified iroh identity)
+- `pair_request`: A browser requests a temporary session over QUIC with the secret of a [session key](#temporary-session-keys).
+  - `client_id`: string (verified iroh identity)
   - `client_name`: string
-  - `pairing_code`: string
-- `pair_response`: Host accepts or rejects pairing.
+  - `pairing_code`: string (`session:` followed by the encoded secret)
+- `pair_response`: Host accepts or rejects a temporary session or nearby pairing request.
   - `approved`: bool
   - `host_id`: string
   - `host_name`: string
-  - `auth_token`: optional string (present when approved; persisted by client)
+  - `auth_token`: optional string (present when approved, saved only for nearby pairing)
   - `reason`: optional string (present when rejected)
 - `hello`: Paired client initiates a control session.
   - `client_id`: string
@@ -72,7 +72,7 @@ One candidate-free `rtc_offer` and one `rtc_answer` carry SDP (up to 32 KiB each
   - `displays`: array of `DisplayInfo`
   - `terminal`: present only for an independent terminal
 - `error`: Protocol/auth/session error.
-  - `code`: string (`unsupported_version`, `unauthorized`, `pairing_expired`, `pairing_rejected`, `session_busy`, `invalid_message`, `payload_too_large`, `control_disabled`, `unsupported`, `terminal_unavailable`, `terminal_permission_denied`, `terminal_session_not_found`, `terminal_session_expired`, `terminal_closed`)
+  - `code`: string (`unsupported_version`, `unauthorized`, `session_busy`, `invalid_message`, `payload_too_large`, `control_disabled`, `unsupported`, `terminal_unavailable`, `terminal_permission_denied`, `terminal_session_not_found`, `terminal_session_expired`, `terminal_closed`)
   - `message`: string
   - `fatal`: bool
 
@@ -356,7 +356,7 @@ Both requests need a permanent app pairing. Guests and browsers cannot use them.
 The Host accepts one exchange on the first bidirectional QUIC stream with
 ALPN `deskpane/code/1`, or on a TLS connection as described in "Exchange over
 TLS". The exchange has a 30-second deadline. Never send
-a new code in a legacy pairing request. Diagnostics must omit attempts,
+a one-time code in `pair_request`. Diagnostics must omit attempts,
 passes, codes, handshake material and tokens.
 
 Manual IP starts with the version 1 TLS control frame `locate` and an
@@ -396,8 +396,7 @@ may include ASCII spaces and hyphens. Codes have six random characters from
 `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, displayed as two groups of three.
 Redraw all-digit results. Ignore ASCII spaces and hyphens, uppercase ASCII,
 map O to 0 and I or L to 1, and reject all-digit results. Both inputs are
-limited to 64 bytes before normalization. Only a user input consisting of
-six actual digits can be considered for a legacy flow.
+limited to 64 bytes before normalization.
 
 ### Meaning of a refusal
 
@@ -550,8 +549,7 @@ The pairing belongs to the client ID `tls:` followed by the 64 hexadecimal
 digits of the device key. Later TLS connections send this ID in Hello with the
 token, and pin the certificate. The ID is apart from the one that the same key
 has over QUIC. The client saves the certificate only after KE2 has proven it,
-and names the Host by it, never by the `host_id` that it is told. Pairings made
-with six digits keep the client ID of the installation. A `pair_request` may not
-use an ID that starts with `tls:`, because six digits prove no device. A Host
-that is full lets a device replace its own pairing only if an exchange, or
+and names the Host by it, never by the `host_id` that it is told. Previously
+saved identities retain their IDs and tokens. A Host that is full lets a
+device replace its own pairing only if an exchange, or
 QUIC, has proven the key behind its ID.

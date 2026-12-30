@@ -335,7 +335,7 @@ fn loopback_with_updater(
         paired_at_unix: 1,
     });
     store.save_state(&state).unwrap();
-    let mut host = HostRuntime::new(store, state, desktop, false, None);
+    let mut host = HostRuntime::new(store, state, desktop, None);
     host.updater = updater;
     host.video_stream_provider = None;
     host.audio_stream_provider = None;
@@ -591,7 +591,7 @@ fn exercise_recovery(scenario: Recovery) {
     drop(host);
     let store = HostStore::new(dir.path()).unwrap();
     let state = store.load_state().unwrap();
-    let mut candidate = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+    let mut candidate = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
     let (commit, pending) = tokio::sync::watch::channel(false);
     candidate.update_committed = pending;
     candidate.video_stream_provider = None;
@@ -686,7 +686,7 @@ fn exercise_recovery(scenario: Recovery) {
     let other = HostStore::new(provisional.path()).unwrap();
     other.save_state(&changed).unwrap();
     std::fs::copy(dir.path().join("host_iroh.key"), provisional.path().join("host_iroh.key")).unwrap();
-    let mut wrong = HostRuntime::new(other, changed, Arc::new(MockDesktopBackend::default()), false, None);
+    let mut wrong = HostRuntime::new(other, changed, Arc::new(MockDesktopBackend::default()), None);
     wrong.video_stream_provider = None;
     wrong.audio_stream_provider = None;
     wrong.scene_source = None;
@@ -728,7 +728,7 @@ fn exercise_recovery(scenario: Recovery) {
     let store = HostStore::new(dir.path()).unwrap();
     let saved = store.load_state().unwrap();
     assert_eq!(saved.paired_clients[0].auth_token, record.auth_token);
-    let mut restored = HostRuntime::new(store, saved, Arc::new(MockDesktopBackend::default()), false, None);
+    let mut restored = HostRuntime::new(store, saved, Arc::new(MockDesktopBackend::default()), None);
     restored.video_stream_provider = None;
     restored.audio_stream_provider = None;
     restored.scene_source = None;

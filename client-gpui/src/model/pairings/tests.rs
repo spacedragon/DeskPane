@@ -468,7 +468,7 @@ fn a_pairing_without_a_name_of_its_own_forgets_the_earlier_one() {
         assert_eq!(json["hosts"][0].get("clientId").and_then(Value::as_str), name);
         assert_eq!(json["hosts"][0]["future"], 1);
     };
-    // With the six digits, by which the Host knows the app under its own name.
+    // A saved pairing under the installation ID.
     files.pairings.pair(host("a", "2"), None, 0);
     files.pairings.wait_idle();
     check("2", None);

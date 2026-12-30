@@ -205,7 +205,7 @@ mod tests {
         let store = HostStore::new(dir.path()).unwrap();
         let state = store.load_state().unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
-        Host { runtime: Arc::new(HostRuntime::new(store, state, desktop, false, None)), dir }
+        Host { runtime: Arc::new(HostRuntime::new(store, state, desktop, None)), dir }
     }
 
     impl Host {
