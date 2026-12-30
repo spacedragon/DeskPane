@@ -332,11 +332,13 @@ pub fn map_normalized_to_window_virtual_desktop(
         (min_x, min_y, max_vx, max_vy)
     };
 
-    let v_width = (v_max_x - v_min_x).max(1) as f64;
-    let v_height = (v_max_y - v_min_y).max(1) as f64;
+    let v_width = (i64::from(v_max_x) - i64::from(v_min_x)).max(1) as f64;
+    let v_height = (i64::from(v_max_y) - i64::from(v_min_y)).max(1) as f64;
 
-    let rel_x = ((desktop_x - v_min_x) as f64 / (v_width - 1.0).max(1.0)).clamp(0.0, 1.0);
-    let rel_y = ((desktop_y - v_min_y) as f64 / (v_height - 1.0).max(1.0)).clamp(0.0, 1.0);
+    let rel_x = ((i64::from(desktop_x) - i64::from(v_min_x)) as f64 / (v_width - 1.0).max(1.0))
+        .clamp(0.0, 1.0);
+    let rel_y = ((i64::from(desktop_y) - i64::from(v_min_y)) as f64 / (v_height - 1.0).max(1.0))
+        .clamp(0.0, 1.0);
 
     Some(VirtualPoint {
         desktop_x,

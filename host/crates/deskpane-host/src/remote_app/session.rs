@@ -7,17 +7,20 @@
 //! close gracefully (`WM_CLOSE`). Unisolatable capabilities (clipboard, gamepad,
 //! virtual display, shared-process audio) are disabled and explicitly reported.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use deskpane_i18n::session_diagnostic;
 use deskpane_protocol::{
-    map_normalized_to_window_virtual_desktop, read_message, write_message, AudioCaptureMode,
-    AudioStreamState, AudioStreamStatus, Capabilities, CaptureTarget, ErrorCode, ErrorMessage,
-    FrameError, Hello, InputEvent, InputTarget, MessageBody, Pong, PrioritizedOutboundQueue,
-    RemoteAppAudioIsolation, RemoteAppLifecycleState, RemoteAppQuitResult, RemoteAppStateUpdate,
-    RemoteAppTarget, RemoteAppWelcome, RemoteAppsList, RemoteWindowRect, VideoStreamState,
-    VideoStreamStatus, Welcome, WireMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
+    encode_frame, map_normalized_to_window_virtual_desktop, write_message, AudioCaptureMode,
+    AudioCodec, AudioStreamState, AudioStreamStatus, Capabilities, CaptureTarget, ErrorCode,
+    ErrorMessage, FrameError, Hello, InputEvent, InputTarget, MessageBody, Pong,
+    PrioritizedOutboundQueue, RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppLifecycleState,
+    RemoteAppQuitResult, RemoteAppStateUpdate, RemoteAppTarget, RemoteAppWelcome, RemoteAppsList,
+    RemoteWindowInfo, RemoteWindowRect, VideoStreamState, VideoStreamStatus, Welcome, WireMessage,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, REMOTE_APP_MAX_CATALOG_ENTRIES, REMOTE_APP_MAX_TEXT_BYTES,
+    REMOTE_APP_MAX_WINDOWS,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -57,15 +60,147 @@ fn format_audio_isolation(
     }
 }
 
-async fn write_error<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
+fn truncate_utf8(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
+fn sanitize_catalog_lists(apps: &mut Vec<RemoteAppEntry>, windows: &mut Vec<RemoteWindowInfo>) {
+    apps.truncate(REMOTE_APP_MAX_CATALOG_ENTRIES);
+    windows.truncate(REMOTE_APP_MAX_WINDOWS);
+    for app in apps.iter_mut() {
+        truncate_utf8(&mut app.name, REMOTE_APP_MAX_TEXT_BYTES);
+        if let Some(p) = app.publisher.as_mut() {
+            truncate_utf8(p, REMOTE_APP_MAX_TEXT_BYTES);
+        }
+        if let Some(c) = app.category.as_mut() {
+            truncate_utf8(c, REMOTE_APP_MAX_TEXT_BYTES);
+        }
+    }
+    for win in windows.iter_mut() {
+        truncate_utf8(&mut win.app_name, REMOTE_APP_MAX_TEXT_BYTES);
+        truncate_utf8(&mut win.title, REMOTE_APP_MAX_TEXT_BYTES);
+    }
+}
+
+/// Ensures `build_msg(apps, windows)` strictly fits within `MAX_FRAME_BYTES` so large
+/// host catalogs never trigger `FrameError::PayloadTooLarge` / unexpected EOF.
+/// Trims `apps` first (preserving running `windows`), then `windows` if still oversize.
+fn fit_catalog_to_frame(
+    mut apps: Vec<RemoteAppEntry>,
+    mut windows: Vec<RemoteWindowInfo>,
+    build_msg: impl Fn(&[RemoteAppEntry], &[RemoteWindowInfo]) -> WireMessage,
+) -> WireMessage {
+    sanitize_catalog_lists(&mut apps, &mut windows);
+    let initial = build_msg(&apps, &windows);
+    if encode_frame(&initial).is_ok() {
+        return initial;
+    }
+
+    // Binary-search the maximum prefix of `apps` that fits alongside all `windows`.
+    let mut lo = 0usize;
+    let mut hi = apps.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if encode_frame(&build_msg(&apps[..mid], &windows)).is_ok() {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    apps.truncate(lo);
+    let trimmed_apps = build_msg(&apps, &windows);
+    if encode_frame(&trimmed_apps).is_ok() {
+        return trimmed_apps;
+    }
+
+    // If `windows` alone still exceeds `MAX_FRAME_BYTES`, binary-search `windows`.
+    let mut w_lo = 0usize;
+    let mut w_hi = windows.len();
+    while w_lo < w_hi {
+        let mid = w_lo + (w_hi - w_lo).div_ceil(2);
+        if encode_frame(&build_msg(&[], &windows[..mid])).is_ok() {
+            w_lo = mid;
+        } else {
+            w_hi = mid - 1;
+        }
+    }
+    windows.truncate(w_lo);
+    build_msg(&[], &windows)
+}
+
+/// Centralizes single-window audio isolation enforcement across polling and
+/// `StartAudioStream`: whenever isolation is unavailable or mismatched for
+/// `bound_pid`, any active audio stream is stopped immediately (never falling
+/// back to `SystemAll`).
+///
+/// Returns `(isolation_changed, emitted_unsupported, eligibility)`.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_audio_eligibility(
+    live_iso: RemoteAppAudioIsolation,
+    bound_pid: u32,
+    stream_id: u16,
+    diagnostic_ids: bool,
+    current_audio_isolation: &mut RemoteAppAudioIsolation,
+    active_audio: &mut Option<ActiveAudioStream>,
+    active_audio_token: &mut Option<u64>,
+    outbound: &mut PrioritizedOutboundQueue,
+) -> (bool, bool, Result<u32, String>) {
+    let audio_changed = live_iso != *current_audio_isolation;
+    *current_audio_isolation = live_iso.clone();
+
+    let eligibility = match live_iso {
+        RemoteAppAudioIsolation::Available { pid } if pid == bound_pid => Ok(pid),
+        RemoteAppAudioIsolation::Unavailable { reason } => Err(reason),
+        _ => Err("deskpane:app_audio_unsupported".into()),
+    };
+
+    let mut emitted_unsupported = false;
+    if let Err(reason) = &eligibility {
+        let stopped_active = if let Some(a) = active_audio.take() {
+            a.stop();
+            *active_audio_token = None;
+            true
+        } else {
+            *active_audio_token = None;
+            false
+        };
+        if stopped_active || audio_changed {
+            emitted_unsupported = true;
+            outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
+                AudioStreamStatus {
+                    stream_id,
+                    state: AudioStreamState::Unsupported,
+                    codec: None,
+                    sample_rate: None,
+                    channels: None,
+                    frame_duration_ms: None,
+                    bitrate_bps: None,
+                    device_name: None,
+                    reason: Some(session_diagnostic(reason, diagnostic_ids).to_owned()),
+                },
+            )));
+        }
+    }
+
+    (audio_changed, emitted_unsupported, eligibility)
+}
+
+async fn write_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     code: ErrorCode,
     message: String,
 ) {
     let _ = tokio::time::timeout(
         FINAL_WRITE_TIMEOUT,
         write_message(
-            stream,
+            writer,
             &WireMessage::v1(MessageBody::Error(ErrorMessage {
                 code,
                 message,
@@ -131,40 +266,48 @@ pub async fn handle_app_catalog_session<S>(
         let st = runtime.state.lock().await;
         (st.host_id.clone(), st.host_name.clone())
     };
-    let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
-        route_ticket: None,
-        session_id: session_id.clone(),
-        host_id,
-        host_name,
-        capabilities: Capabilities {
-            keyboard: false,
-            mouse_absolute: false,
-            mouse_relative: false,
-            clipboard_text: false,
-            diagnostic_ids,
-            remote_apps: true,
-            remote_app_audio: runtime.remote_app_backend.process_audio_supported(),
-            ..Default::default()
-        },
-        heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
-        heartbeat_timeout_ms: runtime.heartbeat_timeout.as_millis() as u32,
-        control_enabled: true,
-        clipboard_enabled: false,
-        selected_display: None,
-        displays: Vec::new(),
-        terminal: None,
-        file_transfer: None,
-        app_catalog: Some(Box::new(deskpane_protocol::AppCatalogWelcome {
+    let process_audio_supported = runtime.remote_app_backend.process_audio_supported();
+    let heartbeat_timeout_ms = runtime.heartbeat_timeout.as_millis() as u32;
+    let welcome = fit_catalog_to_frame(apps, windows, |apps_slice, windows_slice| {
+        WireMessage::v1(MessageBody::Welcome(Welcome {
+            route_ticket: None,
             session_id: session_id.clone(),
-            apps,
-            windows,
-        })),
-        remote_app: None,
-    }));
+            host_id: host_id.clone(),
+            host_name: host_name.clone(),
+            capabilities: Capabilities {
+                keyboard: false,
+                mouse_absolute: false,
+                mouse_relative: false,
+                clipboard_text: false,
+                diagnostic_ids,
+                remote_apps: true,
+                remote_app_audio: process_audio_supported,
+                ..Default::default()
+            },
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            heartbeat_timeout_ms,
+            control_enabled: true,
+            clipboard_enabled: false,
+            selected_display: None,
+            displays: Vec::new(),
+            terminal: None,
+            file_transfer: None,
+            app_catalog: Some(Box::new(deskpane_protocol::AppCatalogWelcome {
+                session_id: session_id.clone(),
+                apps: apps_slice.to_vec(),
+                windows: windows_slice.to_vec(),
+            })),
+            remote_app: None,
+        }))
+    });
 
     if write_message(stream, &welcome).await.is_err() {
         return;
     }
+
+    let (reader, mut writer) = tokio::io::split(stream);
+    let next = deskpane_protocol::framing::read_next(reader);
+    tokio::pin!(next);
 
     let mut last_activity = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -178,7 +321,7 @@ pub async fn handle_app_catalog_session<S>(
                     Err(broadcast::error::RecvError::Closed) => break,
                     _ => {
                         if let Err((code, msg)) = runtime.authorize_remote_app(&hello).await {
-                            write_error(stream, code, msg).await;
+                            write_error(&mut writer, code, msg).await;
                             break;
                         }
                     }
@@ -189,14 +332,15 @@ pub async fn handle_app_catalog_session<S>(
                     break;
                 }
             }
-            msg = read_message(stream) => {
+            (reader, msg) = &mut next => {
+                next.set(deskpane_protocol::framing::read_next(reader));
                 match msg {
                     Ok(Some(wire)) => {
                         last_activity = Instant::now();
                         match wire.body {
                             MessageBody::Ping(p) => {
                                 if write_message(
-                                    stream,
+                                    &mut writer,
                                     &WireMessage::v1(MessageBody::Pong(Pong {
                                         seq: p.seq,
                                         sent_at_ms: p.sent_at_ms,
@@ -210,7 +354,7 @@ pub async fn handle_app_catalog_session<S>(
                             }
                             MessageBody::ListRemoteApps => {
                                 if let Err((code, msg)) = runtime.authorize_remote_app(&hello).await {
-                                    write_error(stream, code, msg).await;
+                                    write_error(&mut writer, code, msg).await;
                                     break;
                                 }
                                 let backend = runtime.remote_app_backend.clone();
@@ -224,16 +368,25 @@ pub async fn handle_app_catalog_session<S>(
                                 .and_then(|r| r);
                                 match res {
                                     Ok((apps, windows)) => {
-                                        let reply = WireMessage::v1(MessageBody::RemoteAppsList(
-                                            RemoteAppsList { apps, windows },
-                                        ));
-                                        if write_message(stream, &reply).await.is_err() {
+                                        let reply = fit_catalog_to_frame(
+                                            apps,
+                                            windows,
+                                            |apps_slice, windows_slice| {
+                                                WireMessage::v1(MessageBody::RemoteAppsList(
+                                                    RemoteAppsList {
+                                                        apps: apps_slice.to_vec(),
+                                                        windows: windows_slice.to_vec(),
+                                                    },
+                                                ))
+                                            },
+                                        );
+                                        if write_message(&mut writer, &reply).await.is_err() {
                                             break;
                                         }
                                     }
                                     Err(reason) => {
                                         let _ = write_message(
-                                            stream,
+                                            &mut writer,
                                             &WireMessage::v1(MessageBody::Error(ErrorMessage {
                                                 code: ErrorCode::RemoteAppUnavailable,
                                                 message: diag(&reason),
@@ -249,7 +402,7 @@ pub async fn handle_app_catalog_session<S>(
                     }
                     Ok(None) | Err(FrameError::Io(_)) => break,
                     Err(e) => {
-                        write_error(stream, ErrorCode::InvalidMessage, e.to_string()).await;
+                        write_error(&mut writer, ErrorCode::InvalidMessage, e.to_string()).await;
                         break;
                     }
                 }
@@ -342,13 +495,11 @@ pub async fn handle_remote_app_session<S>(
         });
 
     let session_id = format!("rapp_{}", Uuid::new_v4());
-    let desktop_holder = runtime.active_session_client_id.lock().await.clone();
     let (session_guard, mut grant_rx, mut cancel_rx) = match runtime.remote_apps.register_app(
         session_id.clone(),
         hello.client_id.clone(),
         window_id.clone(),
         requested_stream_id,
-        desktop_holder.as_deref(),
     ) {
         Ok(reg) => reg,
         Err(reason) => {
@@ -357,19 +508,23 @@ pub async fn handle_remote_app_session<S>(
         }
     };
     let stream_id = session_guard.stream_id;
-    let mut read_only = grant_rx.borrow().read_only;
+    let initial_grant = *grant_rx.borrow();
+    let mut read_only = initial_grant.read_only;
+    let mut control_generation = initial_grant.generation;
 
     let can_video = iroh_conn.is_some()
         && hello.capabilities.video_stream
         && runtime.video_stream_provider.is_some();
-    let can_audio = iroh_conn.is_some()
+    let can_audio_transport = iroh_conn.is_some()
         && hello.capabilities.audio_stream
         && hello.capabilities.remote_app_audio
-        && runtime.audio_stream_provider.is_some()
+        && runtime.audio_stream_provider.is_some();
+    let can_audio = can_audio_transport
         && matches!(
             current_audio_isolation,
-            RemoteAppAudioIsolation::Available { .. }
+            RemoteAppAudioIsolation::Available { pid } if pid == bound_pid
         );
+    let pcm = can_audio_transport && hello.capabilities.pcm_s16le;
 
     let (host_id, host_name) = {
         let st = runtime.state.lock().await;
@@ -457,15 +612,32 @@ pub async fn handle_remote_app_session<S>(
 
     let (video_status_tx, mut video_status_rx) =
         mpsc::unbounded_channel::<(u32, VideoStreamStatus)>();
-    let (audio_status_tx, mut audio_status_rx) = mpsc::unbounded_channel::<AudioStreamStatus>();
-    let live_composite_rect = Arc::new(Mutex::new(bound_window.effective_rect()));
-    let (_route_tx, route_rx) = watch::channel(None);
+    let (audio_status_tx, mut audio_status_rx) =
+        mpsc::unbounded_channel::<(u64, AudioStreamStatus)>();
+    let mut next_audio_token: u64 = 0;
+    let mut active_audio_token: Option<u64> = None;
+    let captured_composite_rect: Arc<Mutex<Option<RemoteWindowRect>>> = Arc::new(Mutex::new(None));
+
+    let mut pcm_address: Option<SocketAddr> = None;
+    let mut route_rx = iroh_conn
+        .clone()
+        .filter(|_| pcm)
+        .map(deskpane_iroh::pcm::monitor)
+        .unwrap_or_else(|| watch::channel(None).1);
+
+    let (reader, mut writer) = tokio::io::split(stream);
+    let next = deskpane_protocol::framing::read_next(reader);
+    tokio::pin!(next);
 
     let mut outbound = PrioritizedOutboundQueue::default();
     let mut last_activity = Instant::now();
     let mut last_input_seq: Option<u64> = None;
-    let mut last_pointer_desktop: Option<(i32, i32)> = None;
+    let mut last_pointer_norm: Option<(f64, f64)> = None;
     let mut client_control_active = true;
+    // Whenever video transport is negotiated, require active Streaming video before
+    // injecting input. On non-video control tests, allow input unless a StartStream
+    // request is explicitly refused/errored/stopped.
+    let mut video_input_allowed = !can_video;
     let mut current_window = bound_window;
     let mut current_lifecycle = if current_window.minimized {
         RemoteAppLifecycleState::Minimized
@@ -477,9 +649,18 @@ pub async fn handle_remote_app_session<S>(
         .is_some_and(|i| i.foreground_in_tree);
     let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
 
+    let resolve_effective_rect = |info: &RemoteWindowInfo| -> RemoteWindowRect {
+        if let Some(captured) = *captured_composite_rect.lock().unwrap() {
+            if captured.width > 0 && captured.height > 0 {
+                return captured;
+            }
+        }
+        info.effective_rect()
+    };
+
     loop {
         while let Some(msg) = outbound.pop() {
-            if write_message(stream, &msg).await.is_err() {
+            if write_message(&mut writer, &msg).await.is_err() {
                 return;
             }
         }
@@ -487,16 +668,17 @@ pub async fn handle_remote_app_session<S>(
         tokio::select! {
             biased;
             _ = &mut cancel_rx => {
-                let _ = write_error(stream, ErrorCode::Unauthorized, diag("deskpane:revoked")).await;
+                write_error(&mut writer, ErrorCode::Unauthorized, diag("deskpane:revoked")).await;
                 break;
             }
             changed = grant_rx.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                let next_read_only = grant_rx.borrow().read_only;
-                if next_read_only != read_only {
-                    read_only = next_read_only;
+                let grant = *grant_rx.borrow();
+                control_generation = grant.generation;
+                if grant.read_only != read_only {
+                    read_only = grant.read_only;
                     if read_only {
                         resources.held.release_all(runtime.desktop.as_ref());
                     }
@@ -516,31 +698,56 @@ pub async fn handle_remote_app_session<S>(
                     )));
                 }
             }
+            Ok(()) = route_rx.changed(), if pcm => {
+                let next_addr = *route_rx.borrow_and_update();
+                if pcm_address != next_addr {
+                    if pcm_address.is_some() {
+                        outbound.push(WireMessage::v1(MessageBody::PcmAvailable(false)));
+                    }
+                    pcm_address = next_addr;
+                    if next_addr.is_some() {
+                        outbound.push(WireMessage::v1(MessageBody::PcmAvailable(true)));
+                    }
+                }
+            }
             cmd = control_rx.recv() => {
                 match cmd {
                     Err(broadcast::error::RecvError::Closed) => break,
                     _ => {
                         if let Err((code, msg)) = runtime.authorize_remote_app(&hello).await {
                             resources.held.release_all(runtime.desktop.as_ref());
-                            write_error(stream, code, msg).await;
+                            write_error(&mut writer, code, msg).await;
                             break;
                         }
                     }
                 }
             }
-            Some((_token, mut status)) = video_status_rx.recv() => {
+            Some((token, mut status)) = video_status_rx.recv() => {
+                if resources.active_video.as_ref().is_none_or(|v| v.token != token) {
+                    continue;
+                }
                 if let Some(reason) = status.reason.as_deref() {
                     status.reason = Some(diag(reason));
                 }
-                if matches!(
-                    status.state,
-                    VideoStreamState::SecureDesktopProtected | VideoStreamState::Error
-                ) {
-                    resources.held.release_all(runtime.desktop.as_ref());
+                match status.state {
+                    VideoStreamState::Running => {
+                        video_input_allowed = true;
+                    }
+                    VideoStreamState::SecureDesktopProtected
+                    | VideoStreamState::Error
+                    | VideoStreamState::Unsupported
+                    | VideoStreamState::Stopped => {
+                        video_input_allowed = false;
+                        resources.held.release_all(runtime.desktop.as_ref());
+                    }
+                    VideoStreamState::Starting => {}
                 }
                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
             }
-            Some(mut status) = audio_status_rx.recv() => {
+            Some((token, mut status)) = audio_status_rx.recv() => {
+                if active_audio_token != Some(token) {
+                    continue;
+                }
                 if let Some(reason) = status.reason.as_deref() {
                     status.reason = Some(diag(reason));
                 }
@@ -572,7 +779,7 @@ pub async fn handle_remote_app_session<S>(
                         },
                     )));
                     while let Some(msg) = outbound.pop() {
-                        let _ = write_message(stream, &msg).await;
+                        let _ = write_message(&mut writer, &msg).await;
                     }
                     break;
                 };
@@ -592,44 +799,22 @@ pub async fn handle_remote_app_session<S>(
                     None
                 };
 
-                // If audio isolation degrades (e.g. a second main window of the same PID opened),
-                // immediately stop ProcessLoopback audio and never fall back to SystemAll!
-                let audio_changed = insp.audio_isolation != current_audio_isolation;
-                if audio_changed {
-                    current_audio_isolation = insp.audio_isolation.clone();
-                    if !matches!(
-                        current_audio_isolation,
-                        RemoteAppAudioIsolation::Available { .. }
-                    ) {
-                        if let Some(a) = resources.active_audio.take() {
-                            a.stop();
-                        }
-                        if let RemoteAppAudioIsolation::Unavailable { reason: r } =
-                            &current_audio_isolation
-                        {
-                            outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
-                                AudioStreamStatus {
-                                    stream_id,
-                                    state: AudioStreamState::Unsupported,
-                                    codec: None,
-                                    sample_rate: None,
-                                    channels: None,
-                                    frame_duration_ms: None,
-                                    bitrate_bps: None,
-                                    device_name: None,
-                                    reason: Some(diag(r)),
-                                },
-                            )));
-                        }
-                    }
-                }
+                // Centralised audio isolation check: unconditionally stop ProcessLoopback
+                // whenever isolation degrades (e.g. second main window of same PID opens).
+                let (audio_changed, _, _) = reconcile_audio_eligibility(
+                    insp.audio_isolation,
+                    bound_pid,
+                    stream_id,
+                    diagnostic_ids,
+                    &mut current_audio_isolation,
+                    &mut resources.active_audio,
+                    &mut active_audio_token,
+                    &mut outbound,
+                );
 
                 if next_lifecycle != RemoteAppLifecycleState::Active || !insp.foreground_in_tree {
                     resources.held.release_all(runtime.desktop.as_ref());
                 }
-
-                // Keep live composite rect synchronized with window moves/resizes/popups.
-                *live_composite_rect.lock().unwrap() = insp.info.effective_rect();
 
                 let changed = next_lifecycle != current_lifecycle
                     || insp.foreground_in_tree != current_focused
@@ -656,7 +841,8 @@ pub async fn handle_remote_app_session<S>(
                     )));
                 }
             }
-            msg = read_message(stream) => {
+            (reader, msg) = &mut next => {
+                next.set(deskpane_protocol::framing::read_next(reader));
                 match msg {
                     Ok(Some(wire)) => {
                         last_activity = Instant::now();
@@ -677,7 +863,8 @@ pub async fn handle_remote_app_session<S>(
                                 resources.held.release_all(runtime.desktop.as_ref());
                             }
                             MessageBody::RemoteAppTakeover => {
-                                if runtime.remote_apps.takeover(&hello.client_id) {
+                                if let Some(gen) = runtime.remote_apps.takeover(&hello.client_id) {
+                                    control_generation = gen;
                                     read_only = false;
                                     outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
                                         RemoteAppStateUpdate {
@@ -696,20 +883,29 @@ pub async fn handle_remote_app_session<S>(
                                 }
                             }
                             MessageBody::RemoteAppFocus(focus) if focus.stream_id == stream_id => {
-                                if !read_only && client_control_active {
+                                if !read_only
+                                    && client_control_active
+                                    && runtime
+                                        .remote_apps
+                                        .is_controller(&hello.client_id, control_generation)
+                                {
                                     let _ = runtime
                                         .remote_app_backend
                                         .focus_window(&window_id, focus.restore);
                                 }
                             }
                             MessageBody::RemoteAppResize(resize) if resize.stream_id == stream_id => {
-                                if !read_only && client_control_active {
+                                if !read_only
+                                    && client_control_active
+                                    && runtime
+                                        .remote_apps
+                                        .is_controller(&hello.client_id, control_generation)
+                                {
                                     if let Ok(updated) = runtime
                                         .remote_app_backend
                                         .resize_window(&window_id, resize.width, resize.height)
                                     {
-                                        *live_composite_rect.lock().unwrap() =
-                                            updated.effective_rect();
+                                        *captured_composite_rect.lock().unwrap() = None;
                                         current_window = updated.clone();
                                         outbound.push(WireMessage::v1(
                                             MessageBody::RemoteAppState(RemoteAppStateUpdate {
@@ -729,13 +925,17 @@ pub async fn handle_remote_app_session<S>(
                                 }
                             }
                             MessageBody::RemoteAppMove(mv) if mv.stream_id == stream_id => {
-                                if !read_only && client_control_active {
+                                if !read_only
+                                    && client_control_active
+                                    && runtime
+                                        .remote_apps
+                                        .is_controller(&hello.client_id, control_generation)
+                                {
                                     if let Ok(updated) = runtime
                                         .remote_app_backend
                                         .move_window(&window_id, mv.x, mv.y)
                                     {
-                                        *live_composite_rect.lock().unwrap() =
-                                            updated.effective_rect();
+                                        *captured_composite_rect.lock().unwrap() = None;
                                         current_window = updated.clone();
                                         outbound.push(WireMessage::v1(
                                             MessageBody::RemoteAppState(RemoteAppStateUpdate {
@@ -755,6 +955,10 @@ pub async fn handle_remote_app_session<S>(
                                 }
                             }
                             MessageBody::RemoteAppQuit(quit) if quit.stream_id == stream_id => {
+                                let has_control = !read_only
+                                    && runtime
+                                        .remote_apps
+                                        .is_controller(&hello.client_id, control_generation);
                                 if !quit.confirm {
                                     outbound.push(WireMessage::v1(
                                         MessageBody::RemoteAppQuitResult(RemoteAppQuitResult {
@@ -764,7 +968,9 @@ pub async fn handle_remote_app_session<S>(
                                             reason: Some(diag("deskpane:app_quit_unconfirmed")),
                                         }),
                                     ));
-                                } else if read_only {
+                                } else if !has_control {
+                                    read_only = true;
+                                    resources.held.release_all(runtime.desktop.as_ref());
                                     outbound.push(WireMessage::v1(
                                         MessageBody::RemoteAppQuitResult(RemoteAppQuitResult {
                                             stream_id,
@@ -814,6 +1020,8 @@ pub async fn handle_remote_app_session<S>(
                                             if hwnd == bound_hwnd && pid == bound_pid
                                     );
                                 if !target_matches {
+                                    video_input_allowed = false;
+                                    resources.held.release_all(runtime.desktop.as_ref());
                                     outbound.push(WireMessage::v1(
                                         MessageBody::VideoStreamStatus(VideoStreamStatus {
                                             stream_id: req.stream_id,
@@ -837,6 +1045,9 @@ pub async fn handle_remote_app_session<S>(
                                     if let Some(prev) = resources.active_video.take() {
                                         prev.stop();
                                     }
+                                    video_input_allowed = false;
+                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    *captured_composite_rect.lock().unwrap() = None;
                                     req.target = CaptureTarget::Window {
                                         hwnd: bound_hwnd,
                                         pid: bound_pid,
@@ -848,7 +1059,7 @@ pub async fn handle_remote_app_session<S>(
                                         hello.capabilities.gpui_bt601_surface,
                                         conn.clone(),
                                         video_status_tx.clone(),
-                                        Some(live_composite_rect.clone()),
+                                        Some(captured_composite_rect.clone()),
                                     ) {
                                         Ok(active) => {
                                             resources.active_video = Some(active);
@@ -875,6 +1086,8 @@ pub async fn handle_remote_app_session<S>(
                                         }
                                     }
                                 } else {
+                                    video_input_allowed = false;
+                                    resources.held.release_all(runtime.desktop.as_ref());
                                     outbound.push(WireMessage::v1(
                                         MessageBody::VideoStreamStatus(VideoStreamStatus {
                                             stream_id,
@@ -896,6 +1109,9 @@ pub async fn handle_remote_app_session<S>(
                                 if let Some(v) = resources.active_video.take() {
                                     v.stop();
                                 }
+                                video_input_allowed = false;
+                                resources.held.release_all(runtime.desktop.as_ref());
+                                *captured_composite_rect.lock().unwrap() = None;
                                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                     VideoStreamStatus {
                                         stream_id,
@@ -924,7 +1140,7 @@ pub async fn handle_remote_app_session<S>(
                                     }
                                 }
                             }
-                            MessageBody::StartAudioStream(req) => {
+                            MessageBody::StartAudioStream(mut req) => {
                                 // Strictly enforce ProcessLoopback for bound_pid only when
                                 // live isolation check confirms single-window process isolation.
                                 // NEVER fall back to SystemAll!
@@ -935,41 +1151,120 @@ pub async fn handle_remote_app_session<S>(
                                     .unwrap_or_else(|| RemoteAppAudioIsolation::Unavailable {
                                         reason: "deskpane:app_window_closed".into(),
                                     });
-                                current_audio_isolation = live_iso.clone();
-
-                                let allowed_pid = match live_iso {
-                                    RemoteAppAudioIsolation::Available { pid }
-                                        if pid == bound_pid =>
-                                    {
-                                        Ok(pid)
-                                    }
-                                    RemoteAppAudioIsolation::Unavailable { reason } => Err(reason),
-                                    _ => Err("deskpane:app_audio_unsupported".into()),
-                                };
+                                let (audio_changed, emitted_unsupported, allowed_pid) =
+                                    reconcile_audio_eligibility(
+                                        live_iso,
+                                        bound_pid,
+                                        stream_id,
+                                        diagnostic_ids,
+                                        &mut current_audio_isolation,
+                                        &mut resources.active_audio,
+                                        &mut active_audio_token,
+                                        &mut outbound,
+                                    );
+                                if audio_changed {
+                                    outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
+                                        RemoteAppStateUpdate {
+                                            stream_id,
+                                            state: current_lifecycle,
+                                            window: Some(current_window.clone()),
+                                            audio_isolation: format_audio_isolation(
+                                                current_audio_isolation.clone(),
+                                                diagnostic_ids,
+                                            ),
+                                            read_only,
+                                            focused: current_focused,
+                                            reason: None,
+                                        },
+                                    )));
+                                }
 
                                 let mode_ok = matches!(
                                     req.capture_mode,
                                     AudioCaptureMode::ProcessLoopback { pid } if pid == bound_pid
                                 );
-                                match (allowed_pid, mode_ok, iroh_conn.as_ref(), runtime.audio_stream_provider.as_deref()) {
+                                match (
+                                    allowed_pid,
+                                    mode_ok,
+                                    iroh_conn.as_ref(),
+                                    runtime.audio_stream_provider.as_deref(),
+                                ) {
                                     (Ok(_pid), true, Some(conn), Some(provider))
                                         if req.stream_id == stream_id =>
                                     {
+                                        // Verify PCM route before allowing PCM_S16LE; fall back to
+                                        // Opus when the direct low-latency route is not verified.
+                                        let approved_pcm = if req.codec == AudioCodec::PcmS16le {
+                                            let verified = pcm_address.filter(|&addr| {
+                                                *route_rx.borrow() == Some(addr)
+                                                    && deskpane_iroh::pcm::candidate(conn)
+                                                        == Some(addr)
+                                            });
+                                            if verified.is_none() {
+                                                req.codec = AudioCodec::Opus;
+                                                if pcm {
+                                                    outbound.push(WireMessage::v1(
+                                                        MessageBody::PcmAvailable(false),
+                                                    ));
+                                                }
+                                                pcm_address = None;
+                                            }
+                                            req.sample_rate = 48_000;
+                                            req.channels = 2;
+                                            req.frame_duration_ms = 5;
+                                            req.bitrate_bps = if req.codec == AudioCodec::Opus {
+                                                128_000
+                                            } else {
+                                                1_536_000
+                                            };
+                                            verified
+                                        } else {
+                                            None
+                                        };
+
                                         if let Some(prev) = resources.active_audio.take() {
                                             prev.stop();
                                         }
+                                        next_audio_token = next_audio_token.wrapping_add(1);
+                                        let audio_token = next_audio_token;
+                                        active_audio_token = Some(audio_token);
+                                        let (stream_status_tx, mut stream_status_rx) =
+                                            mpsc::unbounded_channel::<AudioStreamStatus>();
+                                        let outer_status_tx = audio_status_tx.clone();
+                                        tokio::spawn(async move {
+                                            while let Some(st) = stream_status_rx.recv().await {
+                                                if outer_status_tx.send((audio_token, st)).is_err()
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        });
+                                        outbound.push(WireMessage::v1(
+                                            MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                stream_id,
+                                                state: AudioStreamState::Starting,
+                                                codec: Some(req.codec),
+                                                sample_rate: Some(req.sample_rate),
+                                                channels: Some(req.channels),
+                                                frame_duration_ms: Some(req.frame_duration_ms),
+                                                bitrate_bps: Some(req.bitrate_bps),
+                                                device_name: None,
+                                                reason: None,
+                                            }),
+                                        ));
                                         match ActiveAudioStream::start(
                                             provider,
                                             &req,
                                             conn.clone(),
-                                            audio_status_tx.clone(),
-                                            None,
+                                            stream_status_tx,
+                                            approved_pcm,
                                             route_rx.clone(),
                                         ) {
                                             Ok(active) => {
                                                 resources.active_audio = Some(active);
                                             }
                                             Err(err) => {
+                                                active_audio_token = None;
                                                 tracing::warn!(stream_id, %err, "isolated process audio start failed");
                                                 outbound.push(WireMessage::v1(
                                                     MessageBody::AudioStreamStatus(
@@ -992,21 +1287,29 @@ pub async fn handle_remote_app_session<S>(
                                         }
                                     }
                                     (Err(reason), _, _, _) => {
-                                        outbound.push(WireMessage::v1(
-                                            MessageBody::AudioStreamStatus(AudioStreamStatus {
-                                                stream_id: req.stream_id,
-                                                state: AudioStreamState::Unsupported,
-                                                codec: None,
-                                                sample_rate: None,
-                                                channels: None,
-                                                frame_duration_ms: None,
-                                                bitrate_bps: None,
-                                                device_name: None,
-                                                reason: Some(diag(&reason)),
-                                            }),
-                                        ));
+                                        if !emitted_unsupported || req.stream_id != stream_id {
+                                            outbound.push(WireMessage::v1(
+                                                MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                    stream_id: req.stream_id,
+                                                    state: AudioStreamState::Unsupported,
+                                                    codec: None,
+                                                    sample_rate: None,
+                                                    channels: None,
+                                                    frame_duration_ms: None,
+                                                    bitrate_bps: None,
+                                                    device_name: None,
+                                                    reason: Some(diag(&reason)),
+                                                }),
+                                            ));
+                                        }
                                     }
                                     _ => {
+                                        if req.stream_id == stream_id && !mode_ok {
+                                            if let Some(prev) = resources.active_audio.take() {
+                                                prev.stop();
+                                            }
+                                            active_audio_token = None;
+                                        }
                                         outbound.push(WireMessage::v1(
                                             MessageBody::AudioStreamStatus(AudioStreamStatus {
                                                 stream_id: req.stream_id,
@@ -1029,6 +1332,7 @@ pub async fn handle_remote_app_session<S>(
                                 if let Some(a) = resources.active_audio.take() {
                                     a.stop();
                                 }
+                                active_audio_token = None;
                                 outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                     AudioStreamStatus {
                                         stream_id,
@@ -1044,17 +1348,71 @@ pub async fn handle_remote_app_session<S>(
                                 )));
                             }
                             MessageBody::InputEvent(ev) => {
-                                if read_only
-                                    || !client_control_active
-                                    || current_lifecycle != RemoteAppLifecycleState::Active
-                                    || ev.target != (InputTarget::Window { stream_id })
-                                {
+                                if ev.target != (InputTarget::Window { stream_id }) {
                                     continue;
                                 }
                                 if last_input_seq.is_some_and(|last| ev.seq <= last) {
                                     continue;
                                 }
                                 last_input_seq = Some(ev.seq);
+
+                                // Always allow releasing a key or button that THIS session already
+                                // pressed and tracked, so held inputs are never left stuck across
+                                // focus loss, occlusion, video stop, or control handoff.
+                                match ev.event {
+                                    InputEvent::Key {
+                                        key,
+                                        pressed: false,
+                                        ..
+                                    } if resources.held.pressed_keys().contains(&key) => {
+                                        let _ = resources.held.apply_event(
+                                            &InputEvent::Key {
+                                                key,
+                                                pressed: false,
+                                                repeat: false,
+                                            },
+                                            None,
+                                            &displays,
+                                            runtime.desktop.as_ref(),
+                                        );
+                                        continue;
+                                    }
+                                    InputEvent::MouseButton {
+                                        button,
+                                        pressed: false,
+                                    } if resources.held.pressed_buttons().contains(&button) => {
+                                        let _ = resources.held.apply_event(
+                                            &InputEvent::MouseButton {
+                                                button,
+                                                pressed: false,
+                                            },
+                                            None,
+                                            &displays,
+                                            runtime.desktop.as_ref(),
+                                        );
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+
+                                let has_control = !read_only
+                                    && runtime
+                                        .remote_apps
+                                        .is_controller(&hello.client_id, control_generation);
+                                if !has_control {
+                                    if !read_only {
+                                        read_only = true;
+                                    }
+                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    continue;
+                                }
+                                if !client_control_active
+                                    || !video_input_allowed
+                                    || current_lifecycle != RemoteAppLifecycleState::Active
+                                {
+                                    resources.held.release_all(runtime.desktop.as_ref());
+                                    continue;
+                                }
 
                                 let Some(insp) = runtime.remote_app_backend.inspect_window(&window_id)
                                 else {
@@ -1066,25 +1424,17 @@ pub async fn handle_remote_app_session<S>(
                                     continue;
                                 }
 
-                                let effective_rect: RemoteWindowRect = {
-                                    let r = *live_composite_rect.lock().unwrap();
-                                    if r.width > 0 && r.height > 0 {
-                                        r
-                                    } else {
-                                        insp.info.effective_rect()
-                                    }
-                                };
+                                let effective_rect = resolve_effective_rect(&insp.info);
 
                                 match ev.event {
                                     InputEvent::MouseMoveAbs { x, y } => {
+                                        last_pointer_norm = Some((x, y));
                                         if let Some(pt) = map_normalized_to_window_virtual_desktop(
                                             x,
                                             y,
                                             effective_rect,
                                             &displays,
                                         ) {
-                                            last_pointer_desktop =
-                                                Some((pt.desktop_x, pt.desktop_y));
                                             if matches!(
                                                 runtime.remote_app_backend.hit_test(
                                                     &window_id,
@@ -1099,29 +1449,95 @@ pub async fn handle_remote_app_session<S>(
                                     }
                                     InputEvent::MouseButton { button, pressed } => {
                                         if !pressed {
-                                            // Always allow button release to avoid stuck buttons.
-                                            let _ = resources.held.apply_event(
-                                                &InputEvent::MouseButton { button, pressed: false },
-                                                None,
-                                                &displays,
-                                                runtime.desktop.as_ref(),
+                                            // Unheld button release: only inject when our window
+                                            // tree holds focus and the live pointer is inside it.
+                                            let pointer_ok = insp.foreground_in_tree
+                                                && last_pointer_norm
+                                                    .and_then(|(nx, ny)| {
+                                                        map_normalized_to_window_virtual_desktop(
+                                                            nx,
+                                                            ny,
+                                                            effective_rect,
+                                                            &displays,
+                                                        )
+                                                    })
+                                                    .is_some_and(|pt| {
+                                                        matches!(
+                                                            runtime.remote_app_backend.hit_test(
+                                                                &window_id,
+                                                                pt.desktop_x,
+                                                                pt.desktop_y,
+                                                            ),
+                                                            HitTestOutcome::Allowed { .. }
+                                                        )
+                                                    });
+                                            if pointer_ok {
+                                                let _ = resources.held.apply_event(
+                                                    &InputEvent::MouseButton {
+                                                        button,
+                                                        pressed: false,
+                                                    },
+                                                    None,
+                                                    &displays,
+                                                    runtime.desktop.as_ref(),
+                                                );
+                                            }
+                                        } else if let Some((nx, ny)) = last_pointer_norm {
+                                            let Some(mut pt) =
+                                                map_normalized_to_window_virtual_desktop(
+                                                    nx,
+                                                    ny,
+                                                    effective_rect,
+                                                    &displays,
+                                                )
+                                            else {
+                                                continue;
+                                            };
+                                            let mut hit = runtime.remote_app_backend.hit_test(
+                                                &window_id,
+                                                pt.desktop_x,
+                                                pt.desktop_y,
                                             );
-                                        } else if let Some((px, py)) = last_pointer_desktop {
-                                            let mut hit = runtime
-                                                .remote_app_backend
-                                                .hit_test(&window_id, px, py);
                                             if matches!(hit, HitTestOutcome::Occluded { .. }) {
-                                                // Try bringing the bound window to front once on explicit click,
-                                                // then re-verify before injecting mouse down!
+                                                // Bring the bound window to front once on explicit
+                                                // click, then re-inspect geometry and re-verify
+                                                // before moving the cursor and injecting mouse down.
                                                 let _ = runtime
                                                     .remote_app_backend
                                                     .focus_window(&window_id, false);
-                                                hit = runtime
-                                                    .remote_app_backend
-                                                    .hit_test(&window_id, px, py);
+                                                if let Some(refreshed) =
+                                                    runtime.remote_app_backend.inspect_window(&window_id)
+                                                {
+                                                    if refreshed.info.attachable
+                                                        && !refreshed.info.minimized
+                                                    {
+                                                        let fresh_rect =
+                                                            resolve_effective_rect(&refreshed.info);
+                                                        if let Some(fresh_pt) =
+                                                            map_normalized_to_window_virtual_desktop(
+                                                                nx,
+                                                                ny,
+                                                                fresh_rect,
+                                                                &displays,
+                                                            )
+                                                        {
+                                                            pt = fresh_pt;
+                                                        }
+                                                    }
+                                                }
+                                                hit = runtime.remote_app_backend.hit_test(
+                                                    &window_id,
+                                                    pt.desktop_x,
+                                                    pt.desktop_y,
+                                                );
                                             }
                                             match hit {
                                                 HitTestOutcome::Allowed { .. } => {
+                                                    // Always reposition the shared host cursor to
+                                                    // the verified live window coordinates right
+                                                    // before pressing, covering occlusion recovery,
+                                                    // window moves, and multi-window switching.
+                                                    let _ = runtime.desktop.inject_mouse_move(pt);
                                                     let _ = resources.held.apply_event(
                                                         &InputEvent::MouseButton {
                                                             button,
@@ -1167,17 +1583,20 @@ pub async fn handle_remote_app_session<S>(
                                         repeat,
                                     } => {
                                         if !pressed {
-                                            // Always allow key-up release of held keys.
-                                            let _ = resources.held.apply_event(
-                                                &InputEvent::Key {
-                                                    key,
-                                                    pressed: false,
-                                                    repeat: false,
-                                                },
-                                                None,
-                                                &displays,
-                                                runtime.desktop.as_ref(),
-                                            );
+                                            // Unheld key-up: never inject into an unrelated
+                                            // foreground window when our window tree is unfocused.
+                                            if insp.foreground_in_tree {
+                                                let _ = resources.held.apply_event(
+                                                    &InputEvent::Key {
+                                                        key,
+                                                        pressed: false,
+                                                        repeat: false,
+                                                    },
+                                                    None,
+                                                    &displays,
+                                                    runtime.desktop.as_ref(),
+                                                );
+                                            }
                                         } else if insp.foreground_in_tree {
                                             let _ = resources.held.apply_event(
                                                 &InputEvent::Key {
@@ -1211,18 +1630,30 @@ pub async fn handle_remote_app_session<S>(
                                         }
                                     }
                                     InputEvent::MouseWheel { delta_x, delta_y } => {
-                                        let pointer_ok = last_pointer_desktop.is_some_and(|(px, py)| {
-                                            matches!(
+                                        // Scroll wheel targets the window under the host cursor, so
+                                        // require a verified live pointer inside our window tree
+                                        // and position the cursor there before scrolling.
+                                        if let Some(pt) = last_pointer_norm.and_then(|(nx, ny)| {
+                                            map_normalized_to_window_virtual_desktop(
+                                                nx,
+                                                ny,
+                                                effective_rect,
+                                                &displays,
+                                            )
+                                        }) {
+                                            if matches!(
                                                 runtime.remote_app_backend.hit_test(
-                                                    &window_id, px, py
+                                                    &window_id,
+                                                    pt.desktop_x,
+                                                    pt.desktop_y,
                                                 ),
                                                 HitTestOutcome::Allowed { .. }
-                                            )
-                                        });
-                                        if pointer_ok || insp.foreground_in_tree {
-                                            let _ = runtime
-                                                .desktop
-                                                .inject_mouse_wheel(delta_x, delta_y);
+                                            ) {
+                                                let _ = runtime.desktop.inject_mouse_move(pt);
+                                                let _ = runtime
+                                                    .desktop
+                                                    .inject_mouse_wheel(delta_x, delta_y);
+                                            }
                                         }
                                     }
                                 }
@@ -1232,7 +1663,7 @@ pub async fn handle_remote_app_session<S>(
                     }
                     Ok(None) | Err(FrameError::Io(_)) => break,
                     Err(e) => {
-                        write_error(stream, ErrorCode::InvalidMessage, e.to_string()).await;
+                        write_error(&mut writer, ErrorCode::InvalidMessage, e.to_string()).await;
                         break;
                     }
                 }

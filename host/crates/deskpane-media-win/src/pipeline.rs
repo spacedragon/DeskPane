@@ -1298,6 +1298,25 @@ fn run_windows_display_pipeline<F>(
     }
 }
 
+/// Idle-tick helper for single-window pipelines: drains delayed encoder outputs
+/// on static screens and services an explicit `force_idr` request from the last
+/// converted surface when available.
+#[cfg(any(windows, test))]
+fn drain_window_idle_step<S, F, E>(
+    force_idr: &AtomicBool,
+    last_surface: Option<&S>,
+    encode_idr: impl FnOnce(&S) -> Result<Vec<F>, E>,
+    drain_ready: impl FnOnce() -> Result<Vec<F>, E>,
+) -> Result<Vec<F>, E> {
+    if force_idr.load(Ordering::Acquire) {
+        if let Some(surface) = last_surface {
+            force_idr.store(false, Ordering::Release);
+            return encode_idr(surface);
+        }
+    }
+    drain_ready()
+}
+
 /// Isolated single-window WGC capture -> D3D11 NV12 -> hardware/MFT encoder pipeline.
 /// Never falls back to full-desktop DXGI capture on any error, minimize, or protection state.
 #[cfg(windows)]
@@ -1446,7 +1465,35 @@ fn run_windows_window_pipeline<F>(
 
             let frame = match backend.acquire_frame(16) {
                 Ok(Some(f)) => f,
-                Ok(None) => continue,
+                Ok(None) => {
+                    // Drain any delayed encoder output even on a static screen,
+                    // and fulfill an explicit IDR request from the last converted surface.
+                    let last_nv12 = converter.last_output_texture().cloned();
+                    let pending = drain_window_idle_step(
+                        &force_idr,
+                        last_nv12.as_ref(),
+                        |surface| encoder.encode_nv12(surface, monotonic_us(), true),
+                        || encoder.drain_ready(),
+                    );
+                    match pending {
+                        Ok(frames) => {
+                            for encoded in frames {
+                                if !on_event(StreamPipelineEvent::Frame(encoded)) {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            if closed {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(stream_id, %err, "single-window idle drain failed");
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 Err(CaptureError::WindowClosed(_)) => {
                     let _ = on_event(StreamPipelineEvent::WindowClosed {
                         stream_id,
@@ -1877,4 +1924,48 @@ fn repairs_keep_their_request_until_current_pixels_exist() {
     let frame = pacer.resolve(start + std::time::Duration::from_millis(9), force, None,None,|_|false);
     assert_eq!(frame.frame, Some(2));
     assert!(!pacer.has_waiting());
+}
+
+#[test]
+fn window_idle_step_drains_delayed_final_frame_and_services_static_idr() {
+    let force_idr = AtomicBool::new(false);
+    let mut delayed_queue = vec![42u32];
+
+    // Static screen (`acquire_frame` returned `Ok(None)`): delayed encoder frame must still drain.
+    let drained = drain_window_idle_step(
+        &force_idr,
+        Some(&"last_nv12"),
+        |_| -> Result<Vec<u32>, &'static str> { panic!("unexpected IDR encode") },
+        || Ok(std::mem::take(&mut delayed_queue)),
+    )
+    .unwrap();
+    assert_eq!(drained, vec![42]);
+    assert!(delayed_queue.is_empty());
+
+    // Explicit `force_idr` on a static screen re-encodes from the last surface and clears flag.
+    force_idr.store(true, Ordering::Release);
+    let idr_frames = drain_window_idle_step(
+        &force_idr,
+        Some(&"last_nv12"),
+        |surface| {
+            assert_eq!(*surface, "last_nv12");
+            Ok::<_, &'static str>(vec![99u32])
+        },
+        || Ok(Vec::new()),
+    )
+    .unwrap();
+    assert_eq!(idr_frames, vec![99]);
+    assert!(!force_idr.load(Ordering::Acquire));
+
+    // When no previous surface exists yet, `force_idr` stays armed while draining ready output.
+    force_idr.store(true, Ordering::Release);
+    let no_surface = drain_window_idle_step::<&str, u32, &'static str>(
+        &force_idr,
+        None,
+        |_| panic!("cannot re-encode without surface"),
+        || Ok(vec![7]),
+    )
+    .unwrap();
+    assert_eq!(no_surface, vec![7]);
+    assert!(force_idr.load(Ordering::Acquire));
 }

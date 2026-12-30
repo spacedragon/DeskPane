@@ -676,16 +676,22 @@ mod win_impl {
     }
 
     fn enumerate_owned_popups(main_hwnd: HWND, main_pid: u32) -> Vec<OwnedPopupRect> {
+        enum ZEntry {
+            Main { hwnd: HWND },
+            DirectOwned { rect: OwnedPopupRect },
+            UnownedSameThreadPopup { rect: OwnedPopupRect },
+        }
+
         struct EnumCtx {
             main_hwnd: HWND,
             main_pid: u32,
             main_thread: u32,
-            out: Vec<OwnedPopupRect>,
+            entries: Vec<ZEntry>,
         }
 
         unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut EnumCtx);
-            if hwnd == ctx.main_hwnd || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 return BOOL(1);
             }
             let mut cloaked: u32 = 0;
@@ -707,23 +713,35 @@ mod win_impl {
                 return BOOL(1);
             }
 
+            if hwnd == ctx.main_hwnd {
+                ctx.entries.push(ZEntry::Main { hwnd });
+                return BOOL(1);
+            }
+
             let owner = GetWindow(hwnd, GW_OWNER).unwrap_or(HWND(std::ptr::null_mut()));
             let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
-            let mut owned = owner == ctx.main_hwnd || root_owner == ctx.main_hwnd;
-            if !owned && tid == ctx.main_thread {
-                // Win32 menus (#32768) and combo dropdowns on the same thread may have null GW_OWNER.
+            let direct_owned = owner == ctx.main_hwnd || root_owner == ctx.main_hwnd;
+            let mut unowned_popup = false;
+
+            if !direct_owned && tid == ctx.main_thread && owner.0.is_null() {
                 let mut class_buf = [0u16; 64];
                 let len = GetClassNameW(hwnd, &mut class_buf);
                 let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
                 let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
                 if class_name == "#32768"
                     || class_name == "ComboLBox"
-                    || ((style & WS_POPUP.0) != 0 && owner.0.is_null())
+                    || (style & WS_POPUP.0) != 0
                 {
-                    owned = true;
+                    unowned_popup = true;
+                } else if let Some(rect) = query_window_rect(hwnd) {
+                    if rect.width >= 32 && rect.height >= 32 {
+                        ctx.entries.push(ZEntry::Main { hwnd });
+                    }
+                    return BOOL(1);
                 }
             }
-            if !owned {
+
+            if !direct_owned && !unowned_popup {
                 return BOOL(1);
             }
 
@@ -733,10 +751,15 @@ mod win_impl {
             }
 
             if let Some(rect) = query_window_rect(hwnd) {
-                ctx.out.push(OwnedPopupRect {
-                    hwnd: hwnd.0 as u64,
+                let popup = OwnedPopupRect {
+                    hwnd: hwnd.0 as usize as u64,
                     rect,
-                });
+                };
+                if direct_owned {
+                    ctx.entries.push(ZEntry::DirectOwned { rect: popup });
+                } else {
+                    ctx.entries.push(ZEntry::UnownedSameThreadPopup { rect: popup });
+                }
             }
             BOOL(1)
         }
@@ -746,14 +769,39 @@ mod win_impl {
             main_hwnd,
             main_pid,
             main_thread,
-            out: Vec::new(),
+            entries: Vec::new(),
         };
         unsafe {
             let _ = EnumWindows(Some(callback), LPARAM(&mut ctx as *mut EnumCtx as isize));
         }
+
+        let topmost_main = ctx.entries.iter().find_map(|e| match e {
+            ZEntry::Main { hwnd } => Some(*hwnd),
+            _ => None,
+        });
+
+        let mut out = Vec::new();
+        for (idx, entry) in ctx.entries.iter().enumerate() {
+            match entry {
+                ZEntry::DirectOwned { rect } => out.push(*rect),
+                ZEntry::UnownedSameThreadPopup { rect } => {
+                    let owner = ctx.entries[idx + 1..]
+                        .iter()
+                        .find_map(|e| match e {
+                            ZEntry::Main { hwnd } => Some(*hwnd),
+                            _ => None,
+                        })
+                        .or(topmost_main);
+                    if owner == Some(main_hwnd) {
+                        out.push(*rect);
+                    }
+                }
+                ZEntry::Main { .. } => {}
+            }
+        }
         // EnumWindows iterates top-to-bottom; reverse so lower z-order paints first.
-        ctx.out.reverse();
-        ctx.out
+        out.reverse();
+        out
     }
 
     fn capture_owned_popup_bgra(hwnd: HWND, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -851,8 +899,8 @@ mod tests {
         let layout = compute_composite_layout(main, &[menu, dialog]).unwrap();
         assert_eq!(layout.composite_rect.x, 50);
         assert_eq!(layout.composite_rect.y, 200);
-        assert_eq!(layout.canvas_width % 2, 0);
-        assert_eq!(layout.canvas_height % 2, 0);
+        assert!(layout.canvas_width.is_multiple_of(2));
+        assert!(layout.canvas_height.is_multiple_of(2));
         assert_eq!(layout.main_offset, (50, 0));
         assert_eq!(layout.popups.len(), 2);
         assert_eq!(layout.popups[0].dst_x, 770);

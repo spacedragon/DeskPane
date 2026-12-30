@@ -4,13 +4,15 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use deskpane_media_win::capture::wgc::{compute_composite_layout, OwnedPopupRect};
 use deskpane_protocol::{
     RemoteAppAudioIsolation, RemoteAppEntry, RemoteWindowInfo, RemoteWindowRect,
 };
 
 use super::ownership::{
     evaluate_audio_isolation, foreground_belongs_to_tree, hit_test_window_tree,
-    independent_main_windows, owned_popups_for, HitTestOutcome, WindowNode,
+    independent_main_windows, is_independent_main_window, owned_popups_for, HitTestOutcome,
+    WindowNode,
 };
 
 #[derive(Debug, Clone)]
@@ -132,14 +134,26 @@ pub fn window_node_to_info(
     } else {
         (true, None)
     };
+    // Use the exact same halo/canvas bounds as WGC (`compute_composite_layout`) so
+    // far-offscreen or runaway owned dialogs excluded from capture never inflate
+    // `effective_rect` for input mapping.
     let composite_rect = if popups.is_empty() {
         None
     } else {
-        let mut union = node.rect;
-        for p in popups {
-            union = union.union(p.rect);
-        }
-        (union != node.rect).then_some(union)
+        let popup_rects: Vec<OwnedPopupRect> = popups
+            .iter()
+            .map(|p| OwnedPopupRect {
+                hwnd: p.hwnd,
+                rect: p.rect,
+            })
+            .collect();
+        compute_composite_layout(node.rect, &popup_rects).and_then(|layout| {
+            if layout.popups.is_empty() {
+                None
+            } else {
+                (layout.composite_rect != node.rect).then_some(layout.composite_rect)
+            }
+        })
     };
     RemoteWindowInfo {
         window_id,
@@ -371,6 +385,9 @@ impl RemoteAppBackend for MockRemoteAppBackend {
     fn inspect_window(&self, window_id: &str) -> Option<WindowInspection> {
         let st = self.state.lock().unwrap();
         let node = Self::find_by_window_id(&st, window_id)?;
+        if !is_independent_main_window(node, 0) {
+            return None;
+        }
         let popups = owned_popups_for(node, &st.nodes, 0);
         let info = window_node_to_info(
             node,
@@ -400,6 +417,9 @@ impl RemoteAppBackend for MockRemoteAppBackend {
         let Some(node) = Self::find_by_window_id(&st, window_id) else {
             return HitTestOutcome::OutsideWindowTree;
         };
+        if !is_independent_main_window(node, 0) {
+            return HitTestOutcome::OutsideWindowTree;
+        }
         hit_test_window_tree(node, desktop_x, desktop_y, &st.nodes, 0)
     }
 

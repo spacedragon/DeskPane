@@ -83,13 +83,44 @@ pub fn independent_main_windows(nodes: &[WindowNode], self_pid: u32) -> Vec<&Win
         .collect()
 }
 
+/// For an unowned same-thread menu/popup (`owner_hwnd == 0`), deterministically
+/// selects at most ONE independent top-level main window on `(pid, thread_id)`
+/// that may claim it: the topmost non-minimized main window beneath the popup in
+/// z-order, falling back to the topmost main window on that thread.
+fn primary_thread_owner_hwnd(
+    candidate: &WindowNode,
+    nodes: &[WindowNode],
+    self_pid: u32,
+) -> Option<u64> {
+    let is_same_thread_main = |n: &&WindowNode| {
+        n.pid == candidate.pid
+            && n.thread_id == candidate.thread_id
+            && is_independent_main_window(n, self_pid)
+    };
+    if let Some(idx) = nodes.iter().position(|n| n.hwnd == candidate.hwnd) {
+        if let Some(below) = nodes[idx + 1..]
+            .iter()
+            .find(|n| is_same_thread_main(n) && !n.is_minimized)
+        {
+            return Some(below.hwnd);
+        }
+    }
+    nodes
+        .iter()
+        .find(|n| is_same_thread_main(n) && !n.is_minimized)
+        .or_else(|| nodes.iter().find(is_same_thread_main))
+        .map(|n| n.hwnd)
+}
+
 /// Returns true if `candidate` belongs strictly to `main`'s window tree:
 /// - `candidate` is `main` itself, OR
 /// - `candidate` is owned directly or transitively by `main` (`owner_hwnd` / `root_owner_hwnd`), OR
 /// - `candidate` is a Win32 menu (`#32768`), combo dropdown (`ComboLBox`), or unowned `WS_POPUP`
-///   on `main`'s thread (`thread_id == main.thread_id`) and NOT itself an independent main window.
+///   on `main`'s thread (`thread_id == main.thread_id`), NOT itself an independent main window,
+///   and `main` is the single z-order primary main window for that popup on that thread.
 ///
-/// Crucially, another independent top-level main window of the SAME PID is NEVER matched.
+/// Crucially, another independent top-level main window of the SAME PID is NEVER matched,
+/// and two same-thread main windows NEVER both claim the same unowned menu/popup.
 pub fn belongs_to_window_tree(
     main: &WindowNode,
     candidate: &WindowNode,
@@ -129,11 +160,14 @@ pub fn belongs_to_window_tree(
     }
 
     // Same-thread menus / popups that Windows creates with null GW_OWNER (e.g. #32768 menus).
+    // Assign to at most one independent main window on the thread so two same-thread main
+    // windows can never simultaneously claim the same unowned menu.
     candidate.thread_id == main.thread_id
         && candidate.owner_hwnd == 0
         && (candidate.class_name == "#32768"
             || candidate.class_name == "ComboLBox"
             || candidate.is_popup)
+        && primary_thread_owner_hwnd(candidate, nodes, self_pid) == Some(main.hwnd)
 }
 
 /// Returns all visible owned menus/dialogs belonging to `main` (excluding `main` itself).
@@ -297,12 +331,22 @@ mod tests {
         let mains = independent_main_windows(&nodes, 9999);
         assert_eq!(mains.len(), 2);
 
-        // Window A owns dialog_a and menu_a, NOT win_b.
+        // Window A owns dialog_a and menu_a, NOT win_b; and win_b MUST NOT also claim menu_a.
         assert!(belongs_to_window_tree(&win_a, &dialog_a, &nodes, 9999));
         assert!(belongs_to_window_tree(&win_a, &menu_a, &nodes, 9999));
         assert!(!belongs_to_window_tree(&win_a, &win_b, &nodes, 9999));
         assert!(!belongs_to_window_tree(&win_b, &dialog_a, &nodes, 9999));
+        assert!(!belongs_to_window_tree(&win_b, &menu_a, &nodes, 9999));
         assert!(!belongs_to_window_tree(&win_b, &win_a, &nodes, 9999));
+
+        // When win_b is raised above win_a and opens an unowned menu, only win_b claims it.
+        let mut menu_b = node(0x202, 5000, 1, 950, 50, 180, 200, "");
+        menu_b.class_name = "#32768".into();
+        menu_b.is_popup = true;
+        menu_b.is_app_window = false;
+        let raised_b = vec![menu_b.clone(), win_b.clone(), win_a.clone()];
+        assert!(belongs_to_window_tree(&win_b, &menu_b, &raised_b, 9999));
+        assert!(!belongs_to_window_tree(&win_a, &menu_b, &raised_b, 9999));
 
         // Focus on win_b does NOT satisfy focus check for win_a.
         assert!(!foreground_belongs_to_tree(&win_a, win_b.hwnd, &nodes, 9999));

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use deskpane_protocol::{
     RemoteAppEntry, RemoteWindowInfo, RemoteWindowRect, REMOTE_APP_MAX_CATALOG_ENTRIES,
+    REMOTE_APP_MAX_WINDOWS,
 };
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{
@@ -45,7 +46,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::backend::{window_node_to_info, LaunchError, RemoteAppBackend, WindowInspection};
 use super::ownership::{
     belongs_to_window_tree, evaluate_audio_isolation, foreground_belongs_to_tree,
-    hit_test_window_tree, independent_main_windows, owned_popups_for, HitTestOutcome, WindowNode,
+    hit_test_window_tree, independent_main_windows, is_independent_main_window, owned_popups_for,
+    HitTestOutcome, WindowNode,
 };
 
 const WDA_NONE: u32 = 0;
@@ -121,6 +123,9 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 .and_then(|exe| self.lookup_catalog_app_id(&exe.to_ascii_lowercase()));
             let popups = owned_popups_for(node, &nodes, self_pid);
             out.push(window_node_to_info(node, window_id, app_id, &popups));
+            if out.len() >= REMOTE_APP_MAX_WINDOWS {
+                break;
+            }
         }
         Ok(out)
     }
@@ -208,7 +213,12 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
 
         let self_pid = unsafe { GetCurrentProcessId() };
         let nodes = snapshot_windows();
-        let node = nodes.iter().find(|n| n.hwnd == hwnd && n.pid == expected_pid)?;
+        let node = nodes
+            .iter()
+            .find(|n| n.hwnd == hwnd && n.pid == expected_pid)?;
+        if !is_independent_main_window(node, self_pid) {
+            return None;
+        }
         let popups = owned_popups_for(node, &nodes, self_pid);
         let app_id = query_process_exe_name(node.pid)
             .and_then(|exe| self.lookup_catalog_app_id(&exe.to_ascii_lowercase()));
@@ -243,6 +253,9 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let Some(main) = nodes.iter().find(|n| n.hwnd == hwnd && n.pid == expected_pid) else {
             return HitTestOutcome::OutsideWindowTree;
         };
+        if !is_independent_main_window(main, self_pid) {
+            return HitTestOutcome::OutsideWindowTree;
+        }
 
         // First verify via z-ordered window tree snapshot.
         let tree_result = hit_test_window_tree(main, desktop_x, desktop_y, &nodes, self_pid);
@@ -754,7 +767,7 @@ fn discover_authorized_apps() -> Vec<CatalogTarget> {
         scan_start_menu_dir(&root, 0, &mut seen_ids, &mut out);
     }
 
-    out.sort_by(|a, b| a.entry.name.to_lowercase().cmp(&b.entry.name.to_lowercase()));
+    out.sort_by_key(|a| a.entry.name.to_lowercase());
     out.truncate(REMOTE_APP_MAX_CATALOG_ENTRIES);
     out
 }

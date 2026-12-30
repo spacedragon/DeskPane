@@ -373,7 +373,7 @@ struct Gate {
     status_notify: Option<(u32, StatusSender)>,
     last_diagnostics: Option<deskpane_protocol::VideoEncoderDiagnostics>,
     last_request: Option<Instant>,
-    composite_rect: Option<Arc<Mutex<deskpane_protocol::RemoteWindowRect>>>,
+    composite_rect: Option<Arc<Mutex<Option<deskpane_protocol::RemoteWindowRect>>>>,
     stats: HostWindow,
     stream_start: Instant,
     startup: deskpane_protocol::VideoStartup,
@@ -1884,7 +1884,7 @@ impl VideoSink {
             }
             StreamPipelineEvent::CompositeRect { rect, .. } => {
                 if let Some(slot) = &g.composite_rect {
-                    *slot.lock().unwrap() = rect;
+                    *slot.lock().unwrap() = Some(rect);
                 }
                 return true;
             }
@@ -1962,7 +1962,7 @@ impl ActiveVideoStream {
         gpui_bt601_surface: bool,
         path: impl Into<MediaPath>,
         status_tx: StatusSender,
-        composite_rect: Option<Arc<Mutex<deskpane_protocol::RemoteWindowRect>>>,
+        composite_rect: Option<Arc<Mutex<Option<deskpane_protocol::RemoteWindowRect>>>>,
     ) -> Result<Self, String> {
         let CaptureTarget::Window {
             hwnd,
@@ -2024,8 +2024,10 @@ impl ActiveVideoStream {
         let producer = provider.start_stream(pipeline_cfg, sink)?;
         let shared = gate.clone();
         let tracker_task = tracker.clone();
+        let status_notify = status_tx.clone();
         let sender_task = tokio::spawn(async move {
             let mut stats = UniMediaSendStats::default();
+            let mut last_notified: Option<VideoStreamStatus> = None;
             while let Some(Queued {
                 _release,
                 frame,
@@ -2059,6 +2061,16 @@ impl ActiveVideoStream {
                             let _ = uni.finish();
                             stats.frames_sent = stats.frames_sent.saturating_add(1);
                             stats.bytes_sent = stats.bytes_sent.saturating_add(packet.len() as u64);
+                            let maybe_info = {
+                                let g = lock_gate(&shared, "window_status");
+                                g.format.clone()
+                            };
+                            if let Some(info) = maybe_info {
+                                if last_notified.as_ref() != Some(&info) {
+                                    let _ = status_notify.send((token, info.clone()));
+                                    last_notified = Some(info);
+                                }
+                            }
                         } else {
                             let _ = uni.reset(0u32.into());
                             lock_gate(&shared, "window_send_err").failure();

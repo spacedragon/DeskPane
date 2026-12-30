@@ -13,7 +13,8 @@ use crate::input::{DisplayInfo, KeyCode, MouseButton};
 use crate::remote_app::{
     validate_remote_app_resize, validate_remote_app_stream_id, AppCatalogWelcome, RemoteAppFocus,
     RemoteAppMove, RemoteAppQuit, RemoteAppQuitResult, RemoteAppResize, RemoteAppStateUpdate,
-    RemoteAppTarget, RemoteAppWelcome, RemoteAppsList,
+    RemoteAppTarget, RemoteAppWelcome, RemoteAppsList, REMOTE_APP_MAX_CATALOG_ENTRIES,
+    REMOTE_APP_MAX_WINDOWS,
 };
 use crate::{
     MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_VERSION, TERMINAL_MAX_COLS, TERMINAL_MAX_INPUT_BYTES,
@@ -111,6 +112,36 @@ impl WireMessage {
             }
             MessageBody::RemoteAppQuit(quit) => {
                 validate_remote_app_stream_id(quit.stream_id)?;
+            }
+            MessageBody::RemoteAppsList(list) => {
+                if list.apps.len() > REMOTE_APP_MAX_CATALOG_ENTRIES {
+                    return Err(format!(
+                        "remote app catalog exceeds {} entries",
+                        REMOTE_APP_MAX_CATALOG_ENTRIES
+                    ));
+                }
+                if list.windows.len() > REMOTE_APP_MAX_WINDOWS {
+                    return Err(format!(
+                        "remote app window list exceeds {} entries",
+                        REMOTE_APP_MAX_WINDOWS
+                    ));
+                }
+            }
+            MessageBody::Welcome(welcome) => {
+                if let Some(cat) = welcome.app_catalog.as_deref() {
+                    if cat.apps.len() > REMOTE_APP_MAX_CATALOG_ENTRIES {
+                        return Err(format!(
+                            "app catalog welcome exceeds {} entries",
+                            REMOTE_APP_MAX_CATALOG_ENTRIES
+                        ));
+                    }
+                    if cat.windows.len() > REMOTE_APP_MAX_WINDOWS {
+                        return Err(format!(
+                            "app catalog welcome exceeds {} windows",
+                            REMOTE_APP_MAX_WINDOWS
+                        ));
+                    }
+                }
             }
             MessageBody::TerminalInput(input) => {
                 let bytes = decode_terminal_bytes(&input.data)?;

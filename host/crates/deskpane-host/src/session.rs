@@ -2343,9 +2343,10 @@ async fn handle_control_session<S>(
             return;
         }
     };
+    let desktop_id = Uuid::new_v4().to_string();
     {
         *runtime.desktop_session.lock().unwrap() = Some(DesktopSession {
-            id: Uuid::new_v4().to_string(),
+            id: desktop_id.clone(),
             started: Instant::now(),
             controlled_since: None,
             acquisition: 0,
@@ -2353,10 +2354,15 @@ async fn handle_control_session<S>(
             stop: disconnect,
         });
     }
+    let mut desktop_control_rx = runtime
+        .remote_apps
+        .register_desktop(&desktop_id, &hello.client_id);
 
     // Guard to always clear active session slot and stop video/audio streaming on exit.
     struct SessionSlotGuard {
         lease: Option<deskpane_host_core::Id>,
+        desktop_id: String,
+        client_id: String,
         senders: Vec<tokio::task::AbortHandle>,
         runtime: Arc<HostRuntime>,
         desktop: Arc<dyn DesktopBackend>,
@@ -2397,6 +2403,9 @@ async fn handle_control_session<S>(
                 self.runtime.gamepad.lock().unwrap().release(claim);
             }
             self.held.release_all(self.desktop.as_ref());
+            self.runtime
+                .remote_apps
+                .unregister_desktop(&self.desktop_id, &self.client_id);
             #[cfg(target_os = "linux")]
             self.runtime.end_linux_share(None);
             let rt = self.runtime.clone();
@@ -2472,6 +2481,8 @@ async fn handle_control_session<S>(
     }
     let mut slot_guard = SessionSlotGuard {
         lease,
+        desktop_id: desktop_id.clone(),
+        client_id: hello.client_id.clone(),
         senders: Vec::new(),
         runtime: runtime.clone(),
         desktop: runtime.desktop.clone(),
@@ -3553,11 +3564,25 @@ async fn handle_control_session<S>(
                                 let next = report.state.zip(permit).map(|(state, permit)| {
                                     crate::gamepad::Snapshot { state, received: last_activity, permit }
                                 });
-                                if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id)) { continue; }
+                                if lease.is_some_and(|id| !runtime.codes().host.accepts_input(id))
+                                    || !runtime
+                                        .remote_apps
+                                        .desktop_accepts_input(&desktop_id, &hello.client_id)
+                                {
+                                    slot_guard.release_input();
+                                    continue;
+                                }
                                 runtime.gamepad.lock().unwrap().update(claim, next);
                             }
                             MessageBody::InputEvent(ev) => {
                                 if direct != rtc.is_some() || (access != Access::App && !network_selected) { continue; }
+                                if !runtime
+                                    .remote_apps
+                                    .desktop_accepts_input(&desktop_id, &hello.client_id)
+                                {
+                                    slot_guard.release_input();
+                                    continue;
+                                }
                                 // Serialize browser and guest input with replacement and revocation,
                                 // including commands that were buffered in SCTP.
                                 let _grant = if access != Access::App {
@@ -4175,6 +4200,15 @@ async fn handle_control_session<S>(
                     }
                 } else {
                     clipboard_files_rx = None;
+                }
+            }
+            changed = desktop_control_rx.changed() => {
+                if changed.is_ok()
+                    && !runtime
+                        .remote_apps
+                        .desktop_accepts_input(&desktop_id, &hello.client_id)
+                {
+                    slot_guard.release_input();
                 }
             }
             cmd = async {
