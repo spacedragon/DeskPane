@@ -175,3 +175,275 @@ fn launch_clicks_coalesce_until_welcome_and_allow_another_instance_or_retry() {
     assert!(peers.is_empty());
     manager.disconnect_host_sessions(&record.host_id);
 }
+
+#[tokio::test]
+async fn replacement_pairing_loads_before_the_previous_catalog_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, _, _, _) = NativeBridge::decode_only();
+    let manager = Arc::new(RemoteAppManager::with_favorites(
+        Arc::new(bridge),
+        RemoteAppFavoritesStore::new(dir.path().join("favorites.json")),
+    ));
+    let old = PairedHostRecord {
+        host_id: "host".into(),
+        host_name: "Host".into(),
+        address: "127.0.0.1".into(),
+        port: 1,
+        cert_fingerprint: "test".into(),
+        auth_token: "old".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+    };
+    let new = PairedHostRecord {
+        auth_token: "new".into(),
+        ..old.clone()
+    };
+    let (tx, peers) = async_channel::unbounded();
+    let request = |record| {
+        let manager = manager.clone();
+        let pipe = Arc::new(Pipe(tx.clone()));
+        tokio::spawn(async move {
+            manager
+                .list_remote_apps(record, "mac".into(), "Mac".into(), pipe)
+                .await
+                .unwrap()
+        })
+    };
+    let next = || async {
+        tokio::time::timeout(Duration::from_secs(3), peers.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let first = request(old.clone());
+    let delayed = next().await;
+    let state = |record| manager.catalog_state(record, "mac");
+    assert!(matches!(state(&old), RemoteAppCatalogState::Loading));
+    assert!(matches!(state(&new), RemoteAppCatalogState::Idle));
+    let other = PairedHostRecord {
+        host_id: "other".into(),
+        ..old.clone()
+    };
+    let other_request = manager.begin_catalog(&other, "mac");
+    let reconcile = |record: &PairedHostRecord| {
+        manager.reconcile_catalogs(&[record.clone(), other.clone()], "mac");
+    };
+    reconcile(&new);
+    assert!(matches!(state(&old), RemoteAppCatalogState::Idle));
+    assert!(matches!(state(&new), RemoteAppCatalogState::Idle));
+    let second = request(new.clone());
+    let current = next().await;
+    assert!(matches!(state(&new), RemoteAppCatalogState::Loading));
+    respond(current, "new").await;
+    assert!(second.await.unwrap().supports_process_audio);
+    respond(delayed, "old").await;
+    assert!(!first.await.unwrap().supports_process_audio);
+    let renamed = PairedHostRecord {
+        host_name: "Renamed".into(),
+        address: "127.0.0.2".into(),
+        ..new.clone()
+    };
+    reconcile(&renamed);
+    assert!(
+        matches!(state(&renamed), RemoteAppCatalogState::Ready(inv) if inv.supports_process_audio)
+    );
+    assert!(matches!(state(&old), RemoteAppCatalogState::Idle));
+    assert!(
+        manager
+            .cached_inventory("host")
+            .unwrap()
+            .supports_process_audio
+    );
+    assert!(matches!(
+        manager.catalog_state(&new, "another-client"),
+        RemoteAppCatalogState::Idle
+    ));
+    reconcile(&old);
+    assert!(manager.cached_inventory("host").is_none());
+    assert!(matches!(state(&other), RemoteAppCatalogState::Loading));
+    drop(other_request);
+    assert!(matches!(state(&other), RemoteAppCatalogState::Idle));
+
+    // Even the same credentials may be removed and restored before completion.
+    let stale = manager.begin_catalog(&old, "mac");
+    manager.disconnect_host_sessions(&old.host_id);
+    let current = manager.begin_catalog(&old, "mac");
+    let failure = Err(crate::remote_app::RemoteAppError::NotConnected);
+    assert!(!manager.finish_catalog(&stale, &failure));
+    assert!(matches!(state(&old), RemoteAppCatalogState::Loading));
+    assert!(manager.finish_catalog(&current, &failure));
+    assert!(matches!(state(&old), RemoteAppCatalogState::Error(_)));
+}
+
+async fn respond(mut peer: tokio::io::DuplexStream, token: &str) {
+    use deskpane_protocol::{
+        AppCatalogWelcome, Capabilities, MessageBody, Welcome, WireMessage, read_message,
+        write_message,
+    };
+
+    let MessageBody::Hello(hello) = read_message(&mut peer).await.unwrap().unwrap().body else {
+        panic!("expected catalog hello");
+    };
+    assert_eq!(hello.auth_token, token);
+    assert!(matches!(
+        hello.session,
+        Some(deskpane_protocol::SessionRequest::AppCatalog)
+    ));
+    let welcome = Welcome {
+        session_id: "test".into(),
+        host_id: "host".into(),
+        host_name: "Host".into(),
+        route_ticket: None,
+        selected_display: None,
+        displays: vec![],
+        clipboard_enabled: false,
+        control_enabled: false,
+        heartbeat_interval_ms: 1000,
+        heartbeat_timeout_ms: 5000,
+        terminal: None,
+        file_transfer: None,
+        remote_app: None,
+        app_catalog: Some(Box::new(AppCatalogWelcome {
+            session_id: token.into(),
+            apps: vec![deskpane_protocol::RemoteAppEntry {
+                app_id: format!("app:{token}"),
+                name: token.into(),
+                publisher: None,
+                category: None,
+                launchable: true,
+            }],
+            windows: vec![],
+        })),
+        capabilities: Capabilities {
+            remote_apps: true,
+            remote_app_audio: token == "new",
+            ..Default::default()
+        },
+    };
+    write_message(&mut peer, &WireMessage::v1(MessageBody::Welcome(welcome)))
+        .await
+        .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn replacing_a_pairing_automatically_refreshes_the_visible_card() {
+    use crate::transport::{
+        BoxFuture, ConnectedTransport, HostSessionClient, HostTransport, TransportError,
+        TransportTarget,
+    };
+    use gpui_kit::AppContext as _;
+
+    // A separate process gives AppController an empty profile and no access
+    // to the user's desktop, preferences or existing pairings.
+    const CHILD: &str = "CATALOG_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("profile")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ui::remote_apps_panel::tests::replacing_a_pairing_automatically_refreshes_the_visible_card", "--nocapture"])
+            .env(CHILD, "1")
+            .env(crate::platform::PROFILE_VAR, dir.path().join("profile"))
+            .env("HOME", dir.path())
+            .env("DESKPANE_LOOPBACK_ONLY", "1")
+            .env_remove("DESKPANE_PASTEBOARD")
+            .output().unwrap();
+        let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return;
+    }
+    NativeBridge::isolate_test_process();
+    struct CatalogPipe(Pipe, String);
+    impl HostTransport for CatalogPipe {
+        fn name(&self) -> &'static str {
+            "catalog"
+        }
+        fn connect<'a>(
+            &'a self,
+            target: &'a TransportTarget,
+        ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
+            Box::pin(async move {
+                let mut connection = self.0.connect(target).await?;
+                connection.transport_kind = crate::model::state::TransportKind::Iroh;
+                connection.peer_fingerprint.clone_from(&self.1);
+                Ok(connection)
+            })
+        }
+    }
+    struct Card(Entity<AppController>);
+    impl Render for Card {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let host = self.0.read(cx).store_data.hosts[0].clone();
+            div().child(render_remote_apps_card(&host, &self.0, cx))
+        }
+    }
+
+    let (tx, peers) = async_channel::unbounded();
+    let pin = deskpane_iroh::SecretKey::generate().public().to_string();
+    let (client, _events) = HostSessionClient::new(Arc::new(CatalogPipe(Pipe(tx), pin.clone())));
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let old = PairedHostRecord {
+        host_id: format!("iroh:{pin}"),
+        host_name: "Host".into(),
+        address: "memory".into(),
+        port: 1,
+        cert_fingerprint: pin,
+        auth_token: "old".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+    };
+    let new = PairedHostRecord {
+        auth_token: "new".into(),
+        ..old.clone()
+    };
+    let manager = ctrl.update(&mut app, |ctrl, _| {
+        ctrl.host_client = Arc::new(client);
+        ctrl.pair_now(old.clone());
+        ctrl.remote_app_manager.clone()
+    });
+    let (card, cx) = app.add_window_view(|_, _| Card(ctrl.clone()));
+    let next = || {
+        shared_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), peers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        })
+    };
+    cx.run_until_parked();
+    let delayed = next();
+    assert!(matches!(
+        manager.catalog_state(&old, ""),
+        RemoteAppCatalogState::Loading
+    ));
+    ctrl.update(cx, |c, _| c.pair_now(new.clone()));
+    card.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let current = next();
+    assert!(matches!(
+        manager.catalog_state(&new, ""),
+        RemoteAppCatalogState::Loading
+    ));
+    shared_runtime().block_on(respond(current, "new"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while manager.cached_inventory(&new.host_id).is_none() {
+        cx.run_until_parked();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shared_runtime().block_on(respond(delayed, "old"));
+    card.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(
+        matches!(manager.catalog_state(&new, ""), RemoteAppCatalogState::Ready(inv) if inv.apps[0].name == "new")
+    );
+    assert_eq!(
+        manager.cached_inventory(&new.host_id).unwrap().apps[0].name,
+        "new"
+    );
+    assert!(peers.is_empty());
+}

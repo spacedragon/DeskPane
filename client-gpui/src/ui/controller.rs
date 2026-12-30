@@ -67,15 +67,6 @@ use clipboard_access::{Access, AccessState, GuardedClipboard, TextEvents};
 use images::{Sent, SessionImages};
 
 #[derive(Debug, Clone)]
-pub enum RemoteAppCatalogState {
-    Idle,
-    Loading,
-    Ready(crate::remote_app::RemoteAppInventory),
-    Unsupported(String),
-    Error(String),
-}
-
-#[derive(Debug, Clone)]
 pub struct AppNotice {
     pub level: NoticeLevel,
     pub message: String,
@@ -322,7 +313,6 @@ pub struct AppController {
     pub file_transfer_windows: HashMap<String, AnyWindowHandle>,
     pub remote_app_manager: Arc<crate::remote_app::RemoteAppManager>,
     pub remote_app_windows: HashMap<String, AnyWindowHandle>,
-    pub remote_app_catalogs: HashMap<String, RemoteAppCatalogState>,
     file_transfer_views: HashMap<String, WeakEntity<super::file_transfer::FileTransferWorkspaceView>>,
     pub video_pressure: deskpane_host::file_transfer::VideoQueuePressure,
     pub(super) desktop_used: Instant,
@@ -725,7 +715,6 @@ impl AppController {
             file_transfer_windows: HashMap::new(),
             remote_app_manager,
             remote_app_windows: HashMap::new(),
-            remote_app_catalogs: HashMap::new(),
             file_transfer_views: HashMap::new(),
             video_pressure: deskpane_host::file_transfer::VideoQueuePressure::new(),
             desktop_used: Instant::now(),
@@ -3351,44 +3340,28 @@ impl AppController {
         else {
             return;
         };
-        let target_host_id = host.host_id.clone();
+        let client_id = self.store_data.client_id.clone();
+        // Reserve before spawning. A later pairing can replace this request
+        // even if its network task starts first.
+        let request = self.remote_app_manager.begin_catalog(&host, &client_id);
         if !host.host_id.starts_with(deskpane_iroh::PREFIX) {
-            self.remote_app_catalogs.insert(target_host_id,
-                RemoteAppCatalogState::Unsupported(tr::network_video_required().into()));
+            self.remote_app_manager.finish_catalog(&request, &Err(
+                crate::remote_app::RemoteAppError::UnsupportedHost(tr::network_video_required().into()),
+            ));
             cx.notify();
             return;
         }
-        self.remote_app_catalogs
-            .insert(target_host_id.clone(), RemoteAppCatalogState::Loading);
-        let manager = self.remote_app_manager.clone();
-        let client_id = self.store_data.client_id.clone();
         let client_name = self.store_data.client_name.clone();
         let transport = self.host_client.transport();
-        let pairing = host.effective_pairing(&client_id).into_owned();
         cx.spawn(async move |weak, cx| {
             let result = crate::transport::client::shared_runtime()
-                .spawn(async move {
-                    manager
-                        .list_remote_apps(host, client_id, client_name, transport)
-                        .await
-                })
+                .spawn(crate::remote_app::fetch_remote_app_inventory(host, client_id, client_name, transport))
                 .await
                 .unwrap_or_else(|e| Err(crate::remote_app::RemoteAppError::Transport(e.to_string())));
             let _ = weak.update(cx, |ctrl, cx| {
-                if !ctrl.store_data.hosts.iter().any(|host|
-                    host.effective_pairing(&ctrl.store_data.client_id).same_pairing(&pairing)
-                ) {
-                    return;
+                if ctrl.remote_app_manager.finish_catalog(&request, &result) {
+                    cx.notify();
                 }
-                let state = match result {
-                    Ok(inv) => RemoteAppCatalogState::Ready(inv),
-                    Err(crate::remote_app::RemoteAppError::UnsupportedHost(msg)) => {
-                        RemoteAppCatalogState::Unsupported(msg)
-                    }
-                    Err(err) => RemoteAppCatalogState::Error(err.to_string()),
-                };
-                ctrl.remote_app_catalogs.insert(target_host_id, state);
-                cx.notify();
             });
         })
         .detach();
@@ -3851,7 +3824,6 @@ impl AppController {
         }
         self.remote_app_manager.disconnect_host_sessions(host_id);
         self.remote_app_manager.favorites().remove_host(host_id);
-        self.remote_app_catalogs.remove(host_id);
         self.host_offline(host_id);
         self.cached_displays_by_host.remove(host_id);
         if self

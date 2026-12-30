@@ -77,7 +77,8 @@ async fn ask(
         Some(record.cert_fingerprint.clone()),
     );
     let mut connected = transport.connect(&target).await.map_err(|err| match err {
-        super::TransportError::FingerprintMismatch { .. } => SnapshotError::Denied,
+        super::TransportError::FingerprintMismatch { .. }
+        | super::TransportError::IrohIdentity(_) => SnapshotError::Denied,
         _ => SnapshotError::NotNow,
     })?;
     let quic = connected.transport_kind == TransportKind::Iroh;

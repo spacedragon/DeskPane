@@ -500,6 +500,83 @@ mod tests {
         assert!(rx.is_empty());
     }
 
+    #[tokio::test]
+    async fn catalog_ticket_for_another_endpoint_withdraws_only_the_saved_pairing() {
+        use crate::remote_app::{RemoteAppError, fetch_remote_app_inventory};
+        use crate::transport::{DeskPaneTransport, IrohTransport};
+        use deskpane_iroh::{EndpointAddr, EndpointTicket, SecretKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (decisions, rx) = async_channel::unbounded();
+        let observer = Arc::new(snapshot::Observed {
+            transport: DeskPaneTransport(IrohTransport::new(dir.path().join("key"))),
+            decisions,
+        });
+        let pin = SecretKey::generate().public();
+        let ticket = EndpointTicket::new(
+            EndpointAddr::new(SecretKey::generate().public()).with_ip_addr(([127, 0, 0, 1], 1).into()),
+        );
+        let saved = PairedHostRecord {
+            address: format!("iroh:{ticket}"),
+            cert_fingerprint: pin.to_string(),
+            client_id: None,
+            ..host(&format!("iroh:{pin}"), "first")
+        };
+        let other = host("other", "second");
+        let now = Instant::now();
+        let mut previews = OnlinePreviews::default();
+        shown(&mut previews, &saved, now);
+        shown(&mut previews, &other, now);
+        let retained = previews.image(&other).unwrap().0.clone();
+        let result = fetch_remote_app_inventory(
+            saved.clone(), "mac".into(), "Mac".into(), observer.clone(),
+        ).await;
+        assert!(matches!(result, Err(RemoteAppError::Restricted(_))), "{result:?}");
+        let (reported, decision) = rx.try_recv().unwrap();
+        assert!(saved.same_pairing(&reported));
+        assert!(decision == snapshot::Decision::Denied);
+        previews.invalidate(&reported, false, now);
+        assert!(previews.image(&saved).is_none());
+        assert!(Arc::ptr_eq(&retained, &previews.image(&other).unwrap().0));
+
+        // An application connection must report the same denial as the catalog.
+        let (bridge, _, _, _) = crate::bridge::NativeBridge::decode_only();
+        let manager = Arc::new(crate::remote_app::RemoteAppManager::with_favorites(
+            Arc::new(bridge),
+            crate::remote_app::RemoteAppFavoritesStore::new(dir.path().join("favorites")),
+        ));
+        let mut app_previews = OnlinePreviews::default();
+        shown(&mut app_previews, &saved, now);
+        shown(&mut app_previews, &other, now);
+        let (_session, events) = manager.launch_remote_app(
+            saved.clone(), "mac".into(), "Mac".into(), "app:calculator".into(), observer.clone(),
+        ).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while events.recv().await.is_ok() {}
+        }).await.unwrap();
+        let (reported, decision) = rx.try_recv().unwrap();
+        assert!(saved.same_pairing(&reported));
+        assert!(decision == snapshot::Decision::Denied);
+        app_previews.invalidate(&reported, false, now);
+        assert!(app_previews.image(&saved).is_none());
+        assert!(app_previews.image(&other).is_some());
+        let check = snapshot::request(
+            observer.clone(), saved.clone(), "mac".into(), "Mac".into(), true,
+        ).await;
+        assert!(matches!(check, Err(SnapshotError::Denied)));
+
+        // A route that cannot be parsed proves nothing about peer identity.
+        let broken = PairedHostRecord { address: "iroh:invalid".into(), ..saved.clone() };
+        let result = fetch_remote_app_inventory(
+            broken, "mac".into(), "Mac".into(), observer,
+        ).await;
+        assert!(matches!(result, Err(RemoteAppError::Transport(_))));
+        let (reported, decision) = rx.try_recv().unwrap();
+        assert!(saved.same_pairing(&reported));
+        assert!(decision == snapshot::Decision::Recheck);
+        assert!(rx.is_empty());
+    }
+
     #[test]
     fn checking_access_does_not_replace_a_picture_and_uncertainty_preserves_backoff() {
         let (mut p, now, a) = (OnlinePreviews::default(), Instant::now(), host("a", "1"));

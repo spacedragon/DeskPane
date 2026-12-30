@@ -19,8 +19,8 @@ use gpui_kit::component::{
 };
 
 use crate::model::store::PairedHostRecord;
-use crate::remote_app::{RemoteAppInventory, RemoteAppManager};
-use crate::ui::controller::{AppController, RemoteAppCatalogState};
+use crate::remote_app::{RemoteAppCatalogState, RemoteAppInventory, RemoteAppManager};
+use crate::ui::controller::AppController;
 use crate::ui::theme::tokens;
 
 pub fn render_remote_apps_card<V: 'static>(
@@ -31,11 +31,7 @@ pub fn render_remote_apps_card<V: 'static>(
     let host_id = host.host_id.clone();
     let (catalog_state, favorites, open_sessions) = {
         let ctrl = controller.read(cx);
-        let state = ctrl
-            .remote_app_catalogs
-            .get(&host_id)
-            .cloned()
-            .unwrap_or(RemoteAppCatalogState::Idle);
+        let state = ctrl.remote_app_manager.catalog_state(host, &ctrl.store_data.client_id);
         let favs = ctrl.remote_app_manager.favorites().favorite_set(&host_id);
         let sessions = ctrl.remote_app_manager.list_remote_app_sessions();
         (state, favs, sessions)
@@ -46,7 +42,10 @@ pub fn render_remote_apps_card<V: 'static>(
         let id = host_id.clone();
         cx.defer(move |cx| {
             let _ = ctrl.update(cx, |controller, cx| {
-                if !controller.remote_app_catalogs.contains_key(&id) {
+                let data = &controller.store_data;
+                if let Some(host) = data.hosts.iter().find(|h| h.host_id == id)
+                    && matches!(controller.remote_app_manager.catalog_state(host, &data.client_id), RemoteAppCatalogState::Idle)
+                {
                     controller.refresh_remote_apps(Some(id), cx);
                 }
             });

@@ -69,7 +69,9 @@ async fn connect_paired(
     };
     let mut connected = match tokio::time::timeout(timeout, transport.connect(&target)).await {
         Ok(Ok(c)) => c,
-        Ok(Err(TransportError::FingerprintMismatch { .. })) => return Err(changed()),
+        Ok(Err(TransportError::FingerprintMismatch { .. } | TransportError::IrohIdentity(_))) => {
+            return Err(changed());
+        }
         Ok(Err(e)) => {
             transport.recheck_pairing(record);
             return Err(RemoteAppError::Transport(e.to_string()));
@@ -81,7 +83,8 @@ async fn connect_paired(
     };
     let matches = !record.cert_fingerprint.is_empty()
         && if connected.transport_kind == TransportKind::Iroh {
-            record.host_id == format!("iroh:{}", connected.peer_fingerprint)
+            record.cert_fingerprint == connected.peer_fingerprint
+                && record.host_id == format!("iroh:{}", connected.peer_fingerprint)
         } else {
             !record.host_id.starts_with(deskpane_iroh::PREFIX)
                 && crate::model::store::constant_time_fingerprint_eq(
@@ -164,11 +167,27 @@ pub enum ScopedWindowMouseAction {
     Wheel { delta_x: i32, delta_y: i32 },
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum RemoteAppCatalogState {
+    Idle,
+    Loading,
+    Ready(RemoteAppInventory),
+    Unsupported(String),
+    Error(String),
+}
+
+struct CatalogEntry {
+    // Each request owns a fresh allocation, even if the same credentials
+    // are restored after unpairing. Only the latest request can publish.
+    request: Arc<PairedHostRecord>,
+    state: RemoteAppCatalogState,
+}
+
 struct ManagerState {
     next_stream_id: u16,
     used_stream_ids: HashSet<u16>,
     sessions: HashMap<String, Arc<RemoteAppSessionHandle>>,
-    inventories: HashMap<String, RemoteAppInventory>,
+    inventories: HashMap<String, CatalogEntry>,
     last_panel_launch: Option<(String, String)>,
 }
 
@@ -203,7 +222,59 @@ impl RemoteAppManager {
     }
 
     pub fn cached_inventory(&self, host_id: &str) -> Option<RemoteAppInventory> {
-        self.state.lock().inventories.get(host_id).cloned()
+        match &self.state.lock().inventories.get(host_id)?.state {
+            RemoteAppCatalogState::Ready(inventory) => Some(inventory.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn catalog_state(&self, host: &PairedHostRecord, own: &str) -> RemoteAppCatalogState {
+        let state = self.state.lock();
+        let Some(entry) = state.inventories.get(&host.host_id) else {
+            return RemoteAppCatalogState::Idle;
+        };
+        if !host.effective_pairing(own).same_pairing(&entry.request) {
+            return RemoteAppCatalogState::Idle;
+        }
+        // A cancelled request leaves only the cache's reference.
+        if matches!(entry.state, RemoteAppCatalogState::Loading) && Arc::strong_count(&entry.request) == 1 {
+            return RemoteAppCatalogState::Idle;
+        }
+        entry.state.clone()
+    }
+
+    pub(crate) fn reconcile_catalogs(&self, hosts: &[PairedHostRecord], own: &str) {
+        self.state.lock().inventories.retain(|id, entry| {
+            hosts.iter().any(|host| host.host_id == *id
+                && host.effective_pairing(own).same_pairing(&entry.request))
+        });
+    }
+
+    pub(crate) fn begin_catalog(&self, host: &PairedHostRecord, own: &str) -> Arc<PairedHostRecord> {
+        let request = Arc::new(host.effective_pairing(own).into_owned());
+        self.state.lock().inventories.insert(host.host_id.clone(), CatalogEntry {
+            request: request.clone(),
+            state: RemoteAppCatalogState::Loading,
+        });
+        request
+    }
+
+    pub(crate) fn finish_catalog(
+        &self,
+        request: &Arc<PairedHostRecord>,
+        result: &Result<RemoteAppInventory, RemoteAppError>,
+    ) -> bool {
+        let mut state = self.state.lock();
+        let Some(entry) = state.inventories.get_mut(&request.host_id) else { return false };
+        if !Arc::ptr_eq(&entry.request, request) {
+            return false;
+        }
+        entry.state = match result {
+            Ok(inv) => RemoteAppCatalogState::Ready(inv.clone()),
+            Err(RemoteAppError::UnsupportedHost(msg)) => RemoteAppCatalogState::Unsupported(msg.clone()),
+            Err(err) => RemoteAppCatalogState::Error(err.to_string()),
+        };
+        true
     }
 
     pub async fn list_remote_apps(
@@ -213,12 +284,10 @@ impl RemoteAppManager {
         client_name: String,
         transport: Arc<dyn HostTransport>,
     ) -> Result<RemoteAppInventory, RemoteAppError> {
-        let inv = fetch_remote_app_inventory(record, client_id, client_name, transport).await?;
-        self.state
-            .lock()
-            .inventories
-            .insert(inv.host_id.clone(), inv.clone());
-        Ok(inv)
+        let request = self.begin_catalog(&record, &client_id);
+        let result = fetch_remote_app_inventory(record, client_id, client_name, transport).await;
+        self.finish_catalog(&request, &result);
+        result
     }
 
     /// The catalog row and favorite share a button gesture. A second
@@ -386,6 +455,7 @@ impl RemoteAppManager {
     pub fn disconnect_host_sessions(&self, host_id: &str) {
         let matches: Vec<_> = {
             let mut st = self.state.lock();
+            st.inventories.remove(host_id);
             let ids: Vec<String> = st
                 .sessions
                 .iter()

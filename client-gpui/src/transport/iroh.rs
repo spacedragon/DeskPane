@@ -62,6 +62,7 @@ enum Key {
 /// Why a dial failed. Only silence can mean that a saved route is out of date.
 enum DialError {
     Silent,
+    Identity(String),
     Other(String),
 }
 
@@ -191,7 +192,7 @@ impl IrohTransport {
         if let Some(pin) = &target.expected_fingerprint
             && *pin != host_id.to_string()
         {
-            return Err(tr::host_device_identity_changed().into());
+            return Err(DialError::Identity(tr::host_device_identity_changed().into()));
         }
         // LAN tickets contain only IP routes. Don't wait for WAN connectivity.
         let endpoint = if target.lan_approval {
@@ -233,7 +234,7 @@ impl IrohTransport {
             on_revoked: None,
         };
         if conn.remote_id() != host_id {
-            return Err(tr::host_identity_unverified().into());
+            return Err(DialError::Identity(tr::host_identity_unverified().into()));
         }
         if let Some(directory) = &self.directory {
             let confirm = |relay: &RelayUrl| confirm(directory.clone(), conn.clone(), relay.clone());
@@ -447,6 +448,7 @@ async fn in_time<T>(
         })),
         Ok(result) => result.map_err(|err| match err {
             DialError::Silent => (true, TransportError::Iroh(tr::network_error().into())),
+            DialError::Identity(reason) => (false, TransportError::IrohIdentity(reason)),
             DialError::Other(reason) => (false, TransportError::Iroh(reason)),
         }),
     }

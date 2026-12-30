@@ -366,7 +366,9 @@ impl RemoteAppSessionHandle {
 
     fn send_wire(&self, body: MessageBody) -> Result<(), RemoteAppError> {
         let mut st = self.state.lock();
-        if matches!(body, MessageBody::ReleaseAllInput(_) | MessageBody::ControlState(_)) {
+        if matches!(body, MessageBody::ReleaseAllInput(_)
+            | MessageBody::ControlState(ControlState { active: false, .. }))
+        {
             st.modifiers = AppModifiers::default();
         }
         self.enqueue(st, std::iter::once(body))
@@ -1159,9 +1161,9 @@ impl RemoteAppSessionHandle {
     fn apply_state_update(&self, update: RemoteAppStateUpdate) -> RemoteAppSessionSummary {
         let mut st = self.state.lock();
         let read_only = update.read_only || !st.input_negotiated;
-        if st.summary.read_only != read_only || st.summary.focused != update.focused
-            || st.summary.lifecycle != update.state || !update.focused
-        {
+        // Welcome omits focus. The first positive confirmation can follow
+        // accepted key-downs, so only forget them on a Host release.
+        if read_only || !update.focused || update.state != RemoteAppLifecycleState::Active {
             st.modifiers = AppModifiers::default();
         }
         st.summary.lifecycle = update.state;

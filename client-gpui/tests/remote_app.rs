@@ -1030,6 +1030,99 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     .unwrap();
     assert_eq!(frame(&sa).unwrap().width, 640);
     assert_eq!(frame(&sb).unwrap().width, 800);
+    use deskpane_host::desktop::mock::RecordedInput;
+    let held = deskpane_gpui::remote_app::AppModifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let initial = (frame(&sb).unwrap().sequence >> 16) as u32;
+    let key_input = |key, pressed| RecordedInput::Key {
+        key,
+        pressed,
+        repeat: false,
+    };
+    let keyboard = &desktop;
+    let wait_for_keys = |count| async move {
+        timeout(Duration::from_secs(4), async {
+            while keyboard.recorded_inputs().len() < count {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let down = key_input(KeyCode::ShiftLeft, true);
+    let up = key_input(KeyCode::ShiftLeft, false);
+    b.send_modified_input(initial, Some(held), []).unwrap();
+    wait_for_keys(1).await;
+    assert_eq!(desktop.recorded_inputs(), [down.clone()]);
+    // Welcome has no focus flag. Force the first positive confirmation
+    // after the Host has already accepted Shift, without changing size.
+    assert!(!b.summary().focused);
+    b.move_window(sb.window.x + 1, sb.window.y).unwrap();
+    timeout(Duration::from_secs(4), async {
+        while !b.summary().focused || b.summary().window.x != sb.window.x + 1 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    b.send_modified_input(initial, Some(Default::default()), [])
+        .unwrap();
+    b.send_key(KeyCode::KeyA, true, false).unwrap();
+    b.send_key(KeyCode::KeyA, false, false).unwrap();
+    timeout(Duration::from_secs(4), async {
+        while !matches!(
+            desktop.recorded_inputs().last(),
+            Some(RecordedInput::Key {
+                key: KeyCode::KeyA,
+                pressed: false,
+                ..
+            })
+        ) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        desktop.recorded_inputs(),
+        [
+            down.clone(),
+            up.clone(),
+            key_input(KeyCode::KeyA, true),
+            key_input(KeyCode::KeyA, false),
+        ]
+    );
+    desktop.clear_recorded_inputs();
+
+    // Actual loss of foreground releases Shift on the Host. The same
+    // physical hold must be sent again after focus returns, in this epoch.
+    b.send_modified_input(initial, Some(held), []).unwrap();
+    wait_for_keys(1).await;
+    assert_eq!(desktop.recorded_inputs(), [down.clone()]);
+    apps.state.lock().unwrap().foreground_hwnd = sa.window.hwnd;
+    timeout(Duration::from_secs(4), async {
+        while b.summary().focused {
+            sleep(Duration::from_millis(10)).await;
+        }
+        b.focus(false).unwrap();
+        while !b.summary().focused {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    b.send_modified_input(initial, Some(held), []).unwrap();
+    b.set_control_active(true, "already active");
+    b.send_modified_input(initial, Some(Default::default()), [])
+        .unwrap();
+    wait_for_keys(4).await;
+    assert_eq!(
+        desktop.recorded_inputs(),
+        [down.clone(), up.clone(), down.clone(), up]
+    );
+    desktop.clear_recorded_inputs();
     apps.state
         .lock()
         .unwrap()
@@ -1054,27 +1147,10 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     })
     .await
     .unwrap();
-    use deskpane_host::desktop::mock::RecordedInput;
-    let held = deskpane_gpui::remote_app::AppModifiers {
-        shift: true,
-        ..Default::default()
-    };
     let before = (frame(&sb).unwrap().sequence >> 16) as u32;
     b.send_modified_input(before, Some(held), []).unwrap();
-    timeout(Duration::from_secs(4), async {
-        while !matches!(
-            desktop.recorded_inputs().last(),
-            Some(RecordedInput::Key {
-                key: KeyCode::ShiftLeft,
-                pressed: true,
-                ..
-            })
-        ) {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_keys(1).await;
+    assert_eq!(desktop.recorded_inputs(), [down]);
     // Hold a real decoded frame across an error and same-size restart.
     // Simulate a callback completing after Running but before the new
     // decoded image is made available to the view.
