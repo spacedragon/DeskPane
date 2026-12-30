@@ -42,6 +42,7 @@ pub mod session;
 mod temporary;
 mod webrtc;
 mod session_images;
+mod snapshot;
 pub mod terminal;
 pub mod update;
 pub mod video_stream;

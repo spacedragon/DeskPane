@@ -90,12 +90,14 @@ impl HostStatus {
 struct Answers(HashMap<String, (Reach, bool)>);
 
 impl Answers {
-    fn record(&mut self, host: String, reach: Reach) {
+    /// Returns what is shown from now on.
+    fn record(&mut self, host: String, reach: Reach) -> Reach {
         let entry = self.0.entry(host).or_insert((reach, false));
         *entry = match *entry {
             (Reach::Online, false) if reach == Reach::NotFound => (Reach::Online, true),
             _ => (reach, false),
         };
+        entry.0
     }
 
     fn doubtful(&self) -> bool {
@@ -244,6 +246,8 @@ impl MainWindowView {
             self.presence.discovery = None;
             self.watch_network(true, cx);
         }
+        // Those that failed before.
+        self.controller.update(cx, |ctrl, cx| ctrl.fetch_previews(cx));
         let wait = if self.presence.answers.doubtful() { SETTLE } else { REFRESH };
         if changed || self.presence.older_than(wait) {
             self.check_presence(cx);
@@ -274,9 +278,12 @@ impl MainWindowView {
             let link = ctrl.lifecycle.host_link_for(Some(&h.host_id));
             link.is_connected() || link.is_connecting()
         });
+        let mut online = Vec::new();
         for host in connected.into_iter().filter(|h| ctrl.is_host_connected_for(&h.host_id)) {
             self.presence.answers.record(host.host_id.clone(), Reach::Online);
+            online.push(host.host_id.clone());
         }
+        let client_id = ctrl.store_data.client_id.clone();
         let targets: Vec<_> = idle
             .into_iter()
             .map(|h| presence::Target {
@@ -284,6 +291,15 @@ impl MainWindowView {
                 hint: hints.get(&h.cert_fingerprint).cloned(),
             })
             .collect();
+        // A device found at a new address is asked for its preview there.
+        let routes: HashMap<_, _> = targets
+            .iter()
+            .map(|t| (t.host.host_id.clone(), (t.host.clone(), t.address())))
+            .collect();
+        self.controller.update(cx, |ctrl, cx| {
+            online.iter().for_each(|id| ctrl.host_online(id, None));
+            ctrl.fetch_previews(cx);
+        });
         self.presence.checked = Some(SystemTime::now());
         self.presence.again = false;
         if targets.is_empty() {
@@ -297,7 +313,27 @@ impl MainWindowView {
         cx.spawn(async move |this, cx| {
             while let Ok((host, reach)) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
-                    view.presence.answers.record(host, reach);
+                    let Some((probed, route)) = routes.get(&host) else { return };
+                    let ctrl = view.controller.read(cx);
+                    if !ctrl.store_data.hosts.iter().any(|h| {
+                        h.effective_pairing(&ctrl.store_data.client_id)
+                            .same_pairing(&probed.effective_pairing(&client_id))
+                    })
+                        || ctrl.is_host_connected_for(&host)
+                    {
+                        return;
+                    }
+                    let shown = view.presence.answers.record(host.clone(), reach);
+                    view.controller.update(cx, |ctrl, cx| {
+                        match shown {
+                            Reach::Online if reach == Reach::Online => ctrl.host_online(&host, route.clone()),
+                            Reach::Online => ctrl.host_unknown(&host),
+                            Reach::NotFound => ctrl.host_offline(&host),
+                            // This computer could not ask, which says nothing.
+                            Reach::Unknown => ctrl.host_unknown(&host),
+                        }
+                        ctrl.fetch_previews(cx);
+                    });
                     cx.notify();
                 });
             }
@@ -392,6 +428,10 @@ fn already_paired(key: &str, ticket: &str, paired: &[PairedHostRecord]) -> bool 
             || host.address.trim().parse::<IpAddr>().is_ok_and(|ip| addresses.contains(&ip))
     })
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "online_preview_tests.rs"]
+mod online_preview_tests;
 
 #[cfg(test)]
 mod tests {

@@ -360,10 +360,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             biased;
             _ = &mut registry_cancel_rx => {
-                final_error = Some(error_msg(
+                // The registry may close before the control notification.
+                // Distinguish a lost pairing from a file-only withdrawal.
+                let (code, message) = runtime.authorize_file_transfer(&hello).await.err().unwrap_or((
                     ErrorCode::FileTransferPermissionDenied,
                     "file transfer access was withdrawn on this Host".into(),
                 ));
+                final_error = Some(error_msg(code, message));
                 break;
             }
             cmd = control_rx.recv() => match cmd {
@@ -673,6 +676,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     if writer_alive {
+        if final_error.is_some() {
+            // Finish only a frame already in progress. Pending file data
+            // must not delay a revocation or leave after the grant ends.
+            *outbound.lock().unwrap() = PrioritizedOutboundQueue::default();
+        }
         let _ = writer_stop_tx.send(final_error);
         let _ = tokio::time::timeout(FINAL_WRITE_TIMEOUT, &mut writer_fut).await;
     }

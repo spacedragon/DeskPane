@@ -192,6 +192,14 @@ impl DesktopBackend for WindowsDesktopBackend {
         Ok(displays)
     }
 
+    fn preview_supported(&self) -> bool {
+        true
+    }
+
+    fn preview(&self, display_id: &str) -> Result<deskpane_protocol::FrostedPreview, String> {
+        deskpane_media_win::capture::still::frosted(display_id)
+    }
+
     fn wake_displays(&self) {
         // The pointer moves by one pixel and back.
         for dx in [1, -1] {

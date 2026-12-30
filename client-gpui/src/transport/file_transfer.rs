@@ -174,6 +174,7 @@ impl FileTransferConnection {
         transport: Arc<dyn HostTransport>,
         video_pressure: VideoQueuePressure,
     ) -> (Self, Receiver<FileTransferEvent>) {
+        let record = record.effective_pairing(&client_id).into_owned();
         let (event_tx, event_rx) = async_channel::bounded(512);
         (
             Self {
@@ -480,6 +481,9 @@ impl Attempt {
         let mut connected = match self.transport.connect(&target).await {
             Ok(c) => c,
             Err(e) => {
+                if matches!(e, super::TransportError::FingerprintMismatch { .. }) {
+                    self.transport.identity_changed(&self.record);
+                }
                 self.emit(FileTransferClientEvent::Disconnected {
                     reason: e.to_string(),
                     code: None,
@@ -499,6 +503,7 @@ impl Attempt {
             || (transport_kind != TransportKind::Iroh
                 && self.record.host_id.starts_with(deskpane_iroh::PREFIX))
         {
+            self.transport.identity_changed(&self.record);
             self.emit(FileTransferClientEvent::Disconnected {
                 reason: tr::host_identity_changed().into(),
                 code: Some(ErrorCode::Unauthorized),
@@ -508,6 +513,7 @@ impl Attempt {
             return;
         }
 
+        self.transport.watch_close(&self.record, &mut connected);
         let (mut reader, mut writer) = tokio::io::split(connected.stream);
 
         let hello = WireMessage::v1(MessageBody::Hello(Hello {
@@ -529,6 +535,7 @@ impl Attempt {
             }),
         }));
 
+        let started = Instant::now();
         let hello = send_frame(&mut writer, &hello, self.basis.as_ref());
         if let Err(e) = tokio::time::timeout(HANDSHAKE_TIMEOUT, hello)
             .await
@@ -599,6 +606,7 @@ impl Attempt {
                 }
             },
             MessageBody::Error(err) => {
+                self.transport.refusal(&self.record, &err);
                 let code = if legacy_session_error(&err) {
                     ErrorCode::Unsupported
                 } else {
@@ -632,6 +640,7 @@ impl Attempt {
         if let Some(guard) = &mut connected.endpoint {
             guard.accepted();
         }
+        self.transport.pairing_verified(&self.record, started);
         self.ready.store(true, Ordering::SeqCst);
         self.emit(FileTransferClientEvent::Ready(ft_welcome)).await;
 
@@ -672,6 +681,7 @@ impl Attempt {
         let mut ping_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
         let mut last_rx = Instant::now();
         let mut next_read = Box::pin(deskpane_protocol::framing::read_next(reader));
+        let mut locally_closed = false;
         let mut disconnect = (tr::ft_disconnected().to_string(), None, true);
         let mut writer_alive = true;
 
@@ -718,7 +728,7 @@ impl Attempt {
                     }
                 }
                 cmd = cmd_rx.recv() => {
-                    let Some(cmd) = cmd else { break; };
+                    let Some(cmd) = cmd else { locally_closed = true; break; };
                     proceed(basis).await;
                     match cmd {
                         FileTransferCommand::ListDir { request_id, path } => {
@@ -1283,6 +1293,7 @@ impl Attempt {
                             }
                         }
                         MessageBody::Error(err) => {
+                            self.transport.refusal(&self.record, &err);
                             let reason = match err.code {
                                 ErrorCode::FileTransferPermissionDenied => {
                                     tr::ft_permission_denied().into()
@@ -1298,6 +1309,12 @@ impl Attempt {
                     }
                 }
             }
+        }
+
+        // An ACK write can fail before the reader sees the Host's refusal.
+        // A lost connection or a file-only refusal cannot prove revocation.
+        if !locally_closed && matches!(disconnect.1, None | Some(ErrorCode::FileTransferPermissionDenied)) {
+            self.transport.recheck_pairing(&self.record);
         }
 
         // Notify interrupted transfers as resumable (partial `.part` checkpoints stay intact).

@@ -117,7 +117,9 @@ impl MessagePriority {
             | MessageBody::FileTransferConflictResolve(_)
             | MessageBody::FileTransferChunk(_)
             | MessageBody::FileTransferAck(_)
-            | MessageBody::FileTransferComplete(_) => Self::FileTransfer,
+            | MessageBody::FileTransferComplete(_)
+            | MessageBody::SnapshotAllowed
+            | MessageBody::DesktopSnapshot(_) => Self::FileTransfer,
         }
     }
 }

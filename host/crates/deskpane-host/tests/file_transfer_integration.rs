@@ -644,6 +644,60 @@ async fn permissions_revocation_and_legacy_capability_gating() {
 }
 
 #[tokio::test]
+async fn revocation_precedes_queued_download_data_after_an_in_flight_frame() {
+    use tokio::io::AsyncReadExt;
+
+    let fx = make_fixture(vec![paired_device("mac", true, false)]);
+    let source = fx.root_dir.path().join("synthetic.bin");
+    fs::write(&source, vec![42; 1024 * 1024]).unwrap();
+    // Smaller than one chunk. The writer will be blocked inside the first
+    // frame while the remaining window fills the outbound queue.
+    let (mut stream, peer) = duplex(1024);
+    tokio::spawn(handle_connection(peer, fx.runtime.clone()));
+    let hello = Hello {
+        client_id: "mac".into(),
+        client_name: "test".into(),
+        auth_token: "mac-token".into(),
+        capabilities: Capabilities { diagnostic_ids: true, file_transfer: true, ..Default::default() },
+        session: Some(SessionRequest::FileTransfer { root_hint: None }),
+    };
+    write_message(&mut stream, &WireMessage::v1(MessageBody::Hello(hello))).await.unwrap();
+    assert!(matches!(read_message(&mut stream).await.unwrap().unwrap().body, MessageBody::Welcome(_)));
+    let start = FileTransferStart {
+        transfer_id: "queued".into(),
+        direction: FileTransferDirection::Download,
+        source_path: source.to_string_lossy().into_owned(),
+        dest_dir: String::new(),
+        conflict_policy: ConflictPolicy::Ask,
+        resume_token: None,
+        entries: vec![],
+    };
+    write_message(&mut stream, &WireMessage::v1(MessageBody::FileTransferStart(start))).await.unwrap();
+    let MessageBody::FileTransferManifest(manifest) = read_message(&mut stream).await.unwrap().unwrap().body
+    else { panic!("expected a download manifest") };
+    let dest = tempfile::tempdir().unwrap();
+    let (_receiver, plans) = TransferReceiver::prepare(
+        "queued".into(), dest.path(), ConflictPolicy::Ask, None, manifest.entries,
+    ).unwrap();
+    let accept = FileTransferAccept {
+        transfer_id: "queued".into(),
+        accepted: true,
+        resolved_entries: plans,
+        error_code: None,
+        error_message: None,
+    };
+    write_message(&mut stream, &WireMessage::v1(MessageBody::FileTransferAccept(accept))).await.unwrap();
+    let prefix = [stream.read_u8().await.unwrap()];
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(fx.runtime.revoke_client("mac").await.unwrap());
+    let mut pending = prefix.as_slice().chain(stream);
+    assert!(matches!(read_message(&mut pending).await.unwrap().unwrap().body, MessageBody::FileTransferChunk(_)));
+    let next = read_message(&mut pending).await.unwrap().unwrap().body;
+    assert!(matches!(next, MessageBody::Error(e)
+        if e.code == ErrorCode::Unauthorized && e.message == "deskpane:invalid_token"));
+}
+
+#[tokio::test]
 async fn cancel_and_disconnect_do_not_affect_desktop_control_or_other_transfers() {
     let fx = make_fixture(vec![paired_device("mac", true, true)]);
 

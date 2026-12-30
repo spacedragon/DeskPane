@@ -8,6 +8,8 @@ mod first_image;
 pub mod ownership;
 pub mod region;
 pub mod wgc;
+#[cfg(windows)]
+pub mod still;
 
 #[cfg(windows)]
 use windows::Win32::Graphics::{

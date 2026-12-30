@@ -110,10 +110,17 @@ impl Dial {
             Some(self.record.cert_fingerprint.clone()),
         );
         target.stream_priority = Some(deskpane_iroh::FILE_STREAM_PRIORITY);
-        let mut connected = self.transport.connect(&target).await.map_err(io::Error::other)?;
+        let mut connected = self.transport.connect(&target).await.map_err(|err| {
+            if matches!(err, crate::transport::TransportError::FingerprintMismatch { .. }) {
+                self.transport.identity_changed(&self.record);
+            }
+            io::Error::other(err)
+        })?;
         if !is_same_host(&self.record, &connected) {
+            self.transport.identity_changed(&self.record);
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        self.transport.watch_close(&self.record, &mut connected);
         let hello = WireMessage::v1(MessageBody::Hello(Hello {
             client_id: connected.client_id(self.client_id.clone()),
             client_name: self.client_name.clone(),
@@ -136,6 +143,10 @@ impl Dial {
         let welcome = tokio::time::timeout(HANDSHAKE_LIMIT, welcome).await??;
         match welcome.map(|msg| msg.body) {
             Some(MessageBody::Welcome(welcome)) if welcome.capabilities.clipboard_image => Ok(connected),
+            Some(MessageBody::Error(error)) => {
+                self.transport.refusal(&self.record, &error);
+                Err(io::ErrorKind::ConnectionRefused.into())
+            }
             _ => Err(io::ErrorKind::ConnectionRefused.into()),
         }
     }
