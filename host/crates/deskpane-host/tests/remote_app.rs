@@ -4308,6 +4308,29 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     assert!(saw_active);
 
     assert_eq!(requests.load(Ordering::Acquire), 1);
+    // Restore at the same size without obtaining foreground, then retry
+    // focus. Neither transition is proof that a new image has been sent.
+    let before_minimize = sink.window_capture_generation().unwrap();
+    {
+        let mut state = mock_apps.state.lock().unwrap();
+        state.nodes[0].is_minimized = true;
+        state.foreground_hwnd = 0x9999;
+    }
+    while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Minimized && !s.focused) {}
+    assert!(!before_minimize.current());
+    mock_apps.state.lock().unwrap().nodes[0].is_minimized = false;
+    while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Active && !s.focused) {}
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::RemoteAppFocus(
+        RemoteAppFocus { stream_id: 52, restore: false },
+    ))).await.unwrap();
+    while !matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Active && s.focused) {}
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 19_000, width: 802, height: 602, annex_b: vec![0x76; 40],
+    }, before_minimize)));
     // Deliver another delayed IDR from the old encoder after reveal.
     assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
         recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,

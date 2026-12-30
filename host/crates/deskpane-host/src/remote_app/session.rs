@@ -1036,8 +1036,9 @@ pub async fn handle_remote_app_session<S>(
                                             poll_tick.reset_immediately();
                                             continue;
                                         }
-                                        current_focused = insp.foreground_in_tree;
-                                        current_window = insp.info;
+                                        if current_focused != insp.foreground_in_tree || current_window != insp.info {
+                                            poll_tick.reset_immediately();
+                                        }
                                     }
                                 }
                             }
@@ -1680,8 +1681,9 @@ pub async fn handle_remote_app_session<S>(
                                                     resources.release_all();
                                                     continue;
                                                 }
-                                                current_window = refreshed.info.clone();
-                                                current_focused = refreshed.foreground_in_tree;
+                                                // Hit-test fresh geometry without consuming the
+                                                // focus transition before it is published.
+                                                poll_tick.reset_immediately();
                                                 let fresh_rect =
                                                     resolve_effective_rect(&refreshed.info);
                                                 let Some(fresh_pt) =
