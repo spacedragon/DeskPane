@@ -3,7 +3,7 @@ import Foundation
 
 /// Headless Swift CLI tool for DeskPane end-to-end TLS smoke verification against the Rust Host.
 /// Usage:
-///   DeskPaneCLI smoke --host 127.0.0.1 --port 39450 --fingerprint <hex> --code <6-digit>
+///   DeskPaneCLI smoke --host 127.0.0.1 --port 39450 --fingerprint <hex>
 ///   DeskPaneCLI list-video-devices
 func parseArg(_ flag: String, from args: [String]) -> String? {
     guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
@@ -26,53 +26,13 @@ case "smoke":
           let portStr = parseArg("--port", from: args),
           let port = UInt16(portStr),
           let fp = parseArg("--fingerprint", from: args),
-          let code = parseArg("--code", from: args) else {
-        fputs("Usage: DeskPaneCLI smoke --host <ip> --port <port> --fingerprint <sha256> --code <code>\n", stderr)
+          let authToken = ProcessInfo.processInfo.environment["DESKPANE_SMOKE_TOKEN"], !authToken.isEmpty else {
+        fputs("Usage: set DESKPANE_SMOKE_TOKEN for the swift-smoke fixture, then run DeskPaneCLI smoke --host <ip> --port <port> --fingerprint <sha256>\n", stderr)
         exit(2)
     }
 
-    let clientId = "swift-smoke-\(UUID().uuidString.prefix(8))"
+    let clientId = "swift-smoke"
     let clientName = "Swift-CLI-Smoke"
-    let sem = DispatchSemaphore(value: 0)
-    var pairResult: Result<PairResponse, Error>?
-
-    HostConnection.pair(
-        host: host,
-        port: port,
-        expectedFingerprint: fp,
-        clientId: clientId,
-        clientName: clientName,
-        pairingCode: code,
-        timeoutSeconds: 10
-    ) { res in
-        pairResult = res
-        sem.signal()
-    }
-
-    if sem.wait(timeout: .now() + 12) == .timedOut {
-        fputs("ERROR: Pairing timed out\n", stderr)
-        exit(1)
-    }
-
-    let authToken: String
-    let hostId: String
-    let hostName: String
-    switch pairResult {
-    case let .success(resp) where resp.approved && resp.authToken != nil:
-        authToken = resp.authToken!
-        hostId = resp.hostId
-        hostName = resp.hostName
-        print("PAIR_OK host=\(hostName) (\(hostId))")
-    case let .success(resp):
-        fputs("ERROR: Pairing rejected: \(resp.reason ?? "unknown")\n", stderr)
-        exit(1)
-    case let .failure(err):
-        fputs("ERROR: Pairing failed: \(err.localizedDescription)\n", stderr)
-        exit(1)
-    case nil:
-        fputs("ERROR: Missing pair response\n", stderr)
-        exit(1)
-    }
 
     let conn = HostConnection()
     let sessionSem = DispatchSemaphore(value: 0)
@@ -119,8 +79,8 @@ case "smoke":
     }
 
     let record = PairedHostRecord(
-        hostId: hostId,
-        hostName: hostName,
+        hostId: "smoke",
+        hostName: "Smoke Host",
         address: host,
         port: port,
         certFingerprint: fp,
@@ -148,6 +108,6 @@ case "smoke":
     exit(0)
 
 default:
-    print("DeskPaneCLI commands:\n  list-video-devices\n  smoke --host <ip> --port <port> --fingerprint <sha256> --code <code>")
+    print("DeskPaneCLI commands:\n  list-video-devices\n  smoke --host <ip> --port <port> --fingerprint <sha256>")
     exit(0)
 }

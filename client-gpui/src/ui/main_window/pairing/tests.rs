@@ -135,7 +135,7 @@ fn the_code_stays_when_the_tab_changes_and_enter_submits() {
             stop(&view, cx);
 
             for (code, expected) in [
-                ("482 913", tr::code_for_old_clients()),
+                ("482 913", tr::code_wrong()),
                 ("K7Q-2M", tr::code_wrong()),
             ] {
                 enter(&view, Field::Code, code, cx);
@@ -177,7 +177,7 @@ fn pasting_number_and_code_fills_both_fields() {
 }
 
 #[test]
-fn old_codes_and_approval_use_only_the_old_way() {
+fn digits_are_rejected_on_every_tab_and_nearby_approval_stays_pinned() {
     without_host(|control| {
         dialog(control, |view, cx| {
             let form = |view: &View, approval, code: &str, cx: &mut VisualTestContext| {
@@ -185,10 +185,7 @@ fn old_codes_and_approval_use_only_the_old_way() {
             };
             tab(&view, Method::Address, cx);
             enter(&view, Field::Address, "192.0.2.20", cx);
-            assert!(matches!(
-                form(&view, false, "482 913", cx),
-                Ok(Submission::Old { port: 39450, code: Some(code), pin: None, .. }) if code == "482913"
-            ));
+            assert_eq!(form(&view, false, "482 913", cx).err(), at(Field::Code, tr::code_wrong()));
             assert!(matches!(
                 form(&view, false, CODE, cx),
                 Ok(Submission::Code(Plan::New(Way::Address { port: 39450, .. })))
@@ -200,15 +197,14 @@ fn old_codes_and_approval_use_only_the_old_way() {
             tab(&view, Method::Number, cx);
             let info = format!("123456 192.0.2.20:39450 {ticket} SHA256 {}", "ab".repeat(32));
             enter(&view, Field::Number, &info, cx);
-            assert_eq!(text(&view, Field::Code, cx), "123456");
+            assert!(text(&view, Field::Code, cx).is_empty());
             let key = id.to_string();
-            assert!(matches!(
-                form(&view, false, "123456", cx),
-                Ok(Submission::Old { port: 0, code: Some(_), pin: Some(pin), .. }) if pin == key
-            ));
+            assert_eq!(form(&view, false, "123456", cx).err(), at(Field::Number, tr::number_invalid()));
+            enter(&view, Field::Number, NUMBER, cx);
+            assert_eq!(form(&view, false, "123456", cx).err(), at(Field::Code, tr::code_wrong()));
             enter(&view, Field::Number, &ticket, cx);
             let refused = form(&view, false, CODE, cx).err();
-            assert_eq!(refused, at(Field::Code, tr::enter_six_digits()));
+            assert_eq!(refused, at(Field::Number, tr::number_invalid()));
 
             tab(&view, Method::Nearby, cx);
             view.update(cx, |view, _| {
@@ -219,13 +215,10 @@ fn old_codes_and_approval_use_only_the_old_way() {
             draw(cx);
             assert!(matches!(
                 form(&view, true, "", cx),
-                Ok(Submission::Old { port: 0, code: None, pin: Some(pin), .. }) if pin == key
+                Ok(Submission::Nearby { pin, .. }) if pin == key
             ));
-            // Even six digits take the new way here, which never sends them.
-            for code in [CODE, "482913"] {
-                let result = form(&view, false, code, cx);
-                assert!(matches!(result, Ok(Submission::Code(Plan::New(Way::Nearby(_))))));
-            }
+            assert_eq!(form(&view, false, "482913", cx).err(), at(Field::Code, tr::code_wrong()));
+            assert!(matches!(form(&view, false, CODE, cx), Ok(Submission::Code(Plan::New(Way::Nearby(_))))));
         });
     });
 }
@@ -277,38 +270,6 @@ fn submit(view: &View, button: bool, cx: &mut VisualTestContext) {
     // "Close" stands between the field and the button.
     cx.simulate_keystrokes(if button { "tab tab enter" } else { "enter" });
     draw(cx);
-}
-
-#[test]
-fn the_six_digits_that_are_shown_are_sent() {
-    without_host(|control| {
-        dialog(control, |view, cx| {
-            tab(&view, Method::Number, cx);
-            let pin = "ab".repeat(32);
-            let info = format!("123456 127.0.0.1:1 SHA256 {pin}");
-            enter(&view, Field::Number, &info, cx);
-            assert_eq!(text(&view, Field::Code, cx), "123456");
-            for button in [false, true] {
-                for code in ["", "12345", "12345a", CODE] {
-                    enter(&view, Field::Code, code, cx);
-                    assert!(!sends(&view, cx, |cx| submit(&view, button, cx)));
-                    let expected = at(Field::Code, tr::enter_six_digits());
-                    assert_eq!(problem(&view, cx), expected, "{code} {button}");
-                }
-                enter(&view, Field::Code, "654 321", cx);
-                view.read_with(cx, |view, cx| {
-                    let code = view.typed(&view.pairing.code, cx);
-                    assert!(matches!(
-                        view.pairing_form(false, &code, cx),
-                        Ok(Submission::Old { address, port: 1, code: Some(code), pin: Some(sent) })
-                            if address == "127.0.0.1" && code == "654321" && sent == pin
-                    ));
-                });
-                assert!(sends(&view, cx, |cx| submit(&view, button, cx)), "{button}");
-                stop(&view, cx);
-            }
-        });
-    });
 }
 
 #[test]
@@ -470,15 +431,14 @@ fn an_old_result_disappears_with_the_next_edit_or_error() {
             };
             tab(&view, Method::Address, cx);
             enter(&view, Field::Code, "482 913", cx);
-            for input in ["address", "port", "fingerprint", "code"] {
+            for input in ["address", "port", "code"] {
                 show(&view, cx);
                 cx.update(|window, cx| {
                     view.update(cx, |view, cx| {
                         let input = match input {
                             "address" => &view.pairing.address,
                             "port" => &view.pairing.port,
-                            "code" => &view.pairing.code,
-                            _ => &view.pairing.fingerprint,
+                            _ => &view.pairing.code,
                         };
                         input.update(cx, |input, cx| input.focus(window, cx));
                     });
@@ -516,7 +476,6 @@ fn every_failure_is_shown_next_to_its_field() {
         (Failure::RetryUnknown, General, tr::retry_unknown()),
         (Failure::Full, General, tr::host_full()),
         (Failure::NotCompleted, General, tr::pairing_not_completed()),
-        (Failure::OldCode, Code, tr::code_for_old_clients()),
     ];
     for (failure, field, text) in cases {
         assert_eq!(explain(&failure, Some(Method::Number), false), (field, text.into()));
@@ -537,7 +496,7 @@ fn every_failure_is_shown_next_to_its_field() {
         (
             Some(Method::Address),
             (Address, tr::not_admitted_address()),
-            (Code, tr::host_outdated_address()),
+            (Code, tr::host_outdated()),
         ),
         (None, (General, tr::not_admitted_retry()), (General, tr::host_outdated())),
     ] {
@@ -545,60 +504,6 @@ fn every_failure_is_shown_next_to_its_field() {
         assert_eq!(shown(Failure::NotAdmitted), (refused.0, refused.1.into()));
         assert_eq!(shown(Failure::OldHost), (old.0, old.1.into()));
     }
-}
-
-#[test]
-fn an_address_that_seems_older_needs_its_fingerprint() {
-    without_host(|control| {
-        dialog(control, |view, cx| {
-            // It never answers, so only this test does. The usual port could
-            // belong to a real Host.
-            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = silent.local_addr().unwrap().port();
-            tab(&view, Method::Address, cx);
-            enter(&view, Field::Address, "127.0.0.1", cx);
-            cx.update(|window, cx| {
-                view.update(cx, |view, cx| {
-                    let port = port.to_string();
-                    view.pairing.port.update(cx, |input, cx| input.set_value(port, window, cx));
-                });
-            });
-            enter(&view, Field::Code, CODE, cx);
-            assert!(sends(&view, cx, |cx| submit(&view, false, cx)));
-            answer(&view, requests(&view, cx), Err(Failure::OldHost), cx);
-            assert_eq!(problem(&view, cx), at(Field::Code, tr::host_outdated_address()));
-
-            // Whoever answered there may only want the six digits.
-            enter(&view, Field::Code, "482 913", cx);
-            let pin = |view: &View, text: &str, cx: &mut VisualTestContext| {
-                cx.update(|window, cx| {
-                    view.update(cx, |view, cx| {
-                        let input = view.pairing.fingerprint.clone();
-                        input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
-                    });
-                });
-                draw(cx);
-            };
-            for short in ["", "abcd"] {
-                pin(&view, short, cx);
-                assert!(!sends(&view, cx, |cx| submit(&view, false, cx)));
-                assert_eq!(problem(&view, cx), at(Field::Fingerprint, tr::fingerprint_needed()));
-            }
-            let whole = "AB:".repeat(32);
-            pin(&view, &whole, cx);
-            view.read_with(cx, |view, cx| {
-                let form = view.pairing_form(false, "482913", cx);
-                assert!(matches!(form, Ok(Submission::Old { pin: Some(pin), .. }) if pin == whole));
-            });
-            // Another address was not judged, and approval never needs digits.
-            pin(&view, "", cx);
-            enter(&view, Field::Address, "127.0.0.2", cx);
-            view.read_with(cx, |view, cx| {
-                let form = view.pairing_form(false, "482913", cx);
-                assert!(matches!(form, Ok(Submission::Old { pin: None, .. })));
-            });
-        });
-    });
 }
 
 fn pending() -> crate::model::pending::PendingStore {
@@ -650,7 +555,14 @@ fn hiding_the_window_cancels_like_closing_it() {
                 let request = ctrl.update(cx, |ctrl, _| {
                     // The Host has the code already, and its result is on the way.
                     pending().add(lost.clone()).unwrap();
-                    ctrl.start_pairing("127.0.0.1".into(), port, None, None);
+                    if approval {
+                        ctrl.start_nearby_pairing(record.address.clone(), record.cert_fingerprint.clone());
+                    } else {
+                        ctrl.connect_with_code(
+                            Plan::New(Way::Address { host: "127.0.0.1".into(), port }),
+                            Zeroizing::new(CODE.into()),
+                        );
+                    }
                     ctrl.pairing_status = Some(Ok("waiting".into()));
                     ctrl.pair_generation
                 });
@@ -833,7 +745,10 @@ fn closing_the_window_cancels_like_closing_the_dialog() {
             let ctrl = view.read_with(cx, |view, _| view.controller.clone());
             drop(view);
             let request = ctrl.update(cx, |ctrl, _| {
-                ctrl.start_pairing(address, port, None, None);
+                ctrl.connect_with_code(
+                    Plan::New(Way::Address { host: address, port }),
+                    Zeroizing::new(CODE.into()),
+                );
                 ctrl.pair_generation
             });
             cx.update(|window, cx| {
@@ -845,7 +760,7 @@ fn closing_the_window_cancels_like_closing_the_dialog() {
             ctrl.update(cx, |ctrl, cx| {
                 assert!(ctrl.main_window.is_none(), "the window has gone");
                 assert!(!ctrl.pairing_in_progress);
-                // The approval arrives afterwards.
+                // The completed code exchange arrives afterwards.
                 let granted = Granted { attempt: [7; 16], record: office(), visit: None };
                 ctrl.code_finished(request, Ok(granted), None, cx);
                 assert!(ctrl.store_data.hosts.is_empty() && !ctrl.is_session_open());

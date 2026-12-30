@@ -489,7 +489,6 @@ mod tests {
                 store,
                 state,
                 crate::desktop::create_default_backend(false),
-                false,
                 None,
             ),
         )
@@ -614,7 +613,6 @@ mod tests {
                 HostStore::new(rt.store.dir()).unwrap(),
                 rt.store.load_state().unwrap(),
                 crate::desktop::create_default_backend(false),
-                false,
                 None,
             )
         };
@@ -730,7 +728,6 @@ mod tests {
                 HostStore::new(rt.store.dir()).unwrap(),
                 rt.store.load_state().unwrap(),
                 crate::desktop::create_default_backend(false),
-                false,
                 None,
             )
         };
@@ -870,33 +867,9 @@ mod tests {
         assert!(!path("iroh:b").exists());
     }
 
-    /// Pairs over a connection, as a device does. Returns the new credential.
-    async fn pair(rt: &Arc<HostRuntime>, id: &str) -> Option<String> {
-        use deskpane_protocol::{read_message, write_message, MessageBody, WireMessage};
-        let code = rt.start_pairing_window(None, Duration::from_secs(60)).await;
-        let (mut client, server) = tokio::io::duplex(4096);
-        let host = tokio::spawn(crate::session::handle_connection(server, rt.clone()));
-        let request = MessageBody::PairRequest(deskpane_protocol::PairRequest {
-            pairing_code: code,
-            client_id: id.into(),
-            client_name: "fixture".into(),
-        });
-        write_message(&mut client, &WireMessage::v1(request))
-            .await
-            .unwrap();
-        let reply = read_message(&mut client).await.unwrap().unwrap().body;
-        host.await.unwrap();
-        let MessageBody::PairResponse(response) = reply else {
-            panic!("expected a pairing response, got {reply:?}")
-        };
-        assert_eq!(response.approved, response.auth_token.is_some());
-        response.auth_token
-    }
-
     #[tokio::test]
     async fn pairing_again_replaces_the_saved_credential_and_its_consent() {
-        let (_dir, mut rt) = fixture();
-        rt.auto_approve_pairing = true;
+        let (_dir, rt) = fixture();
         let rt = Arc::new(rt);
         // Paired by another process, which also revoked a device, after this
         // one had read the pairings.
@@ -915,9 +888,9 @@ mod tests {
         let before = tokens();
 
         // Refused while an on-demand Host uses the pairing, unlike a new device.
-        assert!(pair(&rt, "tls").await.is_none());
+        assert!(rt.save_test_pairing("tls").await.is_none());
         assert!(tokens() == before && consent.exists());
-        let new = pair(&rt, "new").await.unwrap();
+        let new = rt.save_test_pairing("new").await.unwrap();
         assert!(tokens()[1] == ("new".into(), new) && consent.exists());
         assert!(rt.revoke_client("new").await.is_err());
         drop(running);
@@ -925,10 +898,10 @@ mod tests {
 
         // One that cannot be saved does not cost the old one its consent.
         rt.store.fail_next_write();
-        assert!(pair(&rt, "tls").await.is_none());
+        assert!(rt.save_test_pairing("tls").await.is_none());
         assert!(tokens() == before && consent.exists());
 
-        let token = pair(&rt, "tls").await.unwrap();
+        let token = rt.save_test_pairing("tls").await.unwrap();
         assert_ne!(token, before[0].1);
         assert_eq!(tokens(), [("tls".to_string(), token.clone())]);
         assert!(!consent.exists());
@@ -936,7 +909,7 @@ mod tests {
         // A leftover is useless without its credential, so it is no reason to
         // refuse a pairing that is already saved.
         fs::create_dir(&consent).unwrap();
-        assert!(pair(&rt, "tls").await.is_some());
+        assert!(rt.save_test_pairing("tls").await.is_some());
         fs::remove_dir(&consent).unwrap();
 
         // Consent given to the new pairing survives a later cleanup.
@@ -958,7 +931,6 @@ mod tests {
             HostStore::new(rt.store.dir()).unwrap(),
             rt.store.load_state().unwrap(),
             crate::desktop::create_default_backend(false),
-            false,
             None,
         );
         assert!(other.revoke_client("iroh:b").await.unwrap());

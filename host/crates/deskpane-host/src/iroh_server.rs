@@ -204,8 +204,7 @@ impl IrohServer {
         }
         let name = runtime.state.lock().await.host_name.clone();
         let approvals = runtime.service_gate.is_some()
-            && runtime.approval_tx.is_some()
-            && !runtime.auto_approve_pairing;
+            && runtime.approval_tx.is_some();
         let (endpoint, fallback) = match bind_endpoint(
             secret.clone(),
             mode.clone(),

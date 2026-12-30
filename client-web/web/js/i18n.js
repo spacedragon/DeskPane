@@ -39,7 +39,6 @@ const TEXT = {
   e_number: ['Check the nine digits of the short number.', '短号有误，请检查 9 位数字。', '短號有誤，請檢查 9 位數字。'],
   e_misplaced: ['Enter the code in the next field and the short number here.', '这是码，请填在下一栏，这里填写短号。', '這是碼，請填在下一欄，這裡填寫短號。'],
   e_code_format: ['Enter the six letters and digits shown on the Host.', '请输入主机显示的 6 位字母和数字组合。', '請輸入主機顯示的 6 位英文字母和數字組合。'],
-  e_digits: ['These six digits are for older apps. Create a new code on the Host.', '这是给旧版客户端用的数字码，请在主机上重新生成。', '這是給舊版用戶端用的數字碼，請在主機上重新產生。'],
   e_not_found: ['Short number not found. Check it on the Host.', '找不到此短号，请在主机上确认。', '找不到此短號，請在主機上確認。'],
   e_limited: ['Too many lookups.', '短号查询过于频繁。', '短號查詢過於頻繁。'],
   e_unavailable: ['The short number service is unavailable.', '短号查询服务暂时不可用。', '短號查詢服務暫時無法使用。'],
@@ -230,10 +229,6 @@ const TEXT = {
     'This is not a complete session key. Copy it again on the Host',
     '这不是完整的会话密钥，请在主机上重新复制',
     '這不是完整的工作階段金鑰，請在主機上重新複製'],
-  e_pairing_info: [
-    'This is for pairing the DeskPane app. For a browser, create a session key on the Host',
-    '这是用于配对 DeskPane 应用的信息。在浏览器中使用时，请在主机上生成会话密钥',
-    '這是用於配對 DeskPane 應用程式的資訊。在瀏覽器中使用時，請在主機上產生工作階段金鑰'],
   e_key_spent: [
     'This key was used, withdrawn or has expired. Create a new one on the Host',
     '此会话密钥已使用、已撤销或已过期，请在主机上重新生成',

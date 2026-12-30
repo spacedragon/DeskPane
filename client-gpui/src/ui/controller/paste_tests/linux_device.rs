@@ -37,29 +37,22 @@ impl Link {
         let transport = Arc::new(IrohTransport::new(
             crate::platform::profile_dir().join("test.key"),
         ));
-        let pairing = shared_runtime()
-            .block_on(HostSessionClient::pair_async(
-                transport.clone(),
-                host.read(),
-                0,
-                None,
-                "fixture".into(),
-                "fixture".into(),
-                host.read(),
-            ))
-            .expect("pairing failed");
-        assert!(pairing.approved);
-        let record = PairedHostRecord {
-            host_id: pairing.host_id,
-            host_name: pairing.host_name,
-            address: host.command("paired"),
-            port: 0,
-            cert_fingerprint: pairing.cert_fingerprint,
-            auth_token: pairing.auth_token.unwrap(),
-            clipboard_enabled: true,
-            selected_display_id: None,
-            client_id: None,
-        };
+        use crate::transport::code::{Codes, Plan, Request, Way};
+        let codes = Codes::new(
+            (*transport).clone(),
+            Arc::new(crate::transport::directory::Directory::new("off")),
+            Arc::new(crate::model::pending::PendingStore::new(crate::platform::profile_dir().join("test-pending.json"))),
+        );
+        let ticket = host.read();
+        let code = host.read();
+        let port = host.read().parse().unwrap();
+        let mut record = shared_runtime().block_on(codes.run(Request {
+            plan: Plan::New(Way::Address { host: "127.0.0.1".into(), port }),
+            code: zeroize::Zeroizing::new(code), name: "fixture".into(),
+        })).unwrap().record;
+        assert_eq!(record.cert_fingerprint, deskpane_iroh::parse_ticket(ticket.strip_prefix("iroh:").unwrap()).unwrap().id.to_string());
+        record.address = host.command("paired");
+        record.clipboard_enabled = true;
         (host, record, transport)
     }
 

@@ -1377,7 +1377,7 @@ fn a_repeated_pairing_that_cannot_be_saved_stays_unfinished() {
         ctrl.pair_generation += 1;
         ctrl.pairing_in_progress = true;
         ctrl.retried = Some((entry.attempt, None));
-        ctrl.pending_pair_target = Some(PendingPair::new(String::new(), 0));
+        ctrl.pending_pair_target = Some(PendingPair::new(String::new()));
         let granted = Granted { attempt: entry.attempt, record: paired.clone(), visit: None };
         ctrl.code_finished(ctrl.pair_generation, Ok(granted), None, cx);
     };
@@ -1416,7 +1416,7 @@ fn a_pairing_over_tls_opens_no_empty_desktop_and_replaces_its_own_record() {
     let answer = |ctrl: &mut AppController, cx: &mut Context<_>, host_id: &str, certificate: &str| {
         ctrl.pair_generation += 1;
         ctrl.pairing_in_progress = true;
-        ctrl.pending_pair_target = Some(PendingPair::new(String::new(), 0));
+        ctrl.pending_pair_target = Some(PendingPair::new(String::new()));
         let record = PairedHostRecord {
             auth_token: "new".into(),
             client_id: Some("tls:device".into()),

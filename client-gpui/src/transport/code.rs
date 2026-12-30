@@ -131,8 +131,6 @@ pub enum Failure {
     RetryUnknown,
     /// The Host does not know this exchange.
     OldHost,
-    /// Six digits, but the Host knows this exchange.
-    OldCode,
     /// The Host may have accepted. A long-term attempt is also on disk.
     Unfinished(Box<Unconfirmed>),
     Other(String),
@@ -158,17 +156,10 @@ impl std::fmt::Debug for Failure {
             Self::NotCompleted => "NotCompleted",
             Self::RetryUnknown => "RetryUnknown",
             Self::OldHost => "OldHost",
-            Self::OldCode => "OldCode",
             Self::Unfinished(_) => "Unfinished",
             Self::Other(_) => "Other",
         })
     }
-}
-
-/// Six digits belong to the previous protocol and never enter this one.
-pub fn is_old_code(code: &str) -> bool {
-    let mut digits = code.chars().filter(|c| !matches!(c, ' ' | '-'));
-    digits.by_ref().take(6).filter(char::is_ascii_digit).count() == 6 && digits.next().is_none()
 }
 
 /// Where a test loses the connection.
@@ -641,10 +632,6 @@ impl Codes {
         // `late` is what it means if the time is over at this point.
         let early = |failure| Stop::Early(failure);
         let Line { mut stream, bound, tls, place, code, name } = line;
-        // Only now is it known whether the Host understands this exchange.
-        if is_old_code(code) {
-            return Err(early(Failure::OldCode));
-        }
         let code = Code::parse(code).map_err(|_| early(Failure::WrongCode))?;
         let Start { entry, retry } = start;
         let (client, message) = match retry {

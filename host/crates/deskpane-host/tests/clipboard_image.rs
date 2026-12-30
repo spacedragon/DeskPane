@@ -53,7 +53,7 @@ fn fixture(relay: bool) -> Fixture {
         .into();
     store.save_state(&state).unwrap();
     let desktop = Arc::new(MockDesktopBackend::default());
-    let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+    let mut runtime = HostRuntime::new(store, state, desktop.clone(), None);
     if relay {
         runtime.service_clipboard = Some(ServiceClipboard::new(true, || true));
     }

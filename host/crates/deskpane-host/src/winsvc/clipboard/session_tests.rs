@@ -384,7 +384,7 @@ fn service_child() {
     store.save_state(&state).unwrap();
     let state = store.load_state().unwrap();
     let backend = Arc::new(WindowsDesktopBackend::for_console(1));
-    let mut host = HostRuntime::new(store, state, backend, false, None);
+    let mut host = HostRuntime::new(store, state, backend, None);
     // The client here sends no heartbeats.
     host.heartbeat_timeout = Duration::from_secs(600);
     host.service_clipboard = Some(ServiceClipboard::new(true, unlocked));

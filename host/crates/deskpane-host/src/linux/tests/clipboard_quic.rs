@@ -55,18 +55,18 @@ async fn isolated_quic_host() {
             store.clone(),
             store.load_state().unwrap(),
             create_default_backend(false),
-            true,
             None,
         )
     };
     let pairing = Arc::new(runtime());
-    let code = pairing
-        .start_pairing_window(None, Duration::from_secs(45))
-        .await;
     let initial = listen(pairing.clone()).await;
-    reply(&code);
+    let identity = store.load_or_generate_tls("Test").unwrap();
+    let tls = crate::server::start_tls_server("127.0.0.1:0", &identity, pairing.clone()).await.unwrap();
+    reply(&pairing.create_code(deskpane_code::Purpose::LongTerm, false).await.unwrap());
+    reply(&tls.local_addr.port().to_string());
     let mut commands = io::stdin().lock().lines().map(Result::unwrap);
     let paired = commands.next();
+    tls.shutdown().await;
     if paired.is_none() {
         initial.shutdown().await;
         for device in store.load_state().unwrap().paired_clients {

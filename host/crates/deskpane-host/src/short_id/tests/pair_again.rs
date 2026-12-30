@@ -100,7 +100,6 @@ async fn restart(mut f: Fixture) -> Fixture {
         store,
         state,
         f.desktop.clone(),
-        true,
         None,
     ));
     f._server = IrohServer::start_with_options(f.rt.clone(), 0, true)

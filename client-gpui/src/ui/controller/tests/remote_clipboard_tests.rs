@@ -245,30 +245,28 @@ fn child() {
 
     let mut app = network_app();
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
-    let (transport, id) =
-        ctrl.read_with(&app, |ctrl, _| (ctrl.host_client.transport(), ctrl.store_data.client_id.clone()));
-    let (ticket, code) = (host.read(), host.read());
-    let pairing =
-        HostSessionClient::pair_async(transport, ticket, 0, None, id, "Clipboard test".into(), code);
-    let pair = crate::transport::client::shared_runtime().block_on(pairing).unwrap();
-    assert!(pair.approved);
-    let mut record = PairedHostRecord {
-        host_id: pair.host_id.clone(),
-        host_name: pair.host_name,
-        address: host.command("paired"),
-        port: 0,
-        cert_fingerprint: pair.cert_fingerprint,
-        auth_token: pair.auth_token.unwrap(),
-        clipboard_enabled: true,
-        selected_display_id: None,
-        client_id: None,
+    use crate::transport::code::{Plan, Request, Way};
+    let codes = ctrl.read_with(&app, |ctrl, _| ctrl.codes.clone());
+    let ticket = host.read();
+    let code = host.read();
+    let way = if remote.is_some() {
+        Way::Nearby(ticket)
+    } else {
+        Way::Address { host: "127.0.0.1".into(), port: host.read().parse().unwrap() }
     };
+    let pairing = codes.run(Request {
+        plan: Plan::New(way), code: zeroize::Zeroizing::new(code), name: "Clipboard test".into(),
+    });
+    let mut record = crate::transport::client::shared_runtime().block_on(pairing).unwrap().record;
+    let host_id = record.host_id.clone();
+    record.address = host.command("paired");
+    record.clipboard_enabled = true;
     let mut session = Session { app: &mut app, ctrl, host };
     session.save(&record);
 
     // What was there before the session stays here.
     session.copy("private before the session");
-    session.connect(&pair.host_id);
+    session.connect(&host_id);
     session.check("active");
     session.check("quiet");
 
@@ -323,7 +321,7 @@ fn child() {
     session.copy("private between sessions");
     record.address = session.host.command("disconnect");
     session.save(&record);
-    session.connect(&pair.host_id);
+    session.connect(&host_id);
     session.check("active");
     session.check("quiet");
     session.paste("connected again");
@@ -347,7 +345,7 @@ fn host_fixture() {
         let desktop = Arc::new(MockDesktopBackend::default());
         let start = || async {
             let state = store.load_state().unwrap();
-            let host = Arc::new(HostRuntime::new(store.clone(), state, desktop.clone(), true, None));
+            let host = Arc::new(HostRuntime::new(store.clone(), state, desktop.clone(), None));
             let server = IrohServer::start_with_options(host.clone(), 0, true).await.unwrap().unwrap();
             while server.status().ticket.is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -356,9 +354,13 @@ fn host_fixture() {
             (host, server)
         };
         let (mut host, mut server) = start().await;
-        reply(&host.start_pairing_window(None, Duration::from_secs(45)).await);
+        let identity = store.load_or_generate_tls("Test").unwrap();
+        let tls = deskpane_host::server::start_tls_server("127.0.0.1:0", &identity, host.clone()).await.unwrap();
+        reply(&host.create_code(deskpane_code::Purpose::LongTerm, false).await.unwrap());
+        reply(&tls.local_addr.port().to_string());
         let mut lines = std::io::stdin().lock().lines().map(Result::unwrap);
         assert_eq!(lines.next().as_deref(), Some("paired"));
+        tls.shutdown().await;
         let device = host.state.lock().await.paired_clients[0].clone();
         server.shutdown().await;
         (host, server) = start().await;

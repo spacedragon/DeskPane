@@ -47,7 +47,7 @@ impl Desk {
         store.save_state(&state).unwrap();
         let identity = store.load_or_generate_tls("localhost").unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
-        let mut rt = HostRuntime::new(store, state, desktop, true, None);
+        let mut rt = HostRuntime::new(store, state, desktop, None);
         if managed {
             rt.system_service = true;
             rt.service_clipboard = Some(crate::service_clipboard::ServiceClipboard::new(
@@ -151,9 +151,8 @@ impl Desk {
             .body;
         (stream, reply)
     }
-    /// Asks for a pairing in the old way, with a valid code.
     async fn six_digits(&self, name: &str) -> MessageBody {
-        let code = self.rt.start_pairing_window(None, crate::pairing::CODE_TTL).await;
+        let code = "123456".to_string();
         let mut stream = self.plain().await;
         let request = WireMessage::v1(MessageBody::PairRequest(deskpane_protocol::PairRequest {
             client_id: name.into(),
@@ -919,15 +918,6 @@ async fn a_full_host_lets_a_paired_device_pair_again() {
             desk.hello(&id(&device), &earlier).await,
             MessageBody::Error(_)
         ));
-
-        // Names alone prove nothing, whether they are free or not.
-        for name in ["old-1", "new"] {
-            let answer = desk.six_digits(name).await;
-            let MessageBody::PairResponse(answer) = answer else {
-                panic!("{answer:?}")
-            };
-            assert_eq!(answer.reason.as_deref(), Some("pairing_device_limit"));
-        }
     })
     .await
 }
@@ -939,7 +929,7 @@ async fn six_digits_never_pair_under_the_name_of_a_proven_device() {
         let device = SecretKey::generate();
         let (_, _, token) = desk.pair(&device).await;
         let before = desk.saved();
-        for name in [id(&device), id(&SecretKey::generate()), "tls:anything".into()] {
+        for name in [id(&device), id(&SecretKey::generate()), "tls:anything".into(), "other".into()] {
             let answer = desk.six_digits(&name).await;
             assert!(matches!(answer, MessageBody::Error(_)), "{answer:?}");
             assert_eq!(desk.saved(), before);
@@ -948,8 +938,6 @@ async fn six_digits_never_pair_under_the_name_of_a_proven_device() {
             desk.hello(&id(&device), &token).await,
             MessageBody::Welcome(_)
         ));
-        let answer = desk.six_digits("OLD-CLIENT").await;
-        assert!(matches!(answer, MessageBody::PairResponse(a) if a.approved));
     })
     .await
 }

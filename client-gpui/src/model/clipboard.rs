@@ -744,11 +744,7 @@ mod tests {
     fn pairing_info_is_not_a_clipboard_update() {
         let mut clip = ClipboardSyncController::new("client".into(), 0);
         clip.set_session_connected(true, true, 0);
-        let details = deskpane_host::local::Snapshot {
-            code: Some("482913".into()),
-            fingerprint: "ab".repeat(32),
-            ..Default::default()
-        }.pairing_info().replace("\r\n", "\n");
+        let details = "482 913 053\nK7Q-2MX".to_owned();
         assert!(clip.poll_local_change(1, || ClipboardText::Text(details)).is_none());
         assert!(clip.poll_local_change(2, || ClipboardText::Text("ordinary".into())).is_some());
     }
