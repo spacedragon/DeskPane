@@ -276,7 +276,7 @@ impl McpService {
             .into_iter()
             .find(|g| g.grant_id == grant_id);
         let persist_result = self.policy.revoke_grant(grant_id);
-        if let Some(grant) = grant_before {
+        if let Some(grant) = grant_before.or_else(|| persist_result.as_ref().ok()?.clone()) {
             let grant_agent = grant.agent_id.clone();
             let grant_host = grant.host_id.clone();
             let grant_action = grant.action;

@@ -3998,7 +3998,7 @@ mod close_confirmation {
         WrongSession,
     }
 
-    async fn close_with(reply: Reply) -> Value {
+    async fn open_scripted() -> (tempfile::TempDir, Arc<McpService>, DuplexStream, String) {
         let dir = tempfile::tempdir().unwrap();
         let store = ClientStoreData {
             client_id: "mac".into(),
@@ -4067,13 +4067,18 @@ mod close_confirmation {
         let sid = opened["structuredContent"]["session"]["sessionId"]
             .as_str()
             .unwrap();
+        (dir, service, host, sid.to_string())
+    }
+
+    async fn close_with(reply: Reply) -> Value {
+        let (_dir, service, mut host, sid) = open_scripted().await;
         service
             .grant(
                 "test",
                 "host",
                 McpAction::TerminalClose,
                 GrantScope::Session {
-                    session_id: sid.into(),
+                    session_id: sid.clone(),
                 },
             )
             .unwrap();
@@ -4137,6 +4142,153 @@ mod close_confirmation {
         });
         service.shutdown();
         result
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum BeforeReadResumes {
+        Nothing,
+        Revoke,
+        RevokeAndRegrant,
+        StopAll,
+        Cancel,
+        Unpair,
+    }
+
+    async fn read_after_exit(action: BeforeReadResumes) -> Value {
+        use deskpane_gpui::mcp::protocol::RequestContext;
+        let (_dir, service, mut host, sid) = open_scripted().await;
+        let grant = service
+            .grant(
+                "test",
+                "host",
+                McpAction::TerminalRead,
+                GrantScope::Session {
+                    session_id: sid.clone(),
+                },
+            )
+            .unwrap();
+        let output = |seq, data: &[u8]| {
+            WireMessage::v1(MessageBody::TerminalOutput(TerminalOutput {
+                session_id: "remote".into(),
+                seq,
+                data: encode_terminal_bytes(data),
+                replay: false,
+                truncated: false,
+            }))
+        };
+        write_message(&mut host, &output(1, b"earlier\n\xe4\xb8"))
+            .await
+            .unwrap();
+        while service.sessions.list_all_terminal_sessions_for_ui()[0].output_seq != Some(1) {
+            tokio::task::yield_now().await;
+        }
+        let args = json!({"host_id":"host","session_id":sid,"after_seq":1,"wait_ms":10000});
+        let pending = service.dispatcher.call_tool_with_context(
+            Some("test"),
+            "terminal_read",
+            args.clone(),
+            RequestContext::new(None, Some(json!(42)), None),
+        );
+        tokio::pin!(pending);
+        // Poll exactly once, without spawning. Neither the final frame nor
+        // the exit can resume this call until we explicitly poll it again.
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("read returned before final output: {result}"),
+            () = std::future::ready(()) => {}
+        }
+        let mut tail = encode_frame(&output(2, b"\xad final-marker\r\n")).unwrap();
+        tail.extend(
+            encode_frame(&WireMessage::v1(MessageBody::TerminalExit(TerminalExit {
+                session_id: "remote".into(),
+                exit_code: Some(17),
+                reason: "exited".into(),
+            })))
+            .unwrap(),
+        );
+        host.write_all(&tail).await.unwrap();
+        while !service
+            .sessions
+            .list_all_terminal_sessions_for_ui()
+            .is_empty()
+            || service.policy.has_any_session_grant("host", &sid)
+        {
+            tokio::task::yield_now().await;
+        }
+        // No new read can see a completed shell, even with the same identity.
+        let late = service
+            .dispatcher
+            .call_tool(Some("test"), "terminal_read", args)
+            .await;
+        assert!(is_tool_error(&late));
+        assert_eq!(reason_code(&late), "permission_denied");
+        match action {
+            BeforeReadResumes::Nothing => {}
+            BeforeReadResumes::Revoke => {
+                assert!(service.revoke_grant(&grant.grant_id).unwrap().is_some());
+            }
+            BeforeReadResumes::RevokeAndRegrant => {
+                // Exercise the lease independently of activity cancellation.
+                assert!(service.policy.revoke_grant(&grant.grant_id).unwrap().is_some());
+                service
+                    .policy
+                    .grant("test", "host", McpAction::TerminalRead, grant.scope)
+                    .unwrap();
+            }
+            BeforeReadResumes::StopAll => {
+                service.emergency_stop_all().unwrap();
+            }
+            BeforeReadResumes::Cancel => {
+                assert_eq!(
+                    service.activity.cancel_request(
+                        None,
+                        &json!(42),
+                        CancelReason::ClientCancelled
+                    ),
+                    1
+                );
+            }
+            BeforeReadResumes::Unpair => {
+                service.sync_paired_hosts(&ClientStoreData {
+                    client_id: "mac".into(),
+                    client_name: "Mac".into(),
+                    hosts: vec![],
+                });
+            }
+        }
+        let result = pending.await;
+        service.shutdown();
+        result
+    }
+
+    #[tokio::test]
+    async fn pending_read_receives_final_utf8_and_exit_code_after_driver_cleanup() {
+        let result = timeout(WAIT, read_after_exit(BeforeReadResumes::Nothing))
+            .await
+            .unwrap();
+        assert!(!is_tool_error(&result), "{result}");
+        let snapshot = &result["structuredContent"];
+        assert_eq!(snapshot["recentOutput"], "\u{4e2d} final-marker\r\n");
+        assert_eq!(snapshot["status"], "exited");
+        assert_eq!(snapshot["exitCode"], 17);
+        assert_eq!(snapshot["outputSeq"], 2);
+    }
+
+    #[tokio::test]
+    async fn revoked_or_cancelled_read_cannot_obtain_final_snapshot_after_cleanup() {
+        for (action, reason) in [
+            (BeforeReadResumes::Revoke, "revoked_in_flight"),
+            (BeforeReadResumes::RevokeAndRegrant, "revoked_in_flight"),
+            (BeforeReadResumes::StopAll, "emergency_stopped"),
+            (BeforeReadResumes::Cancel, "client_cancelled"),
+            (BeforeReadResumes::Unpair, "host_unpaired"),
+        ] {
+            let result = timeout(WAIT, read_after_exit(action)).await.unwrap();
+            assert!(is_tool_error(&result), "{action:?}: {result}");
+            assert_eq!(reason_code(&result), reason, "{action:?}: {result}");
+            assert!(!result.to_string().contains("final-marker"));
+            assert!(result["structuredContent"].get("recentOutput").is_none());
+        }
     }
 
     #[tokio::test]

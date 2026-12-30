@@ -851,12 +851,13 @@ impl McpDispatcher {
 
         let policy_for_end = Arc::clone(&self.policy);
         let activity_for_end = Arc::clone(&self.activity);
-        let on_ended: EndedCallback = Arc::new(move |h: &str, s: &str| {
-            let _ = policy_for_end.revoke_session(h, s);
+        let on_ended: EndedCallback = Arc::new(move |h: &str, s: &str, natural_exit| {
+            let _ = policy_for_end.remove_session(h, s, natural_exit);
             activity_for_end.cancel_matching(CancelReason::SessionClosed, |op| {
                 op.host_id.as_deref() == Some(h)
                     && op.session_id.as_deref() == Some(s)
                     && op.action != McpAction::TerminalClose
+                    && !(natural_exit && op.action == McpAction::TerminalRead)
             });
         });
 
@@ -935,20 +936,21 @@ impl McpDispatcher {
         let scope = GrantScope::Session {
             session_id: session_id.clone(),
         };
-        if let Err(reason) =
-            self.policy
-                .authorize(agent_id, &host_id, McpAction::TerminalRead, &scope)
-        {
-            self.record_tool_audit(ctx, 
-                Some(agent_id),
-                Some(&host_id),
-                Some(&session_id),
-                McpAction::TerminalRead.as_str(),
-                AuditOutcome::Denied,
-                reason.reason_code(),
-            );
-            return tool_error(reason.reason_code(), reason.message());
-        }
+        let lease = match self.policy.authorize(agent_id, &host_id, McpAction::TerminalRead, &scope) {
+            Ok(lease) => lease,
+            Err(reason) => {
+                self.record_tool_audit(
+                    ctx,
+                    Some(agent_id),
+                    Some(&host_id),
+                    Some(&session_id),
+                    McpAction::TerminalRead.as_str(),
+                    AuditOutcome::Denied,
+                    reason.reason_code(),
+                );
+                return tool_error(reason.reason_code(), reason.message());
+            }
+        };
 
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
@@ -967,20 +969,21 @@ impl McpDispatcher {
             .await
         {
             Ok(snapshot) => {
-                // Re-validate before returning any output bytes to the agent.
-                if let Err(reason) =
-                    self.policy
-                        .authorize(agent_id, &host_id, McpAction::TerminalRead, &scope)
-                {
-                    self.record_tool_audit(ctx, 
-                        Some(agent_id),
-                        Some(&host_id),
+                // Use this call's original grant and service epoch. A new
+                // grant cannot revive a revoked read, and a natural exit
+                // never authorizes a later lookup of the removed session.
+                let cancelled = guard.cancel_reason()
+                    .or_else(|| ctx.pre_cancel.as_ref().and_then(CancellationHandle::reason))
+                    .or_else(|| (!lease.is_still_valid()).then_some(CancelReason::Revoked));
+                if let Some(reason) = cancelled {
+                    return self.audit_terminal_error(
+                        ctx,
+                        agent_id,
+                        &host_id,
                         Some(&session_id),
-                        McpAction::TerminalRead.as_str(),
-                        AuditOutcome::Cancelled,
-                        reason.reason_code(),
+                        McpAction::TerminalRead,
+                        TerminalOpError::Cancelled(reason),
                     );
-                    return tool_error(reason.reason_code(), reason.message());
                 }
                 self.record_tool_audit(ctx, 
                     Some(agent_id),

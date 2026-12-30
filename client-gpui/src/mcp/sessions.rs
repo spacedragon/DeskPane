@@ -509,8 +509,9 @@ struct RegistryState {
 pub type ResumeGate = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// Callback invoked when an MCP-owned terminal driver ends (natural exit or
-/// non-retryable disconnect) so the registry and session grants are cleaned up.
-pub type EndedCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// non-retryable disconnect). Only a Host-confirmed natural exit can finish
+/// reads which already have a reference to the mirror.
+pub type EndedCallback = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
 
 pub struct SessionRegistry {
     state: Mutex<RegistryState>,
@@ -1388,8 +1389,14 @@ impl McpTerminalDriver {
                             );
                         }
                         TerminalClientEvent::Exit(exit) => {
-                            self.remote_session_id = None;
-                            self.lost_at = None;
+                            // Unpublish before waking readers. Only callers
+                            // already holding this mirror can see the final
+                            // snapshot. Explicit close still marks it closed.
+                            let removed = self.registry.state.lock().terminals.remove(&self.session_id);
+                            if removed.is_none() || *stop_rx.borrow() {
+                                self.mirror.mark_closed();
+                                break;
+                            }
                             self.mirror.set_status(
                                 TerminalSessionStatus::Exited,
                                 event.generation,
@@ -1397,7 +1404,9 @@ impl McpTerminalDriver {
                                 exit.exit_code,
                                 None,
                             );
-                            break;
+                            self.connection.close();
+                            (self.on_ended)(&self.host_id, &self.session_id, true);
+                            return;
                         }
                         TerminalClientEvent::Disconnected { code, retryable, .. } => {
                             if code.is_some_and(refusal_ends_shell) {
@@ -1441,7 +1450,7 @@ impl McpTerminalDriver {
         }
         self.connection.close();
         self.registry.unregister_terminal(&self.session_id);
-        (self.on_ended)(&self.host_id, &self.session_id);
+        (self.on_ended)(&self.host_id, &self.session_id, false);
     }
 }
 

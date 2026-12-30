@@ -36,6 +36,8 @@ A tab can disappear locally before the Host confirms termination. An error, a lo
 
 For incremental reads, pass the previous `outputSeq` as `after_seq`. A UTF-8 character split across frames appears once in `recentOutput`, at the sequence that completes it. The cursor can advance even when a frame contains only part of a character. A sequence gap or a truncation discards the incomplete bytes and marks the history as truncated.
 
+When a managed shell exits naturally, its session and grants disappear immediately. An authorized read already waiting on that shell can still receive the final output and exit code. A new read cannot retrieve them. Explicit revocation, cancellation and Stop All also prevent the waiting read from returning its snapshot.
+
 ### P4 — Authorization Boundary Ready, Remote Single-Application Backend Pending
 
 P4 tools (`list_apps`, `launch_app`, `attach_window`, `capture_window`, `mouse_click`, `key_press`) enforce independent per-app and per-window authorization, `target_generation` focus validation (expired clicks or keys after a focus change never hit another window or the desktop), in-flight cancellation, and key release on Stop All.

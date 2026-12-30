@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -373,6 +373,10 @@ pub struct McpPolicyEngine {
 struct LeaseTokens {
     service_active: Arc<AtomicBool>,
     grants: HashMap<String, Arc<AtomicBool>>,
+    // Natural exit removes the grant from policy immediately. Only readers
+    // that already hold its token can finish. Weak entries let an explicit
+    // revocation still invalidate those readers without retaining any output.
+    finishing_reads: Vec<(AgentGrant, Weak<AtomicBool>)>,
 }
 
 impl LeaseTokens {
@@ -385,17 +389,39 @@ impl LeaseTokens {
         Self {
             service_active: Arc::new(AtomicBool::new(active)),
             grants,
+            finishing_reads: Vec::new(),
         }
     }
 
     fn invalidate_service_epoch(&mut self) {
         self.service_active.store(false, Ordering::SeqCst);
+        self.finishing_reads.clear();
         self.service_active = Arc::new(AtomicBool::new(false));
     }
 
     fn start_new_service_epoch(&mut self) {
         self.service_active.store(false, Ordering::SeqCst);
+        self.finishing_reads.clear();
         self.service_active = Arc::new(AtomicBool::new(true));
+    }
+
+    fn revoke_finishing_reads(
+        &mut self,
+        matches: impl Fn(&AgentGrant) -> bool,
+    ) -> Option<AgentGrant> {
+        let mut revoked = None;
+        self.finishing_reads.retain(|(grant, weak)| {
+            let Some(token) = weak.upgrade() else {
+                return false;
+            };
+            if matches(grant) {
+                token.store(false, Ordering::SeqCst);
+                revoked = Some(grant.clone());
+                return false;
+            }
+            true
+        });
+        revoked
     }
 
     fn invalidate_removed_grants(&mut self, live_grants: &[AgentGrant]) {
@@ -584,6 +610,7 @@ impl McpPolicyEngine {
     /// Immediately disables and removes an agent along with all of its grants.
     pub fn revoke_agent(&self, agent_id: &str) -> Result<bool, PolicyError> {
         let mut guard = self.state.write();
+        self.tokens.write().revoke_finishing_reads(|g| g.agent_id == agent_id);
         let before_agents = guard.agents.len();
         let before_grants = guard.grants.len();
         guard.agents.retain(|a| a.agent_id != agent_id);
@@ -654,7 +681,7 @@ impl McpPolicyEngine {
     pub fn revoke_grant(&self, grant_id: &str) -> Result<Option<AgentGrant>, PolicyError> {
         let mut guard = self.state.write();
         let Some(pos) = guard.grants.iter().position(|g| g.grant_id == grant_id) else {
-            return Ok(None);
+            return Ok(self.tokens.write().revoke_finishing_reads(|g| g.grant_id == grant_id));
         };
         let removed = guard.grants.remove(pos);
         self.tokens.write().invalidate_removed_grants(&guard.grants);
@@ -671,6 +698,9 @@ impl McpPolicyEngine {
         scope: &GrantScope,
     ) -> Result<bool, PolicyError> {
         let mut guard = self.state.write();
+        let finishing = self.tokens.write().revoke_finishing_reads(|g| {
+            g.agent_id == agent_id && g.host_id == host_id && g.action == action && &g.scope == scope
+        });
         let before = guard.grants.len();
         guard.grants.retain(|g| {
             !(g.agent_id == agent_id
@@ -683,13 +713,14 @@ impl McpPolicyEngine {
             self.tokens.write().invalidate_removed_grants(&guard.grants);
             self.bump_then_persist(&guard)?;
         }
-        Ok(changed)
+        Ok(changed || finishing.is_some())
     }
 
     /// Revokes all grants targeting a Host (e.g. when the Host is unpaired or
     /// its pairing identity changes).
     pub fn revoke_host(&self, host_id: &str) -> Result<usize, PolicyError> {
         let mut guard = self.state.write();
+        self.tokens.write().revoke_finishing_reads(|g| g.host_id == host_id);
         let before = guard.grants.len();
         guard.grants.retain(|g| g.host_id != host_id);
         let removed = before - guard.grants.len();
@@ -702,14 +733,40 @@ impl McpPolicyEngine {
 
     /// Revokes all session-scoped grants when a terminal or window session ends.
     pub fn revoke_session(&self, host_id: &str, session_id: &str) -> Result<usize, PolicyError> {
+        self.remove_session(host_id, session_id, false)
+    }
+
+    /// Only a matching Host exit may leave previously issued read leases
+    /// valid. New authorizations always consult the remaining active grants.
+    pub(super) fn remove_session(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        natural_exit: bool,
+    ) -> Result<usize, PolicyError> {
         let mut guard = self.state.write();
+        let mut tokens = self.tokens.write();
+        let target = |g: &AgentGrant| {
+            g.host_id == host_id && g.scope.session_id() == Some(session_id)
+        };
+        tokens.revoke_finishing_reads(|g| !natural_exit && target(g));
         let before = guard.grants.len();
         guard.grants.retain(|g| {
-            !(g.host_id == host_id && g.scope.session_id() == Some(session_id))
+            if !target(g) {
+                return true;
+            }
+            if natural_exit && g.action == McpAction::TerminalRead
+                && let Some(token) = tokens.grants.remove(&g.grant_id)
+                && Arc::strong_count(&token) > 1
+            {
+                tokens.finishing_reads.push((g.clone(), Arc::downgrade(&token)));
+            }
+            false
         });
         let removed = before - guard.grants.len();
         if removed > 0 {
-            self.tokens.write().invalidate_removed_grants(&guard.grants);
+            tokens.invalidate_removed_grants(&guard.grants);
+            drop(tokens);
             self.bump_then_persist(&guard)?;
         }
         Ok(removed)
@@ -720,6 +777,7 @@ impl McpPolicyEngine {
     /// linger after those sessions are gone).
     pub fn purge_ephemeral_session_grants(&self) -> Result<usize, PolicyError> {
         let mut guard = self.state.write();
+        self.tokens.write().revoke_finishing_reads(|_| true);
         let before = guard.grants.len();
         guard.grants.retain(|g| g.scope.session_id().is_none());
         let removed = before - guard.grants.len();
