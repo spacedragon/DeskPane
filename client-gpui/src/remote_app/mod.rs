@@ -45,7 +45,7 @@ pub enum RemoteAppError {
     Unavailable(String),
     #[error("quitting a remote application requires explicit confirmation")]
     QuitUnconfirmed,
-    #[error("a quit request is still pending for this remote application")]
+    #[error("{}", deskpane_i18n::remote_app_quit_waiting())]
     QuitPending,
     #[error("transport error: {0}")]
     Transport(String),

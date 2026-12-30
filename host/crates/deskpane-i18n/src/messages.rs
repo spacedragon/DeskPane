@@ -4901,6 +4901,18 @@ message!(remote_app_quit,
     "Quit App…",
     "退出远端应用…",
     "結束遠端應用程式…");
+message!(remote_app_quit_waiting,
+    "Waiting for the Host to confirm the quit request…",
+    "正在等待主机确认退出请求…",
+    "正在等候主機確認結束請求…");
+message!(remote_app_quit_unknown,
+    "Quit result unknown. You can disconnect and refresh the app list.\nIf the app is still running, attach to its window again.",
+    "退出结果未知。可断开连接并刷新应用列表。\n若应用仍在运行，可重新接入其窗口。",
+    "結束結果未知。可中斷連線並重新整理應用程式清單。\n若應用程式仍在執行，可重新連接其視窗。");
+message!(remote_app_disconnect_during_quit,
+    "Disconnecting does not cancel a quit request already sent.",
+    "断开连接不会取消已发送的退出请求。",
+    "中斷連線不會取消已送出的結束請求。");
 message!(remote_app_quit_confirm_title(app: Display),
     "Quit {app} on the Host?",
     "确认退出主机上的 {app}？",

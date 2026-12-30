@@ -487,14 +487,14 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
     let (tx, peers) = async_channel::unbounded();
     let (session, events) = manager
         .launch_remote_app(
-            record,
+            record.clone(),
             "mac".into(),
             "Mac".into(),
             "app:calculator".into(),
-            Arc::new(Pipe(tx)),
+            Arc::new(Pipe(tx.clone())),
         )
         .unwrap();
-    let (resume, paused) = tokio::sync::oneshot::channel();
+    let (resume, paused) = async_channel::unbounded::<()>();
     let wait_for = |test: &dyn Fn() -> bool| {
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
         while !test() {
@@ -509,18 +509,17 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
             let (host_stream, proxy) = tokio::io::duplex(65536);
             let (mut replies, mut requests) = tokio::io::split(proxy);
             let (mut client, mut view) = tokio::io::split(peers.recv().await.unwrap());
-            tokio::spawn(handle_connection(host_stream, host));
+            tokio::spawn(handle_connection(host_stream, host.clone()));
             tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut client, &mut requests).await;
             });
             tokio::spawn(async move {
                 use deskpane_protocol::{MessageBody, read_message, write_message};
-                let mut paused = Some(paused);
                 while let Ok(Some(msg)) = read_message(&mut replies).await {
                     if matches!(msg.body, MessageBody::RemoteAppQuitResult(_))
-                        && let Some(wait) = paused.take()
+                        && paused.recv().await.is_err()
                     {
-                        let _ = wait.await;
+                        break;
                     }
                     if write_message(&mut view, &msg).await.is_err() {
                         break;
@@ -538,7 +537,28 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
         .await
         .unwrap()
     });
-    let (_, cx) = app.add_window_view(|window, cx| {
+    let attach = |window_id: String| {
+        let (handle, events) = manager
+            .attach_remote_window(
+                record.clone(),
+                "mac".into(),
+                "Mac".into(),
+                window_id,
+                Arc::new(Pipe(tx.clone())),
+            )
+            .unwrap();
+        shared_runtime().block_on(async {
+            let peer = tokio::time::timeout(Duration::from_secs(3), peers.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::spawn(handle_connection(peer, host.clone()));
+        });
+        wait_for(&|| handle.is_connected());
+        (handle, events)
+    };
+    let (other, _other_events) = attach("win:00001000:4100:1".into());
+    let (view, cx) = app.add_window_view(|window, cx| {
         RemoteAppWindowView::new(ctrl, session.clone(), events, window, cx)
     });
     cx.run_until_parked();
@@ -588,14 +608,22 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
             .unwrap()
             .quit_prompts_save
             .insert(session.summary().window.window_id, true);
-        let quit = cx.debug_bounds("rapp-quit").unwrap().center();
-        cx.simulate_click(quit, Modifiers::none());
+        cx.simulate_resize(size(px(480.), px(320.)));
         cx.run_until_parked();
-        let confirm = cx.debug_bounds("rapp-quit-confirm").unwrap().center();
-        cx.simulate_click(confirm, Modifiers::none());
-        cx.run_until_parked();
+        let confirm_quit = |cx: &mut gpui_kit::VisualTestContext| {
+            let quit = cx.debug_bounds("rapp-quit").unwrap().center();
+            cx.simulate_click(quit, Modifiers::none());
+            cx.run_until_parked();
+            let confirm = cx.debug_bounds("rapp-quit-confirm").unwrap().center();
+            cx.simulate_click(confirm, Modifiers::none());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("rapp-quit-waiting").is_some());
+            assert!(cx.debug_bounds("rapp-quit-unknown").is_none());
+        };
+        confirm_quit(cx);
         wait_for(&|| !apps.state.lock().unwrap().quit_requests.is_empty());
         assert!(session.quit_pending());
+        let quit = cx.debug_bounds("rapp-quit").unwrap().center();
         cx.simulate_click(quit, Modifiers::none());
         cx.run_until_parked();
         assert!(cx.debug_bounds("rapp-quit-confirm").is_none());
@@ -603,13 +631,71 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
             session.request_quit(true),
             Err(crate::remote_app::RemoteAppError::QuitPending)
         ));
-    }
-    let _ = resume.send(());
-    barrier(205);
-    #[cfg(debug_assertions)]
-    {
+        cx.executor().advance_clock(Duration::from_secs(4));
+        resume.try_send(()).unwrap();
+        barrier(205);
+        cx.run_until_parked();
         assert!(!session.quit_pending());
+        assert!(cx.debug_bounds("rapp-quit-waiting").is_none());
         assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 1);
+
+        // The first timer would expire one second into this attempt.
+        confirm_quit(cx);
+        cx.executor().advance_clock(Duration::from_millis(4999));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rapp-quit-waiting").is_some());
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        // Only this isolated process changes language. Keep the text and
+        // the exit path inside the minimum supported window in all locales.
+        for language in ["zh-Hans", "zh-Hant", "en"] {
+            deskpane_i18n::apply(language);
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            let notice = cx.debug_bounds("rapp-quit-unknown").unwrap();
+            let disconnect = cx.debug_bounds("rapp-disconnect").unwrap();
+            assert!(
+                notice.size.height >= px(52.) && notice.bottom() <= px(320.),
+                "{language} {notice:?}"
+            );
+            for bounds in [notice, disconnect] {
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= px(480.),
+                    "{language} {bounds:?}"
+                );
+            }
+        }
+        assert!(session.quit_pending());
+        assert!(cx.debug_bounds("rapp-quit-waiting").is_none());
+        other.move_window(320, 90).unwrap();
+        wait_for(&|| other.summary().window.x == 320);
+        assert!(!other.quit_pending());
+        resume.try_send(()).unwrap();
+        barrier(206);
+        cx.run_until_parked();
+        assert!(!session.quit_pending());
+        assert!(cx.debug_bounds("rapp-quit-unknown").is_none());
+
+        // No answer at all. Disconnect remains available without sending
+        // another quit. The still-open window can be attached again.
+        let id = session.summary().window.window_id;
+        confirm_quit(cx);
+        wait_for(&|| apps.state.lock().unwrap().quit_requests.len() == 3);
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rapp-quit-unknown").is_some());
+        let disconnect = cx.debug_bounds("rapp-disconnect").unwrap();
+        assert!(disconnect.left() >= px(0.) && disconnect.right() <= px(480.));
+        cx.simulate_click(disconnect.center(), Modifiers::none());
+        cx.run_until_parked();
+        wait_for(&|| manager.get_session(session.session_id()).is_none());
+        drop(resume);
+        let (again, _events) = attach(id);
+        assert!(!again.quit_pending());
+        assert!(other.is_connected());
+        assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 3);
+        again.disconnect();
     }
+    other.disconnect();
     session.disconnect();
 }

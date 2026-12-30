@@ -37,6 +37,7 @@ use crate::transport::{ConnectedTransport, HostTransport};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_OUTBOUND: usize = 128;
 
@@ -616,9 +617,9 @@ impl RemoteAppSessionHandle {
         confirm: bool,
     ) -> Result<RemoteAppQuitResult, RemoteAppError> {
         let rx = self.begin_quit(confirm)?;
-        tokio::time::timeout(Duration::from_secs(5), rx)
+        tokio::time::timeout(QUIT_TIMEOUT, rx)
             .await
-            .map_err(|_| RemoteAppError::Transport("quit request timed out".into()))?
+            .map_err(|_| RemoteAppError::Transport(tr::remote_app_quit_unknown().into()))?
             .map_err(|_| RemoteAppError::NotConnected)?
     }
 

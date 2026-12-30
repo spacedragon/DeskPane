@@ -20,6 +20,8 @@ The Host checks the foreground window and pointer location before sending input.
 
 ## Disconnect or quit
 
-Close the local window or choose **Disconnect** to stop media and release held input. This leaves the application running on the Host. Attach to its existing window to reconnect.
+Close the local window or choose **Disconnect** to stop media and release held input. Disconnecting alone leaves the application running on the Host. Attach to its existing window to reconnect.
 
 Choose **Quit App** and confirm to request a graceful close of that window. The application can still prompt to save or cancel the close. Disconnecting another session or removing a pairing never sends a quit request.
+
+While DeskPane waits for the Host to answer, **Quit App** is disabled. If no answer arrives within five seconds, the result is unknown. Disconnecting does not cancel a request already sent. You can disconnect, refresh the app list and attach to the window again if it is still open.

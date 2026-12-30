@@ -164,6 +164,13 @@ impl ResizeThrottle {
     }
 }
 
+// Dropping this notice cancels its timer. A reply, disconnect or later
+// attempt cannot inherit a deadline from the previous attempt.
+struct QuitNotice {
+    timed_out: bool,
+    _timer: gpui_kit::Task<()>,
+}
+
 pub struct RemoteAppWindowView {
     controller: Entity<AppController>,
     session: Arc<RemoteAppSessionHandle>,
@@ -176,6 +183,7 @@ pub struct RemoteAppWindowView {
     resize: ResizeThrottle,
     disconnected_reason: Option<String>,
     quit_confirm_open: bool,
+    quit_notice: Option<QuitNotice>,
     info_open: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -294,9 +302,29 @@ impl RemoteAppWindowView {
             resize: ResizeThrottle::default(),
             disconnected_reason: None,
             quit_confirm_open: false,
+            quit_notice: None,
             info_open: false,
             _subscriptions: vec![act_sub, bounds_sub],
         }
+    }
+
+    fn confirm_quit(&mut self, cx: &mut Context<Self>) {
+        self.quit_confirm_open = false;
+        if self.quit_notice.is_none() && self.session.request_quit(true).is_ok() {
+            let timer = cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(crate::remote_app::session::QUIT_TIMEOUT).await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.session.quit_pending()
+                        && let Some(notice) = &mut this.quit_notice
+                    {
+                        notice.timed_out = true;
+                        cx.notify();
+                    }
+                });
+            });
+            self.quit_notice = Some(QuitNotice { timed_out: false, _timer: timer });
+        }
+        cx.notify();
     }
 
     fn apply_event(&mut self, event: RemoteAppSessionEvent, cx: &mut Context<Self>) {
@@ -320,6 +348,7 @@ impl RemoteAppWindowView {
                     self.current_frame = None;
                 }
                 if self.summary.lifecycle == RemoteAppLifecycleState::Closed {
+                    self.quit_notice = None;
                     self.disconnected_reason = Some(tr::app_window_closed().into());
                 }
                 self.controller.update(cx, |_, cx| cx.notify());
@@ -334,6 +363,7 @@ impl RemoteAppWindowView {
                 self.summary = self.session.summary();
             }
             RemoteAppSessionEvent::QuitResult(res) => {
+                self.quit_notice = None;
                 self.quit_confirm_open = false;
                 if !res.accepted {
                     self.summary.status_reason = res
@@ -346,6 +376,7 @@ impl RemoteAppWindowView {
                 }
             }
             RemoteAppSessionEvent::Disconnected { reason, .. } => {
+                self.quit_notice = None;
                 self.current_frame = None;
                 let sid = self.session.session_id().to_owned();
                 self.disconnected_reason = Some(reason.clone());
@@ -521,6 +552,7 @@ impl RemoteAppWindowView {
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let quitting = self.quit_notice.is_some() || self.session.quit_pending();
         let audio_available = self.summary.audio_active && matches!(
             self.summary.audio_isolation,
             RemoteAppAudioIsolation::Available { .. }
@@ -600,11 +632,11 @@ impl RemoteAppWindowView {
                         LucideIcon::VolumeX
                     })
                     .size(px(14.0)))
-                    .label(if audio_available {
+                    .when(self.canvas_size.width >= 720.0, |b| b.label(if audio_available {
                         tr::remote_app_audio_isolated()
                     } else {
                         tr::remote_app_audio_unavailable()
-                    })
+                    }))
                     .tooltip(audio_tooltip)
                     .ghost()
                     .small()
@@ -631,8 +663,13 @@ impl RemoteAppWindowView {
             )
             .child(
                 Button::new("btn-rapp-disconnect")
+                    .debug_selector(|| "rapp-disconnect".into())
                     .label(tr::remote_app_disconnect())
-                    .tooltip(tr::remote_app_disconnect_hint())
+                    .tooltip(if quitting {
+                        tr::remote_app_disconnect_during_quit()
+                    } else {
+                        tr::remote_app_disconnect_hint()
+                    })
                     .ghost()
                     .small()
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -643,7 +680,7 @@ impl RemoteAppWindowView {
                 Button::new("btn-rapp-quit")
                     .debug_selector(|| "rapp-quit".into())
                     .label(tr::remote_app_quit())
-                    .disabled(self.session.quit_pending())
+                    .disabled(quitting)
                     .danger()
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -676,7 +713,13 @@ impl Render for RemoteAppWindowView {
         let frame_pb = visible.map(|f| (f.pixel_buffer.clone(), f.width, f.height));
 
         let banner_text = self.disconnected_reason.clone().or_else(|| {
-            if self.summary.lifecycle == RemoteAppLifecycleState::Launching {
+            if let Some(notice) = &self.quit_notice {
+                Some(if notice.timed_out {
+                    tr::remote_app_quit_unknown().into()
+                } else {
+                    tr::remote_app_quit_waiting().into()
+                })
+            } else if self.summary.lifecycle == RemoteAppLifecycleState::Launching {
                 Some(tr::remote_app_connecting(&self.summary.window.app_name))
             } else if self.summary.lifecycle != RemoteAppLifecycleState::Active {
                 self.summary.status_reason.clone().or_else(|| {
@@ -751,6 +794,14 @@ impl Render for RemoteAppWindowView {
                     .when_some(banner_text, |canvas, text| {
                         canvas.child(
                             div()
+                                .when_some(self.quit_notice.as_ref(), |banner, notice| {
+                                    banner.debug_selector(|| if notice.timed_out {
+                                        "rapp-quit-unknown".into()
+                                    } else {
+                                        "rapp-quit-waiting".into()
+                                    })
+                                })
+                                .line_height(px(18.0))
                                 .absolute()
                                 .top(px(12.0))
                                 .left(px(12.0))
@@ -857,9 +908,7 @@ impl Render for RemoteAppWindowView {
                                                         .danger()
                                                         .small()
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            let _ = this.session.request_quit(true);
-                                                            this.quit_confirm_open = false;
-                                                            cx.notify();
+                                                            this.confirm_quit(cx);
                                                         })),
                                                 ),
                                         ),
