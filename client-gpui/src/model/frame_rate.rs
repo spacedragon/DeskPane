@@ -598,6 +598,21 @@ mod tests {
     }
 
     #[test]
+    fn mixed_refusal_windows_need_current_pressure_for_the_early_step() {
+        // Three consecutive nonempty windows permit an early step only
+        // if pressure is still elevated. A sparse last window can wait
+        // for the six-window threshold, even after a heavier burst.
+        for (counts, expected) in [([1, 1, 2], 60), ([2, 1, 1], 90), ([1, 2, 1], 90)] {
+            let mut d = DecoderLimit::default();
+            d.target(90);
+            for queue_full in counts {
+                d.observe(DecoderSample { queue_full, ..sample(45, 45, 0) });
+            }
+            assert_eq!(d.current(90), expected);
+        }
+    }
+
+    #[test]
     fn sparse_refusals_need_longer_than_a_burst_and_reset_on_user_change() {
         let mut d = DecoderLimit::default();
         d.target(90);

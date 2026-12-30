@@ -1,7 +1,7 @@
 //! Choices and status text for the Host's dedicated virtual display.
 
 use deskpane_i18n as tr;
-use deskpane_protocol::{DisplayMode, VirtualDisplayLayout, VirtualDisplayState, VirtualDisplayStatus};
+use deskpane_protocol::{DisplayMode, VirtualDisplayLayout, VirtualDisplayRequest, VirtualDisplayState, VirtualDisplayStatus};
 
 use super::state::{ControlState, SessionCommand, SessionLifecycle};
 use super::store::VirtualDisplayPreference;
@@ -128,13 +128,15 @@ pub fn on_connect(
 ///   outputs disappear, at most once per headless episode.
 /// - Respects manual virtual display removal and avoids retrying after
 ///   `Unavailable` or `Failed`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct AutoApply {
     connect_done: bool,
     alone_done: bool,
     manual_closed: bool,
     blocked: bool,
-    pending: Option<DisplayMode>,
+    // One outstanding operation and the latest explicit intent behind it.
+    pending: Option<VirtualDisplayRequest>,
+    queued: Option<VirtualDisplayRequest>,
 }
 
 impl AutoApply {
@@ -142,48 +144,95 @@ impl AutoApply {
         *self = Self::default();
     }
 
-    /// A close before the start was acknowledged cancels that request.
-    /// Reopening while it is still pending simply withdraws the cancellation.
-    pub fn manual_request(&mut self, mode: Option<DisplayMode>, status: Option<&VirtualDisplayStatus>) -> bool {
+    pub fn manual_request(&mut self, mode: Option<DisplayMode>, layout: VirtualDisplayLayout) {
         self.connect_done = true;
         self.manual_closed = mode.is_none();
-        if self.pending.is_some() || is_unavailable(status)
-            || status.is_some_and(|s| s.state == VirtualDisplayState::Starting)
-        {
-            return false;
-        }
-        self.pending = mode;
-        mode.is_some() || removable(status)
+        let request = VirtualDisplayRequest { mode, layout, exit: false };
+        // An explicit reopen can withdraw a queued close. Reverting to
+        // the request already in flight needs no second round trip.
+        self.queued = (self.pending.as_ref() != Some(&request)).then_some(request);
     }
 
     pub fn manually_closed(&self) -> bool {
         self.manual_closed
     }
 
-    /// Return true once if this connection's cancelled start succeeded.
-    /// Off can race a new request and Starting is not a final acknowledgment.
-    pub fn observe_status(&mut self, status: &VirtualDisplayStatus) -> bool {
-        match status.state {
-            VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => {
-                self.pending = None;
-                self.blocked = true;
-            }
-            VirtualDisplayState::Active => {
-                let pending = self.pending.take();
-                if self.manual_closed && pending.is_some() && pending == status.requested {
-                    return true;
-                }
-                if !status.alone {
-                    self.alone_done = false;
-                }
-            }
-            VirtualDisplayState::Off if !status.alone => self.alone_done = false,
-            _ => {}
+    /// Settings edits may update a pending start, but never reopen a
+    /// display the visitor just closed. Keep a temporary Extend layout.
+    pub fn edit_layout(
+        &self,
+        status: Option<&VirtualDisplayStatus>,
+        pref: VirtualDisplayPreference,
+    ) -> Option<VirtualDisplayLayout> {
+        if self.manual_closed {
+            return None;
         }
-        false
+        if let Some(request) = self.queued.as_ref().or(self.pending.as_ref()) {
+            return Some(request.layout);
+        }
+        status.filter(|s| s.display_id.is_some() || s.reason.as_deref() == Some("deskpane:vd_detached"))
+            .map(|_| layout_for_mode(status, pref))
     }
 
-    pub fn next(
+    pub fn observe_status(&mut self, status: &VirtualDisplayStatus) {
+        use VirtualDisplayState::{Active, Failed, Off, Starting, Unavailable};
+        if status.state == Unavailable {
+            self.pending = None;
+            self.queued = None;
+            self.blocked = true;
+            return;
+        }
+        if let Some(request) = &self.pending {
+            // Off can race a start. Active for the previous mode can
+            // arrive after an edit. The Host echoes the requested mode
+            // even on a failed change that leaves the old display up.
+            let complete = match status.state {
+                Active => request.mode.is_some() && request.mode == status.requested,
+                Failed => request.mode.is_none() || request.mode == status.requested
+                    || status.reason.as_deref() == Some(CLEANUP_PENDING),
+                Off => request.mode.is_none(),
+                Starting | Unavailable => false,
+            };
+            if !complete {
+                return;
+            }
+            self.pending = None;
+        }
+        match status.state {
+            Failed => self.blocked = true,
+            Active | Off if !status.alone => self.alone_done = false,
+            _ => {}
+        }
+        if self.manual_closed && !removable(Some(status)) {
+            self.queued = None;
+        }
+    }
+
+    /// Hold the next change until the current operation finishes and
+    /// this session still has permission. Never retry a failed removal.
+    pub fn next_request(
+        &mut self,
+        status: Option<&VirtualDisplayStatus>,
+        pref: VirtualDisplayPreference,
+        can_manage: bool,
+    ) -> Option<VirtualDisplayRequest> {
+        if !can_manage || self.pending.is_some() || is_unavailable(status)
+            || status.is_some_and(|s| s.state == VirtualDisplayState::Starting)
+        {
+            return None;
+        }
+        if let Some(request) = self.queued.take() {
+            if request.mode.is_none() && !removable(status) {
+                return None;
+            }
+            self.pending = Some(request);
+        } else {
+            self.next(status, pref, can_manage);
+        }
+        self.pending.clone()
+    }
+
+    fn next(
         &mut self,
         status: Option<&VirtualDisplayStatus>,
         pref: VirtualDisplayPreference,
@@ -198,10 +247,10 @@ impl AutoApply {
         let pref = VirtualDisplayPreference { enabled: pref.enabled && !self.connect_done, ..pref };
         let action = on_connect(status, pref, can_manage);
         match action {
-            OnConnect::Start(_) => {
+            OnConnect::Start(layout) => {
                 self.connect_done = true;
                 self.alone_done = status.is_some_and(|s| s.alone);
-                self.pending = Some(pref.mode);
+                self.pending = Some(VirtualDisplayRequest { mode: Some(pref.mode), layout, exit: false });
             }
             OnConnect::Done => self.blocked = true,
             OnConnect::Wait => {}
@@ -644,7 +693,7 @@ mod tests {
         assert_eq!(auto.next(Some(&none(Starting)), off_pref, true), OnConnect::Wait);
         assert_eq!(auto.next(Some(&none(Active)), off_pref, true), OnConnect::Wait);
 
-        auto.observe_status(&none(Active));
+        auto.observe_status(&VirtualDisplayStatus { requested: Some(off_pref.mode), ..none(Active) });
         // Physical display returns (alone = false) and VD goes off externally -> can recover again.
         auto.observe_status(&normal_off);
         assert_eq!(auto.next(Some(&normal_off), off_pref, true), OnConnect::Wait);
@@ -652,7 +701,7 @@ mod tests {
         assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Start(Extend));
 
         // Manual close blocks any further mid-session auto-apply in this connection.
-        assert!(!auto.manual_request(None, Some(&alone_off)));
+        auto.manual_request(None, Extend);
         auto.observe_status(&normal_off);
         auto.observe_status(&alone_off);
         assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Done);
