@@ -2334,6 +2334,10 @@ async fn stale_fragmented_quit_does_not_revoke_the_current_grant() {
         assert!(matches!(recv(&mut a1).await, MessageBody::RemoteAppState(s) if !s.read_only));
         press_key(&mut a1, 31, 3, KeyCode::KeyC).await;
         key_barrier(&mut a1).await;
+        // A2 sees the move on its next poll. Drain that state before
+        // writing to the one-byte duplex so the two writers cannot block.
+        assert!(matches!(recv(&mut a2).await, MessageBody::RemoteAppState(s)
+            if !s.read_only && s.window.as_ref().is_some_and(|w| w.x == 200 && w.y == 300)));
         press_key(&mut a2, 32, 1, KeyCode::KeyD).await;
         key_barrier(&mut a2).await;
         let keys: Vec<_> = desktop.recorded_inputs().into_iter().filter_map(|event| match event {
