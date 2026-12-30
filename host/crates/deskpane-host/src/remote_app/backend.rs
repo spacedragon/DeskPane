@@ -202,6 +202,8 @@ pub struct MockRemoteAppState {
     pub focus_requests: Vec<(String, bool)>,
     /// Simulate Windows restoring a window while denying foreground activation.
     pub restore_without_focus: bool,
+    /// Simulate an application moving or resizing itself on activation.
+    pub next_focus_rect: Option<RemoteWindowRect>,
     pub resize_requests: Vec<(String, u32, u32)>,
     pub move_requests: Vec<(String, i32, i32)>,
 }
@@ -278,6 +280,7 @@ impl MockRemoteAppBackend {
             quit_requests: Vec::new(),
             focus_requests: Vec::new(),
             restore_without_focus: false,
+            next_focus_rect: None,
             resize_requests: Vec::new(),
             move_requests: Vec::new(),
         };
@@ -448,6 +451,9 @@ impl RemoteAppBackend for MockRemoteAppBackend {
             let mut node = st.nodes.remove(pos);
             if restore {
                 node.is_minimized = false;
+            }
+            if let Some(rect) = st.next_focus_rect.take() {
+                node.rect = rect;
             }
             st.nodes.insert(0, node);
             if !restore || !st.restore_without_focus {
