@@ -15,7 +15,7 @@ Select **Create code**. A new code invalidates the previous unused code, includi
 
 The app can use the code on the same network while the number service is unavailable or the relay is off. If a saved number may be out of date, its link might also fail. On a new installation, create a code to request a number. If you generate a code before the relay connects, the Host waits for the network and requests the number automatically. While a code is active the Host retries failed requests. A custom relay requires the app for short numbers and codes. The public web link is unavailable. If the computer is offline, reconnect both devices to the same network first.
 
-If only TCP is available, choose **Long-term pairing** and **Copy code**. Enter the Host address and code in the app. You can use the terminal and files. Temporary visits, desktop video and audio require UDP.
+If only TCP is available, choose **Long-term pairing** and **Copy pairing code**. Enter the Host address and code in the app. You can use the terminal and files. Temporary visits, desktop video and audio require UDP.
 
 **Change number** asks for confirmation. The old number stops working immediately on success. Share the new number or link. Existing pairings keep working. If the change is limited, wait for the displayed interval. If the result is uncertain, check the number before asking for another change.
 
@@ -37,7 +37,7 @@ The service and desktop app disconnect everyone when you turn off remote access.
 
 ### Nearby pairing
 
-Select the Host on the client. Compare both groups of digits on the two screens and approve on the Host only if they match. This requires a direct local connection to a Host with a review window. The console Host uses codes.
+On the client, select **+**, choose **Discover**, select the Host and choose **Request approval**. Approval grants long-term access. Compare both groups of digits on the two screens and approve on the Host only if they match. This requires a direct local connection to a Host with a review window. The console Host uses codes.
 
 Nearby pairing requires a private IPv4 address on the same Ethernet or Wi-Fi network. A brief route change can leave the request open with the same digits. If switching adapters breaks the connection, start a new request and compare the new digits.
 
@@ -79,7 +79,7 @@ Earlier versions had separate switches for the clipboard and, for each device, f
 
 - An older version retains app pairings and treats their switches as allowed. It ignores the separate browser list and may discard it when saving settings. Older Windows trays only list apps. Use the updated tray or application to manage browsers.
 - The commands `terminal`, `files` and `gamepad` with `allow ID` still work but have nothing to do. With `deny ID` they fail and point to `revoke ID`, because a single feature can no longer be withheld.
-- Devices and Hosts of different versions keep working together. A Host that has not been updated can still withhold a feature. The client then says that the Host does not allow it.
+- Previously paired apps can reconnect across versions. Update both devices before pairing with a new code. A Host that has not been updated can still withhold a feature. The client then says that the Host does not allow it.
 
 ## Clipboard protection
 

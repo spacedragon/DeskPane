@@ -3,8 +3,9 @@
 //! transport and the Host that runs inside the application.
 //!
 //! By default everything stays on 127.0.0.1 and a connection ticket replaces
-//! discovery. With DESKPANE_TEST_DISCOVERY=1 the Host is found by multicast and
-//! approved without a code. Only its own random identity is ever contacted.
+//! discovery. DESKPANE_TEST_DISCOVERY=1 attempts multicast discovery and nearby
+//! approval. Both peers run here, so the LAN check can reject the local address
+//! with lan_only. Only the temporary Host's random identity is ever contacted.
 
 use std::{
     net::{SocketAddr, TcpListener, UdpSocket},

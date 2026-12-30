@@ -371,8 +371,8 @@ Being controlled (本机被控中)                          disabled, dynamic st
 Network connection · … (网络连接 · …)                  disabled, shown when enabled
 ──────────
 Open DeskPane (打开 DeskPane)                         default item
-Copy invitation                                     when available
-Create code                                         requires administrator approval in service mode
+Copy pairing code / Copy number and code            while a code is active
+Temporary / Long-term pairing                       requires administrator approval in service mode
 Invalidate code                                     while a code is active
 Copy address / Ticket                               hidden when unavailable
 ──────────

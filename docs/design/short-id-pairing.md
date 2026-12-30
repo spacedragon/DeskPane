@@ -1,6 +1,6 @@
 # Short numbers and one-time codes for pairing and temporary visits
 
-Status: approved by the owner on 2026-12-28, not implemented yet. Written against `main` at `0f0ae9b`, [#80](https://github.com/spacedragon/DeskPane/pull/80) at `0d9b09b` and [#81](https://github.com/spacedragon/DeskPane/pull/81) at `48875dc`. Line numbers refer to `main`.
+Historical design approved by the owner on 2026-12-28. The baseline and interface sketches describe the proposal at that time. See [Pairing](../pairing.md) for the current controls. Written against `main` at `0f0ae9b`, [#80](https://github.com/spacedragon/DeskPane/pull/80) at `0d9b09b` and [#81](https://github.com/spacedragon/DeskPane/pull/81) at `48875dc`. Line numbers refer to `main`.
 
 A Host creates a six-character **one-time code**. Whoever enters it first is let in, and the code is used up. The Host decides when it creates the code what this grants: a **temporary visit** or a **long-term pairing**. The code works in three places: together with the nine-digit **short number**, for a Host found by **automatic discovery**, and with a **manual IP** address.
 
@@ -42,7 +42,7 @@ All rows **[source]**.
 | Ticket parsing and relay checks | [`deskpane-iroh/src/lib.rs:534`](../../host/crates/deskpane-iroh/src/lib.rs#L534), `:561` | Reuse. The saved address stays a Ticket internally |
 | Device key | [`identity.rs:10`](../../host/crates/deskpane-iroh/src/identity.rs#L10), file `host_iroh.key` | Reuse to sign directory records |
 | Host pairing transaction | [`session.rs:1613`](../../host/crates/deskpane-host/src/session.rs#L1613) | Reuse for saving, withdrawal and the device limit |
-| Session key text | [`session_key.rs`](../../host/crates/deskpane-protocol/src/session_key.rs) | Replace, then delete. Keep `END_CODE` |
+| Session key text | [`session_key.rs`](../../host/crates/deskpane-protocol/src/session_key.rs) | Retained for browser sessions, including `END_CODE` |
 | Temporary session | [`temporary.rs:21`](../../host/crates/deskpane-host/src/temporary.rs#L21) (3 minutes), `:83`, `:140`, `:162` | Rework into admitted guests |
 | TLS listener and its client | [`server.rs:58`](../../host/crates/deskpane-host/src/server.rs#L58), [`tls.rs:91`](../../client-gpui/src/transport/tls.rs#L91) | Add `locate`, later the exchange over TLS |
 | Nearby approval | [`approval.rs`](../../host/crates/deskpane-iroh/src/approval.rs), [`session.rs:1537`](../../host/crates/deskpane-host/src/session.rs#L1537) | Keep the protocol, allow it next to a code |
@@ -58,8 +58,8 @@ All rows **[source]**.
 ### 2.2 Corrections to the starting point
 
 - **Manual IP has no network picture today.** A session over TLS never gets video or sound from the Host ([`session.rs:2267`](../../host/crates/deskpane-host/src/session.rs#L2267)), and a TLS pairing never learns a QUIC route ([`routes.rs:33`](../../client-gpui/src/transport/routes.rs#L33)). Such a device has terminal, files and control with a capture card.
-- **A code and nearby approval exclude each other today.** While a code is active, the Host answers every nearby request with "busy" ([`session.rs:1575`](../../host/crates/deskpane-host/src/session.rs#L1575)), and creating a code cancels a waiting request ([`local/host.rs:279`](../../host/crates/deskpane-host/src/local/host.rs#L279)). Both must change, or the two ways cannot stand side by side.
-- **The present failure budget is shared by all codes.** Ten wrong guesses in a minute also stop the Host from creating a code ([`pairing.rs:43`](../../host/crates/deskpane-host/src/pairing.rs#L43)). A stranger could use that to block pairing.
+- **Nearby approval and codes used to exclude each other.** An active code blocked requests, and creating a code cancelled a pending request. The short-number exchange allows both to coexist.
+- **The previous failure budget was shared by all codes.** Ten wrong guesses in a minute also stopped the Host from creating a code.
 - **Only one desktop session is possible** ([`session.rs:2095`](../../host/crates/deskpane-host/src/session.rs#L2095)). This stays. Appendix A lists what depends on it.
 - **Host timers do not count sleep on every system.** Rust's `Instant` pauses during sleep on macOS and Linux. [`lan.rs`](../../host/crates/deskpane-iroh/src/lan.rs) already compares wall time for that reason, `temporary.rs` does not.
 - **Browser documentation is ahead of the code.** [web-client.md](../web-client.md) says that a second tab offers to take over. No such code exists in `client-web/web/js`.
@@ -145,7 +145,7 @@ A code only decides **who** gets in. Its purpose decides **what** the Host grant
 - **Only a verified and admitted client uses up a code.** Opening the link, a preview, looking up the number and a wrong code do not. A wrong code counts as a failed attempt.
 - **The change to CLAIMING happens under the state lock of the Host**, like today's redemption, for all ways to connect. If two clients submit the right code together, one wins, even if one uses the LAN and the other the internet. The other waits for the outcome and gets `code_used`: 「此码已被使用」. If saving failed and the code was not voided meanwhile, it is active again and the other client may take it. If it was voided, the other client gets the general answer.
 - **`code_used` goes only to a client that proved the code.** Everyone else gets one answer for wrong, expired, revoked and missing codes, so a stranger cannot learn whether a code exists. This precise answer is available until the Host creates the next code or the 10 minutes end. After that, the old code is a wrong code for everybody except the client that used it: it gets the general answer and counts as an attempt on the new code.
-- **A full device list does not use up the code**, as today ([`pairing.rs:62`](../../host/crates/deskpane-host/src/pairing.rs#L62)). Neither does a client that cannot use the purpose (section 7.3). The client learns the reason after the proof.
+- **A full device list does not use up the code.** Neither does a client that cannot use the purpose (section 7.3). The client learns the reason after the proof.
 - **Lost confirmation.** If the client that used the code explicitly retries the same attempt with its code (`retry`, section 6.2), the Host repeats the same result with the same token. It uses only the kept record of that attempt, even if there is a newer code by then. For a pairing this lasts until the 10 minutes end, but at least 5 minutes after success. For a guest it lasts as long as the guest may reconnect. The client must therefore keep its key before it sends the final proof. If the Host restarts at exactly this moment, a new code is needed.
 - A pairing whose confirmation never arrives appears in the device list of the Host and can be removed there.
 
@@ -430,7 +430,7 @@ Selecting a Host shows both possibilities next to each other. Each needs one act
 | Result | Temporary or long-term, as chosen on the Host | Always long-term |
 | Condition | Host reachable | Same physical network, Host with a review window, no desktop session open, as today |
 
-Today a click on the Host sends the request immediately ([`main_window.rs:2357`](../../client-gpui/src/ui/main_window.rs#L2357)). In future it only selects. The approval protocol does not change, but an unused code no longer blocks it and creating a code no longer cancels a waiting request (section 2.2).
+Under **Discover**, select the Host and choose **Request approval** to send a request. An unused code does not block approval, and creating a code does not cancel a pending request.
 
 ### 7.3 Manual IP
 
@@ -564,7 +564,7 @@ Today the page promises to store nothing, and a browser test checks it (`session
 | Several tabs | One tab per Host, by Web Lock. The second one offers 「在此标签页中打开」 and asks the first through `BroadcastChannel` to close its session |
 | Unpair in the browser | The page asks the Host to remove its own token, then deletes the record. If the Host is unreachable, it deletes only the record and says that the Host still lists this browser |
 
-A paired browser gets the desktop only: no terminal, files, clipboard, gamepad or Host updates. It can take over from a guest like the app. The page offers none of these, and a browser profile is easier to steal than the key of the app. `PairedClient` gets a `kind`, app or browser, and for a browser its existing flags stay off. **The Host takes the kind from `code_finish` and saves it in the same write as the pairing**, from phase 3 on. It refuses a `code_finish` without a known kind, so no new pairing exists without one. Nearby approval and old codes save "app", and entries from before this field count as "app". `Snapshot::withholds` must not report such a device as restricted by an old Host. The kind is a statement of the client. Whoever holds a long-term code could claim to be the app, which is what the code permits.
+A paired browser gets the desktop only: no terminal, files, clipboard, gamepad or Host updates. It can take over from a guest like the app. The page offers none of these, and a browser profile is easier to steal than the key of the app. `PairedClient` gets a `kind`, app or browser, and for a browser its existing flags stay off. **The Host takes the kind from `code_finish` and saves it in the same write as the pairing**, from phase 3 on. It refuses a `code_finish` without a known kind, so no new pairing exists without one. Nearby approval records an app. Existing records without this field also count as apps. `Snapshot::withholds` must not report such a device as restricted by an old Host. The kind is a statement of the client. Whoever holds a long-term code could claim to be the app, which is what the code permits.
 
 ### 8.3 Unconfirmed records
 
