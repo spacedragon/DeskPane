@@ -475,6 +475,9 @@ impl MainWindowView {
                 }),
             ))
             .child(status_line)
+            .when(status.policy.persistence_failed, |card| {
+                card.child(setting_hint(tr::mcp_policy_save_failed()).text_color(rgb(tokens::DANGER_FG)))
+            })
             .child(setting_hint(tr::mcp_activity_summary(
                 status.activity.connected_agents.len(),
                 status.activity.active_operations.len(),

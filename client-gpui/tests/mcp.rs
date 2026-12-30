@@ -4016,6 +4016,139 @@ mod close_confirmation {
         }
     }
 
+    fn restart(dir: &tempfile::TempDir, store: &ClientStoreData) -> Arc<McpService> {
+        isolated_service(dir, store, None, Arc::new(UnavailableRemoteAppProvider))
+    }
+
+    fn save_query_grant(dir: &tempfile::TempDir, store: &ClientStoreData) {
+        let service = restart(dir, store);
+        service.policy.set_enabled(true).unwrap();
+        service.register_agent("test", "Test").unwrap();
+        service
+            .grant("test", "host", McpAction::QueryDevices, GrantScope::Host)
+            .unwrap();
+        service.shutdown();
+    }
+
+    async fn query(service: &McpService) -> Value {
+        service
+            .dispatcher
+            .call_tool(Some("test"), "list_devices", json!({}))
+            .await
+    }
+
+    #[tokio::test]
+    async fn restart_requires_a_matching_effective_pairing_before_dispatch() {
+        for explicit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = scripted_store();
+            store.hosts[0].auth_token = "private-token".into();
+            store.hosts[0].cert_fingerprint = "private-fingerprint".into();
+            if explicit {
+                store.hosts[0].client_id = Some("explicit".into());
+            }
+            save_query_grant(&dir, &store);
+            let raw = std::fs::read_to_string(dir.path().join("mcp_policy.json")).unwrap();
+            assert!(!raw.contains("private-token") && !raw.contains("private-fingerprint"));
+            store.hosts[0].host_name = "Renamed".into();
+            store.hosts[0].port = 42;
+            if explicit {
+                store.client_id = "new-installation".into();
+            } else {
+                store.hosts[0].client_id = Some(store.client_id.clone());
+            }
+            let same = restart(&dir, &store);
+            assert_eq!(
+                query(&same).await["structuredContent"]["devices"][0]["hostName"],
+                "Renamed"
+            );
+            same.shutdown();
+            drop(same);
+
+            if explicit {
+                store.hosts[0].client_id = Some("replacement".into());
+            } else {
+                store.hosts[0].client_id = None;
+                store.client_id = "replacement".into();
+            }
+            let changed = restart(&dir, &store);
+            assert!(changed.policy.snapshot().grants.is_empty());
+            assert_eq!(reason_code(&query(&changed).await), "permission_denied");
+            changed.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_pairing_or_legacy_unbound_grant_cannot_survive_restart() {
+        for missing_host in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = scripted_store();
+            save_query_grant(&dir, &store);
+            if missing_host {
+                store.hosts.clear();
+            } else {
+                let path = dir.path().join("mcp_policy.json");
+                let mut policy: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert!(
+                    policy["grants"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("pairingBinding")
+                        .is_some()
+                );
+                std::fs::write(path, serde_json::to_vec(&policy).unwrap()).unwrap();
+            }
+            let service = restart(&dir, &store);
+            assert!(service.policy.snapshot().grants.is_empty());
+            assert_eq!(reason_code(&query(&service).await), "permission_denied");
+            service.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_revocation_cannot_restore_a_stale_file_on_restart() {
+        for pairing_change in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = scripted_store();
+            save_query_grant(&dir, &store);
+            let service = restart(&dir, &store);
+            assert!(!is_tool_error(&query(&service).await));
+            let path = dir.path().join("mcp_policy.json");
+            let stale = dir.path().join("stale.json");
+            // Keep the exact last successful write, including the grant.
+            std::fs::rename(&path, &stale).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            if pairing_change {
+                let mut changed = store.clone();
+                changed.client_id = "changed".into();
+                service.sync_paired_hosts(&changed);
+                assert!(
+                    service
+                        .audit
+                        .recent(8)
+                        .iter()
+                        .any(|event| event.reason_code == "persistence_failed")
+                );
+            } else {
+                let grant = &service.policy.snapshot().grants[0];
+                assert!(service.revoke_grant(&grant.grant_id).is_err());
+            }
+            assert!(service.status_snapshot().policy.persistence_failed);
+            assert_eq!(reason_code(&query(&service).await), "permission_denied");
+            service.shutdown();
+            drop(service);
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(stale, &path).unwrap();
+            let reopened = restart(&dir, &store);
+            assert!(!reopened.policy.is_enabled());
+            assert!(reopened.policy.snapshot().grants.is_empty());
+            reopened.policy.set_enabled(true).unwrap();
+            assert_eq!(reason_code(&query(&reopened).await), "permission_denied");
+            reopened.shutdown();
+        }
+    }
+
     async fn open_scripted() -> (tempfile::TempDir, Arc<McpService>, DuplexStream, String) {
         open_paired(&scripted_store()).await
     }
@@ -4446,7 +4579,6 @@ mod close_confirmation {
                 // Exercise the lease independently of activity cancellation.
                 assert!(service.policy.revoke_grant(&grant.grant_id).unwrap().is_some());
                 service
-                    .policy
                     .grant("test", "host", McpAction::TerminalRead, grant.scope)
                     .unwrap();
             }

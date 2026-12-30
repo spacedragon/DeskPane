@@ -4825,6 +4825,10 @@ message!(mcp_action_failed,
     "Could not update local MCP settings.",
     "未能更新本地 MCP 设置。",
     "無法更新本機 MCP 設定。");
+message!(mcp_policy_save_failed,
+    "Could not save MCP permissions. Revoked access remains blocked. Check profile storage before restarting.",
+    "无法保存 MCP 权限。已撤销的访问仍被阻止。请在重启前检查配置目录的存储状态。",
+    "無法儲存 MCP 權限。已撤銷的存取仍會被封鎖。請在重新啟動前檢查設定目錄的儲存狀態。");
 message!(mcp_unsupported_platform,
     "Local MCP socket listener is currently available on macOS and Linux.",
     "本地 MCP 套接字监听目前仅在 macOS 和 Linux 上可用。",

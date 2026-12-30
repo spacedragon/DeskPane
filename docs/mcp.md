@@ -15,8 +15,15 @@ DeskPane's macOS client provides an optional local Model Context Protocol (MCP) 
 - **Immediate revocation and one-click Stop All.**
   - Revoking a single grant cancels matching in-flight operations and immediately denies future calls for that grant. Other valid grants on the same agent continue to work. Revoking an agent, disabling MCP or clicking **Stop all agents** also drops the affected local agent connections.
   - When the client observes a Host removal or a change in effective pairing identity, it revokes that Host's grants, cancels pending operations and closes its MCP-owned terminals. Legacy TLS pairings inherit the installation's client ID. An explicit client ID overrides that default. A new route, a rename or an equivalent effective ID preserves the pairing.
+  - Device and session lists check the original grants again before returning. If the pairing changes during collection, the request fails even if a new grant is issued for the same Host ID.
   - **Stop all agents** latches an emergency stop so neither queued nor new calls can run until the user explicitly re-enables local MCP. Runtime shutdown completes even if policy persistence fails (any persistence error is surfaced in the UI). MCP-opened terminals are closed, while the user's own interactive sessions and terminal tabs continue uninterrupted.
 - **Redacted audit log.** Every MCP call and control action is appended to `<profile_dir>/mcp_audit.jsonl` (`0600` permissions) with timestamp, hashed/redacted caller, Host, and session references, fixed action name, outcome, and machine-readable reason code. Terminal input, terminal output, keystrokes, screenshots, Host addresses, and credentials are never written to the audit log.
+
+### Restart and storage failures
+
+DeskPane stores a digest of each grant's effective pairing in `mcp_policy.json`. Before starting the listener, it drops session grants, legacy grants without a binding and grants without a matching current pairing. A normal shutdown saves a checkpoint so matching persistent grants can resume.
+
+DeskPane marks the policy as running before it accepts requests. If saving a revocation fails, revoked access remains blocked in memory and Settings reports the storage error. A later successful save includes the revocation. If the app stops without a successful shutdown checkpoint, MCP starts disabled and discards saved grants. Fix profile storage, enable MCP and explicitly grant access again.
 
 ## Delivery Status
 

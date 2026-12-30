@@ -201,6 +201,8 @@ pub struct AgentGrant {
     pub action: McpAction,
     pub scope: GrantScope,
     pub granted_at_unix_ms: u64,
+    #[serde(default)]
+    pairing_binding: Option<[u8; 32]>,
 }
 
 /// Persisted local MCP policy (`<profile_dir>/mcp_policy.json`).
@@ -208,6 +210,10 @@ pub struct AgentGrant {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpPolicyState {
+    // Only an orderly shutdown writes true. A live process must consume
+    // this checkpoint before serving, even if its next write will fail.
+    #[serde(default)]
+    clean_shutdown: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -221,6 +227,7 @@ pub struct McpPolicyState {
 /// Snapshot read by the UI and runtime without holding the policy lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicySnapshot {
+    pub persistence_failed: bool,
     pub enabled: bool,
     pub emergency_stopped: bool,
     pub revision: u64,
@@ -293,6 +300,8 @@ pub enum PolicyError {
     InvalidAgentId,
     #[error("host_id must be non-empty")]
     InvalidHostId,
+    #[error("Host has no verifiable pairing")]
+    UnverifiedPairing,
     #[error("scope {scope:?} is not valid for action {action:?}")]
     InvalidScope {
         action: McpAction,
@@ -366,6 +375,7 @@ pub struct McpPolicyEngine {
     state: RwLock<McpPolicyState>,
     tokens: RwLock<LeaseTokens>,
     store: Option<McpPolicyStore>,
+    persistence_failed: AtomicBool,
     revision: AtomicU64,
     revision_tx: watch::Sender<u64>,
 }
@@ -438,12 +448,14 @@ impl LeaseTokens {
 impl McpPolicyEngine {
     pub fn open(store: McpPolicyStore) -> Self {
         let state = store.load();
-        let tokens = LeaseTokens::from_state(&state);
+        // No stored grant may authorize a call before pairing reconciliation.
+        let tokens = LeaseTokens::from_state(&McpPolicyState::default());
         let (revision_tx, _) = watch::channel(1);
         Self {
             state: RwLock::new(state),
             tokens: RwLock::new(tokens),
             store: Some(store),
+            persistence_failed: AtomicBool::new(false),
             revision: AtomicU64::new(1),
             revision_tx,
         }
@@ -457,6 +469,7 @@ impl McpPolicyEngine {
             state: RwLock::new(state),
             tokens: RwLock::new(tokens),
             store: None,
+            persistence_failed: AtomicBool::new(false),
             revision: AtomicU64::new(1),
             revision_tx,
         }
@@ -473,6 +486,7 @@ impl McpPolicyEngine {
     pub fn snapshot(&self) -> PolicySnapshot {
         let guard = self.state.read();
         PolicySnapshot {
+            persistence_failed: self.persistence_failed.load(Ordering::SeqCst),
             enabled: guard.enabled,
             emergency_stopped: guard.emergency_stopped,
             revision: self.revision(),
@@ -490,10 +504,61 @@ impl McpPolicyEngine {
         self.state.read().emergency_stopped
     }
 
-    fn persist_and_bump(&self, guard: &McpPolicyState) -> Result<u64, PolicyError> {
+    fn save(&self, state: &McpPolicyState) -> Result<(), PolicyError> {
         if let Some(store) = &self.store {
-            store.save(guard)?;
+            let result = store.save(state);
+            self.persistence_failed
+                .store(result.is_err(), Ordering::SeqCst);
+            if result.is_err() {
+                tracing::error!("Could not persist local MCP policy");
+            }
+            result?;
         }
+        Ok(())
+    }
+
+    /// Reconcile before the dispatcher or listener becomes available. The
+    /// running file cannot restore stale permissions after an unsuccessful
+    /// revoke, even when the filesystem refuses every subsequent write.
+    pub(super) fn reconcile_pairings(&self, bindings: &HashMap<String, [u8; 32]>) {
+        if self.store.is_none() {
+            return;
+        }
+        let mut state = self.state.write();
+        let needs_save = state.enabled || !state.grants.is_empty();
+        if !state.clean_shutdown {
+            state.enabled = false;
+            state.grants.clear();
+        } else {
+            state.grants.retain(|grant| {
+                grant.scope.session_id().is_none()
+                    && bindings
+                        .get(&grant.host_id)
+                        .is_some_and(|binding| Some(*binding) == grant.pairing_binding)
+            });
+        }
+        state.clean_shutdown = false;
+        if needs_save && self.save(&state).is_err() {
+            state.enabled = false;
+            state.grants.clear();
+        }
+        *self.tokens.write() = LeaseTokens::from_state(&state);
+    }
+
+    pub(super) fn save_shutdown_checkpoint(&self) {
+        let state = self.state.read();
+        if state.enabled
+            || !state.grants.is_empty()
+            || self.persistence_failed.load(Ordering::SeqCst)
+        {
+            let mut checkpoint = state.clone();
+            checkpoint.clean_shutdown = true;
+            let _ = self.save(&checkpoint);
+        }
+    }
+
+    fn persist_and_bump(&self, guard: &McpPolicyState) -> Result<u64, PolicyError> {
+        self.save(guard)?;
         let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.revision_tx.send(rev);
         Ok(rev)
@@ -505,9 +570,7 @@ impl McpPolicyEngine {
     fn bump_then_persist(&self, guard: &McpPolicyState) -> Result<u64, PolicyError> {
         let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.revision_tx.send(rev);
-        if let Some(store) = &self.store {
-            store.save(guard)?;
-        }
+        self.save(guard)?;
         Ok(rev)
     }
 
@@ -624,12 +687,13 @@ impl McpPolicyEngine {
     }
 
     /// Adds one narrow grant. Rejects invalid or mismatched scopes.
-    pub fn grant(
+    pub(super) fn grant(
         &self,
         agent_id: &str,
         host_id: &str,
         action: McpAction,
         scope: GrantScope,
+        pairing_binding: [u8; 32],
     ) -> Result<AgentGrant, PolicyError> {
         if host_id.trim().is_empty() {
             return Err(PolicyError::InvalidHostId);
@@ -654,6 +718,7 @@ impl McpPolicyEngine {
             return Ok(existing.clone());
         }
         let grant = AgentGrant {
+            pairing_binding: Some(pairing_binding),
             grant_id: Uuid::new_v4().to_string(),
             agent_id: agent_id.to_string(),
             host_id: host_id.to_string(),
@@ -822,6 +887,11 @@ impl McpPolicyEngine {
         }) else {
             return Err(DenialReason::PermissionDenied);
         };
+        self.lease_for(grant)
+    }
+
+    // Caller holds the policy read lock for the entire authorization snapshot.
+    fn lease_for(&self, grant: &AgentGrant) -> Result<AuthorizationLease, DenialReason> {
         let tokens = self.tokens.read();
         let grant_active = tokens
             .grants
@@ -842,11 +912,12 @@ impl McpPolicyEngine {
 
     /// Returns the Host IDs that an agent is explicitly permitted to see for a
     /// host-level query action (`QueryDevices` or `QuerySessions`).
-    pub fn authorized_hosts_for_query(
+    pub(super) fn authorize_query(
         &self,
         agent_id: &str,
         action: McpAction,
-    ) -> Result<Vec<String>, DenialReason> {
+        filter: Option<&str>,
+    ) -> Result<(Vec<String>, Vec<AuthorizationLease>), DenialReason> {
         if !matches!(action, McpAction::QueryDevices | McpAction::QuerySessions) {
             return Err(DenialReason::ScopeMismatch);
         }
@@ -863,18 +934,22 @@ impl McpPolicyEngine {
         if !agent.enabled {
             return Err(DenialReason::AgentDisabled);
         }
-        let mut hosts: Vec<String> = guard
-            .grants
-            .iter()
-            .filter(|g| g.agent_id == agent_id && g.action == action && g.scope == GrantScope::Host)
-            .map(|g| g.host_id.clone())
-            .collect();
-        hosts.sort();
-        hosts.dedup();
+        let mut hosts = Vec::new();
+        let mut leases = Vec::new();
+        for grant in &guard.grants {
+            if grant.agent_id == agent_id
+                && grant.action == action
+                && grant.scope == GrantScope::Host
+                && filter.is_none_or(|host| grant.host_id == host)
+            {
+                hosts.push(grant.host_id.clone());
+                leases.push(self.lease_for(grant)?);
+            }
+        }
         if hosts.is_empty() {
             return Err(DenialReason::PermissionDenied);
         }
-        Ok(hosts)
+        Ok((hosts, leases))
     }
 
     /// Returns whether any enabled agent currently holds any grant for a given

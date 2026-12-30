@@ -64,8 +64,6 @@ impl McpService {
         transport: Arc<dyn HostTransport>,
     ) -> Arc<Self> {
         let policy = Arc::new(McpPolicyEngine::open(McpPolicyStore::open_default()));
-        // Session-scoped grants belong only to live sessions of the current run.
-        let _ = policy.purge_ephemeral_session_grants();
         let audit = Arc::new(AuditLogger::open_default());
         let sessions = Arc::new(SessionRegistry::new(
             store_data.client_id.clone(),
@@ -97,6 +95,7 @@ impl McpService {
         remote_apps: Arc<dyn RemoteAppProvider>,
         socket_path: PathBuf,
     ) -> Arc<Self> {
+        policy.reconcile_pairings(&sessions.pairing_bindings());
         let activity = Arc::new(ActivityTracker::new());
         let dispatcher = Arc::new(McpDispatcher::new(
             Arc::clone(&policy),
@@ -258,7 +257,12 @@ impl McpService {
         scope: GrantScope,
     ) -> Result<AgentGrant, PolicyError> {
         let session_ref = scope.session_id().map(str::to_string);
-        let grant = self.policy.grant(agent_id, host_id, action, scope)?;
+        let grant = self
+            .sessions
+            .with_pairing(host_id, |binding| {
+                self.policy.grant(agent_id, host_id, action, scope, binding)
+            })
+            .ok_or(PolicyError::UnverifiedPairing)??;
         self.audit.record_control_event(
             "grant_add",
             Some(host_id),
@@ -336,10 +340,18 @@ impl McpService {
     /// unpaired or re-paired with different credentials.
     pub fn sync_paired_hosts(&self, store_data: &ClientStoreData) {
         let invalidated = self.sessions.update_pairings(store_data, |host_id| {
-            let _ = self.policy.revoke_host(host_id);
-            self.activity.cancel_matching(CancelReason::HostUnpaired, |op| {
-                op.host_id.as_deref() == Some(host_id)
-            });
+            if self.policy.revoke_host(host_id).is_err() {
+                self.audit.record_control_event(
+                    "host_invalidated",
+                    Some(host_id),
+                    None,
+                    "persistence_failed",
+                );
+            }
+            self.activity
+                .cancel_matching(CancelReason::HostUnpaired, |op| {
+                    op.host_id.as_deref() == Some(host_id)
+                });
         });
         for host_id in invalidated {
             self.sessions.close_all_mcp_terminals(Some(&host_id));
@@ -374,6 +386,7 @@ impl McpService {
         self.activity.cancel_all(CancelReason::McpDisabled);
         self.sessions.close_all_mcp_terminals(None);
         let _ = self.policy.purge_ephemeral_session_grants();
+        self.policy.save_shutdown_checkpoint();
     }
 
     pub fn status_snapshot(&self) -> McpStatusSnapshot {

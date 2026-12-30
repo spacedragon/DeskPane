@@ -103,6 +103,8 @@ pub struct McpDispatcher {
     activity: Arc<ActivityTracker>,
     sessions: Arc<SessionRegistry>,
     remote_apps: Arc<dyn RemoteAppProvider>,
+    #[cfg(test)]
+    before_list_return: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl McpDispatcher {
@@ -119,6 +121,8 @@ impl McpDispatcher {
             activity,
             sessions,
             remote_apps,
+            #[cfg(test)]
+            before_list_return: parking_lot::Mutex::new(None),
         }
     }
 
@@ -648,117 +652,93 @@ impl McpDispatcher {
     }
 
     async fn tool_list_devices(&self, agent_id: &str, ctx: &RequestContext) -> Value {
-        let allowed_hosts = match self
-            .policy
-            .authorized_hosts_for_query(agent_id, McpAction::QueryDevices)
-        {
-            Ok(hosts) => hosts,
-            Err(reason) => {
-                self.record_tool_audit(ctx, 
-                    Some(agent_id),
-                    None,
-                    None,
-                    McpAction::QueryDevices.as_str(),
-                    AuditOutcome::Denied,
-                    reason.reason_code(),
-                );
-                return tool_error(reason.reason_code(), reason.message());
-            }
-        };
-
-        let guard = self.activity.begin_operation_scoped(
-            ctx.connection_id,
-            ctx.request_id.clone(),
-            ctx.pre_cancel.clone(),
-            agent_id,
-            None,
-            None,
-            None,
-            McpAction::QueryDevices,
-        );
-        if let Some(reason) = guard.cancel_reason() {
-            return self.audit_cancel(ctx, agent_id, None, None, McpAction::QueryDevices, reason);
-        }
-
-        let devices = self.sessions.list_public_devices(&allowed_hosts);
-        self.record_tool_audit(ctx, 
-            Some(agent_id),
-            None,
-            None,
-            McpAction::QueryDevices.as_str(),
-            AuditOutcome::Allowed,
-            "ok",
-        );
-        tool_ok(json!({ "devices": devices }))
+        self.list_authorized(agent_id, McpAction::QueryDevices, None, ctx)
     }
 
     async fn tool_list_sessions(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
-        let filter_host = args
+        let filter = args
             .get("host_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .filter(|host| !host.is_empty());
+        self.list_authorized(agent_id, McpAction::QuerySessions, filter, ctx)
+    }
 
-        let allowed_hosts = if let Some(host_id) = &filter_host {
-            if let Err(reason) = self.policy.authorize(
-                agent_id,
-                host_id,
-                McpAction::QuerySessions,
-                &GrantScope::Host,
-            ) {
-                self.record_tool_audit(ctx, 
+    fn list_authorized(
+        &self,
+        agent_id: &str,
+        action: McpAction,
+        filter: Option<&str>,
+        ctx: &RequestContext,
+    ) -> Value {
+        let (allowed_hosts, leases) = match self.policy.authorize_query(agent_id, action, filter) {
+            Ok(query) => query,
+            Err(reason) => {
+                self.record_tool_audit(
+                    ctx,
                     Some(agent_id),
-                    Some(host_id),
+                    filter,
                     None,
-                    McpAction::QuerySessions.as_str(),
+                    action.as_str(),
                     AuditOutcome::Denied,
                     reason.reason_code(),
                 );
                 return tool_error(reason.reason_code(), reason.message());
             }
-            vec![host_id.clone()]
-        } else {
-            match self
-                .policy
-                .authorized_hosts_for_query(agent_id, McpAction::QuerySessions)
-            {
-                Ok(hosts) => hosts,
-                Err(reason) => {
-                    self.record_tool_audit(ctx, 
-                        Some(agent_id),
-                        None,
-                        None,
-                        McpAction::QuerySessions.as_str(),
-                        AuditOutcome::Denied,
-                        reason.reason_code(),
-                    );
-                    return tool_error(reason.reason_code(), reason.message());
-                }
-            }
         };
-
         let guard = self.activity.begin_operation_scoped(
             ctx.connection_id,
             ctx.request_id.clone(),
             ctx.pre_cancel.clone(),
             agent_id,
-            filter_host.clone(),
+            filter.map(str::to_owned),
             None,
             None,
-            McpAction::QuerySessions,
+            action,
         );
         if let Some(reason) = guard.cancel_reason() {
-            return self.audit_cancel(ctx, 
-                agent_id,
-                filter_host.as_deref(),
-                None,
-                McpAction::QuerySessions,
-                reason,
-            );
+            return self.audit_cancel(ctx, agent_id, filter, None, action, reason);
         }
+        let result = if action == McpAction::QueryDevices {
+            tool_ok(json!({ "devices": self.sessions.list_public_devices(&allowed_hosts) }))
+        } else {
+            tool_ok(json!({ "sessions": self.collect_sessions(&allowed_hosts) }))
+        };
+        #[cfg(test)]
+        if let Some(change) = self.before_list_return.lock().take() {
+            change();
+        }
+        // A replacement invalidates its original grant before publication.
+        // Regranting the same Host ID cannot revive a stale list response.
+        let cancelled = guard
+            .cancel_reason()
+            .or_else(|| ctx.pre_cancel.as_ref().and_then(CancellationHandle::reason))
+            .or_else(|| {
+                leases
+                    .iter()
+                    .any(|lease| !lease.is_still_valid())
+                    .then_some(CancelReason::Revoked)
+            });
+        if let Some(reason) = cancelled {
+            return self.audit_cancel(ctx, agent_id, filter, None, action, reason);
+        }
+        self.record_tool_audit(
+            ctx,
+            Some(agent_id),
+            filter,
+            None,
+            action.as_str(),
+            AuditOutcome::Allowed,
+            "ok",
+        );
+        result
+    }
 
-        let mut sessions = self.sessions.list_public_sessions(&allowed_hosts);
+    fn collect_sessions(
+        &self,
+        allowed_hosts: &[String],
+    ) -> Vec<super::sessions::PublicSessionInfo> {
+        let mut sessions = self.sessions.list_public_sessions(allowed_hosts);
         if self.remote_apps.is_available() {
             for app_session in self.remote_apps.list_remote_app_sessions() {
                 if allowed_hosts.contains(&app_session.host_id) {
@@ -780,15 +760,7 @@ impl McpDispatcher {
                 }
             }
         }
-        self.record_tool_audit(ctx, 
-            Some(agent_id),
-            filter_host.as_deref(),
-            None,
-            McpAction::QuerySessions.as_str(),
-            AuditOutcome::Allowed,
-            "ok",
-        );
-        tool_ok(json!({ "sessions": sessions }))
+        sessions
     }
 
     async fn tool_terminal_open(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
@@ -1836,4 +1808,100 @@ fn tool_error(reason_code: &'static str, message: &'static str) -> Value {
         "content": [{ "type": "text", "text": text }],
         "structuredContent": payload
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::{
+        McpService, remote_app::UnavailableRemoteAppProvider, sessions::DesktopSessionSnapshot,
+    };
+    use crate::model::{
+        state::ControlState,
+        store::{ClientStoreData, PairedHostRecord},
+    };
+
+    #[tokio::test]
+    async fn list_responses_never_survive_pairing_replacement_and_regrant() {
+        for (action, args) in [
+            (McpAction::QueryDevices, json!({})),
+            (McpAction::QuerySessions, json!({})),
+            (McpAction::QuerySessions, json!({"host_id": "host"})),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = ClientStoreData {
+                client_id: "client".into(),
+                client_name: "Mac".into(),
+                hosts: vec![PairedHostRecord {
+                    host_id: "host".into(),
+                    host_name: "Original".into(),
+                    address: "127.0.0.1".into(),
+                    port: 0,
+                    cert_fingerprint: "fingerprint".into(),
+                    auth_token: "token".into(),
+                    clipboard_enabled: false,
+                    selected_display_id: None,
+                    client_id: None,
+                }],
+            };
+            let sessions = Arc::new(SessionRegistry::default());
+            sessions.sync_paired_hosts(&store);
+            let service = McpService::with_components(
+                Arc::new(McpPolicyEngine::in_memory()),
+                Arc::new(AuditLogger::open(dir.path().join("audit.jsonl"))),
+                sessions,
+                Arc::new(UnavailableRemoteAppProvider),
+                dir.path().join("unused.sock"),
+            );
+            service.policy.set_enabled(true).unwrap();
+            service.register_agent("agent", "Agent").unwrap();
+            service
+                .grant("agent", "host", action, GrantScope::Host)
+                .unwrap();
+            service.set_desktop_session(Some(DesktopSessionSnapshot {
+                host_id: "host".into(),
+                control_state: ControlState::ViewOnly,
+            }));
+            let list = || {
+                service
+                    .dispatcher
+                    .call_tool(Some("agent"), action.as_str(), args.clone())
+            };
+            let field = if action == McpAction::QueryDevices {
+                "devices"
+            } else {
+                "sessions"
+            };
+            assert_eq!(
+                list().await["structuredContent"][field][0]["hostId"],
+                "host"
+            );
+
+            // Replace the pairing after the result has been collected, then
+            // immediately restore the same permission for the new identity.
+            let changed = Arc::clone(&service);
+            *service.dispatcher.before_list_return.lock() = Some(Box::new(move || {
+                store.client_id = "new-client".into();
+                store.hosts[0].host_name = "Replacement".into();
+                changed.sync_paired_hosts(&store);
+                changed.set_desktop_session(None);
+                changed
+                    .grant("agent", "host", action, GrantScope::Host)
+                    .unwrap();
+            }));
+            let stale = list().await;
+            assert_eq!(stale["isError"], true, "{stale}");
+            assert!(stale["structuredContent"].get(field).is_none());
+            assert!(!stale.to_string().contains("Original"));
+            let fresh = list().await;
+            if action == McpAction::QueryDevices {
+                assert_eq!(
+                    fresh["structuredContent"][field][0]["hostName"],
+                    "Replacement"
+                );
+            } else {
+                assert_eq!(fresh["structuredContent"][field], json!([]));
+            }
+        }
+    }
 }

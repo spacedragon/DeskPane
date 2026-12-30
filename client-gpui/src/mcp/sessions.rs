@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use deskpane_protocol::ErrorCode;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
@@ -487,6 +488,30 @@ struct PairedHostEntry {
     generation: Uuid,
 }
 
+impl PairedHostEntry {
+    // The record has already inherited any legacy TLS client ID. Encode the
+    // same fields as same_pairing, without persisting credentials in policy.
+    fn binding(&self) -> [u8; 32] {
+        let record = &self.record;
+        let mut hash = Sha256::new();
+        hash.update(b"DeskPane MCP pairing v1");
+        for field in [
+            Some(&record.host_id),
+            Some(&record.cert_fingerprint),
+            Some(&record.auth_token),
+            record.client_id.as_ref(),
+        ] {
+            if let Some(value) = field {
+                hash.update((value.len() as u64).to_be_bytes());
+                hash.update(value.as_bytes());
+            } else {
+                hash.update(u64::MAX.to_be_bytes());
+            }
+        }
+        hash.finalize().into()
+    }
+}
+
 struct RegistryState {
     client_id: String,
     client_name: String,
@@ -558,21 +583,40 @@ impl SessionRegistry {
         let mut next = HashMap::new();
         for host in &data.hosts {
             // Never expose temporary guest visits to local MCP agents.
-            if is_visit(&host.host_id) {
+            if is_visit(&host.host_id)
+                || host.host_id.trim().is_empty()
+                || host.cert_fingerprint.trim().is_empty()
+                || host.auth_token.trim().is_empty()
+            {
                 continue;
             }
             // Freeze the inherited TLS client ID before comparing. A new
             // installation ID must not retroactively change the old record.
             let record = host.effective_pairing(&data.client_id).into_owned();
-            let generation = state.hosts.get(&record.host_id)
+            if record
+                .client_id
+                .as_ref()
+                .is_some_and(|id| id.trim().is_empty())
+            {
+                continue;
+            }
+            let generation = state
+                .hosts
+                .get(&record.host_id)
                 .filter(|old| old.record.same_pairing(&record))
                 .map_or_else(Uuid::new_v4, |old| old.generation);
-            next.insert(record.host_id.clone(), PairedHostEntry { record, generation });
+            next.insert(
+                record.host_id.clone(),
+                PairedHostEntry { record, generation },
+            );
         }
 
         let mut invalidated = Vec::new();
         for (host_id, old) in &state.hosts {
-            if next.get(host_id).is_none_or(|new| new.generation != old.generation) {
+            if next
+                .get(host_id)
+                .is_none_or(|new| new.generation != old.generation)
+            {
                 // Revoke before making replacement credentials available.
                 invalidate(host_id);
                 invalidated.push(host_id.clone());
@@ -592,6 +636,25 @@ impl SessionRegistry {
 
     fn pairing_generation(&self, host_id: &str) -> Option<Uuid> {
         self.state.lock().hosts.get(host_id).map(|entry| entry.generation)
+    }
+
+    pub(super) fn pairing_bindings(&self) -> HashMap<String, [u8; 32]> {
+        self.state
+            .lock()
+            .hosts
+            .iter()
+            .map(|(id, h)| (id.clone(), h.binding()))
+            .collect()
+    }
+
+    // Serialize grant creation with replacement and revocation of this pairing.
+    pub(super) fn with_pairing<T>(
+        &self,
+        host_id: &str,
+        grant: impl FnOnce([u8; 32]) -> T,
+    ) -> Option<T> {
+        let state = self.state.lock();
+        state.hosts.get(host_id).map(|host| grant(host.binding()))
     }
 
     pub fn list_public_devices(&self, allowed_host_ids: &[String]) -> Vec<PublicDeviceInfo> {
