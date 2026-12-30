@@ -34,7 +34,7 @@ mod unix_ipc {
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{mpsc, watch};
 
-    use crate::mcp::activity::ActivityTracker;
+    use crate::mcp::activity::{ActivityTracker, CancelReason};
     use crate::mcp::protocol::{JsonRpcRequest, McpDispatcher};
     use crate::transport::client::shared_runtime;
 
@@ -154,9 +154,12 @@ mod unix_ipc {
 
         let mut bound_agent: Option<String> = None;
         let mut conn_guard = None;
+        let mut in_flight: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut buf = Vec::new();
+        let mut clean_eof = false;
 
         loop {
+            in_flight.retain(|handle| !handle.is_finished());
             buf.clear();
             let mut disconnect = conn_guard
                 .as_ref()
@@ -181,8 +184,13 @@ mod unix_ipc {
                 res = read_bounded_line(&mut reader, &mut buf) => res,
             };
 
-            let Ok(Some(line)) = read_result else {
-                break;
+            let line = match read_result {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    clean_eof = true;
+                    break;
+                }
+                Err(_) => break,
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -233,15 +241,60 @@ mod unix_ipc {
             let dispatcher = Arc::clone(&dispatcher);
             let out_tx = out_tx.clone();
             let agent_id = bound_agent.clone();
+            let connection_id = conn_guard
+                .as_ref()
+                .map(crate::mcp::activity::ConnectionGuard::connection_id);
             // Dispatch each request concurrently so cancellation or Stop All can
             // interrupt long waits immediately and clients can pipeline requests.
-            tokio::spawn(async move {
-                if let Some(response) = dispatcher.handle_request(agent_id.as_deref(), request).await
+            in_flight.push(tokio::spawn(async move {
+                if let Some(response) = dispatcher
+                    .handle_request_with_context(agent_id.as_deref(), connection_id, request)
+                    .await
                     && let Ok(json) = serde_json::to_string(&response)
                 {
                     let _ = out_tx.send(json);
                 }
-            });
+            }));
+        }
+
+        if clean_eof {
+            // Drain responses for requests sent before client half-close EOF,
+            // while still aborting immediately on server shutdown or agent revocation.
+            let mut disconnect = conn_guard
+                .as_ref()
+                .map(crate::mcp::activity::ConnectionGuard::disconnect_signal);
+            let drain = async {
+                for handle in in_flight.drain(..) {
+                    let _ = handle.await;
+                }
+            };
+            tokio::select! {
+                biased;
+                changed = server_shutdown.changed() => {
+                    let _ = changed;
+                    if let Some(guard) = &conn_guard {
+                        activity.cancel_connection(guard.connection_id(), CancelReason::McpDisabled);
+                    }
+                }
+                reason = async {
+                    if let Some(sig) = &mut disconnect {
+                        sig.cancelled().await
+                    } else {
+                        std::future::pending::<CancelReason>().await
+                    }
+                } => {
+                    if let Some(guard) = &conn_guard {
+                        activity.cancel_connection(guard.connection_id(), reason);
+                    }
+                }
+                () = drain => {}
+            }
+        } else if let Some(guard) = &conn_guard {
+            let reason = guard
+                .disconnect_signal()
+                .reason()
+                .unwrap_or(CancelReason::ClientCancelled);
+            activity.cancel_connection(guard.connection_id(), reason);
         }
 
         drop(out_tx);
@@ -385,6 +438,9 @@ mod unix_ipc {
                         }
                     }
                 }
+                // Half-close write side on stdin EOF so the server drains and
+                // flushes responses to requests already written before closing.
+                let _ = write_half.shutdown().await;
             };
 
             let from_socket = async {
@@ -405,9 +461,13 @@ mod unix_ipc {
                 }
             };
 
+            tokio::pin!(to_socket);
+            tokio::pin!(from_socket);
             tokio::select! {
-                () = to_socket => {}
-                () = from_socket => {}
+                () = &mut from_socket => {}
+                () = &mut to_socket => {
+                    from_socket.await;
+                }
             }
             Ok(())
         });

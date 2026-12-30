@@ -18,8 +18,8 @@ use crate::model::terminal::{
     describe_refusal, encode_paste, encode_terminal_key, refusal_ends_shell,
 };
 use crate::transport::{
-    HostTransport, InputRejected, TerminalClientEvent, TerminalConnection, TerminalEvent,
-    TerminalResumeState,
+    HostTransport, InputRejected, OutboundGuard, TerminalClientEvent, TerminalConnection,
+    TerminalEvent, TerminalResumeState,
 };
 use crate::ui::theme::tokens;
 
@@ -100,10 +100,25 @@ impl TerminalDetail {
     }
 }
 
+enum UserTerminalCommand {
+    Resize {
+        tab_id: u64,
+        session_id: String,
+        cols: u16,
+        rows: u16,
+        allow: OutboundGuard,
+    },
+    Close {
+        tab_id: u64,
+        session_id: String,
+        allow: OutboundGuard,
+    },
+}
+
 struct UserTerminalSink {
     connection: Arc<TerminalConnection>,
     mirror: Arc<TerminalMirror>,
-    close_tx: async_channel::Sender<u64>,
+    cmd_tx: async_channel::Sender<UserTerminalCommand>,
     tab_id: u64,
 }
 
@@ -115,12 +130,56 @@ impl TerminalSink for UserTerminalSink {
         self.connection.send_input(bytes)
     }
 
+    fn send_input_guarded(
+        &self,
+        bytes: &[u8],
+        allow: OutboundGuard,
+    ) -> Result<(), InputRejected> {
+        if self.mirror.status() != TerminalSessionStatus::Online {
+            return Err(InputRejected::NotConnected);
+        }
+        self.connection.send_input_guarded(bytes, allow)
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
-        self.connection.resize(cols, rows);
+        let _ = self.cmd_tx.try_send(UserTerminalCommand::Resize {
+            tab_id: self.tab_id,
+            session_id: self.mirror.session_id.clone(),
+            cols,
+            rows,
+            allow: Arc::new(|| true),
+        });
+    }
+
+    fn resize_guarded(&self, cols: u16, rows: u16, allow: OutboundGuard) {
+        let _ = self.cmd_tx.try_send(UserTerminalCommand::Resize {
+            tab_id: self.tab_id,
+            session_id: self.mirror.session_id.clone(),
+            cols,
+            rows,
+            allow,
+        });
     }
 
     fn close(&self) {
-        let _ = self.close_tx.try_send(self.tab_id);
+        let _ = self.cmd_tx.try_send(UserTerminalCommand::Close {
+            tab_id: self.tab_id,
+            session_id: self.mirror.session_id.clone(),
+            allow: Arc::new(|| true),
+        });
+    }
+
+    fn close_guarded(&self, allow: OutboundGuard) -> bool {
+        if !allow() {
+            return false;
+        }
+        self.cmd_tx
+            .try_send(UserTerminalCommand::Close {
+                tab_id: self.tab_id,
+                session_id: self.mirror.session_id.clone(),
+                allow,
+            })
+            .is_ok()
     }
 }
 
@@ -130,6 +189,12 @@ struct TerminalTab {
     connection: Arc<TerminalConnection>,
     mcp: Arc<McpService>,
     mcp_mirror: Arc<TerminalMirror>,
+    /// True once this tab has completed at least one shell handshake, so a
+    /// subsequent non-resumed shell gets a brand-new MCP session ID and mirror.
+    shell_initialized: bool,
+    /// Last grid size driven by the local window layout; tracks changes so
+    /// repaints do not clobber a remote MCP resize.
+    last_layout_size: Option<(u16, u16)>,
     emulator: TerminalEmulator,
     status: TerminalStatus,
     detail: TerminalDetail,
@@ -187,11 +252,12 @@ pub struct TerminalWorkspaceView {
     client_name: String,
     transport: Arc<dyn HostTransport>,
     mcp: Arc<McpService>,
-    mcp_close_tx: async_channel::Sender<u64>,
-    _mcp_close_task: Task<()>,
+    mcp_cmd_tx: async_channel::Sender<UserTerminalCommand>,
+    _mcp_cmd_task: Task<()>,
     tabs: Vec<TerminalTab>,
     active_tab: usize,
     next_tab_id: u64,
+    next_shell_generation: u64,
     focus_handle: FocusHandle,
     font_size: f32,
     /// Text an input method is still composing. It has not been sent.
@@ -275,15 +341,15 @@ impl TerminalWorkspaceView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let (mcp_close_tx, mcp_close_rx) = async_channel::unbounded::<u64>();
+        let (mcp_cmd_tx, mcp_cmd_rx) = async_channel::unbounded::<UserTerminalCommand>();
         let window_handle = window.window_handle();
-        let mcp_close_task = cx.spawn(async move |this, cx| {
-            while let Ok(tab_id) = mcp_close_rx.recv().await {
+        let mcp_cmd_task = cx.spawn(async move |this, cx| {
+            while let Ok(cmd) = mcp_cmd_rx.recv().await {
                 let alive = cx.update(|cx| {
                     window_handle
                         .update(cx, |_, window, cx| {
                             let _ = this.update(cx, |view, cx| {
-                                view.close_tab(tab_id, window, cx);
+                                view.handle_mcp_command(cmd, window, cx);
                             });
                         })
                         .is_ok()
@@ -299,11 +365,12 @@ impl TerminalWorkspaceView {
             client_name,
             transport,
             mcp,
-            mcp_close_tx,
-            _mcp_close_task: mcp_close_task,
+            mcp_cmd_tx,
+            _mcp_cmd_task: mcp_cmd_task,
             tabs: Vec::new(),
             active_tab: 0,
             next_tab_id: 1,
+            next_shell_generation: 1,
             focus_handle,
             font_size: DEFAULT_FONT_SIZE,
             marked_text: None,
@@ -343,8 +410,10 @@ impl TerminalWorkspaceView {
             }
         });
         let (cols, rows) = self.grid.map_or(INITIAL_SIZE, |grid| grid.size());
+        let shell_gen = self.next_shell_generation;
+        self.next_shell_generation += 1;
         let mcp_mirror = Arc::new(TerminalMirror::new(
-            format!("tab:{}:{id}", self.host.host_id),
+            format!("tab:{}:{id}:{shell_gen}", self.host.host_id),
             self.host.host_id.clone(),
             crate::mcp::sessions::TerminalOwner::UserTab,
             cols,
@@ -353,7 +422,7 @@ impl TerminalWorkspaceView {
         let sink = Arc::new(UserTerminalSink {
             connection: Arc::clone(&connection),
             mirror: Arc::clone(&mcp_mirror),
-            close_tx: self.mcp_close_tx.clone(),
+            cmd_tx: self.mcp_cmd_tx.clone(),
             tab_id: id,
         });
         self.mcp
@@ -365,6 +434,8 @@ impl TerminalWorkspaceView {
             connection,
             mcp: Arc::clone(&self.mcp),
             mcp_mirror,
+            shell_initialized: false,
+            last_layout_size: self.grid.map(|g| g.size()),
             emulator: TerminalEmulator::new(cols, rows),
             status: TerminalStatus::Connecting,
             detail: TerminalDetail::Label(tr::terminal_connecting),
@@ -426,6 +497,88 @@ impl TerminalWorkspaceView {
         }
     }
 
+    fn handle_mcp_command(
+        &mut self,
+        cmd: UserTerminalCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            UserTerminalCommand::Resize {
+                tab_id,
+                session_id,
+                cols,
+                rows,
+                allow,
+            } => {
+                // Re-check authorization on the UI thread immediately before resizing.
+                if !allow() {
+                    return;
+                }
+                if let Some(tab) = self.tab_mut(tab_id)
+                    && tab.mcp_mirror.session_id == session_id
+                    && tab.status == TerminalStatus::Online
+                {
+                    let cols = cols.clamp(20, 500);
+                    let rows = rows.clamp(5, 200);
+                    tab.emulator.resize(cols, rows);
+                    tab.selection = None;
+                    tab.mcp_mirror.set_size(cols, rows);
+                    tab.connection.resize_guarded(cols, rows, allow);
+                    cx.notify();
+                }
+            }
+            UserTerminalCommand::Close {
+                tab_id,
+                session_id,
+                allow,
+            } => {
+                // Re-check authorization on the UI thread immediately before closing.
+                if !allow() {
+                    return;
+                }
+                if self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == tab_id && tab.mcp_mirror.session_id == session_id)
+                {
+                    self.close_tab(tab_id, window, cx);
+                }
+            }
+        }
+    }
+
+    fn rotate_tab_mirror(&mut self, id: u64) {
+        let shell_gen = self.next_shell_generation;
+        self.next_shell_generation += 1;
+        let host_id = self.host.host_id.clone();
+        let cmd_tx = self.mcp_cmd_tx.clone();
+        let mcp = Arc::clone(&self.mcp);
+        let Some(tab) = self.tab_mut(id) else {
+            return;
+        };
+        let old_session_id = tab.mcp_mirror.session_id.clone();
+        let (cols, rows) = tab.emulator.size();
+        let new_mirror = Arc::new(TerminalMirror::new(
+            format!("tab:{host_id}:{id}:{shell_gen}"),
+            host_id.clone(),
+            crate::mcp::sessions::TerminalOwner::UserTab,
+            cols,
+            rows,
+        ));
+        let new_sink = Arc::new(UserTerminalSink {
+            connection: Arc::clone(&tab.connection),
+            mirror: Arc::clone(&new_mirror),
+            cmd_tx,
+            tab_id: id,
+        });
+        mcp.sessions
+            .replace_user_terminal(&old_session_id, Arc::clone(&new_mirror), new_sink);
+        mcp.notify_terminal_closed(&host_id, &old_session_id);
+        tab.mcp_mirror = new_mirror;
+        tab.shell_initialized = false;
+    }
+
     fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
@@ -469,10 +622,22 @@ impl TerminalWorkspaceView {
             }
             TerminalClientEvent::Ready(welcome) => {
                 if !welcome.resumed {
+                    if tab.shell_initialized {
+                        self.rotate_tab_mirror(id);
+                    }
+                    let Some(tab) = self.tab_mut(id) else {
+                        return;
+                    };
                     tab.emulator.reset();
                     tab.selection = None;
                     tab.last_output_seq = 0;
+                    tab.shell_initialized = true;
+                } else {
+                    tab.shell_initialized = true;
                 }
+                let Some(tab) = self.tab_mut(id) else {
+                    return;
+                };
                 let remote_sid = welcome.session_id.clone();
                 tab.session_id = Some(welcome.session_id);
                 tab.retention = Duration::from_millis(welcome.retention_ms);
@@ -598,6 +763,13 @@ impl TerminalWorkspaceView {
 
     fn reconnect_active(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
+        let active_id = self
+            .active_tab()
+            .filter(|tab| tab.session_id.is_none() && tab.shell_initialized)
+            .map(|tab| tab.id);
+        if let Some(id) = active_id {
+            self.rotate_tab_mirror(id);
+        }
         if let Some(tab) = self.active_tab_mut() {
             tab.status = TerminalStatus::Connecting;
             tab.detail = TerminalDetail::Label(if tab.session_id.is_some() {
@@ -641,21 +813,29 @@ impl TerminalWorkspaceView {
             return frame;
         };
         let (cols, rows) = grid.size();
-        if tab.emulator.size() != (cols, rows) {
-            tab.emulator.resize(cols, rows);
-            tab.selection = None;
-            let id = tab.id;
-            tab.resize = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(RESIZE_DEBOUNCE).await;
-                let _ = this.update(cx, |view, _| {
-                    if let Some(tab) = view.tab_mut(id) {
-                        let (cols, rows) = tab.emulator.size();
-                        tab.connection.resize(cols, rows);
-                    }
-                });
-            }));
+        // Only apply window-layout resizes when the actual window grid size
+        // changed, so repaints do not clobber a remote MCP resize.
+        if tab.last_layout_size != Some((cols, rows)) {
+            tab.last_layout_size = Some((cols, rows));
+            if tab.emulator.size() != (cols, rows) {
+                tab.emulator.resize(cols, rows);
+                tab.mcp_mirror.set_size(cols, rows);
+                tab.selection = None;
+                let id = tab.id;
+                tab.resize = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(RESIZE_DEBOUNCE).await;
+                    let _ = this.update(cx, |view, _| {
+                        if let Some(tab) = view.tab_mut(id) {
+                            let (cols, rows) = tab.emulator.size();
+                            tab.mcp_mirror.set_size(cols, rows);
+                            tab.connection.resize(cols, rows);
+                        }
+                    });
+                }));
+            }
         }
-        frame.rows = (0..rows).map(|row| tab.emulator.row_runs(row)).collect();
+        let (_, emu_rows) = tab.emulator.size();
+        frame.rows = (0..emu_rows).map(|row| tab.emulator.row_runs(row)).collect();
         frame.selection = tab.selected();
         frame.cursor = tab
             .emulator

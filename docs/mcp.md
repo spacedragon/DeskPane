@@ -13,8 +13,8 @@ DeskPane's macOS client provides an optional local Model Context Protocol (MCP) 
   - Session grants (`terminal_read`, `terminal_write`, `terminal_close`) apply strictly to one exact `session_id`; granting write on Tab 1 leaves Tab 2 refused.
   - Query, independent terminal, remote single-application, and full-desktop control are completely separate scopes and never auto-expand. Full-desktop control is never granted through MCP.
 - **Immediate revocation and one-click Stop All.**
-  - Revoking a grant, revoking an agent, unpairing or re-pairing a Host, disabling MCP, or clicking **Stop all agents** takes effect immediately, including cancelling in-flight waits/calls, dropping local agent connections, refusing writes while disconnected, and blocking unauthorized reconnects or resumes.
-  - **Stop all agents** latches an emergency stop so neither queued nor new calls can run until the user explicitly re-enables local MCP. MCP-opened terminals are closed, while the user's own interactive sessions and terminal tabs continue uninterrupted.
+  - Revoking a single grant cancels matching in-flight operations and immediately denies future calls for that grant (other valid grants on the same agent continue to work). Revoking an agent, unpairing or re-pairing a Host, disabling MCP, or clicking **Stop all agents** additionally drops the affected local agent connection immediately, refuses writes while disconnected, blocks unauthorized reconnects/resumes, drops queued agent terminal writes/closes before execution, releases held P4 inputs, and closes unauthorized MCP-owned terminals.
+  - **Stop all agents** latches an emergency stop so neither queued nor new calls can run until the user explicitly re-enables local MCP. Runtime shutdown completes even if policy persistence fails (any persistence error is surfaced in the UI). MCP-opened terminals are closed, while the user's own interactive sessions and terminal tabs continue uninterrupted.
 - **Redacted audit log.** Every MCP call and control action is appended to `<profile_dir>/mcp_audit.jsonl` (`0600` permissions) with timestamp, hashed/redacted caller, Host, and session references, fixed action name, outcome, and machine-readable reason code. Terminal input, terminal output, keystrokes, screenshots, Host addresses, and credentials are never written to the audit log.
 
 ## Delivery Status
@@ -45,7 +45,7 @@ In this PR, the production client wires `UnavailableRemoteAppProvider`, which fa
 3. Configure your local MCP client to launch DeskPane's stdio bridge (no GUI window is opened):
 
 ```bash
-/Applications/DeskPane.app/Contents/MacOS/deskpane-gpui --mcp-stdio --agent local-agent
+/Applications/DeskPane.app/Contents/MacOS/DeskPaneGPUI --mcp-stdio --agent local-agent
 ```
 
 For isolated testing, set `DESKPANE_PROFILE_DIR` or pass `--socket /path/to/mcp.sock` so test state never touches your personal DeskPane profile or sessions.

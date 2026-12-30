@@ -13,7 +13,7 @@ use deskpane_protocol::ErrorCode;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::model::state::ControlState;
@@ -21,7 +21,8 @@ use crate::model::store::{ClientStoreData, PairedHostRecord, is_visit};
 use crate::model::terminal::{TerminalEmulator, refusal_ends_shell};
 use crate::transport::client::shared_runtime;
 use crate::transport::{
-    HostTransport, InputRejected, TerminalClientEvent, TerminalConnection, TerminalResumeState,
+    HostTransport, InputRejected, OutboundGuard, TerminalClientEvent, TerminalConnection,
+    TerminalResumeState,
 };
 
 use super::activity::{CancelReason, CancellationHandle};
@@ -161,11 +162,13 @@ pub struct TerminalMirror {
     pub host_id: String,
     pub owner: TerminalOwner,
     inner: Mutex<TerminalMirrorInner>,
-    notify: Notify,
+    version: AtomicU64,
+    version_tx: watch::Sender<u64>,
 }
 
 struct TerminalMirrorInner {
     status: TerminalSessionStatus,
+    closed: bool,
     cols: u16,
     rows: u16,
     remote_session_id: Option<String>,
@@ -187,12 +190,14 @@ impl TerminalMirror {
         cols: u16,
         rows: u16,
     ) -> Self {
+        let (version_tx, _) = watch::channel(0u64);
         Self {
             session_id,
             host_id,
             owner,
             inner: Mutex::new(TerminalMirrorInner {
                 status: TerminalSessionStatus::Connecting,
+                closed: false,
                 cols: cols.max(1),
                 rows: rows.max(1),
                 remote_session_id: None,
@@ -205,8 +210,37 @@ impl TerminalMirror {
                 chunks: VecDeque::new(),
                 chunks_bytes: 0,
             }),
-            notify: Notify::new(),
+            version: AtomicU64::new(0),
+            version_tx,
         }
+    }
+
+    fn bump_version(&self) {
+        let next = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.version_tx.send(next);
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.version_tx.subscribe()
+    }
+
+    pub fn mark_closed(&self) {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        if matches!(
+            inner.status,
+            TerminalSessionStatus::Connecting
+                | TerminalSessionStatus::Online
+                | TerminalSessionStatus::Reconnecting
+        ) {
+            inner.status = TerminalSessionStatus::Disconnected;
+        }
+        drop(inner);
+        self.bump_version();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().closed
     }
 
     pub fn set_status(
@@ -232,13 +266,15 @@ impl TerminalMirror {
             inner.refusal_code = refusal_code;
         }
         drop(inner);
-        self.notify.notify_waiters();
+        self.bump_version();
     }
 
     pub fn set_size(&self, cols: u16, rows: u16) {
         let mut inner = self.inner.lock();
         inner.cols = cols.max(1);
         inner.rows = rows.max(1);
+        drop(inner);
+        self.bump_version();
     }
 
     pub fn record_output(
@@ -277,7 +313,7 @@ impl TerminalMirror {
         }
         inner.visible_text = visible_text;
         drop(inner);
-        self.notify.notify_waiters();
+        self.bump_version();
     }
 
     pub fn status(&self) -> TerminalSessionStatus {
@@ -329,10 +365,6 @@ impl TerminalMirror {
             recent_output,
         }
     }
-
-    pub async fn wait_for_change(&self) {
-        self.notify.notified().await;
-    }
 }
 
 const fn status_label(status: TerminalSessionStatus) -> &'static str {
@@ -346,15 +378,43 @@ const fn status_label(status: TerminalSessionStatus) -> &'static str {
 }
 
 /// Abstract terminal control sink shared by user tabs and MCP-opened sessions.
+///
+/// Agent-originated actions supply an `OutboundGuard` that is re-checked right
+/// before executing or transmitting on the wire so queued actions are dropped
+/// if permission is revoked or Stop All fires before execution.
 pub trait TerminalSink: Send + Sync {
     fn send_input(&self, bytes: &[u8]) -> Result<(), InputRejected>;
+    fn send_input_guarded(
+        &self,
+        bytes: &[u8],
+        allow: OutboundGuard,
+    ) -> Result<(), InputRejected> {
+        if !allow() {
+            return Err(InputRejected::NotConnected);
+        }
+        self.send_input(bytes)
+    }
     fn resize(&self, cols: u16, rows: u16);
+    fn resize_guarded(&self, cols: u16, rows: u16, allow: OutboundGuard) {
+        if allow() {
+            self.resize(cols, rows);
+        }
+    }
     fn close(&self);
+    fn close_guarded(&self, allow: OutboundGuard) -> bool {
+        if !allow() {
+            return false;
+        }
+        self.close();
+        true
+    }
 }
 
 struct RegisteredTerminal {
     mirror: Arc<TerminalMirror>,
     sink: Arc<dyn TerminalSink>,
+    /// Agent ID that opened this terminal (only set for `TerminalOwner::Mcp`).
+    owner_agent: Option<String>,
 }
 
 struct PairedHostEntry {
@@ -383,6 +443,10 @@ struct RegistryState {
 /// Callback used by the MCP runtime to know whether a disconnected MCP-owned
 /// terminal session is still permitted to auto-resume.
 pub type ResumeGate = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// Callback invoked when an MCP-owned terminal driver ends (natural exit or
+/// non-retryable disconnect) so the registry and session grants are cleaned up.
+pub type EndedCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct SessionRegistry {
     state: Mutex<RegistryState>,
@@ -567,7 +631,11 @@ impl SessionRegistry {
     ) {
         self.state.lock().terminals.insert(
             mirror.session_id.clone(),
-            RegisteredTerminal { mirror, sink },
+            RegisteredTerminal {
+                mirror,
+                sink,
+                owner_agent: None,
+            },
         );
     }
 
@@ -593,19 +661,40 @@ impl SessionRegistry {
         mirror
     }
 
-    /// Unregisters a terminal session.
+    /// Replaces a reopened user tab's shell with a brand-new session ID and
+    /// fresh mirror, marking the old mirror closed to wake any pending reads.
+    pub fn replace_user_terminal(
+        &self,
+        old_session_id: &str,
+        new_mirror: Arc<TerminalMirror>,
+        new_sink: Arc<dyn TerminalSink>,
+    ) {
+        let mut state = self.state.lock();
+        if let Some(old) = state.terminals.remove(old_session_id) {
+            old.mirror.mark_closed();
+        }
+        state.terminals.insert(
+            new_mirror.session_id.clone(),
+            RegisteredTerminal {
+                mirror: new_mirror,
+                sink: new_sink,
+                owner_agent: None,
+            },
+        );
+    }
+
+    /// Unregisters a terminal session and wakes any pending readers.
     pub fn unregister_terminal(&self, session_id: &str) -> Option<(String, TerminalOwner)> {
-        self.state
-            .lock()
-            .terminals
-            .remove(session_id)
-            .map(|entry| (entry.mirror.host_id.clone(), entry.mirror.owner))
+        self.state.lock().terminals.remove(session_id).map(|entry| {
+            entry.mirror.mark_closed();
+            (entry.mirror.host_id.clone(), entry.mirror.owner)
+        })
     }
 
     /// Closes and removes all MCP-owned terminal sessions (never touches user tabs).
     /// Returns `(host_id, session_id)` pairs that were closed.
     pub fn close_all_mcp_terminals(&self, host_filter: Option<&str>) -> Vec<(String, String)> {
-        let to_close: Vec<(String, String, Arc<dyn TerminalSink>)> = {
+        let to_close: Vec<(String, String, Arc<TerminalMirror>, Arc<dyn TerminalSink>)> = {
             let mut state = self.state.lock();
             let ids: Vec<(String, String)> = state
                 .terminals
@@ -619,13 +708,14 @@ impl SessionRegistry {
             let mut sinks = Vec::with_capacity(ids.len());
             for (host_id, id) in ids {
                 if let Some(entry) = state.terminals.remove(&id) {
-                    sinks.push((host_id, id, entry.sink));
+                    sinks.push((host_id, id, entry.mirror, entry.sink));
                 }
             }
             sinks
         };
         let mut closed = Vec::with_capacity(to_close.len());
-        for (host_id, id, sink) in to_close {
+        for (host_id, id, mirror, sink) in to_close {
+            mirror.mark_closed();
             sink.close();
             closed.push((host_id, id));
         }
@@ -633,27 +723,33 @@ impl SessionRegistry {
     }
 
     /// Closes MCP-owned terminals whose predicate returns `false`.
-    pub fn retain_mcp_terminals(&self, keep: impl Fn(&str, &str) -> bool) -> Vec<(String, String)> {
-        let to_close: Vec<(String, String, Arc<dyn TerminalSink>)> = {
+    /// Predicate receives `(host_id, session_id, owner_agent_id)`.
+    pub fn retain_mcp_terminals(
+        &self,
+        keep: impl Fn(&str, &str, Option<&str>) -> bool,
+    ) -> Vec<(String, String)> {
+        let to_close: Vec<(String, String, Arc<TerminalMirror>, Arc<dyn TerminalSink>)> = {
             let mut state = self.state.lock();
             let ids: Vec<(String, String)> = state
                 .terminals
                 .iter()
                 .filter(|(id, entry)| {
-                    entry.mirror.owner == TerminalOwner::Mcp && !keep(&entry.mirror.host_id, id)
+                    entry.mirror.owner == TerminalOwner::Mcp
+                        && !keep(&entry.mirror.host_id, id, entry.owner_agent.as_deref())
                 })
                 .map(|(id, entry)| (entry.mirror.host_id.clone(), id.clone()))
                 .collect();
             let mut sinks = Vec::with_capacity(ids.len());
             for (host_id, id) in ids {
                 if let Some(entry) = state.terminals.remove(&id) {
-                    sinks.push((host_id, id, entry.sink));
+                    sinks.push((host_id, id, entry.mirror, entry.sink));
                 }
             }
             sinks
         };
         let mut closed = Vec::with_capacity(to_close.len());
-        for (host_id, id, sink) in to_close {
+        for (host_id, id, mirror, sink) in to_close {
+            mirror.mark_closed();
             sink.close();
             closed.push((host_id, id));
         }
@@ -681,12 +777,15 @@ impl SessionRegistry {
 
     /// Opens a brand-new independent terminal session on `host_id` reusing the
     /// real `TerminalConnection` and `TerminalEmulator`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn open_mcp_terminal(
         self: &Arc<Self>,
+        owner_agent: String,
         host_id: &str,
         cols: Option<u16>,
         rows: Option<u16>,
         resume_gate: ResumeGate,
+        on_ended: EndedCallback,
         mut cancel: CancellationHandle,
     ) -> Result<PublicSessionInfo, TerminalOpError> {
         let (record, client_id, client_name, expected_digest) = {
@@ -737,6 +836,7 @@ impl SessionRegistry {
             RegisteredTerminal {
                 mirror: Arc::clone(&mirror),
                 sink: sink.clone(),
+                owner_agent: Some(owner_agent),
             },
         );
 
@@ -751,6 +851,7 @@ impl SessionRegistry {
             mirror: Arc::clone(&mirror),
             emulator: TerminalEmulator::new(cols, rows),
             resume_gate,
+            on_ended,
             remote_session_id: None,
             last_output_seq: 0,
             retention: Duration::ZERO,
@@ -761,6 +862,7 @@ impl SessionRegistry {
 
         // Wait until the Host sends TerminalWelcome or refuses/cancels.
         let deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
+        let mut version_rx = mirror.subscribe();
         loop {
             match mirror.status() {
                 TerminalSessionStatus::Online => return Ok(mirror.public_info()),
@@ -784,14 +886,20 @@ impl SessionRegistry {
                     self.unregister_terminal(&session_id);
                     return Err(TerminalOpError::Timeout);
                 }
-                () = mirror.wait_for_change() => {}
+                changed = version_rx.changed() => {
+                    if changed.is_err() {
+                        sink.close();
+                        self.unregister_terminal(&session_id);
+                        return Err(TerminalOpError::SessionNotFound);
+                    }
+                }
             }
         }
     }
 
     /// Reads visible text and recent output from a terminal session, optionally
     /// waiting up to `wait_ms` for new output past `after_seq` while racing
-    /// immediately against revocation cancellation.
+    /// immediately against revocation cancellation and concurrent session close.
     pub async fn read_terminal(
         &self,
         host_id: &str,
@@ -804,37 +912,55 @@ impl SessionRegistry {
         let wait = Duration::from_millis(wait_ms).min(MAX_READ_WAIT);
         if let Some(after) = after_seq
             && wait > Duration::ZERO
-            && mirror.output_seq() <= after
         {
+            let mut version_rx = mirror.subscribe();
             let deadline = tokio::time::Instant::now() + wait;
-            while mirror.output_seq() <= after {
-                if matches!(
-                    mirror.status(),
-                    TerminalSessionStatus::Exited | TerminalSessionStatus::Disconnected
-                ) {
+            loop {
+                if let Some(reason) = cancel.reason() {
+                    return Err(TerminalOpError::Cancelled(reason));
+                }
+                if mirror.is_closed() {
+                    return Err(TerminalOpError::SessionNotFound);
+                }
+                if mirror.output_seq() > after
+                    || matches!(
+                        mirror.status(),
+                        TerminalSessionStatus::Exited | TerminalSessionStatus::Disconnected
+                    )
+                {
                     break;
                 }
                 tokio::select! {
                     biased;
                     reason = cancel.cancelled() => return Err(TerminalOpError::Cancelled(reason)),
                     () = tokio::time::sleep_until(deadline) => break,
-                    () = mirror.wait_for_change() => {}
+                    changed = version_rx.changed() => {
+                        if changed.is_err() {
+                            return Err(TerminalOpError::SessionNotFound);
+                        }
+                    }
                 }
             }
         }
         if let Some(reason) = cancel.reason() {
             return Err(TerminalOpError::Cancelled(reason));
         }
+        if mirror.is_closed() {
+            return Err(TerminalOpError::SessionNotFound);
+        }
         Ok(mirror.snapshot(after_seq))
     }
 
     /// Writes input bytes to an online terminal session. Refuses if the session
-    /// is disconnected/reconnecting (never buffers across reconnect).
+    /// is disconnected/reconnecting (never buffers across reconnect) and guards
+    /// queued outbound chunks with `allow` so revoked/stopped chunks are
+    /// dropped before wire transmission.
     pub fn write_terminal(
         &self,
         host_id: &str,
         session_id: &str,
         bytes: &[u8],
+        allow: OutboundGuard,
         cancel: &CancellationHandle,
     ) -> Result<usize, TerminalOpError> {
         if let Some(reason) = cancel.reason() {
@@ -844,7 +970,10 @@ impl SessionRegistry {
         if mirror.status() != TerminalSessionStatus::Online {
             return Err(TerminalOpError::NotConnected);
         }
-        sink.send_input(bytes).map_err(|err| match err {
+        if !allow() {
+            return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
+        }
+        sink.send_input_guarded(bytes, allow).map_err(|err| match err {
             InputRejected::NotConnected => TerminalOpError::NotConnected,
             InputRejected::TooLarge => TerminalOpError::InputTooLarge,
         })?;
@@ -857,6 +986,7 @@ impl SessionRegistry {
         session_id: &str,
         cols: u16,
         rows: u16,
+        allow: OutboundGuard,
         cancel: &CancellationHandle,
     ) -> Result<(), TerminalOpError> {
         if let Some(reason) = cancel.reason() {
@@ -866,10 +996,13 @@ impl SessionRegistry {
         if mirror.status() != TerminalSessionStatus::Online {
             return Err(TerminalOpError::NotConnected);
         }
+        if !allow() {
+            return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
+        }
         let cols = cols.clamp(20, 500);
         let rows = rows.clamp(5, 200);
         mirror.set_size(cols, rows);
-        sink.resize(cols, rows);
+        sink.resize_guarded(cols, rows, allow);
         Ok(())
     }
 
@@ -877,20 +1010,25 @@ impl SessionRegistry {
         &self,
         host_id: &str,
         session_id: &str,
+        allow: OutboundGuard,
         cancel: &CancellationHandle,
     ) -> Result<(), TerminalOpError> {
         if let Some(reason) = cancel.reason() {
             return Err(TerminalOpError::Cancelled(reason));
         }
-        let (_, sink) = self.lookup_terminal(host_id, session_id)?;
-        sink.close();
-        self.unregister_terminal(session_id);
+        let (mirror, sink) = self.lookup_terminal(host_id, session_id)?;
+        if !sink.close_guarded(allow) {
+            return Err(TerminalOpError::Cancelled(CancelReason::Revoked));
+        }
+        if mirror.owner == TerminalOwner::Mcp {
+            self.unregister_terminal(session_id);
+        }
         Ok(())
     }
 }
 
 enum McpDriverCmd {
-    Resize(u16, u16),
+    Resize(u16, u16, Option<OutboundGuard>),
 }
 
 struct McpTerminalSink {
@@ -908,9 +1046,27 @@ impl TerminalSink for McpTerminalSink {
         self.connection.send_input(bytes)
     }
 
+    fn send_input_guarded(
+        &self,
+        bytes: &[u8],
+        allow: OutboundGuard,
+    ) -> Result<(), InputRejected> {
+        if self.mirror.status() != TerminalSessionStatus::Online {
+            return Err(InputRejected::NotConnected);
+        }
+        self.connection.send_input_guarded(bytes, allow)
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.cmd_tx.send(McpDriverCmd::Resize(cols, rows));
+        let _ = self.cmd_tx.send(McpDriverCmd::Resize(cols, rows, None));
         self.connection.resize(cols, rows);
+    }
+
+    fn resize_guarded(&self, cols: u16, rows: u16, allow: OutboundGuard) {
+        let _ = self
+            .cmd_tx
+            .send(McpDriverCmd::Resize(cols, rows, Some(allow.clone())));
+        self.connection.resize_guarded(cols, rows, allow);
     }
 
     fn close(&self) {
@@ -928,6 +1084,7 @@ struct McpTerminalDriver {
     mirror: Arc<TerminalMirror>,
     emulator: TerminalEmulator,
     resume_gate: ResumeGate,
+    on_ended: EndedCallback,
     remote_session_id: Option<String>,
     last_output_seq: u64,
     retention: Duration,
@@ -962,8 +1119,11 @@ impl McpTerminalDriver {
                 }
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
-                        McpDriverCmd::Resize(cols, rows) => {
-                            self.emulator.resize(cols, rows);
+                        McpDriverCmd::Resize(cols, rows, allow) => {
+                            if allow.as_ref().is_none_or(|f| f()) {
+                                self.emulator.resize(cols, rows);
+                                self.mirror.set_size(cols, rows);
+                            }
                         }
                     }
                 }
@@ -1042,6 +1202,13 @@ impl McpTerminalDriver {
                             );
                         }
                         TerminalClientEvent::Output { seq, bytes, truncated } => {
+                            // Apply any queued remote resize before wrapping the next output.
+                            while let Ok(McpDriverCmd::Resize(cols, rows, allow)) = cmd_rx.try_recv() {
+                                if allow.as_ref().is_none_or(|f| f()) {
+                                    self.emulator.resize(cols, rows);
+                                    self.mirror.set_size(cols, rows);
+                                }
+                            }
                             if seq <= self.last_output_seq {
                                 continue;
                             }
@@ -1116,5 +1283,7 @@ impl McpTerminalDriver {
             }
         }
         self.connection.close();
+        self.registry.unregister_terminal(&self.session_id);
+        (self.on_ended)(&self.host_id, &self.session_id);
     }
 }

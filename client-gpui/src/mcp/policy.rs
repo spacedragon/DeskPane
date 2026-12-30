@@ -415,6 +415,18 @@ impl McpPolicyEngine {
         Ok(rev)
     }
 
+    /// Commits a protective in-memory policy restriction (disable, emergency
+    /// stop, revocation) and bumps the revision FIRST so runtime enforcement is
+    /// immediate even if persisting to disk fails.
+    fn bump_then_persist(&self, guard: &McpPolicyState) -> Result<u64, PolicyError> {
+        let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.revision_tx.send(rev);
+        if let Some(store) = &self.store {
+            store.save(guard)?;
+        }
+        Ok(rev)
+    }
+
     /// Explicitly enables or disables local MCP. Enabling clears an earlier
     /// emergency-stop latch only when the user intentionally re-enables.
     pub fn set_enabled(&self, enabled: bool) -> Result<u64, PolicyError> {
@@ -422,18 +434,20 @@ impl McpPolicyEngine {
         guard.enabled = enabled;
         if enabled {
             guard.emergency_stopped = false;
+            self.persist_and_bump(&guard)
+        } else {
+            self.bump_then_persist(&guard)
         }
-        self.persist_and_bump(&guard)
     }
 
     /// One-click emergency stop: latches `emergency_stopped = true`, disables
-    /// MCP immediately, and bumps the revision so all in-flight operations
-    /// observe cancellation.
+    /// MCP immediately, and bumps the revision BEFORE persisting so runtime
+    /// enforcement is guaranteed even if disk persistence fails.
     pub fn emergency_stop_all(&self) -> Result<u64, PolicyError> {
         let mut guard = self.state.write();
         guard.enabled = false;
         guard.emergency_stopped = true;
-        self.persist_and_bump(&guard)
+        self.bump_then_persist(&guard)
     }
 
     pub fn register_agent(
@@ -481,7 +495,7 @@ impl McpPolicyEngine {
         guard.grants.retain(|g| g.agent_id != agent_id);
         let changed = guard.agents.len() != before_agents || guard.grants.len() != before_grants;
         if changed {
-            self.persist_and_bump(&guard)?;
+            self.bump_then_persist(&guard)?;
         }
         Ok(changed)
     }
@@ -536,7 +550,7 @@ impl McpPolicyEngine {
             return Ok(None);
         };
         let removed = guard.grants.remove(pos);
-        self.persist_and_bump(&guard)?;
+        self.bump_then_persist(&guard)?;
         Ok(Some(removed))
     }
 
@@ -558,7 +572,7 @@ impl McpPolicyEngine {
         });
         let changed = guard.grants.len() != before;
         if changed {
-            self.persist_and_bump(&guard)?;
+            self.bump_then_persist(&guard)?;
         }
         Ok(changed)
     }
@@ -571,7 +585,7 @@ impl McpPolicyEngine {
         guard.grants.retain(|g| g.host_id != host_id);
         let removed = before - guard.grants.len();
         if removed > 0 {
-            self.persist_and_bump(&guard)?;
+            self.bump_then_persist(&guard)?;
         }
         Ok(removed)
     }
@@ -585,7 +599,21 @@ impl McpPolicyEngine {
         });
         let removed = before - guard.grants.len();
         if removed > 0 {
-            self.persist_and_bump(&guard)?;
+            self.bump_then_persist(&guard)?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes all ephemeral session- and window-session-scoped grants (used on
+    /// startup/shutdown so grants tied to sessions from a prior process never
+    /// linger after those sessions are gone).
+    pub fn purge_ephemeral_session_grants(&self) -> Result<usize, PolicyError> {
+        let mut guard = self.state.write();
+        let before = guard.grants.len();
+        guard.grants.retain(|g| g.scope.session_id().is_none());
+        let removed = before - guard.grants.len();
+        if removed > 0 {
+            self.bump_then_persist(&guard)?;
         }
         Ok(removed)
     }

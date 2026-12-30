@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
+use serde_json::Value;
 use tokio::sync::watch;
 
 use super::policy::{McpAction, now_unix_ms};
@@ -18,6 +19,7 @@ pub enum CancelReason {
     McpDisabled,
     HostUnpaired,
     SessionClosed,
+    ClientCancelled,
 }
 
 impl CancelReason {
@@ -28,6 +30,7 @@ impl CancelReason {
             Self::McpDisabled => "mcp_disabled",
             Self::HostUnpaired => "host_unpaired",
             Self::SessionClosed => "session_closed",
+            Self::ClientCancelled => "client_cancelled",
         }
     }
 
@@ -38,6 +41,7 @@ impl CancelReason {
             Self::McpDisabled => "Operation cancelled because local MCP was disabled",
             Self::HostUnpaired => "Operation cancelled because the Host was unpaired",
             Self::SessionClosed => "Operation cancelled because the session closed",
+            Self::ClientCancelled => "Operation cancelled by the local MCP client",
         }
     }
 }
@@ -52,6 +56,8 @@ pub struct ConnectedAgentInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveOperationInfo {
     pub op_id: u64,
+    pub connection_id: Option<u64>,
+    pub request_id: Option<Value>,
     pub agent_id: String,
     pub host_id: Option<String>,
     pub session_id: Option<String>,
@@ -135,6 +141,10 @@ pub struct ConnectionGuard {
 }
 
 impl ConnectionGuard {
+    pub fn connection_id(&self) -> u64 {
+        self.connection_id
+    }
+
     pub fn disconnect_signal(&self) -> CancellationHandle {
         self.disconnect.clone()
     }
@@ -200,10 +210,26 @@ impl ActivityTracker {
         window_id: Option<String>,
         action: McpAction,
     ) -> OperationGuard {
+        self.begin_operation_scoped(None, None, agent_id, host_id, session_id, window_id, action)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_operation_scoped(
+        self: &Arc<Self>,
+        connection_id: Option<u64>,
+        request_id: Option<Value>,
+        agent_id: impl Into<String>,
+        host_id: Option<String>,
+        session_id: Option<String>,
+        window_id: Option<String>,
+        action: McpAction,
+    ) -> OperationGuard {
         let op_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (cancel_tx, cancel_rx) = watch::channel(None);
         let info = ActiveOperationInfo {
             op_id,
+            connection_id,
+            request_id,
             agent_id: agent_id.into(),
             host_id,
             session_id,
@@ -220,6 +246,23 @@ impl ActivityTracker {
             tracker: Arc::clone(self),
             cancel: CancellationHandle { rx: cancel_rx },
         }
+    }
+
+    /// Cancels an in-flight operation matching `(connection_id, request_id)`.
+    pub fn cancel_request(
+        &self,
+        connection_id: Option<u64>,
+        request_id: &Value,
+        reason: CancelReason,
+    ) -> usize {
+        self.cancel_matching(reason, |op| {
+            op.connection_id == connection_id && op.request_id.as_ref() == Some(request_id)
+        })
+    }
+
+    /// Cancels all in-flight operations associated with one local IPC connection.
+    pub fn cancel_connection(&self, connection_id: u64, reason: CancelReason) -> usize {
+        self.cancel_matching(reason, |op| op.connection_id == Some(connection_id))
     }
 
     fn finish_operation(&self, op_id: u64) {

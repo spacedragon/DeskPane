@@ -459,6 +459,23 @@ impl MainWindowView {
                 status.activity.connected_agents.len(),
                 status.activity.active_operations.len(),
             )))
+            .when(!status.activity.active_operations.is_empty(), |card| {
+                let mut ops = div().flex().flex_col().gap(px(4.));
+                for op in status.activity.active_operations.iter().take(6) {
+                    let target = match (&op.host_id, &op.session_id) {
+                        (Some(h), Some(s)) => format!("{h} / {s}"),
+                        (Some(h), None) => h.clone(),
+                        _ => "-".to_string(),
+                    };
+                    ops = ops.child(setting_hint(format!(
+                        "{} · {} · {}",
+                        op.agent_id,
+                        op.action.as_str(),
+                        target
+                    )));
+                }
+                card.child(ops)
+            })
             .child(setting_hint(tr::mcp_scope_separation_note()));
 
         // Agent registration section

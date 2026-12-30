@@ -65,6 +65,7 @@ pub fn redact_identifier(prefix: &str, raw: Option<&str>) -> String {
 pub struct AuditLogger {
     file_path: Option<PathBuf>,
     next_id: AtomicU64,
+    write_errors: AtomicU64,
     recent: Mutex<VecDeque<AuditRecord>>,
 }
 
@@ -73,6 +74,7 @@ impl AuditLogger {
         Self {
             file_path: Some(file_path),
             next_id: AtomicU64::new(1),
+            write_errors: AtomicU64::new(0),
             recent: Mutex::new(VecDeque::with_capacity(MAX_IN_MEMORY_RECORDS)),
         }
     }
@@ -85,8 +87,13 @@ impl AuditLogger {
         Self {
             file_path: None,
             next_id: AtomicU64::new(1),
+            write_errors: AtomicU64::new(0),
             recent: Mutex::new(VecDeque::with_capacity(MAX_IN_MEMORY_RECORDS)),
         }
+    }
+
+    pub fn write_error_count(&self) -> u64 {
+        self.write_errors.load(Ordering::SeqCst)
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -134,8 +141,11 @@ impl AuditLogger {
     }
 
     fn push(&self, record: AuditRecord) -> AuditRecord {
-        if let Some(path) = &self.file_path {
-            let _ = append_jsonl(path, &record);
+        if let Some(path) = &self.file_path
+            && let Err(err) = append_jsonl(path, &record)
+        {
+            self.write_errors.fetch_add(1, Ordering::SeqCst);
+            tracing::warn!(kind = ?err.kind(), "failed to append redacted MCP audit record");
         }
         let mut recent = self.recent.lock();
         if recent.len() >= MAX_IN_MEMORY_RECORDS {

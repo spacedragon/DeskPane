@@ -68,9 +68,20 @@ pub enum InputRejected {
     TooLarge,
 }
 
+/// Optional predicate checked right before writing an outbound terminal frame
+/// to the wire. User-originated frames pass `None` and are never dropped;
+/// agent-originated frames pass a live authorization guard so revoked or
+/// emergency-stopped queued frames are discarded before transmission.
+pub type OutboundGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
+struct OutboundFrame {
+    message: WireMessage,
+    allow: Option<OutboundGuard>,
+}
+
 struct ActiveConnection {
     generation: u64,
-    outbound: mpsc::UnboundedSender<WireMessage>,
+    outbound: mpsc::UnboundedSender<OutboundFrame>,
     queued_input: Arc<AtomicUsize>,
     ready: Arc<AtomicBool>,
     /// Ends the shell on the Host, then the connection.
@@ -160,6 +171,25 @@ impl TerminalConnection {
 
     /// All or nothing: a rejected paste is not sent in part.
     pub fn send_input(&self, bytes: &[u8]) -> Result<(), InputRejected> {
+        self.send_input_inner(bytes, None)
+    }
+
+    /// Sends input guarded by `allow`, which is re-evaluated right before each
+    /// chunk is written to the wire so revoked or stopped agent writes queued
+    /// behind backpressure are dropped without affecting user input.
+    pub fn send_input_guarded(
+        &self,
+        bytes: &[u8],
+        allow: OutboundGuard,
+    ) -> Result<(), InputRejected> {
+        self.send_input_inner(bytes, Some(allow))
+    }
+
+    fn send_input_inner(
+        &self,
+        bytes: &[u8],
+        allow: Option<OutboundGuard>,
+    ) -> Result<(), InputRejected> {
         let guard = self.active.lock();
         let active = guard
             .as_ref()
@@ -176,7 +206,10 @@ impl TerminalConnection {
             }));
             active
                 .outbound
-                .send(message)
+                .send(OutboundFrame {
+                    message,
+                    allow: allow.clone(),
+                })
                 .map_err(|_| InputRejected::NotConnected)?;
         }
         Ok(())
@@ -184,14 +217,26 @@ impl TerminalConnection {
 
     /// Ignored while disconnected. The next connection sends its own size.
     pub fn resize(&self, cols: u16, rows: u16) {
+        self.resize_inner(cols, rows, None);
+    }
+
+    /// Like `resize`, but drops the queued resize frame before writing to the
+    /// wire if `allow()` returns `false`.
+    pub fn resize_guarded(&self, cols: u16, rows: u16, allow: OutboundGuard) {
+        self.resize_inner(cols, rows, Some(allow));
+    }
+
+    fn resize_inner(&self, cols: u16, rows: u16, allow: Option<OutboundGuard>) {
         if let Some(active) = self.active.lock().as_ref()
             && active.ready.load(Ordering::SeqCst)
         {
-            let _ = active
-                .outbound
-                .send(WireMessage::v1(MessageBody::TerminalResize(
-                    TerminalResize { cols, rows },
-                )));
+            let _ = active.outbound.send(OutboundFrame {
+                message: WireMessage::v1(MessageBody::TerminalResize(TerminalResize {
+                    cols,
+                    rows,
+                })),
+                allow,
+            });
         }
     }
 
@@ -265,7 +310,7 @@ impl Attempt {
 
     async fn run(
         self,
-        outbound_rx: mpsc::UnboundedReceiver<WireMessage>,
+        outbound_rx: mpsc::UnboundedReceiver<OutboundFrame>,
         mut close_rx: oneshot::Receiver<()>,
     ) {
         self.emit(TerminalClientEvent::Connecting).await;
@@ -319,7 +364,7 @@ impl Attempt {
     async fn serve(
         &self,
         connected: ConnectedTransport,
-        outbound_rx: mpsc::UnboundedReceiver<WireMessage>,
+        outbound_rx: mpsc::UnboundedReceiver<OutboundFrame>,
         mut close_rx: oneshot::Receiver<()>,
     ) -> Result<(), Failure> {
         let client_id = connected.client_id(self.client_id.clone());
@@ -461,35 +506,44 @@ impl Attempt {
     async fn transmit(
         &self,
         writer: &mut (impl AsyncWrite + Unpin),
-        mut outbound_rx: mpsc::UnboundedReceiver<WireMessage>,
+        mut outbound_rx: mpsc::UnboundedReceiver<OutboundFrame>,
         mut close_rx: oneshot::Receiver<()>,
     ) -> Result<(), Failure> {
         let mut ping = tokio::time::interval(Duration::from_secs(2));
         let mut seq = 0u64;
         loop {
-            let message = tokio::select! {
+            let frame = tokio::select! {
                 biased;
                 () = closed(&mut close_rx) => return Ok(()),
                 _ = ping.tick() => {
                     seq = seq.wrapping_add(1);
-                    WireMessage::v1(MessageBody::Ping(Ping {
-                        seq,
-                        sent_at_ms: now_epoch_ms(),
-                    }))
+                    OutboundFrame {
+                        message: WireMessage::v1(MessageBody::Ping(Ping {
+                            seq,
+                            sent_at_ms: now_epoch_ms(),
+                        })),
+                        allow: None,
+                    }
                 }
-                message = outbound_rx.recv() => match message {
-                    Some(message) => message,
+                frame = outbound_rx.recv() => match frame {
+                    Some(frame) => frame,
                     // The tab is gone. close_rx reports that, or cancellation.
                     None => std::future::pending().await,
                 },
             };
-            let input = match &message.body {
+            let input = match &frame.message.body {
                 MessageBody::TerminalInput(input) => {
                     decode_terminal_bytes(&input.data).map_or(0, |bytes| bytes.len())
                 }
                 _ => 0,
             };
-            write_message(writer, &message)
+            if let Some(allow) = &frame.allow
+                && !allow()
+            {
+                self.queued_input.fetch_sub(input, Ordering::SeqCst);
+                continue;
+            }
+            write_message(writer, &frame.message)
                 .await
                 .map_err(|error| Failure::Lost(tr::terminal_send_failed(&error)))?;
             self.queued_input.fetch_sub(input, Ordering::SeqCst);

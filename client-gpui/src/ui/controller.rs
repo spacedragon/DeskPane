@@ -205,7 +205,7 @@ pub struct AppController {
     pub shared_video: Arc<SharedBridgeState>,
     pub host_client: Arc<HostSessionClient>,
     pub mcp: Arc<crate::mcp::McpService>,
-    mcp_ui_digest: (u64, usize, usize, u64),
+    mcp_ui_digest: (u64, usize, usize, u64, u64),
     pub(crate) pairings: Arc<Pairings>,
     _pairing_task: Task<()>,
     #[cfg(all(test, target_os = "macos"))]
@@ -627,7 +627,7 @@ impl AppController {
             shared_video,
             host_client,
             mcp,
-            mcp_ui_digest: (0, 0, 0, 0),
+            mcp_ui_digest: (0, 0, 0, 0, 0),
             pairings,
             _pairing_task: pairing_task,
             #[cfg(all(test, target_os = "macos"))]
@@ -927,7 +927,7 @@ impl AppController {
         let desktop = self.session_host_id().map(|host_id| {
             crate::mcp::sessions::DesktopSessionSnapshot {
                 host_id: host_id.to_string(),
-                control_state: self.lifecycle.desired_control_state,
+                control_state: self.effective_control_state(),
             }
         });
         self.mcp.set_desktop_session(desktop);
@@ -938,11 +938,23 @@ impl AppController {
             .recent(1)
             .first()
             .map_or(0, |record| record.event_id);
+        let sessions_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for s in self.mcp.sessions.list_all_terminal_sessions_for_ui() {
+                s.session_id.hash(&mut hasher);
+                s.status.hash(&mut hasher);
+                s.cols.hash(&mut hasher);
+                s.rows.hash(&mut hasher);
+            }
+            hasher.finish()
+        };
         let digest = (
             self.mcp.policy.revision(),
             activity.connected_agents.len(),
             activity.active_operations.len(),
             latest_audit,
+            sessions_hash,
         );
         if digest != self.mcp_ui_digest {
             self.mcp_ui_digest = digest;

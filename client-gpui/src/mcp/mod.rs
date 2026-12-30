@@ -63,6 +63,8 @@ impl McpService {
         transport: Arc<dyn HostTransport>,
     ) -> Arc<Self> {
         let policy = Arc::new(McpPolicyEngine::open(McpPolicyStore::open_default()));
+        // Session-scoped grants belong only to live sessions of the current run.
+        let _ = policy.purge_ephemeral_session_grants();
         let audit = Arc::new(AuditLogger::open_default());
         let sessions = Arc::new(SessionRegistry::new(
             store_data.client_id.clone(),
@@ -143,10 +145,11 @@ impl McpService {
     /// Explicitly turns local MCP on or off. Disabling immediately stops the
     /// Unix socket listener, cancels all in-flight operations, disconnects
     /// local agents, releases any P4 remote-app inputs, and closes MCP-owned
-    /// terminal sessions (without closing user terminal tabs).
+    /// terminal sessions (without closing user terminal tabs), even if saving
+    /// the policy file fails.
     pub fn set_enabled(&self, enabled: bool) -> Result<(), PolicyError> {
-        self.policy.set_enabled(enabled)?;
         if enabled {
+            self.policy.set_enabled(true)?;
             if let Err(err) = self.ensure_server_running() {
                 // Fail-closed: if the local socket cannot bind, keep MCP off.
                 let _ = self.policy.set_enabled(false);
@@ -154,42 +157,35 @@ impl McpService {
             }
             self.audit
                 .record_control_event("mcp_enable", None, None, "ok");
+            Ok(())
         } else {
-            self.stop_server();
-            self.activity.cancel_all(CancelReason::McpDisabled);
-            let closed = self.sessions.close_all_mcp_terminals(None);
-            for (host_id, sid) in closed {
-                let _ = self.policy.revoke_session(&host_id, &sid);
-            }
-            self.release_all_remote_inputs_background("mcp_disabled");
+            let persist_result = self.policy.set_enabled(false);
+            self.teardown_runtime(CancelReason::McpDisabled, "mcp_disabled");
             self.audit
                 .record_control_event("mcp_disable", None, None, "ok");
+            persist_result.map(|_| ())
         }
-        Ok(())
     }
 
     /// One-click Stop All: latches emergency stop, stops the local socket,
     /// cancels every in-flight/queued operation, disconnects every agent,
     /// releases all P4 remote-app held keys, and closes MCP-owned terminals
-    /// while leaving the user's own sessions running untouched.
+    /// while leaving the user's own sessions running untouched. Runtime cleanup
+    /// always completes even if persisting the policy file fails; any
+    /// persistence error is returned so the caller can surface it.
     pub fn emergency_stop_all(&self) -> Result<(), PolicyError> {
-        self.policy.emergency_stop_all()?;
-        self.stop_server();
-        self.activity.cancel_all(CancelReason::EmergencyStop);
-        let closed = self.sessions.close_all_mcp_terminals(None);
-        for (host_id, sid) in closed {
-            let _ = self.policy.revoke_session(&host_id, &sid);
-        }
-        self.release_all_remote_inputs_background("emergency_stop");
+        let persist_result = self.policy.emergency_stop_all();
+        self.teardown_runtime(CancelReason::EmergencyStop, "emergency_stop");
         self.audit
             .record_control_event("stop_all", None, None, "emergency_stopped");
-        Ok(())
+        persist_result.map(|_| ())
     }
 
     /// Async variant used by tests and shutdown paths that want to await
-    /// remote-app key release deterministically.
+    /// remote-app key release deterministically. Runtime cleanup always
+    /// completes before any policy persistence error is returned.
     pub async fn emergency_stop_all_async(&self) -> Result<(), PolicyError> {
-        self.policy.emergency_stop_all()?;
+        let persist_result = self.policy.emergency_stop_all();
         self.stop_server();
         self.activity.cancel_all(CancelReason::EmergencyStop);
         let closed = self.sessions.close_all_mcp_terminals(None);
@@ -201,7 +197,17 @@ impl McpService {
             .await;
         self.audit
             .record_control_event("stop_all", None, None, "emergency_stopped");
-        Ok(())
+        persist_result.map(|_| ())
+    }
+
+    fn teardown_runtime(&self, reason: CancelReason, release_reason: &'static str) {
+        self.stop_server();
+        self.activity.cancel_all(reason);
+        let closed = self.sessions.close_all_mcp_terminals(None);
+        for (host_id, sid) in closed {
+            let _ = self.policy.revoke_session(&host_id, &sid);
+        }
+        self.release_all_remote_inputs_background(release_reason);
     }
 
     pub fn register_agent(
@@ -216,25 +222,17 @@ impl McpService {
     }
 
     pub fn revoke_agent(&self, agent_id: &str) -> Result<bool, PolicyError> {
-        let changed = self.policy.revoke_agent(agent_id)?;
+        let persist_result = self.policy.revoke_agent(agent_id);
         self.activity
             .cancel_matching(CancelReason::Revoked, |op| op.agent_id == agent_id);
         self.activity.disconnect_agent(agent_id, CancelReason::Revoked);
-        // Close any MCP-owned terminal that no remaining enabled agent has permission for.
-        self.sessions.retain_mcp_terminals(|host_id, session_id| {
-            self.policy.has_any_session_grant(host_id, session_id)
-                || self.policy.snapshot().grants.iter().any(|g| {
-                    g.host_id == host_id
-                        && g.action == McpAction::TerminalOpen
-                        && g.scope == GrantScope::Host
-                })
-        });
+        self.reap_unauthorized_mcp_terminals();
         self.release_all_remote_inputs_background("agent_revoked");
-        if changed {
+        if matches!(persist_result, Ok(true)) {
             self.audit
                 .record_control_event("agent_revoke", None, None, "revoked");
         }
-        Ok(changed)
+        persist_result
     }
 
     pub fn grant(
@@ -256,8 +254,14 @@ impl McpService {
     }
 
     pub fn revoke_grant(&self, grant_id: &str) -> Result<Option<AgentGrant>, PolicyError> {
-        let removed = self.policy.revoke_grant(grant_id)?;
-        if let Some(grant) = &removed {
+        let grant_before = self
+            .policy
+            .snapshot()
+            .grants
+            .into_iter()
+            .find(|g| g.grant_id == grant_id);
+        let persist_result = self.policy.revoke_grant(grant_id);
+        if let Some(grant) = grant_before {
             let grant_agent = grant.agent_id.clone();
             let grant_host = grant.host_id.clone();
             let grant_action = grant.action;
@@ -279,6 +283,7 @@ impl McpService {
                     provider.release_window_input(&sid, "grant_revoked").await;
                 });
             }
+            self.reap_unauthorized_mcp_terminals();
             self.audit.record_control_event(
                 "grant_revoke",
                 Some(&grant.host_id),
@@ -286,7 +291,29 @@ impl McpService {
                 grant.action.as_str(),
             );
         }
-        Ok(removed)
+        persist_result
+    }
+
+    /// Closes any MCP-owned terminal that has neither a session-scoped grant
+    /// nor an active `TerminalOpen` grant held by its creating agent.
+    fn reap_unauthorized_mcp_terminals(&self) {
+        let closed = self
+            .sessions
+            .retain_mcp_terminals(|host_id, session_id, owner_agent| {
+                self.policy.has_any_session_grant(host_id, session_id)
+                    || owner_agent.is_some_and(|agent_id| {
+                        self.policy
+                            .authorize(agent_id, host_id, McpAction::TerminalOpen, &GrantScope::Host)
+                            .is_ok()
+                    })
+            });
+        for (host_id, sid) in closed {
+            let _ = self.policy.revoke_session(&host_id, &sid);
+            self.activity.cancel_matching(CancelReason::Revoked, |op| {
+                op.host_id.as_deref() == Some(host_id.as_str())
+                    && op.session_id.as_deref() == Some(sid.as_str())
+            });
+        }
     }
 
     /// Synchronizes paired Hosts and immediately revokes MCP grants, cancels
@@ -321,11 +348,13 @@ impl McpService {
         });
     }
 
-    /// Called on application exit to tear down the socket and MCP-owned shells.
+    /// Called on application exit to tear down the socket, MCP-owned shells,
+    /// and ephemeral session-scoped grants.
     pub fn shutdown(&self) {
         self.stop_server();
         self.activity.cancel_all(CancelReason::McpDisabled);
         self.sessions.close_all_mcp_terminals(None);
+        let _ = self.policy.purge_ephemeral_session_grants();
     }
 
     pub fn status_snapshot(&self) -> McpStatusSnapshot {

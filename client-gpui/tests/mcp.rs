@@ -17,10 +17,14 @@ use deskpane_gpui::mcp::remote_app::{
     RemoteWindowDescriptor, WindowKeyEvent, WindowMouseEvent,
 };
 use deskpane_gpui::mcp::sessions::{
-    SessionRegistry, TerminalMirror, TerminalOwner, TerminalSessionStatus, TerminalSink,
+    DesktopSessionSnapshot, SessionRegistry, TerminalMirror, TerminalOwner, TerminalSessionStatus,
+    TerminalSink,
 };
+use deskpane_gpui::model::state::ControlState;
 use deskpane_gpui::model::store::{ClientStoreData, PairedHostRecord};
-use deskpane_gpui::transport::{DeskPaneTransport, HostTransport, InputRejected, IrohTransport};
+use deskpane_gpui::transport::{
+    DeskPaneTransport, HostTransport, InputRejected, IrohTransport, OutboundGuard,
+};
 use deskpane_host::config::{HostStore, PairedClient};
 use deskpane_host::desktop::mock::MockDesktopBackend;
 use deskpane_host::server::start_tls_server;
@@ -1594,4 +1598,934 @@ async fn mcp_stdio_cli_bridge_fails_when_disabled_and_serves_when_enabled() {
         .expect("--mcp-stdio bridge should exit cleanly on Stop All")
         .unwrap();
     assert!(exit.success());
+}
+
+#[tokio::test]
+async fn reopened_user_tab_shell_gets_fresh_session_id_and_mirror_after_high_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![PairedHostRecord {
+            host_id: "host-reopen".into(),
+            host_name: "ReopenHost".into(),
+            address: "127.0.0.1".into(),
+            port: 39450,
+            cert_fingerprint: "fp-reopen".into(),
+            auth_token: "tok-reopen".into(),
+            clipboard_enabled: false,
+            selected_display_id: None,
+            client_id: None,
+        }],
+    };
+    let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
+    enable_mcp(&mcp);
+    mcp.register_agent("agent-reopen", "Reopen Agent").unwrap();
+
+    // First shell in tab 1 reaches high sequence 500 and exits with code 7.
+    let sink1 = Arc::new(RecordingUserTabSink::default());
+    let mirror1 = Arc::new(TerminalMirror::new(
+        "tab:host-reopen:1:1".into(),
+        "host-reopen".into(),
+        TerminalOwner::UserTab,
+        80,
+        24,
+    ));
+    mirror1.set_status(TerminalSessionStatus::Online, 1, Some("remote-1".into()), None, None);
+    mirror1.record_output(
+        500,
+        b"OLD_SHELL_OUTPUT_500",
+        false,
+        "OLD_SHELL_OUTPUT_500".into(),
+        80,
+        24,
+    );
+    mirror1.set_status(TerminalSessionStatus::Exited, 1, None, Some(7), None);
+    mcp.sessions
+        .register_user_terminal_with_mirror(Arc::clone(&mirror1), sink1);
+
+    mcp.grant(
+        "agent-reopen",
+        "host-reopen",
+        McpAction::TerminalRead,
+        GrantScope::Session {
+            session_id: "tab:host-reopen:1:1".into(),
+        },
+    )
+    .unwrap();
+
+    // Reopen a fresh shell in the same tab -> fresh session ID and fresh mirror.
+    let sink2 = Arc::new(RecordingUserTabSink::default());
+    let mirror2 = Arc::new(TerminalMirror::new(
+        "tab:host-reopen:1:2".into(),
+        "host-reopen".into(),
+        TerminalOwner::UserTab,
+        80,
+        24,
+    ));
+    mcp.sessions.replace_user_terminal(
+        "tab:host-reopen:1:1",
+        Arc::clone(&mirror2),
+        sink2,
+    );
+    mcp.notify_terminal_closed("host-reopen", "tab:host-reopen:1:1");
+
+    // Old shell grant does NOT apply to the new shell.
+    let denied_new = mcp
+        .dispatcher
+        .call_tool(
+            Some("agent-reopen"),
+            "terminal_read",
+            json!({ "host_id": "host-reopen", "session_id": "tab:host-reopen:1:2" }),
+        )
+        .await;
+    assert!(is_tool_error(&denied_new));
+    assert_eq!(reason_code(&denied_new), "permission_denied");
+
+    // New shell comes online and emits seq=1.
+    mirror2.set_status(TerminalSessionStatus::Online, 2, Some("remote-2".into()), None, None);
+    mirror2.record_output(
+        1,
+        b"FRESH_SHELL_FIRST_LINE",
+        false,
+        "FRESH_SHELL_FIRST_LINE".into(),
+        80,
+        24,
+    );
+
+    mcp.grant(
+        "agent-reopen",
+        "host-reopen",
+        McpAction::TerminalRead,
+        GrantScope::Session {
+            session_id: "tab:host-reopen:1:2".into(),
+        },
+    )
+    .unwrap();
+    let fresh = mcp
+        .dispatcher
+        .call_tool(
+            Some("agent-reopen"),
+            "terminal_read",
+            json!({ "host_id": "host-reopen", "session_id": "tab:host-reopen:1:2" }),
+        )
+        .await;
+    assert!(!is_tool_error(&fresh));
+    let sc = &fresh["structuredContent"];
+    assert_eq!(sc["outputSeq"], json!(1));
+    assert_eq!(sc["status"], json!("online"));
+    assert!(sc["exitCode"].is_null());
+    assert_eq!(sc["visibleText"], json!("FRESH_SHELL_FIRST_LINE"));
+    assert_eq!(sc["recentOutput"], json!("FRESH_SHELL_FIRST_LINE"));
+
+    mcp.shutdown();
+}
+
+#[tokio::test]
+async fn stop_all_completes_runtime_cleanup_and_preserves_user_tabs_on_policy_save_error() {
+    let fixture = HostFixture::new();
+    let host = fixture.listen().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![fixture.record("host-fail-save", host.local_addr.port(), "mac")],
+    };
+    let mcp = isolated_service(
+        &dir,
+        &store,
+        Some(fixture.transport()),
+        Arc::new(UnavailableRemoteAppProvider),
+    );
+    enable_mcp(&mcp);
+    mcp.register_agent("agent-fs", "FS Agent").unwrap();
+    mcp.grant(
+        "agent-fs",
+        "host-fail-save",
+        McpAction::TerminalOpen,
+        GrantScope::Host,
+    )
+    .unwrap();
+
+    // Register a user-owned tab that must stay open after Stop All.
+    let user_sink = Arc::new(RecordingUserTabSink::default());
+    let user_mirror = Arc::new(TerminalMirror::new(
+        "tab:host-fail-save:1:1".into(),
+        "host-fail-save".into(),
+        TerminalOwner::UserTab,
+        100,
+        30,
+    ));
+    user_mirror.set_status(TerminalSessionStatus::Online, 1, Some("u1".into()), None, None);
+    mcp.sessions
+        .register_user_terminal_with_mirror(Arc::clone(&user_mirror), user_sink.clone());
+    mcp.grant(
+        "agent-fs",
+        "host-fail-save",
+        McpAction::TerminalRead,
+        GrantScope::Session {
+            session_id: "tab:host-fail-save:1:1".into(),
+        },
+    )
+    .unwrap();
+
+    if !host_running_elevated_windows() {
+        let opened = mcp
+            .dispatcher
+            .call_tool(
+                Some("agent-fs"),
+                "terminal_open",
+                json!({ "host_id": "host-fail-save" }),
+            )
+            .await;
+        assert!(!is_tool_error(&opened));
+    }
+
+    // Start an in-flight read against the user tab.
+    let mcp_bg = Arc::clone(&mcp);
+    let read_task = tokio::spawn(async move {
+        mcp_bg
+            .dispatcher
+            .call_tool(
+                Some("agent-fs"),
+                "terminal_read",
+                json!({
+                    "host_id": "host-fail-save",
+                    "session_id": "tab:host-fail-save:1:1",
+                    "after_seq": 999,
+                    "wait_ms": 8000
+                }),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(5), async {
+        while mcp.activity.snapshot().active_operations.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Force policy persistence to fail by replacing mcp_policy.json with a directory.
+    let policy_path = dir.path().join("mcp_policy.json");
+    let _ = std::fs::remove_file(&policy_path);
+    std::fs::create_dir(&policy_path).unwrap();
+
+    let stop_result = mcp.emergency_stop_all_async().await;
+    assert!(stop_result.is_err(), "persistence failure must be surfaced to caller");
+
+    // Runtime cleanup MUST still have completed fully!
+    assert!(!mcp.policy.is_enabled());
+    assert!(mcp.policy.is_emergency_stopped());
+    assert!(!mcp.is_listening());
+    assert!(!mcp.socket_path().exists());
+
+    let cancelled = timeout(Duration::from_secs(2), read_task)
+        .await
+        .expect("in-flight read must cancel even when policy save fails")
+        .unwrap();
+    assert!(is_tool_error(&cancelled));
+    assert_eq!(reason_code(&cancelled), "emergency_stopped");
+
+    let next = mcp
+        .dispatcher
+        .call_tool(
+            Some("agent-fs"),
+            "terminal_read",
+            json!({ "host_id": "host-fail-save", "session_id": "tab:host-fail-save:1:1" }),
+        )
+        .await;
+    assert!(is_tool_error(&next));
+    assert_eq!(reason_code(&next), "emergency_stopped");
+
+    fixture.until_no_shells().await;
+    assert!(!user_sink.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn concurrent_terminal_close_wakes_long_read_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![PairedHostRecord {
+            host_id: "host-wake".into(),
+            host_name: "WakeHost".into(),
+            address: "127.0.0.1".into(),
+            port: 39450,
+            cert_fingerprint: "fp-wake".into(),
+            auth_token: "tok-wake".into(),
+            clipboard_enabled: false,
+            selected_display_id: None,
+            client_id: None,
+        }],
+    };
+    let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
+    enable_mcp(&mcp);
+    mcp.register_agent("agent-wake", "Wake Agent").unwrap();
+
+    let sink = Arc::new(RecordingUserTabSink::default());
+    let mirror = Arc::new(TerminalMirror::new(
+        "tab:host-wake:1:1".into(),
+        "host-wake".into(),
+        TerminalOwner::UserTab,
+        80,
+        24,
+    ));
+    mirror.set_status(TerminalSessionStatus::Online, 1, Some("w1".into()), None, None);
+    mcp.sessions
+        .register_user_terminal_with_mirror(Arc::clone(&mirror), sink);
+
+    mcp.grant(
+        "agent-wake",
+        "host-wake",
+        McpAction::TerminalRead,
+        GrantScope::Session {
+            session_id: "tab:host-wake:1:1".into(),
+        },
+    )
+    .unwrap();
+    mcp.grant(
+        "agent-wake",
+        "host-wake",
+        McpAction::TerminalClose,
+        GrantScope::Session {
+            session_id: "tab:host-wake:1:1".into(),
+        },
+    )
+    .unwrap();
+
+    let mcp_bg = Arc::clone(&mcp);
+    let read_task = tokio::spawn(async move {
+        mcp_bg
+            .dispatcher
+            .call_tool(
+                Some("agent-wake"),
+                "terminal_read",
+                json!({
+                    "host_id": "host-wake",
+                    "session_id": "tab:host-wake:1:1",
+                    "after_seq": 999,
+                    "wait_ms": 8000
+                }),
+            )
+            .await
+    });
+
+    timeout(Duration::from_secs(5), async {
+        while mcp.activity.snapshot().active_operations.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let start = tokio::time::Instant::now();
+    let closed = mcp
+        .dispatcher
+        .call_tool(
+            Some("agent-wake"),
+            "terminal_close",
+            json!({ "host_id": "host-wake", "session_id": "tab:host-wake:1:1" }),
+        )
+        .await;
+    assert!(!is_tool_error(&closed));
+
+    let read_res = timeout(Duration::from_secs(2), read_task)
+        .await
+        .expect("long read must wake immediately on concurrent close")
+        .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(is_tool_error(&read_res));
+    assert!(matches!(
+        reason_code(&read_res),
+        "session_closed" | "session_not_found"
+    ));
+
+    mcp.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn piped_eof_drains_final_response_and_notifications_cancelled_aborts_open() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    use tokio::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    // Accept TCP connections but never complete TLS/Welcome so terminal_open stays in flight.
+    let hanging = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_port = hanging.local_addr().unwrap().port();
+    let _accept_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = hanging.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![PairedHostRecord {
+            host_id: "host-hang".into(),
+            host_name: "HangHost".into(),
+            address: "127.0.0.1".into(),
+            port: hang_port,
+            cert_fingerprint: "fp-hang".into(),
+            auth_token: "tok-hang".into(),
+            clipboard_enabled: false,
+            selected_display_id: None,
+            client_id: None,
+        }],
+    };
+    let transport: Arc<dyn HostTransport> = Arc::new(DeskPaneTransport(IrohTransport::new(
+        dir.path().join("client.key"),
+    )));
+    let mcp = isolated_service(
+        &dir,
+        &store,
+        Some(transport),
+        Arc::new(UnavailableRemoteAppProvider),
+    );
+    mcp.set_enabled(true).unwrap();
+    mcp.register_agent("eof-agent", "EOF Agent").unwrap();
+    mcp.grant("eof-agent", "host-hang", McpAction::QueryDevices, GrantScope::Host)
+        .unwrap();
+    mcp.grant("eof-agent", "host-hang", McpAction::TerminalOpen, GrantScope::Host)
+        .unwrap();
+
+    // 1. Piped EOF test via real --mcp-stdio binary: write 2 requests, close stdin immediately,
+    //    and verify BOTH final JSON-RPC responses arrive before exit.
+    let bin = env!("CARGO_BIN_EXE_deskpane-gpui");
+    let mut child = Command::new(bin)
+        .args([
+            "--mcp-stdio",
+            "--agent",
+            "eof-agent",
+            "--socket",
+            mcp.socket_path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{}}}\n",
+            )
+            .await
+            .unwrap();
+        stdin.flush().await.unwrap();
+        // Dropping stdin immediately sends EOF.
+    }
+    let output = timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("--mcp-stdio must drain final responses and exit on piped EOF")
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "expected both responses before EOF exit: {stdout}");
+    assert!(lines.iter().any(|v| v["id"] == 2 && v["result"]["isError"] == json!(false)));
+
+    // 2. Request-scoped cancellation via `notifications/cancelled` aborts hanging terminal_open.
+    let stream = UnixStream::connect(mcp.socket_path()).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    write_half
+        .write_all(
+            b"{\"deskpaneMcpAgent\":\"eof-agent\"}\n{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"terminal_open\",\"arguments\":{\"host_id\":\"host-hang\"}}}\n",
+        )
+        .await
+        .unwrap();
+    write_half.flush().await.unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        while !mcp
+            .activity
+            .snapshot()
+            .active_operations
+            .iter()
+            .any(|op| op.request_id == Some(json!(42)))
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("terminal_open should register with request_id=42");
+
+    let start = tokio::time::Instant::now();
+    write_half
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":42}}\n",
+        )
+        .await
+        .unwrap();
+    write_half.flush().await.unwrap();
+
+    let mut line = String::new();
+    timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .expect("cancelled terminal_open must reply immediately")
+        .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(resp["id"], json!(42));
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert_eq!(
+        resp["result"]["structuredContent"]["reasonCode"],
+        json!("client_cancelled")
+    );
+    assert!(mcp.sessions.list_all_terminal_sessions_for_ui().is_empty());
+
+    mcp.shutdown();
+}
+
+#[tokio::test]
+async fn owner_reclamation_natural_exit_cleanup_and_remote_resize_wrapping() {
+    let fixture = HostFixture::new();
+    let host = fixture.listen().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![fixture.record("host-own", host.local_addr.port(), "mac")],
+    };
+    let mcp = isolated_service(
+        &dir,
+        &store,
+        Some(fixture.transport()),
+        Arc::new(UnavailableRemoteAppProvider),
+    );
+    enable_mcp(&mcp);
+    mcp.register_agent("owner-agent", "Owner").unwrap();
+    mcp.register_agent("other-agent", "Other").unwrap();
+    let owner_open = mcp
+        .grant("owner-agent", "host-own", McpAction::TerminalOpen, GrantScope::Host)
+        .unwrap();
+    mcp.grant("other-agent", "host-own", McpAction::TerminalOpen, GrantScope::Host)
+        .unwrap();
+
+    if host_running_elevated_windows() {
+        mcp.shutdown();
+        return;
+    }
+
+    // 1. owner-agent opens a terminal. Revoking owner-agent's TerminalOpen grant
+    //    must immediately reclaim that shell even though other-agent still has TerminalOpen!
+    let opened_1 = mcp
+        .dispatcher
+        .call_tool(
+            Some("owner-agent"),
+            "terminal_open",
+            json!({ "host_id": "host-own" }),
+        )
+        .await;
+    assert!(!is_tool_error(&opened_1));
+    assert_eq!(mcp.sessions.list_all_terminal_sessions_for_ui().len(), 1);
+
+    mcp.revoke_grant(&owner_open.grant_id).unwrap();
+    assert!(
+        mcp.sessions.list_all_terminal_sessions_for_ui().is_empty(),
+        "revoking owner's last grant must immediately remove its MCP terminal"
+    );
+    fixture.until_no_shells().await;
+
+    // 2. Open a second terminal, test remote resize wrapping, then natural `exit 0` cleanup.
+    let opened_2 = mcp
+        .dispatcher
+        .call_tool(
+            Some("other-agent"),
+            "terminal_open",
+            json!({ "host_id": "host-own", "cols": 80, "rows": 24 }),
+        )
+        .await;
+    assert!(!is_tool_error(&opened_2));
+    let sid_2 = opened_2["structuredContent"]["session"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    mcp.grant(
+        "other-agent",
+        "host-own",
+        McpAction::TerminalRead,
+        GrantScope::Session {
+            session_id: sid_2.clone(),
+        },
+    )
+    .unwrap();
+    mcp.grant(
+        "other-agent",
+        "host-own",
+        McpAction::TerminalWrite,
+        GrantScope::Session {
+            session_id: sid_2.clone(),
+        },
+    )
+    .unwrap();
+
+    // Resize to 24x10 and print a 36-char marker so it must wrap across lines at col 24.
+    let resized = mcp
+        .dispatcher
+        .call_tool(
+            Some("other-agent"),
+            "terminal_write",
+            json!({
+                "host_id": "host-own",
+                "session_id": sid_2,
+                "resize": { "cols": 24, "rows": 10 },
+                "text": shell_echo_cmd("WRAP_MARKER_AAAAAAAAAAAAAAAA", "BBBBBBBBBB"),
+                "press_enter": true
+            }),
+        )
+        .await;
+    assert!(!is_tool_error(&resized));
+
+    let mut wrapped_ok = false;
+    let mut after_seq = 0u64;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while tokio::time::Instant::now() < deadline {
+        let snap = mcp
+            .dispatcher
+            .call_tool(
+                Some("other-agent"),
+                "terminal_read",
+                json!({
+                    "host_id": "host-own",
+                    "session_id": sid_2,
+                    "after_seq": after_seq,
+                    "wait_ms": 400
+                }),
+            )
+            .await;
+        assert!(!is_tool_error(&snap));
+        let sc = &snap["structuredContent"];
+        after_seq = sc["outputSeq"].as_u64().unwrap_or(after_seq);
+        let cols = sc["cols"].as_u64().unwrap_or(0);
+        let visible = sc["visibleText"].as_str().unwrap_or("");
+        if cols == 24
+            && visible.contains("WRAP_MARKER_")
+            && visible.lines().all(|line| line.chars().count() <= 24)
+        {
+            wrapped_ok = true;
+            break;
+        }
+    }
+    assert!(wrapped_ok, "expected emulator dimensions and wrapping to match remote resize (24 cols)");
+
+    // Natural `exit 0` removes the ended session from list_sessions and revokes session grants.
+    let _ = mcp
+        .dispatcher
+        .call_tool(
+            Some("other-agent"),
+            "terminal_write",
+            json!({
+                "host_id": "host-own",
+                "session_id": sid_2,
+                "text": "exit 0",
+                "press_enter": true
+            }),
+        )
+        .await;
+    fixture.until_no_shells().await;
+    timeout(Duration::from_secs(5), async {
+        while !mcp.sessions.list_all_terminal_sessions_for_ui().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("naturally exited MCP terminal should be removed from session list");
+    assert!(
+        !mcp.policy.has_any_session_grant("host-own", &sid_2),
+        "session grants should be revoked when the MCP shell exits"
+    );
+
+    mcp.shutdown();
+}
+
+struct QueuedUserTabSink {
+    queued_writes: Mutex<Vec<(Vec<u8>, Option<OutboundGuard>)>>,
+    queued_closes: Mutex<Vec<Option<OutboundGuard>>>,
+    executed_writes: Mutex<Vec<Vec<u8>>>,
+    executed_close: AtomicBool,
+}
+
+impl Default for QueuedUserTabSink {
+    fn default() -> Self {
+        Self {
+            queued_writes: Mutex::new(Vec::new()),
+            queued_closes: Mutex::new(Vec::new()),
+            executed_writes: Mutex::new(Vec::new()),
+            executed_close: AtomicBool::new(false),
+        }
+    }
+}
+
+impl QueuedUserTabSink {
+    fn flush(&self) {
+        for (bytes, guard) in std::mem::take(&mut *self.queued_writes.lock()) {
+            if guard.as_ref().is_none_or(|allow| allow()) {
+                self.executed_writes.lock().push(bytes);
+            }
+        }
+        for guard in std::mem::take(&mut *self.queued_closes.lock()) {
+            if guard.as_ref().is_none_or(|allow| allow()) {
+                self.executed_close.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+impl TerminalSink for QueuedUserTabSink {
+    fn send_input(&self, bytes: &[u8]) -> Result<(), InputRejected> {
+        self.queued_writes.lock().push((bytes.to_vec(), None));
+        Ok(())
+    }
+
+    fn send_input_guarded(
+        &self,
+        bytes: &[u8],
+        allow: OutboundGuard,
+    ) -> Result<(), InputRejected> {
+        self.queued_writes.lock().push((bytes.to_vec(), Some(allow)));
+        Ok(())
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) {}
+
+    fn close(&self) {
+        self.queued_closes.lock().push(None);
+    }
+
+    fn close_guarded(&self, allow: OutboundGuard) -> bool {
+        if !allow() {
+            return false;
+        }
+        self.queued_closes.lock().push(Some(allow));
+        true
+    }
+}
+
+#[tokio::test]
+async fn queued_user_tab_actions_drop_after_revocation_and_stop_all_while_user_input_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![PairedHostRecord {
+            host_id: "host-q".into(),
+            host_name: "QueueHost".into(),
+            address: "127.0.0.1".into(),
+            port: 39450,
+            cert_fingerprint: "fp-q".into(),
+            auth_token: "tok-q".into(),
+            clipboard_enabled: false,
+            selected_display_id: None,
+            client_id: None,
+        }],
+    };
+    let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
+    enable_mcp(&mcp);
+    mcp.register_agent("agent-q", "Queue Agent").unwrap();
+
+    let sink = Arc::new(QueuedUserTabSink::default());
+    let mirror = Arc::new(TerminalMirror::new(
+        "tab:host-q:1:1".into(),
+        "host-q".into(),
+        TerminalOwner::UserTab,
+        80,
+        24,
+    ));
+    mirror.set_status(TerminalSessionStatus::Online, 1, Some("q1".into()), None, None);
+    mcp.sessions
+        .register_user_terminal_with_mirror(Arc::clone(&mirror), sink.clone());
+
+    let write_grant = mcp
+        .grant(
+            "agent-q",
+            "host-q",
+            McpAction::TerminalWrite,
+            GrantScope::Session {
+                session_id: "tab:host-q:1:1".into(),
+            },
+        )
+        .unwrap();
+    mcp.grant(
+        "agent-q",
+        "host-q",
+        McpAction::TerminalClose,
+        GrantScope::Session {
+            session_id: "tab:host-q:1:1".into(),
+        },
+    )
+    .unwrap();
+
+    // Agent queues a write and a close while authorized; user also queues normal input.
+    let w = mcp
+        .dispatcher
+        .call_tool(
+            Some("agent-q"),
+            "terminal_write",
+            json!({
+                "host_id": "host-q",
+                "session_id": "tab:host-q:1:1",
+                "text": "AGENT_QUEUED_WRITE",
+                "press_enter": true
+            }),
+        )
+        .await;
+    assert!(!is_tool_error(&w));
+    sink.send_input(b"USER_OWN_INPUT\r").unwrap();
+
+    // Revoke write grant BEFORE the queued frames drain.
+    mcp.revoke_grant(&write_grant.grant_id).unwrap();
+
+    // Also queue a close, then trigger Stop All BEFORE it runs on the UI loop.
+    let c = mcp
+        .dispatcher
+        .call_tool(
+            Some("agent-q"),
+            "terminal_close",
+            json!({ "host_id": "host-q", "session_id": "tab:host-q:1:1" }),
+        )
+        .await;
+    assert!(!is_tool_error(&c));
+    mcp.emergency_stop_all_async().await.unwrap();
+
+    // Now drain the queue: agent's revoked write and stopped close MUST NOT execute,
+    // while the user's own input STILL executes!
+    sink.flush();
+    let executed = sink.executed_writes.lock().clone();
+    assert_eq!(executed, vec![b"USER_OWN_INPUT\r".to_vec()]);
+    assert!(!sink.executed_close.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn audit_records_all_methods_invalid_args_and_paused_desktop_control_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStoreData {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        hosts: vec![PairedHostRecord {
+            host_id: "host-aud".into(),
+            host_name: "AuditHost".into(),
+            address: "127.0.0.1".into(),
+            port: 39450,
+            cert_fingerprint: "fp-aud".into(),
+            auth_token: "tok-aud".into(),
+            clipboard_enabled: false,
+            selected_display_id: None,
+            client_id: None,
+        }],
+    };
+    let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
+    enable_mcp(&mcp);
+    mcp.register_agent("agent-aud", "Audit Agent").unwrap();
+    mcp.grant("agent-aud", "host-aud", McpAction::QuerySessions, GrantScope::Host)
+        .unwrap();
+
+    // Desktop with desired=Controlling but host control paused must report "paused".
+    let effective_paused = ControlState::effective(ControlState::Controlling, true, true, false);
+    assert_eq!(effective_paused, ControlState::Paused);
+    mcp.set_desktop_session(Some(DesktopSessionSnapshot {
+        host_id: "host-aud".into(),
+        control_state: effective_paused,
+    }));
+    let sessions = mcp
+        .dispatcher
+        .call_tool(
+            Some("agent-aud"),
+            "list_sessions",
+            json!({ "host_id": "host-aud" }),
+        )
+        .await;
+    assert!(!is_tool_error(&sessions));
+    assert_eq!(
+        sessions["structuredContent"]["sessions"][0]["status"],
+        json!("paused")
+    );
+
+    // Every JSON-RPC method (ping, tools/list, notifications/cancelled, unknown method,
+    // and invalid_arguments on terminal_write) must increment the audit log without leaking args.
+    let count_before = mcp.audit.recent(200).len();
+    let _ = mcp
+        .dispatcher
+        .handle_request(
+            Some("agent-aud"),
+            JsonRpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(10)),
+                method: "ping".into(),
+                params: json!({}),
+            },
+        )
+        .await;
+    let _ = mcp
+        .dispatcher
+        .handle_request(
+            Some("agent-aud"),
+            JsonRpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(11)),
+                method: "tools/list".into(),
+                params: json!({}),
+            },
+        )
+        .await;
+    let _ = mcp
+        .dispatcher
+        .handle_request(
+            Some("agent-aud"),
+            JsonRpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: None,
+                method: "notifications/cancelled".into(),
+                params: json!({ "requestId": 999 }),
+            },
+        )
+        .await;
+    let _ = mcp
+        .dispatcher
+        .handle_request(
+            Some("agent-aud"),
+            JsonRpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(12)),
+                method: "no_such_method".into(),
+                params: json!({}),
+            },
+        )
+        .await;
+    let invalid = mcp
+        .dispatcher
+        .call_tool(
+            Some("agent-aud"),
+            "terminal_write",
+            json!({
+                "host_id": "host-aud",
+                "session_id": "tab:host-aud:1:1",
+                "extra_secret": "INVALID_ARG_CANARY_88421"
+            }),
+        )
+        .await;
+    assert!(is_tool_error(&invalid));
+    assert_eq!(reason_code(&invalid), "invalid_arguments");
+
+    let count_after = mcp.audit.recent(200).len();
+    assert!(
+        count_after >= count_before + 5,
+        "expected audit records for ping, tools/list, cancel, unknown method, and invalid_arguments"
+    );
+    let audit_text = std::fs::read_to_string(dir.path().join("mcp_audit.jsonl")).unwrap();
+    assert!(!audit_text.contains("INVALID_ARG_CANARY_88421"));
+
+    mcp.shutdown();
 }

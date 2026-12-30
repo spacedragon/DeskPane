@@ -7,15 +7,23 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::activity::{ActivityTracker, CancelReason};
+use super::activity::{ActivityTracker, CancelReason, CancellationHandle};
 use super::audit::{AuditLogger, AuditOutcome};
 use super::policy::{DenialReason, GrantScope, McpAction, McpPolicyEngine};
 use super::remote_app::{
     MouseButton, RemoteAppError, RemoteAppProvider, WindowKeyEvent, WindowMouseEvent,
 };
-use super::sessions::{ResumeGate, SessionKind, SessionRegistry, TerminalOpError};
+use super::sessions::{EndedCallback, ResumeGate, SessionKind, SessionRegistry, TerminalOpError};
+use crate::transport::OutboundGuard;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Connection- and request-level metadata used for scoped cancellation.
+#[derive(Debug, Clone, Default)]
+pub struct RequestContext {
+    pub connection_id: Option<u64>,
+    pub request_id: Option<Value>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcRequest {
@@ -287,6 +295,38 @@ impl McpDispatcher {
         agent_id: Option<&str>,
         request: JsonRpcRequest,
     ) -> Option<JsonRpcResponse> {
+        self.handle_request_with_context(agent_id, None, request)
+            .await
+    }
+
+    pub async fn handle_request_with_context(
+        &self,
+        agent_id: Option<&str>,
+        connection_id: Option<u64>,
+        request: JsonRpcRequest,
+    ) -> Option<JsonRpcResponse> {
+        if request.method == "notifications/cancelled" {
+            if let Some(target_id) = request.params.get("requestId") {
+                self.activity.cancel_request(
+                    connection_id,
+                    target_id,
+                    CancelReason::ClientCancelled,
+                );
+            }
+            self.audit.record_agent_action(
+                agent_id,
+                None,
+                None,
+                "notifications/cancelled",
+                AuditOutcome::Control,
+                "client_cancelled",
+            );
+            return None;
+        }
+        if request.method == "notifications/initialized" && request.id.is_none() {
+            return None;
+        }
+
         let id = request.id?;
         match request.method.as_str() {
             "initialize" => {
@@ -333,7 +373,17 @@ impl McpDispatcher {
                     }),
                 ))
             }
-            "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
+            "ping" => {
+                self.audit.record_agent_action(
+                    agent_id,
+                    None,
+                    None,
+                    "ping",
+                    AuditOutcome::Allowed,
+                    "ok",
+                );
+                Some(JsonRpcResponse::ok(id, json!({})))
+            }
             "tools/list" => {
                 if !self.policy.is_enabled() {
                     let reason = if self.policy.is_emergency_stopped() {
@@ -341,6 +391,14 @@ impl McpDispatcher {
                     } else {
                         DenialReason::McpDisabled
                     };
+                    self.audit.record_agent_action(
+                        agent_id,
+                        None,
+                        None,
+                        "tools/list",
+                        AuditOutcome::Denied,
+                        reason.reason_code(),
+                    );
                     return Some(JsonRpcResponse::err(
                         id,
                         -32001,
@@ -348,6 +406,14 @@ impl McpDispatcher {
                         Some(json!({ "reasonCode": reason.reason_code() })),
                     ));
                 }
+                self.audit.record_agent_action(
+                    agent_id,
+                    None,
+                    None,
+                    "tools/list",
+                    AuditOutcome::Allowed,
+                    "ok",
+                );
                 Some(JsonRpcResponse::ok(
                     id,
                     json!({ "tools": self.tool_definitions() }),
@@ -355,6 +421,14 @@ impl McpDispatcher {
             }
             "tools/call" => {
                 let Some(tool_name) = request.params.get("name").and_then(Value::as_str) else {
+                    self.audit.record_agent_action(
+                        agent_id,
+                        None,
+                        None,
+                        "tools/call",
+                        AuditOutcome::Error,
+                        "invalid_arguments",
+                    );
                     return Some(JsonRpcResponse::err(
                         id,
                         -32602,
@@ -367,19 +441,44 @@ impl McpDispatcher {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let result = self.call_tool(agent_id, tool_name, args).await;
+                let ctx = RequestContext {
+                    connection_id,
+                    request_id: Some(id.clone()),
+                };
+                let result = self.call_tool_with_context(agent_id, tool_name, args, ctx).await;
                 Some(JsonRpcResponse::ok(id, result))
             }
-            _ => Some(JsonRpcResponse::err(
-                id,
-                -32601,
-                "Method not found",
-                None,
-            )),
+            _ => {
+                self.audit.record_agent_action(
+                    agent_id,
+                    None,
+                    None,
+                    "unknown_method",
+                    AuditOutcome::Denied,
+                    "method_not_found",
+                );
+                Some(JsonRpcResponse::err(
+                    id,
+                    -32601,
+                    "Method not found",
+                    None,
+                ))
+            }
         }
     }
 
     pub async fn call_tool(&self, agent_id: Option<&str>, tool_name: &str, args: Value) -> Value {
+        self.call_tool_with_context(agent_id, tool_name, args, RequestContext::default())
+            .await
+    }
+
+    pub async fn call_tool_with_context(
+        &self,
+        agent_id: Option<&str>,
+        tool_name: &str,
+        args: Value,
+        ctx: RequestContext,
+    ) -> Value {
         let Some(agent_id) = agent_id.map(str::trim).filter(|s| !s.is_empty()) else {
             self.audit.record_agent_action(
                 None,
@@ -395,19 +494,33 @@ impl McpDispatcher {
             );
         };
 
-        match tool_name {
-            "list_devices" => self.tool_list_devices(agent_id).await,
-            "list_sessions" => self.tool_list_sessions(agent_id, args).await,
-            "terminal_open" => self.tool_terminal_open(agent_id, args).await,
-            "terminal_read" => self.tool_terminal_read(agent_id, args).await,
-            "terminal_write" => self.tool_terminal_write(agent_id, args).await,
-            "terminal_close" => self.tool_terminal_close(agent_id, args).await,
-            "list_apps" => self.tool_list_apps(agent_id, args).await,
-            "launch_app" => self.tool_launch_app(agent_id, args).await,
-            "attach_window" => self.tool_attach_window(agent_id, args).await,
-            "capture_window" => self.tool_capture_window(agent_id, args).await,
-            "mouse_click" => self.tool_mouse_click(agent_id, args).await,
-            "key_press" => self.tool_key_press(agent_id, args).await,
+        let host_hint = args
+            .get("host_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let session_hint = args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let audit_before = self.audit.recent(1).first().map_or(0, |r| r.event_id);
+
+        let response = match tool_name {
+            "list_devices" => self.tool_list_devices(agent_id, &ctx).await,
+            "list_sessions" => self.tool_list_sessions(agent_id, args, &ctx).await,
+            "terminal_open" => self.tool_terminal_open(agent_id, args, &ctx).await,
+            "terminal_read" => self.tool_terminal_read(agent_id, args, &ctx).await,
+            "terminal_write" => self.tool_terminal_write(agent_id, args, &ctx).await,
+            "terminal_close" => self.tool_terminal_close(agent_id, args, &ctx).await,
+            "list_apps" => self.tool_list_apps(agent_id, args, &ctx).await,
+            "launch_app" => self.tool_launch_app(agent_id, args, &ctx).await,
+            "attach_window" => self.tool_attach_window(agent_id, args, &ctx).await,
+            "capture_window" => self.tool_capture_window(agent_id, args, &ctx).await,
+            "mouse_click" => self.tool_mouse_click(agent_id, args, &ctx).await,
+            "key_press" => self.tool_key_press(agent_id, args, &ctx).await,
             _ => {
                 self.audit.record_agent_action(
                     Some(agent_id),
@@ -419,10 +532,63 @@ impl McpDispatcher {
                 );
                 tool_error("unknown_tool", "Unknown MCP tool")
             }
+        };
+
+        // Guarantee every tool call—including argument validation failures—is
+        // centrally audited with redacted identifiers and fixed reason codes.
+        let audit_after = self.audit.recent(1).first().map_or(0, |r| r.event_id);
+        if audit_after == audit_before {
+            let outcome = if response
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                AuditOutcome::Error
+            } else {
+                AuditOutcome::Allowed
+            };
+            let code = match response
+                .get("structuredContent")
+                .and_then(|v| v.get("reasonCode"))
+                .and_then(Value::as_str)
+            {
+                Some("invalid_arguments") => "invalid_arguments",
+                Some("unknown_tool") => "unknown_tool",
+                _ if outcome == AuditOutcome::Allowed => "ok",
+                _ => "tool_error",
+            };
+            self.audit.record_agent_action(
+                Some(agent_id),
+                host_hint.as_deref(),
+                session_hint.as_deref(),
+                static_tool_name(tool_name),
+                outcome,
+                code,
+            );
         }
+
+        response
     }
 
-    async fn tool_list_devices(&self, agent_id: &str) -> Value {
+    fn make_outbound_guard(
+        &self,
+        agent_id: &str,
+        host_id: &str,
+        action: McpAction,
+        scope: &GrantScope,
+        cancel: CancellationHandle,
+    ) -> OutboundGuard {
+        let policy = Arc::clone(&self.policy);
+        let agent_id = agent_id.to_string();
+        let host_id = host_id.to_string();
+        let scope = scope.clone();
+        Arc::new(move || {
+            !cancel.is_cancelled()
+                && policy.authorize(&agent_id, &host_id, action, &scope).is_ok()
+        })
+    }
+
+    async fn tool_list_devices(&self, agent_id: &str, ctx: &RequestContext) -> Value {
         let allowed_hosts = match self
             .policy
             .authorized_hosts_for_query(agent_id, McpAction::QueryDevices)
@@ -441,7 +607,9 @@ impl McpDispatcher {
             }
         };
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             None,
             None,
@@ -464,7 +632,7 @@ impl McpDispatcher {
         tool_ok(json!({ "devices": devices }))
     }
 
-    async fn tool_list_sessions(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_list_sessions(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let filter_host = args
             .get("host_id")
             .and_then(Value::as_str)
@@ -510,7 +678,9 @@ impl McpDispatcher {
             }
         };
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             filter_host.clone(),
             None,
@@ -560,7 +730,7 @@ impl McpDispatcher {
         tool_ok(json!({ "sessions": sessions }))
     }
 
-    async fn tool_terminal_open(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_terminal_open(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let Some(host_id) = required_str(&args, "host_id") else {
             return tool_error("invalid_arguments", "Missing required host_id");
         };
@@ -597,7 +767,9 @@ impl McpDispatcher {
             );
         }
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             Some(host_id.clone()),
             None,
@@ -615,9 +787,26 @@ impl McpDispatcher {
                         .is_ok())
         });
 
+        let policy_for_end = Arc::clone(&self.policy);
+        let activity_for_end = Arc::clone(&self.activity);
+        let on_ended: EndedCallback = Arc::new(move |h: &str, s: &str| {
+            let _ = policy_for_end.revoke_session(h, s);
+            activity_for_end.cancel_matching(CancelReason::SessionClosed, |op| {
+                op.host_id.as_deref() == Some(h) && op.session_id.as_deref() == Some(s)
+            });
+        });
+
         match self
             .sessions
-            .open_mcp_terminal(&host_id, cols, rows, resume_gate, guard.cancellation())
+            .open_mcp_terminal(
+                agent_id.to_string(),
+                &host_id,
+                cols,
+                rows,
+                resume_gate,
+                on_ended,
+                guard.cancellation(),
+            )
             .await
         {
             Ok(session) => {
@@ -628,9 +817,12 @@ impl McpDispatcher {
                     McpAction::TerminalOpen,
                     &GrantScope::Host,
                 ) {
-                    let _ = self
-                        .sessions
-                        .close_terminal(&host_id, &session.session_id, &guard.cancellation());
+                    let _ = self.sessions.close_terminal(
+                        &host_id,
+                        &session.session_id,
+                        Arc::new(|| true),
+                        &guard.cancellation(),
+                    );
                     self.audit.record_agent_action(
                         Some(agent_id),
                         Some(&host_id),
@@ -661,7 +853,7 @@ impl McpDispatcher {
         }
     }
 
-    async fn tool_terminal_read(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_terminal_read(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let Some(host_id) = required_str(&args, "host_id") else {
             return tool_error("invalid_arguments", "Missing required host_id");
         };
@@ -689,7 +881,9 @@ impl McpDispatcher {
             return tool_error(reason.reason_code(), reason.message());
         }
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
@@ -738,7 +932,7 @@ impl McpDispatcher {
         }
     }
 
-    async fn tool_terminal_write(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_terminal_write(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let Some(host_id) = required_str(&args, "host_id") else {
             return tool_error("invalid_arguments", "Missing required host_id");
         };
@@ -781,7 +975,9 @@ impl McpDispatcher {
             return tool_error(reason.reason_code(), reason.message());
         }
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
@@ -789,6 +985,13 @@ impl McpDispatcher {
             McpAction::TerminalWrite,
         );
         let cancel = guard.cancellation();
+        let allow = self.make_outbound_guard(
+            agent_id,
+            &host_id,
+            McpAction::TerminalWrite,
+            &scope,
+            cancel.clone(),
+        );
 
         // Re-check authorization immediately before transmitting to the Host.
         if let Err(reason) =
@@ -807,9 +1010,14 @@ impl McpDispatcher {
         }
 
         if let Some((cols, rows)) = resize
-            && let Err(err) = self
-                .sessions
-                .resize_terminal(&host_id, &session_id, cols, rows, &cancel)
+            && let Err(err) = self.sessions.resize_terminal(
+                &host_id,
+                &session_id,
+                cols,
+                rows,
+                allow.clone(),
+                &cancel,
+            )
         {
             return self.audit_terminal_error(
                 agent_id,
@@ -833,7 +1041,7 @@ impl McpDispatcher {
         } else {
             match self
                 .sessions
-                .write_terminal(&host_id, &session_id, &payload, &cancel)
+                .write_terminal(&host_id, &session_id, &payload, allow, &cancel)
             {
                 Ok(n) => n,
                 Err(err) => {
@@ -862,7 +1070,7 @@ impl McpDispatcher {
         }))
     }
 
-    async fn tool_terminal_close(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_terminal_close(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let Some(host_id) = required_str(&args, "host_id") else {
             return tool_error("invalid_arguments", "Missing required host_id");
         };
@@ -888,19 +1096,34 @@ impl McpDispatcher {
             return tool_error(reason.reason_code(), reason.message());
         }
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
             None,
             McpAction::TerminalClose,
         );
+        let cancel = guard.cancellation();
+        let allow = self.make_outbound_guard(
+            agent_id,
+            &host_id,
+            McpAction::TerminalClose,
+            &scope,
+            cancel.clone(),
+        );
 
         match self
             .sessions
-            .close_terminal(&host_id, &session_id, &guard.cancellation())
+            .close_terminal(&host_id, &session_id, allow, &cancel)
         {
             Ok(()) => {
+                self.activity.cancel_matching(CancelReason::SessionClosed, |op| {
+                    op.host_id.as_deref() == Some(host_id.as_str())
+                        && op.session_id.as_deref() == Some(session_id.as_str())
+                        && op.action != McpAction::TerminalClose
+                });
                 let _ = self.policy.revoke_session(&host_id, &session_id);
                 self.audit.record_agent_action(
                     Some(agent_id),
@@ -927,7 +1150,7 @@ impl McpDispatcher {
     // full desktop; fail-closed until P3 single-app client integration lands).
     // -------------------------------------------------------------------------
 
-    async fn tool_list_apps(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_list_apps(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let Some(host_id) = required_str(&args, "host_id") else {
             return tool_error("invalid_arguments", "Missing required host_id");
         };
@@ -960,7 +1183,9 @@ impl McpDispatcher {
             );
         }
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             Some(host_id.clone()),
             None,
@@ -990,7 +1215,7 @@ impl McpDispatcher {
         }
     }
 
-    async fn tool_launch_app(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_launch_app(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let Some(host_id) = required_str(&args, "host_id") else {
             return tool_error("invalid_arguments", "Missing required host_id");
         };
@@ -1021,7 +1246,9 @@ impl McpDispatcher {
             );
         }
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             Some(host_id.clone()),
             None,
@@ -1051,7 +1278,7 @@ impl McpDispatcher {
         }
     }
 
-    async fn tool_attach_window(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_attach_window(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let Some(host_id) = required_str(&args, "host_id") else {
             return tool_error("invalid_arguments", "Missing required host_id");
         };
@@ -1082,7 +1309,9 @@ impl McpDispatcher {
             );
         }
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             Some(host_id.clone()),
             None,
@@ -1112,7 +1341,7 @@ impl McpDispatcher {
         }
     }
 
-    async fn tool_capture_window(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_capture_window(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let Some(host_id) = required_str(&args, "host_id") else {
             return tool_error("invalid_arguments", "Missing required host_id");
         };
@@ -1142,7 +1371,9 @@ impl McpDispatcher {
             return tool_error(reason.reason_code(), reason.message());
         }
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
@@ -1184,7 +1415,7 @@ impl McpDispatcher {
         }
     }
 
-    async fn tool_mouse_click(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_mouse_click(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let Some(host_id) = required_str(&args, "host_id") else {
             return tool_error("invalid_arguments", "Missing required host_id");
         };
@@ -1233,7 +1464,9 @@ impl McpDispatcher {
             return tool_error(reason.reason_code(), reason.message());
         }
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
@@ -1293,7 +1526,7 @@ impl McpDispatcher {
         }
     }
 
-    async fn tool_key_press(&self, agent_id: &str, args: Value) -> Value {
+    async fn tool_key_press(&self, agent_id: &str, args: Value, ctx: &RequestContext) -> Value {
         let Some(host_id) = required_str(&args, "host_id") else {
             return tool_error("invalid_arguments", "Missing required host_id");
         };
@@ -1331,7 +1564,9 @@ impl McpDispatcher {
             return tool_error(reason.reason_code(), reason.message());
         }
 
-        let guard = self.activity.begin_operation(
+        let guard = self.activity.begin_operation_scoped(
+            ctx.connection_id,
+            ctx.request_id.clone(),
             agent_id,
             Some(host_id.clone()),
             Some(session_id.clone()),
