@@ -1,6 +1,6 @@
 # DeskPane Roadmap
 
-Choose a paired Host on a Mac, Windows or Linux computer and open its desktop, a terminal or a specific application as needed. This document lists existing features and the direction after that.
+From a Mac, Windows or Linux client, choose a paired Host and open its desktop, a terminal or a specific application as needed. This document lists existing features and the direction after that.
 Plans are not promises. There are no release dates, and order and scope may change.
 
 ## Current State
@@ -12,6 +12,7 @@ Plans are not promises. There are no release dates, and order and scope may chan
 | Scenes | Windows Hosts recognize office, games and media and adjust the stream. A scene can be remembered per application | Detection on Linux Hosts |
 | Independent terminal | Available on Windows and Linux Hosts, survives reconnects, included in [pairing](pairing.md). See [Independent Terminal](terminal.md) | A Linux service managed by systemd |
 | Linux Host | Runs without a desktop. KDE Wayland screen sharing is experimental and uses software encoding. Set up **System sharing** once in the app or request consent on demand from the command line. See [Linux Host](linux-host.md) | Hardware encoding, X11, single windows, verification with a real SteamOS display |
+| macOS Host | The macOS client is available. Hosting on a Mac is not implemented | [Viewing and controlling a Mac desktop from another paired device](#macos-host) |
 | Clipboard | Bidirectional plain-text sync with Windows Hosts and [image sync](windows-client.md#image-clipboard) with Windows Hosts in the foreground or as a service. Experimental bidirectional plain-text and PNG sync with an authorized [Linux Portal Host](linux-host.md) | Rich text, files. Verification of service-mode images with an installed service. Verification on physical Linux desktops. Verification of the Windows client with the real system clipboard |
 | Several clients | A Host accepts only one control session at a time. Terminals can run alongside it | Read-only viewing and takeover |
 | Virtual display | Windows Hosts with the system service add a dedicated display in the signed-in session on request, using a driver downloaded on demand. See [Virtual Display](virtual-display.md) | Verification on a real computer, macOS and Linux Hosts |
@@ -129,6 +130,14 @@ Check that three sessions running at the same time have three separate connectio
 ### P5: Enabling Capabilities per Linux Graphical Environment
 
 Record the combinations of distribution, desktop environment, graphics card and driver for Wayland and X11 separately. Verify full-screen capture, system audio, keyboard and mouse input, hardware encoding and single-window capture for each combination. Play a video with sound while dragging windows, and record the encoder actually chosen, frame rate, latency and audio/video sync. Then test screen lock, revocation, reconnecting and closing windows, and confirm that capture stops, input is released and the scope of the consent does not grow. A working full screen does not mean that single windows work. Single windows need separate tests for occlusion, dialogs and content isolation.
+
+## macOS Host
+
+**Suggested scope.** A macOS Host is planned with no assigned phase. It would let another paired device view and control the Mac desktop. The Mac user must grant Screen Recording permission to share the screen and Accessibility permission to allow remote keyboard and mouse input.
+If Screen Recording is denied or revoked, block both capture and remote input. If Accessibility is denied or revoked, block remote input. In either case, explain which permission is missing.
+
+**Acceptance.** With both permissions granted, open the Mac desktop from a paired device, drag a window and type in a text editor. Check that the picture updates and that clicks and keystrokes reach the intended target. Disconnect while holding a key or mouse button and confirm that it is released.
+Test each permission separately by denying it before connecting and revoking it during a session. Reconnect to verify that the restrictions still apply. Restore both permissions and reconnect to confirm that the picture and input work again.
 
 ## File Transfer, Drag and Drop, Virtual Desktops and Clipboard
 
