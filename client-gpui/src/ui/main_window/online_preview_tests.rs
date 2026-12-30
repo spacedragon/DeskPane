@@ -24,7 +24,46 @@ use std::{
 
 const PHASE: &str = "DESKPANE_TEST_PREVIEW_PHASE";
 
+// Exercise StartStream / StopStream over QUIC, but never capture a display.
+#[derive(Default)]
+struct Video {
+    starts: AtomicUsize,
+    stops: Arc<AtomicUsize>,
+}
+
+struct Producer {
+    stops: Arc<AtomicUsize>,
+    _sink: deskpane_host::video_stream::VideoSink,
+}
+
+impl deskpane_host::video_stream::VideoStreamProducerHandle for Producer {
+    fn request_idr(&self) {}
+    fn stop(&self) {
+        self.stops.fetch_add(1, SeqCst);
+    }
+}
+
+impl deskpane_host::video_stream::VideoStreamProvider for Video {
+    fn start_stream(
+        &self,
+        config: deskpane_media_win::StreamPipelineConfig,
+        sink: deskpane_host::video_stream::VideoSink,
+    ) -> Result<Box<dyn deskpane_host::video_stream::VideoStreamProducerHandle>, String> {
+        self.starts.fetch_add(1, SeqCst);
+        sink.push(deskpane_media_win::StreamPipelineEvent::Started {
+            stream_id: config.stream_id,
+            codec: deskpane_protocol::VideoCodec::Hevc,
+            tier: deskpane_media_win::EncoderTier::Nvenc,
+            width: 1280,
+            height: 720,
+            fps: 30,
+        });
+        Ok(Box::new(Producer { stops: self.stops.clone(), _sink: sink }))
+    }
+}
+
 struct Host {
+    video: Option<Arc<Video>>,
     store: HostStore,
     desktop: Arc<MockDesktopBackend>,
     /// Captures so far.
@@ -36,7 +75,13 @@ impl Host {
     fn new(dir: &Path) -> Self {
         let (desktop, taken) =
             (Arc::new(MockDesktopBackend::default()), Arc::new(AtomicUsize::new(0)));
-        let host = Self { store: HostStore::new(dir).unwrap(), desktop, taken, running: None };
+        let host = Self {
+            video: None,
+            store: HostStore::new(dir).unwrap(),
+            desktop,
+            taken,
+            running: None,
+        };
         host.locked(false);
         host
     }
@@ -62,6 +107,9 @@ impl Host {
             };
             let mut runtime =
                 HostRuntime::new(self.store.clone(), state, self.desktop.clone(), true, None);
+            if let Some(video) = self.video.clone() {
+                runtime.video_stream_provider = Some(video);
+            }
             runtime.file_transfer_root = Some(self.store.dir().join("test-files"));
             std::fs::create_dir_all(runtime.file_transfer_root.as_ref().unwrap()).unwrap();
             // Like the Windows service, the Host can open a desktop without
@@ -173,6 +221,7 @@ fn a_paired_host_shows_one_preview_each_time_it_is_online() {
     for phase in [
         "first",
         "headless",
+        "legacy",
         "desktop-live",
         "terminal-live",
         "files-live",
@@ -180,6 +229,8 @@ fn a_paired_host_shows_one_preview_each_time_it_is_online() {
         "files",
         "again",
         "revoked",
+        "settings",
+        "settings-restart",
     ] {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "ui::main_window::presence::online_preview_tests::client"])
@@ -239,6 +290,11 @@ fn client() {
     match phase.as_str() {
         "first" => first(&mut page, &mut host),
         "headless" => headless(&mut page, &mut host),
+        "legacy" => legacy(&mut page, &mut host),
+        "settings" => settings(&mut page, &profile),
+        "settings-restart" => page.ctrl.read_with(page.cx, |c, _| {
+            assert!(!c.keeps_last_picture() && !c.prefs_store.preview_save_pending());
+        }),
         "desktop-live" | "terminal-live" | "files-live" => withdrawn(&mut page, &mut host, &phase),
         "terminal" | "files" => refused(&mut page, &mut host, &phase),
         "again" => again(&mut page, &mut host),
@@ -353,6 +409,8 @@ fn headless(page: &mut Page, host: &mut Host) {
     use deskpane_host::desktop::DesktopBackend;
     let displays = host.desktop.list_displays().unwrap();
     host.desktop.set_displays(Vec::new());
+    let video = Arc::new(Video::default());
+    host.video = Some(video.clone());
     page.moved(host.start());
     page.check();
     wait(page, Duration::from_secs(1));
@@ -366,13 +424,28 @@ fn headless(page: &mut Page, host: &mut Host) {
     page.until("a headless session", |p| {
         p.ctrl.read_with(p.cx, |ctrl, _| ctrl.host_link().is_connected())
     });
+    assert_eq!(video.starts.load(SeqCst), 0);
+    page.ctrl.update(page.cx, |c, _| {
+        assert!(c.host_without_display());
+        c.set_display_hz(60);
+    });
     host.desktop.set_displays(displays);
-    page.until("one preview after the display appears", |p| p.preview().is_some());
+    page.until("the Host starts the session stream", |_| video.starts.load(SeqCst) == 1);
+    // Use the controller's own 3-second timer, without a manual fetch.
+    let start = Instant::now();
+    while page.preview().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(35), "no automatic preview");
+        page.cx.executor().advance_clock(Duration::from_millis(200));
+        page.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let shown = page.preview().unwrap();
     page.ctrl.update(page.cx, |ctrl, _| {
-        ctrl.video_router.network_video_active = true;
+        assert!(ctrl.network_video_active());
         ctrl.set_session_visible(false);
     });
+    page.until("the Host stops hidden video", |_| video.stops.load(SeqCst) > 0);
+    assert_eq!(video.starts.load(SeqCst), 1);
     host.desktop.set_displays(Vec::new());
     page.cx.executor().advance_clock(Duration::from_secs(41));
     page.cx.run_until_parked();
@@ -382,6 +455,105 @@ fn headless(page: &mut Page, host: &mut Host) {
     page.check();
     assert!(Arc::ptr_eq(&shown, &page.preview().unwrap()));
     assert_eq!(host.taken.load(SeqCst), 1);
+}
+
+fn settings(page: &mut Page, profile: &Path) {
+    let file = profile.join("client_prefs.json");
+    let marker = file.with_extension("previews-off");
+    if file.is_file() {
+        std::fs::rename(&file, profile.join("previous.json")).unwrap();
+    }
+    std::fs::create_dir(&file).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    page.ctrl.update(page.cx, |c, _| {
+        assert!(c.keeps_last_picture());
+        assert!(c.set_keeps_last_picture(false).is_err());
+        assert!(!c.keeps_last_picture() && c.prefs_store.preview_save_pending());
+    });
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::remove_dir(&marker).unwrap();
+    // No second click, preference edit or explicit retry.
+    page.until("the preference retry timer", |p| {
+        p.ctrl.read_with(p.cx, |c, _| !c.prefs_store.preview_save_pending())
+    });
+    assert!(file.is_file());
+    page.ctrl.read_with(page.cx, |c, _| assert!(!c.keeps_last_picture()));
+}
+
+fn legacy(page: &mut Page, host: &mut Host) {
+    use crate::transport::HostClientEvent;
+    use deskpane_protocol::{VideoHealth, VideoStreamState, VideoStreamStatus};
+
+    host.video = Some(Default::default());
+    *host.desktop.preview.lock().unwrap() = None;
+    page.moved(host.start());
+    page.check();
+    page.until("legacy preview negotiation", |p| {
+        p.ctrl.read_with(p.cx, |c, _| c.legacy_preview(c.selected_host().unwrap()))
+    });
+    page.ctrl.update(page.cx, |c, cx| c.open_or_focus_session_window(ControlState::ViewOnly, cx));
+    page.until("legacy desktop", |p| p.ctrl.read_with(p.cx, |c, _| c.host_link().is_connected()));
+    page.ctrl.update(page.cx, |c, cx| {
+        assert!(c.desktop_access.frosted_preview && c.host_client.is_current_session(1));
+        c.set_display_hz(60);
+        let report = |c: &mut AppController,
+                      cx: &mut gpui_kit::Context<AppController>,
+                      seq,
+                      ordinary,
+                      shade: Option<u8>| {
+            c.input_controller.set_video_signal_active(true);
+            let health = VideoHealth {
+                epoch: 7,
+                latest: Some(seq),
+                input_epoch: Some(3),
+                window: None,
+                repair: false,
+                ordinary,
+                preview: shade.and_then(|s| frost_bgra(128, 80, 512, &[s; 128 * 80 * 4])),
+            };
+            c.handle_host_event(
+                HostClientEvent::VideoHealth(Box::new(health), Instant::now(), 0, 1),
+                cx,
+            );
+        };
+        // The first health report resets video for the new epoch. Model
+        // decoder readiness before the eligible report that follows it.
+        report(c, cx, 7, None, None);
+        report(c, cx, 8, None, Some(60));
+        let old = c.home_preview().unwrap().0;
+        report(c, cx, 8, Some(false), None);
+        assert!(c.home_preview().is_none() && c.desktop_access.frosted_preview);
+        report(c, cx, 8, None, Some(60));
+        assert!(c.home_preview().is_none());
+        report(c, cx, 9, None, Some(110));
+        assert!(!Arc::ptr_eq(&old, &c.home_preview().unwrap().0));
+        for state in [VideoStreamState::SecureDesktopProtected, VideoStreamState::Running] {
+            let status = VideoStreamStatus {
+                stream_id: 0,
+                state,
+                codec: None,
+                encoder_name: None,
+                width: None,
+                height: None,
+                fps: None,
+                reason: None,
+                chroma: None,
+                chroma_reason: None,
+                encoder_diagnostics: None,
+            };
+            c.handle_host_event(HostClientEvent::VideoStreamStatus(status), cx);
+            assert!(c.home_preview().is_none() && c.desktop_access.frosted_preview);
+        }
+        report(c, cx, 9, None, Some(110));
+        assert!(c.home_preview().is_none());
+        report(c, cx, 10, None, None);
+        assert!(c.home_preview().is_none());
+        report(c, cx, 11, None, Some(180));
+        assert!(c.home_preview().is_some());
+        report(c, cx, 11, None, Some(180));
+        assert!(c.home_preview().is_some(), "a fresh static frame may be renewed");
+        c.exit_desktop_session("return", cx);
+    });
 }
 
 /// Revoking just one feature leaves the still; removing the pairing while
@@ -407,10 +579,11 @@ fn withdrawn(page: &mut Page, host: &mut Host, kind: &str) {
         )
     });
     let runtime = host.runtime();
-    let revoke = |page: &mut Page| {
+    let revoke = |page: &mut Page, drain: &mut dyn FnMut()| {
         assert!(shared_runtime().block_on(runtime.revoke_client(id)).unwrap());
         let start = Instant::now();
         page.until("live revocation", |p| {
+            drain();
             assert!(start.elapsed() < Duration::from_secs(8), "late revocation: {kind}");
             p.preview().is_none()
         });
@@ -423,7 +596,7 @@ fn withdrawn(page: &mut Page, host: &mut Host, kind: &str) {
             page.until("active desktop", |p| {
                 p.ctrl.read_with(p.cx, |ctrl, _| ctrl.host_link().is_connected())
             });
-            revoke(page);
+            revoke(page, &mut || {});
             page.ctrl.update(page.cx, |ctrl, cx| ctrl.exit_desktop_session("return", cx));
         }
         "terminal-live" => {
@@ -440,7 +613,7 @@ fn withdrawn(page: &mut Page, host: &mut Host, kind: &str) {
                     events.try_recv().is_ok_and(|e| matches!(e.event, ShellEvent::Ready(_)))
                 });
                 if unpair {
-                    revoke(page);
+                    revoke(page, &mut || {});
                 } else {
                     shared_runtime().block_on(runtime.set_terminal_enabled(id, false)).unwrap();
                     page.until("terminal permission", |_| {
@@ -467,20 +640,46 @@ fn withdrawn(page: &mut Page, host: &mut Host, kind: &str) {
                 page.until("active files", |_| {
                     events.try_recv().is_ok_and(|e| matches!(e.event, FileEvent::Ready(_)))
                 });
+                use crate::transport::FileTransferCommand;
+                let file = runtime.file_transfer_root.as_ref().unwrap().join("synthetic");
+                std::fs::File::create(&file).unwrap().set_len(64 * 1024 * 1024).unwrap();
+                let dest = tempfile::tempdir().unwrap();
+                assert!(files.send(FileTransferCommand::Download {
+                    transfer_id: "in-flight".into(),
+                    remote_source_path: file.to_string_lossy().into_owned(),
+                    local_dest_dir: dest.path().to_owned(),
+                    conflict_policy: deskpane_protocol::ConflictPolicy::Ask,
+                    resume_token: None,
+                }));
+                page.until("download in flight", |_| {
+                    events.try_recv().is_ok_and(|e| {
+                        let FileEvent::TransferProgress { bytes_transferred, total_bytes, .. } =
+                            e.event
+                        else {
+                            return false;
+                        };
+                        assert_eq!(
+                            bytes_transferred,
+                            deskpane_protocol::FILE_TRANSFER_MAX_CHUNK_BYTES as u64
+                        );
+                        assert_eq!(total_bytes, 64 * 1024 * 1024);
+                        true
+                    })
+                });
                 if unpair {
-                    revoke(page);
+                    revoke(page, &mut || while events.try_recv().is_ok() {});
                 } else {
                     shared_runtime()
                         .block_on(runtime.set_file_transfer_enabled(id, false))
                         .unwrap();
                     page.until("file permission", |_| {
-                        events
-                            .try_recv()
-                            .is_ok_and(|e| matches!(e.event, FileEvent::Disconnected { .. }))
+                        std::iter::from_fn(|| events.try_recv().ok())
+                            .any(|e| matches!(e.event, FileEvent::Disconnected { .. }))
                     });
                     page.tick();
                     assert!(Arc::ptr_eq(&still, &page.preview().unwrap()));
                 }
+                std::fs::remove_file(file).unwrap();
             }
         }
     }

@@ -11,6 +11,10 @@ use std::sync::Arc;
 pub(super) struct Preview {
     shown: Option<(u64, Arc<RenderImage>)>,
     retired: Option<Arc<RenderImage>>,
+    // A protected desktop invalidates the last authorized frame even when
+    // the producer resumes with the same epoch.
+    last_frame: Option<(u64, u32, u16)>,
+    needs_fresh_frame: bool,
 }
 
 impl Preview {
@@ -20,7 +24,24 @@ impl Preview {
         }
     }
 
-    pub(super) fn show(&mut self, field: FrostedPreview, session: u64) {
+    pub(super) fn protect(&mut self) {
+        self.needs_fresh_frame = true;
+        self.clear();
+    }
+
+    pub(super) fn show(&mut self, field: FrostedPreview, session: u64, epoch: u32, seq: u16) {
+        if let Some((old_session, old_epoch, old_seq)) = self.last_frame
+            && session == old_session && epoch == old_epoch
+        {
+            // A static desktop can repeat a report. After protection it
+            // must advance at least once, including across sequence wrap.
+            let advance = seq.wrapping_sub(old_seq);
+            if advance >= 0x8000 || (advance == 0 && self.needs_fresh_frame) {
+                return;
+            }
+        }
+        self.needs_fresh_frame = false;
+        self.last_frame = Some((session, epoch, seq));
         self.shown = Some((session, crate::model::last_picture::render(&field)));
     }
 

@@ -674,6 +674,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     if writer_alive {
+        if final_error.is_some() {
+            // Finish only a frame already in progress. Pending file data
+            // must not delay a revocation or leave after the grant ends.
+            *outbound.lock().unwrap() = PrioritizedOutboundQueue::default();
+        }
         let _ = writer_stop_tx.send(final_error);
         let _ = tokio::time::timeout(FINAL_WRITE_TIMEOUT, &mut writer_fut).await;
     }

@@ -179,11 +179,11 @@ impl OnlinePreviews {
                     period.image = Some((last_picture::render(&preview), time));
                     tracing::info!("blurred desktop preview ready");
                 }
-                period.check_at = Some(now + REPEAT);
+                period.check_at.get_or_insert(now + REPEAT);
             }
             Err(SnapshotError::NotNow) if period.image.is_some() => {
                 // Losing a probe says nothing about access or the display.
-                period.check_at = Some(now + REPEAT);
+                period.check_at.get_or_insert(now + REPEAT);
             }
             Err(SnapshotError::NotNow) => {
                 period.retry(now);
@@ -195,9 +195,25 @@ impl OnlinePreviews {
         }
     }
 
+    /// Preserve the still during ambiguous connection loss. If a request
+    /// predates this signal, check again once its answer arrives.
+    fn recheck(&mut self, host: &PairedHostRecord, now: Instant) -> bool {
+        let Some(p) = self.hosts.get_mut(&host.host_id).filter(|p| p.matches(host)) else {
+            return false;
+        };
+        if p.image.is_none() && p.request.is_none() {
+            return false;
+        }
+        p.check_at = Some(now);
+        p.request.is_none() && p.reachable
+    }
+
     /// A permission check uses a separate request kind that cannot capture.
     fn check(&mut self, host: &PairedHostRecord, now: Instant) -> Option<u64> {
         let p = self.hosts.get_mut(&host.host_id).filter(|p| p.matches(host) && p.reachable)?;
+        if p.image.is_none() || p.request.is_some() {
+            return None;
+        }
         p.check_at.take_if(|at| *at <= now)?;
         self.last_request += 1;
         p.request = Some(self.last_request);
@@ -243,7 +259,13 @@ impl AppController {
             while let Ok((record, reason)) = rx.recv().await {
                 if this
                     .update(cx, |ctrl, cx| {
-                        ctrl.withdraw_preview(&record, reason == SnapshotError::Revoked);
+                        if reason == snapshot::Decision::Recheck {
+                            if ctrl.previews.recheck(&record, Instant::now()) {
+                                ctrl.fetch_previews_for(Some(&record), cx);
+                            }
+                            return;
+                        }
+                        ctrl.withdraw_preview(&record, reason == snapshot::Decision::Revoked);
                         let _ = ctrl.prune_preview(cx);
                         cx.notify();
                     })
@@ -273,8 +295,11 @@ impl AppController {
     }
 
     pub(super) fn protected_preview(&mut self) {
+        // Protection invalidates pixels, not the negotiated capability. A
+        // legacy Host can send a fresh eligible frame after it resumes.
+        self.preview.protect();
         if let Some(host) = self.previews.session.clone() {
-            self.withdraw_preview(&host, false);
+            self.previews.invalidate(&host, false, Instant::now());
         }
     }
 
@@ -286,7 +311,7 @@ impl AppController {
 
     /// Older Hosts only know the optional session field. Never negotiate
     /// recurring video samples alongside a one-shot request.
-    pub(super) fn legacy_preview(&self, host: &PairedHostRecord) -> bool {
+    pub(in crate::ui) fn legacy_preview(&self, host: &PairedHostRecord) -> bool {
         let host = host.effective_pairing(&self.store_data.client_id);
         self.keeps_last_picture()
             && self
@@ -298,11 +323,18 @@ impl AppController {
 
     /// Asks the Hosts that are online and have not sent a preview yet.
     pub(in crate::ui) fn fetch_previews(&mut self, cx: &mut Context<Self>) {
+        self.fetch_previews_for(None, cx);
+    }
+
+    fn fetch_previews_for(&mut self, only: Option<&PairedHostRecord>, cx: &mut Context<Self>) {
         if !self.keeps_last_picture() {
             return;
         }
         for host in &self.store_data.hosts {
             let host = &*host.effective_pairing(&self.store_data.client_id);
+            if only.is_some_and(|pairing| !host.same_pairing(pairing)) {
+                continue;
+            }
             let now = Instant::now();
             let (request, check) = if let Some(request) = self.previews.ask(host, now) {
                 (request, false)
@@ -351,6 +383,13 @@ impl AppController {
                         Instant::now(),
                         SystemTime::now(),
                     );
+                    // A transport can close during the preceding request.
+                    // Complete the pending policy check even with no open page.
+                    if ctrl.previews.hosts.get(&pairing.host_id).is_some_and(|p| {
+                        p.image.is_some() && p.check_at.is_some_and(|at| at <= Instant::now())
+                    }) {
+                        ctrl.fetch_previews_for(Some(&pairing), cx);
+                    }
                     cx.notify();
                 });
             })
@@ -538,6 +577,37 @@ mod tests {
         p.answered("a", check, Err(Denied), now + REPEAT, SystemTime::now());
         assert!(p.image(&a).is_none());
         assert!(p.ask(&a, now + REPEAT + RETRY).is_some());
+    }
+
+    #[test]
+    fn a_lost_transfer_triggers_only_an_authorization_check() {
+        let (mut p, now, a) = (OnlinePreviews::default(), Instant::now(), host("a", "1"));
+        shown(&mut p, &a, now);
+        let still = p.image(&a).unwrap().0.clone();
+        assert!(!p.recheck(&host("a", "new"), now));
+        assert!(p.check(&a, now).is_none());
+        assert!(p.recheck(&a, now));
+        let check = p.check(&a, now).unwrap();
+        assert!(p.ask(&a, now).is_none());
+        assert!(!p.recheck(&a, now));
+        p.answered("a", check, Err(NotNow), now, SystemTime::now());
+        assert!(Arc::ptr_eq(&still, &p.image(&a).unwrap().0));
+        let check = p.check(&a, now).unwrap();
+        p.answered("a", check, Err(Revoked), now, SystemTime::now());
+        assert!(p.image(&a).is_none() && !p.recheck(&a, now));
+        assert!(p.ask(&a, now + REPEAT).is_none());
+    }
+
+    #[test]
+    fn a_pending_check_hides_the_still_until_the_same_pairing_is_verified() {
+        let (mut p, now, a) = (OnlinePreviews::default(), Instant::now(), host("a", "1"));
+        shown(&mut p, &a, now);
+        let old = p.image(&a).unwrap().0.clone();
+        let check = p.check(&a, now + REPEAT).unwrap();
+        p.answered("a", check, Err(Denied), now + REPEAT, SystemTime::now());
+        assert!(p.image(&a).is_none());
+        shown(&mut p, &a, now + REPEAT + RETRY);
+        assert!(!Arc::ptr_eq(&old, &p.image(&a).unwrap().0));
     }
 
     #[test]

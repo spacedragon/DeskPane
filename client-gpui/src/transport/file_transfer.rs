@@ -679,6 +679,7 @@ impl Attempt {
         let mut ping_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
         let mut last_rx = Instant::now();
         let mut next_read = Box::pin(deskpane_protocol::framing::read_next(reader));
+        let mut locally_closed = false;
         let mut disconnect = (tr::ft_disconnected().to_string(), None, true);
         let mut writer_alive = true;
 
@@ -725,7 +726,7 @@ impl Attempt {
                     }
                 }
                 cmd = cmd_rx.recv() => {
-                    let Some(cmd) = cmd else { break; };
+                    let Some(cmd) = cmd else { locally_closed = true; break; };
                     proceed(basis).await;
                     match cmd {
                         FileTransferCommand::ListDir { request_id, path } => {
@@ -1306,6 +1307,12 @@ impl Attempt {
                     }
                 }
             }
+        }
+
+        // An ACK write can fail before the reader sees the Host's refusal.
+        // A lost connection or a file-only refusal cannot prove revocation.
+        if !locally_closed && matches!(disconnect.1, None | Some(ErrorCode::FileTransferPermissionDenied)) {
+            self.transport.recheck_pairing(&self.record);
         }
 
         // Notify interrupted transfers as resumable (partial `.part` checkpoints stay intact).

@@ -158,11 +158,19 @@ fn every_answer_has_one_meaning() {
     assert_eq!(refusal(ErrorCode::Unsupported, ""), Unsupported);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Revoked,
+    Denied,
+    /// A transport failure can obscure the final message.
+    Recheck,
+}
+
 /// The same transport serves desktops, terminals and transfers (including
 /// clipboard transfers). Report only policy decisions, never localized text.
 pub(crate) struct Observed {
     pub transport: super::DeskPaneTransport,
-    pub decisions: async_channel::Sender<(PairedHostRecord, SnapshotError)>,
+    pub decisions: async_channel::Sender<(PairedHostRecord, Decision)>,
 }
 
 impl HostTransport for Observed {
@@ -177,19 +185,23 @@ impl HostTransport for Observed {
         self.transport.connect(target)
     }
 
+    fn recheck_pairing(&self, host: &PairedHostRecord) {
+        let _ = self.decisions.try_send((host.clone(), Decision::Recheck));
+    }
+
     fn watch_close(&self, host: &PairedHostRecord, connection: &mut super::ConnectedTransport) {
         if let Some(guard) = &mut connection.endpoint {
             let decisions = self.decisions.clone();
             let host = host.clone();
             guard.on_revoked = Some(Box::new(move || {
-                let _ = decisions.try_send((host, SnapshotError::Revoked));
+                let _ = decisions.try_send((host, Decision::Revoked));
             }));
         }
     }
 
     fn refusal(&self, host: &PairedHostRecord, error: &ErrorMessage) {
         if unpaired(error) {
-            let _ = self.decisions.try_send((host.clone(), SnapshotError::Revoked));
+            let _ = self.decisions.try_send((host.clone(), Decision::Revoked));
         } else if error.code == ErrorCode::ControlDisabled
             || error.message == "deskpane:pairing_verification_failed"
         {
@@ -198,6 +210,6 @@ impl HostTransport for Observed {
     }
 
     fn identity_changed(&self, host: &PairedHostRecord) {
-        let _ = self.decisions.try_send((host.clone(), SnapshotError::Denied));
+        let _ = self.decisions.try_send((host.clone(), Decision::Denied));
     }
 }

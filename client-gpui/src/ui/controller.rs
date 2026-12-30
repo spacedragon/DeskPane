@@ -2582,10 +2582,10 @@ impl AppController {
                         self.reset_video(Some(h.epoch), h.input_epoch);
                     }
                     self.stream.update(h, at, input);
-                    if let Some(field) = preview
+                    if let (Some(field), Some(seq)) = (preview, h.latest)
                         && self.preview_permitted(session)
                     {
-                        self.preview.show(field, session);
+                        self.preview.show(field, session, h.epoch, seq);
                     }
                     // The bounded control queue can evict messages. Reconcile the
                     // peer echo on stats windows, including after a reconnect.
@@ -2600,6 +2600,9 @@ impl AppController {
             }
             HostClientEvent::VideoStreamStatus(status) => {
                 if status.stream_id == 0 && self.network_video_active() {
+                    if status.state == VideoStreamState::SecureDesktopProtected {
+                        self.protected_preview();
+                    }
                     if self.stream.visibility.suspended() {
                         if status.state == VideoStreamState::Stopped
                             && status.reason.as_deref() == Some("stopped_by_client")
@@ -2661,7 +2664,6 @@ impl AppController {
                             self.network_video_status_note = None;
                         }
                         VideoStreamState::SecureDesktopProtected => {
-                            self.protected_preview();
                             // The empty canvas owns this transient message. A session
                             // toast outlives the outage and used to obscure recovered video.
                             self.av_sync.lock().set_protected_desktop(true);

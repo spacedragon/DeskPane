@@ -13,12 +13,12 @@ use std::{
 
 use deskpane_i18n::session_diagnostic;
 use deskpane_protocol::{
-    write_message, DesktopSnapshot, ErrorCode, ErrorMessage, FrostedPreview, Hello, MessageBody,
-    SessionRequest, WireMessage,
+    DesktopSnapshot, ErrorCode, ErrorMessage, FrostedPreview, Hello, MessageBody, SessionRequest,
+    WireMessage, write_message,
 };
 use tokio::io::AsyncWrite;
 
-use crate::session::{paired, resolve_selected_display_id, HostRuntime};
+use crate::session::{HostRuntime, paired, resolve_selected_display_id};
 
 /// Between two captures for one device. Clients wait longer than this.
 const PAUSE: Duration = Duration::from_secs(10);
@@ -81,6 +81,18 @@ pub(crate) async fn serve<S: AsyncWrite + Unpin>(
     }
 }
 
+// The receiver can retry before this thread exits. Keep exclusive access
+// throughout capture, even if the receiver times out, but not during delivery.
+fn capture_then_notify<T>(
+    slot: tokio::sync::OwnedSemaphorePermit,
+    capture: impl FnOnce() -> T,
+    notify: impl FnOnce(T),
+) {
+    let result = capture();
+    drop(slot);
+    notify(result);
+}
+
 async fn take(runtime: &HostRuntime, hello: &Hello) -> Result<FrostedPreview, Refusal> {
     let preferred = permit(runtime, hello).await?;
     if !runtime.desktop.preview_supported() {
@@ -93,12 +105,19 @@ async fn take(runtime: &HostRuntime, hello: &Hello) -> Result<FrostedPreview, Re
     let display = preferred.clone();
     std::thread::Builder::new()
         .spawn(move || {
-            let _slot = slot;
-            let _ = tx.send(desktop.list_displays().and_then(|displays| {
-                let id = resolve_selected_display_id(&displays, display.as_deref())
-                    .ok_or("there is no display")?;
-                desktop.preview(&id)
-            }));
+            capture_then_notify(
+                slot,
+                || {
+                    desktop.list_displays().and_then(|displays| {
+                        let id = resolve_selected_display_id(&displays, display.as_deref())
+                            .ok_or("there is no display")?;
+                        desktop.preview(&id)
+                    })
+                },
+                |result| {
+                    let _ = tx.send(result);
+                },
+            );
         })
         .map_err(|_| UNAVAILABLE)?;
     let preview = match tokio::time::timeout(CAPTURE_TIMEOUT, rx).await {
@@ -130,8 +149,10 @@ async fn permit(runtime: &HostRuntime, hello: &Hello) -> Result<Option<String>, 
         return Err((ErrorCode::Unauthorized, "deskpane:pairing_verification_failed"));
     }
     let mut st = runtime.state.lock().await;
-    if runtime.codes().checking.contains(&crate::short_id::key(&hello.client_id)) {
-        return Err(UNAVAILABLE);
+    if runtime.checking_pairing(&hello.client_id) {
+        // Hide a cached image as well. Capture unavailability alone would
+        // allow the client to keep it through this unverified interval.
+        return Err((ErrorCode::Unauthorized, "deskpane:pairing_verification_failed"));
     }
     if st.temporary.iter().any(|device| device.client_id == hello.client_id)
         || !paired(&mut st, hello)
@@ -154,7 +175,7 @@ mod tests {
         desktop::mock::{MockDesktopBackend, PreviewSource},
         session::handle_connection,
     };
-    use deskpane_protocol::{read_message, Capabilities, SessionRequest};
+    use deskpane_protocol::{Capabilities, SessionRequest, read_message};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     struct Host {
@@ -185,7 +206,7 @@ mod tests {
             Self { runtime, desktop, dir }
         }
 
-        async fn ask(&self, client: &str, token: &str) -> Result<FrostedPreview, ErrorCode> {
+        async fn request(&self, client: &str, token: &str, request: SessionRequest) -> MessageBody {
             let (mut stream, server) = tokio::io::duplex(64 * 1024);
             let host = tokio::spawn(handle_connection(server, self.runtime.clone()));
             let hello = Hello {
@@ -193,7 +214,7 @@ mod tests {
                 client_name: "Visitor".into(),
                 auth_token: token.into(),
                 capabilities: Capabilities { diagnostic_ids: true, ..Default::default() },
-                session: Some(SessionRequest::Snapshot),
+                session: Some(request),
             };
             write_message(&mut stream, &WireMessage::v1(MessageBody::Hello(hello))).await.unwrap();
             let answer = read_message(&mut stream).await.unwrap().unwrap().body;
@@ -201,7 +222,11 @@ mod tests {
             host.await.unwrap();
             assert!(self.runtime.active_session_client_id.lock().await.is_none());
             assert!(self.desktop.recorded_inputs().is_empty() && self.desktop.wakes() == 0);
-            match answer {
+            answer
+        }
+
+        async fn ask(&self, client: &str, token: &str) -> Result<FrostedPreview, ErrorCode> {
+            match self.request(client, token, SessionRequest::Snapshot).await {
                 MessageBody::DesktopSnapshot(answer) => Ok(answer.preview),
                 MessageBody::Error(e) => Err(e.code),
                 other => panic!("neither a preview nor a refusal: {other:?}"),
@@ -210,6 +235,53 @@ mod tests {
 
         fn retry_now(&self) {
             self.runtime.snapshots.tried.lock().unwrap().clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_is_retryable_but_revocation_is_final() {
+        let host = Host::new(Some(Box::new(|| Ok(field()))));
+        let key = crate::short_id::key("visitor");
+        host.runtime.codes().checking.insert(key);
+        for request in [SessionRequest::Snapshot, SessionRequest::CheckSnapshot] {
+            let reply = host.request("visitor", "token", request).await;
+            assert!(matches!(reply, MessageBody::Error(e)
+                if e.code == ErrorCode::Unauthorized && e.message == "deskpane:pairing_verification_failed"));
+        }
+        assert!(host.runtime.snapshots.tried.lock().unwrap().is_empty());
+        host.runtime.codes().checking.remove(&key);
+        // A successful disk check republishes the unchanged saved credential.
+        host.runtime.refresh_state().await.unwrap();
+        assert!(matches!(
+            host.request("visitor", "token", SessionRequest::CheckSnapshot).await,
+            MessageBody::SnapshotAllowed
+        ));
+        assert_eq!(host.ask("visitor", "token").await, Ok(field()));
+        host.runtime.revoke_client("visitor").await.unwrap();
+        let reply = host.request("visitor", "token", SessionRequest::CheckSnapshot).await;
+        assert!(matches!(reply, MessageBody::Error(e)
+            if e.code == ErrorCode::Unauthorized && e.message == "deskpane:invalid_token"));
+    }
+
+    #[test]
+    fn both_success_and_failure_release_the_capture_slot_before_delivery() {
+        let snapshots = super::Snapshots::default();
+        let now = std::time::Instant::now();
+        for (i, result) in [Ok(field()), Err("locked")].into_iter().enumerate() {
+            let now = now + super::PAUSE * (2 * i as u32);
+            let slot = snapshots.admit("client", now).unwrap();
+            super::capture_then_notify(
+                slot,
+                || {
+                    assert!(snapshots.admit("other", now).is_none());
+                    result
+                },
+                |answer| {
+                    assert_eq!(answer, result);
+                    assert!(snapshots.admit("client", now).is_none());
+                    assert!(snapshots.admit("client", now + super::PAUSE).is_some());
+                },
+            );
         }
     }
 
