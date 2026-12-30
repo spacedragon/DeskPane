@@ -3489,7 +3489,7 @@ impl AppController {
     fn open_remote_app_window(
         &mut self,
         session: Arc<crate::remote_app::RemoteAppSessionHandle>,
-        events: async_channel::Receiver<crate::remote_app::RemoteAppSessionEvent>,
+        events: crate::remote_app::RemoteAppEvents,
         host_name: &str,
         cx: &mut Context<Self>,
     ) {

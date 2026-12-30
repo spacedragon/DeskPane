@@ -24,11 +24,11 @@ use deskpane_host::desktop::mock::MockDesktopBackend;
 use deskpane_host::remote_app::{MockRemoteAppBackend, RemoteAppBackend};
 use deskpane_host::server::start_tls_server;
 use deskpane_host::session::HostRuntime;
-use deskpane_protocol::{KeyCode, MouseButton};
+use deskpane_protocol::{InputEvent, KeyCode, MouseButton};
 use tokio::time::timeout;
 
 async fn wait_ready(
-    rx: &async_channel::Receiver<RemoteAppSessionEvent>,
+    rx: &deskpane_gpui::remote_app::RemoteAppEvents,
 ) -> deskpane_gpui::remote_app::RemoteAppSessionSummary {
     timeout(Duration::from_secs(5), async {
         loop {
@@ -205,17 +205,19 @@ async fn client_launches_and_attaches_two_remote_apps_simultaneously() {
     server.shutdown().await;
 }
 
-async fn expect_one_disconnect(rx: &async_channel::Receiver<RemoteAppSessionEvent>) {
+async fn expect_one_disconnect(rx: &deskpane_gpui::remote_app::RemoteAppEvents) -> String {
     timeout(Duration::from_secs(5), async {
-        let mut terminal = false;
+        let mut terminal = None;
         while let Ok(event) = rx.recv().await {
-            assert!(!terminal, "event after disconnect: {event:?}");
-            terminal = matches!(event, RemoteAppSessionEvent::Disconnected { .. });
+            assert!(terminal.is_none(), "event after disconnect: {event:?}");
+            if let RemoteAppSessionEvent::Disconnected { reason, .. } = event {
+                terminal = Some(reason);
+            }
         }
-        assert!(terminal, "connection ended silently");
+        terminal.expect("connection ended silently")
     })
     .await
-    .unwrap();
+    .unwrap()
 }
 
 #[tokio::test]
@@ -250,7 +252,13 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
     ));
     let apps = MockRemoteAppBackend::with_sample_apps();
     let target = apps.inspect_window("win:00001000:4100:1").unwrap();
-    for mode in ["missing_flags", "initial", "malformed", "supported"] {
+    for mode in [
+        "missing_flags",
+        "initial",
+        "malformed",
+        "stalled_ui",
+        "supported",
+    ] {
         let legacy = mode == "missing_flags";
         let (mut from_client, tx) = tokio::io::duplex(8192);
         let (rx, mut to_client) = tokio::io::duplex(8192);
@@ -391,6 +399,86 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
                     }
                     other => panic!("unexpected command {other:?}"),
                 }
+            }
+            if mode == "stalled_ui" {
+                // Leave the event receiver entirely idle, including through
+                // fatal shutdown. An older Host may report Running without
+                // tagging the epoch, then report active focus with no reason.
+                let running: WireMessage = serde_json::from_str(
+                    r#"{"version":1,"type":"video_stream_status","payload":{"stream_id":77,"state":"running","width":320,"height":180}}"#
+                ).unwrap();
+                write_message(&mut to_client, &running).await.unwrap();
+                timeout(Duration::from_secs(4), async {
+                    for i in 1..=256 {
+                        let mut window = target.info.clone();
+                        window.x = i;
+                        let update = deskpane_protocol::RemoteAppStateUpdate {
+                            stream_id: 77,
+                            state: deskpane_protocol::RemoteAppLifecycleState::Active,
+                            window: Some(window),
+                            audio_isolation: target.audio_isolation.clone(),
+                            read_only: false,
+                            focused: true,
+                            reason: None,
+                        };
+                        write_message(
+                            &mut to_client,
+                            &WireMessage::v1(MessageBody::RemoteAppState(update)),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    while app.summary().window.x != 256 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    assert_eq!(
+                        app.summary().status_reason.as_deref(),
+                        Some(deskpane_i18n::remote_app_epoch_required())
+                    );
+                    assert!(!app.video_running());
+                    app.focus(true).unwrap();
+                    let mut focused = false;
+                    loop {
+                        match read_message(&mut from_client).await.unwrap().unwrap().body {
+                            MessageBody::RemoteAppFocus(f) => focused = f.restore,
+                            MessageBody::Ping(_) if focused => break,
+                            MessageBody::Ping(_) => {}
+                            other => panic!("unexpected message {other:?}"),
+                        }
+                    }
+                    write_message(
+                        &mut to_client,
+                        &WireMessage::v1(MessageBody::Error(deskpane_protocol::ErrorMessage {
+                            code: deskpane_protocol::ErrorCode::Unauthorized,
+                            message: "revoked".into(),
+                            fatal: true,
+                        })),
+                    )
+                    .await
+                    .unwrap();
+                    while manager.get_session(app.session_id()).is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("an idle UI must not block the socket reader");
+                let mut count = 0;
+                let mut latest = 0;
+                loop {
+                    count += 1;
+                    match events.recv().await.unwrap() {
+                        RemoteAppSessionEvent::StateUpdated(state) => latest = state.window.x,
+                        RemoteAppSessionEvent::Disconnected { code, .. } => {
+                            assert_eq!(code, Some(deskpane_protocol::ErrorCode::Unauthorized));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(latest, 256);
+                assert!(count <= 65);
+                assert!(events.recv().await.is_err());
+                continue;
             }
             // Fail only writes. The read half remains open throughout teardown.
             drop(from_client);
@@ -631,7 +719,8 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     let store = HostStore::new(dir.path()).unwrap();
     let state = store.load_state().unwrap();
     let apps = Arc::new(MockRemoteAppBackend::with_sample_apps());
-    let mut rt = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let mut rt = HostRuntime::new(store, state, desktop.clone(), None);
     rt.remote_app_backend = apps.clone();
     let video = Arc::new(Video::default());
     rt.video_stream_provider = Some(video.clone());
@@ -751,7 +840,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             "mac".into(),
             "Mac".into(),
             "app:calculator".into(),
-            Arc::new(Link(transport, stall_b.clone())),
+            Arc::new(Link(transport.clone(), stall_b.clone())),
         )
         .unwrap();
     let sb = wait_ready(&rx_b).await;
@@ -822,6 +911,18 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     .await
     .unwrap();
     assert!(frame(&sb).is_none());
+    let gesture = || {
+        [
+            InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+        ]
+    };
+    let epoch = (old.sequence >> 16) as u32;
+    desktop.clear_recorded_inputs();
+    assert!(b.send_frame_input(epoch, gesture()).is_err());
     assert!(sink.push(StreamPipelineEvent::Started {
         stream_id: sb.stream_id,
         codec: VideoCodec::H264,
@@ -830,7 +931,6 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         height: 360,
         fps: 20,
     }));
-    let epoch = (old.sequence >> 16) as u32;
     video.pause.store(false, Ordering::Release);
     timeout(Duration::from_secs(10), async {
         while !frame(&sb).is_some_and(|f| (f.sequence >> 16) as u32 != epoch) {
@@ -852,19 +952,103 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     assert!(frame(&sb).is_none());
     assert!(!b.video_running());
     assert!(b.send_key(KeyCode::KeyC, true, false).is_err());
+    let fresh_epoch = (current.sequence >> 16) as u32;
     slot.lock().pending.push_back(current);
     assert!(b.video_running());
+    // The old frame was validated before the restart. Its coordinates
+    // cannot be relabeled with the replacement epoch on enqueue.
+    assert!(b.send_frame_input(epoch, gesture()).is_err());
+    assert!(b.send_frame_input(fresh_epoch, gesture()).is_ok());
+    b.send_frame_input(
+        fresh_epoch,
+        [InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: false,
+        }],
+    )
+    .unwrap();
+    use deskpane_host::desktop::mock::RecordedInput;
+    timeout(Duration::from_secs(4), async {
+        while !matches!(
+            desktop.recorded_inputs().last(),
+            Some(RecordedInput::MouseButton { pressed: false, .. })
+        ) {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        desktop.recorded_inputs().as_slice(),
+        [
+            RecordedInput::MouseMove(_),
+            RecordedInput::MouseMove(_),
+            RecordedInput::MouseButton { pressed: true, .. },
+            RecordedInput::MouseButton { pressed: false, .. },
+        ]
+    ));
     video.pause.store(false, Ordering::Release);
+    let previous = frame(&sb).unwrap().sequence;
+    // A's UI stopped reading after audio started. Deliver more than the
+    // former queue capacity while B continues receiving decoded pictures.
+    timeout(Duration::from_secs(6), async {
+        for batch in 0..8 {
+            for i in 0..32 {
+                a.move_window(300 + batch * 32 + i, 90).unwrap();
+            }
+            while a.summary().window.x != 331 + batch * 32 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        while !frame(&sb).is_some_and(|f| f.sequence > previous) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     let previous = frame(&sb).unwrap().sequence;
     stall_a.store(true, Ordering::Release);
     a.focus(false).unwrap();
     let began = std::time::Instant::now();
-    expect_one_disconnect(&rx_a).await;
+    timeout(Duration::from_secs(5), async {
+        while manager.get_session(a.session_id()).is_some() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        expect_one_disconnect(&rx_a).await,
+        deskpane_i18n::remote_app_write_timeout()
+    );
     assert!(began.elapsed() < Duration::from_secs(5));
     assert!(!a.is_connected());
     assert!(shared.slot_for(a.stream_id()).lock().pending.is_empty());
     timeout(Duration::from_secs(5), async {
         while !frame(&sb).is_some_and(|f| f.sequence > previous) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Reattach to A. A local backlog on B must not close either remote
+    // application, and A's new connection must keep decoding.
+    stall_a.store(false, Ordering::Release);
+    let (again, rx_again) = manager
+        .attach_remote_window(
+            record,
+            "mac".into(),
+            "Mac".into(),
+            sa.window.window_id.clone(),
+            Arc::new(Link(transport, stall_a)),
+        )
+        .unwrap();
+    let restored = wait_ready(&rx_again).await;
+    let before = timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(f) = frame(&restored) {
+                break f.sequence;
+            }
             sleep(Duration::from_millis(20)).await;
         }
     })
@@ -876,7 +1060,24 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         .take_while(|_| b.send_mouse_move(0.5, 0.5).is_ok())
         .count();
     assert!(accepted > 0 && accepted <= 129);
-    expect_one_disconnect(&rx_b).await;
+    assert_eq!(
+        expect_one_disconnect(&rx_b).await,
+        deskpane_i18n::remote_app_input_backlog()
+    );
     assert!(apps.inspect_window(&sb.window.window_id).is_some());
+    assert!(apps.inspect_window(&sa.window.window_id).is_some());
+    assert!(apps.state.lock().unwrap().quit_requests.is_empty());
+    timeout(Duration::from_secs(5), async {
+        while !frame(&restored).is_some_and(|f| f.sequence > before) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    again.disconnect();
+    assert_eq!(
+        expect_one_disconnect(&rx_again).await,
+        deskpane_i18n::disconnected()
+    );
     server.shutdown().await;
 }

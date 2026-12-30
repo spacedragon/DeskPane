@@ -9,10 +9,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_channel::Receiver;
 use deskpane_i18n as tr;
 use deskpane_protocol::{
-    KeyCode, MouseButton as WireMouseButton, RemoteAppAudioIsolation, RemoteAppLifecycleState,
+    InputEvent, KeyCode, MouseButton as WireMouseButton, RemoteAppAudioIsolation, RemoteAppLifecycleState,
 };
 use gpui_kit::{
     App, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
@@ -34,7 +33,7 @@ use crate::model::state::ScaleMode;
 use crate::model::viewport::{
     PointF, SizeF, effective_video_rect, normalized_video_point,
 };
-use crate::remote_app::{RemoteAppSessionEvent, RemoteAppSessionHandle, RemoteAppSessionSummary};
+use crate::remote_app::{RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle, RemoteAppSessionSummary};
 use crate::ui::controller::AppController;
 use crate::ui::theme::tokens;
 
@@ -145,6 +144,7 @@ pub struct RemoteAppWindowView {
     focus_handle: FocusHandle,
     window_active: bool,
     current_frame: Option<RenderedFrame>,
+    displayed: Option<(u32, u32, u32)>,
     canvas_size: SizeF,
     last_sent_resize: Option<(u32, u32)>,
     last_resize_at: Instant,
@@ -159,7 +159,7 @@ impl RemoteAppWindowView {
     pub fn new(
         controller: Entity<AppController>,
         session: Arc<RemoteAppSessionHandle>,
-        events: Receiver<RemoteAppSessionEvent>,
+        events: RemoteAppEvents,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -262,6 +262,7 @@ impl RemoteAppWindowView {
             focus_handle,
             window_active: window.is_window_active(),
             current_frame: None,
+            displayed: None,
             canvas_size: SizeF {
                 width: 960.0,
                 height: 640.0,
@@ -360,14 +361,6 @@ impl RemoteAppWindowView {
         let _ = self.session.resize(w, h);
     }
 
-    fn video_size(&self) -> (u32, u32) {
-        if let Some(f) = &self.current_frame {
-            (f.width, f.height)
-        } else {
-            self.session.video_dimensions()
-        }
-    }
-
     fn point_to_canvas(&self, pos: Point<Pixels>) -> PointF {
         PointF {
             x: f64::from(pos.x),
@@ -375,35 +368,28 @@ impl RemoteAppWindowView {
         }
     }
 
-    fn input_allowed(&self) -> bool {
-        !self.quit_confirm_open
-            && !self.info_open
-            && self.current_frame.as_ref().is_some_and(|f| Some(f.epoch) == self.session.current_epoch())
-            && self.session.video_running()
-            && !self.summary.read_only
-            && self.disconnected_reason.is_none()
-            && self.summary.lifecycle == RemoteAppLifecycleState::Active
+    fn input_frame(&self) -> Option<(u32, u32, u32)> {
+        self.displayed.filter(|(epoch, _, _)| {
+            !self.quit_confirm_open && !self.info_open
+                && Some(*epoch) == self.session.current_epoch()
+                && !self.summary.read_only && self.disconnected_reason.is_none()
+                && self.summary.lifecycle == RemoteAppLifecycleState::Active
+        })
     }
 
-    fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window) {
-        if !self.input_allowed() {
-            return;
-        }
-        let vp = window.viewport_size();
-        self.canvas_size = SizeF {
-            width: f64::from(vp.width).max(1.0),
-            height: (f64::from(vp.height) - BAR_HEIGHT).max(1.0),
-        };
+    fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window) {
+        let Some((epoch, vw, vh)) = self.input_frame() else { return };
         let pt = self.point_to_canvas(ev.position);
         if pt.y < 0.0 {
             return;
         }
-        let (vw, vh) = self.video_size();
         let dragging = ev.pressed_button.is_some();
         if let Some(norm) =
             normalized_video_point(pt, self.canvas_size, vw, vh, ScaleMode::FitWindow, dragging)
         {
-            let _ = self.session.send_mouse_move(norm.x, norm.y);
+            let _ = self.session.send_frame_input(epoch, [
+                InputEvent::MouseMoveAbs { x: norm.x, y: norm.y },
+            ]);
         }
     }
 
@@ -413,30 +399,26 @@ impl RemoteAppWindowView {
             return;
         }
         window.focus(&self.focus_handle, cx);
-        if !self.input_allowed() {
-            return;
-        }
-        let (vw, vh) = self.video_size();
+        let Some((epoch, vw, vh)) = self.input_frame() else { return };
         if let (Some(btn), Some(norm)) = (
             map_wire_button(ev.button),
             normalized_video_point(pt, self.canvas_size, vw, vh, ScaleMode::FitWindow, false),
         ) {
-            let _ = self.session.send_mouse_move(norm.x, norm.y);
-            let _ = self.session.send_mouse_button(btn, true);
+            let _ = self.session.send_frame_input(epoch, [
+                InputEvent::MouseMoveAbs { x: norm.x, y: norm.y },
+                InputEvent::MouseButton { button: btn, pressed: true },
+            ]);
         }
     }
 
     fn handle_mouse_up(&mut self, ev: &MouseUpEvent) {
-        if let Some(btn) = map_wire_button(ev.button) {
-            let _ = self.session.send_mouse_button(btn, false);
+        if let (Some((epoch, _, _)), Some(button)) = (self.displayed, map_wire_button(ev.button)) {
+            let _ = self.session.send_frame_input(epoch, [InputEvent::MouseButton { button, pressed: false }]);
         }
     }
 
     fn handle_scroll(&mut self, ev: &ScrollEvent) {
-        if !self.input_allowed() {
-            return;
-        }
-        let (vw, vh) = self.video_size();
+        let Some((epoch, vw, vh)) = self.input_frame() else { return };
         let Some(point) = normalized_video_point(
             self.point_to_canvas(ev.position), self.canvas_size, vw, vh, ScaleMode::FitWindow, false,
         ) else { return };
@@ -448,22 +430,27 @@ impl RemoteAppWindowView {
             ScrollDelta::Lines(l) => ((l.x * 120.0).round() as i32, (l.y * 120.0).round() as i32),
         };
         if dx != 0 || dy != 0 {
-            let _ = self.session.send_mouse_move(point.x, point.y);
-            let _ = self.session.send_mouse_wheel(dx, dy);
+            let _ = self.session.send_frame_input(epoch, [
+                InputEvent::MouseMoveAbs { x: point.x, y: point.y },
+                InputEvent::MouseWheel { delta_x: dx, delta_y: dy },
+            ]);
         }
     }
 
-    fn sync_modifiers(&mut self, next: Modifiers) {
+    fn sync_modifiers(&mut self, epoch: u32, next: Modifiers) -> bool {
         for (code, was, now) in [
             (KeyCode::ShiftLeft, self.held_modifiers.shift, next.shift),
             (KeyCode::ControlLeft, self.held_modifiers.control, next.control),
             (KeyCode::AltLeft, self.held_modifiers.alt, next.alt),
         ] {
-            if was != now {
-                let _ = self.session.send_key(code, now, false);
+            if was != now && self.session.send_frame_input(epoch, [
+                InputEvent::Key { key: code, pressed: now, repeat: false },
+            ]).is_err() {
+                return false;
             }
         }
         self.held_modifiers = next;
+        true
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -478,20 +465,20 @@ impl RemoteAppWindowView {
         }
         // Command shortcuts belong to the local Mac. Never synthesize the
         // Windows key or leak a shortcut's letter into the remote window.
-        if !self.input_allowed() || ev.keystroke.modifiers.platform {
+        let Some((epoch, _, _)) = self.input_frame() else { return };
+        if ev.keystroke.modifiers.platform || !self.sync_modifiers(epoch, window.modifiers()) {
             return;
         }
-        self.sync_modifiers(window.modifiers());
         if let Some(code) = map_gpui_key(&ev.keystroke.key) {
-            let _ = self.session.send_key(code, true, ev.is_held);
+            let _ = self.session.send_frame_input(epoch, [InputEvent::Key { key: code, pressed: true, repeat: ev.is_held }]);
         }
     }
 
     fn handle_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window) {
-        if !self.input_allowed() { return; }
-        self.sync_modifiers(window.modifiers());
+        let Some((epoch, _, _)) = self.input_frame() else { return };
+        if !self.sync_modifiers(epoch, window.modifiers()) { return; }
         if let Some(code) = map_gpui_key(&ev.keystroke.key) {
-            let _ = self.session.send_key(code, false, false);
+            let _ = self.session.send_frame_input(epoch, [InputEvent::Key { key: code, pressed: false, repeat: false }]);
         }
     }
 
@@ -653,11 +640,12 @@ impl Render for RemoteAppWindowView {
             width: f64::from(vp.width).max(1.0),
             height: (f64::from(vp.height) - BAR_HEIGHT).max(1.0),
         };
-        let frame_pb = self
-            .current_frame
-            .as_ref()
-            .filter(|f| Some(f.epoch) == self.session.current_epoch())
-            .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
+        // The decoder may have queued another frame before the next paint.
+        // Keep input tied to the frame submitted by this render.
+        let visible = self.current_frame.as_ref()
+            .filter(|f| Some(f.epoch) == self.session.current_epoch());
+        self.displayed = visible.map(|f| (f.epoch, f.width, f.height));
+        let frame_pb = visible.map(|f| (f.pixel_buffer.clone(), f.width, f.height));
 
         let banner_text = self.disconnected_reason.clone().or_else(|| {
             if self.summary.lifecycle == RemoteAppLifecycleState::Launching {
@@ -683,8 +671,8 @@ impl Render for RemoteAppWindowView {
             .overflow_hidden()
             .bg(rgb(tokens::VIDEO_BLACK))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, _| {
-                if window.is_window_active() && this.input_allowed() {
-                    this.sync_modifiers(ev.modifiers);
+                if let Some((epoch, _, _)) = this.input_frame().filter(|_| window.is_window_active()) {
+                    this.sync_modifiers(epoch, ev.modifiers);
                 }
             }))
             .on_key_down(cx.listener(Self::handle_key_down))

@@ -12,7 +12,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use async_channel::Receiver;
 use deskpane_protocol::{
     KeyCode, MouseButton, RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppLifecycleState,
     RemoteAppQuitResult, RemoteAppTarget, RemoteWindowInfo, REMOTE_APP_MAX_STREAM_ID,
@@ -24,7 +23,7 @@ use uuid::Uuid;
 
 pub use catalog::fetch_remote_app_inventory;
 pub use favorites::RemoteAppFavoritesStore;
-pub use session::{RemoteAppSessionEvent, RemoteAppSessionHandle};
+pub use session::{RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle};
 
 use crate::bridge::NativeBridge;
 use crate::model::store::PairedHostRecord;
@@ -179,7 +178,7 @@ impl RemoteAppManager {
         client_name: String,
         app_id: String,
         transport: Arc<dyn HostTransport>,
-    ) -> Result<(Arc<RemoteAppSessionHandle>, Receiver<RemoteAppSessionEvent>), RemoteAppError> {
+    ) -> Result<(Arc<RemoteAppSessionHandle>, RemoteAppEvents), RemoteAppError> {
         deskpane_protocol::validate_opaque_remote_id("app_id", &app_id)
             .map_err(RemoteAppError::Restricted)?;
         self.open_session(
@@ -198,7 +197,7 @@ impl RemoteAppManager {
         client_name: String,
         window_id: String,
         transport: Arc<dyn HostTransport>,
-    ) -> Result<(Arc<RemoteAppSessionHandle>, Receiver<RemoteAppSessionEvent>), RemoteAppError> {
+    ) -> Result<(Arc<RemoteAppSessionHandle>, RemoteAppEvents), RemoteAppError> {
         deskpane_protocol::validate_opaque_remote_id("window_id", &window_id)
             .map_err(RemoteAppError::Restricted)?;
         self.open_session(
@@ -217,7 +216,7 @@ impl RemoteAppManager {
         client_name: String,
         target: RemoteAppTarget,
         transport: Arc<dyn HostTransport>,
-    ) -> Result<(Arc<RemoteAppSessionHandle>, Receiver<RemoteAppSessionEvent>), RemoteAppError> {
+    ) -> Result<(Arc<RemoteAppSessionHandle>, RemoteAppEvents), RemoteAppError> {
         let session_id = format!("mac_rapp_{}", Uuid::new_v4());
         let stream_id = self.allocate_stream_id()?;
         let manager = Arc::downgrade(self);
@@ -385,7 +384,7 @@ impl RemoteAppManager {
                 at,
             } => {
                 if let Some((nx, ny)) = at {
-                    session.send_mouse_move(nx, ny)?;
+                    return session.send_button_at(nx, ny, button, pressed);
                 }
                 session.send_mouse_button(button, pressed)
             }

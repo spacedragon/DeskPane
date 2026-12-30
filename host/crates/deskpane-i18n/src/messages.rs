@@ -4797,6 +4797,18 @@ message!(remote_app_hello_rejected,
     "The Host rejected the initial application request. Check that the Host supports remote applications, update it if needed, and try again.",
     "主机拒绝了最初的单应用请求。请确认主机支持远程应用，必要时更新主机后重试。",
     "主機拒絕了最初的單應用程式要求。請確認主機支援遠端應用程式，必要時更新主機後重試。");
+message!(remote_app_input_backlog,
+    "Disconnected because the local input queue filled up. Reattach to the remote application to continue.",
+    "本地输入队列已满，连接已断开。请重新接入远程应用以继续。",
+    "本機輸入佇列已滿，連線已中斷。請重新連接遠端應用程式以繼續。");
+message!(remote_app_write_timeout,
+    "Disconnected because the Host stopped accepting data. Reconnect to continue.",
+    "主机未及时接收数据，连接已断开。请重新连接以继续。",
+    "主機未及時接收資料，連線已中斷。請重新連線以繼續。");
+message!(remote_app_epoch_required,
+    "Upgrade the Host to verify remote application video before viewing or sending input.",
+    "请升级主机，以便在查看远程应用或发送输入前验证视频画面。",
+    "請升級主機，以便在檢視遠端應用程式或傳送輸入前驗證視訊畫面。");
 message!(app_unsupported_host,
     "This Host does not support remote applications yet; upgrade the Host",
     "此主机暂不支持远程单应用，请升级主机",
