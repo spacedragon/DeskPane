@@ -4845,6 +4845,39 @@ async fn nearby_pairing_works_on_a_multi_threaded_runtime() {
 }
 
 #[tokio::test]
+async fn stalled_session_ends_on_heartbeat_timeout_without_connection_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = pairing_runtime(HostStore::new(dir.path()).unwrap());
+    rt.heartbeat_timeout = Duration::from_millis(50);
+    let rt = Arc::new(rt);
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    let msg = read_message(&mut peer).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    let token = response.auth_token.unwrap();
+
+    // Keep the duplex open and silent: `handle_connection` has no `iroh_conn`, so its
+    // `lost` future stays pending forever, matching a connection whose `closed()` never wakes.
+    let (mut client, server) = tokio::io::duplex(65536);
+    let session = tokio::spawn(handle_connection(server, rt.clone()));
+    write_message(&mut client, &WireMessage::v1(MessageBody::Hello(deskpane_protocol::Hello {
+        client_id: "peer".into(),
+        client_name: "Peer".into(),
+        auth_token: token,
+        capabilities: Capabilities::default(),
+        session: None,
+    }))).await.unwrap();
+    let reply = read_message(&mut client).await.unwrap().unwrap().body;
+    assert!(matches!(reply, MessageBody::Welcome(_)), "{reply:?}");
+
+    tokio::time::timeout(Duration::from_secs(5), session)
+        .await
+        .expect("session should end on heartbeat timeout even if connection close never wakes")
+        .unwrap();
+    assert!(rt.active_session_client_id.lock().await.is_none());
+}
+
+#[tokio::test]
 async fn a_device_back_before_its_pairing_is_listed_waits_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));

@@ -38,6 +38,21 @@ jobs:
       - name: Check interface translations
         run: python3 scripts/check-localization.py
 
+      - name: Check vendored noq patches in lockfiles
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys, tomllib
+          for name in ("host", "client-gpui", "client-web"):
+              data = tomllib.loads(pathlib.Path(f"{name}/Cargo.lock").read_text())
+              unused = [p["name"] for p in data.get("patch", {}).get("unused", [])]
+              if unused:
+                  sys.exit(f"{name}/Cargo.lock has unused patches: {unused}")
+              for pkg in data.get("package", []):
+                  if pkg["name"] in ("noq", "noq-proto") and "source" in pkg:
+                      sys.exit(f"{name}/Cargo.lock resolved {pkg['name']} from {pkg['source']}")
+          print("Lockfile patch checks passed.")
+          PY
+
       - name: Generate the notices again and compare
         env:
           ABOUT_URL: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
@@ -49,6 +64,29 @@ jobs:
           tar -xzf "$RUNNER_TEMP/about.tar.gz" -C "$RUNNER_TEMP/about" --strip-components=1
           PATH="$RUNNER_TEMP/about:$PATH" python3 scripts/third-party-notices.py
           git diff --exit-code --stat
+
+  vendored-noq:
+    name: Vendored noq tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Test noq-proto and noq
+        working-directory: third_party/noq
+        run: |
+          cargo test --locked -p noq-proto --lib
+          cargo test --locked -p noq-proto --lib --features qlog -- truncated_ack_qlog_matches_decoded_frame
+          cargo test --locked -p noq --lib --no-default-features --features "runtime-tokio,rustls-ring"
+          cargo test --locked -p noq --lib --no-default-features --features "runtime-tokio,rustls-ring,lock_tracking"
 
   # Linux Host unit tests, integration tests, mock portal and synthetic sharing.
   # None of these need a real display or desktop portal.

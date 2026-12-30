@@ -19,3 +19,7 @@ codegen-units = 1
 # web-bindgen reads the names and removes them.
 strip = "debuginfo"
 panic = "abort"
+
+[patch.crates-io]
+noq = { path = "../third_party/noq/noq" }
+noq-proto = { path = "../third_party/noq/noq-proto" }

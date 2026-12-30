@@ -107,6 +107,8 @@ gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 xkbcommon = { path = "vendor/xkbcommon" }
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
+noq = { path = "../third_party/noq/noq" }
+noq-proto = { path = "../third_party/noq/noq-proto" }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 gilrs = "0.11"

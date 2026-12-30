@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["noq", "noq-proto"]
+
+[patch.crates-io]
+noq = { path = "noq" }
+noq-proto = { path = "noq-proto" }

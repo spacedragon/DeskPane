@@ -14,3 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
+
+[patch.crates-io]
+noq = { path = "../third_party/noq/noq" }
+noq-proto = { path = "../third_party/noq/noq-proto" }

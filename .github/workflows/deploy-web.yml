@@ -11,6 +11,7 @@ on:
       - main
     paths:
       - 'client-web/**'
+      - 'third_party/noq/**'
       - 'host/crates/deskpane-protocol/**'
       - 'host/crates/deskpane-i18n/**'
       - 'assets/brand/**'
@@ -27,6 +28,7 @@ on:
   pull_request:
     paths:
       - 'client-web/**'
+      - 'third_party/noq/**'
       - 'host/crates/deskpane-protocol/**'
       - 'host/crates/deskpane-i18n/**'
       - 'assets/brand/**'
