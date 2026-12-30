@@ -2229,35 +2229,58 @@ async fn key_barrier(stream: &mut DuplexStream) {
 
 #[tokio::test]
 async fn stale_fragmented_quit_does_not_revoke_the_current_grant() {
-    let (rt, apps, desktop) = make_runtime();
-    let (mut app, _) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
-    let (_other, _, _) = rt.remote_apps.register_app(
-        "other".into(), "mac-b".into(), "b".into(), None,
-    ).unwrap();
-    let quit = deskpane_protocol::encode_frame(&WireMessage::v1(MessageBody::RemoteAppQuit(
-        RemoteAppQuit { stream_id: 31, confirm: true },
-    ))).unwrap();
-    // One byte of capacity proves the frame began under the original grant.
-    app.write_all(&quit[..6]).await.unwrap();
-    for (holder, expected) in [("mac-b", true), ("mac-a", false)] {
-        rt.remote_apps.takeover(holder).unwrap();
-        let MessageBody::RemoteAppState(state) = recv(&mut app).await else {
-            panic!("expected ownership notification");
+    for stale_quit in [true, false] {
+        let (rt, apps, desktop) = make_runtime();
+        let (mut a1, _) = key_session(&rt, "mac-a", "tok-a", 31, false).await;
+        let (mut a2, _) = key_session(&rt, "mac-a", "tok-a", 32, false).await;
+        let (_other, _, _) = rt.remote_apps.register_app(
+            "other".into(), "mac-b".into(), "b".into(), None,
+        ).unwrap();
+        press_key(&mut a1, 31, 1, KeyCode::KeyA).await;
+        key_barrier(&mut a1).await;
+        let command = if stale_quit {
+            MessageBody::RemoteAppQuit(RemoteAppQuit { stream_id: 31, confirm: true })
+        } else {
+            MessageBody::InputEvent(InputEventMessage {
+                seq: 2, event: InputEvent::Key { key: KeyCode::KeyB, pressed: true, repeat: false },
+                video_epoch: None, target: InputTarget::Window { stream_id: 31 },
+            })
         };
-        assert_eq!(state.read_only, expected);
+        let frame = deskpane_protocol::encode_frame(&WireMessage::v1(command)).unwrap();
+        // One byte of capacity proves the frame began under the original grant.
+        a1.write_all(&frame[..6]).await.unwrap();
+        let first = rt.remote_apps.control_generation();
+        let second = rt.remote_apps.takeover("mac-b").unwrap();
+        assert_ne!(first, second);
+        for stream in [&mut a1, &mut a2] {
+            assert!(matches!(recv(stream).await, MessageBody::RemoteAppState(s) if s.read_only));
+        }
+        write_message(&mut a2, &WireMessage::v1(MessageBody::RemoteAppTakeover)).await.unwrap();
+        for stream in [&mut a1, &mut a2] {
+            assert!(matches!(recv(stream).await, MessageBody::RemoteAppState(s) if !s.read_only));
+        }
+        let third = rt.remote_apps.control_generation();
+        assert_ne!(third, second);
+        assert!(rt.remote_apps.is_controller("mac-a", third));
+        a1.write_all(&frame[6..]).await.unwrap();
+        if stale_quit {
+            assert!(matches!(recv(&mut a1).await, MessageBody::RemoteAppQuitResult(r) if !r.accepted));
+        }
+        assert!(apps.state.lock().unwrap().quit_requests.is_empty());
+        write_message(&mut a1, &WireMessage::v1(MessageBody::RemoteAppMove(
+            RemoteAppMove { stream_id: 31, x: 200, y: 300 },
+        ))).await.unwrap();
+        assert!(matches!(recv(&mut a1).await, MessageBody::RemoteAppState(s) if !s.read_only));
+        press_key(&mut a1, 31, 3, KeyCode::KeyC).await;
+        key_barrier(&mut a1).await;
+        press_key(&mut a2, 32, 1, KeyCode::KeyD).await;
+        key_barrier(&mut a2).await;
+        let keys: Vec<_> = desktop.recorded_inputs().into_iter().filter_map(|event| match event {
+            RecordedInput::Key { key, pressed: true, .. } => Some(key),
+            _ => None,
+        }).collect();
+        assert_eq!(keys, [KeyCode::KeyA, KeyCode::KeyC, KeyCode::KeyD]);
     }
-    app.write_all(&quit[6..]).await.unwrap();
-    assert!(matches!(recv(&mut app).await, MessageBody::RemoteAppQuitResult(r) if !r.accepted));
-    assert!(apps.state.lock().unwrap().quit_requests.is_empty());
-    write_message(&mut app, &WireMessage::v1(MessageBody::RemoteAppMove(
-        RemoteAppMove { stream_id: 31, x: 200, y: 300 },
-    ))).await.unwrap();
-    assert!(matches!(recv(&mut app).await, MessageBody::RemoteAppState(s) if !s.read_only));
-    press_key(&mut app, 31, 1, KeyCode::KeyC).await;
-    key_barrier(&mut app).await;
-    assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key {
-        key: KeyCode::KeyC, pressed: true, ..
-    })));
 }
 
 #[tokio::test]
