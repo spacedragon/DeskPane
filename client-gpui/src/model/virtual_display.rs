@@ -184,6 +184,10 @@ impl AutoApply {
         if request.mode.is_none() || request.mode != status.requested {
             return false;
         }
+        if let Some(layout) = status.requested_layout {
+            return layout == request.layout;
+        }
+        // Older Hosts report only the actual layout.
         match status.layout {
             None => true, // Detached or legacy display with no layout.
             Some(layout) if request.layout == layout => true,
@@ -227,8 +231,13 @@ impl AutoApply {
                 if self.manual_closed && !removable(Some(status)) {
                     if !self.leased {
                         self.queued = None;
+                        return false;
                     }
-                    return false;
+                    // A refusal inherits Starting's missing ID. Control
+                    // may already be back by the time the failure arrives.
+                    // Recheck permission now, without waiting for Active.
+                    // A vanished output still waits for a new observation.
+                    return status.reason.as_deref() == Some("deskpane:vd_controller_only");
                 }
             }
             Active | Off => {
@@ -469,6 +478,7 @@ mod tests {
         VirtualDisplayStatus {
             state,
             requested: None,
+            requested_layout: None,
             actual: None,
             display_id: None,
             reason: None,
@@ -706,6 +716,26 @@ mod tests {
         let mut pending = status(VirtualDisplayState::Failed);
         pending.reason = Some(CLEANUP_PENDING.into());
         assert!(removable(Some(&pending)));
+    }
+
+    #[test]
+    fn older_hosts_without_a_layout_echo_can_still_report_a_fallback() {
+        use VirtualDisplayLayout::{Extend, Mirror, Replace, ReplaceOnly};
+        let mode = Some(DisplayMode::new(1920, 1080, 60));
+        let request = |layout| VirtualDisplayRequest { mode, layout, exit: false };
+        let mut active = VirtualDisplayStatus {
+            requested: mode, layout: Some(Extend), ..status(VirtualDisplayState::Active)
+        };
+        assert!(!AutoApply::matches_active(&request(ReplaceOnly), &active));
+        assert!(!AutoApply::matches_active(&request(Mirror), &active));
+        active.reason = Some("deskpane:vd_mirror_unavailable".into());
+        assert!(AutoApply::matches_active(&request(Mirror), &active));
+        active.reason = None;
+        active.alone = true;
+        assert!(AutoApply::matches_active(&request(ReplaceOnly), &active));
+        active.alone = false;
+        active.layout = Some(Mirror);
+        assert!(AutoApply::matches_active(&request(Replace), &active));
     }
 
     #[test]

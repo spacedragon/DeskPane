@@ -733,6 +733,12 @@ mod virtual_display {
         assert_eq!(state, VirtualDisplayState::Active);
         assert!(actual.matches(&requested));
         assert_eq!((layout, alone), (Some(VirtualDisplayLayout::Extend), true));
+        let fallback = roundtrip(
+            r#"{"version":1,"type":"virtual_display_status","payload":{"state":"active","requested_layout":"replace_only","layout":"extend"}}"#,
+        );
+        assert!(matches!(fallback.body, MessageBody::VirtualDisplayStatus(VirtualDisplayStatus {
+            requested_layout: Some(VirtualDisplayLayout::ReplaceOnly), layout: Some(VirtualDisplayLayout::Extend), ..
+        })));
         // Older clients never see the capability, newer ones default to false.
         let caps: Capabilities = serde_json::from_str(
             r#"{"keyboard":true,"mouse_absolute":true,"mouse_relative":false,"clipboard_text":true}"#,

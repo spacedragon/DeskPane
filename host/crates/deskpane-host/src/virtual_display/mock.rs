@@ -52,6 +52,8 @@ pub struct State {
     pub primary_after_mode: bool,
     /// A mode change makes the display disappear.
     pub vanishes_after_mode: bool,
+    /// A monitor reconnects before the Host reads the final layout.
+    pub monitor_after_mode: Option<Output>,
     /// This monitor appears at the next pause, as a monitor switching back.
     pub connects_on_pause: Option<Output>,
     /// Windows refuses to mirror the main display.
@@ -117,6 +119,7 @@ impl Default for State {
             ignores_mode: false,
             primary_after_mode: false,
             vanishes_after_mode: false,
+            monitor_after_mode: None,
             connects_on_pause: None,
             refuses_mirror: false,
             mirror_shrinks: false,
@@ -335,6 +338,9 @@ impl Backend for MockBackend {
             o.width = mode.width;
             o.height = mode.height;
             o.refresh_millihz = mode.refresh_hz * 1000;
+        }
+        if let Some(monitor) = s.monitor_after_mode.take() {
+            s.physical.push(monitor);
         }
         if s.vanishes_after_mode {
             s.ours = None;

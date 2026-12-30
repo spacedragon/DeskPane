@@ -298,12 +298,13 @@ Game evidence takes precedence over browser and playback hints. Full-screen film
 - `virtual_display_status` (Host): sent after each request, after `welcome` when a display exists, and on every change.
   - `state`: `unavailable`, `off`, `starting`, `active` or `failed`.
   - `requested`: the last requested mode, optional.
+  - `requested_layout` (optional): the layout requested for the current lease. An active report can echo it even when the resulting `layout` differs. Older Hosts omit it.
   - `actual`: `{ "width", "height", "refresh_millihz" }` as Windows reports it, optional. While the display extends or replaces the main display it matches the request within 0.5 Hz; while it mirrors, it is the main display's resolution.
   - `display_id`: the current `DisplayInfo.id` of the display, optional. It can change after a reconnect, so clients follow the newest status and never store it. The Host already selects this display for the session that asked.
   - `reason`: a `deskpane:vd_*` identifier when unavailable or failed, optional (including `deskpane:vd_replace_unavailable` when primary replacement could not be applied without disturbing other displays). While active it can explain the state: `deskpane:vd_mirror_unavailable` (it extends because Windows could not mirror without changing the main display), `deskpane:vd_restore_failed` (the same, and another display could not be put back completely) or `deskpane:vd_detached` (Windows took it off the desktop; `display_id` and `actual` are absent until it is back).
   - `modes`: modes the client may offer, optional.
   - `layout`: `replace`, `replace_only`, `mirror` or `extend`, how the display is part of the desktop now, optional.
-  - `alone`: true when there is no other display, so nothing to replace or mirror, optional (absent means false). With `off` or `unavailable`, the Host has made sure that it has no display at all, and the client may add the virtual one. The Host sends this at most once per visit, and only to a visitor with confirmed control. While it is absent, nothing is known.
+  - `alone`: true when there is no other display, so nothing to replace or mirror, optional (absent means false). With `off` or `unavailable`, the Host has made sure that it has no display at all, and the client may add the virtual one. The Host reports an absence at most once until a monitor returns, and only to a visitor with confirmed control. While it is absent, nothing is known.
 
 `refresh_hz` is the display's refresh rate, not the stream frame rate.
 

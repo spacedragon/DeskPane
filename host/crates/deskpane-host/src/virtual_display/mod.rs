@@ -388,6 +388,7 @@ impl Ledger for MemoryLedger {
 struct Lease {
     client: String,
     desired: DisplayMode,
+    requested_layout: VirtualDisplayLayout,
     output: Output,
     /// No other monitor at the last reading, on or off.
     alone: bool,
@@ -462,6 +463,7 @@ fn status(state: VirtualDisplayState, reason: Option<&str>) -> VirtualDisplaySta
     VirtualDisplayStatus {
         state,
         requested: None,
+        requested_layout: None,
         actual: None,
         display_id: None,
         reason: reason.map(str::to_owned),
@@ -575,6 +577,7 @@ impl Manager {
         VirtualDisplayStatus {
             state: VirtualDisplayState::Active,
             requested: Some(lease.desired),
+            requested_layout: Some(lease.requested_layout),
             actual: shown.then(|| lease.output.actual()),
             display_id: shown.then(|| lease.output.id.clone()),
             reason: if shown { lease.note.map(str::to_owned) } else { Some(reason::DETACHED.to_owned()) },
@@ -770,6 +773,7 @@ impl Manager {
         if let Some(previous) = self.lease.as_ref().filter(|l| l.client != client) {
             tracing::info!(from = %previous.client, to = %client, "virtual display handed to the new controller");
         }
+        let requested_layout = layout;
         let (alone, layout) = (self.alone(&all), self.layout_of(&output, &all));
         if let Err(f) = self.check_control() {
             return Err(undo(self, f, offered));
@@ -777,6 +781,7 @@ impl Manager {
         self.lease = Some(Lease {
             client: client.to_owned(),
             desired: mode,
+            requested_layout,
             alone,
             layout,
             note,

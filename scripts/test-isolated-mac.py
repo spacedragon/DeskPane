@@ -205,6 +205,7 @@ CASES = {
         "closing_an_unconfirmed_virtual_display_removes_only_that_request",
         "display_edits_keep_only_the_latest_mode_and_layout",
         "display_edits_hold_a_close_through_an_idless_failure",
+        "display_edits_accept_headless_extend_when_a_monitor_returns_during_setup",
         "display_edits_wait_for_the_requested_layout_or_a_real_fallback",
         "display_edits_cannot_swallow_a_close_even_when_a_change_fails",
         "decoder_pressure_across_same_stream_repairs_changes_the_wire_policy",

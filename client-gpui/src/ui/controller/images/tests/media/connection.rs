@@ -397,7 +397,11 @@ fn display_edits_cannot_swallow_a_close_even_when_a_change_fails() {
 fn display_edits_hold_a_close_through_an_idless_failure() {
     use deskpane_host::virtual_display::{Manager, MemoryLedger, SessionRequests, VirtualDisplays, mock::MockBackend};
     use deskpane_protocol::{DisplayMode, VirtualDisplayState as State};
-    for (existing, refused) in [(false, false), (true, false), (true, true)] {
+    // A single failure must suffice. Replaying it must not enqueue another removal.
+    for (existing, refused, ready_first, replies) in [
+        (false, false, false, 1), (false, true, true, 2), (true, false, false, 2),
+        (true, true, false, 1), (true, true, false, 2), (true, true, true, 1), (true, true, true, 2),
+    ] {
         offline(|c, cx, _| {
             let (pref, events) = display_client(c);
             let control = |c: &mut AppController, cx: &mut Cx<AppController>, active| {
@@ -431,12 +435,12 @@ fn display_edits_hold_a_close_through_an_idless_failure() {
                 assert!(session.submit(req.mode, req.layout));
                 let starting = updates.borrow_and_update().status.clone();
                 assert_eq!(starting.state, State::Starting);
+                c.handle_host_event(event(starting), cx);
                 if refused {
                     session.control(false);
                     control(c, cx, false);
                     assert!(c.host_client.memory_sent().iter().all(|m| matches!(m, MessageBody::ReleaseAllInput(_))));
                 }
-                c.handle_host_event(event(starting), cx);
                 tokio::time::timeout(Duration::from_secs(5), updates.changed()).await.unwrap().unwrap();
                 let failed = updates.borrow_and_update().status.clone();
                 assert_eq!(failed.state, State::Failed);
@@ -446,9 +450,17 @@ fn display_edits_hold_a_close_through_an_idless_failure() {
                 } else {
                     "deskpane:vd_mode_failed"
                 }));
-                c.handle_host_event(event(failed.clone()), cx);
-                c.handle_host_event(event(failed), cx);
-                assert!(c.host_client.memory_sent().is_empty());
+                if ready_first {
+                    session.control(true);
+                    control(c, cx, true);
+                    assert!(!c.host_client.memory_sent().iter().any(|m| matches!(m, MessageBody::VirtualDisplay(_))));
+                }
+                for _ in 0..replies {
+                    c.handle_host_event(event(failed.clone()), cx);
+                }
+                if !ready_first || !existing {
+                    assert!(c.host_client.memory_sent().is_empty());
+                }
                 assert_eq!(mock.state().enabled, existing);
                 assert!(!c.virtual_display_pref("host").enabled);
                 if !existing {
@@ -456,8 +468,10 @@ fn display_edits_hold_a_close_through_an_idless_failure() {
                 }
                 if refused {
                     // Resuming control may not announce the display again.
-                    session.control(true);
-                    control(c, cx, true);
+                    if !ready_first {
+                        session.control(true);
+                        control(c, cx, true);
+                    }
                     assert!(!updates.has_changed().unwrap());
                 } else {
                     mock.state().vanishes_after_mode = false;
@@ -478,8 +492,11 @@ fn display_edits_hold_a_close_through_an_idless_failure() {
                 });
                 let remove = requests.next().unwrap_or_else(|| panic!("{sent:?}"));
                 assert!(requests.next().is_none() && remove.mode.is_none() && !remove.exit);
+                if refused {
+                    control(c, cx, true);
+                }
                 c.handle_host_event(event(vd.current().await), cx);
-                assert!(c.host_client.memory_sent().is_empty());
+                assert!(!c.host_client.memory_sent().iter().any(|m| matches!(m, MessageBody::VirtualDisplay(_))));
                 let off = vd.request("client".into(), remove.mode).await;
                 assert_eq!(off.state, State::Off);
                 c.handle_host_event(event(off), cx);
@@ -488,6 +505,38 @@ fn display_edits_hold_a_close_through_an_idless_failure() {
             });
         });
     }
+}
+
+#[test]
+fn display_edits_accept_headless_extend_when_a_monitor_returns_during_setup() {
+    use deskpane_protocol::VirtualDisplayLayout::{Extend, ReplaceOnly};
+    offline(|c, cx, _| {
+        let (mut vd, mock) = display_edit_session(c, cx);
+        let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
+        let old = vd.current();
+        c.set_virtual_display_layout_for("host", ReplaceOnly);
+        c.set_virtual_display_enabled("host", false);
+        let req = one_display_request(c);
+        c.handle_host_event(event(old.clone()), cx);
+        assert!(c.host_client.memory_sent().is_empty());
+        {
+            let mut state = mock.state();
+            state.monitor_after_mode = state.physical.pop();
+        }
+        let ack = vd.request_in("client", 1, req.mode, req.layout, Instant::now());
+        // The old and new reports have identical modes and final layouts.
+        assert_eq!(ack.requested, old.requested);
+        assert_eq!(ack.layout, Some(Extend));
+        assert_eq!(old.requested_layout, Some(Extend));
+        assert_eq!(ack.requested_layout, Some(ReplaceOnly));
+        assert!(!ack.alone);
+        c.handle_host_event(event(ack.clone()), cx);
+        c.handle_host_event(event(ack), cx);
+        let remove = one_display_request(c);
+        assert!(remove.mode.is_none());
+        vd.request_in("client", 1, remove.mode, remove.layout, Instant::now());
+        assert!(!mock.state().enabled);
+    });
 }
 
 #[test]
