@@ -103,8 +103,16 @@ impl App {
             .map(|file| file.unwrap())
             .filter(|file| file.file_type().unwrap().is_file())
             .map(|file| {
-                let text = std::fs::read(file.path()).unwrap();
                 let name = file.file_name().into_string().unwrap();
+                // Windows blocks even an EOF read while MCP holds its policy lock.
+                // Keep the sidecar in both snapshots and require it to be empty.
+                #[cfg(windows)]
+                if name == "mcp_policy.json.lock" {
+                    assert_eq!(file.metadata().unwrap().len(), 0, "{name} contains data");
+                    return (name, String::new());
+                }
+                let text = std::fs::read(file.path())
+                    .unwrap_or_else(|err| panic!("could not read {name}: {err}"));
                 (name, String::from_utf8_lossy(&text).into_owned())
             })
             .collect();
