@@ -1181,7 +1181,9 @@ async fn occlusion_recovery_moves_cursor_before_mousedown_and_tracks_window_move
     )
     .await
     .unwrap();
-    let _ = recv(&mut s).await; // RemoteAppState after move
+    // A focus notification from the first click can precede the move.
+    while !matches!(recv(&mut s).await, MessageBody::RemoteAppState(state)
+        if state.focused && state.window.as_ref().is_some_and(|w| w.x == 500 && w.y == 300)) {}
 
     let before_second_click = desktop.recorded_inputs().len();
     write_message(
