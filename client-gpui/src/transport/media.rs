@@ -224,7 +224,7 @@ pub fn spawn_iroh_media_receiver(
     is_current: impl Fn() -> bool + Send + Sync + 'static,
 ) -> tokio::task::JoinHandle<()> {
     spawn_iroh_stream_media_receiver(
-        (0, 0),
+        MediaRoute::Desktop,
         conn,
         bridge,
         on_need_idr,
@@ -234,10 +234,21 @@ pub fn spawn_iroh_media_receiver(
     )
 }
 
+pub(crate) enum MediaRoute {
+    Desktop,
+    Window {
+        wire_id: u16,
+        slot: u16,
+        audio: Box<WindowAudioSink>,
+    },
+}
+
+type WindowAudioSink = dyn Fn(bool, u16, u64, &[u8]) + Send + Sync;
+
 /// The Host may reassign a requested stream ID. Demultiplex using its
 /// assigned ID and decode into a separate local slot across all Hosts.
 pub(crate) fn spawn_iroh_stream_media_receiver(
-    (wire_id, target_stream_id): (u16, u16),
+    route: MediaRoute,
     conn: Connection,
     bridge: Arc<NativeBridge>,
     on_need_idr: Arc<dyn Fn(u32) + Send + Sync>,
@@ -247,6 +258,10 @@ pub(crate) fn spawn_iroh_stream_media_receiver(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let qpc = Arc::new(SharedQpcUnwrapper::new());
+        let (wire_id, target_stream_id) = match &route {
+            MediaRoute::Desktop => (0, 0),
+            MediaRoute::Window { wire_id, slot, .. } => (*wire_id, *slot),
+        };
         let qpc_audio = qpc.clone();
         let datagram_loop = async {
             let mut audio = audio::Reorder::default();
@@ -278,22 +293,14 @@ pub(crate) fn spawn_iroh_stream_media_receiver(
                 for (h, payload) in audio.drain(packet, Instant::now()) {
                     let ts_us = qpc_audio.unwrap(h.capture_ts_us).unwrap_or(0);
                     if !is_current() { return; }
-                    if target_stream_id == 0 {
-                        let _ = bridge.push_network_audio_packet(
-                            h.kind == MediaKind::PcmAudio,
-                            h.stream_id,
-                            h.frame_seq,
-                            ts_us,
-                            &payload,
-                        );
-                    } else {
-                        let _ = bridge.push_stream_audio_packet(
-                            h.kind == MediaKind::PcmAudio,
-                            target_stream_id,
-                            h.frame_seq,
-                            ts_us,
-                            &payload,
-                        );
+                    let pcm = h.kind == MediaKind::PcmAudio;
+                    match &route {
+                        MediaRoute::Desktop => {
+                            let _ = bridge.push_network_audio_packet(
+                                pcm, h.stream_id, h.frame_seq, ts_us, &payload,
+                            );
+                        }
+                        MediaRoute::Window { audio, .. } => audio(pcm, h.frame_seq, ts_us, &payload),
                     }
                 }
             }

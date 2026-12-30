@@ -71,6 +71,7 @@ pub struct RemoteAppSessionSummary {
     pub lifecycle: RemoteAppLifecycleState,
     pub audio_isolation: RemoteAppAudioIsolation,
     pub audio_active: bool,
+    pub audio_error: Option<String>,
     pub audio_muted: bool,
     pub read_only: bool,
     pub focused: bool,

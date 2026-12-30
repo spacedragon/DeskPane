@@ -3813,6 +3813,11 @@ impl AppController {
             cx,
         );
         self.file_transfer_views.remove(host_id);
+        for session in self.remote_app_manager.list_remote_app_sessions() {
+            if session.host_id == host_id {
+                close_host_windows(&session.session_id, [&mut self.remote_app_windows], cx);
+            }
+        }
         self.remote_app_manager.disconnect_host_sessions(host_id);
         self.remote_app_manager.favorites().remove_host(host_id);
         self.remote_app_catalogs.remove(host_id);

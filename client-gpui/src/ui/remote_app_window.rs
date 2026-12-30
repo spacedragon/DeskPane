@@ -142,6 +142,7 @@ pub struct RemoteAppWindowView {
     session: Arc<RemoteAppSessionHandle>,
     summary: RemoteAppSessionSummary,
     focus_handle: FocusHandle,
+    window_active: bool,
     current_frame: Option<RenderedFrame>,
     canvas_size: SizeF,
     last_sent_resize: Option<(u32, u32)>,
@@ -167,6 +168,7 @@ impl RemoteAppWindowView {
 
         let act_sub = cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
+            this.window_active = active;
             if active {
                 this.session.set_control_active(true, "window_focus");
                 let _ = this.session.focus(false);
@@ -228,20 +230,19 @@ impl RemoteAppWindowView {
                 let latest = {
                     let slot_arc = shared.slot_for(stream_id);
                     let mut slot = slot_arc.lock();
-                    let mut newest = None;
-                    while let Some(frame) = slot.pending.pop_front() {
-                        newest = Some(frame);
+                    while slot.pending.len() > 1 {
+                        slot.pending.pop_front();
                     }
-                    newest
-                };
-                if let Some(frame) = latest {
-                    if frame.sequence != last_seq {
-                        last_seq = frame.sequence;
-                        let rendered = RenderedFrame {
-                            pixel_buffer: frame.pixel_buffer.0,
+                    slot.pending.back().filter(|frame| frame.sequence != last_seq)
+                        .map(|frame| (frame.sequence, RenderedFrame {
+                            pixel_buffer: frame.pixel_buffer.0.clone(),
                             width: frame.width,
                             height: frame.height,
-                        };
+                        }))
+                };
+                if let Some((seq, rendered)) = latest {
+                    if session.video_running() {
+                        last_seq = seq;
                         let ok = weak
                             .update(cx, |this, cx| {
                                 this.current_frame = Some(rendered);
@@ -269,6 +270,7 @@ impl RemoteAppWindowView {
             session,
             summary,
             focus_handle,
+            window_active: window.is_window_active(),
             current_frame: None,
             canvas_size: SizeF {
                 width: 960.0,
@@ -285,6 +287,12 @@ impl RemoteAppWindowView {
     }
 
     fn apply_event(&mut self, event: RemoteAppSessionEvent, cx: &mut Context<Self>) {
+        if matches!(event, RemoteAppSessionEvent::Ready(_)) {
+            self.session.set_control_active(self.window_active, "window_focus");
+            if self.window_active {
+                let _ = self.session.focus(false);
+            }
+        }
         match event {
             RemoteAppSessionEvent::Connecting => {
                 self.disconnected_reason = None;
@@ -323,8 +331,19 @@ impl RemoteAppWindowView {
             }
             RemoteAppSessionEvent::Disconnected { reason, .. } => {
                 self.current_frame = None;
-                self.disconnected_reason = Some(reason);
-                self.controller.update(cx, |_, cx| cx.notify());
+                let sid = self.session.session_id().to_owned();
+                self.disconnected_reason = Some(reason.clone());
+                self.controller.update(cx, |ctrl, cx| {
+                    if let Some(handle) = ctrl.remote_app_windows.remove(&sid) {
+                        if self.summary.lifecycle != RemoteAppLifecycleState::Closed {
+                            ctrl.push_notice(super::controller::NoticeLevel::Warning, reason);
+                        }
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        });
+                    }
+                    cx.notify();
+                });
             }
         }
         cx.notify();
@@ -496,12 +515,14 @@ impl RemoteAppWindowView {
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let audio_available = matches!(
+        let audio_available = self.summary.audio_active && matches!(
             self.summary.audio_isolation,
             RemoteAppAudioIsolation::Available { .. }
         );
         let audio_tooltip = match &self.summary.audio_isolation {
-            RemoteAppAudioIsolation::Available { .. } => tr::remote_app_audio_isolated().to_string(),
+            RemoteAppAudioIsolation::Available { .. } if audio_available => tr::remote_app_audio_isolated().to_string(),
+            RemoteAppAudioIsolation::Available { .. } => self.summary.audio_error.clone()
+                .unwrap_or_else(|| tr::remote_app_audio_unavailable().into()),
             RemoteAppAudioIsolation::Unavailable { reason } => reason.clone(),
         };
         let title = if self.summary.window.title.is_empty() {
@@ -701,6 +722,9 @@ impl Render for RemoteAppWindowView {
                     .on_mouse_up(MouseButton::Middle, cx.listener(|this, ev: &MouseUpEvent, _, _| {
                         this.handle_mouse_up(ev);
                     }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, ev, _, _| this.handle_mouse_up(ev)))
+                    .on_mouse_up_out(MouseButton::Right, cx.listener(|this, ev, _, _| this.handle_mouse_up(ev)))
+                    .on_mouse_up_out(MouseButton::Middle, cx.listener(|this, ev, _, _| this.handle_mouse_up(ev)))
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
                         this.handle_scroll(ev);
                     }))
