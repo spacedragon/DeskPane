@@ -187,6 +187,23 @@ pub enum StreamPipelineEvent {
         stream_id: u16,
         reason: String,
     },
+    /// Updated effective virtual-desktop capture bounds for a single-window stream
+    /// (covering the main window plus any composited owned menus/dialogs).
+    CompositeRect {
+        stream_id: u16,
+        rect: deskpane_protocol::RemoteWindowRect,
+    },
+    /// Bound single window is temporarily minimized, protected, or uncapturable.
+    /// Picture and input must pause; never falls back to full desktop.
+    WindowUnavailable {
+        stream_id: u16,
+        reason: String,
+    },
+    /// Bound single window closed or its handle was recycled.
+    WindowClosed {
+        stream_id: u16,
+        reason: String,
+    },
     Error {
         stream_id: u16,
         message: String,
@@ -235,28 +252,39 @@ pub fn spawn_display_stream_pipeline<F>(
 where
     F: FnMut(StreamPipelineEvent) -> bool + Send + 'static,
 {
-    let display_id = match &config.target {
-        CaptureTarget::Display { display_id } => display_id.clone(),
-        CaptureTarget::Window { .. } => {
-            return Err("CaptureTarget::Window is reserved for M4 and unsupported in M1".into());
-        }
-    };
-
     let stop = Arc::new(AtomicBool::new(false));
     let force_idr = Arc::new(AtomicBool::new(true));
     let stop_thread = stop.clone();
     let idr_thread = force_idr.clone();
 
+    let target = config.target.clone();
     let join = std::thread::Builder::new()
         .name(format!("deskpane-encode-s{}", config.stream_id))
-        .spawn(move || {
-            run_windows_display_pipeline(
-                config,
-                display_id,
-                stop_thread,
-                idr_thread,
-                &mut on_event,
-            );
+        .spawn(move || match target {
+            CaptureTarget::Display { display_id } => {
+                run_windows_display_pipeline(
+                    config,
+                    display_id,
+                    stop_thread,
+                    idr_thread,
+                    &mut on_event,
+                );
+            }
+            CaptureTarget::Window {
+                hwnd,
+                pid,
+                include_popups,
+            } => {
+                run_windows_window_pipeline(
+                    config,
+                    hwnd,
+                    pid,
+                    include_popups,
+                    stop_thread,
+                    idr_thread,
+                    &mut on_event,
+                );
+            }
         })
         .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
 
@@ -1265,6 +1293,253 @@ fn run_windows_display_pipeline<F>(
         stream_id: config.stream_id,
     });
 
+    if com_initialized {
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// Isolated single-window WGC capture -> D3D11 NV12 -> hardware/MFT encoder pipeline.
+/// Never falls back to full-desktop DXGI capture on any error, minimize, or protection state.
+#[cfg(windows)]
+fn run_windows_window_pipeline<F>(
+    config: StreamPipelineConfig,
+    hwnd: u64,
+    pid: u32,
+    include_popups: bool,
+    stop: Arc<AtomicBool>,
+    force_idr: Arc<AtomicBool>,
+    on_event: &mut F,
+) where
+    F: FnMut(StreamPipelineEvent) -> bool,
+{
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    use crate::{
+        capture::{wgc::WgcCaptureBackend, CaptureBackend, CaptureError},
+        color::d3d11_nv12::D3d11Nv12Converter,
+        encode::{create_encoder_with_diagnostics, policy},
+    };
+
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let com_initialized = com_hr.is_ok();
+    let stream_id = config.stream_id;
+    let fps = config.max_fps.clamp(15, 120);
+    let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+    let mut last_unavailable_reason: Option<String> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        let mut backend = match WgcCaptureBackend::new(
+            stream_id,
+            hwnd,
+            pid,
+            include_popups,
+            config.cursor_mode,
+        ) {
+            Ok(b) => {
+                last_unavailable_reason = None;
+                b
+            }
+            Err(CaptureError::WindowClosed(_)) => {
+                let _ = on_event(StreamPipelineEvent::WindowClosed {
+                    stream_id,
+                    reason: "deskpane:app_window_closed".into(),
+                });
+                break;
+            }
+            Err(err) => {
+                let reason = match err {
+                    CaptureError::WindowMinimized(_) => "deskpane:app_window_minimized",
+                    CaptureError::WindowProtected(_) => "deskpane:app_window_protected",
+                    _ => "deskpane:app_capture_failed",
+                }
+                .to_string();
+                if last_unavailable_reason.as_deref() != Some(reason.as_str()) {
+                    last_unavailable_reason = Some(reason.clone());
+                    if !on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason }) {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(180));
+                continue;
+            }
+        };
+
+        let (mut cur_w, mut cur_h) = backend.dimensions();
+        let initial_bps = |tier: EncoderTier| {
+            config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
+                quality::initial_target(ctrl.target_bps.load(Ordering::Acquire), tier)
+            })
+        };
+
+        let open_encode = |backend: &WgcCaptureBackend, w: u32, h: u32| {
+            let conv = D3d11Nv12Converter::new(
+                backend.device(),
+                backend.context(),
+                w,
+                h,
+                config.color_matrix,
+            )?;
+            let (enc, diag) = create_encoder_with_diagnostics(
+                backend.device(),
+                (w, h),
+                fps,
+                &config.codec_prefs,
+                config.recovery.is_some(),
+                config.color_matrix,
+                policy::PixelFormat::Nv12,
+                None,
+                &initial_bps,
+            )
+            .map_err(|(e, _)| e.to_string())?;
+            Ok::<_, String>((conv, enc, diag))
+        };
+
+        let (mut converter, mut encoder, diag) = match open_encode(&backend, cur_w, cur_h) {
+            Ok(ok) => ok,
+            Err(err) => {
+                tracing::warn!(stream_id, %err, "single-window encoder open failed");
+                if !on_event(StreamPipelineEvent::WindowUnavailable {
+                    stream_id,
+                    reason: "deskpane:app_capture_failed".into(),
+                }) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
+
+        if !on_event(StreamPipelineEvent::EncoderDiagnostics {
+            stream_id,
+            diagnostics: diag.to_wire(),
+        }) {
+            break;
+        }
+        if !on_event(StreamPipelineEvent::Started {
+            stream_id,
+            codec: encoder.codec(),
+            tier: encoder.tier(),
+            width: cur_w,
+            height: cur_h,
+            fps,
+        }) {
+            break;
+        }
+        let mut last_rect = backend.composite_rect();
+        if !on_event(StreamPipelineEvent::CompositeRect {
+            stream_id,
+            rect: last_rect,
+        }) {
+            break;
+        }
+
+        let mut next_due = Instant::now();
+        let mut closed = false;
+        while !stop.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now < next_due {
+                std::thread::sleep((next_due - now).min(Duration::from_millis(4)));
+                continue;
+            }
+            next_due = now + frame_interval;
+
+            let frame = match backend.acquire_frame(16) {
+                Ok(Some(f)) => f,
+                Ok(None) => continue,
+                Err(CaptureError::WindowClosed(_)) => {
+                    let _ = on_event(StreamPipelineEvent::WindowClosed {
+                        stream_id,
+                        reason: "deskpane:app_window_closed".into(),
+                    });
+                    closed = true;
+                    break;
+                }
+                Err(err) => {
+                    let reason = match err {
+                        CaptureError::WindowMinimized(_) => "deskpane:app_window_minimized",
+                        CaptureError::WindowProtected(_) => "deskpane:app_window_protected",
+                        _ => "deskpane:app_capture_failed",
+                    }
+                    .to_string();
+                    last_unavailable_reason = Some(reason.clone());
+                    let _ = on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason });
+                    break;
+                }
+            };
+
+            let rect = backend.composite_rect();
+            if rect != last_rect {
+                last_rect = rect;
+                if !on_event(StreamPipelineEvent::CompositeRect { stream_id, rect }) {
+                    closed = true;
+                    break;
+                }
+            }
+
+            if (frame.width, frame.height) != (cur_w, cur_h) {
+                cur_w = frame.width;
+                cur_h = frame.height;
+                match open_encode(&backend, cur_w, cur_h) {
+                    Ok((next_conv, next_enc, next_diag)) => {
+                        converter = next_conv;
+                        encoder = next_enc;
+                        force_idr.store(true, Ordering::Release);
+                        let _ = on_event(StreamPipelineEvent::EncoderDiagnostics {
+                            stream_id,
+                            diagnostics: next_diag.to_wire(),
+                        });
+                        if !on_event(StreamPipelineEvent::Started {
+                            stream_id,
+                            codec: encoder.codec(),
+                            tier: encoder.tier(),
+                            width: cur_w,
+                            height: cur_h,
+                            fps,
+                        }) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(stream_id, %err, "single-window resize encoder reopen failed");
+                        let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                            stream_id,
+                            reason: "deskpane:app_capture_failed".into(),
+                        });
+                        break;
+                    }
+                }
+            }
+
+            let nv12 = match converter.convert(&frame.texture, None) {
+                Ok(tex) => tex,
+                Err(err) => {
+                    tracing::warn!(stream_id, %err, "single-window NV12 convert failed");
+                    break;
+                }
+            };
+            let need_idr = frame.force_idr || force_idr.swap(false, Ordering::AcqRel);
+            match encoder.encode_nv12(&nv12, frame.capture_ts_us, need_idr) {
+                Ok(mut encoded) => {
+                    encoded.stream_id = stream_id;
+                    if !on_event(StreamPipelineEvent::Frame(encoded)) {
+                        closed = true;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(stream_id, %err, "single-window encode failed");
+                    break;
+                }
+            }
+        }
+        if closed {
+            break;
+        }
+    }
+
+    let _ = on_event(StreamPipelineEvent::Stopped { stream_id });
     if com_initialized {
         unsafe { CoUninitialize() };
     }

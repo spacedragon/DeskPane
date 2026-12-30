@@ -1,0 +1,499 @@
+//! Platform abstraction and mock backend for remote single-application catalog,
+//! safe launch by opaque `app_id`, window ownership inspection, and lifecycle control.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use deskpane_protocol::{
+    RemoteAppAudioIsolation, RemoteAppEntry, RemoteWindowInfo, RemoteWindowRect,
+};
+
+use super::ownership::{
+    evaluate_audio_isolation, foreground_belongs_to_tree, hit_test_window_tree,
+    independent_main_windows, owned_popups_for, HitTestOutcome, WindowNode,
+};
+
+#[derive(Debug, Clone)]
+pub struct WindowInspection {
+    pub info: RemoteWindowInfo,
+    pub audio_isolation: RemoteAppAudioIsolation,
+    pub foreground_in_tree: bool,
+    pub alive: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum LaunchError {
+    NotFound(String),
+    Restricted(String),
+    Timeout(String),
+    Failed(String),
+}
+
+pub trait RemoteAppBackend: Send + Sync {
+    fn supported(&self) -> bool;
+    fn process_audio_supported(&self) -> bool;
+    fn list_catalog(&self) -> Result<Vec<RemoteAppEntry>, String>;
+    fn list_windows(&self) -> Result<Vec<RemoteWindowInfo>, String>;
+    fn launch_app(&self, app_id: &str) -> Result<RemoteWindowInfo, LaunchError>;
+    fn inspect_window(&self, window_id: &str) -> Option<WindowInspection>;
+    fn hit_test(&self, window_id: &str, desktop_x: i32, desktop_y: i32) -> HitTestOutcome;
+    fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String>;
+    fn resize_window(&self, window_id: &str, width: u32, height: u32)
+        -> Result<RemoteWindowInfo, String>;
+    fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<RemoteWindowInfo, String>;
+    /// Requests graceful close (`WM_CLOSE` on Windows) so unsaved-work prompts remain intact.
+    fn request_quit_window(&self, window_id: &str) -> Result<bool, String>;
+}
+
+/// Default backend for unsupported / headless hosts (e.g. macOS/Linux Host for now).
+#[derive(Default)]
+pub struct UnsupportedRemoteAppBackend;
+
+impl RemoteAppBackend for UnsupportedRemoteAppBackend {
+    fn supported(&self) -> bool {
+        false
+    }
+
+    fn process_audio_supported(&self) -> bool {
+        false
+    }
+
+    fn list_catalog(&self) -> Result<Vec<RemoteAppEntry>, String> {
+        Err("deskpane:app_unsupported_host".into())
+    }
+
+    fn list_windows(&self) -> Result<Vec<RemoteWindowInfo>, String> {
+        Err("deskpane:app_unsupported_host".into())
+    }
+
+    fn launch_app(&self, _app_id: &str) -> Result<RemoteWindowInfo, LaunchError> {
+        Err(LaunchError::Failed("deskpane:app_unsupported_host".into()))
+    }
+
+    fn inspect_window(&self, _window_id: &str) -> Option<WindowInspection> {
+        None
+    }
+
+    fn hit_test(&self, _window_id: &str, _desktop_x: i32, _desktop_y: i32) -> HitTestOutcome {
+        HitTestOutcome::OutsideWindowTree
+    }
+
+    fn focus_window(&self, _window_id: &str, _restore: bool) -> Result<(), String> {
+        Err("deskpane:app_unsupported_host".into())
+    }
+
+    fn resize_window(
+        &self,
+        _window_id: &str,
+        _width: u32,
+        _height: u32,
+    ) -> Result<RemoteWindowInfo, String> {
+        Err("deskpane:app_unsupported_host".into())
+    }
+
+    fn move_window(&self, _window_id: &str, _x: i32, _y: i32) -> Result<RemoteWindowInfo, String> {
+        Err("deskpane:app_unsupported_host".into())
+    }
+
+    fn request_quit_window(&self, _window_id: &str) -> Result<bool, String> {
+        Err("deskpane:app_unsupported_host".into())
+    }
+}
+
+pub fn create_default_remote_app_backend(
+    use_mock: bool,
+    service_mode: bool,
+) -> Arc<dyn RemoteAppBackend> {
+    if use_mock {
+        return Arc::new(MockRemoteAppBackend::with_sample_apps());
+    }
+    #[cfg(windows)]
+    {
+        Arc::new(super::windows::WindowsRemoteAppBackend::new(service_mode))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = service_mode;
+        Arc::new(UnsupportedRemoteAppBackend)
+    }
+}
+
+/// Helper converting a `WindowNode` + optional owned popups into wire `RemoteWindowInfo`.
+pub fn window_node_to_info(
+    node: &WindowNode,
+    window_id: String,
+    app_id: Option<String>,
+    popups: &[&WindowNode],
+) -> RemoteWindowInfo {
+    let (attachable, unavailable_reason) = if node.is_elevated {
+        (false, Some("deskpane:app_window_elevated".into()))
+    } else if node.is_protected {
+        (false, Some("deskpane:app_window_protected".into()))
+    } else {
+        (true, None)
+    };
+    let composite_rect = if popups.is_empty() {
+        None
+    } else {
+        let mut union = node.rect;
+        for p in popups {
+            union = union.union(p.rect);
+        }
+        (union != node.rect).then_some(union)
+    };
+    RemoteWindowInfo {
+        window_id,
+        hwnd: node.hwnd,
+        pid: node.pid,
+        app_id,
+        app_name: node.app_name.clone(),
+        title: node.title.clone(),
+        x: node.rect.x,
+        y: node.rect.y,
+        width: node.rect.width,
+        height: node.rect.height,
+        dpi_scale: node.dpi_scale,
+        minimized: node.is_minimized,
+        elevated: node.is_elevated,
+        protected: node.is_protected,
+        attachable,
+        unavailable_reason,
+        composite_rect,
+    }
+}
+
+/// Deterministic, stateful cross-platform mock backend used for integration tests
+/// and `--mock-desktop` runs.
+#[derive(Debug, Default)]
+pub struct MockRemoteAppState {
+    pub catalog: Vec<RemoteAppEntry>,
+    /// Z-ordered window nodes (index 0 = topmost).
+    pub nodes: Vec<WindowNode>,
+    pub window_ids: HashMap<u64, String>,
+    pub window_app_ids: HashMap<u64, String>,
+    pub foreground_hwnd: u64,
+    pub next_hwnd: u64,
+    pub next_pid: u32,
+    pub process_audio_supported: bool,
+    pub service_mode: bool,
+    /// When true, `request_quit_window` leaves the window open (simulating a Save prompt).
+    pub quit_prompts_save: HashMap<String, bool>,
+    pub quit_requests: Vec<String>,
+    pub focus_requests: Vec<(String, bool)>,
+    pub resize_requests: Vec<(String, u32, u32)>,
+    pub move_requests: Vec<(String, i32, i32)>,
+}
+
+pub struct MockRemoteAppBackend {
+    pub state: Mutex<MockRemoteAppState>,
+}
+
+impl Default for MockRemoteAppBackend {
+    fn default() -> Self {
+        Self::with_sample_apps()
+    }
+}
+
+impl MockRemoteAppBackend {
+    pub fn with_sample_apps() -> Self {
+        let mut st = MockRemoteAppState {
+            catalog: vec![
+                RemoteAppEntry {
+                    app_id: "app:notepad".into(),
+                    name: "Notepad".into(),
+                    publisher: Some("Microsoft".into()),
+                    category: Some("Accessories".into()),
+                    launchable: true,
+                },
+                RemoteAppEntry {
+                    app_id: "app:calculator".into(),
+                    name: "Calculator".into(),
+                    publisher: Some("Microsoft".into()),
+                    category: Some("Accessories".into()),
+                    launchable: true,
+                },
+                RemoteAppEntry {
+                    app_id: "app:editor".into(),
+                    name: "Code Editor".into(),
+                    publisher: Some("DeskPane Test".into()),
+                    category: Some("Development".into()),
+                    launchable: true,
+                },
+            ],
+            nodes: vec![WindowNode {
+                hwnd: 0x1000,
+                pid: 4100,
+                thread_id: 100,
+                owner_hwnd: 0,
+                root_owner_hwnd: 0,
+                class_name: "Notepad".into(),
+                is_popup: false,
+                is_tool_window: false,
+                is_app_window: true,
+                is_visible: true,
+                is_minimized: false,
+                is_cloaked: false,
+                is_elevated: false,
+                is_protected: false,
+                rect: RemoteWindowRect {
+                    x: 120,
+                    y: 90,
+                    width: 960,
+                    height: 640,
+                },
+                title: "Existing Document - Notepad".into(),
+                app_name: "Notepad".into(),
+                dpi_scale: 1.0,
+            }],
+            window_ids: HashMap::new(),
+            window_app_ids: HashMap::new(),
+            foreground_hwnd: 0x1000,
+            next_hwnd: 0x2000,
+            next_pid: 4200,
+            process_audio_supported: true,
+            service_mode: false,
+            quit_prompts_save: HashMap::new(),
+            quit_requests: Vec::new(),
+            focus_requests: Vec::new(),
+            resize_requests: Vec::new(),
+            move_requests: Vec::new(),
+        };
+        st.window_ids
+            .insert(0x1000, "win:00001000:4100:1".into());
+        st.window_app_ids.insert(0x1000, "app:notepad".into());
+        Self {
+            state: Mutex::new(st),
+        }
+    }
+
+    pub fn add_window(&self, node: WindowNode, app_id: Option<String>) -> String {
+        let mut st = self.state.lock().unwrap();
+        let id = format!("win:{:08x}:{}:1", node.hwnd, node.pid);
+        st.window_ids.insert(node.hwnd, id.clone());
+        if let Some(aid) = app_id {
+            st.window_app_ids.insert(node.hwnd, aid);
+        }
+        st.nodes.insert(0, node);
+        id
+    }
+
+    fn find_by_window_id<'a>(
+        st: &'a MockRemoteAppState,
+        window_id: &str,
+    ) -> Option<&'a WindowNode> {
+        let hwnd = st
+            .window_ids
+            .iter()
+            .find_map(|(&h, id)| (id == window_id).then_some(h))?;
+        st.nodes.iter().find(|n| n.hwnd == hwnd)
+    }
+}
+
+impl RemoteAppBackend for MockRemoteAppBackend {
+    fn supported(&self) -> bool {
+        true
+    }
+
+    fn process_audio_supported(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.process_audio_supported && !st.service_mode
+    }
+
+    fn list_catalog(&self) -> Result<Vec<RemoteAppEntry>, String> {
+        Ok(self.state.lock().unwrap().catalog.clone())
+    }
+
+    fn list_windows(&self) -> Result<Vec<RemoteWindowInfo>, String> {
+        let st = self.state.lock().unwrap();
+        let mains = independent_main_windows(&st.nodes, 0);
+        Ok(mains
+            .into_iter()
+            .map(|n| {
+                let id = st
+                    .window_ids
+                    .get(&n.hwnd)
+                    .cloned()
+                    .unwrap_or_else(|| format!("win:{:08x}:{}:1", n.hwnd, n.pid));
+                let popups = owned_popups_for(n, &st.nodes, 0);
+                window_node_to_info(n, id, st.window_app_ids.get(&n.hwnd).cloned(), &popups)
+            })
+            .collect())
+    }
+
+    fn launch_app(&self, app_id: &str) -> Result<RemoteWindowInfo, LaunchError> {
+        let mut st = self.state.lock().unwrap();
+        let entry = st
+            .catalog
+            .iter()
+            .find(|a| a.app_id == app_id && a.launchable)
+            .cloned()
+            .ok_or_else(|| LaunchError::NotFound("deskpane:app_not_found".into()))?;
+
+        let hwnd = st.next_hwnd;
+        st.next_hwnd += 0x100;
+        let pid = st.next_pid;
+        st.next_pid += 1;
+        let offset = ((pid % 5) as i32) * 40;
+        let node = WindowNode {
+            hwnd,
+            pid,
+            thread_id: pid,
+            owner_hwnd: 0,
+            root_owner_hwnd: 0,
+            class_name: "MockAppWindow".into(),
+            is_popup: false,
+            is_tool_window: false,
+            is_app_window: true,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+            is_elevated: false,
+            is_protected: false,
+            rect: RemoteWindowRect {
+                x: 160 + offset,
+                y: 120 + offset,
+                width: 960,
+                height: 640,
+            },
+            title: format!("Untitled - {}", entry.name),
+            app_name: entry.name.clone(),
+            dpi_scale: 1.0,
+        };
+        let window_id = format!("win:{hwnd:08x}:{pid}:1");
+        st.window_ids.insert(hwnd, window_id.clone());
+        st.window_app_ids.insert(hwnd, entry.app_id.clone());
+        st.nodes.insert(0, node.clone());
+        st.foreground_hwnd = hwnd;
+
+        Ok(window_node_to_info(&node, window_id, Some(entry.app_id), &[]))
+    }
+
+    fn inspect_window(&self, window_id: &str) -> Option<WindowInspection> {
+        let st = self.state.lock().unwrap();
+        let node = Self::find_by_window_id(&st, window_id)?;
+        let popups = owned_popups_for(node, &st.nodes, 0);
+        let info = window_node_to_info(
+            node,
+            window_id.to_string(),
+            st.window_app_ids.get(&node.hwnd).cloned(),
+            &popups,
+        );
+        let audio_isolation = evaluate_audio_isolation(
+            node,
+            &st.nodes,
+            0,
+            st.service_mode,
+            st.process_audio_supported,
+        );
+        let foreground_in_tree =
+            foreground_belongs_to_tree(node, st.foreground_hwnd, &st.nodes, 0);
+        Some(WindowInspection {
+            info,
+            audio_isolation,
+            foreground_in_tree,
+            alive: true,
+        })
+    }
+
+    fn hit_test(&self, window_id: &str, desktop_x: i32, desktop_y: i32) -> HitTestOutcome {
+        let st = self.state.lock().unwrap();
+        let Some(node) = Self::find_by_window_id(&st, window_id) else {
+            return HitTestOutcome::OutsideWindowTree;
+        };
+        hit_test_window_tree(node, desktop_x, desktop_y, &st.nodes, 0)
+    }
+
+    fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        let hwnd = st
+            .window_ids
+            .iter()
+            .find_map(|(&h, id)| (id == window_id).then_some(h))
+            .ok_or_else(|| "deskpane:app_window_closed".to_string())?;
+        if let Some(pos) = st.nodes.iter().position(|n| n.hwnd == hwnd) {
+            let mut node = st.nodes.remove(pos);
+            if restore {
+                node.is_minimized = false;
+            }
+            st.nodes.insert(0, node);
+            st.foreground_hwnd = hwnd;
+            st.focus_requests.push((window_id.to_string(), restore));
+            Ok(())
+        } else {
+            Err("deskpane:app_window_closed".into())
+        }
+    }
+
+    fn resize_window(
+        &self,
+        window_id: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<RemoteWindowInfo, String> {
+        let mut st = self.state.lock().unwrap();
+        let hwnd = st
+            .window_ids
+            .iter()
+            .find_map(|(&h, id)| (id == window_id).then_some(h))
+            .ok_or_else(|| "deskpane:app_window_closed".to_string())?;
+        let node = st
+            .nodes
+            .iter_mut()
+            .find(|n| n.hwnd == hwnd)
+            .ok_or_else(|| "deskpane:app_window_closed".to_string())?;
+        node.rect.width = width;
+        node.rect.height = height;
+        let cloned = node.clone();
+        st.resize_requests
+            .push((window_id.to_string(), width, height));
+        let popups = owned_popups_for(&cloned, &st.nodes, 0);
+        Ok(window_node_to_info(
+            &cloned,
+            window_id.to_string(),
+            st.window_app_ids.get(&hwnd).cloned(),
+            &popups,
+        ))
+    }
+
+    fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<RemoteWindowInfo, String> {
+        let mut st = self.state.lock().unwrap();
+        let hwnd = st
+            .window_ids
+            .iter()
+            .find_map(|(&h, id)| (id == window_id).then_some(h))
+            .ok_or_else(|| "deskpane:app_window_closed".to_string())?;
+        let node = st
+            .nodes
+            .iter_mut()
+            .find(|n| n.hwnd == hwnd)
+            .ok_or_else(|| "deskpane:app_window_closed".to_string())?;
+        node.rect.x = x;
+        node.rect.y = y;
+        let cloned = node.clone();
+        st.move_requests.push((window_id.to_string(), x, y));
+        let popups = owned_popups_for(&cloned, &st.nodes, 0);
+        Ok(window_node_to_info(
+            &cloned,
+            window_id.to_string(),
+            st.window_app_ids.get(&hwnd).cloned(),
+            &popups,
+        ))
+    }
+
+    fn request_quit_window(&self, window_id: &str) -> Result<bool, String> {
+        let mut st = self.state.lock().unwrap();
+        let hwnd = st
+            .window_ids
+            .iter()
+            .find_map(|(&h, id)| (id == window_id).then_some(h))
+            .ok_or_else(|| "deskpane:app_window_closed".to_string())?;
+        st.quit_requests.push(window_id.to_string());
+        if st.quit_prompts_save.get(window_id).copied().unwrap_or(false) {
+            return Ok(false);
+        }
+        st.nodes.retain(|n| n.hwnd != hwnd && n.owner_hwnd != hwnd && n.root_owner_hwnd != hwnd);
+        st.window_ids.remove(&hwnd);
+        st.window_app_ids.remove(&hwnd);
+        Ok(true)
+    }
+}

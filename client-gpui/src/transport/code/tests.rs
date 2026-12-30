@@ -1284,6 +1284,8 @@ async fn sessions(relay: RelayUrl) -> (Endpoint, SecretKey, Arc<parking_lot::Mut
                             buffer_start_seq: 0,
                             next_output_seq: 0,
                         }),
+                        app_catalog: None,
+                        remote_app: None,
                     }),
                 };
                 let _ = write_message(&mut send, &WireMessage::v1(body)).await;

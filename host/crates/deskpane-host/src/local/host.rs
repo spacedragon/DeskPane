@@ -208,6 +208,7 @@ impl LocalHost {
         }
         clear(&mut *self.pending.lock().await, Decision::Cancelled);
         self.runtime.terminals.close_all();
+        self.runtime.remote_apps.close_all();
         if let Some(iroh) = self.iroh.take() {
             let _ = tokio::time::timeout(Duration::from_secs(1), iroh.shutdown()).await;
         }
@@ -258,6 +259,7 @@ impl LocalHost {
             // Otherwise a client could resume its shell right after the local
             // user ended the connection.
             rt.terminals.close_all();
+            rt.remote_apps.close_all();
             rt.end_session(None).await;
         }
         let expected = match req {

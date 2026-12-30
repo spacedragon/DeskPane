@@ -373,6 +373,7 @@ struct Gate {
     status_notify: Option<(u32, StatusSender)>,
     last_diagnostics: Option<deskpane_protocol::VideoEncoderDiagnostics>,
     last_request: Option<Instant>,
+    composite_rect: Option<Arc<Mutex<deskpane_protocol::RemoteWindowRect>>>,
     stats: HostWindow,
     stream_start: Instant,
     startup: deskpane_protocol::VideoStartup,
@@ -436,6 +437,7 @@ impl Gate {
             status_notify: None,
             last_diagnostics: None,
             last_request: None,
+            composite_rect: None,
             start: Instant::now(),
             stream_start: Instant::now(),
             startup: Default::default(),
@@ -1880,6 +1882,28 @@ impl VideoSink {
                 drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));
                 update
             }
+            StreamPipelineEvent::CompositeRect { rect, .. } => {
+                if let Some(slot) = &g.composite_rect {
+                    *slot.lock().unwrap() = rect;
+                }
+                return true;
+            }
+            StreamPipelineEvent::WindowUnavailable { stream_id, reason } => {
+                g.invalidate();
+                g.format = None;
+                let mut update = status(
+                    stream_id,
+                    VideoStreamState::SecureDesktopProtected,
+                    Some(reason),
+                );
+                update.encoder_diagnostics = g.last_diagnostics.clone();
+                update
+            }
+            StreamPipelineEvent::WindowClosed { stream_id, reason } => {
+                g.invalidate();
+                g.format = None;
+                status(stream_id, VideoStreamState::Stopped, Some(reason))
+            }
             StreamPipelineEvent::Error { stream_id, message } => {
                 g.invalidate();
                 g.format = None;
@@ -1930,6 +1954,133 @@ impl From<Connection> for MediaPath {
 impl ActiveVideoStream {
     pub(crate) fn completion(&self) -> tokio::task::AbortHandle {
         self.sender_task.abort_handle()
+    }
+
+    pub fn start_window(
+        provider: &dyn VideoStreamProvider,
+        req: &StartStream,
+        gpui_bt601_surface: bool,
+        path: impl Into<MediaPath>,
+        status_tx: StatusSender,
+        composite_rect: Option<Arc<Mutex<deskpane_protocol::RemoteWindowRect>>>,
+    ) -> Result<Self, String> {
+        let CaptureTarget::Window {
+            hwnd,
+            pid,
+            include_popups,
+        } = req.target
+        else {
+            return Err("start_window requires CaptureTarget::Window".into());
+        };
+        deskpane_protocol::validate_remote_app_stream_id(req.stream_id)?;
+
+        let MediaPath { conn, direct } = path.into();
+        let max_fps = if req.max_fps == 0 {
+            60
+        } else {
+            req.max_fps.clamp(MIN_FPS, MAX_FPS)
+        };
+        let color_matrix = ColorMatrix::for_client_capabilities(gpui_bt601_surface);
+        let stream_id = req.stream_id;
+        let initial_policy = req.policy.unwrap_or_default();
+        let pipeline_cfg = StreamPipelineConfig {
+            recovery: None,
+            stream_id,
+            target: CaptureTarget::Window {
+                hwnd,
+                pid,
+                include_popups,
+            },
+            codec_prefs: req.codec_prefs.clone(),
+            max_fps,
+            cursor_mode: req.cursor_mode,
+            color_matrix,
+            adaptive_encoding: false,
+            adaptive_encoding_steps: false,
+            chroma_444: false,
+        };
+
+        let (frames, mut rx) = mpsc::channel(queue_slots(MAX_FPS));
+        let gate = Arc::new(Mutex::new(Gate::new(max_fps)));
+        let token = gate.lock().unwrap().epoch;
+        let tracker = {
+            let mut g = gate.lock().unwrap();
+            g.status_notify = Some((token, status_tx.clone()));
+            g.composite_rect = composite_rect;
+            if let Some(rtt) = selected_path_rtt(&conn).filter(|_| direct.is_none()) {
+                g.rate = rate::Rate::new(START_BPS, rtt.as_millis() as u64);
+            }
+            g.set_policy(initial_policy);
+            g.publish_rate();
+            g.tracker.clone()
+        };
+        let sink = VideoSink {
+            frames,
+            gate: gate.clone(),
+            status: status_tx.clone(),
+            token,
+            release: None,
+        };
+        let producer = provider.start_stream(pipeline_cfg, sink)?;
+        let shared = gate.clone();
+        let tracker_task = tracker.clone();
+        let sender_task = tokio::spawn(async move {
+            let mut stats = UniMediaSendStats::default();
+            while let Some(Queued {
+                _release,
+                frame,
+                seq,
+                epoch,
+                ..
+            }) = rx.recv().await
+            {
+                let mut header = MediaDatagramHeader::video_uni_frame(
+                    stream_id,
+                    seq,
+                    (frame.capture_ts_us & 0xFFFF_FFFF) as u32,
+                    frame.codec,
+                    frame.annex_b.len(),
+                    frame.is_idr,
+                    gpui_bt601_surface,
+                );
+                header.set_video_epoch(epoch);
+                let priority = if frame.is_idr {
+                    deskpane_iroh::VIDEO_KEYFRAME_STREAM_PRIORITY
+                } else {
+                    deskpane_iroh::VIDEO_STREAM_PRIORITY
+                };
+                if let Ok(mut uni) = conn.open_uni().await {
+                    let _ = uni.set_priority(priority);
+                    if let Ok(packet) = header.encode_packet(&frame.annex_b) {
+                        if tokio::io::AsyncWriteExt::write_all(&mut uni, &packet)
+                            .await
+                            .is_ok()
+                        {
+                            let _ = uni.finish();
+                            stats.frames_sent = stats.frames_sent.saturating_add(1);
+                            stats.bytes_sent = stats.bytes_sent.saturating_add(packet.len() as u64);
+                        } else {
+                            let _ = uni.reset(0u32.into());
+                            lock_gate(&shared, "window_send_err").failure();
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            drop(tracker_task);
+        });
+
+        Ok(Self {
+            stream_id,
+            display_id: format!("window:{hwnd:x}"),
+            token,
+            gate,
+            tracker,
+            producer,
+            sender_task,
+            stopped: AtomicBool::new(false),
+        })
     }
 
     pub fn start(

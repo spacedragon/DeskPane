@@ -792,6 +792,8 @@ pub struct HostRuntime {
     #[cfg(target_os = "linux")]
     pub(crate) pairing_lock: Option<crate::config::FileLock>,
     pub terminals: crate::terminal::TerminalRegistry,
+    pub remote_apps: crate::remote_app::RemoteAppRegistry,
+    pub remote_app_backend: Arc<dyn crate::remote_app::RemoteAppBackend>,
     /// The SYSTEM agent uses bounded pipe replies and impersonates the file user.
     pub(crate) system_service: bool,
     pub file_transfers: crate::file_transfer::FileTransferRegistry,
@@ -820,6 +822,7 @@ impl HostRuntime {
         for c in &state.paired_clients {
             let _ = codes.host.pairing_changed(crate::short_id::key(&c.client_id), true);
         }
+        let simulated_desktop = desktop.simulated();
         Self {
             store,
             state: Mutex::new(state),
@@ -867,6 +870,11 @@ impl HostRuntime {
             terminals: crate::terminal::TerminalRegistry::new(Duration::from_millis(
                 deskpane_protocol::TERMINAL_RETENTION_MS,
             )),
+            remote_apps: crate::remote_app::RemoteAppRegistry::new(),
+            remote_app_backend: crate::remote_app::create_default_remote_app_backend(
+                simulated_desktop,
+                false,
+            ),
             system_service: false,
             file_transfers: crate::file_transfer::FileTransferRegistry::new(),
             file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore::new(),
@@ -1113,6 +1121,45 @@ impl HostRuntime {
             return Err((
                 ErrorCode::FileTransferPermissionDenied,
                 "file transfer permission has not been granted to this device on the Host".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn authorize_remote_app(
+        &self,
+        hello: &deskpane_protocol::Hello,
+    ) -> Result<(), (ErrorCode, String)> {
+        let diagnostic_ids = hello.capabilities.diagnostic_ids;
+        let st = self.state.lock().await;
+        if self
+            .panel_closed
+            .as_ref()
+            .is_some_and(|closed| *closed.borrow())
+        {
+            return Err((ErrorCode::ControlDisabled, "Host panel closed".into()));
+        }
+        let client = st
+            .paired_clients
+            .iter()
+            .find(|c| c.client_id == hello.client_id)
+            .filter(|c| constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes()))
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Unauthorized,
+                    session_diagnostic("deskpane:invalid_token", diagnostic_ids).into(),
+                )
+            })?;
+        if !st.control_enabled {
+            return Err((
+                ErrorCode::ControlDisabled,
+                session_diagnostic("host_paused", diagnostic_ids).into(),
+            ));
+        }
+        if client.kind != deskpane_protocol::code::Kind::App {
+            return Err((
+                ErrorCode::Unauthorized,
+                session_diagnostic("deskpane:invalid_token", diagnostic_ids).into(),
             ));
         }
         Ok(())
@@ -1467,6 +1514,8 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                     deskpane_protocol::SessionRequest::Terminal { .. }
                         | deskpane_protocol::SessionRequest::FileTransfer { .. }
                         | deskpane_protocol::SessionRequest::ClipboardImage { .. }
+                        | deskpane_protocol::SessionRequest::AppCatalog
+                        | deskpane_protocol::SessionRequest::RemoteApp { .. }
                 )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
@@ -2197,6 +2246,33 @@ async fn handle_control_session<S>(
         return;
     }
 
+    // Lightweight catalog query for authorized applications and attachable running windows.
+    if matches!(
+        hello.session,
+        Some(deskpane_protocol::SessionRequest::AppCatalog)
+    ) {
+        crate::remote_app::handle_app_catalog_session(stream, runtime, hello, control_rx).await;
+        return;
+    }
+
+    // Isolated single-application session bound to one independent main window.
+    if let Some(deskpane_protocol::SessionRequest::RemoteApp { target, stream_id }) =
+        hello.session.clone()
+    {
+        crate::remote_app::handle_remote_app_session(
+            stream,
+            runtime,
+            hello,
+            target,
+            stream_id,
+            iroh_conn,
+            route_ticket,
+            control_rx,
+        )
+        .await;
+        return;
+    }
+
     // The client has to learn what to do about it, also an earlier version.
     #[cfg(target_os = "linux")]
     let sharing_refused = |id| {
@@ -2642,6 +2718,12 @@ async fn handle_control_session<S>(
         file_clipboard: file_state || legacy_files,
         file_clipboard_state: file_state,
         clipboard_image: image_state,
+        remote_apps: access == Access::App
+            && hello.capabilities.remote_apps
+            && runtime.remote_app_backend.supported(),
+        remote_app_audio: access == Access::App
+            && hello.capabilities.remote_app_audio
+            && runtime.remote_app_backend.process_audio_supported(),
     };
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),
@@ -2660,6 +2742,8 @@ async fn handle_control_session<S>(
         displays: displays.clone(),
         terminal: None,
         file_transfer: None,
+        app_catalog: None,
+        remote_app: None,
     }));
 
     if intent.capabilities.guest_takeover {

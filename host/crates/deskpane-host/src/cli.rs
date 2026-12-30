@@ -785,6 +785,7 @@ async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
 
             runtime.terminals.close_all();
             runtime.file_transfers.close_all();
+            runtime.remote_apps.close_all();
             if let Some(iroh) = iroh {
                 iroh.shutdown().await;
             }

@@ -84,6 +84,15 @@ impl MessagePriority {
             | MessageBody::TerminalExit(_)
             | MessageBody::VirtualDisplay(_)
             | MessageBody::VirtualDisplayStatus(_)
+            | MessageBody::ListRemoteApps
+            | MessageBody::RemoteAppsList(_)
+            | MessageBody::RemoteAppState(_)
+            | MessageBody::RemoteAppResize(_)
+            | MessageBody::RemoteAppMove(_)
+            | MessageBody::RemoteAppFocus(_)
+            | MessageBody::RemoteAppQuit(_)
+            | MessageBody::RemoteAppQuitResult(_)
+            | MessageBody::RemoteAppTakeover
             | MessageBody::FileTransferCancel(_)
             | MessageBody::Error(_) => Self::Control,
             MessageBody::InputEvent(_) | MessageBody::Gamepad(_) => Self::Input,

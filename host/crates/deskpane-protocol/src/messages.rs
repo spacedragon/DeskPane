@@ -10,6 +10,11 @@ use crate::file_transfer::{
     FileTransferMkdirResult, FileTransferStart, FileTransferWelcome,
 };
 use crate::input::{DisplayInfo, KeyCode, MouseButton};
+use crate::remote_app::{
+    validate_remote_app_resize, validate_remote_app_stream_id, AppCatalogWelcome, RemoteAppFocus,
+    RemoteAppMove, RemoteAppQuit, RemoteAppQuitResult, RemoteAppResize, RemoteAppStateUpdate,
+    RemoteAppTarget, RemoteAppWelcome, RemoteAppsList,
+};
 use crate::{
     MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_VERSION, TERMINAL_MAX_COLS, TERMINAL_MAX_INPUT_BYTES,
     TERMINAL_MAX_ROWS,
@@ -81,9 +86,31 @@ impl WireMessage {
                 }
             }
             MessageBody::Hello(hello) => {
-                if let Some(SessionRequest::Terminal { cols, rows, .. }) = &hello.session {
-                    validate_terminal_size(*cols, *rows)?;
+                match &hello.session {
+                    Some(SessionRequest::Terminal { cols, rows, .. }) => {
+                        validate_terminal_size(*cols, *rows)?;
+                    }
+                    Some(SessionRequest::RemoteApp { target, stream_id }) => {
+                        target.validate()?;
+                        if let Some(id) = stream_id {
+                            validate_remote_app_stream_id(*id)?;
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            MessageBody::RemoteAppResize(resize) => {
+                validate_remote_app_stream_id(resize.stream_id)?;
+                validate_remote_app_resize(resize.width, resize.height)?;
+            }
+            MessageBody::RemoteAppMove(mv) => {
+                validate_remote_app_stream_id(mv.stream_id)?;
+            }
+            MessageBody::RemoteAppFocus(focus) => {
+                validate_remote_app_stream_id(focus.stream_id)?;
+            }
+            MessageBody::RemoteAppQuit(quit) => {
+                validate_remote_app_stream_id(quit.stream_id)?;
             }
             MessageBody::TerminalInput(input) => {
                 let bytes = decode_terminal_bytes(&input.data)?;
@@ -206,6 +233,15 @@ pub enum MessageBody {
     ClipboardImageState { revision: u64, enabled: bool },
     ClipboardImageOffer(crate::ClipboardImageOffer),
     ClipboardImageAck(crate::ClipboardImageAck),
+    ListRemoteApps,
+    RemoteAppsList(RemoteAppsList),
+    RemoteAppState(RemoteAppStateUpdate),
+    RemoteAppResize(RemoteAppResize),
+    RemoteAppMove(RemoteAppMove),
+    RemoteAppFocus(RemoteAppFocus),
+    RemoteAppQuit(RemoteAppQuit),
+    RemoteAppQuitResult(RemoteAppQuitResult),
+    RemoteAppTakeover,
     Error(ErrorMessage),
 }
 
@@ -388,6 +424,12 @@ pub struct Capabilities {
     /// Copied images over their own connection, after live Host confirmation.
     #[serde(default, skip_serializing_if = "is_false")]
     pub clipboard_image: bool,
+    /// Optional isolated single-application catalog, safe launch, and window streaming.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote_apps: bool,
+    /// Optional per-process audio isolation (Process Loopback) for single-app sessions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote_app_audio: bool,
 }
 
 impl Default for Capabilities {
@@ -429,6 +471,8 @@ impl Default for Capabilities {
             file_clipboard: false,
             file_clipboard_state: false,
             clipboard_image: false,
+            remote_apps: false,
+            remote_app_audio: false,
         }
     }
 }
@@ -480,13 +524,25 @@ pub enum SessionRequest {
         update_id: String,
         direction: crate::ClipboardImageDirection,
     },
+    /// Lightweight authenticated catalog query for authorized apps and open windows.
+    AppCatalog,
+    /// Isolated single-application session bound to one independent main window.
+    RemoteApp {
+        target: RemoteAppTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<u16>,
+    },
 }
 
 impl SessionRequest {
     pub fn terminal_size(&self) -> Option<(u16, u16)> {
         match self {
             Self::Terminal { cols, rows, .. } => Some((*cols, *rows)),
-            Self::Desktop | Self::FileTransfer { .. } | Self::ClipboardImage { .. } => None,
+            Self::Desktop
+            | Self::FileTransfer { .. }
+            | Self::ClipboardImage { .. }
+            | Self::AppCatalog
+            | Self::RemoteApp { .. } => None,
         }
     }
 }
@@ -517,6 +573,10 @@ pub struct Welcome {
     pub terminal: Option<TerminalWelcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_transfer: Option<FileTransferWelcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_catalog: Option<Box<AppCatalogWelcome>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_app: Option<Box<RemoteAppWelcome>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1097,6 +1157,11 @@ pub enum ErrorCode {
     FileTransferIntegrityMismatch,
     FileTransferCancelled,
     FileTransferNotFound,
+    RemoteAppUnavailable,
+    RemoteAppNotFound,
+    RemoteAppLaunchFailed,
+    RemoteAppWindowRestricted,
+    RemoteAppClosed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -119,6 +119,8 @@ async fn welcome(
         heartbeat_timeout_ms: 120000,
         file_transfer: None,
         terminal: None,
+        app_catalog: None,
+        remote_app: None,
     };
     write_message(&mut peer, &WireMessage::v1(MessageBody::Welcome(welcome)))
         .await

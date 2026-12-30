@@ -110,6 +110,7 @@ pub fn run(id: u32) -> Result<()> {
     rt.scene_source = Some(audio::scene);
     rt.service_clipboard = Some(relay);
     rt.system_service = true;
+    rt.remote_app_backend = crate::remote_app::create_default_remote_app_backend(false, true);
     rt.service_gate = Some(gate.clone());
     let state_dir = root()?.join("state");
     // Earlier versions marked the adapter only by its friendly name, which

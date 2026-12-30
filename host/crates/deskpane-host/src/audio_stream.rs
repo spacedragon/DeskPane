@@ -174,11 +174,15 @@ impl ActiveAudioStream {
         approved: Option<SocketAddr>,
         route: tokio::sync::watch::Receiver<Option<SocketAddr>>,
     ) -> Result<Self, String> {
-        if !matches!(req.capture_mode, AudioCaptureMode::SystemAll) {
-            return Err(format!(
-                "AudioCaptureMode::{:?} is reserved for M4 Process Loopback and unsupported in M2",
-                req.capture_mode
-            ));
+        match req.capture_mode {
+            AudioCaptureMode::SystemAll => {}
+            AudioCaptureMode::ProcessLoopback { pid } if pid != 0 => {}
+            _ => {
+                return Err(format!(
+                    "AudioCaptureMode::{:?} is unsupported",
+                    req.capture_mode
+                ));
+            }
         }
 
         let crate::video_stream::MediaPath { conn, direct } = path.into();
