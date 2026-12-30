@@ -64,6 +64,13 @@ impl FirstImage {
     }
 }
 
+/// Check the original resolution before GDI can enlarge a tiny source or
+/// shrink an oversized one into an otherwise acceptable intermediate bitmap.
+pub(super) fn prepare_scaling(width: i32, height: i32, set_halftone: impl FnOnce() -> bool) -> bool {
+    deskpane_protocol::FrostedPreview::supports_source(width as u32, height as u32)
+        && set_halftone()
+}
+
 /// Fail closed if access disappears before or during a potentially slow copy.
 pub(super) fn checked_snapshot<T>(
     mut current: impl FnMut() -> bool,
@@ -87,6 +94,17 @@ pub(super) fn usable_bitmap(pixels: &[u32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_checks_the_original_source_and_requires_halftone() {
+        for (w, h) in [(-1, 80), (128, 0), (127, 80), (128, 79), (16385, 80), (128, 16385)] {
+            assert!(!prepare_scaling(w, h, || panic!("invalid source reached GDI")));
+        }
+        for (w, h) in [(128, 80), (1920, 1080), (16384, 16384)] {
+            assert!(prepare_scaling(w, h, || true));
+            assert!(!prepare_scaling(w, h, || false));
+        }
+    }
 
     #[test]
     fn pointer_only_and_missing_texture_never_prime_a_new_binding() {

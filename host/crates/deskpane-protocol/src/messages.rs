@@ -206,6 +206,8 @@ pub enum MessageBody {
     ClipboardImageState { revision: u64, enabled: bool },
     ClipboardImageOffer(crate::ClipboardImageOffer),
     ClipboardImageAck(crate::ClipboardImageAck),
+    DesktopSnapshot(DesktopSnapshot),
+    SnapshotAllowed,
     Error(ErrorMessage),
 }
 
@@ -480,15 +482,30 @@ pub enum SessionRequest {
         update_id: String,
         direction: crate::ClipboardImageDirection,
     },
+    /// One frosted preview of the desktop, then the connection ends. Hosts that
+    /// do not know it refuse the whole Hello and start nothing.
+    Snapshot,
+    /// Check whether a previously sent still is still authorized. No capture.
+    CheckSnapshot,
 }
 
 impl SessionRequest {
     pub fn terminal_size(&self) -> Option<(u16, u16)> {
         match self {
             Self::Terminal { cols, rows, .. } => Some((*cols, *rows)),
-            Self::Desktop | Self::FileTransfer { .. } | Self::ClipboardImage { .. } => None,
+            Self::Desktop
+            | Self::FileTransfer { .. }
+            | Self::ClipboardImage { .. }
+            | Self::Snapshot
+            | Self::CheckSnapshot => None,
         }
     }
+}
+
+/// The answer to `SessionRequest::Snapshot`. The Host has blurred it already.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopSnapshot {
+    pub preview: crate::FrostedPreview,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1095,6 +1112,8 @@ pub enum ErrorCode {
     FileTransferIntegrityMismatch,
     FileTransferCancelled,
     FileTransferNotFound,
+    /// No preview right now, for example while the screen is locked.
+    SnapshotUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

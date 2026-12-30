@@ -784,6 +784,7 @@ pub struct HostRuntime {
     pub file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore,
     pub image_transfers: crate::image_transfer::ImageTransfers,
     pub video_pressure: crate::file_transfer::VideoQueuePressure,
+    pub(crate) snapshots: crate::snapshot::Snapshots,
     /// Optional sandbox root override for file transfer sessions (primarily for tests or restricted setups).
     pub file_transfer_root: Option<std::path::PathBuf>,
 }
@@ -855,6 +856,7 @@ impl HostRuntime {
             file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore::new(),
             image_transfers: Default::default(),
             video_pressure: crate::file_transfer::VideoQueuePressure::new(),
+            snapshots: Default::default(),
             file_transfer_root: None,
         }
     }
@@ -1011,6 +1013,18 @@ impl HostRuntime {
                 || state.temporary.iter().any(|c| c.client_id == hello.client_id))
     }
 
+    pub(crate) fn checking_pairing(&self, id: &str) -> bool {
+        self.codes().checking.contains(&crate::short_id::key(id))
+    }
+
+    fn invalid_pairing(&self, id: &str) -> &'static str {
+        if self.checking_pairing(id) {
+            "deskpane:pairing_verification_failed"
+        } else {
+            "deskpane:invalid_token"
+        }
+    }
+
     /// Checked when a terminal opens or resumes and again whenever pairing,
     /// permission or the remote control switch changes.
     pub(crate) async fn authorize_terminal(
@@ -1029,7 +1043,7 @@ impl HostRuntime {
             .ok_or_else(|| {
                 (
                     ErrorCode::Unauthorized,
-                    session_diagnostic("deskpane:invalid_token", hello.capabilities.diagnostic_ids).into(),
+                    session_diagnostic(self.invalid_pairing(&hello.client_id), hello.capabilities.diagnostic_ids).into(),
                 )
             })?;
         if !st.control_enabled {
@@ -1065,7 +1079,7 @@ impl HostRuntime {
             .ok_or_else(|| {
                 (
                     ErrorCode::Unauthorized,
-                    session_diagnostic("deskpane:invalid_token", hello.capabilities.diagnostic_ids).into(),
+                    session_diagnostic(self.invalid_pairing(&hello.client_id), hello.capabilities.diagnostic_ids).into(),
                 )
             })?;
         if !st.control_enabled {
@@ -1417,6 +1431,8 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                     deskpane_protocol::SessionRequest::Terminal { .. }
                         | deskpane_protocol::SessionRequest::FileTransfer { .. }
                         | deskpane_protocol::SessionRequest::ClipboardImage { .. }
+                        | deskpane_protocol::SessionRequest::Snapshot
+                        | deskpane_protocol::SessionRequest::CheckSnapshot
                 )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
@@ -2004,7 +2020,9 @@ async fn handle_control_session<S>(
             st = runtime.state.lock().await;
             result
         } else { Ok(()) };
-        let checking = runtime.codes().checking.contains(&crate::short_id::key(&hello.client_id));
+        // A disk check temporarily hides the credential even from the
+        // in-memory list. Only a completed decision can invalidate the token.
+        let checking = runtime.checking_pairing(&hello.client_id);
         let client_flags =
             paired(&mut st, &hello).filter(|_| !checking).and_then(|c| {
                 let access = Access::authenticated(visitor, c);
@@ -2017,6 +2035,7 @@ async fn handle_control_session<S>(
                 tracing::warn!("cannot read the saved pairings: {e}");
                 Err("deskpane:pairing_verification_failed")
             }
+            (Ok(()), None) if checking => Err("deskpane:pairing_verification_failed"),
             (Ok(()), None) => Err("deskpane:invalid_token"),
             (Ok(()), Some((clipboard_enabled, file_transfer_enabled, access))) => Ok((
                 runtime.control_tx.subscribe(),
@@ -2097,6 +2116,12 @@ async fn handle_control_session<S>(
         return;
     }
 
+    // One blurred preview for the device page. Needs no desktop session.
+    if matches!(hello.session, Some(deskpane_protocol::SessionRequest::Snapshot | deskpane_protocol::SessionRequest::CheckSnapshot)) {
+        crate::snapshot::serve(stream, &runtime, &hello).await;
+        return;
+    }
+
     // The client has to learn what to do about it, also an earlier version.
     #[cfg(target_os = "linux")]
     let sharing_refused = |id| {
@@ -2159,7 +2184,7 @@ async fn handle_control_session<S>(
                 Refusal::Paused => (ErrorCode::ControlDisabled,diagnostic("host_paused")),
                 Refusal::Busy => (ErrorCode::SessionBusy,diagnostic("deskpane:control_busy")),
                 Refusal::Taken => (ErrorCode::SessionBusy,"taken_over".into()),
-                Refusal::Denied => (ErrorCode::Unauthorized,diagnostic("deskpane:invalid_token")),
+                Refusal::Denied => (ErrorCode::Unauthorized,diagnostic(runtime.invalid_pairing(&hello.client_id))),
             };
             let _ = write_message(stream,&WireMessage::v1(MessageBody::Error(ErrorMessage {
                 code, message, fatal:true,
@@ -4063,7 +4088,11 @@ async fn handle_control_session<S>(
                                 &mut writer,
                                 &WireMessage::v1(MessageBody::Error(ErrorMessage {
                                     code: ErrorCode::Unauthorized,
-                                    message: diagnostic("deskpane:revoked"),
+                                    message: diagnostic(if runtime.checking_pairing(&hello.client_id) {
+                                        "deskpane:pairing_verification_failed"
+                                    } else {
+                                        "deskpane:revoked"
+                                    }),
                                     fatal: true,
                                 })),
                             ).await;
@@ -4301,7 +4330,7 @@ fn open_scene_source(runtime: &HostRuntime) -> Option<crate::scene::Source> {
         .ok()
 }
 
-fn resolve_selected_display_id(
+pub(crate) fn resolve_selected_display_id(
     displays: &[DisplayInfo],
     preferred: Option<&str>,
 ) -> Option<String> {
