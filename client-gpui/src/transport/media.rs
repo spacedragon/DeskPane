@@ -224,7 +224,7 @@ pub fn spawn_iroh_media_receiver(
     is_current: impl Fn() -> bool + Send + Sync + 'static,
 ) -> tokio::task::JoinHandle<()> {
     spawn_iroh_stream_media_receiver(
-        0,
+        (0, 0),
         conn,
         bridge,
         on_need_idr,
@@ -234,10 +234,10 @@ pub fn spawn_iroh_media_receiver(
     )
 }
 
-/// Receives video uni-streams and audio datagrams for one specific `stream_id`
-/// (`0` = primary desktop; `1..=65534` = isolated single-application window stream).
-pub fn spawn_iroh_stream_media_receiver(
-    target_stream_id: u16,
+/// The Host may reassign a requested stream ID. Demultiplex using its
+/// assigned ID and decode into a separate local slot across all Hosts.
+pub(crate) fn spawn_iroh_stream_media_receiver(
+    (wire_id, target_stream_id): (u16, u16),
     conn: Connection,
     bridge: Arc<NativeBridge>,
     on_need_idr: Arc<dyn Fn(u32) + Send + Sync>,
@@ -259,7 +259,8 @@ pub fn spawn_iroh_stream_media_receiver(
                     bytes = conn.read_datagram() => {
                         let Ok(bytes) = bytes else { break };
                         match MediaDatagramHeader::decode_packet(&bytes) {
-                            Ok((h, payload)) if h.valid_audio(payload.len()) => {
+                            Ok((h, payload)) if h.valid_audio(payload.len())
+                                && (target_stream_id == 0 || h.stream_id == wire_id) => {
                                 Some((h, payload.to_vec()))
                             }
                             _ => {
@@ -285,7 +286,7 @@ pub fn spawn_iroh_stream_media_receiver(
                             ts_us,
                             &payload,
                         );
-                    } else if h.stream_id == target_stream_id {
+                    } else {
                         let _ = bridge.push_stream_audio_packet(
                             h.kind == MediaKind::PcmAudio,
                             target_stream_id,
@@ -324,7 +325,7 @@ pub fn spawn_iroh_stream_media_receiver(
                                 read:Some(deskpane_protocol::messages::VideoReadTrace{slots_at_accept,..Default::default()}),
                                 ..Default::default()
                             };
-                            let result=reader::quic(recv,healthy,&mut row).await;
+                            let result=reader::quic_for_stream(wire_id,recv,healthy,&mut row).await;
                             row.elapsed_us=start.elapsed().as_micros() as u64;
                             if let Err(ref failure)=result{
                                 use reader::Failure;
@@ -346,9 +347,6 @@ pub fn spawn_iroh_stream_media_receiver(
                         let before=(order.metrics.reordered,order.metrics.late);
                         match result {
                             Some(Ok(Ok((h,payload)))) => {
-                                if target_stream_id != 0 && h.stream_id != target_stream_id {
-                                    continue;
-                                }
                                 order.metrics.keys_received += u64::from(h.is_idr());
                                 bytes += payload.len() as u64;
                                 count += 1;

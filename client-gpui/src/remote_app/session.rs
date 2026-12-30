@@ -78,7 +78,7 @@ pub struct RemoteAppSessionHandle {
     disconnected: AtomicBool,
     state: Mutex<SessionRuntimeState>,
     event_tx: Sender<RemoteAppSessionEvent>,
-    on_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    media_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl RemoteAppSessionHandle {
@@ -162,7 +162,7 @@ impl RemoteAppSessionHandle {
                 pending_quit: None,
             }),
             event_tx,
-            on_close: Mutex::new(Some(on_close)),
+            media_task: Mutex::new(None),
         });
 
         let runner = handle.clone();
@@ -172,7 +172,17 @@ impl RemoteAppSessionHandle {
                 _ = cancel_rx => {}
                 () = runner.run_connection(record, client_id, client_name, target, transport, outbound_rx) => {}
             }
+            runner.disconnect();
+            // Cancellation drops serve_stream at any await. Join the receiver
+            // before closing a decoder or releasing its local slot for reuse.
+            let media = runner.media_task.lock().take();
+            if let Some(task) = media {
+                task.abort();
+                let _ = task.await;
+            }
             runner.cleanup_media();
+            runner.event_tx.close();
+            on_close();
         });
 
         (handle, event_rx)
@@ -210,6 +220,10 @@ impl RemoteAppSessionHandle {
 
     pub fn is_connected(&self) -> bool {
         !self.disconnected.load(Ordering::Acquire) && self.state.lock().connected
+    }
+
+    pub fn video_running(&self) -> bool {
+        self.is_connected() && self.state.lock().video_running
     }
 
     pub fn bridge(&self) -> &Arc<NativeBridge> {
@@ -352,6 +366,16 @@ impl RemoteAppSessionHandle {
         self.send_wire(MessageBody::RemoteAppMove(RemoteAppMove { stream_id, x, y }))
     }
 
+    pub(crate) fn request_keyframe(&self, epoch: u32) {
+        let stream_id = self.state.lock().summary.stream_id;
+        let _ = self.send_wire(MessageBody::RequestIdr(RequestIdr {
+            epoch: (epoch != 0).then_some(epoch),
+            decoded_ltr: None,
+            stream_id,
+            reason: "remote_app_gap".into(),
+        }));
+    }
+
     pub fn request_takeover(&self) -> Result<(), RemoteAppError> {
         self.send_wire(MessageBody::RemoteAppTakeover)
     }
@@ -430,10 +454,6 @@ impl RemoteAppSessionHandle {
         }
         if let Some(cancel) = cancel {
             let _ = cancel.send(());
-        }
-        self.cleanup_media();
-        if let Some(cb) = self.on_close.lock().take() {
-            cb();
         }
     }
 
@@ -604,7 +624,7 @@ impl RemoteAppSessionHandle {
             }
         };
 
-        let Some(remote_app) = welcome.remote_app else {
+        let Some(remote_app) = welcome.remote_app.filter(|_| welcome.capabilities.remote_apps) else {
             self.emit(RemoteAppSessionEvent::Disconnected {
                 reason: tr::app_unsupported_host().into(),
                 code: Some(ErrorCode::RemoteAppUnavailable),
@@ -614,6 +634,25 @@ impl RemoteAppSessionHandle {
         };
 
         let assigned_stream_id = remote_app.stream_id;
+        let target_matches = match &hello.body {
+            MessageBody::Hello(request) => match &request.session {
+                Some(SessionRequest::RemoteApp { target: RemoteAppTarget::Attach { window_id }, .. }) =>
+                    *window_id == remote_app.window.window_id,
+                Some(SessionRequest::RemoteApp { target: RemoteAppTarget::Launch { .. }, .. }) => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !target_matches || remote_app.session_id != welcome.session_id
+            || deskpane_protocol::validate_remote_app_stream_id(assigned_stream_id).is_err()
+            || remote_app.window.hwnd == 0 || remote_app.window.pid == 0
+        {
+            self.emit(RemoteAppSessionEvent::Disconnected {
+                reason: RemoteAppError::TargetMismatch.to_string(),
+                code: Some(ErrorCode::InvalidMessage),
+            }).await;
+            return;
+        }
         let bound_hwnd = remote_app.window.hwnd;
         let bound_pid = remote_app.window.pid;
         let can_video = iroh_conn.is_some() && welcome.capabilities.video_stream;
@@ -637,15 +676,18 @@ impl RemoteAppSessionHandle {
             };
             st.summary.audio_isolation = remote_app.audio_isolation.clone();
             st.summary.disabled_features = remote_app.disabled_features.clone();
-            st.summary.read_only = remote_app.read_only;
-            st.summary.focused = true;
+            st.summary.read_only = remote_app.read_only || !welcome.capabilities.keyboard
+                || !welcome.capabilities.mouse_absolute;
+            st.summary.focused = false;
+            if !can_video {
+                st.summary.status_reason = Some(tr::app_capture_failed().into());
+            }
             st.summary.clone()
         };
 
         self.emit(RemoteAppSessionEvent::Ready(ready_summary)).await;
 
         // Open isolated video decoder slot + spawn QUIC media receiver for this stream_id.
-        let mut media_task = None;
         if let Some(conn) = iroh_conn {
             if can_video {
                 let codec = self
@@ -655,22 +697,20 @@ impl RemoteAppSessionHandle {
                     .copied()
                     .unwrap_or(VideoCodec::Hevc);
                 let label = format!("{} — {}", remote_app.window.app_name, self.host_name);
-                let _ = self
-                    .bridge
-                    .open_network_video(self.stream_id, codec, Some(&label));
+                if self.bridge.open_network_video(self.stream_id, codec, Some(&label)).is_err() {
+                    self.emit(RemoteAppSessionEvent::Disconnected {
+                        reason: tr::app_capture_failed().into(),
+                        code: Some(ErrorCode::RemoteAppUnavailable),
+                    }).await;
+                    return;
+                }
 
                 let weak = Arc::downgrade(self);
                 let on_need_idr: Arc<dyn Fn(u32) + Send + Sync> = {
                     let weak = weak.clone();
                     Arc::new(move |epoch| {
                         if let Some(this) = weak.upgrade() {
-                            let sid = this.state.lock().summary.stream_id;
-                            let _ = this.send_wire(MessageBody::RequestIdr(RequestIdr {
-                                epoch: (epoch != 0).then_some(epoch),
-                                decoded_ltr: None,
-                                stream_id: sid,
-                                reason: "remote_app_gap".into(),
-                            }));
+                            this.request_keyframe(epoch);
                         }
                     })
                 };
@@ -691,8 +731,8 @@ impl RemoteAppSessionHandle {
                     let weak = weak.clone();
                     move || weak.upgrade().is_some_and(|t| t.is_connected())
                 };
-                media_task = Some(spawn_iroh_stream_media_receiver(
-                    self.stream_id,
+                *self.media_task.lock() = Some(spawn_iroh_stream_media_receiver(
+                    (assigned_stream_id, self.stream_id),
                     conn,
                     self.bridge.clone(),
                     on_need_idr,
@@ -795,9 +835,6 @@ impl RemoteAppSessionHandle {
             }
         }
 
-        if let Some(task) = media_task {
-            task.abort();
-        }
         self.state.lock().connected = false;
     }
 
@@ -805,13 +842,22 @@ impl RemoteAppSessionHandle {
         match body {
             MessageBody::Pong(_) => {}
             MessageBody::RemoteAppState(update) => {
+                {
+                    let st = self.state.lock();
+                    let bound = &st.summary.window;
+                    if update.stream_id != st.summary.stream_id || update.window.as_ref().is_some_and(|w|
+                        w.window_id != bound.window_id || w.hwnd != bound.hwnd || w.pid != bound.pid)
+                    {
+                        return;
+                    }
+                }
                 let updated = self.apply_state_update(update);
                 if matches!(updated.lifecycle, RemoteAppLifecycleState::Closed) {
                     self.bridge.stop_stream_audio(self.stream_id);
                 }
                 self.emit(RemoteAppSessionEvent::StateUpdated(updated)).await;
             }
-            MessageBody::VideoStreamStatus(status) => {
+            MessageBody::VideoStreamStatus(status) if status.stream_id == self.summary().stream_id => {
                 {
                     let mut st = self.state.lock();
                     st.video_running = status.state == VideoStreamState::Running;
@@ -828,35 +874,38 @@ impl RemoteAppSessionHandle {
                         st.summary.status_reason = None;
                     }
                 }
-                if status.state == VideoStreamState::Running {
-                    if let Some(codec) = status.codec {
-                        let label = format!("{} — {}", self.state.lock().summary.window.app_name, self.host_name);
-                        let _ = self
-                            .bridge
-                            .open_network_video(self.stream_id, codec, Some(&label));
-                    }
-                }
+                // Opening again here would discard an IDR that beat the
+                // control stream to the decoder. Each AU carries its codec.
                 self.emit(RemoteAppSessionEvent::VideoStatus(status)).await;
             }
-            MessageBody::AudioStreamStatus(status) => {
-                let running = status.state == AudioStreamState::Running;
+            MessageBody::AudioStreamStatus(status) if status.stream_id == self.summary().stream_id => {
+                let summary = self.summary();
+                let mut running = status.state == AudioStreamState::Running
+                    && matches!(summary.audio_isolation, RemoteAppAudioIsolation::Available { pid } if pid == summary.window.pid);
                 if running {
                     let pcm = status.codec == Some(deskpane_protocol::AudioCodec::PcmS16le);
                     let sr = status.sample_rate.unwrap_or(48_000);
                     let ch = status.channels.unwrap_or(2);
                     let fd = status.frame_duration_ms.unwrap_or(5);
-                    let _ = self
-                        .bridge
-                        .start_stream_audio(pcm, self.stream_id, sr, ch, fd);
+                    running = self.bridge.start_stream_audio(pcm, self.stream_id, sr, ch, fd).is_ok();
                     let muted = self.state.lock().summary.audio_muted;
                     self.bridge.set_stream_audio_muted(self.stream_id, muted);
                 } else {
                     self.bridge.stop_stream_audio(self.stream_id);
                 }
-                self.state.lock().summary.audio_active = running;
+                {
+                    let mut st = self.state.lock();
+                    st.summary.audio_active = running;
+                    if !running && status.state != AudioStreamState::Stopped {
+                        st.summary.audio_isolation = RemoteAppAudioIsolation::Unavailable {
+                            reason: status.reason.as_deref().map(|r| tr::peer_message(r).to_string())
+                                .unwrap_or_else(|| tr::app_audio_unsupported().into()),
+                        };
+                    }
+                }
                 self.emit(RemoteAppSessionEvent::AudioStatus(status)).await;
             }
-            MessageBody::RemoteAppQuitResult(res) => {
+            MessageBody::RemoteAppQuitResult(res) if res.stream_id == self.summary().stream_id => {
                 if let Some(tx) = self.state.lock().pending_quit.take() {
                     let _ = tx.send(Ok(res.clone()));
                 }
@@ -881,6 +930,9 @@ impl RemoteAppSessionHandle {
     fn apply_state_update(&self, update: RemoteAppStateUpdate) -> RemoteAppSessionSummary {
         let mut st = self.state.lock();
         st.summary.lifecycle = update.state;
+        if update.state != RemoteAppLifecycleState::Active {
+            st.video_running = false;
+        }
         if let Some(win) = update.window {
             st.summary.window = win;
         }

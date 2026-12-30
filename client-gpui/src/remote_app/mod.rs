@@ -214,6 +214,8 @@ impl RemoteAppManager {
                 st.used_stream_ids.remove(&stream_id);
             }
         });
+        // Publish before the runner can remove a failed connection.
+        let mut state = self.state.lock();
         let (handle, rx) = RemoteAppSessionHandle::spawn(
             session_id.clone(),
             record,
@@ -225,10 +227,7 @@ impl RemoteAppManager {
             self.bridge.clone(),
             on_close,
         );
-        self.state
-            .lock()
-            .sessions
-            .insert(session_id, handle.clone());
+        state.sessions.insert(session_id, handle.clone());
         Ok((handle, rx))
     }
 
@@ -249,6 +248,13 @@ impl RemoteAppManager {
         Err(RemoteAppError::Unavailable(
             "no free local stream slot for remote application".into(),
         ))
+    }
+
+    pub(crate) fn request_decoder_key(&self, slot: u16) {
+        let session = self.state.lock().sessions.values().find(|s| s.stream_id() == slot).cloned();
+        if let Some(session) = session {
+            session.request_keyframe(0);
+        }
     }
 
     pub fn list_remote_app_sessions(&self) -> Vec<RemoteAppSessionSummary> {
@@ -277,7 +283,8 @@ impl RemoteAppManager {
     }
 
     pub fn disconnect_remote_app(&self, session_id: &str) -> bool {
-        if let Some(session) = self.state.lock().sessions.remove(session_id) {
+        let session = self.state.lock().sessions.remove(session_id);
+        if let Some(session) = session {
             session.disconnect();
             true
         } else {
@@ -324,6 +331,9 @@ impl RemoteAppManager {
             .get_session(session_id)
             .ok_or_else(|| RemoteAppError::NotFound(session_id.to_string()))?;
         let _ = session.validate_target(expected_window_id)?;
+        if !session.video_running() {
+            return Err(RemoteAppError::Unavailable(deskpane_i18n::app_capture_failed().into()));
+        }
         let slot_arc = self.bridge.shared().slot_for(session.stream_id());
         let slot = slot_arc.lock();
         let latest = slot

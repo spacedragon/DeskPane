@@ -101,7 +101,7 @@ async fn exchange_catalog<S: AsyncRead + AsyncWrite + Unpin>(
 
     match reply.body {
         MessageBody::Welcome(welcome) => {
-            let Some(catalog) = welcome.app_catalog else {
+            let Some(catalog) = welcome.app_catalog.filter(|_| welcome.capabilities.remote_apps) else {
                 return Err(RemoteAppError::UnsupportedHost(
                     tr::app_unsupported_host().into(),
                 ));

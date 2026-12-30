@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
-    Icon, Sizable as _,
+    Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 
@@ -39,6 +39,17 @@ pub fn render_remote_apps_card<V: 'static>(
         (state, favs, sessions)
     };
 
+    if matches!(catalog_state, RemoteAppCatalogState::Idle) {
+        let ctrl = controller.downgrade();
+        let id = host_id.clone();
+        cx.defer(move |cx| {
+            let _ = ctrl.update(cx, |controller, cx| {
+                if !controller.remote_app_catalogs.contains_key(&id) {
+                    controller.refresh_remote_apps(Some(id), cx);
+                }
+            });
+        });
+    }
     let ctrl_refresh = controller.clone();
     let refresh_host = host_id.clone();
 
@@ -88,6 +99,7 @@ pub fn render_remote_apps_card<V: 'static>(
                     Button::new("btn-refresh-remote-apps")
                         .icon(Icon::new(LucideIcon::RefreshCw).size(px(14.0)))
                         .label(tr::remote_apps_refresh())
+                        .disabled(matches!(catalog_state, RemoteAppCatalogState::Loading))
                         .ghost()
                         .small()
                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -213,7 +225,7 @@ fn render_inventory_body<V: 'static>(
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.0))
-                                .children(inventory.apps.iter().take(16).enumerate().map(
+                                .children(inventory.apps.iter().enumerate().map(
                                     |(idx, app)| {
                                         let is_fav = favorites.contains(&app.app_id);
                                         let ctrl_fav = controller.clone();
@@ -270,6 +282,7 @@ fn render_inventory_body<V: 'static>(
                                             .child(
                                                 Button::new(("btn-app-launch", idx))
                                                     .label(tr::remote_app_launch())
+                                                    .disabled(!app.launchable)
                                                     .small()
                                                     .when(app.launchable, |b| {
                                                         b.on_click(cx.listener(
@@ -319,7 +332,7 @@ fn render_inventory_body<V: 'static>(
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.0))
-                                .children(inventory.windows.iter().take(16).enumerate().map(
+                                .children(inventory.windows.iter().enumerate().map(
                                     |(idx, win)| {
                                         let existing_sid = open_sessions.iter().find_map(|s| {
                                             (s.host_id == host_id
@@ -388,6 +401,7 @@ fn render_inventory_body<V: 'static>(
                                             } else {
                                                 Button::new(("btn-win-attach", idx))
                                                     .label(tr::remote_app_attach())
+                                                    .disabled(!win.attachable)
                                                     .small()
                                                     .when(win.attachable, |b| {
                                                         b.on_click(cx.listener(

@@ -171,6 +171,7 @@ impl RemoteAppWindowView {
                 this.session.set_control_active(true, "window_focus");
                 let _ = this.session.focus(false);
             } else {
+                this.held_modifiers = Modifiers::default();
                 this.session.release_all_input("window_blur");
                 this.session.set_control_active(false, "window_blur");
             }
@@ -212,12 +213,18 @@ impl RemoteAppWindowView {
         // Frame polling loop strictly reading this window's own `stream_id` slot.
         let stream_id = session.stream_id();
         let shared = session.bridge().shared().clone();
+        let stream = Arc::downgrade(&session);
         let frame_task = cx.spawn(async move |weak, cx| {
             let mut last_seq = 0u64;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
+                let Some(session) = stream.upgrade() else { break };
+                if !session.video_running() {
+                    if weak.upgrade().is_none() { break; }
+                    continue;
+                }
                 let latest = {
                     let slot_arc = shared.slot_for(stream_id);
                     let mut slot = slot_arc.lock();
@@ -285,14 +292,18 @@ impl RemoteAppWindowView {
             RemoteAppSessionEvent::Ready(summary)
             | RemoteAppSessionEvent::StateUpdated(summary) => {
                 self.summary = summary;
+                if self.summary.lifecycle != RemoteAppLifecycleState::Active {
+                    self.current_frame = None;
+                }
                 if self.summary.lifecycle == RemoteAppLifecycleState::Closed {
                     self.disconnected_reason = Some(tr::app_window_closed().into());
                 }
                 self.controller.update(cx, |_, cx| cx.notify());
             }
             RemoteAppSessionEvent::VideoStatus(status) => {
-                if let Some(reason) = status.reason {
-                    self.summary.status_reason = Some(tr::peer_message(&reason).to_string());
+                self.summary = self.session.summary();
+                if status.state != deskpane_protocol::VideoStreamState::Running {
+                    self.current_frame = None;
                 }
             }
             RemoteAppSessionEvent::AudioStatus(_) | RemoteAppSessionEvent::Metrics(_) => {
@@ -311,6 +322,7 @@ impl RemoteAppWindowView {
                 }
             }
             RemoteAppSessionEvent::Disconnected { reason, .. } => {
+                self.current_frame = None;
                 self.disconnected_reason = Some(reason);
                 self.controller.update(cx, |_, cx| cx.notify());
             }
@@ -356,6 +368,9 @@ impl RemoteAppWindowView {
 
     fn input_allowed(&self) -> bool {
         !self.quit_confirm_open
+            && !self.info_open
+            && self.current_frame.is_some()
+            && self.session.video_running()
             && !self.summary.read_only
             && self.disconnected_reason.is_none()
             && self.summary.lifecycle == RemoteAppLifecycleState::Active
@@ -412,6 +427,10 @@ impl RemoteAppWindowView {
         if !self.input_allowed() {
             return;
         }
+        let (vw, vh) = self.video_size();
+        let Some(point) = normalized_video_point(
+            self.point_to_canvas(ev.position), self.canvas_size, vw, vh, ScaleMode::FitWindow, false,
+        ) else { return };
         let (dx, dy) = match ev.delta {
             ScrollDelta::Pixels(p) => (
                 (f64::from(p.x) * 3.0).round() as i32,
@@ -420,6 +439,7 @@ impl RemoteAppWindowView {
             ScrollDelta::Lines(l) => ((l.x * 120.0).round() as i32, (l.y * 120.0).round() as i32),
         };
         if dx != 0 || dy != 0 {
+            let _ = self.session.send_mouse_move(point.x, point.y);
             let _ = self.session.send_mouse_wheel(dx, dy);
         }
     }
@@ -444,7 +464,7 @@ impl RemoteAppWindowView {
             cx.notify();
             return;
         }
-        if super::chrome::is_close_shortcut(&ev.keystroke) && !self.input_allowed() {
+        if super::chrome::is_close_shortcut(&ev.keystroke) {
             self.disconnect_and_close(window, cx);
             return;
         }
@@ -458,6 +478,7 @@ impl RemoteAppWindowView {
     }
 
     fn handle_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window) {
+        if !self.input_allowed() { return; }
         self.sync_modifiers(window.modifiers());
         if let Some(code) = map_gpui_key(&ev.keystroke.key) {
             let _ = self.session.send_key(code, false, false);
@@ -576,6 +597,8 @@ impl RemoteAppWindowView {
                     .ghost()
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.session.release_all_input("window_info");
+                        this.held_modifiers = Modifiers::default();
                         this.info_open = !this.info_open;
                         cx.notify();
                     })),
@@ -596,6 +619,8 @@ impl RemoteAppWindowView {
                     .danger()
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.session.release_all_input("confirm_quit");
+                        this.held_modifiers = Modifiers::default();
                         this.quit_confirm_open = true;
                         cx.notify();
                     })),

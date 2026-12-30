@@ -2000,7 +2000,9 @@ impl AppController {
     pub(super) fn handle_bridge_event(&mut self, ev: BridgeEvent, _cx: &mut Context<Self>) {
         match ev {
             BridgeEvent::VideoSignal(snap) => {
-                self.apply_video_signal_snapshot(snap);
+                if snap.stream_id == 0 {
+                    self.apply_video_signal_snapshot(snap);
+                }
             }
             BridgeEvent::VideoDevices(devices) => {
                 self.update_video_devices(devices);
@@ -2110,6 +2112,8 @@ impl AppController {
                         self.send_video_policy();
                     }
                     self.recover_video(Request::Decoder);
+                } else {
+                    self.remote_app_manager.request_decoder_key(ev.stream_id);
                 }
             }
         }
@@ -3319,6 +3323,12 @@ impl AppController {
             return;
         };
         let target_host_id = host.host_id.clone();
+        if !host.host_id.starts_with(deskpane_iroh::PREFIX) {
+            self.remote_app_catalogs.insert(target_host_id,
+                RemoteAppCatalogState::Unsupported(tr::network_video_required().into()));
+            cx.notify();
+            return;
+        }
         self.remote_app_catalogs
             .insert(target_host_id.clone(), RemoteAppCatalogState::Loading);
         let manager = self.remote_app_manager.clone();
@@ -3335,6 +3345,9 @@ impl AppController {
                 .await
                 .unwrap_or_else(|e| Err(crate::remote_app::RemoteAppError::Transport(e.to_string())));
             let _ = weak.update(cx, |ctrl, cx| {
+                if !ctrl.store_data.hosts.iter().any(|host| host.host_id == target_host_id) {
+                    return;
+                }
                 let state = match result {
                     Ok(inv) => RemoteAppCatalogState::Ready(inv),
                     Err(crate::remote_app::RemoteAppError::UnsupportedHost(msg)) => {
@@ -3469,7 +3482,8 @@ impl AppController {
             focus: !super::chrome::hidden(),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, move |window, cx| {
+        let pending = session.clone();
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             let handle = window.window_handle();
             controller.update(cx, |ctrl, _| {
                 ctrl.remote_app_windows.insert(session_id.clone(), handle);
@@ -3483,8 +3497,16 @@ impl AppController {
                     cx,
                 )
             })
-        })
-        .detach_and_log_err(cx);
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Err(error) = opening.await {
+                pending.disconnect();
+                let _ = weak.update(cx, |controller, cx| {
+                    controller.push_notice(NoticeLevel::Warning, error.to_string());
+                    cx.notify();
+                });
+            }
+        }).detach();
     }
 
     fn open_file_transfer(
