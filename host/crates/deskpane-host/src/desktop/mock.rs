@@ -34,6 +34,7 @@ pub struct MockDesktopBackend {
     cursor_pos: Mutex<Option<(i32, i32)>>,
     constrained_cursor: Mutex<Option<(i32, i32)>>,
     on_mouse_move: Mutex<Option<MouseMoveHook>>,
+    reject_key_up: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) on_key: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     clipboard_text: Mutex<Option<String>>,
@@ -87,6 +88,7 @@ impl Default for MockDesktopBackend {
             cursor_pos: Mutex::new(None),
             constrained_cursor: Mutex::new(None),
             on_mouse_move: Mutex::new(None),
+            reject_key_up: Default::default(),
             #[cfg(test)]
             on_key: Default::default(),
             clipboard_text: Mutex::new(None),
@@ -150,6 +152,11 @@ impl MockDesktopBackend {
         *self.on_mouse_move.lock().unwrap() = hook;
     }
 
+    /// Simulate a temporarily inaccessible desktop during a handoff.
+    pub fn reject_key_up(&self, reject: bool) {
+        self.reject_key_up.store(reject, std::sync::atomic::Ordering::Release);
+    }
+
     /// Simulates a user on the Windows desktop copying new text (`WM_CLIPBOARDUPDATE`).
     pub fn simulate_local_clipboard_copy(&self, text: impl Into<String>) {
         let text = text.into();
@@ -196,6 +203,9 @@ impl DesktopBackend for MockDesktopBackend {
             if let Some(check) = hook {
                 check();
             }
+        }
+        if !pressed && self.reject_key_up.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("desktop temporarily inaccessible".into());
         }
         self.inputs.lock().unwrap().push(RecordedInput::Key {
             key,

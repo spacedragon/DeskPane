@@ -543,7 +543,7 @@ pub async fn handle_remote_app_session<S>(
         let held = shared_held.clone();
         let desktop = runtime.desktop.clone();
         Arc::new(move || {
-            held.lock().unwrap().release_all(desktop.as_ref());
+            InputStateTracker::release_for_handoff(&held, desktop.as_ref())
         })
     };
     let (session_guard, mut grant_rx, mut cancel_rx) = match runtime
