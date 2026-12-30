@@ -157,7 +157,9 @@ impl Default for Inner {
 
 #[derive(Clone, Default)]
 pub struct RemoteAppRegistry {
-    handoff_mu: Arc<Mutex<()>>,
+    // An OS pointer callback can synchronously initiate a takeover. Never
+    // hold inner or the input tracker while repositioning the pointer.
+    handoff_mu: Arc<parking_lot::ReentrantMutex<()>>,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -250,7 +252,7 @@ impl RemoteAppRegistry {
         client_id: &str,
         on_revoke: ControlRevokeHook,
     ) -> watch::Receiver<(Option<String>, u64)> {
-        let _handoff = self.handoff_mu.lock().unwrap();
+        let _handoff = self.handoff_mu.lock();
         let hooks_to_run = {
             let mut inner = self.inner.lock().unwrap();
             let replaced_desktop_only_holder = inner
@@ -293,7 +295,7 @@ impl RemoteAppRegistry {
     /// If the client still has remote-app sessions online, it keeps control; otherwise
     /// control is released immediately without promoting read-only viewers (ADR-0001).
     pub fn unregister_desktop(&self, desktop_session_id: &str, client_id: &str) {
-        let _handoff = self.handoff_mu.lock().unwrap();
+        let _handoff = self.handoff_mu.lock();
         let mut inner = self.inner.lock().unwrap();
         let matched = inner
             .desktop_session
@@ -344,7 +346,7 @@ impl RemoteAppRegistry {
     /// Synchronously releases the outgoing controller's held input BEFORE granting
     /// control to this desktop session and advancing `control_generation`.
     pub fn desktop_takeover(&self, desktop_session_id: &str, client_id: &str) -> Option<u64> {
-        let _handoff = self.handoff_mu.lock().unwrap();
+        let _handoff = self.handoff_mu.lock();
         let hooks_to_run = {
             let mut inner = self.inner.lock().unwrap();
             let valid_desktop = inner
@@ -397,7 +399,7 @@ impl RemoteAppRegistry {
     /// Runs `f` serialized under `handoff_mu` (used for releasing already-held
     /// keys/buttons so explicit releases never race with concurrent takeovers).
     pub fn with_handoff_lock<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _handoff = self.handoff_mu.lock().unwrap();
+        let _handoff = self.handoff_mu.lock();
         f()
     }
 
@@ -410,7 +412,7 @@ impl RemoteAppRegistry {
         expected_generation: u64,
         f: impl FnOnce() -> T,
     ) -> ControlDispatch<T> {
-        let _handoff = self.handoff_mu.lock().unwrap();
+        let _handoff = self.handoff_mu.lock();
         {
             let inner = self.inner.lock().unwrap();
             if inner.controller_client_id.as_deref() != Some(client_id) {
@@ -433,7 +435,7 @@ impl RemoteAppRegistry {
         expected_generation: u64,
         f: impl FnOnce() -> T,
     ) -> ControlDispatch<T> {
-        let _handoff = self.handoff_mu.lock().unwrap();
+        let _handoff = self.handoff_mu.lock();
         {
             let inner = self.inner.lock().unwrap();
             let desktop_matches = inner
@@ -501,7 +503,7 @@ impl RemoteAppRegistry {
         on_revoke: ControlRevokeHook,
     ) -> Result<(RemoteAppSessionGuard, watch::Receiver<ControlGrant>, oneshot::Receiver<()>), String>
     {
-        let _handoff = self.handoff_mu.lock().unwrap();
+        let _handoff = self.handoff_mu.lock();
         let mut inner = self.inner.lock().unwrap();
         let stream_id = allocate_stream_id(&mut inner, requested_stream_id)?;
 
@@ -552,7 +554,7 @@ impl RemoteAppRegistry {
     /// and fencing any partial in-flight input frame) BEFORE granting control and notifying
     /// all remote-app sessions and any active desktop session.
     pub fn takeover(&self, client_id: &str) -> Option<u64> {
-        let _handoff = self.handoff_mu.lock().unwrap();
+        let _handoff = self.handoff_mu.lock();
         let hooks_to_run = {
             let mut inner = self.inner.lock().unwrap();
             let registered = inner.apps.values().any(|s| s.client_id == client_id)
@@ -605,7 +607,7 @@ impl RemoteAppRegistry {
     }
 
     fn unregister_app(&self, session_id: &str) {
-        let _handoff = self.handoff_mu.lock().unwrap();
+        let _handoff = self.handoff_mu.lock();
         let mut inner = self.inner.lock().unwrap();
         let Some(removed) = inner.apps.remove(session_id) else {
             return;
@@ -631,70 +633,64 @@ impl RemoteAppRegistry {
     }
 
     pub fn close_client(&self, client_id: &str) -> usize {
-        let _handoff = self.handoff_mu.lock().unwrap();
-        let mut inner = self.inner.lock().unwrap();
-        let mut closed = 0;
-        inner.catalogs.retain(|_, c| {
-            if c.client_id == client_id {
-                if let Some(tx) = c.cancel_tx.take() {
-                    let _ = tx.send(());
-                }
-                closed += 1;
-                false
-            } else {
-                true
-            }
-        });
-        let mut freed_streams = Vec::new();
-        inner.apps.retain(|_, s| {
-            if s.client_id == client_id {
-                if let Some(tx) = s.cancel_tx.take() {
-                    let _ = tx.send(());
-                }
-                freed_streams.push(s.stream_id);
-                closed += 1;
-                false
-            } else {
-                true
-            }
-        });
-        for sid in freed_streams {
-            inner.used_stream_ids.remove(&sid);
-        }
-        if inner.controller_client_id.as_deref() == Some(client_id)
-            && !inner
-                .desktop_session
-                .as_ref()
-                .is_some_and(|d| d.client_id == client_id)
-        {
-            inner.controller_client_id = None;
-            Self::publish_grants(&mut inner);
-        }
-        closed
+        self.force_close(Some(client_id))
     }
 
     pub fn close_all(&self) -> usize {
-        let _handoff = self.handoff_mu.lock().unwrap();
+        self.force_close(None)
+    }
+
+    fn force_close(&self, client: Option<&str>) -> usize {
+        let _handoff = self.handoff_mu.lock();
+        let matches = |id: &str| client.is_none_or(|c| c == id);
         let mut inner = self.inner.lock().unwrap();
-        let mut closed = 0;
-        for (_, mut c) in inner.catalogs.drain() {
-            if let Some(tx) = c.cancel_tx.take() {
-                let _ = tx.send(());
+        let mut cancelled = Vec::new();
+        let mut hooks = Vec::new();
+        inner.catalogs.retain(|_, catalog| {
+            if !matches(&catalog.client_id) {
+                return true;
             }
-            closed += 1;
-        }
-        for (_, mut s) in inner.apps.drain() {
-            if let Some(tx) = s.cancel_tx.take() {
-                let _ = tx.send(());
+            cancelled.extend(catalog.cancel_tx.take());
+            false
+        });
+        let Inner { apps, used_stream_ids, .. } = &mut *inner;
+        apps.retain(|_, app| {
+            if !matches(&app.client_id) {
+                return true;
             }
-            closed += 1;
+            hooks.push(app.on_revoke.clone());
+            cancelled.extend(app.cancel_tx.take());
+            used_stream_ids.remove(&app.stream_id);
+            false
+        });
+
+        // Removing a pairing also fences the desktop. A global pause leaves
+        // the desktop registered so it can be resumed by the Host.
+        if let Some(desk) = inner.desktop_session.as_ref().filter(|d| matches(&d.client_id)) {
+            hooks.push(desk.on_revoke.clone());
+            if client.is_some() {
+                inner.desktop_session = None;
+            }
         }
-        inner.used_stream_ids.clear();
-        if inner.desktop_session.is_none() {
+        let revoked = inner.controller_client_id.as_deref().is_some_and(matches);
+        if revoked {
             inner.controller_client_id = None;
+            inner.control_generation = next_generation(inner.control_generation);
         }
-        Self::publish_grants(&mut inner);
-        closed
+        drop(inner);
+        // A cancelled task can be stuck in a network write. Drain the held
+        // state ourselves before any subsequent registration or takeover.
+        for revoke in hooks {
+            revoke();
+        }
+        if revoked {
+            Self::publish_grants(&mut self.inner.lock().unwrap());
+        }
+        let count = cancelled.len();
+        for cancel in cancelled {
+            let _ = cancel.send(());
+        }
+        count
     }
 }
 
@@ -789,6 +785,42 @@ mod tests {
         // Closing C's desktop releases control immediately.
         reg.unregister_desktop("desk-3", "client-c");
         assert_eq!(reg.controller_client_id(), None);
+    }
+
+    #[test]
+    fn concurrent_takeover_waits_for_the_last_pointer_write() {
+        use std::sync::Barrier;
+        let reg = RemoteAppRegistry::new();
+        let (_a, mut grants, _) = reg.register_app("a".into(), "a".into(), "a".into(), None).unwrap();
+        let (_b, _, _) = reg.register_app("b".into(), "b".into(), "b".into(), None).unwrap();
+        let start = reg.control_generation();
+        let cursor = AtomicUsize::new(0);
+        let inside = Barrier::new(2);
+        let release = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(reg.with_app_control("a", start, || {
+                    inside.wait();
+                    release.wait();
+                    cursor.store(1, Ordering::Release);
+                }), ControlDispatch::Executed(()));
+            });
+            inside.wait();
+            assert!(reg.handoff_mu.try_lock().is_none());
+            scope.spawn(|| {
+                let next = reg.takeover("b").unwrap();
+                assert_eq!(reg.with_app_control("b", next, || {
+                    assert_eq!(cursor.swap(2, Ordering::AcqRel), 1);
+                }), ControlDispatch::Executed(()));
+            });
+            release.wait();
+        });
+        assert_eq!(cursor.load(Ordering::Acquire), 2);
+        // A stale takeover result must never consume the newer grant as writable.
+        let transient = reg.takeover("a").unwrap();
+        let final_gen = reg.takeover("b").unwrap();
+        assert_ne!(transient, final_gen);
+        assert_eq!(*grants.borrow_and_update(), ControlGrant { read_only: true, generation: final_gen });
     }
 
     #[test]

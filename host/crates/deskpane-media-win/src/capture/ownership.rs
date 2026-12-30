@@ -169,33 +169,6 @@ pub fn is_directly_owned_by(
     false
 }
 
-/// For an unowned same-thread Win32 menu/dropdown (`#32768` / `ComboLBox`),
-/// deterministically selects the single primary independent main window on
-/// `(pid, thread_id)` directly beneath it in z-order (falling back to topmost).
-fn primary_thread_owner_hwnd(
-    candidate: &WindowNode,
-    nodes: &[WindowNode],
-    self_pid: u32,
-) -> Option<u64> {
-    let is_same_thread_main = |n: &&WindowNode| {
-        n.pid == candidate.pid
-            && n.thread_id == candidate.thread_id
-            && is_structural_main_window(n, self_pid)
-    };
-    let is_visible_unminimized =
-        |n: &&WindowNode| is_same_thread_main(n) && n.is_visible && !n.is_cloaked && !n.is_minimized;
-    if let Some(idx) = nodes.iter().position(|n| n.hwnd == candidate.hwnd) {
-        if let Some(below) = nodes[idx + 1..].iter().find(is_visible_unminimized) {
-            return Some(below.hwnd);
-        }
-    }
-    nodes
-        .iter()
-        .find(is_visible_unminimized)
-        .or_else(|| nodes.iter().find(is_same_thread_main))
-        .map(|n| n.hwnd)
-}
-
 /// Resolves which independent main window on `(pid, thread_id)` directly owns `fg_hwnd`.
 fn foreground_main_on_thread(
     pid: u32,
@@ -209,7 +182,7 @@ fn foreground_main_on_thread(
     }
     let fg_node = nodes.iter().find(|n| n.hwnd == fg_hwnd);
     for m in nodes.iter().filter(|n| {
-        n.pid == pid && n.thread_id == thread_id && is_structural_main_window(n, self_pid)
+        n.pid == pid && n.thread_id == thread_id && is_independent_main_window(n, self_pid) && !n.is_minimized
     }) {
         if fg_hwnd == m.hwnd {
             return Some(m.hwnd);
@@ -232,13 +205,8 @@ fn foreground_main_on_thread(
 /// - Generic unowned non-menu `WS_POPUP` surfaces have uncertain ownership and are
 ///   ALWAYS excluded from composition.
 /// - Unowned same-thread Win32 menus (`#32768`, `ComboLBox`):
-///   - When only ONE structural main window exists on `(pid, thread_id)`, it owns them.
-///   - When MULTIPLE structural main windows share `(pid, thread_id)`:
-///     - If `foreground_hwnd` is known (`Some(fg)`): ONLY the main window whose direct
-///       tree holds foreground may claim the menu; if foreground is on an unrelated
-///       window (uncertain ownership), ALL same-thread main windows exclude it.
-///     - If `foreground_hwnd` is `None`: assigned strictly to the single z-order
-///       primary visible structural main window directly beneath the menu.
+///   require a positive foreground match. A missing HWND or z-order alone
+///   cannot identify the owner during a transition between two windows.
 pub fn belongs_to_window_tree_with_foreground(
     main: &WindowNode,
     candidate: &WindowNode,
@@ -270,36 +238,9 @@ pub fn belongs_to_window_tree_with_foreground(
         return false;
     }
 
-    let same_thread_mains: Vec<&WindowNode> = nodes
-        .iter()
-        .filter(|n| {
-            n.pid == candidate.pid
-                && n.thread_id == candidate.thread_id
-                && is_structural_main_window(n, self_pid)
-        })
-        .collect();
-
-    match same_thread_mains.as_slice() {
-        [] => false,
-        [only] => only.hwnd == main.hwnd,
-        _ => {
-            if let Some(fg) = foreground_hwnd {
-                // Disambiguate strictly by active foreground owner on this thread.
-                // If foreground is elsewhere (uncertain), fail closed and exclude.
-                foreground_main_on_thread(
-                    candidate.pid,
-                    candidate.thread_id,
-                    fg,
-                    nodes,
-                    self_pid,
-                ) == Some(main.hwnd)
-            } else {
-                // Without foreground context, assign explicit #32768/ComboLBox menus to
-                // the single main window directly beneath the menu in z-order.
-                primary_thread_owner_hwnd(candidate, nodes, self_pid) == Some(main.hwnd)
-            }
-        }
-    }
+    foreground_hwnd.and_then(|fg| {
+        foreground_main_on_thread(candidate.pid, candidate.thread_id, fg, nodes, self_pid)
+    }) == Some(main.hwnd)
 }
 
 /// Convenience wrapper without explicit `foreground_hwnd`.

@@ -634,114 +634,13 @@ fn snapshot_windows() -> Vec<WindowNode> {
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let out = &mut *(lparam as *mut Vec<WindowNode>);
-        let is_visible = IsWindowVisible(hwnd) != 0;
-        let is_minimized = IsIconic(hwnd) != 0;
-        let mut cloaked: u32 = 0;
-        let is_cloaked = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED as u32,
-            (&mut cloaked as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        ) == 0
-            && cloaked != 0;
-
-        let mut pid: u32 = 0;
-        let thread_id = GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
-            return 1;
+        // Use the same snapshot as direct inspection. Let the shared
+        // classifier decide which hidden or cloaked siblings still count.
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if let Some(node) = snapshot_single_hwnd(hwnd, pid) {
+            out.push(node);
         }
-
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let owner_hwnd = GetWindow(hwnd, GW_OWNER) as usize as u64;
-        let is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
-        let is_app_window = (ex_style & WS_EX_APPWINDOW) != 0;
-
-        // For hidden or cloaked windows, skip non-structural background helper HWNDs
-        // early while keeping top-level application windows so process audio isolation
-        // detects sibling windows that are temporarily hidden or on another desktop.
-        if (!is_visible || is_cloaked)
-            && (owner_hwnd != 0 || (is_tool_window && !is_app_window))
-        {
-            return 1;
-        }
-
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        let has_rect = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-            (&mut rect as *mut RECT).cast(),
-            std::mem::size_of::<RECT>() as u32,
-        ) == 0
-            || GetWindowRect(hwnd, &mut rect) != 0;
-        if !has_rect {
-            return 1;
-        }
-        let width = (rect.right - rect.left).max(0) as u32;
-        let height = (rect.bottom - rect.top).max(0) as u32;
-        if (!is_visible || is_cloaked) && !is_minimized && (width < 32 || height < 32) {
-            return 1;
-        }
-
-        let mut class_buf = [0u16; 128];
-        let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
-        let class_name = if class_len > 0 {
-            String::from_utf16_lossy(&class_buf[..class_len as usize])
-        } else {
-            String::new()
-        };
-
-        let title_len = GetWindowTextLengthW(hwnd);
-        let title = if title_len > 0 {
-            let mut title_buf = vec![0u16; (title_len as usize) + 1];
-            let read = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-            String::from_utf16_lossy(&title_buf[..read.max(0) as usize])
-        } else {
-            String::new()
-        };
-
-        let root_owner_hwnd = GetAncestor(hwnd, GA_ROOTOWNER) as usize as u64;
-
-        let mut affinity: u32 = WDA_NONE;
-        let is_protected = GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 && affinity != WDA_NONE;
-        let dpi = GetDpiForWindow(hwnd);
-        let dpi_scale = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
-
-        let app_name = query_process_exe_path(pid)
-            .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(ToString::to_string))
-            .unwrap_or_else(|| class_name.clone());
-        let is_elevated = is_process_elevated(pid);
-
-        out.push(WindowNode {
-            hwnd: hwnd as usize as u64,
-            pid,
-            thread_id,
-            owner_hwnd,
-            root_owner_hwnd,
-            class_name,
-            is_popup: (style & WS_POPUP) != 0,
-            is_tool_window,
-            is_app_window,
-            is_visible,
-            is_minimized,
-            is_cloaked,
-            is_elevated,
-            is_protected,
-            rect: RemoteWindowRect {
-                x: rect.left,
-                y: rect.top,
-                width,
-                height,
-            },
-            title,
-            app_name,
-            dpi_scale,
-        });
         1
     }
 

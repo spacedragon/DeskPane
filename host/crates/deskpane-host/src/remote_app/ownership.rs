@@ -66,7 +66,7 @@ mod tests {
 
         // Window A owns dialog_a and menu_a, NOT win_b; and win_b MUST NOT also claim menu_a.
         assert!(belongs_to_window_tree(&win_a, &dialog_a, &nodes, 9999));
-        assert!(belongs_to_window_tree(&win_a, &menu_a, &nodes, 9999));
+        assert!(belongs_to_window_tree_with_foreground(&win_a, &menu_a, &nodes, 9999, Some(win_a.hwnd)));
         assert!(!belongs_to_window_tree(&win_a, &win_b, &nodes, 9999));
         assert!(!belongs_to_window_tree(&win_b, &dialog_a, &nodes, 9999));
         assert!(!belongs_to_window_tree(&win_b, &menu_a, &nodes, 9999));
@@ -78,7 +78,7 @@ mod tests {
         menu_b.is_popup = true;
         menu_b.is_app_window = false;
         let raised_b = vec![menu_b.clone(), win_b.clone(), win_a.clone()];
-        assert!(belongs_to_window_tree(&win_b, &menu_b, &raised_b, 9999));
+        assert!(belongs_to_window_tree_with_foreground(&win_b, &menu_b, &raised_b, 9999, Some(win_b.hwnd)));
         assert!(!belongs_to_window_tree(&win_a, &menu_b, &raised_b, 9999));
 
         // With explicit unrelated foreground (uncertain owner), NEITHER claims menu_b.

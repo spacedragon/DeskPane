@@ -1740,7 +1740,7 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
         },
     }));
     // Push an initial IDR frame so `VideoSink` transitions the stream to `Running`.
-    assert!(new_sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
+    assert!(new_sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::Hevc,
         is_idr: true,
@@ -1748,7 +1748,7 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
         width: 802,
         height: 602,
         annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB],
-    })));
+    }, new_sink.window_capture_generation().unwrap())));
 
     let MessageBody::VideoStreamStatus(vs) = recv(&mut client_stream).await else {
         panic!("expected VideoStreamStatus::Streaming from new sink");
@@ -1898,7 +1898,7 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
         "input must stay blocked until a valid post-recovery frame is emitted"
     );
 
-    assert!(new_sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
+    assert!(new_sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::Hevc,
         is_idr: true,
@@ -1906,7 +1906,7 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
         width: 802,
         height: 602,
         annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0xDD, 0xEE],
-    })));
+    }, new_sink.window_capture_generation().unwrap())));
 
     // Client receives recovered video frame #2 over QUIC AND VideoStreamStatus::Running!
     let mut uni2 = timeout(Duration::from_secs(2), client_conn.accept_uni())
@@ -2175,6 +2175,41 @@ async fn fragmented_frames_survive_650ms_split_across_ticks_on_catalog_and_app_s
         matches!(app_reply, MessageBody::Pong(ref p) if p.seq == 11),
         "RemoteApp fragmented frame across 650ms ticks must decode cleanly, got {app_reply:?}"
     );
+}
+
+#[tokio::test]
+async fn forced_close_drains_held_input_even_when_the_session_cannot_finish_writing() {
+    use tokio::io::AsyncReadExt;
+    for close_all in [false, true] {
+        let (rt, _, desktop) = make_runtime();
+        // A one-byte buffer gives us a deterministic barrier inside write_message.
+        let (mut client, server) = tokio::io::duplex(1);
+        let task = tokio::spawn(handle_connection(server, rt.clone()));
+        write_message(&mut client, &app_hello("mac-a", "tok-a", SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+            stream_id: Some(31),
+        })).await.unwrap();
+        assert!(matches!(recv(&mut client).await, MessageBody::Welcome(_)));
+        write_message(&mut client, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+            seq: 1,
+            event: InputEvent::Key { key: KeyCode::KeyA, pressed: true, repeat: false },
+            video_epoch: None,
+            target: InputTarget::Window { stream_id: 31 },
+        }))).await.unwrap();
+        write_message(&mut client, &WireMessage::v1(MessageBody::Ping(Ping {
+            seq: 2, sent_at_ms: 0,
+        }))).await.unwrap();
+        timeout(Duration::from_secs(2), client.read_u8()).await.unwrap().unwrap();
+        assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { pressed: true, .. })));
+        assert_eq!(if close_all { rt.remote_apps.close_all() } else { rt.remote_apps.close_client("mac-a") }, 1);
+        assert!(matches!(desktop.recorded_inputs().last(), Some(RecordedInput::Key { pressed: false, .. })));
+        let (_b, grant, _) = rt.remote_apps.register_app("next".into(), "mac-b".into(), "b".into(), None).unwrap();
+        assert!(!grant.borrow().read_only);
+        desktop.clear_recorded_inputs();
+        drop(client);
+        task.await.unwrap();
+        assert!(desktop.recorded_inputs().is_empty(), "late cleanup released the new controller's input");
+    }
 }
 
 #[tokio::test]
@@ -3978,13 +4013,25 @@ async fn shared_pid_audio_stops_immediately_when_bound_window_becomes_hidden_clo
 
 #[tokio::test]
 async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recovery() {
-    struct SyntheticVideoHandle;
+    struct SyntheticVideoHandle {
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        cached: deskpane_media_win::pipeline::CaptureGeneration,
+        sink: Arc<VideoSink>,
+    }
     impl VideoStreamProducerHandle for SyntheticVideoHandle {
         fn stop(&self) {}
-        fn request_idr(&self) {}
+        fn request_idr(&self) {
+            self.requests.fetch_add(1, Ordering::AcqRel);
+            // A real idle encoder can re-encode the last surface with a new timestamp.
+            self.sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+                recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+                capture_ts_us: 999_999, width: 802, height: 602, annex_b: vec![0x99; 40],
+            }, self.cached.clone()));
+        }
     }
     struct SyntheticVideoProvider {
-        sinks: Arc<Mutex<Vec<VideoSink>>>,
+        sinks: Arc<Mutex<Vec<Arc<VideoSink>>>>,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl VideoStreamProvider for SyntheticVideoProvider {
         fn start_stream(
@@ -3992,14 +4039,20 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
             _config: StreamPipelineConfig,
             sink: VideoSink,
         ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
-            self.sinks.lock().unwrap().push(sink);
-            Ok(Box::new(SyntheticVideoHandle))
+            let sink = Arc::new(sink);
+            self.sinks.lock().unwrap().push(sink.clone());
+            Ok(Box::new(SyntheticVideoHandle {
+                cached: sink.window_capture_generation().unwrap(),
+                requests: self.requests.clone(),
+                sink,
+            }))
         }
     }
 
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sinks = Arc::new(Mutex::new(Vec::new()));
     let provider: Arc<dyn VideoStreamProvider> = Arc::new(SyntheticVideoProvider {
-        sinks: sinks.clone(),
+        sinks: sinks.clone(), requests: requests.clone(),
     });
     let (rt, mock_apps, desktop) = make_runtime_with_media(Some(provider), None);
     let (ep_a, ep_b, host_conn, client_conn) = loopback_iroh_pair().await;
@@ -4077,7 +4130,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
             height: 602,
         },
     }));
-    assert!(sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::Hevc,
         is_idr: true,
@@ -4085,7 +4138,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         width: 802,
         height: 602,
         annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0x11, 0x22],
-    })));
+    }, sink.window_capture_generation().unwrap())));
     let mut uni1 = timeout(Duration::from_secs(2), client_conn.accept_uni())
         .await
         .unwrap()
@@ -4097,6 +4150,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     };
     assert_eq!(vs1.state, VideoStreamState::Running);
 
+    let old_run = sink.window_capture_generation().unwrap();
     // Part A (reveal_before_idr): Hide window node via poll_tick ONLY (no explicit WindowUnavailable),
     // wait for Unavailable, then reveal back to Active without emitting a 2nd IDR yet!
     mock_apps.state.lock().unwrap().nodes[0].is_visible = false;
@@ -4110,6 +4164,9 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         }
     }
     assert!(saw_unavail);
+    assert!(sink.window_capture_generation().is_none());
+    assert!(!old_run.current());
+    assert_eq!(requests.load(Ordering::Acquire), 0);
 
     mock_apps.state.lock().unwrap().nodes[0].is_visible = true;
     let mut saw_active = false;
@@ -4123,9 +4180,15 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     }
     assert!(saw_active);
 
+    assert_eq!(requests.load(Ordering::Acquire), 1);
+    // Deliver another delayed IDR from the old encoder after reveal.
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+        recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+        capture_ts_us: 20_000, width: 802, height: 602, annex_b: vec![0x77; 40],
+    }, old_run)));
     // Non-IDR delta frame after reveal MUST NOT reopen input, and KeyB MUST stay blocked!
     desktop.clear_recorded_inputs();
-    assert!(sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::Hevc,
         is_idr: false,
@@ -4133,7 +4196,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         width: 802,
         height: 602,
         annex_b: vec![0, 0, 0, 1, 0x02, 0x01, 0x33, 0x44],
-    })));
+    }, sink.window_capture_generation().unwrap())));
     write_message(
         &mut client_stream,
         &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
@@ -4156,7 +4219,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     );
 
     // Now emit 2nd 802x602 IDR -> QUIC frame #2 + Running arrive -> KeyB executes!
-    assert!(sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::Hevc,
         is_idr: true,
@@ -4164,7 +4227,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         width: 802,
         height: 602,
         annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0x55, 0x66],
-    })));
+    }, sink.window_capture_generation().unwrap())));
     let mut uni2 = timeout(Duration::from_secs(2), client_conn.accept_uni())
         .await
         .unwrap()
@@ -4289,7 +4352,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     );
 
     // Emit recovery IDR #3 -> QUIC frame #3 + Running arrive -> KeyC executes!
-    assert!(sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::Hevc,
         is_idr: true,
@@ -4297,7 +4360,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         width: 802,
         height: 602,
         annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0x77, 0x88],
-    })));
+    }, sink.window_capture_generation().unwrap())));
     let mut uni3 = timeout(Duration::from_secs(2), client_conn.accept_uni())
         .await
         .unwrap()
