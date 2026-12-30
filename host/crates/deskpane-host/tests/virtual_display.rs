@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deskpane_host::config::{HostStore, PairedClient};
+use deskpane_host::desktop::DesktopBackend;
 use deskpane_host::desktop::mock::MockDesktopBackend;
 use deskpane_host::session::{handle_connection, HostRuntime};
 use deskpane_host::virtual_display::mock::MockBackend;
@@ -55,6 +56,7 @@ fn host_with_grace(grace: Duration) -> Host {
     let desktop = Arc::new(MockDesktopBackend::default());
     let mut rt = HostRuntime::new(store, state, desktop.clone(), None);
     rt.virtual_display = Some(vd.clone());
+    rt.display_poll_interval = Duration::from_millis(50);
     Host { runtime: Arc::new(rt), vd, mock, desktop, _dir: dir }
 }
 
@@ -675,7 +677,7 @@ async fn a_host_without_a_display_says_so_and_gets_one_before_there_is_a_picture
 }
 
 #[tokio::test]
-async fn a_host_with_any_display_says_nothing() {
+async fn a_host_with_any_display_says_nothing_until_it_disappears() {
     // One monitor, or only the display of another program.
     for path in [None, Some(r"\\?\DISPLAY#GVD0000#1&2a3b4c5d&0&UID256")] {
         let host = host();
@@ -686,11 +688,255 @@ async fn a_host_with_any_display_says_nothing() {
         take_control(&mut client).await;
         assert!(said(&mut client).await.iter().all(|s| !s.alone));
         assert_eq!(host.desktop.wakes(), 0);
-        // It goes during the visit: that is not what the visitor came with.
+        // When it disappears during the visit, the Host detects the empty topology
+        // and reports `alone: true` exactly once.
         unplug(&host);
-        assert!(said(&mut client).await.is_empty());
+        let statuses: Vec<_> = said(&mut client).await.into_iter().filter(|s| s.alone).collect();
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert_eq!(statuses[0].state, VirtualDisplayState::Off);
+        assert_eq!(host.desktop.wakes(), 1);
         assert!(host.mock.state().toggles.is_empty());
     }
+}
+
+#[tokio::test]
+async fn mid_session_placeholder_display_loss_reports_alone_once_and_recovers() {
+    let host = host();
+    let (mut client, task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+
+    // Physical monitor vanishes and Windows replaces it with a 1024x768 placeholder
+    // (empty device_path) rather than an empty list.
+    host.mock.state().physical = deskpane_host::virtual_display::mock::State::headless().physical;
+    host.desktop.set_displays(vec![deskpane_protocol::DisplayInfo {
+        id: "DISPLAY5".into(),
+        name: "Generic Non-PnP Monitor".into(),
+        x: 0,
+        y: 0,
+        width: 1024,
+        height: 768,
+        dpi_scale: 1.0,
+        is_primary: true,
+    }]);
+
+    let alone = status(&mut client, |s| s.alone).await;
+    assert_eq!(alone.state, VirtualDisplayState::Off);
+    // Does not spam repeated alone reports before a request arrives.
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+
+    let mode = DisplayMode::new(3840, 2160, 144);
+    request(&mut client, Some(mode)).await;
+    let active = status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    assert!(active.actual.unwrap().matches(&mode));
+    assert_eq!(host.mock.state().toggles, [true]);
+    drop(client);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn static_screen_with_present_or_connected_display_never_triggers_virtual_display() {
+    // 1) Active physical monitor with no video updates at all.
+    let host = host();
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+    assert_eq!(host.desktop.wakes(), 0);
+    assert!(host.mock.state().toggles.is_empty());
+
+    // 2) Monitor still reported connected in QDC_ALL_PATHS (powered off / HPD kept),
+    //    even if desktop display list becomes empty: must NOT assume headless.
+    let monitor = host.mock.state().physical.pop().unwrap();
+    host.mock.state().off.push(monitor);
+    host.desktop.set_displays(Vec::new());
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+    assert_eq!(host.desktop.wakes(), 0);
+    assert!(host.mock.state().toggles.is_empty());
+}
+
+#[tokio::test]
+async fn mid_session_topology_recheck_catches_delayed_target_disconnect() {
+    let host = host();
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+
+    // GDI drops the display first while QDC_ALL_PATHS still transiently reports it connected.
+    let monitor = host.mock.state().physical.pop().unwrap();
+    host.mock.state().off.push(monitor);
+    host.desktop.set_displays(Vec::new());
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    // Now QDC_ALL_PATHS finishes dropping the target.
+    host.mock.state().off.clear();
+
+    let alone = status(&mut client, |s| s.alone).await;
+    assert_eq!(alone.state, VirtualDisplayState::Off);
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+}
+
+#[tokio::test]
+async fn topology_jitter_within_settle_does_not_report_alone_or_create_display() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let mut state = store.load_state().unwrap();
+    state.paired_clients.push(PairedClient {
+        kind: Default::default(),
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        auth_token: "token".into(),
+        clipboard_enabled: false,
+        terminal_enabled: false,
+        file_transfer_enabled: false,
+        gamepad_enabled: false,
+        gamepad_revision: 0,
+        paired_at_unix: 1,
+    });
+    store.save_state(&state).unwrap();
+    let mock = MockBackend::with(|s| s.owned_config = true);
+    let mut manager = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
+    manager.grace = Duration::ZERO;
+    manager.appear_timeout = Duration::ZERO;
+    manager.settle = Duration::from_millis(350);
+    let vd = VirtualDisplays::new(manager);
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let mut rt = HostRuntime::new(store, state, desktop.clone(), None);
+    rt.virtual_display = Some(vd.clone());
+    rt.display_poll_interval = Duration::from_millis(50);
+    let host = Host { runtime: Arc::new(rt), vd, mock, desktop, _dir: dir };
+
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+
+    // Brief disconnect shorter than `settle`: must NOT report alone.
+    let saved_physical = host.mock.state().physical.clone();
+    let saved_displays = host.desktop.list_displays().unwrap();
+    unplug(&host);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    host.mock.state().physical = saved_physical;
+    host.desktop.set_displays(saved_displays);
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+    assert!(host.mock.state().toggles.is_empty());
+
+    // Sustained disconnect >= settle: reports alone exactly once.
+    unplug(&host);
+    let alone = status(&mut client, |s| s.alone).await;
+    assert_eq!(alone.state, VirtualDisplayState::Off);
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+}
+
+#[tokio::test]
+async fn manually_selected_display_survives_other_display_loss_without_creating_vd() {
+    let host = host();
+    let second = deskpane_host::virtual_display::Output {
+        id: "DISPLAY2".into(),
+        device_path: r"\\?\DISPLAY#DEF5678#5&1f2e3d4c&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
+        ours: false,
+        x: 3840,
+        y: 0,
+        width: 2560,
+        height: 1440,
+        refresh_millihz: 60_000,
+        scale: 100,
+        primary: false,
+        cloned: false,
+    };
+    host.mock.state().physical[0].id = "DISPLAY1".into();
+    host.mock.state().physical.push(second);
+
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    send(
+        &mut client,
+        MessageBody::SelectDisplay(deskpane_protocol::SelectDisplay { display_id: "DISPLAY2".into() }),
+    )
+    .await;
+    next(&mut client, |b| {
+        matches!(b, MessageBody::DisplayState(d) if d.selected_display_id.as_deref() == Some("DISPLAY2"))
+    })
+    .await;
+
+    // Primary DISPLAY1 goes away while manually selected DISPLAY2 remains online.
+    host.mock.state().physical.retain(|o| o.id == "DISPLAY2");
+    host.desktop.set_displays(vec![deskpane_protocol::DisplayInfo {
+        id: "DISPLAY2".into(),
+        name: "Secondary 1440p".into(),
+        x: 0,
+        y: 0,
+        width: 2560,
+        height: 1440,
+        dpi_scale: 1.0,
+        is_primary: true,
+    }]);
+    let MessageBody::DisplayState(ds) = next(&mut client, |b| {
+        matches!(b, MessageBody::DisplayState(d) if d.displays.len() == 1)
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(ds.selected_display_id.as_deref(), Some("DISPLAY2"));
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+    assert_eq!(host.desktop.wakes(), 0);
+    assert!(host.mock.state().toggles.is_empty());
+}
+
+#[tokio::test]
+async fn manual_close_suppresses_mid_session_recovery_until_reconnect() {
+    let host = host_with_grace(Duration::from_secs(60));
+    let (mut client, task) = connect(&host, true).await;
+    take_control(&mut client).await;
+
+    // User opens virtual display alongside physical monitor, then manually removes it.
+    request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+    status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    request(&mut client, None).await;
+    status(&mut client, |s| s.state == VirtualDisplayState::Off).await;
+
+    // Physical display disappears in the same session: manual close is respected.
+    unplug(&host);
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+    assert_eq!(host.mock.state().toggles, [true, false]);
+
+    // A fresh reconnect sees the headless Host normally and offers recovery.
+    drop(client);
+    task.await.unwrap();
+    let (mut client, task) = connect(&host, true).await;
+    await_picture(&mut client).await;
+    let alone = status(&mut client, |s| s.alone).await;
+    assert_eq!(alone.state, VirtualDisplayState::Off);
+    drop(client);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn mid_session_recovered_vd_survives_reconnect_grace_without_duplicate() {
+    let host = host_with_grace(Duration::from_secs(60));
+    let (mut client, task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+
+    // Mid-session unplug -> Host reports alone -> client creates VD.
+    unplug(&host);
+    let alone = status(&mut client, |s| s.alone).await;
+    assert_eq!(alone.state, VirtualDisplayState::Off);
+    let mode = DisplayMode::new(2560, 1440, 120);
+    request(&mut client, Some(mode)).await;
+    let active = status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    assert_eq!(host.mock.state().toggles, [true]);
+
+    // Disconnect and reconnect within grace period: reuses existing VD without re-creating.
+    drop(client);
+    task.await.unwrap();
+    let (mut client, task) = connect(&host, true).await;
+    let resumed = status(&mut client, |_| true).await;
+    assert_eq!(resumed.state, VirtualDisplayState::Active);
+    assert_eq!(resumed.display_id, active.display_id);
+    take_control(&mut client).await;
+    assert!(said(&mut client).await.is_empty());
+    assert_eq!(host.mock.state().toggles, [true]);
+    drop(client);
+    task.await.unwrap();
 }
 
 #[tokio::test]

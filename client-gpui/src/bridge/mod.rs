@@ -436,6 +436,7 @@ pub struct FrameSlotState {
     /// Bounded FIFO of recently decoded frames (capped at `MAX_PACED_VIDEO_FRAMES`).
     /// Game mode drains to the newest frame immediately; Media mode feeds them into `VideoPacingQueue`.
     pub pending: VecDeque<IncomingFrame>,
+    pub submitted_frames: u64,
     pub received_frames: u64,
     pub dropped_frames: u64,
     pub capture_fps: f64,
@@ -487,6 +488,14 @@ impl SharedBridgeState {
         slot.fps_window_start = None;
         slot.fps_window_count = 0;
         slot.capture_fps = 0.0;
+    }
+
+    /// Records one access unit accepted into the local video decoder.
+    #[cfg_attr(not(any(target_os = "macos", windows, target_os = "linux")), allow(dead_code))]
+    pub fn note_video_au_submitted(&self, stream_id: u16) {
+        let slot_arc = self.slot_for(stream_id);
+        let mut state = slot_arc.lock();
+        state.submitted_frames = state.submitted_frames.wrapping_add(1);
     }
 
     /// Queues one decoded frame, dropping the oldest when the queue is full.

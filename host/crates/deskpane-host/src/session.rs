@@ -765,6 +765,8 @@ pub struct HostRuntime {
     pub audio_stream_provider: Option<Arc<dyn AudioStreamProvider>>,
     /// Service only: the dedicated display of the visitor with control.
     pub virtual_display: Option<Arc<crate::virtual_display::VirtualDisplays>>,
+    /// Interval between desktop display topology polls in an active session.
+    pub display_poll_interval: Duration,
     pub gamepad_source: Option<crate::gamepad::Open>,
     /// Lock it after `state`, never the other way round.
     pub(crate) gamepad: std::sync::Mutex<crate::gamepad::Pad>,
@@ -837,6 +839,7 @@ impl HostRuntime {
             scene_source: None,
             audio_stream_provider: default_audio_stream_provider(),
             virtual_display: None,
+            display_poll_interval: Duration::from_secs(2),
             gamepad_source: crate::gamepad::source(),
             gamepad: Default::default(),
             #[cfg(target_os = "linux")]
@@ -2653,15 +2656,19 @@ async fn handle_control_session<S>(
     #[cfg(test)]
     let mut first = runtime.first_clipboard_event;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let mut display_poll = tokio::time::interval(Duration::from_secs(2));
+    let mut display_poll = tokio::time::interval(runtime.display_poll_interval);
 
     // The dedicated display survives a reconnect within its grace period.
     let mut virtual_updates = virtual_display.as_ref().map(|vd| vd.subscribe());
     let mut virtual_id: Option<String> = None;
-    // Once per visit, the Host tells a visitor with control that it has no
-    // display at all. A visitor who has one, or asked for one, need not know.
+    // The Host checks for an empty display topology on connect and whenever
+    // the OS display topology changes mid-session, unless the visitor manually
+    // removed the virtual display or we already reported this headless episode.
     let mut explicit_exit = false;
     let mut look_for_display = virtual_display.is_some();
+    let mut alone_reported = false;
+    let mut vd_manually_removed = false;
+    let mut topology_rechecks: u8 = 0;
     let mut looking: Option<std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>>> = None;
     if let Some(vd) = virtual_display.as_ref() {
         let resumed = match virtual_requests.as_ref() {
@@ -3260,6 +3267,8 @@ async fn handle_control_session<S>(
                                     break;
                                 }
                                 look_for_display = false;
+                                topology_rechecks = 0;
+                                vd_manually_removed = request.mode.is_none();
                                 // Runs apart from this loop, which must keep
                                 // answering heartbeats. The result arrives as an update.
                                 if !virtual_requests.as_ref().is_some_and(|q| q.submit(request.mode, request.layout)) {
@@ -4156,8 +4165,18 @@ async fn handle_control_session<S>(
                         }
                         virtual_id = Some(id);
                     }
+                    if !status.alone {
+                        alone_reported = false;
+                    }
                 } else if mine || update.owner.is_none() {
                     virtual_id = None;
+                    if status.state == deskpane_protocol::VirtualDisplayState::Off
+                        && !vd_manually_removed
+                        && !alone_reported
+                        && !status.alone
+                    {
+                        topology_rechecks = topology_rechecks.max(1);
+                    }
                 }
                 if let Some(reason) = status.reason.take() {
                     status.reason = Some(session_diagnostic(reason.as_str(), diagnostic_ids).to_owned());
@@ -4172,6 +4191,8 @@ async fn handle_control_session<S>(
             } => {
                 look_for_display = false;
                 if let Some(mut status) = none {
+                    alone_reported = true;
+                    topology_rechecks = 0;
                     if let Some(reason) = status.reason.take() {
                         status.reason = Some(session_diagnostic(reason.as_str(), diagnostic_ids).to_owned());
                     }
@@ -4180,7 +4201,8 @@ async fn handle_control_session<S>(
             }
             _ = display_poll.tick() => {
                 if let Ok(latest) = desktop.list_displays() {
-                    if latest != displays {
+                    let changed = latest != displays;
+                    if changed {
                         displays = latest;
                         let preferred = selected_display_id
                             .clone()
@@ -4202,6 +4224,24 @@ async fn handle_control_session<S>(
                             selected_display_id: selected_display_id.clone(),
                             layout_revision,
                         })));
+                    }
+                    if !vd_manually_removed && virtual_id.is_none() {
+                        if let Some(vd) = virtual_display.as_ref() {
+                            if changed && alone_reported && !displays.is_empty() && vd.has_other_display().await {
+                                alone_reported = false;
+                            }
+                            if !alone_reported && looking.is_none() {
+                                if changed {
+                                    look_for_display = true;
+                                    topology_rechecks = 3;
+                                } else if displays.is_empty() {
+                                    look_for_display = true;
+                                } else if topology_rechecks > 0 {
+                                    topology_rechecks -= 1;
+                                    look_for_display = true;
+                                }
+                            }
+                        }
                     }
                 }
             }

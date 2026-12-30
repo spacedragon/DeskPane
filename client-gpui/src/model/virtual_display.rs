@@ -122,6 +122,85 @@ pub fn on_connect(
     }
 }
 
+/// Per-connection state for automatic virtual display activation:
+/// - Applies saved `pref.enabled` at most once on connect.
+/// - Recovers when the Host reports `alone: true` mid-session after physical
+///   outputs disappear, at most once per headless episode.
+/// - Respects manual virtual display removal and avoids retrying after
+///   `Unavailable` or `Failed`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AutoApply {
+    connect_done: bool,
+    alone_done: bool,
+    manual_closed: bool,
+    blocked: bool,
+}
+
+impl AutoApply {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn note_manual_request(&mut self, remove: bool) {
+        self.connect_done = true;
+        if remove {
+            self.manual_closed = true;
+            self.alone_done = true;
+        } else {
+            self.manual_closed = false;
+        }
+    }
+
+    pub fn observe_status(&mut self, status: &VirtualDisplayStatus) {
+        match status.state {
+            VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => {
+                self.blocked = true;
+            }
+            VirtualDisplayState::Off | VirtualDisplayState::Active if !status.alone => {
+                if !self.manual_closed && !self.blocked {
+                    self.alone_done = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn next(
+        &mut self,
+        status: Option<&VirtualDisplayStatus>,
+        pref: VirtualDisplayPreference,
+        can_manage: bool,
+    ) -> OnConnect {
+        if self.manual_closed || self.blocked {
+            return OnConnect::Done;
+        }
+        let Some(status) = status else {
+            return OnConnect::Wait;
+        };
+        match status.state {
+            VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => {
+                self.blocked = true;
+                OnConnect::Done
+            }
+            VirtualDisplayState::Active | VirtualDisplayState::Starting => OnConnect::Wait,
+            VirtualDisplayState::Off if !can_manage => OnConnect::Wait,
+            VirtualDisplayState::Off if pref.enabled && !self.connect_done => {
+                self.connect_done = true;
+                if status.alone {
+                    self.alone_done = true;
+                }
+                OnConnect::Start(pref.layout)
+            }
+            VirtualDisplayState::Off if status.alone && !self.alone_done => {
+                self.connect_done = true;
+                self.alone_done = true;
+                OnConnect::Start(VirtualDisplayLayout::Extend)
+            }
+            VirtualDisplayState::Off => OnConnect::Wait,
+        }
+    }
+}
+
 /// Why the Host, which said that it has no display, cannot get one either.
 pub fn no_display_warning(status: &VirtualDisplayStatus) -> Option<String> {
     (status.alone && is_unavailable(Some(status)))
@@ -532,5 +611,56 @@ mod tests {
         let mut pending = status(VirtualDisplayState::Failed);
         pending.reason = Some(CLEANUP_PENDING.into());
         assert!(removable(Some(&pending)));
+    }
+
+    #[test]
+    fn auto_apply_recovers_mid_session_without_duplicates_and_respects_manual_close() {
+        use VirtualDisplayLayout::{Extend, ReplaceOnly};
+        use VirtualDisplayState::{Active, Failed, Off, Starting, Unavailable};
+
+        let off_pref = VirtualDisplayPreference::default();
+        let mut auto = AutoApply::default();
+
+        // Connect while physical display is present: waits without requesting.
+        let normal_off = status(Off);
+        auto.observe_status(&normal_off);
+        assert_eq!(auto.next(Some(&normal_off), off_pref, true), OnConnect::Wait);
+
+        // Mid-session physical display disappears: requests Extend exactly once.
+        let alone_off = none(Off);
+        auto.observe_status(&alone_off);
+        assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Start(Extend));
+        // Duplicate alone report before Starting never triggers a second request.
+        assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Wait);
+        assert_eq!(auto.next(Some(&none(Starting)), off_pref, true), OnConnect::Wait);
+        assert_eq!(auto.next(Some(&none(Active)), off_pref, true), OnConnect::Wait);
+
+        // Physical display returns (alone = false) and VD goes off externally -> can recover again.
+        auto.observe_status(&normal_off);
+        assert_eq!(auto.next(Some(&normal_off), off_pref, true), OnConnect::Wait);
+        auto.observe_status(&alone_off);
+        assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Start(Extend));
+
+        // Manual close blocks any further mid-session auto-apply in this connection.
+        auto.note_manual_request(true);
+        auto.observe_status(&normal_off);
+        auto.observe_status(&alone_off);
+        assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Done);
+
+        // Reconnect resets state: resumed Active display waits (no duplicate), saved pref applies once.
+        auto.reset();
+        assert_eq!(auto.next(Some(&none(Active)), off_pref, true), OnConnect::Wait);
+        let on_pref = VirtualDisplayPreference { enabled: true, layout: ReplaceOnly, ..off_pref };
+        assert_eq!(auto.next(Some(&normal_off), on_pref, true), OnConnect::Start(ReplaceOnly));
+        assert_eq!(auto.next(Some(&normal_off), on_pref, true), OnConnect::Wait);
+
+        // Failed or Unavailable blocks auto-retry loops.
+        for bad in [Failed, Unavailable] {
+            auto.reset();
+            let s = none(bad);
+            auto.observe_status(&s);
+            assert_eq!(auto.next(Some(&s), off_pref, true), OnConnect::Done);
+            assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Done);
+        }
     }
 }

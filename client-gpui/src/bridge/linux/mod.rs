@@ -140,6 +140,7 @@ impl NativeBridge {
         let video = self.video.lock();
         let video = video.get(&stream_id).ok_or(-2)?;
         if video.push(codec, data, pts_us, frame_tag, is_idr) {
+            self.shared.note_video_au_submitted(stream_id);
             Ok(())
         } else {
             Err(-3)

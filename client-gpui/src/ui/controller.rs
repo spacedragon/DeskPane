@@ -232,8 +232,9 @@ pub struct AppController {
     followed_virtual_id: Option<String>,
     /// Display ID reported by VirtualDisplayStatus before DisplayState lists it.
     pending_follow_virtual_id: Option<String>,
-    /// Ensures the virtual display is added by itself at most once per connection.
-    vd_auto_apply_done: bool,
+    /// Tracks per-connection automatic virtual display activation and mid-session
+    /// headless recovery while respecting manual removal.
+    vd_auto_apply: crate::model::virtual_display::AutoApply,
     /// This end and the Host each confirm that the current path is a LAN path.
     local_pcm: bool,
     remote_pcm: bool,
@@ -642,7 +643,7 @@ impl AppController {
             virtual_display: None,
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
-            vd_auto_apply_done: false,
+            vd_auto_apply: Default::default(),
             local_pcm: false,
             remote_pcm: false,
             audio_stream_id: BROADCAST_STREAM_ID,
@@ -1225,7 +1226,7 @@ impl AppController {
             self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
             bitrate.manual_limit_mbps,
             bitrate.wire_start_mbps(),
-            self.stream.decoder_limit.current(self.requested_fps()),
+            self.stream.decoder_limit.current(self.effective_requested_fps()),
         );
         policy.office_chroma_444 = self
             .session_host_id()
@@ -1247,6 +1248,10 @@ impl AppController {
         self.frame_rate().on(self.display_hz)
     }
 
+    pub fn effective_requested_fps(&self) -> u32 {
+        self.host_limits.start_fps(self.requested_fps())
+    }
+
     /// The rate the Host reports for the running stream.
     pub fn effective_fps(&self) -> Option<u32> {
         self.stream.target_fps().filter(|_| self.network_video_active())
@@ -1257,7 +1262,8 @@ impl AppController {
         if self.prepare_preferences().is_err() { return; }
         self.prefs.set_frame_rate(&id, rate);
         self.save_preferences();
-        self.follow_frame_rate();
+        self.stream.decoder_limit.reset(self.effective_requested_fps());
+        self.send_video_policy();
         cx.notify();
     }
 
@@ -1278,7 +1284,7 @@ impl AppController {
     }
 
     fn follow_frame_rate(&mut self) {
-        self.stream.decoder_limit.target(self.requested_fps());
+        self.stream.decoder_limit.target(self.effective_requested_fps());
         self.send_video_policy();
     }
 
@@ -1876,16 +1882,26 @@ impl AppController {
                     HostLink::Connected { quality, .. } => quality.rtt_ms,
                     _ => None,
                 };
+                let (submitted, decoded, dropped) = {
+                    let primary = self.shared_video.primary_slot();
+                    let slot = primary.lock();
+                    (slot.submitted_frames, slot.received_frames, slot.dropped_frames)
+                };
+                self.received_frames = decoded;
+                self.dropped_frames = dropped;
                 self.stream.sample(
-                    self.received_frames,
-                    self.dropped_frames,
+                    submitted,
+                    decoded,
+                    dropped,
                     self.bridge.take_video_metrics(),
                     rtt,
                     self.network_video_encoder.as_deref(),
                     self.sync_snapshot,
                 );
-                if let Some((received, decoded)) = self.stream.decoder_load()
-                    && self.stream.decoder_limit.observe(received, decoded)
+                if let Some(load) = self.stream.take_decoder_load()
+                    && self.host_video_policy
+                    && self.host_limits.max_fps.is_some()
+                    && self.stream.decoder_limit.observe(load)
                 {
                     self.send_video_policy();
                 }
@@ -2234,7 +2250,7 @@ impl AppController {
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
                 self.pending_follow_virtual_id = None;
-                self.vd_auto_apply_done = false;
+                self.vd_auto_apply.reset();
                 self.host_limits = HostLimits::from(&welcome.capabilities);
                 self.host_supports_video_stream =
                     self.desktop_access.available && transport == TransportKind::Iroh && welcome.capabilities.video_stream;
@@ -2423,6 +2439,7 @@ impl AppController {
                 if let Some(warning) = crate::model::virtual_display::no_display_warning(&status) {
                     self.push_session_toast(NoticeLevel::Warning, warning);
                 }
+                self.vd_auto_apply.observe_status(&status);
                 self.virtual_display = Some(status);
                 self.maybe_auto_apply_virtual_display();
             }
@@ -2773,7 +2790,7 @@ impl AppController {
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
                 self.pending_follow_virtual_id = None;
-                self.vd_auto_apply_done = false;
+                self.vd_auto_apply.reset();
                 self.record_active_session_history();
                 self.last_disconnect_at = Some(self.retry_clock.now());
                 let is_manual = self.manual_disconnect;
@@ -3125,7 +3142,7 @@ impl AppController {
         self.virtual_display = None;
         self.followed_virtual_id = None;
         self.pending_follow_virtual_id = None;
-        self.vd_auto_apply_done = false;
+        self.vd_auto_apply.reset();
 
         self.clear_desktop_access();
         let _ = self.input_controller.set_user_control_enabled(false);
@@ -3738,7 +3755,14 @@ impl AppController {
         self.network_video_status_note = None;
         self.video_router.network_video_active = true;
         self.pause_video(None);
-        self.stream.start(self.received_frames, self.dropped_frames, self.awaiting_desktop);
+        let (submitted, decoded, dropped) = {
+            let primary = self.shared_video.primary_slot();
+            let slot = primary.lock();
+            (slot.submitted_frames, slot.received_frames, slot.dropped_frames)
+        };
+        self.received_frames = decoded;
+        self.dropped_frames = dropped;
+        self.stream.start(submitted, decoded, dropped, self.awaiting_desktop);
         self.stream.pending_audio = start_audio && self.host_supports_audio_stream;
         self.mode_classifier.reset_session();
         let initial_mode = self
@@ -3901,6 +3925,15 @@ impl AppController {
         mode: Option<deskpane_protocol::DisplayMode>,
         layout: deskpane_protocol::VirtualDisplayLayout,
     ) {
+        self.vd_auto_apply.note_manual_request(mode.is_none());
+        self.send_virtual_display_request(mode, layout);
+    }
+
+    fn send_virtual_display_request(
+        &mut self,
+        mode: Option<deskpane_protocol::DisplayMode>,
+        layout: deskpane_protocol::VirtualDisplayLayout,
+    ) {
         if !self.host_virtual_display || !self.host_link().is_connected() {
             return;
         }
@@ -3912,7 +3945,6 @@ impl AppController {
         {
             return;
         }
-        self.vd_auto_apply_done = true;
         self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(
             deskpane_protocol::VirtualDisplayRequest { mode, layout, exit: false },
         )));
@@ -3962,13 +3994,13 @@ impl AppController {
         if !self.can_manage_virtual_display() {
             return;
         }
-        self.vd_auto_apply_done = true;
+        self.vd_auto_apply.note_manual_request(!enabled);
         if enabled {
             if !crate::model::virtual_display::is_unavailable(self.virtual_display.as_ref()) {
-                self.request_virtual_display_in(Some(pref.mode), pref.layout);
+                self.send_virtual_display_request(Some(pref.mode), pref.layout);
             }
         } else if crate::model::virtual_display::removable(self.virtual_display.as_ref()) {
-            self.request_virtual_display_in(None, pref.layout);
+            self.send_virtual_display_request(None, pref.layout);
         }
     }
 
@@ -4060,19 +4092,20 @@ impl AppController {
         );
     }
 
-    /// Adds the virtual display at most once per connection: as saved, or
-    /// because the Host has no display at all, see `virtual_display::on_connect`.
+    /// Adds the virtual display on connect (if saved) or mid-session when the
+    /// Host reports it has no remaining displays, see `virtual_display::AutoApply`.
     fn maybe_auto_apply_virtual_display(&mut self) {
         use crate::model::virtual_display::OnConnect;
-        if self.vd_auto_apply_done || !self.host_link().is_connected() || !self.host_virtual_display {
+        if !self.host_link().is_connected() || !self.host_virtual_display {
             return;
         }
         let Some(pref) = self.session_host_id().map(|id| self.virtual_display_pref(id)) else { return };
-        let next =
-            crate::model::virtual_display::on_connect(self.virtual_display.as_ref(), pref, self.can_manage_virtual_display());
-        self.vd_auto_apply_done = next != OnConnect::Wait;
-        if let OnConnect::Start(layout) = next {
-            self.request_virtual_display_in(Some(pref.mode), layout);
+        if let OnConnect::Start(layout) = self.vd_auto_apply.next(
+            self.virtual_display.as_ref(),
+            pref,
+            self.can_manage_virtual_display(),
+        ) {
+            self.send_virtual_display_request(Some(pref.mode), layout);
         }
     }
 

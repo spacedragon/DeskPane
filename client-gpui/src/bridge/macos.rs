@@ -661,7 +661,12 @@ impl NativeBridge {
                 u8::from(is_idr),
             )
         };
-        if rc == 0 { Ok(()) } else { Err(rc) }
+        if rc == 0 {
+            self.shared.note_video_au_submitted(stream_id);
+            Ok(())
+        } else {
+            Err(rc)
+        }
     }
 
     pub fn close_network_video(&self, stream_id: u16) {

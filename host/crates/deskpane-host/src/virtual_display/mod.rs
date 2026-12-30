@@ -549,6 +549,16 @@ impl Manager {
         }
     }
 
+    /// True when at least one non-DeskPane monitor is active or connected.
+    /// Query errors default to `true` so transient failures never claim an empty Host.
+    pub fn has_other_display(&mut self) -> bool {
+        let active = self.backend.outputs().map(|all| !alone(&all)).unwrap_or(true);
+        if active {
+            return true;
+        }
+        self.backend.connected().map(|c| !c.is_empty()).unwrap_or(true)
+    }
+
     /// What to tell `client` if one fresh reading shows no display at all:
     /// no monitor on or off, real or of another program, only at most the
     /// placeholder of Windows. `None` if there is a display.
@@ -1508,6 +1518,10 @@ impl VirtualDisplays {
         self.run(|m| m.current()).await
     }
 
+    pub async fn has_other_display(&self) -> bool {
+        self.run(|m| m.has_other_display()).await
+    }
+
     /// Looks until it is certain whether the Host has any display, and returns
     /// what to tell `client` if it has none. A monitor that sleeps can look
     /// unplugged, so `wake` turns the displays on before the answer counts.
@@ -1537,7 +1551,12 @@ impl VirtualDisplays {
                     since = None;
                 }
             }
-            tokio::time::sleep(LOOK_INTERVAL).await;
+            let interval = if settle.is_zero() {
+                LOOK_INTERVAL
+            } else {
+                LOOK_INTERVAL.min(settle / 4).max(Duration::from_millis(20))
+            };
+            tokio::time::sleep(interval).await;
         }
         None
     }

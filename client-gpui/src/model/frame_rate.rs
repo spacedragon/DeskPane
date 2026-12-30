@@ -205,37 +205,145 @@ pub fn step_mbps(current: u16, up: bool) -> u16 {
     }
 }
 
-/// Asks for a whole fraction of the rate while the local decoder cannot keep
-/// up with it. Only a new target starts over, so the rate does not swing.
-#[derive(Debug, Default)]
+/// One unified sampling window of local decoder throughput.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecoderSample {
+    /// Frames delivered to the local decoder during this window.
+    pub submitted: u64,
+    /// Frames emitted by the local decoder during this window.
+    pub decoded: u64,
+    /// Frames explicitly dropped by the local decoder during this window.
+    pub drops: u64,
+    /// Window length in seconds.
+    pub seconds: f64,
+}
+
+/// Lowers high frame rates while the local decoder genuinely falls behind and
+/// steps back up once active decoding stays healthy, with backoff on repeat
+/// overload. Never lowers a target below `DEFAULT_HZ` (60 fps).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecoderLimit {
     target: u32,
     divisor: u32,
     slow: u8,
+    healthy: u32,
+    recover_windows: u32,
+    probe_active: bool,
+}
+
+impl Default for DecoderLimit {
+    fn default() -> Self {
+        Self {
+            target: 0,
+            divisor: 0,
+            slow: 0,
+            healthy: 0,
+            recover_windows: Self::RECOVER_BASE_WINDOWS,
+            probe_active: false,
+        }
+    }
 }
 
 impl DecoderLimit {
+    const OVERLOAD_MIN_FPS: f64 = 30.0;
+    const OVERLOAD_RATIO: f64 = 0.90;
+    const OVERLOAD_MIN_DEFICIT: u64 = 6;
+    const DROP_OVERLOAD_MIN: u64 = 3;
+    const DROP_OVERLOAD_RATIO: f64 = 0.95;
+    const OVERLOAD_WINDOWS: u8 = 3;
+    const RECOVER_MIN_FPS: f64 = 30.0;
+    const RECOVER_RATIO: f64 = 0.95;
+    const RECOVER_MAX_DEFICIT: u64 = 2;
+    pub const RECOVER_BASE_WINDOWS: u32 = 10;
+    pub const RECOVER_MAX_WINDOWS: u32 = 300;
+    pub const PROBE_STABLE_WINDOWS: u32 = 10;
+
     pub fn target(&mut self, target: u32) {
-        if self.target != target {
-            *self = Self { target, divisor: 1, slow: 0 };
+        if self.target != target || self.divisor == 0 {
+            self.reset(target);
         }
+    }
+
+    /// Resets any active decoder throttle for an explicit user target change.
+    pub fn reset(&mut self, target: u32) {
+        *self = Self {
+            target,
+            divisor: 1,
+            slow: 0,
+            healthy: 0,
+            recover_windows: Self::RECOVER_BASE_WINDOWS,
+            probe_active: false,
+        };
     }
 
     pub fn current(&self, target: u32) -> u32 {
-        if target == self.target { target / self.divisor } else { target }
+        if target == self.target && self.divisor > 1 && target > DEFAULT_HZ {
+            (target / self.divisor).max(DEFAULT_HZ)
+        } else {
+            target
+        }
     }
 
-    /// One report per second. Returns true when the rate changed. Up to 60 fps
-    /// the Host and the network decide, as they always did.
-    pub fn observe(&mut self, received_fps: f64, decoded_fps: f64) -> bool {
-        if self.divisor == 0 || self.target / self.divisor <= DEFAULT_HZ {
+    /// One unified ~1-second sample. Returns true when the effective cap
+    /// changed (stepped down or stepped back up). Up to 60 fps the Host and
+    /// network decide, as they always did.
+    pub fn observe(&mut self, sample: DecoderSample) -> bool {
+        if self.divisor == 0 || sample.seconds <= 0.0 || !sample.seconds.is_finite() {
             return false;
         }
-        let behind = received_fps > 30. && decoded_fps < received_fps * 0.9;
-        self.slow = if behind { self.slow + 1 } else { 0 };
-        if self.slow == 3 {
-            self.divisor += 1;
-            self.slow = 0;
+        let current = self.current(self.target);
+        let submitted_fps = sample.submitted as f64 / sample.seconds;
+        let decoded_fps = sample.decoded as f64 / sample.seconds;
+        let deficit = sample.submitted.saturating_sub(sample.decoded);
+        let behind = submitted_fps > Self::OVERLOAD_MIN_FPS
+            && ((deficit >= Self::OVERLOAD_MIN_DEFICIT
+                && decoded_fps < submitted_fps * Self::OVERLOAD_RATIO)
+                || (sample.drops >= Self::DROP_OVERLOAD_MIN
+                    && decoded_fps < submitted_fps * Self::DROP_OVERLOAD_RATIO));
+
+        if behind {
+            self.healthy = 0;
+            if current <= DEFAULT_HZ {
+                self.slow = 0;
+                return false;
+            }
+            self.slow += 1;
+            if self.slow >= Self::OVERLOAD_WINDOWS {
+                self.divisor += 1;
+                self.slow = 0;
+                if self.probe_active {
+                    self.probe_active = false;
+                    self.recover_windows =
+                        (self.recover_windows.saturating_mul(2)).min(Self::RECOVER_MAX_WINDOWS);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        self.slow = 0;
+        let active_healthy = submitted_fps >= Self::RECOVER_MIN_FPS
+            && sample.drops == 0
+            && (decoded_fps >= submitted_fps * Self::RECOVER_RATIO
+                || deficit <= Self::RECOVER_MAX_DEFICIT);
+        if !active_healthy {
+            if sample.drops > 0 {
+                self.healthy = 0;
+            }
+            return false;
+        }
+
+        self.healthy = self.healthy.saturating_add(1);
+        if self.probe_active && self.healthy >= Self::PROBE_STABLE_WINDOWS {
+            self.probe_active = false;
+            if self.divisor == 1 {
+                self.recover_windows = Self::RECOVER_BASE_WINDOWS;
+            }
+        }
+        if self.divisor > 1 && self.healthy >= self.recover_windows {
+            self.divisor -= 1;
+            self.healthy = 0;
+            self.probe_active = true;
             return true;
         }
         false
@@ -353,24 +461,141 @@ mod tests {
         assert_eq!(step_mbps(v, false), VideoPolicy::MIN);
     }
 
+    fn sample(submitted: u64, decoded: u64, drops: u64) -> DecoderSample {
+        DecoderSample { submitted, decoded, drops, seconds: 1.0 }
+    }
+
     #[test]
     fn a_slow_decoder_lowers_only_high_rates() {
         let mut d = DecoderLimit::default();
-        assert!(!d.observe(120., 10.));
+        assert!(!d.observe(sample(120, 10, 0)));
         d.target(120);
         for _ in 0..10 {
-            assert!(!d.observe(120., 80.) && !d.observe(120., 118.));
+            assert!(!d.observe(sample(120, 80, 0)) && !d.observe(sample(120, 118, 0)));
         }
         assert_eq!(d.current(120), 120);
-        assert_eq!([80.; 3].map(|fps| d.observe(120., fps)), [false, false, true]);
+        assert_eq!([80, 80, 80].map(|fps| d.observe(sample(120, fps, 0))), [false, false, true]);
         assert_eq!(d.current(120), 60);
         for _ in 0..9 {
-            assert!(!d.observe(60., 20.));
+            assert!(!d.observe(sample(60, 20, 0)));
         }
         // The same target keeps the result, another one starts over.
         d.target(120);
         assert_eq!((d.current(120), d.current(90)), (60, 90));
         d.target(90);
         assert_eq!(d.current(90), 90);
+    }
+
+    #[test]
+    fn steady_and_bursty_90fps_never_false_throttle() {
+        let mut d = DecoderLimit::default();
+        d.target(90);
+        // Steady 90 fps (89-90 decoded, 0 drops) and bursty VFR with small boundary in-flight lag.
+        for &(sub, dec) in &[
+            (90, 89), (90, 90), (89, 89), (58, 57), (72, 70),
+            (35, 31), (35, 39), (40, 35), (40, 45), (90, 88),
+        ] {
+            assert!(!d.observe(sample(sub, dec, 0)), "sub={sub} dec={dec}");
+            assert_eq!(d.current(90), 90);
+        }
+    }
+
+    #[test]
+    fn sustained_overload_at_90fps_floors_at_60_and_recovers_stably() {
+        let mut d = DecoderLimit::default();
+        d.target(90);
+        // Three consecutive overloaded windows step 90 -> 60 (never 45).
+        assert_eq!(
+            [0, 1, 2].map(|_| d.observe(sample(90, 55, 0))),
+            [false, false, true]
+        );
+        assert_eq!(d.current(90), 60);
+
+        // Staying overloaded at 60 neither drops below 60 nor recovers to 90.
+        for _ in 0..12 {
+            assert!(!d.observe(sample(60, 35, 0)));
+            assert_eq!(d.current(90), 60);
+        }
+
+        // Idle desktop does not prematurely bounce back up.
+        for _ in 0..15 {
+            assert!(!d.observe(sample(5, 5, 0)));
+            assert_eq!(d.current(90), 60);
+        }
+
+        // Active healthy decoding recovers cleanly back to 90 after base window count.
+        for i in 1..DecoderLimit::RECOVER_BASE_WINDOWS {
+            assert!(!d.observe(sample(60, 60, 0)), "step {i}");
+            assert_eq!(d.current(90), 60);
+        }
+        assert!(d.observe(sample(60, 60, 0)));
+        assert_eq!(d.current(90), 90);
+
+        // Staying healthy at 90 remains stable.
+        for _ in 0..15 {
+            assert!(!d.observe(sample(90, 89, 0)));
+            assert_eq!(d.current(90), 90);
+        }
+    }
+
+    #[test]
+    fn persistent_overload_backs_off_recovery_to_avoid_oscillation() {
+        let mut d = DecoderLimit::default();
+        d.target(90);
+        for _ in 0..3 {
+            d.observe(sample(90, 55, 0));
+        }
+        assert_eq!(d.current(90), 60);
+
+        // First recovery attempt after base windows (10).
+        for _ in 0..DecoderLimit::RECOVER_BASE_WINDOWS {
+            d.observe(sample(60, 60, 0));
+        }
+        assert_eq!(d.current(90), 90);
+
+        // Immediately overloaded again at 90 -> steps down and doubles cooldown to 20.
+        assert_eq!(
+            [0, 1, 2].map(|_| d.observe(sample(90, 55, 0))),
+            [false, false, true]
+        );
+        assert_eq!(d.current(90), 60);
+
+        // 19 healthy windows is not enough (backed off to 20).
+        for _ in 0..(DecoderLimit::RECOVER_BASE_WINDOWS * 2 - 1) {
+            assert!(!d.observe(sample(60, 60, 0)));
+            assert_eq!(d.current(90), 60);
+        }
+        // 20th window probes back up.
+        assert!(d.observe(sample(60, 60, 0)));
+        assert_eq!(d.current(90), 90);
+
+        // Explicit user reset clears backoff and throttle immediately.
+        for _ in 0..3 {
+            d.observe(sample(90, 55, 0));
+        }
+        assert_eq!(d.current(90), 60);
+        d.reset(90);
+        assert_eq!(d.current(90), 90);
+    }
+
+    #[test]
+    fn decoder_drops_trigger_protection_and_high_rates_step_and_recover() {
+        let mut d = DecoderLimit::default();
+        d.target(240);
+        // Decoder drops (>= 3 drops and < 95% decoded) step 240 -> 120 -> 80 -> 60.
+        for expected in [120, 80, 60] {
+            assert_eq!(
+                [0, 1, 2].map(|_| d.observe(sample(100, 94, 6))),
+                [false, false, true]
+            );
+            assert_eq!(d.current(240), expected);
+        }
+        // Recovers step-by-step: 60 -> 80 -> 120 -> 240.
+        for expected in [80, 120, 240] {
+            for _ in 0..DecoderLimit::RECOVER_BASE_WINDOWS {
+                d.observe(sample(60, 60, 0));
+            }
+            assert_eq!(d.current(240), expected);
+        }
     }
 }
