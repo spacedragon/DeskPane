@@ -673,6 +673,13 @@ impl RemoteAppRegistry {
             }
         }
         let revoked = inner.controller_client_id.as_deref().is_some_and(matches);
+        // Pausing the Host is not a transfer to another client. Keep the
+        // existing desktop reservation through pause/resume, but fence its
+        // input until release finishes. Its policy loop publishes the pause
+        // with the negotiated text epoch, without a spurious takeover notice.
+        let reserved_desktop = inner.desktop_session.as_ref()
+            .filter(|d| inner.controller_client_id.as_deref() == Some(d.client_id.as_str()))
+            .map(|d| d.client_id.clone());
         if revoked {
             inner.controller_client_id = None;
             inner.control_generation = next_generation(inner.control_generation);
@@ -684,7 +691,9 @@ impl RemoteAppRegistry {
             revoke();
         }
         if revoked {
-            Self::publish_grants(&mut self.inner.lock().unwrap());
+            let mut inner = self.inner.lock().unwrap();
+            inner.controller_client_id = reserved_desktop;
+            Self::publish_grants(&mut inner);
         }
         let count = cancelled.len();
         for cancel in cancelled {
@@ -785,6 +794,29 @@ mod tests {
         // Closing C's desktop releases control immediately.
         reg.unregister_desktop("desk-3", "client-c");
         assert_eq!(reg.controller_client_id(), None);
+    }
+
+    #[test]
+    fn global_pause_drains_input_and_preserves_only_an_existing_desktop_reservation() {
+        let reg = RemoteAppRegistry::new();
+        let releases = Arc::new(AtomicUsize::new(0));
+        let count = releases.clone();
+        let mut grants = reg.register_desktop_with_hook("desk", "a", Arc::new(move || {
+            count.fetch_add(1, Ordering::AcqRel);
+        }));
+        let old = grants.borrow().1;
+        reg.close_all();
+        assert_eq!(releases.load(Ordering::Acquire), 1);
+        assert!(!reg.desktop_is_controller("desk", "a", old));
+        let (owner, current) = grants.borrow_and_update().clone();
+        assert_eq!(owner.as_deref(), Some("a"));
+        assert!(reg.desktop_is_controller("desk", "a", current));
+        let (_b, _, _) = reg.register_app("b".into(), "b".into(), "b".into(), None).unwrap();
+        reg.takeover("b").unwrap();
+        reg.close_all();
+        assert_eq!(reg.controller_client_id(), None);
+        reg.close_client("a");
+        assert!(reg.desktop_takeover("desk", "a").is_none());
     }
 
     #[test]
