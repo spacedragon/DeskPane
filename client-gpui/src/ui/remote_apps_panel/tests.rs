@@ -609,7 +609,50 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
             .quit_prompts_save
             .insert(session.summary().window.window_id, true);
         cx.simulate_resize(size(px(480.), px(320.)));
+        cx.simulate_accessibility_activation();
         cx.run_until_parked();
+        let shield = |cx: &mut gpui_kit::VisualTestContext| {
+            let point = cx.debug_bounds("rapp-info").unwrap().center();
+            cx.simulate_click(point, Modifiers::none());
+            cx.run_until_parked();
+        };
+        let check_notice = |cx: &mut gpui_kit::VisualTestContext, late: bool| {
+            let (selector, role, label) = if late {
+                (
+                    "rapp-quit-unknown",
+                    "Alert",
+                    deskpane_i18n::remote_app_quit_unknown(),
+                )
+            } else {
+                (
+                    "rapp-quit-waiting",
+                    "Status",
+                    deskpane_i18n::remote_app_quit_waiting(),
+                )
+            };
+            let notice = cx.debug_bounds(selector).unwrap();
+            assert!(notice.bottom() <= px(320.) && notice.right() <= px(480.));
+            if late {
+                assert!(notice.size.height >= px(52.), "{notice:?}");
+            }
+            let disconnect = cx.debug_bounds("rapp-disconnect").unwrap();
+            assert!(disconnect.left() >= px(0.) && disconnect.right() <= px(480.));
+            let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+            let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+            let readable = tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|node| node["aria"]["role"] == role && node["aria"]["label"] == label);
+            let panel = cx.debug_bounds("rapp-info-panel");
+            assert!(
+                panel.is_none() && readable,
+                "notice={notice:?} shield={panel:?} accessible={readable}"
+            );
+            shield(cx);
+            assert!(cx.debug_bounds("rapp-info-panel").is_none());
+            assert_eq!(cx.debug_bounds(selector).unwrap(), notice);
+        };
         let confirm_quit = |cx: &mut gpui_kit::VisualTestContext| {
             let quit = cx.debug_bounds("rapp-quit").unwrap().center();
             cx.simulate_click(quit, Modifiers::none());
@@ -639,48 +682,44 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
         assert!(cx.debug_bounds("rapp-quit-waiting").is_none());
         assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 1);
 
-        // The first timer would expire one second into this attempt.
-        confirm_quit(cx);
-        cx.executor().advance_clock(Duration::from_millis(4999));
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("rapp-quit-waiting").is_some());
-        cx.executor().advance_clock(Duration::from_millis(1));
-        cx.run_until_parked();
-        // Only this isolated process changes language. Keep the text and
-        // the exit path inside the minimum supported window in all locales.
-        for language in ["zh-Hans", "zh-Hant", "en"] {
+        // Exercise both overlay orders with the minimum window in each
+        // language. The previous timer would expire during the next attempt.
+        for (index, language) in ["zh-Hans", "zh-Hant", "en"].into_iter().enumerate() {
             deskpane_i18n::apply(language);
             view.update(cx, |_, cx| cx.notify());
             cx.run_until_parked();
-            let notice = cx.debug_bounds("rapp-quit-unknown").unwrap();
-            let disconnect = cx.debug_bounds("rapp-disconnect").unwrap();
-            assert!(
-                notice.size.height >= px(52.) && notice.bottom() <= px(320.),
-                "{language} {notice:?}"
-            );
-            for bounds in [notice, disconnect] {
-                assert!(
-                    bounds.left() >= px(0.) && bounds.right() <= px(480.),
-                    "{language} {bounds:?}"
-                );
-            }
+            shield(cx);
+            assert!(cx.debug_bounds("rapp-info-panel").is_some());
+            confirm_quit(cx);
+            check_notice(cx, false);
+            cx.executor().advance_clock(Duration::from_millis(4999));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("rapp-quit-waiting").is_some());
+            cx.executor().advance_clock(Duration::from_millis(1));
+            cx.run_until_parked();
+            check_notice(cx, true);
+            assert!(session.quit_pending());
+            assert!(cx.debug_bounds("rapp-quit-waiting").is_none());
+            let x = 320 + index as i32;
+            other.move_window(x, 90).unwrap();
+            wait_for(&|| other.summary().window.x == x);
+            assert!(!other.quit_pending());
+            resume.try_send(()).unwrap();
+            barrier(206 + index as i32);
+            cx.run_until_parked();
+            assert!(!session.quit_pending());
+            assert!(cx.debug_bounds("rapp-quit-unknown").is_none());
+            shield(cx);
+            assert!(cx.debug_bounds("rapp-info-panel").is_some());
+            shield(cx);
+            assert!(cx.debug_bounds("rapp-info-panel").is_none());
         }
-        assert!(session.quit_pending());
-        assert!(cx.debug_bounds("rapp-quit-waiting").is_none());
-        other.move_window(320, 90).unwrap();
-        wait_for(&|| other.summary().window.x == 320);
-        assert!(!other.quit_pending());
-        resume.try_send(()).unwrap();
-        barrier(206);
-        cx.run_until_parked();
-        assert!(!session.quit_pending());
-        assert!(cx.debug_bounds("rapp-quit-unknown").is_none());
 
         // No answer at all. Disconnect remains available without sending
         // another quit. The still-open window can be attached again.
         let id = session.summary().window.window_id;
         confirm_quit(cx);
-        wait_for(&|| apps.state.lock().unwrap().quit_requests.len() == 3);
+        wait_for(&|| apps.state.lock().unwrap().quit_requests.len() == 5);
         cx.executor().advance_clock(Duration::from_secs(6));
         cx.run_until_parked();
         assert!(cx.debug_bounds("rapp-quit-unknown").is_some());
@@ -693,7 +732,7 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
         let (again, _events) = attach(id);
         assert!(!again.quit_pending());
         assert!(other.is_connected());
-        assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 3);
+        assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 5);
         again.disconnect();
     }
     other.disconnect();

@@ -311,6 +311,7 @@ impl RemoteAppWindowView {
     fn confirm_quit(&mut self, cx: &mut Context<Self>) {
         self.quit_confirm_open = false;
         if self.quit_notice.is_none() && self.session.request_quit(true).is_ok() {
+            self.info_open = false;
             let timer = cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(crate::remote_app::session::QUIT_TIMEOUT).await;
                 let _ = weak.update(cx, |this, cx| {
@@ -651,8 +652,10 @@ impl RemoteAppWindowView {
             )
             .child(
                 Button::new("btn-rapp-info")
+                    .debug_selector(|| "rapp-info".into())
                     .icon(Icon::new(LucideIcon::Shield).size(px(14.0)))
-                    .tooltip(tr::remote_app_isolated_notice())
+                    .disabled(self.quit_notice.is_some())
+                    .when(self.quit_notice.is_none(), |button| button.tooltip(tr::remote_app_isolated_notice()))
                     .ghost()
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -794,12 +797,16 @@ impl Render for RemoteAppWindowView {
                     .when_some(banner_text, |canvas, text| {
                         canvas.child(
                             div()
+                                .id("rapp-status")
                                 .when_some(self.quit_notice.as_ref(), |banner, notice| {
-                                    banner.debug_selector(|| if notice.timed_out {
-                                        "rapp-quit-unknown".into()
-                                    } else {
-                                        "rapp-quit-waiting".into()
-                                    })
+                                    banner
+                                        .role(if notice.timed_out { Role::Alert } else { Role::Status })
+                                        .aria_label(text.clone())
+                                        .debug_selector(|| if notice.timed_out {
+                                            "rapp-quit-unknown".into()
+                                        } else {
+                                            "rapp-quit-waiting".into()
+                                        })
                                 })
                                 .line_height(px(18.0))
                                 .absolute()
@@ -831,6 +838,7 @@ impl Render for RemoteAppWindowView {
                         }
                         canvas.child(
                             div()
+                                .debug_selector(|| "rapp-info-panel".into())
                                 .absolute()
                                 .top(px(12.0))
                                 .right(px(12.0))
