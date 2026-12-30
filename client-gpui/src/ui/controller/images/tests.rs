@@ -54,7 +54,8 @@ impl HostTransport for Joined {
             }
             let (client, server) = tokio::io::duplex(64 * 1024);
             let session = crate::transport::client::host_runtime().spawn(handle_connection(server, host));
-            if target.stream_priority.is_none() {
+            // A background preview can follow the desktop on another stream.
+            if target.wanted && target.stream_priority.is_none() {
                 *self.cut.lock().unwrap() = Some(session.abort_handle());
             }
             Ok(ConnectedTransport {

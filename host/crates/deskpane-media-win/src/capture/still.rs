@@ -12,7 +12,7 @@ use super::dxgi::{
     snapshot::{Bitmap, Dc},
     BoundDesktop,
 };
-use super::first_image::{checked_snapshot, usable_bitmap};
+use super::first_image::{checked_snapshot, prepare_scaling, usable_bitmap};
 use crate::preview::unlocked;
 
 /// The picture is scaled to this before it is blurred. The blurred field has
@@ -46,9 +46,6 @@ fn copy(display_id: &str) -> Result<FrostedPreview, String> {
             return Err(failed("CreateDC"));
         }
         let (w, h) = (GetDeviceCaps(source.0, HORZRES), GetDeviceCaps(source.0, VERTRES));
-        if w <= 0 || h <= 0 {
-            return Err(failed("GetDeviceCaps"));
-        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -69,6 +66,12 @@ fn copy(display_id: &str) -> Result<FrostedPreview, String> {
         if target.0.is_invalid() || data.is_null() {
             return Err(failed("CreateCompatibleDC"));
         }
+        if !prepare_scaling(w, h, || {
+            SetStretchBltMode(target.0, HALFTONE) != 0
+                && SetBrushOrgEx(target.0, 0, 0, None).as_bool()
+        }) {
+            return Err(failed("preview scaling"));
+        }
         let len = (WIDTH * HEIGHT) as usize;
         // A driver may clip the copy.
         data.cast::<u32>().write_bytes(0, len);
@@ -76,8 +79,6 @@ fn copy(display_id: &str) -> Result<FrostedPreview, String> {
         if old.is_invalid() {
             return Err(failed("SelectObject"));
         }
-        SetStretchBltMode(target.0, HALFTONE);
-        let _ = SetBrushOrgEx(target.0, 0, 0, None);
         let copied = StretchBlt(target.0, 0, 0, WIDTH, HEIGHT, source.0, 0, 0, w, h, SRCCOPY);
         SelectObject(target.0, old);
         if !GdiFlush().as_bool() || !copied.as_bool() {

@@ -22,7 +22,7 @@ const RETRY: Duration = Duration::from_secs(15);
 /// After any other, for example until somebody unlocks the Host.
 const REPEAT: Duration = Duration::from_secs(60);
 
-/// From when a Host comes online until it goes offline or is paired anew.
+/// Offline ends a period, except that a revocation lasts for the pairing.
 struct Period {
     /// The pairing it belongs to.
     pairing: PairedHostRecord,
@@ -41,6 +41,11 @@ struct Period {
 }
 
 impl Period {
+    fn retry(&mut self, now: Instant) {
+        self.next = Some(now + if self.failed { REPEAT } else { RETRY });
+        self.failed = true;
+    }
+
     fn matches(&self, host: &PairedHostRecord) -> bool {
         self.pairing.same_pairing(host)
     }
@@ -50,6 +55,8 @@ impl Period {
 pub(super) struct OnlinePreviews {
     hosts: HashMap<String, Period>,
     last_request: u64,
+    /// The exact credentials used at dial time, even if the store changes.
+    pub(super) session: Option<PairedHostRecord>,
     /// Still in the image atlas of the windows.
     retired: Vec<Arc<RenderImage>>,
 }
@@ -81,9 +88,9 @@ impl OnlinePreviews {
         }
     }
 
-    pub(super) fn reconcile(&mut self, hosts: &[PairedHostRecord]) {
+    pub(super) fn reconcile(&mut self, hosts: &[PairedHostRecord], client_id: &str) {
         self.hosts.retain(|_, period| {
-            if hosts.iter().any(|host| period.matches(host)) {
+            if hosts.iter().any(|host| period.matches(&host.effective_pairing(client_id))) {
                 return true;
             }
             self.retired.extend(period.image.take().map(|(image, _)| image));
@@ -91,8 +98,13 @@ impl OnlinePreviews {
         });
     }
 
-    /// Also when it is no longer paired. A late answer is void.
+    /// A connectivity change cannot undo an explicit revocation.
     fn offline(&mut self, host_id: &str) {
+        if let Some(period) = self.hosts.get_mut(host_id).filter(|p| p.revoked) {
+            period.reachable = false;
+            period.route = None;
+            return;
+        }
         let image = self.hosts.remove(host_id).and_then(|p| p.image);
         self.retired.extend(image.map(|(image, _)| image));
     }
@@ -114,8 +126,24 @@ impl OnlinePreviews {
             period.check_at = None;
             self.retired.extend(period.image.take().map(|(image, _)| image));
             period.request = None;
-            period.next = (!period.revoked && !period.unsupported).then_some(now + RETRY);
+            if period.revoked || period.unsupported {
+                period.next = None;
+            } else {
+                period.retry(now);
+            }
         }
+    }
+
+    /// A terminal, transfer or desktop may report revocation even before the
+    /// first presence check, or after the Host went offline.
+    fn invalidate(&mut self, host: &PairedHostRecord, revoked: bool, now: Instant) {
+        if !self.hosts.get(&host.host_id).is_some_and(|p| p.matches(host)) {
+            if !revoked {
+                return;
+            }
+            self.online(host, None, now);
+        }
+        self.withdraw(&host.host_id, revoked, now);
     }
 
     /// Returns the number that the answer has to name, if it is time to ask.
@@ -146,6 +174,7 @@ impl OnlinePreviews {
         }
         match answer {
             Ok(preview) => {
+                period.failed = false;
                 if let Some(preview) = preview {
                     period.image = Some((last_picture::render(&preview), time));
                     tracing::info!("blurred desktop preview ready");
@@ -157,8 +186,7 @@ impl OnlinePreviews {
                 period.check_at = Some(now + REPEAT);
             }
             Err(SnapshotError::NotNow) => {
-                period.next = Some(now + if period.failed { REPEAT } else { RETRY });
-                period.failed = true;
+                period.retry(now);
             }
             Err(reason) => {
                 period.unsupported = reason == SnapshotError::Unsupported;
@@ -193,7 +221,11 @@ impl OnlinePreviews {
 impl AppController {
     pub(in crate::ui) fn host_online(&mut self, host_id: &str, route: Option<String>) {
         if let Some(host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id) {
-            self.previews.online(host, route, Instant::now());
+            self.previews.online(
+                &host.effective_pairing(&self.store_data.client_id),
+                route,
+                Instant::now(),
+            );
         }
     }
 
@@ -226,9 +258,14 @@ impl AppController {
     }
 
     fn withdraw_preview(&mut self, host: &PairedHostRecord, revoked: bool) {
-        if self.previews.hosts.get(&host.host_id).is_some_and(|p| p.matches(host)) {
-            self.previews.withdraw(&host.host_id, revoked, Instant::now());
-            if self.session_host_id() == Some(&host.host_id) {
+        if self
+            .store_data
+            .hosts
+            .iter()
+            .any(|saved| saved.effective_pairing(&self.store_data.client_id).same_pairing(host))
+        {
+            self.previews.invalidate(host, revoked, Instant::now());
+            if self.previews.session.as_ref().is_some_and(|s| s.same_pairing(host)) {
                 self.preview.clear();
                 self.desktop_access.frosted_preview = false;
             }
@@ -236,7 +273,7 @@ impl AppController {
     }
 
     pub(super) fn protected_preview(&mut self) {
-        if let Some(host) = self.paired_session_host().cloned() {
+        if let Some(host) = self.previews.session.clone() {
             self.withdraw_preview(&host, false);
         }
     }
@@ -250,12 +287,13 @@ impl AppController {
     /// Older Hosts only know the optional session field. Never negotiate
     /// recurring video samples alongside a one-shot request.
     pub(super) fn legacy_preview(&self, host: &PairedHostRecord) -> bool {
+        let host = host.effective_pairing(&self.store_data.client_id);
         self.keeps_last_picture()
             && self
                 .previews
                 .hosts
                 .get(&host.host_id)
-                .is_some_and(|p| p.matches(host) && p.unsupported && !p.revoked)
+                .is_some_and(|p| p.matches(&host) && p.unsupported && !p.revoked)
     }
 
     /// Asks the Hosts that are online and have not sent a preview yet.
@@ -264,6 +302,7 @@ impl AppController {
             return;
         }
         for host in &self.store_data.hosts {
+            let host = &*host.effective_pairing(&self.store_data.client_id);
             let now = Instant::now();
             let (request, check) = if let Some(request) = self.previews.ask(host, now) {
                 (request, false)
@@ -279,7 +318,7 @@ impl AppController {
                 // The key stays pinned, whatever was announced.
                 record.address = route;
             }
-            let host_id = host.host_id.clone();
+            let pairing = host.clone();
             let answer = shared_runtime().spawn(snapshot::request(
                 self.host_client.transport(),
                 record,
@@ -293,12 +332,20 @@ impl AppController {
                     tracing::info!(?reason, check, "desktop preview request unsuccessful");
                 }
                 let _ = this.update(cx, |ctrl, cx| {
+                    // Revocation belongs to the credentials, even if this
+                    // request expired, previews were turned off or we reconnected.
+                    if matches!(answer, Err(SnapshotError::Revoked)) {
+                        ctrl.withdraw_preview(&pairing, true);
+                        let _ = ctrl.prune_preview(cx);
+                        cx.notify();
+                        return;
+                    }
                     if !ctrl.keeps_last_picture() {
                         return;
                     }
-                    ctrl.previews.reconcile(&ctrl.store_data.hosts);
+                    ctrl.previews.reconcile(&ctrl.store_data.hosts, &ctrl.store_data.client_id);
                     ctrl.previews.answered(
-                        &host_id,
+                        &pairing.host_id,
                         request,
                         answer,
                         Instant::now(),
@@ -315,6 +362,7 @@ impl AppController {
     /// Without one, what an open session brings.
     pub(in crate::ui) fn home_preview(&self) -> Option<(Arc<RenderImage>, Option<i64>)> {
         let host = self.selected_host().filter(|_| self.keeps_last_picture())?;
+        let host = &*host.effective_pairing(&self.store_data.client_id);
         match self.previews.image(host) {
             Some((image, taken)) => {
                 let taken = taken.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -341,7 +389,7 @@ mod tests {
             auth_token: token.into(),
             clipboard_enabled: false,
             selected_display_id: None,
-            client_id: None,
+            client_id: Some(String::new()),
         }
     }
 
@@ -392,11 +440,43 @@ mod tests {
         ] {
             shown(&mut p, &a, now);
             assert!(p.image(&changed).is_none());
-            p.reconcile(&[changed.clone()]);
+            p.reconcile(std::slice::from_ref(&changed), "");
             assert!(p.image(&a).is_none());
             shown(&mut p, &changed, now);
             assert!(!p.hosts["a"].matches(&a));
         }
+    }
+
+    #[test]
+    fn a_legacy_tls_preview_belongs_to_the_effective_installation_id() {
+        let (mut p, now) = (OnlinePreviews::default(), Instant::now());
+        use crate::model::store::{ClientStoreData, PairingStore};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("client_hosts.json");
+        let store = PairingStore::new(file.clone());
+        let tls = PairedHostRecord { client_id: None, ..host("tls:pin", "token") };
+        let mut data = ClientStoreData {
+            client_id: "first".into(),
+            client_name: "test".into(),
+            hosts: vec![tls],
+        };
+        std::fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
+        let first = store.reload().unwrap();
+        let a = first.hosts[0].effective_pairing(&first.client_id);
+        shown(&mut p, &a, now);
+        data.client_id = "second".into();
+        std::fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
+        let second = store.reload().unwrap();
+        let b = second.hosts[0].effective_pairing(&second.client_id);
+        assert!(p.image(&b).is_none());
+        p.reconcile(&second.hosts, &second.client_id);
+        assert!(p.image(&a).is_none());
+        shown(&mut p, &b, now);
+        assert!(p.image(&a).is_none());
+        let explicit = host("tls:pin", "token");
+        assert!(
+            explicit.effective_pairing("first").same_pairing(&explicit.effective_pairing("second"))
+        );
     }
 
     #[test]
@@ -438,7 +518,53 @@ mod tests {
             p.offline("a");
             p.online(&a, None, now);
         }
+        assert!(p.ask(&a, now + REPEAT * 999).is_none());
+        shown(&mut p, &host("a", "2"), now);
+    }
+
+    #[test]
+    fn temporary_preview_denials_back_off_until_success() {
+        let (mut p, mut now, a) = (OnlinePreviews::default(), Instant::now(), host("a", "1"));
+        p.online(&a, None, now);
+        for pause in [15, 60, 60] {
+            let request = p.ask(&a, now).unwrap();
+            p.answered("a", request, Err(Denied), now, SystemTime::now());
+            now += Duration::from_secs(pause);
+            p.online(&a, None, now);
+            assert!(p.ask(&a, now - Duration::from_millis(1)).is_none());
+        }
         shown(&mut p, &a, now);
+        let check = p.check(&a, now + REPEAT).unwrap();
+        p.answered("a", check, Err(Denied), now + REPEAT, SystemTime::now());
+        assert!(p.image(&a).is_none());
+        assert!(p.ask(&a, now + REPEAT + RETRY).is_some());
+    }
+
+    #[test]
+    fn revocation_survives_session_and_connectivity_changes_for_only_one_pairing() {
+        let (mut p, now) = (OnlinePreviews::default(), Instant::now());
+        let (a, b, new) = (host("a", "1"), host("b", "1"), host("a", "2"));
+        shown(&mut p, &a, now);
+        shown(&mut p, &b, now);
+        let late = p.check(&a, now + REPEAT).unwrap();
+        let other = p.image(&b).unwrap().0.clone();
+        p.invalidate(&a, true, now);
+        assert!(p.image(&a).is_none());
+        for _ in 0..2 {
+            p.offline("a");
+            p.online(&a, Some("moved".into()), now);
+            p.invalidate(&a, false, now);
+            p.answered("a", late, Ok(Some(field())), now, SystemTime::now());
+            assert!(p.image(&a).is_none() && p.ask(&a, now + REPEAT * 99).is_none());
+            assert!(Arc::ptr_eq(&other, &p.image(&b).unwrap().0));
+        }
+        p.reconcile(&[new.clone(), b.clone()], "");
+        shown(&mut p, &new, now);
+        p.offline("a");
+        p.invalidate(&new, true, now);
+        p.online(&new, None, now);
+        assert!(p.ask(&new, now + REPEAT * 99).is_none());
+        assert!(p.image(&b).is_some());
     }
 
     #[test]

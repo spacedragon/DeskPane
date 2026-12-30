@@ -96,6 +96,7 @@ impl TerminalConnection {
         client_name: String,
         transport: Arc<dyn HostTransport>,
     ) -> (Self, Receiver<TerminalEvent>) {
+        let record = record.effective_pairing(&client_id).into_owned();
         // Bounded: a busy window slows its own Host shell, not the process.
         let (event_tx, event_rx) = async_channel::bounded(256);
         (
@@ -291,7 +292,7 @@ impl Attempt {
             Some(self.record.cert_fingerprint.clone()),
         );
         target.wanted = true;
-        let connected = self
+        let mut connected = self
             .transport
             .connect(&target)
             .await
@@ -318,6 +319,7 @@ impl Attempt {
                 tr::terminal_identity_changed().into(),
             ));
         }
+        self.transport.watch_close(&self.record, &mut connected);
         Ok(connected)
     }
 
@@ -455,9 +457,11 @@ impl Attempt {
                     self.emit(TerminalClientEvent::Exit(exit)).await;
                     return Ok(());
                 }
-                MessageBody::Error(error) if error.fatal => {
+                MessageBody::Error(error) => {
                     self.transport.refusal(&self.record, &error);
-                    return Err(Failure::Refused(error.code, error.message));
+                    if error.fatal {
+                        return Err(Failure::Refused(error.code, error.message));
+                    }
                 }
                 _ => {}
             }

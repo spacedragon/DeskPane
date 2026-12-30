@@ -1536,6 +1536,10 @@ message!(keep_last_picture_hint,
     "The Host sends one blurred still when it comes online. It is never saved. Turning this off hides it immediately.",
     "主机上线时发送一张模糊处理的静态预览，不会保存到磁盘。关闭后立即隐藏。",
     "主機上線時傳送一張模糊處理的靜態預覽，不會儲存到磁碟。關閉後立即隱藏。");
+message!(preview_opt_out_pending,
+    "Previews are off for now. DeskPane couldn’t save this setting and will retry. Keep the app open until it saves.",
+    "预览已暂时关闭。设置保存失败，DeskPane 会自动重试。请保持应用运行，直到保存成功。",
+    "預覽已暫時關閉。設定儲存失敗，DeskPane 會自動重試。請保持應用程式執行，直到儲存成功。");
 message!(preferences_recovered,
     "The settings file was damaged. A backup was saved and defaults were restored.",
     "设置文件损坏，已备份并恢复默认",

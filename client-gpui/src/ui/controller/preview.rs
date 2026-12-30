@@ -53,7 +53,7 @@ impl AppController {
             .update(&mut self.prefs, |prefs| prefs.skip_last_picture = !keep));
         if keep {
             result?;
-            self.prefs_store.allow_previews()
+            self.prefs_store.clear_preview_marker()
         } else {
             if result.is_err() {
                 self.prefs_store.defer_preview_opt_out();
@@ -73,7 +73,11 @@ impl AppController {
             && self.host_client.is_current_session(session)
             && self
                 .session_host()
-                .is_some_and(|host| self.is_host_connected_for(&host.host_id))
+                .is_some_and(|host| {
+                    self.is_host_connected_for(&host.host_id)
+                        && self.legacy_preview(host)
+                        && self.previews.session.as_ref().is_some_and(|s| s.same_pairing(&host.effective_pairing(&self.store_data.client_id)))
+                })
             && self.network_video_active()
             && self.network_video_status_note.is_none()
             && self.stream.permits_preview()
@@ -131,7 +135,7 @@ mod tests {
 
     #[test]
     fn a_withdrawn_preview_asks_for_one_immediate_draw() {
-        let mut app = gpui_kit::TestAppContext::single();
+        let app = gpui_kit::TestAppContext::single();
         let mut preview = Preview::default();
         app.update(|cx| {
             preview.clear();

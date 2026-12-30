@@ -871,6 +871,12 @@ impl AppController {
                         }
                         if ticks.is_multiple_of(50) {
                             ctrl.picture_cleanup.retry();
+                            if ctrl.prefs_store.preview_save_pending()
+                                && ctrl.prepare_preferences().is_ok()
+                                && ctrl.prefs_store.retry_preview_save(&mut ctrl.prefs).is_ok()
+                            {
+                                cx.notify();
+                            }
                         }
                         if should_exit {
                             ctrl.quit(cx);
@@ -3010,6 +3016,8 @@ impl AppController {
         let expected = self.host_update.expected_identity(Some(&record.host_id));
         let recovering = expected.is_some();
         let frosted_preview = self.legacy_preview(&record);
+        self.previews.session = (!crate::model::store::is_visit(&record.host_id))
+            .then(|| record.effective_pairing(&self.store_data.client_id).into_owned());
         let session = self.host_client.connect_desktop(
             record,
             self.store_data.client_id.clone(),
@@ -3050,6 +3058,7 @@ impl AppController {
     }
 
     fn clear_desktop_access(&mut self) {
+        self.previews.session = None;
         self.desktop_access = DesktopAccess::default();
         self.host_control_enabled = false;
         self.gamepad_task = None;

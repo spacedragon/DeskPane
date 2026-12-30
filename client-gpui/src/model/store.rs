@@ -44,6 +44,16 @@ pub struct PairedHostRecord {
 }
 
 impl PairedHostRecord {
+    /// Legacy TLS records inherit the installation identity. Freeze it at
+    /// dial time, so a late response cannot be attributed to a new client.
+    pub(crate) fn effective_pairing<'a>(&'a self, own: &str) -> std::borrow::Cow<'a, Self> {
+        if self.client_id.is_none() && !self.host_id.starts_with(deskpane_iroh::PREFIX) && !is_visit(&self.host_id) {
+            std::borrow::Cow::Owned(Self { client_id: Some(own.to_owned()), ..self.clone() })
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
     /// A route or friendly name can change without replacing the pairing.
     pub(crate) fn same_pairing(&self, other: &Self) -> bool {
         self.host_id == other.host_id && self.cert_fingerprint == other.cert_fingerprint
@@ -1608,7 +1618,21 @@ impl ClientPrefsStore {
         let _ = fs::File::create_new(self.opt_out_file());
     }
 
-    pub(crate) fn allow_previews(&self) -> std::io::Result<()> {
+    pub(crate) fn preview_save_pending(&self) -> bool {
+        self.preview_opt_out.load(SeqCst)
+    }
+
+    /// The marker is only a fallback. Even if neither write succeeded, keep
+    /// trying the main file while the app is running.
+    pub(crate) fn retry_preview_save(&self, prefs: &mut ClientPrefsData) -> std::io::Result<()> {
+        if !self.preview_save_pending() {
+            return Ok(());
+        }
+        self.update(prefs, |next| next.skip_last_picture = true)?;
+        self.clear_preview_marker()
+    }
+
+    pub(crate) fn clear_preview_marker(&self) -> std::io::Result<()> {
         match fs::remove_file(self.opt_out_file()) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -1833,6 +1857,31 @@ fn a_temporary_visit_is_never_written() {
 }
 
 #[test]
+fn pending_preview_opt_out_recovers_even_when_neither_file_was_writable() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("profile");
+    let file = parent.join("prefs.json");
+    let store = ClientPrefsStore::new(file.clone());
+    let mut prefs = ClientPrefsData { language: "en".into(), ..Default::default() };
+    store.save(&prefs).unwrap();
+    let backup = root.path().join("unavailable");
+    fs::rename(&parent, &backup).unwrap();
+    fs::write(&parent, "blocked").unwrap();
+    assert!(store.update(&mut prefs, |p| p.skip_last_picture = true).is_err());
+    store.defer_preview_opt_out();
+    assert!(!store.opt_out_file().exists());
+    assert!(store.retry_preview_save(&mut prefs).is_err());
+    assert!(store.preview_save_pending() && store.previews_blocked());
+    fs::remove_file(&parent).unwrap();
+    fs::rename(backup, parent).unwrap();
+    store.retry_preview_save(&mut prefs).unwrap();
+    assert!(prefs.skip_last_picture && !store.preview_save_pending());
+    let restarted = ClientPrefsStore::new(file).load();
+    assert!(restarted.skip_last_picture);
+    assert_eq!(restarted.language, "en");
+}
+
+#[test]
 fn unreadable_preferences_and_failed_opt_out_survive_read_retry_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("prefs.json");
@@ -1850,7 +1899,7 @@ fn unreadable_preferences_and_failed_opt_out_survive_read_retry_and_restart() {
     let mut prefs = reopened.load();
     assert!(prefs.skip_last_picture && reopened.previews_blocked());
     reopened.update(&mut prefs, |p| p.skip_last_picture = false).unwrap();
-    reopened.allow_previews().unwrap();
+    reopened.clear_preview_marker().unwrap();
     assert!(!reopened.previews_blocked() && !reopened.load().skip_last_picture);
     fs::write(&file, "{").unwrap();
     assert!(reopened.load().skip_last_picture);

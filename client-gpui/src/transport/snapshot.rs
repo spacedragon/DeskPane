@@ -29,9 +29,12 @@ pub enum SnapshotError {
 /// have the same error code.
 pub(crate) fn unpaired(error: &ErrorMessage) -> bool {
     error.code == ErrorCode::Unauthorized
-        && matches!(
-            error.message.as_str(),
-            "deskpane:invalid_token" | "deskpane:revoked" | "deskpane:identity_invalid"
+        && ["deskpane:invalid_token", "deskpane:revoked", "deskpane:identity_invalid"].iter().any(
+            |id| {
+                // Some Hosts send the protocol's legacy English diagnostic.
+                error.message == *id
+                    || error.message == deskpane_i18n::session_diagnostic(id, false)
+            },
         )
 }
 
@@ -92,6 +95,7 @@ async fn ask(
     if !same_host {
         return Err(SnapshotError::Denied);
     }
+    transport.watch_close(record, &mut connected);
     let hello = Hello {
         client_id: connected.client_id(record.client_id(client_id)),
         client_name,
@@ -140,7 +144,13 @@ fn every_answer_has_one_meaning() {
         let error = ErrorMessage { code, message: message.into(), fatal: true };
         preview(MessageBody::Error(error)).unwrap_err()
     };
-    assert_eq!(refusal(ErrorCode::Unauthorized, "deskpane:invalid_token"), Revoked);
+    for id in ["deskpane:invalid_token", "deskpane:revoked", "deskpane:identity_invalid"] {
+        assert_eq!(refusal(ErrorCode::Unauthorized, id), Revoked);
+        assert_eq!(
+            refusal(ErrorCode::Unauthorized, deskpane_i18n::session_diagnostic(id, false)),
+            Revoked
+        );
+    }
     assert_eq!(refusal(ErrorCode::Unauthorized, "deskpane:pairing_verification_failed"), Denied);
     assert_eq!(refusal(ErrorCode::ControlDisabled, "host_paused"), Denied);
     assert_eq!(refusal(ErrorCode::SnapshotUnavailable, ""), NotNow);
@@ -165,6 +175,16 @@ impl HostTransport for Observed {
         target: &'a TransportTarget,
     ) -> super::BoxFuture<'a, Result<super::ConnectedTransport, super::TransportError>> {
         self.transport.connect(target)
+    }
+
+    fn watch_close(&self, host: &PairedHostRecord, connection: &mut super::ConnectedTransport) {
+        if let Some(guard) = &mut connection.endpoint {
+            let decisions = self.decisions.clone();
+            let host = host.clone();
+            guard.on_revoked = Some(Box::new(move || {
+                let _ = decisions.try_send((host, SnapshotError::Revoked));
+            }));
+        }
     }
 
     fn refusal(&self, host: &PairedHostRecord, error: &ErrorMessage) {

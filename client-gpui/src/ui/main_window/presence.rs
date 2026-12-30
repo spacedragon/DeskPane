@@ -283,6 +283,7 @@ impl MainWindowView {
             self.presence.answers.record(host.host_id.clone(), Reach::Online);
             online.push(host.host_id.clone());
         }
+        let client_id = ctrl.store_data.client_id.clone();
         let targets: Vec<_> = idle
             .into_iter()
             .map(|h| presence::Target {
@@ -314,7 +315,10 @@ impl MainWindowView {
                 let _ = this.update(cx, |view, cx| {
                     let Some((probed, route)) = routes.get(&host) else { return };
                     let ctrl = view.controller.read(cx);
-                    if !ctrl.store_data.hosts.iter().any(|h| h.same_pairing(probed))
+                    if !ctrl.store_data.hosts.iter().any(|h| {
+                        h.effective_pairing(&ctrl.store_data.client_id)
+                            .same_pairing(&probed.effective_pairing(&client_id))
+                    })
                         || ctrl.is_host_connected_for(&host)
                     {
                         return;

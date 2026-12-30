@@ -174,6 +174,7 @@ impl FileTransferConnection {
         transport: Arc<dyn HostTransport>,
         video_pressure: VideoQueuePressure,
     ) -> (Self, Receiver<FileTransferEvent>) {
+        let record = record.effective_pairing(&client_id).into_owned();
         let (event_tx, event_rx) = async_channel::bounded(512);
         (
             Self {
@@ -512,6 +513,7 @@ impl Attempt {
             return;
         }
 
+        self.transport.watch_close(&self.record, &mut connected);
         let (mut reader, mut writer) = tokio::io::split(connected.stream);
 
         let hello = WireMessage::v1(MessageBody::Hello(Hello {

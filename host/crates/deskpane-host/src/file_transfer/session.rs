@@ -358,10 +358,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             biased;
             _ = &mut registry_cancel_rx => {
-                final_error = Some(error_msg(
+                // The registry may close before the control notification.
+                // Distinguish a lost pairing from a file-only withdrawal.
+                let (code, message) = runtime.authorize_file_transfer(&hello).await.err().unwrap_or((
                     ErrorCode::FileTransferPermissionDenied,
                     "file transfer access was withdrawn on this Host".into(),
                 ));
+                final_error = Some(error_msg(code, message));
                 break;
             }
             cmd = control_rx.recv() => match cmd {

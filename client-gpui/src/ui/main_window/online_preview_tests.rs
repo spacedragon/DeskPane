@@ -57,13 +57,20 @@ impl Host {
     fn start(&mut self) -> String {
         shared_runtime().block_on(async {
             let state = self.store.load_state().unwrap();
-            let host = Arc::new(HostRuntime::new(
-                self.store.clone(),
-                state,
-                self.desktop.clone(),
-                true,
-                None,
-            ));
+            use deskpane_host::virtual_display::{
+                Manager, MemoryLedger, VirtualDisplays, mock::MockBackend,
+            };
+            let mut runtime =
+                HostRuntime::new(self.store.clone(), state, self.desktop.clone(), true, None);
+            runtime.file_transfer_root = Some(self.store.dir().join("test-files"));
+            std::fs::create_dir_all(runtime.file_transfer_root.as_ref().unwrap()).unwrap();
+            // Like the Windows service, the Host can open a desktop without
+            // an active display. The test controls when an output appears.
+            runtime.virtual_display = Some(VirtualDisplays::new(Manager::new(
+                Box::new(MockBackend::with(|s| s.owned_config = true)),
+                Box::new(MemoryLedger::default()),
+            )));
+            let host = Arc::new(runtime);
             let server =
                 IrohServer::start_with_options(host.clone(), 0, true).await.unwrap().unwrap();
             while server.status().ticket.is_none() {
@@ -163,7 +170,17 @@ fn a_paired_host_shows_one_preview_each_time_it_is_online() {
     let (profile, host) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let user = tempfile::tempdir().unwrap();
     // The client is a new process each time, with the same profile.
-    for phase in ["first", "headless", "terminal", "files", "again", "revoked"] {
+    for phase in [
+        "first",
+        "headless",
+        "desktop-live",
+        "terminal-live",
+        "files-live",
+        "terminal",
+        "files",
+        "again",
+        "revoked",
+    ] {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "ui::main_window::presence::online_preview_tests::client"])
             .args(["--ignored", "--nocapture"])
@@ -171,6 +188,8 @@ fn a_paired_host_shows_one_preview_each_time_it_is_online() {
             .env("DESKPANE_TEST_PREVIEW_HOST", host.path())
             .env(crate::platform::PROFILE_VAR, profile.path())
             .env("HOME", user.path())
+            // No user shell or startup files. The PTY receives no input.
+            .env("SHELL", "/bin/cat")
             .env("DESKPANE_LOOPBACK_ONLY", "1")
             .env_remove("DESKPANE_PASTEBOARD")
             .output()
@@ -220,6 +239,7 @@ fn client() {
     match phase.as_str() {
         "first" => first(&mut page, &mut host),
         "headless" => headless(&mut page, &mut host),
+        "desktop-live" | "terminal-live" | "files-live" => withdrawn(&mut page, &mut host, &phase),
         "terminal" | "files" => refused(&mut page, &mut host, &phase),
         "again" => again(&mut page, &mut host),
         "revoked" => {
@@ -361,6 +381,118 @@ fn headless(page: &mut Page, host: &mut Host) {
     page.until("return", |p| p.ctrl.read_with(p.cx, |ctrl, _| !ctrl.host_link().is_connected()));
     page.check();
     assert!(Arc::ptr_eq(&shown, &page.preview().unwrap()));
+    assert_eq!(host.taken.load(SeqCst), 1);
+}
+
+/// Revoking just one feature leaves the still; removing the pairing while
+/// that feature is open must dismiss it without waiting for a periodic check.
+fn withdrawn(page: &mut Page, host: &mut Host, kind: &str) {
+    use crate::transport::{
+        FileTransferClientEvent as FileEvent, FileTransferConnection,
+        TerminalClientEvent as ShellEvent, TerminalConnection,
+    };
+
+    let saved = host.store.load_state().unwrap();
+    let id = &saved.paired_clients[0].client_id;
+    page.moved(host.start());
+    page.check();
+    page.until("preview before live withdrawal", |p| p.preview().is_some());
+    let still = page.preview().unwrap();
+    let (record, client, name, transport) = page.ctrl.read_with(page.cx, |ctrl, _| {
+        (
+            ctrl.store_data.hosts[0].clone(),
+            ctrl.store_data.client_id.clone(),
+            ctrl.store_data.client_name.clone(),
+            ctrl.host_client.transport(),
+        )
+    });
+    let runtime = host.runtime();
+    let revoke = |page: &mut Page| {
+        assert!(shared_runtime().block_on(runtime.revoke_client(id)).unwrap());
+        let start = Instant::now();
+        page.until("live revocation", |p| {
+            assert!(start.elapsed() < Duration::from_secs(8), "late revocation: {kind}");
+            p.preview().is_none()
+        });
+    };
+    match kind {
+        "desktop-live" => {
+            page.ctrl.update(page.cx, |ctrl, cx| {
+                ctrl.open_or_focus_session_window(ControlState::ViewOnly, cx)
+            });
+            page.until("active desktop", |p| {
+                p.ctrl.read_with(p.cx, |ctrl, _| ctrl.host_link().is_connected())
+            });
+            revoke(page);
+            page.ctrl.update(page.cx, |ctrl, cx| ctrl.exit_desktop_session("return", cx));
+        }
+        "terminal-live" => {
+            for unpair in [false, true] {
+                shared_runtime().block_on(runtime.set_terminal_enabled(id, true)).unwrap();
+                let (shell, events) = TerminalConnection::new(
+                    record.clone(),
+                    client.clone(),
+                    name.clone(),
+                    transport.clone(),
+                );
+                shell.connect((80, 24), None);
+                page.until("active terminal", |_| {
+                    events.try_recv().is_ok_and(|e| matches!(e.event, ShellEvent::Ready(_)))
+                });
+                if unpair {
+                    revoke(page);
+                } else {
+                    shared_runtime().block_on(runtime.set_terminal_enabled(id, false)).unwrap();
+                    page.until("terminal permission", |_| {
+                        events
+                            .try_recv()
+                            .is_ok_and(|e| matches!(e.event, ShellEvent::Disconnected { .. }))
+                    });
+                    page.tick();
+                    assert!(Arc::ptr_eq(&still, &page.preview().unwrap()));
+                }
+            }
+        }
+        _ => {
+            for unpair in [false, true] {
+                shared_runtime().block_on(runtime.set_file_transfer_enabled(id, true)).unwrap();
+                let (files, events) = FileTransferConnection::new(
+                    record.clone(),
+                    client.clone(),
+                    name.clone(),
+                    transport.clone(),
+                    Default::default(),
+                );
+                files.connect(None);
+                page.until("active files", |_| {
+                    events.try_recv().is_ok_and(|e| matches!(e.event, FileEvent::Ready(_)))
+                });
+                if unpair {
+                    revoke(page);
+                } else {
+                    shared_runtime()
+                        .block_on(runtime.set_file_transfer_enabled(id, false))
+                        .unwrap();
+                    page.until("file permission", |_| {
+                        events
+                            .try_recv()
+                            .is_ok_and(|e| matches!(e.event, FileEvent::Disconnected { .. }))
+                    });
+                    page.tick();
+                    assert!(Arc::ptr_eq(&still, &page.preview().unwrap()));
+                }
+            }
+        }
+    }
+    // Put the original Host credentials back. A fresh online period alone
+    // must not make this client forget that the credential was revoked.
+    host.stop();
+    host.store.save_state(&saved).unwrap();
+    page.ctrl.update(page.cx, |c, _| c.host_offline(&record.host_id));
+    page.moved(host.start());
+    page.check();
+    wait(page, Duration::from_secs(1));
+    assert!(page.preview().is_none());
     assert_eq!(host.taken.load(SeqCst), 1);
 }
 
