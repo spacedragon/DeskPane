@@ -296,7 +296,11 @@ impl Attempt {
             .connect(&target)
             .await
             .map_err(|error| match error {
-                TransportError::FingerprintMismatch { .. } | TransportError::Config(_) => {
+                TransportError::FingerprintMismatch { .. } => {
+                    self.transport.identity_changed(&self.record);
+                    Failure::Permanent(error.to_string())
+                }
+                TransportError::Config(_) => {
                     Failure::Permanent(error.to_string())
                 }
                 _ => Failure::Lost(error.to_string()),
@@ -309,6 +313,7 @@ impl Attempt {
                 !self.record.host_id.starts_with(deskpane_iroh::PREFIX)
             };
         if !matches_pairing {
+            self.transport.identity_changed(&self.record);
             return Err(Failure::Permanent(
                 tr::terminal_identity_changed().into(),
             ));
@@ -413,7 +418,10 @@ impl Attempt {
                 MessageBody::Error(error) if error.code == ErrorCode::SessionBusy => {
                     Err(outdated())
                 }
-                MessageBody::Error(error) => Err(Failure::Refused(error.code, error.message)),
+                MessageBody::Error(error) => {
+                    self.transport.refusal(&self.record, &error);
+                    Err(Failure::Refused(error.code, error.message))
+                }
                 _ => Err(outdated()),
             },
             Ok(None) => Err(Failure::Lost(tr::terminal_closed_handshake().into())),
@@ -448,6 +456,7 @@ impl Attempt {
                     return Ok(());
                 }
                 MessageBody::Error(error) if error.fatal => {
+                    self.transport.refusal(&self.record, &error);
                     return Err(Failure::Refused(error.code, error.message));
                 }
                 _ => {}

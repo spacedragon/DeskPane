@@ -37,11 +37,13 @@ impl AppController {
     pub(super) fn change_pairings(&mut self, change: Change) {
         self.pairings.change(change);
         self.store_data = self.pairings.shown();
+        self.previews.reconcile(&self.store_data.hosts);
     }
 
     /// Another client may have added, removed or replaced devices meanwhile.
     fn show_pairings(&mut self) {
         self.store_data = self.pairings.shown();
+        self.previews.reconcile(&self.store_data.hosts);
         let _ = self.prepare_preferences();
         if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
             self.save_preferences();
@@ -97,6 +99,7 @@ impl AppController {
         self.pairing_in_progress = true;
         self.pairings.pair(record, attempt, self.pair_generation);
         self.store_data = self.pairings.shown();
+        self.previews.reconcile(&self.store_data.hosts);
     }
 
     fn pairing_written(
@@ -131,6 +134,8 @@ impl AppController {
             }
             return;
         }
+        self.host_online(&host_id, None);
+        self.fetch_previews(cx);
         // They would reconnect with the token this one replaces.
         close_host_windows(
             &host_id,
@@ -307,6 +312,7 @@ impl AppController {
         let (pairings, written) = Pairings::open(PairingStore::new(hosts), pending, prefs);
         (self.pairings, self.written) = (pairings, written);
         self.store_data = self.pairings.shown();
+        self.previews.reconcile(&self.store_data.hosts);
     }
 
     /// Waits for the writer and hears from it, like the window does.
@@ -324,5 +330,6 @@ impl AppController {
             assert!(written.result.is_ok());
         }
         self.store_data = self.pairings.shown();
+        self.previews.reconcile(&self.store_data.hosts);
     }
 }

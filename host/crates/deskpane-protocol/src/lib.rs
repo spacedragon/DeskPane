@@ -54,7 +54,7 @@ pub use messages::{
     HostUpdate, HostUpdateStatus, UpdateFailure,
     AppScene, Scene, HostWindow, VideoPolicy, VideoHealth, VideoPresented, VideoStartup,
     AudioCaptureMode, AudioCodec, AudioStreamState, AudioStreamStatus, Capabilities, CaptureTarget,
-    ClipboardAck, ClipboardToggle, ClipboardUpdate, ControlState, DisplayState, ErrorCode,
+    ClipboardAck, ClipboardToggle, ClipboardUpdate, ControlState, DesktopSnapshot, DisplayState, ErrorCode,
     ErrorMessage, Hello, InputEvent, InputEventMessage, InputTarget, MessageBody, PairRequest,
     PairResponse, Ping, Pong, ReleaseAllInput, RequestIdr, SelectDisplay, SessionRequest,
     StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, TerminalClose,

@@ -1,0 +1,399 @@
+//! From "a Host comes online" to the picture on its device page. The main
+//! window, its presence check, the pairing, the desktop session and QUIC are
+//! real. The desktop of the Host exists only in memory, and every process has
+//! a temporary profile and binds to loopback only.
+use super::{AppController, MainWindowView, Reach};
+use crate::{
+    bridge::NativeBridge, model::state::ControlState, platform::local_host::LocalHostControl,
+    transport::client::shared_runtime, ui::local_host::LocalHostPanel,
+};
+use deskpane_host::{
+    config::HostStore, desktop::mock::MockDesktopBackend, iroh_server::IrohServer,
+    preview::frost_bgra, session::HostRuntime,
+};
+use gpui_kit::{AppContext as _, Entity, RenderImage, TestAppContext, VisualTestContext};
+use std::{
+    path::Path,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+
+const PHASE: &str = "DESKPANE_TEST_PREVIEW_PHASE";
+
+struct Host {
+    store: HostStore,
+    desktop: Arc<MockDesktopBackend>,
+    /// Captures so far.
+    taken: Arc<AtomicUsize>,
+    running: Option<(Arc<HostRuntime>, IrohServer)>,
+}
+
+impl Host {
+    fn new(dir: &Path) -> Self {
+        let (desktop, taken) =
+            (Arc::new(MockDesktopBackend::default()), Arc::new(AtomicUsize::new(0)));
+        let host = Self { store: HostStore::new(dir).unwrap(), desktop, taken, running: None };
+        host.locked(false);
+        host
+    }
+
+    fn locked(&self, locked: bool) {
+        let taken = self.taken.clone();
+        *self.desktop.preview.lock().unwrap() = Some(Box::new(move || {
+            if locked {
+                return Err("locked".into());
+            }
+            // Each picture has another shade.
+            let shade = 60 + 40 * taken.fetch_add(1, SeqCst) as u8;
+            Ok(frost_bgra(128, 80, 512, &[shade; 128 * 80 * 4]).unwrap())
+        }));
+    }
+
+    /// Returns its address.
+    fn start(&mut self) -> String {
+        shared_runtime().block_on(async {
+            let state = self.store.load_state().unwrap();
+            let host = Arc::new(HostRuntime::new(
+                self.store.clone(),
+                state,
+                self.desktop.clone(),
+                true,
+                None,
+            ));
+            let server =
+                IrohServer::start_with_options(host.clone(), 0, true).await.unwrap().unwrap();
+            while server.status().ticket.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let ticket = server.status().ticket.unwrap();
+            self.running = Some((host, server));
+            format!("iroh:{ticket}")
+        })
+    }
+
+    fn stop(&mut self) {
+        let (_, server) = self.running.take().unwrap();
+        shared_runtime().block_on(server.shutdown());
+    }
+
+    fn runtime(&self) -> &Arc<HostRuntime> {
+        &self.running.as_ref().unwrap().0
+    }
+}
+
+struct Page<'a> {
+    view: Entity<MainWindowView>,
+    ctrl: Entity<AppController>,
+    cx: &'a mut VisualTestContext,
+}
+
+impl Page<'_> {
+    fn preview(&mut self) -> Option<Arc<RenderImage>> {
+        self.ctrl.read_with(self.cx, |ctrl, _| ctrl.home_preview().map(|(image, _)| image))
+    }
+
+    /// What the clock of the window does every three seconds.
+    fn tick(&mut self) {
+        self.ctrl.update(self.cx, |ctrl, cx| {
+            ctrl.fetch_previews(cx);
+        });
+        // The clock of the controller, which also drops images.
+        self.cx.executor().advance_clock(Duration::from_millis(200));
+        self.cx.run_until_parked();
+    }
+
+    #[track_caller]
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(40), "timed out: {what}");
+            self.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// One whole round of the presence check.
+    fn check(&mut self) {
+        self.view.update(self.cx, |view, cx| view.check_presence(cx));
+        self.until("presence", |p| {
+            p.view.read_with(p.cx, |view, _| !view.presence.checking && !view.presence.again)
+        });
+    }
+
+    fn reach(&mut self) -> Option<Reach> {
+        self.view
+            .read_with(self.cx, |view, _| view.presence.answers.0.values().next().map(|(r, _)| *r))
+    }
+
+    /// The Host answers at another port after it was started again. In real
+    /// life its announcement on the LAN says so.
+    fn moved(&mut self, address: String) {
+        self.ctrl.update(self.cx, |ctrl, _| {
+            let store = crate::model::store::PairingStore::open_default();
+            let mut saved = store.load();
+            let mut record = saved.hosts[0].clone();
+            record.address = address;
+            saved = store.upsert_host(record, &saved).unwrap();
+            ctrl.store_data = saved;
+        });
+    }
+
+    fn previews(&mut self, on: bool) {
+        self.ctrl.update(self.cx, |ctrl, _| ctrl.set_keeps_last_picture(on).unwrap());
+        self.tick();
+    }
+}
+
+fn files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        if entry.file_type().unwrap().is_dir() {
+            files(&entry.path(), found);
+        } else {
+            found.push(entry.path());
+        }
+    }
+}
+
+#[test]
+fn a_paired_host_shows_one_preview_each_time_it_is_online() {
+    let (profile, host) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let user = tempfile::tempdir().unwrap();
+    // The client is a new process each time, with the same profile.
+    for phase in ["first", "headless", "terminal", "files", "again", "revoked"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ui::main_window::presence::online_preview_tests::client"])
+            .args(["--ignored", "--nocapture"])
+            .env(PHASE, phase)
+            .env("DESKPANE_TEST_PREVIEW_HOST", host.path())
+            .env(crate::platform::PROFILE_VAR, profile.path())
+            .env("HOME", user.path())
+            .env("DESKPANE_LOOPBACK_ONLY", "1")
+            .env_remove("DESKPANE_PASTEBOARD")
+            .output()
+            .unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && text.contains("1 passed"), "{phase}: {text}");
+        let mut found = Vec::new();
+        files(profile.path(), &mut found);
+        files(host.path(), &mut found);
+        for file in found {
+            let bytes = std::fs::read(&file).unwrap();
+            let image = [&b"\xff\xd8\xff"[..], b"\x89PNG", b"BM", b"RIFF"];
+            assert!(!image.iter().any(|magic| bytes.starts_with(magic)), "{file:?}");
+            assert!(!bytes.windows(7).any(|w| w == b"frost1:"), "{file:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "started by a_paired_host_shows_one_preview_each_time_it_is_online"]
+fn client() {
+    NativeBridge::isolate_test_process();
+    let Ok(phase) = std::env::var(PHASE) else {
+        return;
+    };
+    let profile = crate::platform::profile_dir();
+    // This computer is no Host itself.
+    let own = HostStore::new(profile.join("Host")).unwrap();
+    let mut state = own.load_state().unwrap();
+    state.control_enabled = false;
+    own.save_state(&state).unwrap();
+
+    let mut host = Host::new(Path::new(&std::env::var_os("DESKPANE_TEST_PREVIEW_HOST").unwrap()));
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let panel = app.new(|cx| LocalHostPanel::new(Arc::new(LocalHostControl::default()), cx));
+    let (view, cx) = {
+        let ctrl = ctrl.clone();
+        app.add_window_view(move |window, cx| MainWindowView::new(ctrl, panel, window, cx))
+    };
+    let mut page = Page { view, ctrl, cx };
+    page.cx.run_until_parked();
+    assert!(page.preview().is_none(), "nothing from an earlier process");
+
+    match phase.as_str() {
+        "first" => first(&mut page, &mut host),
+        "headless" => headless(&mut page, &mut host),
+        "terminal" | "files" => refused(&mut page, &mut host, &phase),
+        "again" => again(&mut page, &mut host),
+        "revoked" => {
+            let address = host.start();
+            page.moved(address);
+            page.check();
+            assert_eq!(page.reach(), Some(Reach::Online));
+            wait(&mut page, Duration::from_secs(3));
+            assert!(page.preview().is_none());
+            assert_eq!(host.taken.load(SeqCst), 0, "the desktop was not even looked at");
+        }
+        other => panic!("{other}"),
+    }
+    page.ctrl.update(page.cx, |ctrl, _| shared_runtime().block_on(ctrl.shutdown()));
+}
+
+fn wait(page: &mut Page, time: Duration) {
+    let end = Instant::now() + time;
+    page.until("time", |_| Instant::now() >= end);
+}
+
+fn first(page: &mut Page, host: &mut Host) {
+    // Just paired: the preview comes by itself, without opening the desktop.
+    let address = host.start();
+    let window = host.runtime().start_pairing_window(None, Duration::from_secs(45));
+    let code = shared_runtime().block_on(window);
+    page.ctrl.update(page.cx, |ctrl, _| ctrl.start_pairing(address, 0, Some(code), None));
+    page.until("a preview after pairing", |p| p.preview().is_some());
+    let shown = page.preview().unwrap();
+    let link = page.ctrl.read_with(page.cx, |ctrl, _| ctrl.host_link().clone());
+    assert!(!link.is_connected() && !link.is_connecting(), "no session");
+    assert!(host.desktop.recorded_inputs().is_empty() && host.desktop.wakes() == 0);
+
+    // Not again while it stays online, also when it is locked meanwhile.
+    host.locked(true);
+    for _ in 0..3 {
+        page.check();
+    }
+    assert_eq!(page.reach(), Some(Reach::Online));
+
+    // An open desktop keeps it, and so does the end of the session.
+    let same = |p: &mut Page| p.preview().is_some_and(|image| Arc::ptr_eq(&image, &shown));
+    assert!(same(page));
+    page.ctrl
+        .update(page.cx, |ctrl, cx| ctrl.open_or_focus_session_window(ControlState::ViewOnly, cx));
+    page.until("a session", |p| p.ctrl.read_with(p.cx, |ctrl, _| ctrl.host_link().is_connected()));
+    page.check();
+    wait(page, Duration::from_secs(1));
+    assert!(same(page), "during a session");
+    page.ctrl.update(page.cx, |ctrl, cx| ctrl.exit_desktop_session("test", cx));
+    page.until("the end", |p| p.ctrl.read_with(p.cx, |ctrl, _| !ctrl.host_link().is_connected()));
+    page.check();
+    assert!(same(page), "after a session");
+    assert_eq!(host.taken.load(SeqCst), 1);
+
+    // Turning previews off hides it at once. On again asks once more, and
+    // while the Host is locked there is none, not the old one.
+    page.previews(false);
+    assert!(page.preview().is_none());
+    page.previews(true);
+    wait(page, Duration::from_secs(2));
+    assert!(page.preview().is_none());
+    host.locked(false);
+    page.until("a preview after the unlock", |p| p.preview().is_some());
+    assert_eq!(host.taken.load(SeqCst), 2);
+    assert!(!same(page));
+
+    // Gone with the Host, and a new one when it is back.
+    host.stop();
+    page.until("offline", |p| {
+        p.check();
+        p.reach() == Some(Reach::NotFound)
+    });
+    assert!(page.preview().is_none());
+    let address = host.start();
+    page.moved(address);
+    page.check();
+    page.until("a preview after the return", |p| p.preview().is_some());
+    assert_eq!(host.taken.load(SeqCst), 3);
+}
+
+fn again(page: &mut Page, host: &mut Host) {
+    page.check();
+    assert!(page.preview().is_none(), "the Host is offline");
+    let address = host.start();
+    page.moved(address);
+    page.check();
+    page.until("a preview", |p| p.preview().is_some());
+    assert_eq!(host.taken.load(SeqCst), 1);
+
+    // The Host ends the pairing. The next contact, here an attempt to open the
+    // desktop, takes the preview away for good.
+    let runtime = host.runtime().clone();
+    let id = shared_runtime()
+        .block_on(async { runtime.state.lock().await.paired_clients[0].client_id.clone() });
+    assert!(shared_runtime().block_on(runtime.revoke_client(&id)).unwrap());
+    page.ctrl
+        .update(page.cx, |ctrl, cx| ctrl.open_or_focus_session_window(ControlState::ViewOnly, cx));
+    page.until("the refusal", |p| p.preview().is_none());
+    page.check();
+    page.previews(false);
+    page.previews(true);
+    wait(page, Duration::from_secs(3));
+    assert!(page.preview().is_none());
+    assert_eq!(host.taken.load(SeqCst), 1);
+}
+
+/// No display at startup. A session makes one available, then hides
+/// long enough for streaming to stop and the virtual output to go away.
+fn headless(page: &mut Page, host: &mut Host) {
+    use deskpane_host::desktop::DesktopBackend;
+    let displays = host.desktop.list_displays().unwrap();
+    host.desktop.set_displays(Vec::new());
+    page.moved(host.start());
+    page.check();
+    wait(page, Duration::from_secs(1));
+    assert_eq!(page.reach(), Some(Reach::Online));
+    assert!(page.preview().is_none());
+    assert_eq!(host.taken.load(SeqCst), 0);
+    assert_eq!(host.desktop.wakes(), 0);
+    assert!(host.desktop.list_displays().unwrap().is_empty());
+    page.ctrl
+        .update(page.cx, |ctrl, cx| ctrl.open_or_focus_session_window(ControlState::ViewOnly, cx));
+    page.until("a headless session", |p| {
+        p.ctrl.read_with(p.cx, |ctrl, _| ctrl.host_link().is_connected())
+    });
+    host.desktop.set_displays(displays);
+    page.until("one preview after the display appears", |p| p.preview().is_some());
+    let shown = page.preview().unwrap();
+    page.ctrl.update(page.cx, |ctrl, _| {
+        ctrl.video_router.network_video_active = true;
+        ctrl.set_session_visible(false);
+    });
+    host.desktop.set_displays(Vec::new());
+    page.cx.executor().advance_clock(Duration::from_secs(41));
+    page.cx.run_until_parked();
+    assert!(Arc::ptr_eq(&shown, &page.preview().unwrap()));
+    page.ctrl.update(page.cx, |ctrl, cx| ctrl.exit_desktop_session("return", cx));
+    page.until("return", |p| p.ctrl.read_with(p.cx, |ctrl, _| !ctrl.host_link().is_connected()));
+    page.check();
+    assert!(Arc::ptr_eq(&shown, &page.preview().unwrap()));
+    assert_eq!(host.taken.load(SeqCst), 1);
+}
+
+fn refused(page: &mut Page, host: &mut Host, kind: &str) {
+    use crate::transport::{FileTransferConnection, TerminalConnection};
+    page.moved(host.start());
+    page.check();
+    page.until("still before revocation", |p| p.preview().is_some());
+    let saved = host.store.load_state().unwrap();
+    let id = &saved.paired_clients[0].client_id;
+    assert!(shared_runtime().block_on(host.runtime().revoke_client(id)).unwrap());
+    let (record, client, name, transport) = page.ctrl.read_with(page.cx, |ctrl, _| {
+        (
+            ctrl.store_data.hosts[0].clone(),
+            ctrl.store_data.client_id.clone(),
+            ctrl.store_data.client_name.clone(),
+            ctrl.host_client.transport(),
+        )
+    });
+    if kind == "terminal" {
+        let (shell, _events) = TerminalConnection::new(record, client, name, transport);
+        shell.connect((80, 24), None);
+        page.until("terminal refused", |p| p.preview().is_none());
+    } else {
+        let (files, _events) =
+            FileTransferConnection::new(record, client, name, transport, Default::default());
+        files.connect(None);
+        page.until("transfer refused", |p| p.preview().is_none());
+    }
+    page.check();
+    assert_eq!(page.reach(), Some(Reach::Online));
+    assert!(page.preview().is_none());
+    assert_eq!(host.taken.load(SeqCst), 1);
+    host.stop();
+    host.store.save_state(&saved).unwrap();
+}

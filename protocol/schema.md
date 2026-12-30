@@ -58,7 +58,7 @@ One candidate-free `rtc_offer` and one `rtc_answer` carry SDP (up to 32 KiB each
   - `client_name`: string
   - `auth_token`: string
   - `capabilities`: `Capabilities` (`keyboard`, `mouse_absolute`, `mouse_relative`, `clipboard_text`, `terminal`, and the optional ones described in sections 2, 6 and 7)
-  - `session`: optional. Absent or `{ "kind": "desktop" }` starts the control session, `{ "kind": "terminal", ... }` an [independent terminal](#5-independent-terminal).
+  - `session`: optional. Absent or `{ "kind": "desktop" }` starts the control session, `{ "kind": "terminal", ... }` an [independent terminal](#5-independent-terminal), `{ "kind": "snapshot" }` asks for one [blurred desktop preview](#11-desktop-snapshot).
 - `welcome`: Host authenticates client and establishes a new session.
   - `session_id`: string
   - `host_id`: string
@@ -337,6 +337,17 @@ Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabili
   - QUIC stream priority order: `CONTROL_STREAM_PRIORITY (10) > VIDEO_KEYFRAME_STREAM_PRIORITY (5) > VIDEO_STREAM_PRIORITY (0) > FILE_STREAM_PRIORITY (-10)`.
   - Outbound control queue priority order: `Control` (including `file_transfer_cancel`) > `Input` > `Clipboard` > `FileTransfer`.
   - Bulk file transfer chunks stay strictly bounded (`8..=48 KiB`) and dynamically reduce chunk size and send rate (with AIMD recovery) whenever active video queueing delay rises or a keyframe (IDR) is in flight. Cancelling a transfer or dropping a file-transfer connection does not affect desktop control, video, audio, terminals, or other transfers.
+
+### 11. Desktop Snapshot
+
+`hello.session = { "kind": "snapshot" }` asks for one blurred still of the display that a session would show first. There is no `welcome`. The Host answers with one message and ends the connection:
+
+- `desktop_snapshot`: `{ "preview" }`, a string of `frost1:` and 240 bytes in Base64: 16 × 10 color cells in RGB444. The Host averages and blurs the desktop before sending. There is no other format to ask for.
+- `error` with `snapshot_unavailable` (the ordinary desktop is locked, blank or not shown, or this device asked less than 10 seconds ago), `control_disabled` (remote access is off), `unauthorized` (not paired) or `unsupported`.
+
+A client with a still uses `hello.session = { "kind": "check_snapshot" }` to recheck authorization about once a minute while the window is visible. The Host answers `snapshot_allowed` or an error. This check cannot acquire an image and does not consume the capture allowance.
+
+Both requests need a permanent app pairing. Guests and browsers cannot use them. QUIC uses the authenticated endpoint identity. TLS uses the saved device ID for a code exchange or the installation ID for an older pairing. It takes no control slot, starts no video or audio, injects no input and wakes no display, and an open desktop session does not prevent it. The Host checks the saved pairing and the remote access switch before and after the capture. Clients ask once each time the Host comes online, wait at least 15 seconds after a failure, and keep the answer in memory only. Hosts without this feature reject the unknown `kind` with `invalid_message`. Clients then stop asking.
 
 ## One-time code exchange v1
 

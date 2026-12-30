@@ -798,6 +798,7 @@ pub struct HostRuntime {
     pub file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore,
     pub image_transfers: crate::image_transfer::ImageTransfers,
     pub video_pressure: crate::file_transfer::VideoQueuePressure,
+    pub(crate) snapshots: crate::snapshot::Snapshots,
     /// Optional sandbox root override for file transfer sessions (primarily for tests or restricted setups).
     pub file_transfer_root: Option<std::path::PathBuf>,
 }
@@ -872,6 +873,7 @@ impl HostRuntime {
             file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore::new(),
             image_transfers: Default::default(),
             video_pressure: crate::file_transfer::VideoQueuePressure::new(),
+            snapshots: Default::default(),
             file_transfer_root: None,
         }
     }
@@ -1467,6 +1469,8 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                     deskpane_protocol::SessionRequest::Terminal { .. }
                         | deskpane_protocol::SessionRequest::FileTransfer { .. }
                         | deskpane_protocol::SessionRequest::ClipboardImage { .. }
+                        | deskpane_protocol::SessionRequest::Snapshot
+                        | deskpane_protocol::SessionRequest::CheckSnapshot
                 )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
@@ -2194,6 +2198,12 @@ async fn handle_control_session<S>(
         hello.session.clone()
     {
         crate::image_transfer::serve(stream, &runtime, hello, update_id, direction).await;
+        return;
+    }
+
+    // One blurred preview for the device page. Needs no desktop session.
+    if matches!(hello.session, Some(deskpane_protocol::SessionRequest::Snapshot | deskpane_protocol::SessionRequest::CheckSnapshot)) {
+        crate::snapshot::serve(stream, &runtime, &hello).await;
         return;
     }
 
@@ -4401,7 +4411,7 @@ fn open_scene_source(runtime: &HostRuntime) -> Option<crate::scene::Source> {
         .ok()
 }
 
-fn resolve_selected_display_id(
+pub(crate) fn resolve_selected_display_id(
     displays: &[DisplayInfo],
     preferred: Option<&str>,
 ) -> Option<String> {

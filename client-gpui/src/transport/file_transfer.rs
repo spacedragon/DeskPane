@@ -480,6 +480,9 @@ impl Attempt {
         let mut connected = match self.transport.connect(&target).await {
             Ok(c) => c,
             Err(e) => {
+                if matches!(e, super::TransportError::FingerprintMismatch { .. }) {
+                    self.transport.identity_changed(&self.record);
+                }
                 self.emit(FileTransferClientEvent::Disconnected {
                     reason: e.to_string(),
                     code: None,
@@ -499,6 +502,7 @@ impl Attempt {
             || (transport_kind != TransportKind::Iroh
                 && self.record.host_id.starts_with(deskpane_iroh::PREFIX))
         {
+            self.transport.identity_changed(&self.record);
             self.emit(FileTransferClientEvent::Disconnected {
                 reason: tr::host_identity_changed().into(),
                 code: Some(ErrorCode::Unauthorized),
@@ -599,6 +603,7 @@ impl Attempt {
                 }
             },
             MessageBody::Error(err) => {
+                self.transport.refusal(&self.record, &err);
                 let code = if legacy_session_error(&err) {
                     ErrorCode::Unsupported
                 } else {
@@ -1283,6 +1288,7 @@ impl Attempt {
                             }
                         }
                         MessageBody::Error(err) => {
+                            self.transport.refusal(&self.record, &err);
                             let reason = match err.code {
                                 ErrorCode::FileTransferPermissionDenied => {
                                     tr::ft_permission_denied().into()

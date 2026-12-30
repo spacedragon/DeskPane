@@ -8,6 +8,7 @@ mod images;
 #[cfg(test)]
 mod paste_tests;
 mod pairings;
+mod online_preview;
 mod preview;
 pub(in crate::ui) mod visits;
 #[cfg(all(test, target_os = "macos"))]
@@ -255,6 +256,7 @@ pub struct AppController {
     pub video_signal: VideoSignal,
     pub current_frame: Option<ActiveVideoFrame>,
     preview: preview::Preview,
+    previews: online_preview::OnlinePreviews,
     picture_cleanup: crate::model::last_picture::Cleanup,
     pub received_frames: u64,
     pub presented_frames: u64,
@@ -574,8 +576,8 @@ impl AppController {
         let prefs_store = Arc::new(ClientPrefsStore::open_default());
         let (pairings, written) =
             Pairings::open(pairing_store, codes.pending.clone(), prefs_store.clone());
-        let transport = crate::transport::DeskPaneTransport(device);
-        let (host_client, host_event_rx) = HostSessionClient::new(Arc::new(transport));
+        let transport = Self::watch_pairing_refusals(crate::transport::DeskPaneTransport(device), cx);
+        let (host_client, host_event_rx) = HostSessionClient::new(transport);
         host_client.set_media_bridge(bridge.clone());
         host_client.set_local_clipboard(NativeBridge::clipboard_supported());
         host_client.set_local_images(NativeBridge::clipboard_image_supported());
@@ -658,6 +660,7 @@ impl AppController {
             video_signal: VideoSignal::NoDevice,
             current_frame: None,
             preview: preview::Preview::default(),
+            previews: Default::default(),
             picture_cleanup: crate::model::last_picture::Cleanup::start(crate::platform::profile_dir()),
             received_frames: 0,
             presented_frames: 0,
@@ -863,6 +866,9 @@ impl AppController {
                         ctrl.on_periodic_tick(ticks);
                         ctrl.expire_unfinished(cx);
                         let pruned = ctrl.prune_preview(cx);
+                        if ticks.is_multiple_of(15) && ctrl.is_session_open() {
+                            ctrl.fetch_previews(cx);
+                        }
                         if ticks.is_multiple_of(50) {
                             ctrl.picture_cleanup.retry();
                         }
@@ -2198,6 +2204,8 @@ impl AppController {
                 self.pairings.retry_off();
                 self.last_connect_error = None;
                 self.visit_connected(&host_id);
+                self.host_online(&host_id, None);
+                self.fetch_previews(cx);
                 if crate::model::store::is_visit(&host_id) {
                     // A visitor only sees and controls the desktop.
                     let caps = &mut welcome.capabilities;
@@ -2431,6 +2439,9 @@ impl AppController {
             event @ (HostClientEvent::ControlStateChanged(..)
                 | HostClientEvent::ClipboardUpdate(..) | HostClientEvent::ClipboardAck(..)) => {
                 let Some(cs) = self.text_event(event) else { return };
+                if !cs.active && cs.reason == "host_paused" {
+                    self.protected_preview();
+                }
                 let displays_changed = !cs.active && cs.reason == "display_changed";
                 if displays_changed {
                     self.push_session_toast(NoticeLevel::Info, tr::displays_changed_input_paused().to_owned());
@@ -2542,6 +2553,9 @@ impl AppController {
             HostClientEvent::VideoHealth(h, at, input, session) => {
                 if !self.host_client.is_current_session(session) { return; }
                 let mut h = *h;
+                if h.ordinary == Some(false) {
+                    self.protected_preview();
+                }
                 let preview = h.preview.take();
                 self.preview.clear();
                 if let Some(win) = h.window {
@@ -2641,6 +2655,7 @@ impl AppController {
                             self.network_video_status_note = None;
                         }
                         VideoStreamState::SecureDesktopProtected => {
+                            self.protected_preview();
                             // The empty canvas owns this transient message. A session
                             // toast outlives the outage and used to obscure recovered video.
                             self.av_sync.lock().set_protected_desktop(true);
@@ -2994,13 +3009,14 @@ impl AppController {
         self.clipboard_controller.for_host(&record.host_id);
         let expected = self.host_update.expected_identity(Some(&record.host_id));
         let recovering = expected.is_some();
+        let frosted_preview = self.legacy_preview(&record);
         let session = self.host_client.connect_desktop(
             record,
             self.store_data.client_id.clone(),
             self.store_data.client_name.clone(),
             Opening {
                 explicit,
-                frosted_preview: self.keeps_last_picture(),
+                frosted_preview,
                 expected_update_host: expected,
                 take_over: self.took_over,
                 transport,
@@ -3614,6 +3630,7 @@ impl AppController {
             cx,
         );
         self.file_transfer_views.remove(host_id);
+        self.host_offline(host_id);
         self.cached_displays_by_host.remove(host_id);
         if self
             .last_connect_error

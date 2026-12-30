@@ -44,6 +44,12 @@ pub struct PairedHostRecord {
 }
 
 impl PairedHostRecord {
+    /// A route or friendly name can change without replacing the pairing.
+    pub(crate) fn same_pairing(&self, other: &Self) -> bool {
+        self.host_id == other.host_id && self.cert_fingerprint == other.cert_fingerprint
+            && self.auth_token == other.auth_token && self.client_id == other.client_id
+    }
+
     /// The name to use over TLS, where `own` is the one of this installation.
     pub fn client_id(&self, own: String) -> String {
         self.client_id.clone().unwrap_or(own)
@@ -1527,6 +1533,7 @@ impl ClientPrefsData {
 pub struct ClientPrefsStore {
     file_path: PathBuf,
     read_failed: AtomicBool,
+    preview_opt_out: AtomicBool,
     recovered: AtomicBool,
     /// Devices that `forget` has removed from the file. The preferences in
     /// memory may still have them, and must not bring them back.
@@ -1538,6 +1545,7 @@ impl ClientPrefsStore {
         Self {
             file_path,
             read_failed: false.into(),
+            preview_opt_out: false.into(),
             recovered: false.into(),
             gone: Mutex::default(),
         }
@@ -1578,7 +1586,8 @@ impl ClientPrefsStore {
                 backup.as_file().sync_all()?;
                 backup.keep().map_err(|e| e.error)?;
                 tracing::warn!(%error, "backed up corrupt client preferences");
-                let defaults = ClientPrefsData::default();
+                // The damaged file could have contained an opt-out.
+                let defaults = ClientPrefsData { skip_last_picture: true, ..Default::default() };
                 self.write(&defaults)?;
                 self.recovered.store(true, SeqCst);
                 defaults
@@ -1588,8 +1597,41 @@ impl ClientPrefsStore {
         Ok(data)
     }
 
+    fn opt_out_file(&self) -> PathBuf {
+        self.file_path.with_extension("previews-off")
+    }
+
+    /// Only used when writing the main preference failed. A failed read of
+    /// either file must never turn automatic capture back on.
+    pub(crate) fn defer_preview_opt_out(&self) {
+        self.preview_opt_out.store(true, SeqCst);
+        let _ = fs::File::create_new(self.opt_out_file());
+    }
+
+    pub(crate) fn allow_previews(&self) -> std::io::Result<()> {
+        match fs::remove_file(self.opt_out_file()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        self.preview_opt_out.store(false, SeqCst);
+        Ok(())
+    }
+
+    pub(crate) fn previews_blocked(&self) -> bool {
+        self.read_failed.load(SeqCst) || self.preview_opt_out.load(SeqCst)
+    }
+
+    fn read_preferences(&self) -> std::io::Result<ClientPrefsData> {
+        let mut prefs = self.read_or_recover()?;
+        if self.preview_opt_out.load(SeqCst) || self.opt_out_file().try_exists()? {
+            self.preview_opt_out.store(true, SeqCst);
+            prefs.skip_last_picture = true;
+        }
+        Ok(prefs)
+    }
+
     pub fn load(&self) -> ClientPrefsData {
-        let result = self.read_or_recover();
+        let result = self.read_preferences();
         self.read_failed.store(result.is_err(), SeqCst);
         result.unwrap_or_else(|error| {
             tracing::warn!(%error, "will retry reading client preferences before editing");
@@ -1607,7 +1649,7 @@ impl ClientPrefsStore {
         if !self.read_failed.load(SeqCst) {
             return Ok(false);
         }
-        *prefs = self.read_or_recover()?;
+        *prefs = self.read_preferences()?;
         self.read_failed.store(false, SeqCst);
         Ok(true)
     }
@@ -1788,4 +1830,29 @@ fn a_temporary_visit_is_never_written() {
         let text = fs::read_to_string(file.unwrap().path()).unwrap();
         assert!(!text.contains(VISIT) && !text.contains("Guest room") && !text.contains("secret"));
     }
+}
+
+#[test]
+fn unreadable_preferences_and_failed_opt_out_survive_read_retry_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    let store = ClientPrefsStore::new(file.clone());
+    fs::create_dir(&file).unwrap();
+    let mut prefs = store.load();
+    assert!(store.previews_blocked());
+    assert!(store.retry_read(&mut prefs).is_err());
+    store.defer_preview_opt_out();
+    fs::remove_dir(&file).unwrap();
+    fs::write(&file, serde_json::to_vec(&ClientPrefsData::default()).unwrap()).unwrap();
+    assert!(store.retry_read(&mut prefs).unwrap());
+    assert!(prefs.skip_last_picture && store.previews_blocked());
+    let reopened = ClientPrefsStore::new(file.clone());
+    let mut prefs = reopened.load();
+    assert!(prefs.skip_last_picture && reopened.previews_blocked());
+    reopened.update(&mut prefs, |p| p.skip_last_picture = false).unwrap();
+    reopened.allow_previews().unwrap();
+    assert!(!reopened.previews_blocked() && !reopened.load().skip_last_picture);
+    fs::write(&file, "{").unwrap();
+    assert!(reopened.load().skip_last_picture);
+    assert!(ClientPrefsStore::new(file).load().skip_last_picture);
 }

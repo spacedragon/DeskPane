@@ -2154,6 +2154,8 @@ async fn browser_scope_and_host_diagnostics() {
             && !saved.file_transfer_enabled
     );
     for session in [
+        SessionRequest::Snapshot,
+        SessionRequest::CheckSnapshot,
         SessionRequest::Terminal {
             cols: 80,
             rows: 24,

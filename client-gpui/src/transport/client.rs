@@ -1004,6 +1004,9 @@ impl HostSessionClient {
                 } => match res {
                     Ok(c) => c,
                     Err(e) => {
+                        if matches!(e, super::TransportError::FingerprintMismatch { .. }) {
+                            transport.identity_changed(&record);
+                        }
                         emit(HostClientEvent::Disconnected {
                             session_id,
                             reason: e.to_string(),
@@ -1021,6 +1024,7 @@ impl HostSessionClient {
             let transport_kind = connected.transport_kind;
             let client_id = connected.client_id(client_id);
             if !is_same_host(&record, &connected) {
+                transport.identity_changed(&record);
                 emit(HostClientEvent::Disconnected {
                     session_id,
                     reason: tr::host_identity_changed().into(),
@@ -1108,6 +1112,7 @@ impl HostSessionClient {
                 Ok(Ok(Some(msg))) => match msg.body {
                     MessageBody::Welcome(w) => w,
                     MessageBody::Error(err) => {
+                        transport.refusal(&record, &err);
                         let message = tr::peer_message(&err.message).to_owned();
                         use deskpane_protocol::ErrorCode::{SessionBusy, Unauthorized};
                         let why = match (err.code, guest) {
@@ -1490,6 +1495,7 @@ impl HostSessionClient {
                                         emit(HostClientEvent::AudioStreamStatus(status)).await;
                                     }
                                     MessageBody::Error(err) => {
+                                        transport.refusal(&record, &err);
                                         let fatal = err.fatal;
                                         let msg_text = tr::peer_message(&err.message).to_owned();
                                         emit(HostClientEvent::HostError {

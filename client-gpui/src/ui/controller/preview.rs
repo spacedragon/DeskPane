@@ -37,7 +37,7 @@ impl Preview {
 
 impl AppController {
     pub(in crate::ui) fn keeps_last_picture(&self) -> bool {
-        !self.prefs.skip_last_picture
+        !self.prefs.skip_last_picture && !self.prefs_store.previews_blocked()
     }
 
     pub(in crate::ui) fn set_keeps_last_picture(&mut self, keep: bool) -> std::io::Result<()> {
@@ -45,12 +45,21 @@ impl AppController {
         if !keep {
             // Hide immediately even if the preference cannot be persisted.
             self.preview.clear();
+            self.previews.restart(std::time::Instant::now());
             self.desktop_access.frosted_preview = false;
             self.prefs.skip_last_picture = true;
         }
-        read?;
-        self.prefs_store
-            .update(&mut self.prefs, |prefs| prefs.skip_last_picture = !keep)
+        let result = read.and_then(|_| self.prefs_store
+            .update(&mut self.prefs, |prefs| prefs.skip_last_picture = !keep));
+        if keep {
+            result?;
+            self.prefs_store.allow_previews()
+        } else {
+            if result.is_err() {
+                self.prefs_store.defer_preview_opt_out();
+            }
+            result
+        }
     }
 
     pub(super) fn preview_permitted(&self, session: u64) -> bool {
@@ -80,7 +89,7 @@ impl AppController {
         {
             self.preview.clear();
         }
-        self.preview.drop_retired(cx)
+        self.preview.drop_retired(cx) | self.previews.drop_retired(cx)
     }
 
     pub(in crate::ui) fn remote_preview(&self) -> Option<Arc<RenderImage>> {
