@@ -21,9 +21,8 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
 /// Connects to a paired Host over an independent `AppCatalog` session and retrieves
 /// its authorized launchable application catalog and open windows list.
 ///
-/// Older Hosts that predate `remote_apps` omit `welcome.app_catalog` or return
-/// `ErrorCode::InvalidMessage` / `Unsupported` / `RemoteAppUnavailable`, which is
-/// mapped cleanly to `RemoteAppError::UnsupportedHost`.
+/// Missing capabilities indicate an unsupported Host. An invalid initial
+/// message can also mean a malformed request, so preserve the distinction.
 pub async fn fetch_remote_app_inventory(
     record: PairedHostRecord,
     client_id: String,
@@ -115,11 +114,10 @@ async fn exchange_catalog<S: AsyncRead + AsyncWrite + Unpin>(
             })
         }
         MessageBody::Error(err) => {
-            let text = tr::peer_message(&err.message).to_string();
+            let text = super::handshake_error(&err);
             match err.code {
                 ErrorCode::RemoteAppUnavailable
                 | ErrorCode::Unsupported
-                | ErrorCode::InvalidMessage
                 | ErrorCode::SessionBusy => Err(RemoteAppError::UnsupportedHost(text)),
                 ErrorCode::Unauthorized | ErrorCode::ControlDisabled => {
                     Err(RemoteAppError::Restricted(text))

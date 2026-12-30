@@ -132,6 +132,7 @@ fn map_gpui_key(name: &str) -> Option<KeyCode> {
 }
 
 struct RenderedFrame {
+    epoch: u32,
     pixel_buffer: PixelBuffer,
     width: u32,
     height: u32,
@@ -213,8 +214,6 @@ impl RemoteAppWindowView {
         });
 
         // Frame polling loop strictly reading this window's own `stream_id` slot.
-        let stream_id = session.stream_id();
-        let shared = session.bridge().shared().clone();
         let stream = Arc::downgrade(&session);
         let frame_task = cx.spawn(async move |weak, cx| {
             let mut last_seq = 0u64;
@@ -223,25 +222,16 @@ impl RemoteAppWindowView {
                     .timer(Duration::from_millis(16))
                     .await;
                 let Some(session) = stream.upgrade() else { break };
-                if !session.video_running() {
-                    if weak.upgrade().is_none() { break; }
-                    continue;
-                }
-                let latest = {
-                    let slot_arc = shared.slot_for(stream_id);
-                    let mut slot = slot_arc.lock();
-                    while slot.pending.len() > 1 {
-                        slot.pending.pop_front();
-                    }
-                    slot.pending.back().filter(|frame| frame.sequence != last_seq)
-                        .map(|frame| (frame.sequence, RenderedFrame {
-                            pixel_buffer: frame.pixel_buffer.0.clone(),
-                            width: frame.width,
-                            height: frame.height,
-                        }))
-                };
+                let latest = session.with_current_frame(|frame| {
+                    (frame.sequence != last_seq).then(|| (frame.sequence, RenderedFrame {
+                        epoch: (frame.sequence >> 16) as u32,
+                        pixel_buffer: frame.pixel_buffer.0.clone(),
+                        width: frame.width,
+                        height: frame.height,
+                    }))
+                }).flatten();
                 if let Some((seq, rendered)) = latest {
-                    if session.video_running() {
+                    if session.current_epoch() == Some(rendered.epoch) {
                         last_seq = seq;
                         let ok = weak
                             .update(cx, |this, cx| {
@@ -388,7 +378,7 @@ impl RemoteAppWindowView {
     fn input_allowed(&self) -> bool {
         !self.quit_confirm_open
             && !self.info_open
-            && self.current_frame.is_some()
+            && self.current_frame.as_ref().is_some_and(|f| Some(f.epoch) == self.session.current_epoch())
             && self.session.video_running()
             && !self.summary.read_only
             && self.disconnected_reason.is_none()
@@ -666,6 +656,7 @@ impl Render for RemoteAppWindowView {
         let frame_pb = self
             .current_frame
             .as_ref()
+            .filter(|f| Some(f.epoch) == self.session.current_epoch())
             .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
 
         let banner_text = self.disconnected_reason.clone().or_else(|| {

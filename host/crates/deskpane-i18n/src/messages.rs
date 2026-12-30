@@ -4781,6 +4781,10 @@ message!(app_service_user_required,
     "An interactive user must be signed in on the Host to launch or attach remote applications",
     "主机须有普通用户登录交互桌面，才能启动或接入远程应用",
     "主機須有一般使用者登入互動桌面，才能啟動或接入遠端應用程式");
+message!(remote_app_hello_rejected,
+    "The Host rejected the initial application request. Check that the Host supports remote applications, update it if needed, and try again.",
+    "主机拒绝了最初的单应用请求。请确认主机支持远程应用，必要时更新主机后重试。",
+    "主機拒絕了最初的單應用程式要求。請確認主機支援遠端應用程式，必要時更新主機後重試。");
 message!(app_unsupported_host,
     "This Host does not support remote applications yet; upgrade the Host",
     "此主机暂不支持远程单应用，请升级主机",

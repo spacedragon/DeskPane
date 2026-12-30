@@ -39,6 +39,14 @@ use crate::transport::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(8);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_OUTBOUND: usize = 128;
+
+async fn write_control<W: AsyncWrite + Unpin>(writer: &mut W, msg: &WireMessage) -> Result<(), String> {
+    tokio::time::timeout(WRITE_TIMEOUT, write_message(writer, msg)).await
+        .map_err(|_| "remote application write timed out".to_owned())?
+        .map_err(|e| e.to_string())
+}
 
 #[derive(Debug, Clone)]
 pub enum RemoteAppSessionEvent {
@@ -62,12 +70,12 @@ struct SessionRuntimeState {
     audio_requested: bool,
     audio_codec: Option<deskpane_protocol::AudioCodec>,
     terminal: Option<RemoteAppSessionEvent>,
-    video_running: bool,
+    video_epoch: Option<u32>,
     video_codec: Option<VideoCodec>,
     video_width: u32,
     video_height: u32,
     metrics: NetworkVideoMetrics,
-    outbound: Option<mpsc::UnboundedSender<WireMessage>>,
+    outbound: Option<mpsc::Sender<WireMessage>>,
     cancel: Option<oneshot::Sender<()>>,
     pending_quit: Option<oneshot::Sender<Result<RemoteAppQuitResult, RemoteAppError>>>,
 }
@@ -104,7 +112,10 @@ impl RemoteAppSessionHandle {
             RemoteAppTarget::Attach { window_id } => window_id.clone(),
         };
         let placeholder_window = RemoteWindowInfo {
-            window_id: String::new(),
+            window_id: match &target {
+                RemoteAppTarget::Attach { window_id } => window_id.clone(),
+                RemoteAppTarget::Launch { .. } => String::new(),
+            },
             hwnd: 0,
             pid: 0,
             app_id: match &target {
@@ -144,7 +155,7 @@ impl RemoteAppSessionHandle {
             status_reason: None,
         };
 
-        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+        let (outbound_tx, outbound_rx) = mpsc::channel(MAX_OUTBOUND);
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let handle = Arc::new(Self {
             local_id: local_id.clone(),
@@ -161,7 +172,7 @@ impl RemoteAppSessionHandle {
                 audio_requested: false,
                 audio_codec: None,
                 terminal: None,
-                video_running: false,
+                video_epoch: None,
                 video_codec: None,
                 video_width: 0,
                 video_height: 0,
@@ -241,15 +252,40 @@ impl RemoteAppSessionHandle {
         !self.disconnected.load(Ordering::Acquire) && self.state.lock().connected
     }
 
+    fn decoded<T>(&self, st: &SessionRuntimeState, read: impl FnOnce(&crate::bridge::IncomingFrame) -> T) -> Option<T> {
+        if !st.connected || self.disconnected.load(Ordering::Acquire)
+            || st.summary.lifecycle != RemoteAppLifecycleState::Active {
+            return None;
+        }
+        let epoch = st.video_epoch?;
+        let slot = self.bridge.shared().slot_for(self.stream_id);
+        let slot = slot.lock();
+        // The network frame tag survives asynchronous VideoToolbox decode.
+        // An old run may finish after Running, or a new keyframe may beat
+        // its control message. Only read the announced epoch from the bounded
+        // queue and leave concurrent epochs untouched.
+        slot.pending.iter().rev().find(|frame|
+            frame.sequence >> 63 != 0 && (frame.sequence >> 16) as u32 == epoch
+        ).map(read)
+    }
+
+    pub(crate) fn with_current_frame<T>(&self, read: impl FnOnce(&crate::bridge::IncomingFrame) -> T) -> Option<T> {
+        self.decoded(&self.state.lock(), read)
+    }
+
     pub fn video_running(&self) -> bool {
-        self.is_connected() && self.state.lock().video_running
+        self.with_current_frame(|_| ()).is_some()
+    }
+
+    pub(crate) fn current_epoch(&self) -> Option<u32> {
+        self.state.lock().video_epoch
     }
 
     pub fn bridge(&self) -> &Arc<NativeBridge> {
         &self.bridge
     }
 
-    fn send_wire(&self, body: MessageBody) -> Result<(), RemoteAppError> {
+    fn send_wire(&self, mut body: MessageBody) -> Result<(), RemoteAppError> {
         if self.disconnected.load(Ordering::Acquire) {
             return Err(RemoteAppError::NotConnected);
         }
@@ -257,18 +293,23 @@ impl RemoteAppSessionHandle {
         if !guard.connected {
             return Err(RemoteAppError::NotConnected);
         }
-        if matches!(body, MessageBody::InputEvent(_))
-            && (!guard.video_running || guard.summary.read_only
-                || guard.summary.lifecycle != RemoteAppLifecycleState::Active)
-        {
-            return Err(RemoteAppError::Unavailable(tr::app_capture_failed().into()));
+        if let MessageBody::InputEvent(input) = &mut body {
+            if guard.summary.read_only || self.decoded(&guard, |_| ()).is_none() {
+                return Err(RemoteAppError::Unavailable(tr::app_capture_failed().into()));
+            }
+            input.video_epoch = guard.video_epoch;
         }
-        let tx = guard
-            .outbound
-            .as_ref()
-            .ok_or(RemoteAppError::NotConnected)?;
-        tx.send(WireMessage::v1(body))
-            .map_err(|_| RemoteAppError::NotConnected)
+        let tx = guard.outbound.as_ref().ok_or(RemoteAppError::NotConnected)?;
+        match tx.try_send(WireMessage::v1(body)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(RemoteAppError::NotConnected),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Never drop a key-up and keep forwarding later commands.
+                drop(guard);
+                self.disconnect();
+                Err(RemoteAppError::Transport("remote application input queue full".into()))
+            }
+        }
     }
 
     fn next_seq(&self) -> u64 {
@@ -467,21 +508,21 @@ impl RemoteAppSessionHandle {
         let (outbound, cancel, pending_quit) = {
             let mut st = self.state.lock();
             st.connected = false;
-            st.video_running = false;
+            st.video_epoch = None;
             st.summary.audio_active = false;
             (st.outbound.take(), st.cancel.take(), st.pending_quit.take())
         };
         if let Some(tx) = outbound {
             let stream_id = self.state.lock().summary.stream_id;
-            let _ = tx.send(WireMessage::v1(MessageBody::ReleaseAllInput(
+            let _ = tx.try_send(WireMessage::v1(MessageBody::ReleaseAllInput(
                 ReleaseAllInput {
                     reason: "disconnect".into(),
                 },
             )));
-            let _ = tx.send(WireMessage::v1(MessageBody::StopStream(StopStream {
+            let _ = tx.try_send(WireMessage::v1(MessageBody::StopStream(StopStream {
                 stream_id,
             })));
-            let _ = tx.send(WireMessage::v1(MessageBody::StopAudioStream(
+            let _ = tx.try_send(WireMessage::v1(MessageBody::StopAudioStream(
                 StopAudioStream { stream_id },
             )));
         }
@@ -513,7 +554,7 @@ impl RemoteAppSessionHandle {
         client_name: String,
         target: RemoteAppTarget,
         transport: Arc<dyn HostTransport>,
-        outbound_rx: mpsc::UnboundedReceiver<WireMessage>,
+        outbound_rx: mpsc::Receiver<WireMessage>,
     ) {
         self.emit(RemoteAppSessionEvent::Connecting).await;
         let mut dial_target = TransportTarget::new(
@@ -604,9 +645,9 @@ impl RemoteAppSessionHandle {
         stream: &mut S,
         iroh_conn: Option<deskpane_iroh::Connection>,
         hello: WireMessage,
-        mut outbound_rx: mpsc::UnboundedReceiver<WireMessage>,
+        mut outbound_rx: mpsc::Receiver<WireMessage>,
     ) {
-        if write_message(stream, &hello).await.is_err() {
+        if write_control(stream, &hello).await.is_err() {
             self.emit(RemoteAppSessionEvent::Disconnected {
                 reason: "failed to send remote app handshake".into(),
                 code: None,
@@ -648,7 +689,7 @@ impl RemoteAppSessionHandle {
             MessageBody::Welcome(w) => w,
             MessageBody::Error(err) => {
                 self.emit(RemoteAppSessionEvent::Disconnected {
-                    reason: tr::peer_message(&err.message).to_string(),
+                    reason: super::handshake_error(&err),
                     code: Some(err.code),
                 })
                 .await;
@@ -809,7 +850,7 @@ impl RemoteAppSessionHandle {
                     max_fps: 60,
                     cursor_mode: StreamCursorMode::RemoteOnly,
                 }));
-                if let Err(e) = write_message(stream, &start_video).await {
+                if let Err(e) = write_control(stream, &start_video).await {
                     self.emit(RemoteAppSessionEvent::Disconnected { reason: e.to_string(), code: None }).await;
                     return;
                 }
@@ -821,7 +862,7 @@ impl RemoteAppSessionHandle {
                     capture_mode: AudioCaptureMode::ProcessLoopback { pid: bound_pid },
                     ..Default::default()
                 }));
-                if let Err(e) = write_message(stream, &start_audio).await {
+                if let Err(e) = write_control(stream, &start_audio).await {
                     self.emit(RemoteAppSessionEvent::Disconnected { reason: e.to_string(), code: None }).await;
                     return;
                 }
@@ -839,10 +880,9 @@ impl RemoteAppSessionHandle {
 
         loop {
             tokio::select! {
-                biased;
                 maybe_out = outbound_rx.recv() => {
                     let Some(msg) = maybe_out else { break };
-                    if let Err(e) = write_message(&mut writer, &msg).await {
+                    if let Err(e) = write_control(&mut writer, &msg).await {
                         self.emit(RemoteAppSessionEvent::Disconnected { reason: e.to_string(), code: None }).await;
                         break;
                     }
@@ -864,7 +904,7 @@ impl RemoteAppSessionHandle {
                         seq: ping_seq,
                         sent_at_ms: now_ms,
                     }));
-                    if let Err(e) = write_message(&mut writer, &ping).await {
+                    if let Err(e) = write_control(&mut writer, &ping).await {
                         self.emit(RemoteAppSessionEvent::Disconnected { reason: e.to_string(), code: None }).await;
                         break;
                     }
@@ -923,7 +963,11 @@ impl RemoteAppSessionHandle {
             MessageBody::VideoStreamStatus(status) if status.stream_id == self.summary().stream_id => {
                 {
                     let mut st = self.state.lock();
-                    st.video_running = status.state == VideoStreamState::Running;
+                    st.video_epoch = if status.state == VideoStreamState::Running {
+                        status.window_epoch.filter(|epoch| *epoch != 0)
+                    } else {
+                        None
+                    };
                     if let Some(c) = status.codec {
                         st.video_codec = Some(c);
                     }
@@ -934,7 +978,7 @@ impl RemoteAppSessionHandle {
                     if let Some(reason) = &status.reason {
                         st.summary.status_reason = Some(tr::peer_message(reason).to_string());
                     } else if status.state == VideoStreamState::Running {
-                        st.summary.status_reason = None;
+                        st.summary.status_reason = st.video_epoch.is_none().then(|| tr::app_capture_failed().into());
                     }
                 }
                 // Opening again here would discard an IDR that beat the
@@ -1023,7 +1067,7 @@ impl RemoteAppSessionHandle {
         let mut st = self.state.lock();
         st.summary.lifecycle = update.state;
         if update.state != RemoteAppLifecycleState::Active {
-            st.video_running = false;
+            st.video_epoch = None;
             self.bridge.shared().slot_for(self.stream_id).lock().pending.clear();
         }
         if let Some(win) = update.window {

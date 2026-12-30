@@ -50,6 +50,20 @@ pub enum RemoteAppError {
     Transport(String),
 }
 
+// Older Hosts cannot parse the remote application session discriminator.
+// The same error also covers malformed Hello messages. Suggest checking the
+// version only for that specific initial response, without claiming its cause.
+fn handshake_error(error: &deskpane_protocol::ErrorMessage) -> String {
+    use deskpane_protocol::ErrorCode;
+    if error.fatal && error.code == ErrorCode::InvalidMessage && error.message == "Invalid initial message" {
+        deskpane_i18n::remote_app_hello_rejected().into()
+    } else if error.code == ErrorCode::Unsupported {
+        deskpane_i18n::app_unsupported_host().into()
+    } else {
+        deskpane_i18n::peer_message(&error.message).to_owned()
+    }
+}
+
 /// Authorized applications and open windows snapshot for one paired Host.
 #[derive(Debug, Clone)]
 pub struct RemoteAppInventory {
@@ -217,6 +231,14 @@ impl RemoteAppManager {
         });
         // Publish before the runner can remove a failed connection.
         let mut state = self.state.lock();
+        if let RemoteAppTarget::Attach { window_id } = &target {
+            if state.sessions.values().any(|s| s.host_id() == record.host_id
+                && s.summary().window.window_id == *window_id)
+            {
+                state.used_stream_ids.remove(&stream_id);
+                return Err(RemoteAppError::Restricted("window is already opening or attached".into()));
+            }
+        }
         let (handle, rx) = RemoteAppSessionHandle::spawn(
             session_id.clone(),
             record,
@@ -332,16 +354,7 @@ impl RemoteAppManager {
             .get_session(session_id)
             .ok_or_else(|| RemoteAppError::NotFound(session_id.to_string()))?;
         let _ = session.validate_target(expected_window_id)?;
-        if !session.video_running() {
-            return Err(RemoteAppError::Unavailable(deskpane_i18n::app_capture_failed().into()));
-        }
-        let slot_arc = self.bridge.shared().slot_for(session.stream_id());
-        let slot = slot_arc.lock();
-        let latest = slot
-            .pending
-            .back()
-            .ok_or_else(|| RemoteAppError::Unavailable("no frame decoded yet".into()))?;
-        Ok(CapturedWindowFrame {
+        session.with_current_frame(|latest| CapturedWindowFrame {
             session_id: session_id.to_string(),
             window_id: expected_window_id.to_string(),
             stream_id: session.stream_id(),
@@ -349,7 +362,7 @@ impl RemoteAppManager {
             height: latest.height,
             pixel_format: latest.pixel_format,
             sequence: latest.sequence,
-        })
+        }).ok_or_else(|| RemoteAppError::Unavailable(deskpane_i18n::app_capture_failed().into()))
     }
 
     pub fn send_window_mouse(

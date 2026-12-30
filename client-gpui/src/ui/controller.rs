@@ -3437,9 +3437,8 @@ impl AppController {
             .remote_app_manager
             .find_session_for_window(&host.host_id, &window_id)
         {
-            if self.focus_remote_app_window(existing.session_id(), cx) {
-                return;
-            }
+            self.focus_remote_app_window(existing.session_id(), cx);
+            return;
         }
         let client_id = self.store_data.client_id.clone();
         let client_name = self.store_data.client_name.clone();

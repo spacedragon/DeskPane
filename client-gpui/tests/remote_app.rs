@@ -250,7 +250,8 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
     ));
     let apps = MockRemoteAppBackend::with_sample_apps();
     let target = apps.inspect_window("win:00001000:4100:1").unwrap();
-    for legacy in [false, true] {
+    for mode in ["missing_flags", "initial", "malformed", "supported"] {
+        let legacy = mode == "missing_flags";
         let (mut from_client, tx) = tokio::io::duplex(8192);
         let (rx, mut to_client) = tokio::io::duplex(8192);
         let script = Script(Mutex::new(Some(ConnectedTransport {
@@ -273,7 +274,7 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
         };
         let (app, events) = manager
             .attach_remote_window(
-                record,
+                record.clone(),
                 "mac".into(),
                 "Mac".into(),
                 target.info.window_id.clone(),
@@ -285,6 +286,61 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
             MessageBody::Hello(_)
         ));
         assert!(matches!(app.focus(true), Err(RemoteAppError::NotConnected)));
+        assert_eq!(
+            manager
+                .find_session_for_window(&record.host_id, &target.info.window_id)
+                .unwrap()
+                .session_id(),
+            app.session_id()
+        );
+        assert!(matches!(
+            manager.attach_remote_window(
+                record,
+                "mac".into(),
+                "Mac".into(),
+                target.info.window_id.clone(),
+                Arc::new(Script(Mutex::new(None)))
+            ),
+            Err(RemoteAppError::Restricted(_))
+        ));
+        assert_eq!(manager.list_remote_app_sessions().len(), 1);
+        if matches!(mode, "initial" | "malformed") {
+            let text = if mode == "initial" {
+                "Invalid initial message"
+            } else {
+                "Invalid stream identifier"
+            };
+            write_message(
+                &mut to_client,
+                &WireMessage::v1(MessageBody::Error(deskpane_protocol::ErrorMessage {
+                    code: deskpane_protocol::ErrorCode::InvalidMessage,
+                    message: text.into(),
+                    fatal: true,
+                })),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                events.recv().await.unwrap(),
+                RemoteAppSessionEvent::Connecting
+            ));
+            let RemoteAppSessionEvent::Disconnected { reason, code } = events.recv().await.unwrap()
+            else {
+                panic!("expected handshake rejection")
+            };
+            assert_eq!(code, Some(deskpane_protocol::ErrorCode::InvalidMessage));
+            assert_eq!(
+                reason,
+                if mode == "initial" {
+                    deskpane_i18n::remote_app_hello_rejected()
+                } else {
+                    text
+                }
+            );
+            assert!(events.recv().await.is_err());
+            assert!(manager.list_remote_app_sessions().is_empty());
+            continue;
+        }
         let welcome = Welcome {
             session_id: "test".into(),
             host_id: "host".into(),
@@ -382,6 +438,68 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::time::sleep;
 
+    use deskpane_gpui::transport::{
+        BoxFuture, BoxedHostStream, ConnectedTransport, TransportError, TransportTarget,
+    };
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    struct StalledWrites {
+        stream: BoxedHostStream,
+        stall: Arc<AtomicBool>,
+    }
+    impl AsyncRead for StalledWrites {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for StalledWrites {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.stall.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.stream).poll_write(cx, bytes)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+    struct Link(Arc<DeskPaneTransport>, Arc<AtomicBool>);
+    impl HostTransport for Link {
+        fn name(&self) -> &'static str {
+            "test-link"
+        }
+        fn connect<'a>(
+            &'a self,
+            target: &'a TransportTarget,
+        ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
+            Box::pin(async move {
+                let mut connection = self.0.connect(target).await?;
+                connection.stream = Box::new(StalledWrites {
+                    stream: connection.stream,
+                    stall: self.1.clone(),
+                });
+                Ok(connection)
+            })
+        }
+    }
+
     NativeBridge::isolate_test_process();
     struct Producer(Arc<AtomicBool>);
     impl VideoStreamProducerHandle for Producer {
@@ -395,7 +513,11 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             self.0.store(true, Ordering::Release);
         }
     }
-    struct Video;
+    #[derive(Default)]
+    struct Video {
+        pause: Arc<AtomicBool>,
+        second: std::sync::Mutex<Option<Arc<VideoSink>>>,
+    }
     impl VideoStreamProvider for Video {
         fn start_stream(
             &self,
@@ -406,6 +528,11 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                 panic!("desktop fallback")
             };
             let width = if pid == 4100 { 640 } else { 800 };
+            let sink = Arc::new(sink);
+            if width == 800 {
+                *self.second.lock().unwrap() = Some(sink.clone());
+            }
+            let pause = self.pause.clone();
             let codec = VideoCodec::H264;
             let bytes = NativeBridge::encode_synthetic_annex_b_for_test(codec, width, 360).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
@@ -422,6 +549,9 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                 let mut seq = 0;
                 while !stop.load(Ordering::Acquire) {
                     sleep(Duration::from_millis(50)).await;
+                    if width == 800 && pause.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let Some(generation) = sink.window_capture_generation() else {
                         continue;
                     };
@@ -503,7 +633,8 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     let apps = Arc::new(MockRemoteAppBackend::with_sample_apps());
     let mut rt = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
     rt.remote_app_backend = apps.clone();
-    rt.video_stream_provider = Some(Arc::new(Video));
+    let video = Arc::new(Video::default());
+    rt.video_stream_provider = Some(video.clone());
     rt.audio_stream_provider = Some(Arc::new(Audio));
     let rt = Arc::new(rt);
     let server = IrohServer::start_with_default_port(rt.clone(), 0)
@@ -557,13 +688,15 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             Some(1),
         )
         .unwrap();
+    let stall_a = Arc::new(AtomicBool::new(false));
+    let stall_b = Arc::new(AtomicBool::new(false));
     let (a, rx_a) = manager
         .attach_remote_window(
             record.clone(),
             "mac".into(),
             "Mac".into(),
             "win:00001000:4100:1".into(),
-            transport.clone(),
+            Arc::new(Link(transport.clone(), stall_a.clone())),
         )
         .unwrap();
     let sa = wait_ready(&rx_a).await;
@@ -618,7 +751,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             "mac".into(),
             "Mac".into(),
             "app:calculator".into(),
-            transport,
+            Arc::new(Link(transport, stall_b.clone())),
         )
         .unwrap();
     let sb = wait_ready(&rx_b).await;
@@ -666,9 +799,69 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     })
     .await
     .unwrap();
+    // Hold a real decoded frame across an error and same-size restart.
+    // Simulate a callback completing after Running but before the new
+    // decoded image is made available to the view.
+    let slot = shared.slot_for(b.stream_id());
+    let old = slot.lock().pending.pop_back().unwrap();
+    let sink = video.second.lock().unwrap().clone().unwrap();
+    video.pause.store(true, Ordering::Release);
+    assert!(sink.push(StreamPipelineEvent::WindowUnavailable {
+        stream_id: sb.stream_id,
+        reason: "deskpane:app_window_protected".into(),
+    }));
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(rx_b.recv().await.unwrap(), RemoteAppSessionEvent::VideoStatus(s)
+                if s.state == deskpane_protocol::VideoStreamState::SecureDesktopProtected)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(frame(&sb).is_none());
+    assert!(sink.push(StreamPipelineEvent::Started {
+        stream_id: sb.stream_id,
+        codec: VideoCodec::H264,
+        tier: EncoderTier::Nvenc,
+        width: 800,
+        height: 360,
+        fps: 20,
+    }));
+    let epoch = (old.sequence >> 16) as u32;
+    video.pause.store(false, Ordering::Release);
+    timeout(Duration::from_secs(10), async {
+        while !frame(&sb).is_some_and(|f| (f.sequence >> 16) as u32 != epoch) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    video.pause.store(true, Ordering::Release);
+    // Drain the synthetic producer before controlling callback order.
+    sleep(Duration::from_millis(150)).await;
+    let current = {
+        let mut frames = slot.lock();
+        let current = frames.pending.pop_back().unwrap();
+        frames.pending.clear();
+        frames.pending.push_back(old);
+        current
+    };
+    assert!(frame(&sb).is_none());
+    assert!(!b.video_running());
+    assert!(b.send_key(KeyCode::KeyC, true, false).is_err());
+    slot.lock().pending.push_back(current);
+    assert!(b.video_running());
+    video.pause.store(false, Ordering::Release);
     let previous = frame(&sb).unwrap().sequence;
-    a.disconnect();
+    stall_a.store(true, Ordering::Release);
+    a.focus(false).unwrap();
+    let began = std::time::Instant::now();
     expect_one_disconnect(&rx_a).await;
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(!a.is_connected());
     assert!(shared.slot_for(a.stream_id()).lock().pending.is_empty());
     timeout(Duration::from_secs(5), async {
         while !frame(&sb).is_some_and(|f| f.sequence > previous) {
@@ -677,7 +870,12 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     })
     .await
     .unwrap();
-    manager.disconnect_host_sessions(&record.host_id);
+    // A burst cannot grow unbounded behind a stalled writer.
+    stall_b.store(true, Ordering::Release);
+    let accepted = (0..4096)
+        .take_while(|_| b.send_mouse_move(0.5, 0.5).is_ok())
+        .count();
+    assert!(accepted > 0 && accepted <= 129);
     expect_one_disconnect(&rx_b).await;
     assert!(apps.inspect_window(&sb.window.window_id).is_some());
     server.shutdown().await;
