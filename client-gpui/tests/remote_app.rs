@@ -67,7 +67,7 @@ async fn client_launches_and_attaches_two_remote_apps_simultaneously() {
 
     let desktop = Arc::new(MockDesktopBackend::default());
     let mock_apps = Arc::new(MockRemoteAppBackend::with_sample_apps());
-    let mut rt = HostRuntime::new(store, state.clone(), desktop, false, None);
+    let mut rt = HostRuntime::new(store, state.clone(), desktop, None);
     rt.remote_app_backend = mock_apps.clone();
     let rt = Arc::new(rt);
 
