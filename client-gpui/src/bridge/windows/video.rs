@@ -29,7 +29,7 @@ use windows::{
 };
 
 use crate::bridge::{
-    BridgeEvent, IncomingFrame, NetworkNeedIdrEvent, SharedBridgeState, VideoSignalSnapshot,
+    BridgeEvent, DecoderMetrics, IncomingFrame, NetworkNeedIdrEvent, SharedBridgeState, VideoSignalSnapshot,
     annexb::{Admission, Gate},
 };
 
@@ -56,7 +56,17 @@ struct Queue {
     queued_epoch: Option<u32>,
     stopped: bool,
     drops: u64,
+    queue_full: u64,
     peak_us: u64,
+}
+
+impl Queue {
+    // The transport epoch is a wrapping 24-bit serial number.
+    fn stale(&self, epoch: u32) -> bool {
+        self.queued_epoch.is_some_and(|last| {
+            last != 0 && (epoch == 0 || (epoch.wrapping_sub(last) & 0xff_ffff) >= 0x80_0000)
+        })
+    }
 }
 
 struct Shared {
@@ -106,11 +116,16 @@ impl NetworkVideo {
     /// Returns false when the decoder has fallen too far behind.
     pub fn push(&self, codec: VideoCodec, data: &[u8], pts_us: u64, tag: u64, idr: bool) -> bool {
         let mut queue = self.shared.queue.lock();
-        if queue.stopped || queue.units.len() >= MAX_QUEUE {
+        let epoch = (tag >> 16) as u32 & 0xff_ffff;
+        if queue.stopped || queue.stale(epoch) {
+            return false;
+        }
+        if queue.units.len() >= MAX_QUEUE {
+            queue.queue_full += 1;
             queue.drops += 1;
             return false;
         }
-        queue.queued_epoch = Some((tag >> 16) as u32);
+        queue.queued_epoch = Some(epoch);
         queue.units.push_back(Unit {
             codec,
             data: data.to_vec(),
@@ -126,17 +141,21 @@ impl NetworkVideo {
     /// Drops all work except that of `keep`, which may already have arrived.
     pub fn discard(&self, keep: u32) {
         let mut queue = self.shared.queue.lock();
-        if keep != 0 && queue.queued_epoch == Some(keep) {
+        if keep != 0 && (queue.queued_epoch == Some(keep) || queue.stale(keep)) {
             return;
         }
         queue.units.clear();
         queue.generation += 1;
-        queue.queued_epoch = None;
+        queue.queued_epoch = (keep != 0).then_some(keep);
     }
 
-    pub fn take_metrics(&self) -> (u64, u64) {
+    pub fn take_metrics(&self) -> DecoderMetrics {
         let mut queue = self.shared.queue.lock();
-        (queue.drops, std::mem::take(&mut queue.peak_us))
+        DecoderMetrics {
+            drops: queue.drops,
+            queue_full: queue.queue_full,
+            peak_us: std::mem::take(&mut queue.peak_us),
+        }
     }
 }
 
@@ -704,6 +723,34 @@ impl Decoder {
 mod tests {
     use super::super::synthetic::{self, CHROMA, LUMA};
     use super::*;
+
+    #[test]
+    fn queue_pressure_excludes_stale_and_stopped_work() {
+        let video = NetworkVideo {
+            shared: Arc::new(Shared {
+                queue: Mutex::default(),
+                wake: Condvar::new(),
+            }),
+            thread: None,
+        };
+        let push = |epoch: u64| video.push(VideoCodec::H264, &[1], 0, epoch << 16, true);
+        for epoch in 2..=4 {
+            video.discard(epoch as u32);
+            for _ in 0..MAX_QUEUE {
+                assert!(push(epoch));
+            }
+            assert!(!push(epoch - 1));
+            for _ in 0..5 {
+                assert!(!push(epoch));
+            }
+            let metrics = video.take_metrics();
+            assert_eq!(metrics.queue_full, 5 * (epoch - 1));
+            assert_eq!(metrics.drops, metrics.queue_full);
+        }
+        video.shared.queue.lock().stopped = true;
+        assert!(!push(4));
+        assert_eq!(video.take_metrics().queue_full, 15);
+    }
 
     /// The centre of each half, away from coding artefacts at the edge.
     fn check(frame: &VideoFrame, width: u32, height: u32) {

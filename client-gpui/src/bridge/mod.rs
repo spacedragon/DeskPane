@@ -430,6 +430,15 @@ pub enum BridgeEvent {
     NetworkNeedIdr(NetworkNeedIdrEvent),
 }
 
+/// Native decoder counters since open, plus the peak since the last read.
+/// Queue-full rejections are already included in drops.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecoderMetrics {
+    pub drops: u64,
+    pub queue_full: u64,
+    pub peak_us: u64,
+}
+
 #[derive(Default)]
 pub struct FrameSlotState {
     pub decoded_ltr: Option<(u32, u16)>,

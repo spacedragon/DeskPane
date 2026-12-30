@@ -2661,14 +2661,12 @@ async fn handle_control_session<S>(
     // The dedicated display survives a reconnect within its grace period.
     let mut virtual_updates = virtual_display.as_ref().map(|vd| vd.subscribe());
     let mut virtual_id: Option<String> = None;
-    // The Host checks for an empty display topology on connect and whenever
-    // the OS display topology changes mid-session, unless the visitor manually
-    // removed the virtual display or we already reported this headless episode.
+    // Poll monitor paths independently of GDI geometry. While an absence
+    // is outstanding, look only for the monitor's return (no repeated wake).
     let mut explicit_exit = false;
     let mut look_for_display = virtual_display.is_some();
     let mut alone_reported = false;
     let mut vd_manually_removed = false;
-    let mut topology_rechecks: u8 = 0;
     let mut looking: Option<std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>>> = None;
     if let Some(vd) = virtual_display.as_ref() {
         let resumed = match virtual_requests.as_ref() {
@@ -2992,11 +2990,17 @@ async fn handle_control_session<S>(
                 return;
             }
         }
-        if !(look_for_display && host_control_enabled && display_control) {
+        if !look_for_display || vd_manually_removed || !host_control_enabled || !display_control {
             looking = None;
         } else if let Some(vd) = virtual_display.as_ref().filter(|_| looking.is_none()) {
-            let desktop = desktop.clone();
-            looking = Some(Box::pin(vd.without_display(hello.client_id.clone(), move || desktop.wake_displays())));
+            // Both path queries run off the session loop. A slow driver must
+            // not block heartbeats, loss of control or manual removal.
+            if alone_reported {
+                looking = Some(Box::pin(vd.display_returned()));
+            } else {
+                let desktop = desktop.clone();
+                looking = Some(Box::pin(vd.without_display(hello.client_id.clone(), move || desktop.wake_displays())));
+            }
         }
 
         // Drain old copies as refusals before reading another command. They
@@ -3267,7 +3271,6 @@ async fn handle_control_session<S>(
                                     break;
                                 }
                                 look_for_display = false;
-                                topology_rechecks = 0;
                                 vd_manually_removed = request.mode.is_none();
                                 // Runs apart from this loop, which must keep
                                 // answering heartbeats. The result arrives as an update.
@@ -4102,6 +4105,7 @@ async fn handle_control_session<S>(
                             file_transfer_enabled = false;
                         }
                         HostControlCommand::RefreshDisplays => {
+                            look_for_display |= virtual_id.is_none();
                             if let Ok(latest) = desktop.list_displays() {
                                 if latest != displays {
                                     displays = latest;
@@ -4165,34 +4169,28 @@ async fn handle_control_session<S>(
                         }
                         virtual_id = Some(id);
                     }
+                    look_for_display = false;
                     if !status.alone {
                         alone_reported = false;
                     }
                 } else if mine || update.owner.is_none() {
                     virtual_id = None;
-                    if status.state == deskpane_protocol::VirtualDisplayState::Off
-                        && !vd_manually_removed
-                        && !alone_reported
-                        && !status.alone
-                    {
-                        topology_rechecks = topology_rechecks.max(1);
-                    }
+                    look_for_display = status.state == deskpane_protocol::VirtualDisplayState::Off;
                 }
                 if let Some(reason) = status.reason.take() {
                     status.reason = Some(session_diagnostic(reason.as_str(), diagnostic_ids).to_owned());
                 }
                 outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(status)));
             }
-            none = async {
+            topology = async {
                 match looking.as_mut() {
                     Some(look) => look.await,
                     None => std::future::pending().await,
                 }
             } => {
                 look_for_display = false;
-                if let Some(mut status) = none {
-                    alone_reported = true;
-                    topology_rechecks = 0;
+                if let Some(mut status) = topology {
+                    alone_reported = status.alone;
                     if let Some(reason) = status.reason.take() {
                         status.reason = Some(session_diagnostic(reason.as_str(), diagnostic_ids).to_owned());
                     }
@@ -4200,9 +4198,11 @@ async fn handle_control_session<S>(
                 }
             }
             _ = display_poll.tick() => {
+                // A placeholder may have the same name and dimensions before
+                // and after the last physical target becomes unavailable.
+                look_for_display |= virtual_id.is_none();
                 if let Ok(latest) = desktop.list_displays() {
-                    let changed = latest != displays;
-                    if changed {
+                    if latest != displays {
                         displays = latest;
                         let preferred = selected_display_id
                             .clone()
@@ -4224,24 +4224,6 @@ async fn handle_control_session<S>(
                             selected_display_id: selected_display_id.clone(),
                             layout_revision,
                         })));
-                    }
-                    if !vd_manually_removed && virtual_id.is_none() {
-                        if let Some(vd) = virtual_display.as_ref() {
-                            if changed && alone_reported && !displays.is_empty() && vd.has_other_display().await {
-                                alone_reported = false;
-                            }
-                            if !alone_reported && looking.is_none() {
-                                if changed {
-                                    look_for_display = true;
-                                    topology_rechecks = 3;
-                                } else if displays.is_empty() {
-                                    look_for_display = true;
-                                } else if topology_rechecks > 0 {
-                                    topology_rechecks -= 1;
-                                    look_for_display = true;
-                                }
-                            }
-                        }
                     }
                 }
             }

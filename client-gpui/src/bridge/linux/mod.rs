@@ -118,11 +118,11 @@ impl NativeBridge {
         }
     }
 
-    pub fn take_video_metrics(&self) -> (u64, u64) {
+    pub fn take_video_metrics(&self) -> DecoderMetrics {
         self.video
             .lock()
             .get(&0)
-            .map_or((0, 0), |v| v.take_metrics())
+            .map_or_else(DecoderMetrics::default, |v| v.take_metrics())
     }
 
     pub fn push_network_video_au(

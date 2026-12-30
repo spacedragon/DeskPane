@@ -160,7 +160,7 @@ unsafe extern "C" {
         label: *const c_char,
     ) -> i32;
     fn dp_mac_network_video_discard(handle: *mut c_void, keep: u32);
-    fn dp_mac_network_video_metrics(handle: *mut c_void, peak: *mut u64) -> u64;
+    fn dp_mac_network_video_metrics_v2(handle: *mut c_void, peak: *mut u64, full: *mut u64) -> u64;
     fn dp_mac_network_video_push_au(
         handle: *mut c_void,
         stream_id: u16,
@@ -631,10 +631,12 @@ impl NativeBridge {
         unsafe { dp_mac_network_video_discard(self.handle, keep.unwrap_or_default()) };
     }
 
-    pub fn take_video_metrics(&self) -> (u64, u64) {
-        let mut peak = 0;
-        let drops = unsafe { dp_mac_network_video_metrics(self.handle, &mut peak) };
-        (drops, peak)
+    pub fn take_video_metrics(&self) -> DecoderMetrics {
+        let mut metrics = DecoderMetrics::default();
+        metrics.drops = unsafe {
+            dp_mac_network_video_metrics_v2(self.handle, &mut metrics.peak_us, &mut metrics.queue_full)
+        };
+        metrics
     }
 
     pub fn push_network_video_au(

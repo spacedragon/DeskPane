@@ -761,17 +761,48 @@ async fn mid_session_topology_recheck_catches_delayed_target_disconnect() {
     take_control(&mut client).await;
     assert!(said(&mut client).await.iter().all(|s| !s.alone));
 
-    // GDI drops the display first while QDC_ALL_PATHS still transiently reports it connected.
+    // GDI switches to a placeholder first. The target stays connected for
+    // more than the old three extra polls, then disappears without a new list.
     let monitor = host.mock.state().physical.pop().unwrap();
     host.mock.state().off.push(monitor);
-    host.desktop.set_displays(Vec::new());
-    tokio::time::sleep(Duration::from_millis(180)).await;
-    // Now QDC_ALL_PATHS finishes dropping the target.
+    host.mock.state().physical = deskpane_host::virtual_display::mock::State::headless().physical;
+    let mut placeholder = host.desktop.list_displays().unwrap().remove(0);
+    placeholder.width = 1024;
+    placeholder.height = 768;
+    host.desktop.set_displays(vec![placeholder]);
+    next(&mut client, |b| matches!(b, MessageBody::DisplayState(d) if d.displays.len() == 1)).await;
+    tokio::time::sleep(host.runtime.display_poll_interval * 7).await;
+    assert_eq!(host.desktop.wakes(), 0);
     host.mock.state().off.clear();
 
     let alone = status(&mut client, |s| s.alone).await;
     assert_eq!(alone.state, VirtualDisplayState::Off);
     assert!(said(&mut client).await.iter().all(|s| !s.alone));
+}
+
+#[tokio::test]
+async fn unchanged_placeholder_outlasts_delayed_disconnect_and_rearms_on_return() {
+    let host = host();
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    let original = host.desktop.list_displays().unwrap();
+    assert!(!original.is_empty());
+    let monitor = host.mock.state().physical.pop().unwrap();
+    host.mock.state().off.push(monitor.clone());
+    // The GDI list never changes. Keep the target connected for many poll
+    // periods before it vanishes from QueryDisplayConfig as well.
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+    assert_eq!(host.desktop.wakes(), 0);
+    for episode in 1..=2 {
+        host.mock.state().off.clear();
+        let reports = said(&mut client).await;
+        assert_eq!(reports.iter().filter(|s| s.alone).count(), 1, "{reports:?}");
+        assert_eq!(host.desktop.wakes(), episode);
+        host.mock.state().off.push(monitor.clone());
+        status(&mut client, |s| !s.alone && s.state == VirtualDisplayState::Off).await;
+    }
+    assert_eq!(host.desktop.list_displays().unwrap(), original);
+    assert!(host.mock.state().toggles.is_empty());
 }
 
 #[tokio::test]

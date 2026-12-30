@@ -212,19 +212,21 @@ pub struct DecoderSample {
     pub submitted: u64,
     /// Frames emitted by the local decoder during this window.
     pub decoded: u64,
-    /// Frames explicitly dropped by the local decoder during this window.
+    /// Dropped after admission. Excludes queue-full rejections.
     pub drops: u64,
+    /// Current frames refused before submission because the queue was full.
+    pub queue_full: u64,
     /// Window length in seconds.
     pub seconds: f64,
 }
 
 /// Lowers high frame rates while the local decoder genuinely falls behind and
 /// steps back up once active decoding stays healthy, with backoff on repeat
-/// overload. Never lowers a target below `DEFAULT_HZ` (60 fps).
+/// overload. Below 60 fps use smaller steps down to the minimum custom rate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecoderLimit {
     target: u32,
-    divisor: u32,
+    step: u32,
     slow: u8,
     healthy: u32,
     recover_windows: u32,
@@ -235,7 +237,7 @@ impl Default for DecoderLimit {
     fn default() -> Self {
         Self {
             target: 0,
-            divisor: 0,
+            step: 0,
             slow: 0,
             healthy: 0,
             recover_windows: Self::RECOVER_BASE_WINDOWS,
@@ -259,57 +261,73 @@ impl DecoderLimit {
     pub const PROBE_STABLE_WINDOWS: u32 = 10;
 
     pub fn target(&mut self, target: u32) {
-        if self.target != target || self.divisor == 0 {
+        if self.target != target {
             self.reset(target);
         }
     }
 
     /// Resets any active decoder throttle for an explicit user target change.
     pub fn reset(&mut self, target: u32) {
-        *self = Self {
-            target,
-            divisor: 1,
-            slow: 0,
-            healthy: 0,
-            recover_windows: Self::RECOVER_BASE_WINDOWS,
-            probe_active: false,
-        };
+        *self = Self { target, ..Self::default() };
     }
 
     pub fn current(&self, target: u32) -> u32 {
-        if target == self.target && self.divisor > 1 && target > DEFAULT_HZ {
-            (target / self.divisor).max(DEFAULT_HZ)
-        } else {
-            target
+        if target != self.target {
+            return target;
         }
+        // Preserve integral divisors at high rates. A further three slow
+        // windows at 60 are needed before a 90 fps request can reach 45.
+        let mut rate = target;
+        for divisor in 2..=self.step + 1 {
+            rate = match rate {
+                61.. => (target / divisor).max(DEFAULT_HZ),
+                46.. => 45,
+                31.. => 30,
+                _ => u32::from(CUSTOM_MIN_FPS),
+            };
+        }
+        rate
+    }
+
+    /// Preserve the cap and retry backoff, but require fresh evidence after a gap.
+    pub fn interrupt(&mut self) {
+        self.slow = 0;
+        self.healthy = 0;
     }
 
     /// One unified ~1-second sample. Returns true when the effective cap
-    /// changed (stepped down or stepped back up). Up to 60 fps the Host and
-    /// network decide, as they always did.
+    /// changed (stepped down or stepped back up).
     pub fn observe(&mut self, sample: DecoderSample) -> bool {
-        if self.divisor == 0 || sample.seconds <= 0.0 || !sample.seconds.is_finite() {
+        // A delayed UI tick still measures a valid interval. A long pause
+        // (e.g. system sleep) cannot establish continuous pressure or health.
+        if self.target <= u32::from(CUSTOM_MIN_FPS) || !(0.95..=5.0).contains(&sample.seconds) {
+            self.interrupt();
             return false;
         }
         let current = self.current(self.target);
         let submitted_fps = sample.submitted as f64 / sample.seconds;
         let decoded_fps = sample.decoded as f64 / sample.seconds;
         let deficit = sample.submitted.saturating_sub(sample.decoded);
-        let behind = submitted_fps > Self::OVERLOAD_MIN_FPS
-            && ((deficit >= Self::OVERLOAD_MIN_DEFICIT
-                && decoded_fps < submitted_fps * Self::OVERLOAD_RATIO)
-                || (sample.drops >= Self::DROP_OVERLOAD_MIN
-                    && decoded_fps < submitted_fps * Self::DROP_OVERLOAD_RATIO));
+        // A saturated queue can decode every admitted frame. It can even
+        // starve the decoder of new work while waiting for a fresh keyframe.
+        let saturated = sample.queue_full >= Self::DROP_OVERLOAD_MIN
+            && sample.queue_full as f64 / sample.seconds >= 2.0;
+        let behind = saturated
+            || (submitted_fps > Self::OVERLOAD_MIN_FPS.min(f64::from(current) * 0.5)
+                && ((deficit >= Self::OVERLOAD_MIN_DEFICIT
+                    && decoded_fps < submitted_fps * Self::OVERLOAD_RATIO)
+                    || (sample.drops >= Self::DROP_OVERLOAD_MIN
+                        && decoded_fps < submitted_fps * Self::DROP_OVERLOAD_RATIO)));
 
         if behind {
             self.healthy = 0;
-            if current <= DEFAULT_HZ {
+            if current <= u32::from(CUSTOM_MIN_FPS) {
                 self.slow = 0;
                 return false;
             }
             self.slow += 1;
             if self.slow >= Self::OVERLOAD_WINDOWS {
-                self.divisor += 1;
+                self.step += 1;
                 self.slow = 0;
                 if self.probe_active {
                     self.probe_active = false;
@@ -322,26 +340,25 @@ impl DecoderLimit {
         }
 
         self.slow = 0;
-        let active_healthy = submitted_fps >= Self::RECOVER_MIN_FPS
+        let active_healthy = submitted_fps >= Self::RECOVER_MIN_FPS.min(f64::from(current) * 0.8)
             && sample.drops == 0
+            && sample.queue_full == 0
             && (decoded_fps >= submitted_fps * Self::RECOVER_RATIO
                 || deficit <= Self::RECOVER_MAX_DEFICIT);
         if !active_healthy {
-            if sample.drops > 0 {
-                self.healthy = 0;
-            }
+            self.healthy = 0;
             return false;
         }
 
         self.healthy = self.healthy.saturating_add(1);
         if self.probe_active && self.healthy >= Self::PROBE_STABLE_WINDOWS {
             self.probe_active = false;
-            if self.divisor == 1 {
+            if self.step == 0 {
                 self.recover_windows = Self::RECOVER_BASE_WINDOWS;
             }
         }
-        if self.divisor > 1 && self.healthy >= self.recover_windows {
-            self.divisor -= 1;
+        if self.step > 0 && self.healthy >= self.recover_windows {
+            self.step -= 1;
             self.healthy = 0;
             self.probe_active = true;
             return true;
@@ -462,11 +479,11 @@ mod tests {
     }
 
     fn sample(submitted: u64, decoded: u64, drops: u64) -> DecoderSample {
-        DecoderSample { submitted, decoded, drops, seconds: 1.0 }
+        DecoderSample { submitted, decoded, drops, queue_full: 0, seconds: 1.0 }
     }
 
     #[test]
-    fn a_slow_decoder_lowers_only_high_rates() {
+    fn only_consecutive_overload_lowers_the_current_target() {
         let mut d = DecoderLimit::default();
         assert!(!d.observe(sample(120, 10, 0)));
         d.target(120);
@@ -476,14 +493,46 @@ mod tests {
         assert_eq!(d.current(120), 120);
         assert_eq!([80, 80, 80].map(|fps| d.observe(sample(120, fps, 0))), [false, false, true]);
         assert_eq!(d.current(120), 60);
-        for _ in 0..9 {
-            assert!(!d.observe(sample(60, 20, 0)));
-        }
         // The same target keeps the result, another one starts over.
         d.target(120);
         assert_eq!((d.current(120), d.current(90)), (60, 90));
         d.target(90);
         assert_eq!(d.current(90), 90);
+    }
+
+    #[test]
+    fn steady_90_fps_keeps_the_requested_rate_across_window_boundaries() {
+        let mut d = DecoderLimit::default();
+        d.target(90);
+        for decoded in [89, 90, 91].into_iter().cycle().take(90) {
+            assert!(!d.observe(sample(90, decoded, 0)));
+            assert_eq!(d.current(90), 90);
+        }
+    }
+
+    #[test]
+    fn idle_or_invalid_samples_break_both_streaks_but_keep_the_current_limit() {
+        let mut d = DecoderLimit::default();
+        let slow = sample(90, 50, 0);
+        let healthy = sample(60, 60, 0);
+        for gap in [
+            sample(0, 0, 0),
+            sample(10, 10, 0),
+            DecoderSample { seconds: f64::NAN, ..healthy },
+            DecoderSample { seconds: 10.0, ..healthy },
+        ] {
+            d.reset(90);
+            for s in [slow, slow, gap, slow, slow] {
+                assert!(!d.observe(s));
+            }
+            assert!(d.observe(slow));
+            for _ in 1..DecoderLimit::RECOVER_BASE_WINDOWS {
+                assert!(!d.observe(healthy));
+            }
+            assert!(!d.observe(gap));
+            assert!(!d.observe(healthy));
+            assert_eq!(d.current(90), 60);
+        }
     }
 
     #[test]
@@ -501,21 +550,15 @@ mod tests {
     }
 
     #[test]
-    fn sustained_overload_at_90fps_floors_at_60_and_recovers_stably() {
+    fn sustained_overload_at_90fps_steps_to_60_and_recovers_stably() {
         let mut d = DecoderLimit::default();
         d.target(90);
-        // Three consecutive overloaded windows step 90 -> 60 (never 45).
+        // Three consecutive overloaded windows step 90 -> 60.
         assert_eq!(
             [0, 1, 2].map(|_| d.observe(sample(90, 55, 0))),
             [false, false, true]
         );
         assert_eq!(d.current(90), 60);
-
-        // Staying overloaded at 60 neither drops below 60 nor recovers to 90.
-        for _ in 0..12 {
-            assert!(!d.observe(sample(60, 35, 0)));
-            assert_eq!(d.current(90), 60);
-        }
 
         // Idle desktop does not prematurely bounce back up.
         for _ in 0..15 {
@@ -535,6 +578,43 @@ mod tests {
         for _ in 0..15 {
             assert!(!d.observe(sample(90, 89, 0)));
             assert_eq!(d.current(90), 90);
+        }
+    }
+
+    #[test]
+    fn decoder_with_capacity_45_is_protected_and_can_recover_to_90() {
+        let mut d = DecoderLimit::default();
+        d.target(90);
+        let full = DecoderSample { queue_full: 6, ..sample(45, 45, 0) };
+        for (window, rate) in [(full, 60), (sample(60, 45, 15), 45)] {
+            assert_eq!([window; 3].map(|s| d.observe(s)), [false, false, true]);
+            assert_eq!(d.current(90), rate);
+        }
+        for rate in [45, 60] {
+            for _ in 1..DecoderLimit::RECOVER_BASE_WINDOWS {
+                assert!(!d.observe(sample(rate, rate, 0)));
+            }
+            assert!(d.observe(sample(rate, rate, 0)));
+        }
+        assert_eq!(d.current(90), 90);
+    }
+
+    #[test]
+    fn minimum_rate_can_recover_but_never_exceeds_a_new_user_limit() {
+        let mut d = DecoderLimit::default();
+        d.target(90);
+        for _ in 0..20 {
+            d.observe(DecoderSample { queue_full: 5, ..sample(10, 10, 0) });
+        }
+        assert_eq!(d.current(90), 15);
+        for _ in 0..DecoderLimit::RECOVER_BASE_WINDOWS {
+            d.observe(sample(15, 15, 0));
+        }
+        assert_eq!(d.current(90), 30);
+        d.target(24);
+        for _ in 0..30 {
+            assert!(!d.observe(sample(24, 24, 0)));
+            assert_eq!(d.current(24), 24);
         }
     }
 

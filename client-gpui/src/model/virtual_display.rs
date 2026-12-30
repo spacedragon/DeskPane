@@ -134,6 +134,7 @@ pub struct AutoApply {
     alone_done: bool,
     manual_closed: bool,
     blocked: bool,
+    pending: bool,
 }
 
 impl AutoApply {
@@ -143,15 +144,16 @@ impl AutoApply {
 
     pub fn note_manual_request(&mut self, remove: bool) {
         self.connect_done = true;
-        if remove {
-            self.manual_closed = true;
-            self.alone_done = true;
-        } else {
-            self.manual_closed = false;
-        }
+        self.manual_closed = remove;
+        self.pending = !remove;
     }
 
     pub fn observe_status(&mut self, status: &VirtualDisplayStatus) {
+        // An Off report can race the first acknowledgment of a saved or
+        // manual request. Do not submit again in that interval.
+        if status.state != VirtualDisplayState::Off {
+            self.pending = false;
+        }
         match status.state {
             VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => {
                 self.blocked = true;
@@ -174,30 +176,21 @@ impl AutoApply {
         if self.manual_closed || self.blocked {
             return OnConnect::Done;
         }
-        let Some(status) = status else {
+        if self.pending || self.alone_done {
             return OnConnect::Wait;
-        };
-        match status.state {
-            VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => {
-                self.blocked = true;
-                OnConnect::Done
-            }
-            VirtualDisplayState::Active | VirtualDisplayState::Starting => OnConnect::Wait,
-            VirtualDisplayState::Off if !can_manage => OnConnect::Wait,
-            VirtualDisplayState::Off if pref.enabled && !self.connect_done => {
-                self.connect_done = true;
-                if status.alone {
-                    self.alone_done = true;
-                }
-                OnConnect::Start(pref.layout)
-            }
-            VirtualDisplayState::Off if status.alone && !self.alone_done => {
-                self.connect_done = true;
-                self.alone_done = true;
-                OnConnect::Start(VirtualDisplayLayout::Extend)
-            }
-            VirtualDisplayState::Off => OnConnect::Wait,
         }
+        let pref = VirtualDisplayPreference { enabled: pref.enabled && !self.connect_done, ..pref };
+        let action = on_connect(status, pref, can_manage);
+        match action {
+            OnConnect::Start(_) => {
+                self.connect_done = true;
+                self.alone_done = status.is_some_and(|s| s.alone);
+                self.pending = true;
+            }
+            OnConnect::Done => self.blocked = true,
+            OnConnect::Wait => {}
+        }
+        action
     }
 }
 
@@ -635,6 +628,7 @@ mod tests {
         assert_eq!(auto.next(Some(&none(Starting)), off_pref, true), OnConnect::Wait);
         assert_eq!(auto.next(Some(&none(Active)), off_pref, true), OnConnect::Wait);
 
+        auto.observe_status(&none(Active));
         // Physical display returns (alone = false) and VD goes off externally -> can recover again.
         auto.observe_status(&normal_off);
         assert_eq!(auto.next(Some(&normal_off), off_pref, true), OnConnect::Wait);
@@ -653,6 +647,10 @@ mod tests {
         let on_pref = VirtualDisplayPreference { enabled: true, layout: ReplaceOnly, ..off_pref };
         assert_eq!(auto.next(Some(&normal_off), on_pref, true), OnConnect::Start(ReplaceOnly));
         assert_eq!(auto.next(Some(&normal_off), on_pref, true), OnConnect::Wait);
+
+        // The headless report raced the acknowledgment of the saved request.
+        auto.observe_status(&alone_off);
+        assert_eq!(auto.next(Some(&alone_off), on_pref, true), OnConnect::Wait);
 
         // Failed or Unavailable blocks auto-retry loops.
         for bad in [Failed, Unavailable] {

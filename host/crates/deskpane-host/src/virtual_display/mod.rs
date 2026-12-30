@@ -549,16 +549,6 @@ impl Manager {
         }
     }
 
-    /// True when at least one non-DeskPane monitor is active or connected.
-    /// Query errors default to `true` so transient failures never claim an empty Host.
-    pub fn has_other_display(&mut self) -> bool {
-        let active = self.backend.outputs().map(|all| !alone(&all)).unwrap_or(true);
-        if active {
-            return true;
-        }
-        self.backend.connected().map(|c| !c.is_empty()).unwrap_or(true)
-    }
-
     /// What to tell `client` if one fresh reading shows no display at all:
     /// no monitor on or off, real or of another program, only at most the
     /// placeholder of Windows. `None` if there is a display.
@@ -1518,8 +1508,19 @@ impl VirtualDisplays {
         self.run(|m| m.current()).await
     }
 
-    pub async fn has_other_display(&self) -> bool {
-        self.run(|m| m.has_other_display()).await
+    /// End a reported absence only on positive evidence. An error or an
+    /// owned display is not evidence that a monitor has returned.
+    pub async fn display_returned(&self) -> Option<VirtualDisplayStatus> {
+        self.run(|m| {
+            if m.lease.is_some() {
+                return None;
+            }
+            let outputs = m.backend.outputs().ok()?;
+            if alone(&outputs) && m.backend.connected().ok()?.is_empty() {
+                return None;
+            }
+            Some(m.current())
+        }).await
     }
 
     /// Looks until it is certain whether the Host has any display, and returns
