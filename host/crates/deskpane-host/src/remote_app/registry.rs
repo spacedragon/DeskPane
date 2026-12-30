@@ -248,14 +248,29 @@ impl RemoteAppRegistry {
         };
         pending.retain(|hook| !hook());
         let mut inner = self.inner.lock().unwrap();
-        inner.draining = false;
         inner.pending_releases.extend(pending);
-        if !inner.pending_releases.is_empty() {
-            inner.controller_client_id = None;
-            Self::publish_grants(&mut inner);
-            return false;
+        if inner.pending_releases.is_empty() {
+            inner.draining = false;
+            return true;
         }
-        true
+
+        // A single connection can fail cleanup while sibling windows and
+        // the desktop still hold other keys. A grant is client-wide, so a
+        // failure that revokes it must also drain every remaining sibling.
+        let mut siblings = inner
+            .controller_client_id
+            .as_deref()
+            .map(|id| Self::collect_revoke_hooks(&inner, id))
+            .unwrap_or_default();
+        inner.controller_client_id = None;
+        inner.control_generation = next_generation(inner.control_generation);
+        drop(inner);
+        siblings.retain(|hook| !hook());
+        let mut inner = self.inner.lock().unwrap();
+        inner.pending_releases.extend(siblings);
+        inner.draining = false;
+        Self::publish_grants(&mut inner);
+        false
     }
 
     /// Registers an active full-desktop session without a custom revoke hook (for unit tests).
@@ -302,7 +317,9 @@ impl RemoteAppRegistry {
             client_id: client_id.to_string(),
             on_revoke,
         });
-        if drained && !inner.paused && inner.controller_client_id.is_none() {
+        // A paired desktop may connect while the Host is paused. Reserve
+        // the vacant slot as usual, but every input gate still checks paused.
+        if drained && inner.controller_client_id.is_none() {
             inner.controller_client_id = Some(client_id.to_string());
             Self::publish_grants(&mut inner);
         }
@@ -527,10 +544,7 @@ impl RemoteAppRegistry {
             None if !drained => true,
             None => {
                 inner.controller_client_id = Some(client_id.clone());
-                inner.control_generation = next_generation(inner.control_generation);
-                inner
-                    .desktop_grant_tx
-                    .send_replace((inner.controller_client_id.clone(), inner.control_generation));
+                Self::publish_grants(&mut inner);
                 false
             }
             Some(holder) if holder == client_id => false,
@@ -885,6 +899,79 @@ mod tests {
         assert_eq!(reg.controller_client_id(), None);
         reg.close_client("a");
         assert!(reg.desktop_takeover("desk", "a").is_none());
+    }
+
+    #[test]
+    fn failed_disconnect_releases_every_sibling_before_new_input() {
+        use std::sync::atomic::AtomicBool;
+        let reg = RemoteAppRegistry::new();
+        let can_release = Arc::new(AtomicBool::new(false));
+        let old_key = Arc::new(AtomicBool::new(true));
+        let late_release = Arc::new(AtomicBool::new(false));
+        let sibling = {
+            let can_release = can_release.clone();
+            let old_key = old_key.clone();
+            let late_release = late_release.clone();
+            let reg = reg.clone();
+            Arc::new(move || {
+                if !can_release.load(Ordering::Acquire) {
+                    return false;
+                }
+                if old_key.swap(false, Ordering::AcqRel)
+                    && reg.controller_client_id().as_deref() == Some("b")
+                {
+                    late_release.store(true, Ordering::Release);
+                }
+                true
+            })
+        };
+        let (a, _, _) = reg
+            .register_app_with_hook("a".into(), "a".into(), "a".into(), None, {
+                let attempts = AtomicUsize::new(0);
+                Arc::new(move || attempts.fetch_add(1, Ordering::AcqRel) > 0)
+            })
+            .unwrap();
+        let (other, _, _) = reg
+            .register_app_with_hook("other".into(), "a".into(), "other".into(), None, sibling)
+            .unwrap();
+        let (_b, grant, _) = reg
+            .register_app("b".into(), "b".into(), "b".into(), None)
+            .unwrap();
+        drop(a);
+        assert!(reg.takeover("b").is_none(), "sibling key is still held");
+        assert!(grant.borrow().read_only);
+        can_release.store(true, Ordering::Release);
+        let gen = reg.takeover("b").unwrap();
+        assert!(!old_key.load(Ordering::Acquire));
+        drop(other);
+        assert!(reg.is_controller("b", gen));
+        assert!(!late_release.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn new_grant_updates_existing_app_and_desktop_for_the_same_client() {
+        let reg = RemoteAppRegistry::new();
+        let (a, _, _) = reg
+            .register_app("a".into(), "a".into(), "a".into(), None)
+            .unwrap();
+        let (_b, mut existing, _) = reg
+            .register_app("b".into(), "b".into(), "b".into(), None)
+            .unwrap();
+        let mut desk = reg.register_desktop("desk", "b");
+        drop(a);
+        assert!(existing.borrow_and_update().read_only);
+        assert_eq!(desk.borrow_and_update().0, None);
+        let (_new, new, _) = reg
+            .register_app("new".into(), "b".into(), "new".into(), None)
+            .unwrap();
+        let grant = *new.borrow();
+        assert!(!grant.read_only);
+        assert_eq!(*existing.borrow_and_update(), grant);
+        assert_eq!(
+            *desk.borrow_and_update(),
+            (Some("b".into()), grant.generation)
+        );
+        assert_eq!(reg.takeover("b"), Some(grant.generation));
     }
 
     #[test]
