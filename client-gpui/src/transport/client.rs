@@ -614,8 +614,8 @@ impl DesktopOutbound {
         self.push_from_ui(msg, None);
     }
 
-    fn push_from_ui(&mut self, mut msg: WireMessage, observed: Option<u64>) {
-        if self.delivery.failed { return; }
+    fn push_from_ui(&mut self, mut msg: WireMessage, observed: Option<u64>) -> bool {
+        if self.delivery.failed { return false; }
         let mut confirmation = None;
         if let MessageBody::ControlState(state) = &mut msg.body {
             // A caller cannot supply its own wire stamp. Bind the UI observation
@@ -653,11 +653,8 @@ impl DesktopOutbound {
             | MessageBody::ClipboardImageOffer(_)
             | MessageBody::ClipboardImageAck(_)
             | MessageBody::FileClipboardUpdate(_)
-            | MessageBody::FileClipboardAck(_) => return,
-            _ => {
-                self.enqueue(msg);
-                return;
-            }
+            | MessageBody::FileClipboardAck(_) => return false,
+            _ => return self.enqueue(msg),
         };
         if sync == Some(false) {
             self.clipboard_disabled = true;
@@ -693,6 +690,7 @@ impl DesktopOutbound {
         if sync == Some(true) && queued {
             self.clipboard_disabled = false;
         }
+        queued
     }
 
     fn confirm(&mut self, revision: u64, enabled: bool) -> Option<FileGrant> {
@@ -1610,12 +1608,16 @@ impl HostSessionClient {
     }
 
     pub fn send(&self, msg: WireMessage) {
+        self.try_send(msg);
+    }
+
+    pub(crate) fn try_send(&self, msg: WireMessage) -> bool {
         let guard = self.active.lock();
-        if let Some(handle) = guard.as_ref() {
-            handle.input_times.lock().push(&msg);
-            handle.outbound.lock().push(msg);
-            handle.outbound_notify.notify_one();
-        }
+        let Some(handle) = guard.as_ref() else { return false };
+        handle.input_times.lock().push(&msg);
+        let accepted = handle.outbound.lock().push_from_ui(msg, None);
+        handle.outbound_notify.notify_one();
+        accepted
     }
 
     pub fn send_batch(&self, msgs: Vec<WireMessage>) {

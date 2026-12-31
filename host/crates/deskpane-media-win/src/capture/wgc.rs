@@ -43,6 +43,18 @@ pub struct WindowCompositeLayout {
     pub popups: Vec<CompositePlacement>,
 }
 
+#[cfg(any(windows, test))]
+fn popup_cursor_origin(
+    mode: deskpane_protocol::StreamCursorMode,
+    canvas: RemoteWindowRect,
+    popup: &CompositePlacement,
+) -> Option<(i32, i32)> {
+    mode.draws_host_cursor().then_some((
+        canvas.x + popup.dst_x as i32,
+        canvas.y + popup.dst_y as i32,
+    ))
+}
+
 pub fn align_even_dim(dim: u32) -> u32 {
     let clamped = dim.clamp(MIN_WINDOW_CAPTURE_DIM, MAX_WINDOW_CAPTURE_DIM);
     if clamped.is_multiple_of(2) {
@@ -233,6 +245,7 @@ mod win_impl {
         _item: GraphicsCaptureItem,
         frame_pool: Direct3D11CaptureFramePool,
         session: GraphicsCaptureSession,
+        cursor_mode: StreamCursorMode,
         closed_flag: Arc<AtomicBool>,
         pool_size: SizeInt32,
         canvas_texture: Option<ID3D11Texture2D>,
@@ -357,6 +370,7 @@ mod win_impl {
                 _item: item,
                 frame_pool,
                 session,
+                cursor_mode,
                 closed_flag,
                 pool_size: initial_size,
                 canvas_texture: None,
@@ -364,6 +378,19 @@ mod win_impl {
                 last_composite_rect: main_rect,
                 qpc_freq: query_qpc_freq(),
             })
+        }
+
+        pub fn set_cursor_mode(&mut self, mode: StreamCursorMode) -> Option<StreamCursorMode> {
+            if self.cursor_mode != mode {
+                let _ = self.session.SetIsCursorCaptureEnabled(mode.draws_host_cursor());
+                // Trust the readback. Suppression can fail even with the property present.
+                self.cursor_mode = match self.session.IsCursorCaptureEnabled() {
+                    Ok(true) => StreamCursorMode::RemoteOnly,
+                    Ok(false) if mode == StreamCursorMode::LocalSynced => mode,
+                    _ => return None,
+                };
+            }
+            Some(self.cursor_mode)
         }
 
         pub fn device(&self) -> &ID3D11Device {
@@ -593,7 +620,10 @@ mod win_impl {
 
             // Composite each strictly-owned popup/menu/dialog via PrintWindow (isolated to that HWND only).
             for popup in &layout.popups {
-                if let Some((pw, ph, bgra)) = capture_owned_popup_bgra(HWND(popup.hwnd as *mut c_void), popup.width, popup.height) {
+                let origin = super::popup_cursor_origin(self.cursor_mode, layout.composite_rect, popup);
+                if let Some((pw, ph, bgra)) = capture_owned_popup_bgra(
+                    HWND(popup.hwnd as *mut c_void), popup.width, popup.height, origin,
+                ) {
                     let dst_box = D3D11_BOX {
                         left: popup.dst_x,
                         top: popup.dst_y,
@@ -842,7 +872,37 @@ mod win_impl {
         select_wgc_owned_popups(main_hwnd.0 as usize as u64, &ctx.nodes, self_pid, fg)
     }
 
-    fn capture_owned_popup_bgra(hwnd: HWND, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+    // PrintWindow overwrites the WGC pointer, including where an owned
+    // menu extends beyond the parent. Clip the icon to this popup's DIB.
+    fn draw_popup_cursor(dc: windows::Win32::Graphics::Gdi::HDC, origin: (i32, i32)) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, ICONINFO,
+        };
+        let mut cursor = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if GetCursorInfo(&mut cursor).is_err() || cursor.flags != CURSOR_SHOWING {
+                return;
+            }
+            let icon = HICON::from(cursor.hCursor);
+            let mut info = ICONINFO::default();
+            if GetIconInfo(icon, &mut info).is_err() {
+                return;
+            }
+            let x = cursor.ptScreenPos.x - origin.0 - info.xHotspot as i32;
+            let y = cursor.ptScreenPos.y - origin.1 - info.yHotspot as i32;
+            let _ = DrawIconEx(dc, x, y, icon, 0, 0, 0, None, DI_NORMAL);
+            for bitmap in [info.hbmMask, info.hbmColor] {
+                if !bitmap.is_invalid() {
+                    let _ = DeleteObject(bitmap);
+                }
+            }
+        }
+    }
+
+    fn capture_owned_popup_bgra(hwnd: HWND, width: u32, height: u32, cursor_origin: Option<(i32, i32)>) -> Option<(u32, u32, Vec<u8>)> {
         if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return None;
         }
@@ -868,6 +928,10 @@ mod win_impl {
             let prev = SelectObject(mem_dc, dib);
             let ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
             let out = if ok && !bits.is_null() {
+                if let Some(origin) = cursor_origin {
+                    draw_popup_cursor(mem_dc, origin);
+                }
+                let _ = windows::Win32::Graphics::Gdi::GdiFlush();
                 let len = (width as usize) * (height as usize) * 4;
                 let mut buf = std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec();
                 for px in buf.as_chunks_mut::<4>().0 {
@@ -907,6 +971,22 @@ pub use win_impl::WgcCaptureBackend;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_cursor_on_a_menu_spanning_the_parent_edge_uses_popup_coordinates() {
+        use deskpane_protocol::StreamCursorMode::{LocalSynced, RemoteOnly};
+        let main = RemoteWindowRect { x: -400, y: 10, width: 400, height: 400 };
+        let menu = OwnedPopupRect {
+            hwnd: 1,
+            rect: RemoteWindowRect { x: -50, y: 30, width: 140, height: 90 },
+        };
+        let layout = compute_composite_layout(main, &[menu]).unwrap();
+        let origin = |mode| popup_cursor_origin(mode, layout.composite_rect, &layout.popups[0]);
+        assert_eq!(origin(LocalSynced), None);
+        let (left, top) = origin(RemoteOnly).unwrap();
+        assert_eq!((-10 - left, 50 - top), (40, 20));
+        assert_eq!((20 - left, 50 - top), (70, 20));
+    }
 
     #[test]
     fn composite_layout_keeps_even_dimensions_and_includes_owned_menus_and_dialogs() {

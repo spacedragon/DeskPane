@@ -54,6 +54,7 @@ pub trait VideoStreamProducerHandle: Send + Sync {
     fn sender_lifetime(&self) -> Option<Box<dyn Send>> { None }
     fn request_idr(&self);
     fn set_fps(&self, _fps: Option<u16>) {}
+    fn set_cursor_mode(&self, _mode: deskpane_protocol::StreamCursorMode) {}
     fn stop(&self);
 }
 
@@ -95,6 +96,14 @@ impl VideoStreamProducerHandle for WindowsProducerHandle {
         if let Ok(guard) = self.inner.lock() {
             if let Some(handle) = guard.as_ref() {
                 handle.request_idr();
+            }
+        }
+    }
+
+    fn set_cursor_mode(&self, mode: deskpane_protocol::StreamCursorMode) {
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(handle) = guard.as_ref() {
+                handle.set_cursor_mode(mode);
             }
         }
     }
@@ -1605,6 +1614,24 @@ impl VideoSink {
         let win_notify = g.window_status_tx.clone();
         let boundary = matches!(event, StreamPipelineEvent::SecureDesktopProtected { .. });
         let (update, win_gen) = match event {
+            StreamPipelineEvent::CursorMode(mode) => {
+                // Only a sent keyframe can open input. Update a pending format
+                // in place, or repeat Running with the already displayed epoch.
+                let Some(format) = g.format.as_mut() else { return true };
+                format.cursor_mode = Some(mode);
+                let mut status = format.clone();
+                if let Some((token, tx)) = win_notify {
+                    if g.window_ready {
+                        status.window_epoch = Some(g.epoch);
+                        let _ = tx.send((token, g.window_generation, status));
+                    }
+                } else if !g.sent.is_empty() {
+                    if let Some((token, tx)) = &g.status_notify {
+                        let _ = tx.send((*token, status));
+                    }
+                }
+                return true;
+            }
             StreamPipelineEvent::Started {
                 stream_id,
                 codec,
@@ -2069,6 +2096,10 @@ impl ActiveVideoStream {
     pub fn window_ready(&self, generation: u64) -> bool {
         let g = lock_gate(&self.gate, "window_ready");
         g.window_ready && g.window_generation == generation
+    }
+
+    pub(crate) fn set_cursor_mode(&self, mode: deskpane_protocol::StreamCursorMode) {
+        self.producer.set_cursor_mode(mode);
     }
 
     pub(crate) fn accepts_window_input(&self, generation: u64, epoch: Option<u32>) -> bool {

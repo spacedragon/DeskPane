@@ -1176,6 +1176,74 @@ fn advance_retry(c: &mut AppController, seconds: u64) {
 }
 
 #[test]
+fn remote_cursor_owner_survives_late_blur_desktop_exit_and_reactivation() {
+    offline(|c, cx, _| {
+        use crate::ui::controller::RemoteCursor;
+        use std::rc::Rc;
+        let (first, second) = (Rc::new(RemoteCursor::default()), Rc::new(RemoteCursor::default()));
+        c.set_remote_cursor_hidden(&first, "host", true);
+        assert!(c.should_hide_cursor());
+        second.moved_inside();
+        second.hidden.set(true);
+        c.set_remote_cursor_hidden(&second, "host", true);
+        c.set_remote_cursor_hidden(&first, "host", false);
+        c.set_session_window_focused(false);
+        assert!(c.should_hide_cursor());
+        c.set_session_window_focused(true);
+        assert!(c.should_hide_cursor());
+        c.exit_desktop_session("test", cx);
+        assert!(c.should_hide_cursor());
+        c.handle_bridge_event(crate::bridge::BridgeEvent::WindowEvent("cursor_restored_outside_window".into()), cx);
+        assert!(!c.should_hide_cursor() && !second.hidden.get());
+        second.hover(true);
+        assert!(!second.over_frame.get(), "a stale hover cannot reclaim the native cursor");
+        assert!(second.moved_inside());
+        c.set_remote_cursor_hidden(&second, "host", true);
+        assert!(c.should_hide_cursor());
+        c.set_remote_cursor_hidden(&second, "host", false);
+        assert!(!c.should_hide_cursor());
+    });
+}
+
+#[test]
+fn automatic_redial_keeps_a_hotplugged_card_cursor_independent_of_network_video() {
+    use crate::model::state::{CursorMode, VideoSourcePreference};
+    offline(|c, cx, net| {
+        c.auto_reconnect = true;
+        c.retry_host_connection();
+        let (link, _) = net.accept(c, cx, Host::new(), 120_000);
+        c.video_router.preference = VideoSourcePreference::Auto;
+        c.video_router.network_video_active = true;
+        c.host_local_synced_cursor = true;
+        c.stream_cursor_mode = Some(deskpane_protocol::StreamCursorMode::LocalSynced);
+        c.cursor_state.mode = CursorMode::LocalSynced;
+        drop(link);
+        disconnected(c, cx, net);
+        assert_eq!(c.stream_cursor_mode, None);
+        assert_eq!(c.cursor_state.mode, CursorMode::RemoteOnly);
+        c.update_video_devices(vec![crate::bridge::VideoDeviceInfo {
+            id: "card".into(), is_external: true, ..Default::default()
+        }]);
+        // The guarded bridge cannot open real devices. Supply the accepted
+        // card selection and first frame that native capture would report.
+        assert_eq!(c.external_capture_card_count(), 1);
+        c.video_router.active_video_device_id = Some("card".into());
+        c.apply_video_signal_snapshot(VideoSignalSnapshot {
+            kind: "active".into(), device_id: Some("card".into()), ..Default::default()
+        });
+        assert!(matches!(c.video_router.on_host_connected(
+            TransportKind::Iroh, true, false, c.external_capture_card_count(),
+        ), crate::model::state::HostConnectedVideoAction::KeepLocal));
+        advance_retry(c, 4);
+        let (_link, _) = net.accept(c, cx, Host::new(), 120_000);
+        assert_eq!(c.active_video_device_id(), Some("card"));
+        assert!(!c.network_video_active());
+        assert_eq!(c.stream_cursor_mode, None);
+        assert_eq!(c.cursor_state.mode, CursorMode::RemoteOnly);
+    });
+}
+
+#[test]
 fn automatic_redial_stops_after_one_refusal_in_an_open_window() {
     offline(|c, cx, net| {
         c.auto_reconnect = true;

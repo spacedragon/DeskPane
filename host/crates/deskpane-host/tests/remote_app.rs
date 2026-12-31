@@ -2126,6 +2126,15 @@ async fn desktop_and_remote_app_share_exclusive_control_without_split_control() 
         "Desktop B must release held keys immediately on RemoteApp A takeover"
     );
 
+    // Even an in-flight desktop picture confirmation cannot reverse the
+    // handoff. The next desktop key must still be rejected, and the app's
+    // key must still reach the window.
+    write_message(&mut desktop_b, &WireMessage::v1(MessageBody::ControlState(ControlState {
+        active: true,
+        reason: "ready".into(),
+        text_control_epoch: None,
+    }))).await.unwrap();
+
     // Desktop B tries to inject KeyC after takeover -> MUST be rejected!
     let count_before = desktop.recorded_inputs().len();
     write_message(
@@ -4375,6 +4384,9 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     }
     impl VideoStreamProducerHandle for SyntheticVideoHandle {
         fn stop(&self) {}
+        fn set_cursor_mode(&self, mode: deskpane_protocol::StreamCursorMode) {
+            assert!(self.sink.push(StreamPipelineEvent::CursorMode(mode)));
+        }
         fn request_idr(&self) {
             self.requests.fetch_add(1, Ordering::AcqRel);
             // A real idle encoder can re-encode the last surface with a new timestamp.
@@ -4515,6 +4527,18 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     assert_eq!(vs1.window_epoch, hdr1.video_epoch());
     assert_eq!(vs1.cursor_mode, Some(deskpane_protocol::StreamCursorMode::RemoteOnly));
 
+    for cursor_mode in [deskpane_protocol::StreamCursorMode::LocalSynced, deskpane_protocol::StreamCursorMode::RemoteOnly] {
+        write_message(&mut client_stream, &WireMessage::v1(MessageBody::SetCursorMode {
+            stream_id: 52, cursor_mode,
+        })).await.unwrap();
+        let MessageBody::VideoStreamStatus(status) = recv(&mut client_stream).await else {
+            panic!("expected live cursor acknowledgement");
+        };
+        assert_eq!(status.state, VideoStreamState::Running);
+        assert_eq!(status.window_epoch, vs1.window_epoch);
+        assert_eq!(status.cursor_mode, Some(cursor_mode));
+        assert!(sinks.lock().unwrap().is_empty(), "unexpected replacement producer");
+    }
     let old_run = sink.window_capture_generation().unwrap();
     // Part A (reveal_before_idr): Hide window node via poll_tick ONLY (no explicit WindowUnavailable),
     // wait for Unavailable, then reveal back to Active without emitting a 2nd IDR yet!

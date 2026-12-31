@@ -2649,6 +2649,9 @@ async fn handle_control_session<S>(
     let image_state = hello.capabilities.clipboard_image && live_policy && hello.capabilities.control_state
         && hello.capabilities.keyboard && hello.capabilities.mouse_absolute
         && supports_clipboard && supports_desktop_input && desktop.clipboard_image_supported();
+    let local_synced_cursor = hello.capabilities.video_stream && supports_video_stream
+        && hello.capabilities.local_synced_cursor
+        && video_provider.as_ref().is_some_and(|provider| provider.supports_local_synced_cursor());
     let frosted_preview = hello.capabilities.frosted_preview && independent && supports_hevc_recovery;
     // `paired` also accepts a temporary session, which must not replace the Host.
     let updates = hello.capabilities.host_update.as_deref() == Some("")
@@ -2704,13 +2707,7 @@ async fn handle_control_session<S>(
         remote_app_audio: access == Access::App
             && hello.capabilities.remote_app_audio
             && runtime.remote_app_backend.process_audio_supported(),
-        // Only a backend that can suppress its cursor in the frame may
-        // advertise this (Windows DXGI/WGC). The Linux portal cannot
-        // select suppression per stream, so it reports false.
-        local_synced_cursor: hello.capabilities.local_synced_cursor
-            && video_provider
-                .as_ref()
-                .is_some_and(|provider| provider.supports_local_synced_cursor()),
+        local_synced_cursor,
     };
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),
@@ -3352,6 +3349,11 @@ async fn handle_control_session<S>(
                         let takeover = matches!(msg.body, MessageBody::RemoteAppTakeover);
                         let resume = matches!(&msg.body, MessageBody::ControlState(state) if state.active)
                             && !runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id);
+                        // A delayed picture confirmation must neither reclaim the
+                        // desktop nor reopen any of the former owner's input gates.
+                        if resume && matches!(&msg.body, MessageBody::ControlState(state) if state.reason == "ready") {
+                            continue;
+                        }
                         if host_control_enabled && (takeover || resume) {
                             if runtime.remote_apps.desktop_takeover(&desktop_id, &hello.client_id).is_none() {
                                 continue;
@@ -3914,7 +3916,19 @@ async fn handle_control_session<S>(
                                     }
                                 }
                             }
+                            MessageBody::SetCursorMode { stream_id, cursor_mode } if local_synced_cursor => {
+                                if let Some(video) = slot_guard.active_video.as_ref().filter(|v| v.stream_id == stream_id) {
+                                    video.set_cursor_mode(if runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id) {
+                                        cursor_mode
+                                    } else {
+                                        deskpane_protocol::StreamCursorMode::RemoteOnly
+                                    });
+                                }
+                            }
                             MessageBody::StartStream(mut req) => {
+                                if !local_synced_cursor || !runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id) {
+                                    req.cursor_mode = deskpane_protocol::StreamCursorMode::RemoteOnly;
+                                }
                                 if rtc.is_some() {
                                     req.codec_prefs = vec![deskpane_protocol::VideoCodec::H264];
                                 }

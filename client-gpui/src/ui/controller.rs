@@ -18,7 +18,9 @@ mod remote_clipboard_tests;
 #[path = "controller/tests/handed_over_host_tests.rs"]
 mod handed_over_host_tests;
 use super::preferences::Surface;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,7 +51,6 @@ use crate::model::input::InputSessionController;
 use crate::model::state::{
     ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
     HostConnectedVideoAction, HostLink, LocalCursorAppearance, LocalSelectAction,
-    desired_stream_cursor_mode,
     NETWORK_VIDEO_DEVICE_ID, NetworkSelectAction, NetworkVideoAvailability, ScaleMode,
     SessionCommand, SessionLifecycle, TransportKind, VideoSignal, VideoSourcePreference,
     VideoSourceRouter, resolve_display_selection_on_connect, resolve_network_video_availability,
@@ -156,6 +157,32 @@ pub struct Unpaired {
 }
 impl EventEmitter<Unpaired> for AppController {}
 
+/// Shared with one window so a native restore can invalidate both the
+/// global owner and that window's cached hover and hide decision.
+#[derive(Default)]
+pub(super) struct RemoteCursor {
+    pub over_frame: Cell<bool>,
+    pub hidden: Cell<bool>,
+    awaiting_motion: Cell<bool>,
+}
+
+impl RemoteCursor {
+    fn invalidate(&self) {
+        self.hidden.set(false);
+        self.over_frame.set(false);
+        self.awaiting_motion.set(true);
+    }
+
+    pub fn hover(&self, over: bool) {
+        self.over_frame.set(over && !self.awaiting_motion.get());
+    }
+
+    pub fn moved_inside(&self) -> bool {
+        self.awaiting_motion.set(false);
+        !self.over_frame.replace(true)
+    }
+}
+
 // Selection can change independently of an open desktop.
 #[derive(Debug, PartialEq, Eq)]
 enum DesktopAfterUnpair {
@@ -234,10 +261,9 @@ pub struct AppController {
     /// The Host negotiated `Capabilities::local_synced_cursor` for this session.
     /// Only then may a non-game stream request `StreamCursorMode::LocalSynced`.
     pub host_local_synced_cursor: bool,
-    /// Cursor mode the running network stream was started with, if any.
-    /// Compared against the desired mode to restart capture on handoff or
-    /// on crossing the Office/Game boundary.
+    /// Last cursor mode accepted by the outbound queue for the network stream.
     stream_cursor_mode: Option<StreamCursorMode>,
+    remote_cursor_owner: Option<Rc<RemoteCursor>>,
     /// Last report about that display.
     pub virtual_display: Option<deskpane_protocol::VirtualDisplayStatus>,
     /// The display ID this client last followed, which Windows can change.
@@ -378,7 +404,6 @@ pub struct AppController {
 
     // Last applied native states to avoid redundant FFI calls
     last_cursor_hidden: bool,
-    remote_cursor_owner: Option<String>,
     last_key_capture: (bool, bool),
 
     _frame_task: Task<()>,
@@ -663,6 +688,7 @@ impl AppController {
             host_office_chroma_444: false,
             host_local_synced_cursor: false,
             stream_cursor_mode: None,
+            remote_cursor_owner: None,
             virtual_display: None,
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
@@ -770,7 +796,6 @@ impl AppController {
             retry_clock: Default::default(),
             manual_disconnect: false,
             last_cursor_hidden: false,
-            remote_cursor_owner: None,
             last_key_capture: (false, true),
             _frame_task: frame_task,
             _bridge_task: bridge_task,
@@ -2195,7 +2220,13 @@ impl AppController {
                 _ => {}
             },
             BridgeEvent::WindowEvent(kind) => match kind.as_str() {
+                "cursor_restored_outside_window" => {
+                    self.invalidate_remote_cursor();
+                    self.cursor_state.pointer_in_video_rect = false;
+                    self.sync_cursor_visibility();
+                }
                 "resign_active" => {
+                    self.invalidate_remote_cursor();
                     self.set_session_window_focused(false);
                 }
                 "become_active" => {
@@ -2496,9 +2527,7 @@ impl AppController {
                 // Sync desired control state to Host.
                 let want_control = self.desktop_access.input
                     && self.lifecycle.desired_control_state == ControlState::Controlling;
-                let ctrl_msgs = self
-                    .input_controller
-                    .set_user_control_enabled(want_control);
+                let ctrl_msgs = self.input_controller.sync_user_control(want_control);
                 self.send_control(ctrl_msgs);
                 if want_control {
                     self.release_hint_until = Some(Instant::now() + Duration::from_secs(3));
@@ -2536,7 +2565,7 @@ impl AppController {
                         self.sync_native_control_hooks();
                     }
                     HostConnectedVideoAction::KeepLocal => {
-                        self.sync_native_control_hooks();
+                        self.reset_stream_cursor();
                     }
                 }
                 if self.awaiting_desktop {
@@ -2814,9 +2843,8 @@ impl AppController {
                         self.network_video_encoder = Some(enc);
                     }
                     if status.state == VideoStreamState::Running {
-                        // Running can refer to an earlier request during a handoff.
-                        // Only adopt the capture result for presentation. The last
-                        // request still determines whether a replacement is due.
+                        // The effective capture mode controls presentation. Keep
+                        // the last enqueued request independent of delayed status.
                         if let Some(effective) = status.cursor_mode {
                             self.cursor_state.mode = CursorMode::from(effective);
                             self.sync_native_control_hooks();
@@ -3019,6 +3047,7 @@ impl AppController {
                 }
                 self.host_office_chroma_444 = false;
                 self.host_local_synced_cursor = false;
+                self.reset_stream_cursor();
                 self.chroma_runtime_fallback = false;
                 if self.video_router.preference == VideoSourcePreference::NetworkIroh {
                     self.current_frame = None;
@@ -4102,11 +4131,7 @@ impl AppController {
             self.bridge.stop_network_audio();
         }
         if had_video {
-            self.stream_cursor_mode = None;
-            // Capture-card pictures include their own pointer; never
-            // inherit a network LocalSynced presentation when leaving
-            // the network stream.
-            self.cursor_state.mode = CursorMode::RemoteOnly;
+            self.reset_stream_cursor();
             self.stream.waiting_for_display = false;
             self.stream.pending_audio = false;
             self.app_scene = None;
@@ -4229,25 +4254,26 @@ impl AppController {
         // Mirror the request in the local presentation state so
         // `LocalSynced` never hides the only cursor.
         let cursor_mode = self.desired_cursor_mode();
-        self.stream_cursor_mode = Some(cursor_mode);
-        self.cursor_state.mode = CursorMode::from(cursor_mode);
-        self.sync_native_control_hooks();
-        self.host_client
-            .send(WireMessage::v1(MessageBody::StartStream(StartStream {
-                stream_id: 0,
-                target: CaptureTarget::Display { display_id },
-                codec_prefs: self.bridge.supported_codecs(),
-                max_width: 3840,
-                max_height: 2160,
-                scale_factor: 2.0,
-                max_fps,
-                policy: self.host_video_policy.then(|| self.video_policy()),
-                cursor_mode,
-            })));
+        let request = StartStream {
+            stream_id: 0,
+            target: CaptureTarget::Display { display_id },
+            codec_prefs: self.bridge.supported_codecs(),
+            max_width: 3840,
+            max_height: 2160,
+            scale_factor: 2.0,
+            max_fps,
+            policy: self.host_video_policy.then(|| self.video_policy()),
+            cursor_mode,
+        };
+        if self.host_client.try_send(WireMessage::v1(MessageBody::StartStream(request))) {
+            self.stream_cursor_mode = Some(cursor_mode);
+            self.cursor_state.mode = CursorMode::from(cursor_mode);
+            self.sync_native_control_hooks();
+        }
     }
 
     fn desired_cursor_mode(&self) -> StreamCursorMode {
-        desired_stream_cursor_mode(
+        crate::model::state::desired_stream_cursor_mode(
             self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
             self.relative_mouse_mode,
             self.lifecycle.desired_control_state,
@@ -4256,32 +4282,30 @@ impl AppController {
         )
     }
 
-    /// Bring the running stream's cursor mode in line with the current
-    /// classification and control ownership. Presentation follows the
-    /// desired mode immediately; if capture is running with a different
-    /// mode, restart it so the Host suppresses (or draws) its cursor
-    /// accordingly. While suspended or waiting for a display, leave the
-    /// restart to the next natural stream start, which re-decides.
+    fn reset_stream_cursor(&mut self) {
+        self.stream_cursor_mode = None;
+        self.cursor_state.mode = CursorMode::RemoteOnly;
+        self.sync_native_control_hooks();
+    }
+
+    // Cursor changes must not pause video, release held input or restart scene detection.
     fn reconcile_cursor_mode(&mut self) {
         if !self.network_video_active() {
-            self.cursor_state.mode = CursorMode::RemoteOnly;
-            self.sync_native_control_hooks();
+            self.reset_stream_cursor();
             return;
         }
-        if self.stream_cursor_mode == Some(self.desired_cursor_mode())
-            || !self.host_link().is_connected()
-            || self.stream.waiting_for_display
-            || self.stream.visibility.suspended()
+        let cursor_mode = self.desired_cursor_mode();
+        if self.host_local_synced_cursor
+            && self.stream_cursor_mode.is_some_and(|sent| sent != cursor_mode)
+            && self.host_link().is_connected()
+            && self.host_client.try_send(WireMessage::v1(MessageBody::SetCursorMode {
+                stream_id: 0, cursor_mode,
+            }))
         {
-            self.sync_native_control_hooks();
-            return;
+            self.stream_cursor_mode = Some(cursor_mode);
+            self.cursor_state.mode = CursorMode::from(cursor_mode);
         }
-        self.stream_cursor_mode = None;
-        self.pause_video(None);
-        // Replace via StartStream only: the Host stops the previous
-        // stream on replacement and preserves scene history, whereas a
-        // StopStream would reset its detector and restart detection.
-        self.request_network_video();
+        self.sync_native_control_hooks();
     }
 
     fn select_network_video(&mut self) {
@@ -4888,18 +4912,29 @@ impl AppController {
 
     // Native cursor visibility is shared across windows. A late blur or
     // release from one app must not unhide another app's pointer.
-    pub(super) fn set_remote_cursor_hidden(&mut self, session: &str, host: &str, hidden: bool) {
+    pub(super) fn set_remote_cursor_hidden(&mut self, cursor: &Rc<RemoteCursor>, host: &str, hidden: bool) {
         if hidden && self.prefs.profile(Some(host)).hide_cursor {
-            self.remote_cursor_owner = Some(session.to_owned());
-        } else if self.remote_cursor_owner.as_deref() == Some(session) {
+            self.invalidate_remote_cursor();
+            self.remote_cursor_owner = Some(cursor.clone());
+        } else if self.remote_cursor_owner.as_ref().is_some_and(|owner| Rc::ptr_eq(owner, cursor)) {
             self.remote_cursor_owner = None;
         }
         self.sync_cursor_visibility();
     }
 
+    fn invalidate_remote_cursor(&mut self) {
+        if let Some(owner) = self.remote_cursor_owner.take() {
+            owner.invalidate();
+        }
+    }
+
+    fn should_hide_cursor(&self) -> bool {
+        self.remote_cursor_owner.is_some()
+            || self.cursor_state.appearance() == LocalCursorAppearance::Hidden
+    }
+
     fn sync_cursor_visibility(&mut self) {
-        let should_hide_cursor = self.remote_cursor_owner.is_some()
-            || self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
+        let should_hide_cursor = self.should_hide_cursor();
         if should_hide_cursor != self.last_cursor_hidden {
             self.last_cursor_hidden = should_hide_cursor;
             self.bridge.set_cursor_hidden(should_hide_cursor);

@@ -214,6 +214,7 @@ pub enum MessageBody {
     ClipboardUpdate(ClipboardUpdate),
     ClipboardAck(ClipboardAck),
     StartStream(StartStream),
+    SetCursorMode { stream_id: u16, cursor_mode: StreamCursorMode },
     SetVideoPolicy(VideoPolicy),
     StopStream(StopStream),
     RequestIdr(RequestIdr),
@@ -463,11 +464,9 @@ pub struct Capabilities {
     /// Optional per-process audio isolation (Process Loopback) for single-app sessions.
     #[serde(default, skip_serializing_if = "is_false")]
     pub remote_app_audio: bool,
-    /// The Host honors `StreamCursorMode::LocalSynced` by suppressing its
-    /// own cursor in captured frames (DXGI overlay off, WGC cursor capture
-    /// off, Linux portal hidden cursor), so the client can render the cursor
-    /// itself. Absent in older Hosts, which may not parse `LocalSynced`;
-    /// clients must only send it after this capability is negotiated.
+    /// The Host supports cursor suppression at startup and live SetCursorMode
+    /// changes. DXGI can omit the overlay and WGC can disable cursor capture.
+    /// The Linux portal embeds its cursor and does not opt in.
     #[serde(default, skip_serializing_if = "is_false")]
     pub local_synced_cursor: bool,
 }

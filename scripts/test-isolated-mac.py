@@ -169,6 +169,7 @@ CASES = {
     "opus": ("iroh", "end_to_end_iroh_datagram_opus_decodes_via_native_bridge", 1),
     "video": ("iroh", "end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_slot", 1),
     **{name: ("deskpane_gpui", "transport::client::delivery_tests::" + name, 1) for name in (
+        "rejected_cursor_change_ends_delivery_even_after_a_rapid_reversal",
         "device_off_leaves_room_for_release_policy_and_cancel",
         "earlier_enable_cannot_undo_a_later_close",
         "stalled_writer_delivers_off_before_resume",
@@ -201,6 +202,7 @@ CASES = {
         "a_refused_click_can_be_repeated",
     )},
     **{name: ("deskpane_gpui", IMAGES + "media::connection::display_control::" + name, 1) for name in (
+        "live_cursor_transitions_leave_held_keys_and_the_picture_alone",
         "display_edits_apply_saved_replace_only_to_a_resumed_extension_once",
         "display_edits_require_the_desktop_grant_during_application_handoff",
         "display_edits_cancel_requests_on_both_sides_of_the_host_queue",
@@ -208,6 +210,8 @@ CASES = {
     **{name: ("deskpane_gpui", IMAGES + "media::connection::" + name, 1) for name in (
         "desktop_exit_stops_media_and_releases_input_before_display_removal",
         "closing_an_unconfirmed_virtual_display_removes_only_that_request",
+        "remote_cursor_owner_survives_late_blur_desktop_exit_and_reactivation",
+        "automatic_redial_keeps_a_hotplugged_card_cursor_independent_of_network_video",
         "display_edits_long_errors_keep_the_switch_clickable",
         "display_edits_retry_first_replace_after_a_failed_rollback",
         "display_edits_reopen_after_pending_physical_restoration",

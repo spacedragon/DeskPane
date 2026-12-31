@@ -1193,6 +1193,16 @@ pub async fn handle_remote_app_session<S>(
                                     }
                                 }
                             }
+                            MessageBody::SetCursorMode { stream_id: id, cursor_mode }
+                                if local_synced_cursor && id == stream_id => {
+                                if let Some(video) = resources.active_video.as_ref() {
+                                    video.set_cursor_mode(if read_only {
+                                        deskpane_protocol::StreamCursorMode::RemoteOnly
+                                    } else {
+                                        cursor_mode
+                                    });
+                                }
+                            }
                             MessageBody::StartStream(mut req) => {
                                 // Strictly require CaptureTarget::Window matching this session's
                                 // bound window & stream_id. Never allow CaptureTarget::Display!

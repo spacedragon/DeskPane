@@ -111,6 +111,32 @@ impl Traffic {
 }
 
 #[test]
+fn live_cursor_transitions_leave_held_keys_and_the_picture_alone() {
+    use deskpane_protocol::StreamCursorMode::{LocalSynced, RemoteOnly};
+    offline(|c, cx, _| {
+        let _client = display_client(c);
+        c.input_controller.set_host_state(true, true);
+        c.set_control_state(Mode::Controlling);
+        c.host_local_synced_cursor = true;
+        c.video_router.network_video_active = true;
+        c.stream_cursor_mode = Some(LocalSynced);
+        c.host_client.memory_sent();
+        assert!(!c.input_controller.handle_key(KeyCode::KeyA, true, false).0.is_empty());
+        for (relative, mode) in [(true, RemoteOnly), (false, LocalSynced)] {
+            c.set_relative_mouse_mode(relative, cx);
+            let wire = c.host_client.memory_sent();
+            assert!(wire.iter().any(|m| matches!(m,
+                MessageBody::SetCursorMode { stream_id: 0, cursor_mode } if *cursor_mode == mode
+            )), "{wire:?}");
+            assert!(!wire.iter().any(|m| matches!(m, MessageBody::StartStream(_)
+                | MessageBody::StopStream(_) | MessageBody::ReleaseAllInput(_) | MessageBody::ControlState(_))));
+            assert!(c.input_controller.video_signal_active);
+            assert!(!c.input_controller.handle_key(KeyCode::KeyA, true, true).0.is_empty());
+        }
+    });
+}
+
+#[test]
 fn display_edits_apply_saved_replace_only_to_a_resumed_extension_once() {
     use VirtualDisplayLayout::{Extend, ReplaceOnly};
     offline(|c, cx, _| wait(async {
@@ -175,6 +201,20 @@ fn display_edits_require_the_desktop_grant_during_application_handoff() {
             traffic.exchange(&mut desk, c, cx, &events).await;
             assert_eq!(c.can_manage_virtual_display(), case == "same");
             assert_eq!((host.desktop.wakes(), traffic.alone, traffic.requests.len()), (0, 0, 0));
+            if case == "other" {
+                // A new desktop frame and even a delayed pre-handoff ready
+                // must leave the other client's application writable.
+                let lost = c.input_controller.set_video_signal_active(false);
+                c.send_control(lost);
+                let ready = c.input_controller.set_video_signal_active(true);
+                assert!(ready.is_empty());
+                send(&mut desk, MessageBody::ControlState(deskpane_protocol::ControlState {
+                    active: true, reason: "ready".into(), text_control_epoch: None,
+                })).await;
+                traffic.exchange(&mut desk, c, cx, &events).await;
+                assert_eq!(host.runtime.remote_apps.controller_client_id().as_deref(), Some("other"));
+                assert!(!c.input_controller.is_forwarding_active());
+            }
             if case == "dark" {
                 // Losing the picture is not a request to take control.
                 let lost = c.input_controller.set_video_signal_active(false);

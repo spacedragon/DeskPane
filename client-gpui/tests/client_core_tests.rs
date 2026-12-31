@@ -185,117 +185,6 @@ fn cursor_presentation_safety_invariants() {
 }
 
 #[test]
-fn desired_stream_cursor_mode_tracks_control_and_classification() {
-    use deskpane_gpui::model::state::desired_stream_cursor_mode;
-    use deskpane_protocol::StreamCursorMode as Wire;
-    // (game, relative, desired control, host grant, host suppression)
-    // Initial viewing: no pointer positions are sent, so the Host cursor
-    // must stay in the frame even on a capable, non-game Host.
-    assert_eq!(
-        desired_stream_cursor_mode(false, false, ControlState::ViewOnly, true, true),
-        Wire::RemoteOnly
-    );
-    assert_eq!(
-        desired_stream_cursor_mode(false, false, ControlState::Paused, true, true),
-        Wire::RemoteOnly
-    );
-    // Initial denial: desired control without a Host grant keeps the
-    // Host cursor, because input forwarding is paused.
-    assert_eq!(
-        desired_stream_cursor_mode(false, false, ControlState::Controlling, false, true),
-        Wire::RemoteOnly
-    );
-    // Handoff to control: non-game, capable Host -> client-rendered.
-    assert_eq!(
-        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, true),
-        Wire::LocalSynced
-    );
-    // Handoff back to viewing, or loss of the Host grant: reconcile to
-    // Host-rendered.
-    assert_eq!(
-        desired_stream_cursor_mode(false, false, ControlState::ViewOnly, true, true),
-        Wire::RemoteOnly
-    );
-    assert_eq!(
-        desired_stream_cursor_mode(false, false, ControlState::Controlling, false, true),
-        Wire::RemoteOnly
-    );
-    // Recovery of the grant returns to the client-rendered cursor.
-    assert_eq!(
-        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, true),
-        Wire::LocalSynced
-    );
-    // Crossing into Game while controlling.
-    assert_eq!(
-        desired_stream_cursor_mode(true, false, ControlState::Controlling, true, true),
-        Wire::RemoteOnly
-    );
-    // Relative input on its own keeps the Host cursor even when the
-    // classifier reports Office (Auto with host scenes) or Media.
-    assert_eq!(
-        desired_stream_cursor_mode(false, true, ControlState::Controlling, true, true),
-        Wire::RemoteOnly
-    );
-    // Toggling relative input off returns to the client-rendered cursor.
-    assert_eq!(
-        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, true),
-        Wire::LocalSynced
-    );
-    // Legacy Host without suppression support, even when controlling.
-    assert_eq!(
-        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, false),
-        Wire::RemoteOnly
-    );
-}
-
-#[test]
-fn local_synced_never_hides_the_only_cursor() {
-    // Non-game default: the Host suppresses its cursor in the frame, so the
-    // local cursor must stay visible even while controlling in the video
-    // rect, and the debug hide toggle must not strand the user cursorless.
-    let mut cur = CursorPresentationState {
-        mode: CursorMode::LocalSynced,
-        ..CursorPresentationState::default()
-    };
-    cur.host_connected = true;
-    cur.control_active = true;
-    cur.window_focused = true;
-    cur.pointer_in_video_rect = true;
-    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
-    cur.hide_local_cursor_enabled = true;
-    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
-    cur.hide_local_cursor_enabled = false;
-    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
-
-    // View-only never hides the local cursor, in either mode.
-    for mode in [CursorMode::RemoteOnly, CursorMode::LocalSynced] {
-        let view = CursorPresentationState {
-            mode,
-            host_connected: true,
-            control_active: false,
-            window_focused: true,
-            pointer_in_video_rect: true,
-            ..CursorPresentationState::default()
-        };
-        assert_eq!(
-            view.appearance(),
-            LocalCursorAppearance::SystemDefault,
-            "view-only must keep the local cursor in {mode:?}"
-        );
-    }
-
-    // The wire mode and the local presentation mode stay in sync.
-    assert_eq!(
-        CursorMode::from(deskpane_protocol::StreamCursorMode::LocalSynced),
-        CursorMode::LocalSynced
-    );
-    assert_eq!(
-        CursorMode::from(deskpane_protocol::StreamCursorMode::RemoteOnly),
-        CursorMode::RemoteOnly
-    );
-}
-
-#[test]
 fn viewport_letterbox_and_normalized_mapping() {
     // 16:9 4K frame inside a 1440x1000 container -> letterboxed top/bottom.
     let container = SizeF {
@@ -1182,4 +1071,115 @@ fn invisible_video_releases_input_and_never_replays_an_old_repeat() {
     assert!(input.handle_key(KeyCode::KeyA, true, true).0.is_empty());
     let event = input.handle_key(KeyCode::KeyB, true, false).0.remove(0);
     assert!(matches!(event.body,MessageBody::InputEvent(ev) if ev.video_epoch==Some(43)));
+}
+
+#[test]
+fn desired_stream_cursor_mode_tracks_control_and_classification() {
+    use deskpane_gpui::model::state::desired_stream_cursor_mode;
+    use deskpane_protocol::StreamCursorMode as Wire;
+    // (game, relative, desired control, host grant, host suppression)
+    // Initial viewing: no pointer positions are sent, so the Host cursor
+    // must stay in the frame even on a capable, non-game Host.
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::ViewOnly, true, true),
+        Wire::RemoteOnly
+    );
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::Paused, true, true),
+        Wire::RemoteOnly
+    );
+    // Initial denial: desired control without a Host grant keeps the
+    // Host cursor, because input forwarding is paused.
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, false, true),
+        Wire::RemoteOnly
+    );
+    // Handoff to control: non-game, capable Host -> client-rendered.
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, true),
+        Wire::LocalSynced
+    );
+    // Handoff back to viewing, or loss of the Host grant: reconcile to
+    // Host-rendered.
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::ViewOnly, true, true),
+        Wire::RemoteOnly
+    );
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, false, true),
+        Wire::RemoteOnly
+    );
+    // Recovery of the grant returns to the client-rendered cursor.
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, true),
+        Wire::LocalSynced
+    );
+    // Crossing into Game while controlling.
+    assert_eq!(
+        desired_stream_cursor_mode(true, false, ControlState::Controlling, true, true),
+        Wire::RemoteOnly
+    );
+    // Relative input on its own keeps the Host cursor even when the
+    // classifier reports Office (Auto with host scenes) or Media.
+    assert_eq!(
+        desired_stream_cursor_mode(false, true, ControlState::Controlling, true, true),
+        Wire::RemoteOnly
+    );
+    // Toggling relative input off returns to the client-rendered cursor.
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, true),
+        Wire::LocalSynced
+    );
+    // Legacy Host without suppression support, even when controlling.
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, false),
+        Wire::RemoteOnly
+    );
+}
+
+#[test]
+fn local_synced_never_hides_the_only_cursor() {
+    // Non-game default: the Host suppresses its cursor in the frame, so the
+    // local cursor must stay visible even while controlling in the video
+    // rect, and the debug hide toggle must not strand the user cursorless.
+    let mut cur = CursorPresentationState {
+        mode: CursorMode::LocalSynced,
+        ..CursorPresentationState::default()
+    };
+    cur.host_connected = true;
+    cur.control_active = true;
+    cur.window_focused = true;
+    cur.pointer_in_video_rect = true;
+    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+    cur.hide_local_cursor_enabled = true;
+    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+    cur.hide_local_cursor_enabled = false;
+    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+
+    // View-only never hides the local cursor, in either mode.
+    for mode in [CursorMode::RemoteOnly, CursorMode::LocalSynced] {
+        let view = CursorPresentationState {
+            mode,
+            host_connected: true,
+            control_active: false,
+            window_focused: true,
+            pointer_in_video_rect: true,
+            ..CursorPresentationState::default()
+        };
+        assert_eq!(
+            view.appearance(),
+            LocalCursorAppearance::SystemDefault,
+            "view-only must keep the local cursor in {mode:?}"
+        );
+    }
+
+    // The wire mode and the local presentation mode stay in sync.
+    assert_eq!(
+        CursorMode::from(deskpane_protocol::StreamCursorMode::LocalSynced),
+        CursorMode::LocalSynced
+    );
+    assert_eq!(
+        CursorMode::from(deskpane_protocol::StreamCursorMode::RemoteOnly),
+        CursorMode::RemoteOnly
+    );
 }

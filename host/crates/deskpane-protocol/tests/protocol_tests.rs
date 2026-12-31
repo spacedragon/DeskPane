@@ -324,6 +324,11 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
         start_win
     );
 
+    for cursor_mode in [StreamCursorMode::LocalSynced, StreamCursorMode::RemoteOnly] {
+        let change = WireMessage::v1(MessageBody::SetCursorMode { stream_id: 3, cursor_mode });
+        assert_eq!(decode_frame(&encode_frame(&change).unwrap()).unwrap(), change);
+    }
+
     // 1b. Cursor mode defaults: game mode and viewers always draw the Host
     // cursor (viewers send no pointer positions); a controlling non-game
     // stream uses LocalSynced only when the Host negotiated suppression,

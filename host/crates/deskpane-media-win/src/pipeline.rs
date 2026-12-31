@@ -144,6 +144,7 @@ impl AcquireSample {
 
 #[derive(Debug)]
 pub enum StreamPipelineEvent {
+    CursorMode(StreamCursorMode),
     Started {
         stream_id: u16,
         codec: VideoCodec,
@@ -222,10 +223,15 @@ pub enum StreamPipelineEvent {
 pub struct StreamPipelineHandle {
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
+    draw_cursor: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl StreamPipelineHandle {
+    pub fn set_cursor_mode(&self, mode: StreamCursorMode) {
+        self.draw_cursor.store(mode.draws_host_cursor(), Ordering::Release);
+    }
+
     pub fn request_idr(&self) {
         self.force_idr.store(true, Ordering::Release);
     }
@@ -262,6 +268,8 @@ where
     let stop_thread = stop.clone();
     let idr_thread = force_idr.clone();
 
+    let draw_cursor = Arc::new(AtomicBool::new(config.cursor_mode.draws_host_cursor()));
+    let cursor_thread = draw_cursor.clone();
     let target = config.target.clone();
     let join = std::thread::Builder::new()
         .name(format!("deskpane-encode-s{}", config.stream_id))
@@ -270,6 +278,7 @@ where
                 run_windows_display_pipeline(
                     config,
                     display_id,
+                    &cursor_thread,
                     stop_thread,
                     idr_thread,
                     &mut on_event,
@@ -282,9 +291,8 @@ where
             } => {
                 run_windows_window_pipeline(
                     config,
-                    hwnd,
-                    pid,
-                    include_popups,
+                    (hwnd, pid, include_popups),
+                    &cursor_thread,
                     stop_thread,
                     idr_thread,
                     &mut on_event,
@@ -296,6 +304,7 @@ where
     Ok(StreamPipelineHandle {
         stop,
         force_idr,
+        draw_cursor,
         join: Some(join),
     })
 }
@@ -369,6 +378,7 @@ impl ConverterRecovery {
 fn run_windows_display_pipeline<F>(
     config: StreamPipelineConfig,
     display_id: String,
+    draw_cursor: &AtomicBool,
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
     on_event: &mut F,
@@ -685,6 +695,7 @@ fn run_windows_display_pipeline<F>(
             let mut stalled_since = None;
             let mut media_only = false;
             let mut duplication_lost = false;
+            let mut cursor_mode = config.cursor_mode;
             let mut last_bgra: Option<capture_worker::Image> = None;
             let mut output = OutputFence::default();
             let run = (|| -> Result<(), String> {
@@ -1057,22 +1068,37 @@ fn run_windows_display_pipeline<F>(
                     let convert = std::time::Instant::now();
                     let sample_bits = encoder.config().bitrate_bps / encoder.config().fps.max(1);
                     let refine = improve && !force && !ltr && !refresh && still.ready(now, sample_bits);
+                    // The cached NV12/AYUV surface already has the previous
+                    // pointer baked in. Reconvert BGRA even on a static desktop.
+                    let desired = requested_cursor(draw_cursor);
+                    let redraw = desired != cursor_mode && last_bgra.is_some();
                     let reuse = valid && (!output.waiting() || last_bgra.is_some())
-                        && (force || ltr || refine || (reuse_latest && refresh && !hold));
+                        && (redraw || force || ltr || refine || (reuse_latest && refresh && !hold));
                     let sample = if fresh.is_none() && !reuse {
                         None
-                    } else if fresh.is_none() && !output.waiting() && converter.last_output_texture().is_some() {
+                    } else if !redraw && fresh.is_none() && !output.waiting() && converter.last_output_texture().is_some() {
                         converter.last_output_texture().cloned().map(|tex| (tex, crate::capture::dxgi::qpc_us()))
                     } else if fresh.is_some() || last_bgra.is_some() {
                         let ts = fresh.as_ref().map_or_else(crate::capture::dxgi::qpc_us, |f| f.capture_ts_us);
                         let Some(tex) = conversion.convert(
                             active_chroma, fresh, &mut last_bgra,
-                            |image| converter.convert(&image.texture, image.overlay.as_ref()),
+                            |image| converter.convert(&image.texture, if desired.draws_host_cursor() {
+                                image.overlay.as_ref()
+                            } else {
+                                None
+                            }),
                         )? else {
                             // Re-enter the normal switch path. It checks desktop protection
                             // before using the cached BGRA image and forces a new key.
                             continue;
                         };
+                        if desired != cursor_mode {
+                            cursor_mode = desired;
+                            refresh = true;
+                            if started && !on_event(StreamPipelineEvent::CursorMode(cursor_mode)) {
+                                return Ok(());
+                            }
+                        }
                         still.converted();
                         picture.converted(masked);
                         Some((tex, ts))
@@ -1206,7 +1232,7 @@ fn run_windows_display_pipeline<F>(
                                     width,
                                     height,
                                     fps: cadence.fps(),
-                                    cursor_mode: config.cursor_mode,
+                                    cursor_mode,
                                 }) {
                                     return Ok(());
                                 }
@@ -1351,9 +1377,8 @@ fn drain_window_idle_step<C: ?Sized, S, F, E>(
 #[cfg(windows)]
 fn run_windows_window_pipeline<F>(
     config: StreamPipelineConfig,
-    hwnd: u64,
-    pid: u32,
-    include_popups: bool,
+    (hwnd, pid, include_popups): (u64, u32, bool),
+    draw_cursor: &AtomicBool,
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
     on_event: &mut F,
@@ -1382,7 +1407,8 @@ fn run_windows_window_pipeline<F>(
     let fps = config.max_fps.clamp(15, 120);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
     let mut last_unavailable_reason: Option<String> = None;
-    let mut cursor_mode = config.cursor_mode;
+    let mut requested = config.cursor_mode;
+    let mut cursor_mode = requested;
 
     while !stop.load(Ordering::Acquire) {
         // Bind before creating the frame pool. On retirement drop the pool,
@@ -1391,6 +1417,11 @@ fn run_windows_window_pipeline<F>(
             std::thread::sleep(Duration::from_millis(16));
             continue;
         };
+        let desired = requested_cursor(draw_cursor);
+        if desired != requested {
+            requested = desired;
+            cursor_mode = requested;
+        }
         let mut backend = match open_window_capture(&mut cursor_mode, |mode| {
             WgcCaptureBackend::new(stream_id, hwnd, pid, include_popups, mode)
         }) {
@@ -1487,6 +1518,21 @@ fn run_windows_window_pipeline<F>(
             }
             next_due = now + frame_interval;
 
+            let desired = requested_cursor(draw_cursor);
+            if desired != requested {
+                requested = desired;
+                let Some(effective) = backend.set_cursor_mode(desired) else {
+                    // Capture could not restore its default. A fresh WGC
+                    // session embeds the cursor even on older Windows.
+                    cursor_mode = StreamCursorMode::RemoteOnly;
+                    break;
+                };
+                cursor_mode = effective;
+                if started && !on_event(StreamPipelineEvent::CursorMode(cursor_mode)) {
+                    closed = true;
+                    break;
+                }
+            }
             let frame = match backend.acquire_frame(16) {
                 Ok(Some(f)) => f,
                 Ok(None) => {
@@ -1815,6 +1861,15 @@ impl KeyRecovery {
     }
 }
 
+#[cfg(any(windows, test))]
+fn requested_cursor(draw_cursor: &AtomicBool) -> StreamCursorMode {
+    if draw_cursor.load(Ordering::Acquire) {
+        StreamCursorMode::RemoteOnly
+    } else {
+        StreamCursorMode::LocalSynced
+    }
+}
+
 /// A fresh WGC session defaults to embedding the cursor. If suppression
 /// fails, reopen once with that default and retain it across pool rebuilds.
 #[cfg(any(windows, test))]
@@ -1830,6 +1885,23 @@ fn open_window_capture<T>(
             open(*mode)
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn live_cursor_uses_the_latest_request_without_touching_encoder_control() {
+    let handle = StreamPipelineHandle {
+        stop: Arc::new(AtomicBool::new(false)),
+        force_idr: Arc::new(AtomicBool::new(false)),
+        draw_cursor: Arc::new(AtomicBool::new(true)),
+        join: None,
+    };
+    for mode in [StreamCursorMode::LocalSynced, StreamCursorMode::RemoteOnly] {
+        handle.set_cursor_mode(mode);
+        assert_eq!(requested_cursor(&handle.draw_cursor), mode);
+        assert!(!handle.stop.load(Ordering::Acquire));
+        assert!(!handle.force_idr.load(Ordering::Acquire));
     }
 }
 

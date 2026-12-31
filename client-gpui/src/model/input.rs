@@ -455,6 +455,19 @@ impl InputSessionController {
     }
 
     pub fn set_user_control_enabled(&mut self, enabled: bool) -> Vec<WireMessage> {
+        self.declare_control(enabled, "user_toggle")
+    }
+
+    /// A reconnect can confirm an existing grant but cannot take it back.
+    pub fn sync_user_control(&mut self, enabled: bool) -> Vec<WireMessage> {
+        if enabled && !self.host_control_enabled {
+            self.user_control_enabled = true;
+            return Vec::new();
+        }
+        self.declare_control(enabled, "ready")
+    }
+
+    fn declare_control(&mut self, enabled: bool, active_reason: &str) -> Vec<WireMessage> {
         let was_active = self.is_forwarding_active();
         self.user_control_enabled = enabled;
         self.picture_hidden &= enabled;
@@ -469,8 +482,13 @@ impl InputSessionController {
                     active: enabled && self.video_signal_active,
                     // Control without a picture forwards no input, but lets
                     // the Host add a display to show one.
-                    reason: if enabled && !self.video_signal_active { "awaiting_picture" } else { "user_toggle" }
-                        .to_string(),
+                    reason: if !enabled {
+                        "user_toggle"
+                    } else if self.video_signal_active {
+                        active_reason
+                    } else {
+                        "awaiting_picture"
+                    }.to_string(),
                 },
             )));
         }
@@ -519,7 +537,7 @@ impl InputSessionController {
             if was_active {
                 out.extend(self.release_all("signal_lost"));
             }
-        } else if active && self.host_connected && self.user_control_enabled {
+        } else if active && self.host_connected && self.user_control_enabled && self.host_control_enabled {
             self.display_paused = false;
             out.push(WireMessage::v1(MessageBody::ControlState(
                 WireControlState {
@@ -958,8 +976,10 @@ mod display_pause_tests {
         input.set_host_state(true, false);
         input.pause_for_displays();
         input.set_video_signal_active(false);
-        input.set_video_signal_active(true);
-        input.set_user_control_enabled(true);
+        assert!(input.set_video_signal_active(true).is_empty());
+        assert!(input.sync_user_control(true).is_empty());
+        let messages = input.set_user_control_enabled(true);
+        assert!(matches!(&messages[0].body, MessageBody::ControlState(s) if s.active && s.reason == "user_toggle"));
         assert!(!input.is_forwarding_active());
     }
 }

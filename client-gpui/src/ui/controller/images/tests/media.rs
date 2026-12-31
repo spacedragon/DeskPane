@@ -44,7 +44,13 @@ impl Wire {
                 self.pump();
                 let mut seen = Vec::new();
                 loop {
-                    match read_message(&mut self.peer).await.unwrap().unwrap().body {
+                    // A Host operation can finish asynchronously (including
+                    // opening the desktop). Keep polling it until the barrier.
+                    let message = tokio::select! {
+                        result = read_message(&mut self.peer) => result.unwrap().unwrap(),
+                        _ = &mut self.session => panic!("Host closed before the barrier"),
+                    };
+                    match message.body {
                         MessageBody::Pong(p) if p.seq == self.marker => return seen,
                         other => seen.push(other),
                     }

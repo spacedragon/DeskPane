@@ -28,17 +28,22 @@ const PHASE: &str = "DESKPANE_TEST_PREVIEW_PHASE";
 #[derive(Default)]
 struct Video {
     starts: AtomicUsize,
-    modes: std::sync::Mutex<Vec<deskpane_protocol::StreamCursorMode>>,
+    modes: Arc<std::sync::Mutex<Vec<deskpane_protocol::StreamCursorMode>>>,
     stops: Arc<AtomicUsize>,
 }
 
 struct Producer {
+    modes: Arc<std::sync::Mutex<Vec<deskpane_protocol::StreamCursorMode>>>,
     stops: Arc<AtomicUsize>,
-    _sink: deskpane_host::video_stream::VideoSink,
+    sink: deskpane_host::video_stream::VideoSink,
 }
 
 impl deskpane_host::video_stream::VideoStreamProducerHandle for Producer {
     fn request_idr(&self) {}
+    fn set_cursor_mode(&self, mode: deskpane_protocol::StreamCursorMode) {
+        self.modes.lock().unwrap().push(mode);
+        self.sink.push(deskpane_media_win::StreamPipelineEvent::CursorMode(mode));
+    }
     fn stop(&self) {
         self.stops.fetch_add(1, SeqCst);
     }
@@ -65,7 +70,7 @@ impl deskpane_host::video_stream::VideoStreamProvider for Video {
             height: 720,
             fps: 30,
         });
-        Ok(Box::new(Producer { stops: self.stops.clone(), _sink: sink }))
+        Ok(Box::new(Producer { modes: self.modes.clone(), stops: self.stops.clone(), sink }))
     }
 }
 
@@ -453,6 +458,8 @@ fn cursor_handoffs(page: &mut Page, host: &mut Host) {
     expect(page, &[RemoteOnly, LocalSynced, RemoteOnly]);
     open(page, ControlState::Controlling);
     expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced]);
+    assert_eq!(video.starts.load(SeqCst), 1);
+    assert_eq!(video.stops.load(SeqCst), 0);
 
     page.ctrl.update(page.cx, |c, cx| {
         c.update_video_devices(vec![VideoDeviceInfo { id: "card".into(), ..Default::default() }]);

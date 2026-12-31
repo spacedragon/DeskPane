@@ -77,7 +77,7 @@ fn remote_app_start_stream(
 /// mode. A reversal before then cancels the pending replacement.
 struct WindowCursor {
     sent: Option<StreamCursorMode>,
-    pending: Option<StartStream>,
+    pending: Option<(u16, StreamCursorMode)>,
 }
 
 impl WindowCursor {
@@ -88,15 +88,15 @@ impl WindowCursor {
         }
     }
 
-    fn update(&mut self, read_only: bool, closed: bool, request: impl FnOnce() -> StartStream) {
+    fn update(&mut self, read_only: bool, closed: bool, stream_id: u16) {
         let desired = StreamCursorMode::default_for(false, !read_only, true);
-        self.pending = self.sent.filter(|sent| *sent != desired && !closed).map(|_| request());
+        self.pending = self.sent.filter(|sent| *sent != desired && !closed).map(|_| (stream_id, desired));
     }
 
     async fn next_message(&mut self, queue: &mut mpsc::Receiver<WireMessage>) -> Option<WireMessage> {
-        if let Some(request) = self.pending.take() {
-            self.sent = Some(request.cursor_mode);
-            return Some(WireMessage::v1(MessageBody::StartStream(request)));
+        if let Some((stream_id, cursor_mode)) = self.pending.take() {
+            self.sent = Some(cursor_mode);
+            return Some(WireMessage::v1(MessageBody::SetCursorMode { stream_id, cursor_mode }));
         }
         queue.recv().await
     }
@@ -1116,13 +1116,7 @@ impl RemoteAppSessionHandle {
                 }
                 let updated = self.apply_state_update(update);
                 let closed = updated.lifecycle == RemoteAppLifecycleState::Closed;
-                cursor.update(updated.read_only, closed, || remote_app_start_stream(
-                    updated.stream_id,
-                    &updated.window,
-                    self.bridge.supported_codecs(),
-                    updated.read_only,
-                    true,
-                ));
+                cursor.update(updated.read_only, closed, updated.stream_id);
                 if closed {
                     self.bridge.stop_stream_audio(self.stream_id);
                 }
@@ -1349,9 +1343,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(WireMessage::v1(MessageBody::RemoteAppTakeover)).unwrap();
         let update = |cursor: &mut WindowCursor, read_only| {
-            cursor.update(read_only, false, || {
-                remote_app_start_stream(7, &test_window(), vec![], read_only, true)
-            });
+            cursor.update(read_only, false, 7);
         };
         let mut cursor = WindowCursor::new(false, true);
         update(&mut cursor, true);
@@ -1360,10 +1352,10 @@ mod tests {
         for read_only in [true, false] {
             update(&mut cursor, read_only);
             assert_eq!(tx.capacity(), 0);
-            let MessageBody::StartStream(request) = cursor.next_message(&mut rx).await.unwrap().body
+            let MessageBody::SetCursorMode { stream_id, cursor_mode } = cursor.next_message(&mut rx).await.unwrap().body
             else { panic!("expected replacement before queued input") };
-            assert_eq!(request.stream_id, 7);
-            assert_eq!(request.cursor_mode, if read_only {
+            assert_eq!(stream_id, 7);
+            assert_eq!(cursor_mode, if read_only {
                 StreamCursorMode::RemoteOnly
             } else {
                 StreamCursorMode::LocalSynced
@@ -1372,7 +1364,7 @@ mod tests {
             assert!(cursor.pending.is_none());
         }
         update(&mut cursor, true);
-        cursor.update(true, true, || panic!("closed window"));
+        cursor.update(true, true, 7);
         assert!(matches!(cursor.next_message(&mut rx).await.unwrap().body, MessageBody::RemoteAppTakeover));
         let mut legacy = WindowCursor::new(true, false);
         update(&mut legacy, false);

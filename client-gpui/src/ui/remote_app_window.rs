@@ -34,7 +34,7 @@ use crate::model::viewport::{
     PointF, SizeF, effective_video_rect, normalized_video_point,
 };
 use crate::remote_app::{AppModifiers, RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle, RemoteAppSessionSummary};
-use crate::ui::controller::AppController;
+use crate::ui::controller::{AppController, RemoteCursor};
 use crate::ui::theme::tokens;
 
 const BAR_HEIGHT: f64 = 40.0;
@@ -178,8 +178,7 @@ pub struct RemoteAppWindowView {
     focus_handle: FocusHandle,
     window_active: bool,
     embedded_cursor_epoch: Option<u32>,
-    pointer_over_frame: bool,
-    cursor_hidden: bool,
+    cursor: std::rc::Rc<RemoteCursor>,
     current_frame: Option<RenderedFrame>,
     displayed: Option<(u32, u32, u32)>,
     canvas_size: SizeF,
@@ -302,8 +301,7 @@ impl RemoteAppWindowView {
             focus_handle,
             window_active: window.is_window_active(),
             embedded_cursor_epoch: None,
-            pointer_over_frame: false,
-            cursor_hidden: false,
+            cursor: Default::default(),
             current_frame: None,
             displayed: None,
             canvas_size: SizeF {
@@ -320,10 +318,9 @@ impl RemoteAppWindowView {
     }
 
     fn set_cursor_hidden(&mut self, hidden: bool, cx: &mut App) {
-        if self.cursor_hidden != hidden {
-            self.cursor_hidden = hidden;
+        if self.cursor.hidden.replace(hidden) != hidden {
             self.controller.update(cx, |ctrl, _| {
-                ctrl.set_remote_cursor_hidden(self.session.session_id(), self.session.host_id(), hidden);
+                ctrl.set_remote_cursor_hidden(&self.cursor, self.session.host_id(), hidden);
             });
         }
     }
@@ -727,6 +724,37 @@ impl Focusable for RemoteAppWindowView {
     }
 }
 
+fn remote_frame() -> gpui_kit::Stateful<gpui_kit::Div> {
+    div().id("remote-app-frame")
+        .hover_listener_mode(gpui_kit::HoverListenerMode::InputModalityIndependent)
+}
+
+#[cfg(test)]
+#[test]
+fn remote_cursor_stays_over_the_frame_while_typing_and_leaves_with_the_pointer() {
+    use gpui_kit::{TestAppContext, point};
+    use std::rc::Rc;
+    use std::cell::Cell;
+    struct Frame(Rc<Cell<bool>>);
+    impl Render for Frame {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let over = self.0.clone();
+            div().size_full().child(remote_frame().size(px(80.)).on_hover(move |value, _, _| {
+                over.set(*value);
+            }))
+        }
+    }
+    let over = Rc::new(Cell::new(false));
+    let mut app = TestAppContext::single();
+    let (_, cx) = app.add_window_view(|_, _| Frame(over.clone()));
+    cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::default());
+    assert!(over.get());
+    cx.simulate_keystrokes("a");
+    assert!(over.get());
+    cx.simulate_mouse_move(point(px(120.), px(20.)), None, Modifiers::default());
+    assert!(!over.get());
+}
+
 impl Render for RemoteAppWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let vp = window.viewport_size();
@@ -742,7 +770,7 @@ impl Render for RemoteAppWindowView {
         let frame_pb = visible.map(|f| (f.pixel_buffer.clone(), f.width, f.height));
 
         let hide = self.window_active
-            && self.pointer_over_frame
+            && self.cursor.over_frame.get()
             && self.input_frame().is_some_and(|(epoch, _, _)| {
                 Some(epoch) == self.embedded_cursor_epoch
             });
@@ -818,11 +846,15 @@ impl Render for RemoteAppWindowView {
                     .when_some(frame_pb, |canvas, (pb, w, h)| {
                         let rect = effective_video_rect(self.canvas_size, w, h, ScaleMode::FitWindow);
                         canvas.child(
-                            div()
-                                .id("remote-app-frame")
+                            remote_frame()
                                 .on_hover(cx.listener(|this, over: &bool, _, cx| {
-                                    this.pointer_over_frame = *over;
+                                    this.cursor.hover(*over);
                                     cx.notify();
+                                }))
+                                .on_mouse_move(cx.listener(|this, _, _, cx| {
+                                    if this.cursor.moved_inside() {
+                                        cx.notify();
+                                    }
                                 }))
                                 .absolute()
                                 .left(px(rect.x as f32))
