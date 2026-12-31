@@ -5439,6 +5439,68 @@ async fn no_video_session_restores_input_after_transient_inspection_loss() {
 }
 
 #[tokio::test]
+async fn audio_start_requires_welcome_permission_even_after_isolation_returns() {
+    struct UnexpectedAudio;
+    impl AudioStreamProvider for UnexpectedAudio {
+        fn start_stream(
+            &self,
+            _: AudioCaptureConfig,
+            _: mpsc::Sender<AudioPipelineEvent>,
+        ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+            panic!("audio was not negotiated in Welcome");
+        }
+    }
+
+    for shared_at_welcome in [true, false] {
+        let (rt, apps, _) = make_runtime_with_media(None, Some(Arc::new(UnexpectedAudio)));
+        if shared_at_welcome {
+            let mut st = apps.state.lock().unwrap();
+            let mut sibling = st.nodes[0].clone();
+            sibling.hwnd = 0x2000;
+            sibling.rect.x = 900;
+            st.nodes.push(sibling);
+        }
+        let (ep_a, ep_b, host_conn, _client_conn) = loopback_iroh_pair().await;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let target = RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() };
+        let mut hello = app_hello_struct(
+            "mac-a", "tok-a",
+            SessionRequest::RemoteApp { target: target.clone(), stream_id: Some(53) },
+        );
+        // In the second case the peer did not advertise process audio.
+        hello.capabilities.remote_app_audio = shared_at_welcome;
+        let control_rx = rt.control_tx.subscribe();
+        let task = tokio::spawn(async move {
+            handle_remote_app_session(
+                &mut server, rt, hello, target, Some(53), Some(host_conn), None, control_rx,
+            ).await;
+        });
+        let MessageBody::Welcome(w) = recv(&mut client).await else { panic!("expected Welcome") };
+        assert!(!w.capabilities.audio_stream && !w.capabilities.remote_app_audio);
+        if shared_at_welcome {
+            apps.state.lock().unwrap().nodes.pop();
+            while !matches!(recv(&mut client).await, MessageBody::RemoteAppState(s)
+                if matches!(s.audio_isolation, RemoteAppAudioIsolation::Available { pid: 4100 })) {}
+        }
+        write_message(&mut client, &WireMessage::v1(MessageBody::StartAudioStream(StartAudioStream {
+            stream_id: 53,
+            capture_mode: AudioCaptureMode::ProcessLoopback { pid: 4100 },
+            ..Default::default()
+        }))).await.unwrap();
+        loop {
+            if let MessageBody::AudioStreamStatus(status) = recv(&mut client).await {
+                assert_eq!(status.state, AudioStreamState::Unsupported);
+                break;
+            }
+        }
+        drop(client);
+        timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+        ep_a.close().await;
+        ep_b.close().await;
+    }
+}
+
+#[tokio::test]
 async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation() {
     struct CountingAudioHandle;
     impl AudioStreamProducerHandle for CountingAudioHandle {

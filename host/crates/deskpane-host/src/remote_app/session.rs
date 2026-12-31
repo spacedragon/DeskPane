@@ -593,7 +593,7 @@ pub async fn handle_remote_app_session<S>(
             current_audio_isolation,
             RemoteAppAudioIsolation::Available { pid } if pid == bound_pid
         );
-    let pcm = can_audio_transport && hello.capabilities.pcm_s16le;
+    let pcm = can_audio && hello.capabilities.pcm_s16le;
 
     let (host_id, host_name) = {
         let st = runtime.state.lock().await;
@@ -615,7 +615,7 @@ pub async fn handle_remote_app_session<S>(
             clipboard_text: false,
             video_stream: can_video,
             audio_stream: can_audio,
-            pcm_s16le: can_audio && hello.capabilities.pcm_s16le,
+            pcm_s16le: pcm,
             gpui_bt601_surface: hello.capabilities.gpui_bt601_surface,
             video_policy: can_video && hello.capabilities.video_policy,
             diagnostic_ids,
@@ -1439,9 +1439,9 @@ pub async fn handle_remote_app_session<S>(
                                 }
                             }
                             MessageBody::StartAudioStream(mut req) => {
-                                // Strictly enforce ProcessLoopback for bound_pid only when
-                                // live isolation check confirms single-window process isolation.
-                                // NEVER fall back to SystemAll!
+                                // Welcome sets the session ceiling. A live check can
+                                // suspend negotiated process audio, never grant it
+                                // to a session that started without permission.
                                 let live_iso = runtime
                                     .remote_app_backend
                                     .inspect_window(&window_id)
@@ -1488,7 +1488,7 @@ pub async fn handle_remote_app_session<S>(
                                     runtime.audio_stream_provider.as_deref(),
                                 ) {
                                     (Ok(_pid), true, Some(conn), Some(provider))
-                                        if req.stream_id == stream_id =>
+                                        if can_audio && req.stream_id == stream_id =>
                                     {
                                         // Verify PCM route before allowing PCM_S16LE; fall back to
                                         // Opus when the direct low-latency route is not verified.
