@@ -68,6 +68,15 @@ pub trait VideoStreamProvider: Send + Sync {
         config: StreamPipelineConfig,
         event_tx: VideoSink,
     ) -> Result<Box<dyn VideoStreamProducerHandle>, String>;
+
+    /// Whether this backend can suppress the Host cursor in captured
+    /// frames for `StreamCursorMode::LocalSynced` (DXGI overlay off, WGC
+    /// cursor capture off). Backends that always embed the cursor, such as
+    /// the Linux portal, must keep returning false so Hosts do not
+    /// advertise a capability they cannot honor.
+    fn supports_local_synced_cursor(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -99,6 +108,11 @@ pub struct WindowsVideoStreamProvider;
 
 #[cfg(windows)]
 impl VideoStreamProvider for WindowsVideoStreamProvider {
+    fn supports_local_synced_cursor(&self) -> bool {
+        // DXGI omits the Plan1 overlay and WGC disables cursor capture.
+        true
+    }
+
     fn start_stream(
         &self,
         config: StreamPipelineConfig,
@@ -3033,6 +3047,31 @@ impl Drop for ActiveVideoStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Providers that do not explicitly opt in must report no cursor
+    /// suppression, so Hosts never advertise `local_synced_cursor` for a
+    /// backend (e.g. the Linux portal) that cannot honor it.
+    struct UnsuppressibleProvider;
+
+    impl VideoStreamProvider for UnsuppressibleProvider {
+        fn start_stream(
+            &self,
+            _config: StreamPipelineConfig,
+            _event_tx: VideoSink,
+        ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            Err("test provider".into())
+        }
+    }
+
+    #[test]
+    fn cursor_suppression_defaults_to_false() {
+        assert!(!UnsuppressibleProvider.supports_local_synced_cursor());
+        #[cfg(not(windows))]
+        assert!(
+            default_video_stream_provider()
+                .is_none_or(|provider| !provider.supports_local_synced_cursor())
+        );
+    }
 
     #[test]
     fn pcm_and_manual_reserves_do_not_stack_on_a_path_change() {

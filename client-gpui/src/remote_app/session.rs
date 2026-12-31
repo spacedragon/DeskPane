@@ -714,6 +714,10 @@ impl RemoteAppSessionHandle {
                 control_state: true,
                 remote_apps: true,
                 remote_app_audio: iroh,
+                // Without this, the Host answers `local_synced_cursor`
+                // false and the window stream keeps the double cursor.
+                // The Host gates this on video being available.
+                local_synced_cursor: true,
                 ..Default::default()
             },
             session: Some(SessionRequest::RemoteApp {
@@ -867,6 +871,7 @@ impl RemoteAppSessionHandle {
             st.summary.clone()
         };
 
+        let initial_read_only = ready_summary.read_only;
         self.emit(RemoteAppSessionEvent::Ready(ready_summary));
 
         // Open isolated video decoder slot + spawn QUIC media receiver for this stream_id.
@@ -949,6 +954,7 @@ impl RemoteAppSessionHandle {
                     // the Host cursor composited into the frame.
                     cursor_mode: StreamCursorMode::default_for(
                         false,
+                        !initial_read_only,
                         welcome.capabilities.local_synced_cursor,
                     ),
                 }));

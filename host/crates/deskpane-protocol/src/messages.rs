@@ -861,13 +861,20 @@ impl StreamCursorMode {
     /// Game mode (including relative-mouse / pointer-lock input) always uses
     /// `RemoteOnly`: the Host cursor is composited into the frame and the
     /// client hides its local cursor, preserving existing game behaviour.
-    /// Non-game streams use `LocalSynced` only when the Host negotiated
+    /// Viewers do not send pointer positions, so a stream they watch must
+    /// also keep `RemoteOnly` or the Host cursor disappears from the frame
+    /// and the viewer is left blind. Non-game, controlling streams use
+    /// `LocalSynced` only when the Host negotiated
     /// `Capabilities::local_synced_cursor`, so the Host suppresses its
     /// cursor in the frame and the client renders a single local cursor.
-    /// Against an older Host that cannot honor `LocalSynced`, non-game
-    /// streams fall back to `RemoteOnly` instead of leaving no cursor.
-    pub fn default_for(game: bool, host_supports_local_synced: bool) -> Self {
-        if game || !host_supports_local_synced {
+    /// Against an older Host that cannot honor `LocalSynced`, streams fall
+    /// back to `RemoteOnly` instead of leaving no cursor.
+    pub fn default_for(
+        game: bool,
+        controlling: bool,
+        host_supports_local_synced: bool,
+    ) -> Self {
+        if game || !controlling || !host_supports_local_synced {
             Self::RemoteOnly
         } else {
             Self::LocalSynced

@@ -185,6 +185,24 @@ pub enum CursorMode {
     LocalSynced,
 }
 
+/// Cursor mode to request when starting or rebuilding the network video
+/// stream. `game` covers relative-mouse / pointer-lock input; only a
+/// controlling, non-game stream may suppress the Host cursor, because a
+/// viewer sends no pointer positions and would otherwise see no cursor.
+/// `host_supports_local_synced` is the negotiated
+/// `Capabilities::local_synced_cursor` flag.
+pub fn desired_stream_cursor_mode(
+    game: bool,
+    desired: ControlState,
+    host_supports_local_synced: bool,
+) -> StreamCursorMode {
+    StreamCursorMode::default_for(
+        game,
+        desired == ControlState::Controlling,
+        host_supports_local_synced,
+    )
+}
+
 impl From<StreamCursorMode> for CursorMode {
     fn from(mode: StreamCursorMode) -> Self {
         match mode {

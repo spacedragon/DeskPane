@@ -874,6 +874,13 @@ impl AudioStreamProducerHandle for Producer {
 }
 
 impl VideoStreamProvider for Portal {
+    fn supports_local_synced_cursor(&self) -> bool {
+        // The portal child is started before any StartStream arrives and
+        // always requests the same cursor mode, so suppression cannot be
+        // selected per stream. Never advertise LocalSynced support.
+        false
+    }
+
     fn start_stream(
         &self,
         config: StreamPipelineConfig,

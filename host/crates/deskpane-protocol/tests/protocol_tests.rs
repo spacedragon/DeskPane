@@ -324,13 +324,30 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
         start_win
     );
 
-    // 1b. Cursor mode defaults: game mode always draws the Host cursor;
-    // non-game uses LocalSynced only when the Host negotiated suppression,
+    // 1b. Cursor mode defaults: game mode and viewers always draw the Host
+    // cursor (viewers send no pointer positions); a controlling non-game
+    // stream uses LocalSynced only when the Host negotiated suppression,
     // otherwise it falls back to RemoteOnly rather than showing no cursor.
-    assert_eq!(StreamCursorMode::default_for(true, true), StreamCursorMode::RemoteOnly);
-    assert_eq!(StreamCursorMode::default_for(true, false), StreamCursorMode::RemoteOnly);
-    assert_eq!(StreamCursorMode::default_for(false, true), StreamCursorMode::LocalSynced);
-    assert_eq!(StreamCursorMode::default_for(false, false), StreamCursorMode::RemoteOnly);
+    assert_eq!(
+        StreamCursorMode::default_for(true, true, true),
+        StreamCursorMode::RemoteOnly
+    );
+    assert_eq!(
+        StreamCursorMode::default_for(true, false, true),
+        StreamCursorMode::RemoteOnly
+    );
+    assert_eq!(
+        StreamCursorMode::default_for(false, false, true),
+        StreamCursorMode::RemoteOnly
+    );
+    assert_eq!(
+        StreamCursorMode::default_for(false, true, true),
+        StreamCursorMode::LocalSynced
+    );
+    assert_eq!(
+        StreamCursorMode::default_for(false, true, false),
+        StreamCursorMode::RemoteOnly
+    );
     assert!(StreamCursorMode::RemoteOnly.draws_host_cursor());
     assert!(!StreamCursorMode::LocalSynced.draws_host_cursor());
     // The wire default stays RemoteOnly for streams from older clients.

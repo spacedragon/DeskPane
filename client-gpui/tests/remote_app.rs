@@ -360,6 +360,9 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
                     panic!()
                 };
                 assert_eq!(hello.client_id, "mac");
+                // The single-window stream depends on this to negotiate
+                // Host cursor suppression instead of a double cursor.
+                assert!(hello.capabilities.local_synced_cursor);
                 if mode.ends_with("_revoked") {
                     write_message(
                         &mut to_client,

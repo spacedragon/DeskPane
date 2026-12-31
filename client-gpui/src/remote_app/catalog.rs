@@ -43,6 +43,7 @@ pub async fn fetch_remote_app_inventory(
             diagnostic_ids: true,
             remote_apps: true,
             remote_app_audio: true,
+            local_synced_cursor: true,
             ..Default::default()
         },
         session: Some(SessionRequest::AppCatalog),

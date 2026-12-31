@@ -185,6 +185,47 @@ fn cursor_presentation_safety_invariants() {
 }
 
 #[test]
+fn desired_stream_cursor_mode_tracks_control_and_classification() {
+    use deskpane_gpui::model::state::desired_stream_cursor_mode;
+    use deskpane_protocol::StreamCursorMode as Wire;
+    // Initial viewing: no pointer positions are sent, so the Host cursor
+    // must stay in the frame even on a capable, non-game Host.
+    assert_eq!(
+        desired_stream_cursor_mode(false, ControlState::ViewOnly, true),
+        Wire::RemoteOnly
+    );
+    assert_eq!(
+        desired_stream_cursor_mode(false, ControlState::Paused, true),
+        Wire::RemoteOnly
+    );
+    // Handoff to control: non-game, capable Host -> client-rendered.
+    assert_eq!(
+        desired_stream_cursor_mode(false, ControlState::Controlling, true),
+        Wire::LocalSynced
+    );
+    // Handoff back to viewing: reconcile to Host-rendered.
+    assert_eq!(
+        desired_stream_cursor_mode(false, ControlState::ViewOnly, true),
+        Wire::RemoteOnly
+    );
+    // Crossing into Game (incl. relative mouse) while controlling.
+    assert_eq!(
+        desired_stream_cursor_mode(true, ControlState::Controlling, true),
+        Wire::RemoteOnly
+    );
+    // Switching back to Office/Media while controlling.
+    assert_eq!(
+        desired_stream_cursor_mode(false, ControlState::Controlling, true),
+        Wire::LocalSynced
+    );
+    // Legacy Host without suppression support, even when controlling.
+    assert_eq!(
+        desired_stream_cursor_mode(false, ControlState::Controlling, false),
+        Wire::RemoteOnly
+    );
+}
+
+#[test]
 fn local_synced_never_hides_the_only_cursor() {
     // Non-game default: the Host suppresses its cursor in the frame, so the
     // local cursor must stay visible even while controlling in the video

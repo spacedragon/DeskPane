@@ -2704,9 +2704,13 @@ async fn handle_control_session<S>(
         remote_app_audio: access == Access::App
             && hello.capabilities.remote_app_audio
             && runtime.remote_app_backend.process_audio_supported(),
-        // DXGI/WGC suppress the Host cursor for LocalSynced and the Linux
-        // portal already captures with a hidden cursor.
-        local_synced_cursor: hello.capabilities.local_synced_cursor && supports_video_stream,
+        // Only a backend that can suppress its cursor in the frame may
+        // advertise this (Windows DXGI/WGC). The Linux portal cannot
+        // select suppression per stream, so it reports false.
+        local_synced_cursor: hello.capabilities.local_synced_cursor
+            && video_provider
+                .as_ref()
+                .is_some_and(|provider| provider.supports_local_synced_cursor()),
     };
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),

@@ -49,6 +49,7 @@ use crate::model::input::InputSessionController;
 use crate::model::state::{
     ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
     HostConnectedVideoAction, HostLink, LocalCursorAppearance, LocalSelectAction,
+    desired_stream_cursor_mode,
     NETWORK_VIDEO_DEVICE_ID, NetworkSelectAction, NetworkVideoAvailability, ScaleMode,
     SessionCommand, SessionLifecycle, TransportKind, VideoSignal, VideoSourcePreference,
     VideoSourceRouter, resolve_display_selection_on_connect, resolve_network_video_availability,
@@ -233,6 +234,10 @@ pub struct AppController {
     /// The Host negotiated `Capabilities::local_synced_cursor` for this session.
     /// Only then may a non-game stream request `StreamCursorMode::LocalSynced`.
     pub host_local_synced_cursor: bool,
+    /// Cursor mode the running network stream was started with, if any.
+    /// Compared against the desired mode to restart capture on handoff or
+    /// on crossing the Office/Game boundary.
+    stream_cursor_mode: Option<StreamCursorMode>,
     /// Last report about that display.
     pub virtual_display: Option<deskpane_protocol::VirtualDisplayStatus>,
     /// The display ID this client last followed, which Windows can change.
@@ -656,6 +661,7 @@ impl AppController {
             host_virtual_display: false,
             host_office_chroma_444: false,
             host_local_synced_cursor: false,
+            stream_cursor_mode: None,
             virtual_display: None,
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
@@ -1491,6 +1497,7 @@ impl AppController {
         self.apply_audio_extra_buffer_if_needed();
         self.send_scene_lock();
         self.send_video_policy();
+        self.reconcile_cursor_mode();
         self.edit_profile(Surface::Session, |p| p.sync_mode = policy);
         cx.notify();
     }
@@ -1589,6 +1596,9 @@ impl AppController {
         if changed {
             self.send_video_policy();
             self.apply_audio_extra_buffer_if_needed();
+            // Crossing the Office/Game boundary may flip the cursor mode
+            // the running stream was started with.
+            self.reconcile_cursor_mode();
         }
     }
 
@@ -4079,6 +4089,7 @@ impl AppController {
             self.bridge.stop_network_audio();
         }
         if had_video {
+            self.stream_cursor_mode = None;
             self.stream.waiting_for_display = false;
             self.stream.pending_audio = false;
             self.app_scene = None;
@@ -4195,16 +4206,13 @@ impl AppController {
             .clone()
             .or_else(|| self.remote_displays.first().map(|d| d.id.clone()))
             .unwrap_or_else(|| "DISPLAY1".to_string());
-        // Non-game streams default to a client-rendered cursor when the
-        // Host can suppress its own cursor in the frame; game mode and
-        // older Hosts keep the Host-rendered cursor. Mirror the request in
-        // the local presentation state so `LocalSynced` never hides the
-        // only cursor. The mode is fixed for this stream; mid-stream mode
-        // changes only retune `VideoPolicy`, they do not restart capture.
-        let cursor_mode = StreamCursorMode::default_for(
-            self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
-            self.host_local_synced_cursor,
-        );
+        // Non-game controlling streams default to a client-rendered cursor
+        // when the Host can suppress its own cursor in the frame; game
+        // mode, viewers, and older Hosts keep the Host-rendered cursor.
+        // Mirror the request in the local presentation state so
+        // `LocalSynced` never hides the only cursor.
+        let cursor_mode = self.desired_cursor_mode();
+        self.stream_cursor_mode = Some(cursor_mode);
         self.cursor_state.mode = CursorMode::from(cursor_mode);
         self.sync_native_control_hooks();
         self.host_client
@@ -4219,6 +4227,40 @@ impl AppController {
                 policy: self.host_video_policy.then(|| self.video_policy()),
                 cursor_mode,
             })));
+    }
+
+    fn desired_cursor_mode(&self) -> StreamCursorMode {
+        desired_stream_cursor_mode(
+            self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
+            self.lifecycle.desired_control_state,
+            self.host_local_synced_cursor,
+        )
+    }
+
+    /// Bring the running stream's cursor mode in line with the current
+    /// classification and control ownership. Presentation follows the
+    /// desired mode immediately; if capture is running with a different
+    /// mode, restart it so the Host suppresses (or draws) its cursor
+    /// accordingly. While suspended or waiting for a display, leave the
+    /// restart to the next natural stream start, which re-decides.
+    fn reconcile_cursor_mode(&mut self) {
+        let desired = self.desired_cursor_mode();
+        self.cursor_state.mode = CursorMode::from(desired);
+        if self.stream_cursor_mode == Some(desired)
+            || !self.network_video_active()
+            || !self.host_link().is_connected()
+            || self.stream.waiting_for_display
+            || self.stream.visibility.suspended()
+        {
+            self.sync_native_control_hooks();
+            return;
+        }
+        self.stream_cursor_mode = None;
+        self.pause_video(None);
+        self.host_client.send(WireMessage::v1(MessageBody::StopStream(StopStream {
+            stream_id: 0,
+        })));
+        self.request_network_video();
     }
 
     fn select_network_video(&mut self) {
@@ -4568,6 +4610,9 @@ impl AppController {
         self.send_control(msgs);
         self.maybe_auto_apply_virtual_display();
         self.sync_native_control_hooks();
+        // Control handoff flips the cursor mode the stream was started
+        // with: viewers need the Host cursor, controllers the local one.
+        self.reconcile_cursor_mode();
     }
 
     pub fn set_session_window_focused(&mut self, focused: bool) {
