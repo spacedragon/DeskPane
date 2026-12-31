@@ -495,13 +495,15 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
         )
         .unwrap();
     let (resume, paused) = async_channel::unbounded::<()>();
-    let wait_for = |test: &dyn Fn() -> bool| {
+    let (held, replies) = async_channel::unbounded::<()>();
+    #[track_caller]
+    fn wait_for(test: &dyn Fn() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
         while !test() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-    };
+    }
     // Settle the handshake before creating the view. The virtual window
     // has no OS focus, so the test activates control explicitly below.
     shared_runtime().block_on(async {
@@ -516,10 +518,10 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
             tokio::spawn(async move {
                 use deskpane_protocol::{MessageBody, read_message, write_message};
                 while let Ok(Some(msg)) = read_message(&mut replies).await {
-                    if matches!(msg.body, MessageBody::RemoteAppQuitResult(_))
-                        && paused.recv().await.is_err()
-                    {
-                        break;
+                    if matches!(msg.body, MessageBody::RemoteAppQuitResult(_)) {
+                        if held.send(()).await.is_err() || paused.recv().await.is_err() {
+                            break;
+                        }
                     }
                     if write_message(&mut view, &msg).await.is_err() {
                         break;
@@ -660,11 +662,14 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
             let confirm = cx.debug_bounds("rapp-quit-confirm").unwrap().center();
             cx.simulate_click(confirm, Modifiers::none());
             cx.run_until_parked();
+            // Advance virtual time only after the real Host has replied
+            // and the relay is holding that specific response.
+            wait_for(&|| replies.try_recv().is_ok());
             assert!(cx.debug_bounds("rapp-quit-waiting").is_some());
             assert!(cx.debug_bounds("rapp-quit-unknown").is_none());
         };
         confirm_quit(cx);
-        wait_for(&|| !apps.state.lock().unwrap().quit_requests.is_empty());
+        assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 1);
         assert!(session.quit_pending());
         let quit = cx.debug_bounds("rapp-quit").unwrap().center();
         cx.simulate_click(quit, Modifiers::none());
@@ -719,7 +724,7 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
         // another quit. The still-open window can be attached again.
         let id = session.summary().window.window_id;
         confirm_quit(cx);
-        wait_for(&|| apps.state.lock().unwrap().quit_requests.len() == 5);
+        assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 5);
         cx.executor().advance_clock(Duration::from_secs(6));
         cx.run_until_parked();
         assert!(cx.debug_bounds("rapp-quit-unknown").is_some());
