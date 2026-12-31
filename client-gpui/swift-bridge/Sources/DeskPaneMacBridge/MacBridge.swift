@@ -195,17 +195,26 @@ private struct AudioSnapshotDTO: Codable {
 private final class MacCursorHelper {
     private lazy var transparentCursor: NSCursor = Self.makeTransparentCursor()
     private var hiddenActive = false
-    private var cursorMonitor: Any?
+    private var localCursorMonitor: Any?
+    private var globalCursorMonitor: Any?
 
+    /// Single entry point for every hide/unhide decision. Idempotent: the
+    /// native side is stateful, so repeated hides or unhides must not stack
+    /// monitors or fight AppKit cursor restoration.
     func setHidden(_ hidden: Bool) {
         let apply = { [weak self] in
             guard let self else { return }
-            self.hiddenActive = hidden
             if hidden {
-                self.installCursorMonitorIfNeeded()
-                self.transparentCursor.set()
-            } else {
-                self.removeCursorMonitor()
+                self.hiddenActive = true
+                self.installMonitorsIfNeeded()
+                // Only hide while the pointer is actually over the key
+                // window; a later move into it re-asserts via the monitor.
+                if self.pointerInsideKeyWindow() {
+                    self.transparentCursor.set()
+                }
+            } else if self.hiddenActive {
+                self.hiddenActive = false
+                self.removeMonitors()
                 NSCursor.arrow.set()
             }
         }
@@ -216,36 +225,57 @@ private final class MacCursorHelper {
         }
     }
 
+    /// Restore the system cursor after resign key / app deactivate / shutdown.
+    /// Shares `setHidden(false)`, so an out-of-band restore cannot leave a
+    /// monitor installed or the `hiddenActive` flag stuck on.
     func forceRestoreImmediately() {
-        let apply = { [weak self] in
-            guard let self else { return }
-            self.hiddenActive = false
-            self.removeCursorMonitor()
-            NSCursor.arrow.set()
-        }
-        if Thread.isMainThread {
-            apply()
-        } else {
-            DispatchQueue.main.async(execute: apply)
-        }
+        setHidden(false)
     }
 
-    private func installCursorMonitorIfNeeded() {
-        guard cursorMonitor == nil else { return }
-        cursorMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .cursorUpdate]
-        ) { [weak self] event in
-            if let self, self.hiddenActive {
-                self.transparentCursor.set()
+    /// True only while the pointer is over the app's key window (global
+    /// screen coordinates). Outside it, the local cursor must be visible:
+    /// title bars, other monitors, and other apps are not the video rect.
+    private func pointerInsideKeyWindow() -> Bool {
+        guard let keyWindow = NSApplication.shared.keyWindow else { return false }
+        return keyWindow.frame.contains(NSEvent.mouseLocation)
+    }
+
+    private func installMonitorsIfNeeded() {
+        if localCursorMonitor == nil {
+            localCursorMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .cursorUpdate]
+            ) { [weak self] event in
+                guard let self, self.hiddenActive else { return event }
+                if self.pointerInsideKeyWindow() {
+                    self.transparentCursor.set()
+                } else {
+                    // Safety net: the pointer left the window (or key window
+                    // changed) without a Rust mouse-exit update arriving.
+                    self.setHidden(false)
+                }
+                return event
             }
-            return event
+        }
+        if globalCursorMonitor == nil {
+            // Local monitors never fire for another app's window, which is
+            // exactly how the cursor used to stay invisible there.
+            globalCursorMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+            ) { [weak self] _ in
+                guard let self, self.hiddenActive, !self.pointerInsideKeyWindow() else { return }
+                self.setHidden(false)
+            }
         }
     }
 
-    private func removeCursorMonitor() {
-        if let monitor = cursorMonitor {
+    private func removeMonitors() {
+        if let monitor = localCursorMonitor {
             NSEvent.removeMonitor(monitor)
-            cursorMonitor = nil
+            localCursorMonitor = nil
+        }
+        if let monitor = globalCursorMonitor {
+            NSEvent.removeMonitor(globalCursorMonitor)
+            globalCursorMonitor = nil
         }
     }
 
@@ -372,10 +402,12 @@ private final class MacBridgeController {
         }
 
         networkAudioPlayer.stop()
-        guard let audioController else { return }
-        audioController.shutdown()
+        // Restore the cursor even for decoder-only controllers: hiding is
+        // UI state, not a device feature, and must never be left behind.
         cursorHelper.forceRestoreImmediately()
         removeKeyMonitor()
+        guard let audioController else { return }
+        audioController.shutdown()
     }
 
     // MARK: - Video Discovery & Switching
@@ -1007,18 +1039,19 @@ private final class MacBridgeController {
     }
 
     func setWindowActive(_ active: Bool) {
-        guard let audioController else { return }
-        audioController.setWindowActive(active)
-        networkAudioPlayer.setMuted(audioController.effectiveMuted)
         if !active {
             cursorHelper.forceRestoreImmediately()
         }
+        guard let audioController else { return }
+        audioController.setWindowActive(active)
+        networkAudioPlayer.setMuted(audioController.effectiveMuted)
     }
 
     // MARK: - Cursor & Raw Key Capture (IME Bypass)
 
     func setCursorHidden(_ hidden: Bool) {
-        guard devicesEnabled else { return }
+        // Cursor hiding is UI state, not a device feature: honour it for
+        // every controller, or a hide could be dropped with no unhide.
         cursorHelper.setHidden(hidden)
     }
 

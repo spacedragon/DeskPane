@@ -234,6 +234,60 @@ impl CursorPresentationState {
             CursorMode::LocalSynced => LocalCursorAppearance::SystemDefault,
         }
     }
+
+    /// The pointer left the video rect, the canvas, or the window. Idempotent:
+    /// repeated exits (canvas exit, window exit, focus loss) must never leave
+    /// a stale `pointer_in_video_rect` that keeps the local cursor hidden.
+    pub fn clear_pointer(&mut self) {
+        self.pointer_in_video_rect = false;
+        self.pointer_over_hud = false;
+    }
+
+    /// Session ended, disconnected, or the window closed. Clears every gating
+    /// flag so `appearance()` can only return `SystemDefault`, while keeping
+    /// the negotiated mode and the user's hide toggle for the next session.
+    pub fn reset_for_session_end(&mut self) {
+        self.window_focused = false;
+        self.host_connected = false;
+        self.control_active = false;
+        self.clear_pointer();
+    }
+}
+
+/// Edge-triggered hide/unhide state for the native cursor bridge.
+///
+/// The bridge is stateful (a transparent cursor plus a re-asserting event
+/// monitor), so sending `hide` twice or dropping an `unhide` desynchronises
+/// it from Rust. `update` therefore returns a bridge call only on an actual
+/// change, and `force` re-sends the current state after the native side may
+/// have restored the cursor out of band (resign key / app deactivate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CursorVisibilityTracker {
+    last_hidden: bool,
+}
+
+impl CursorVisibilityTracker {
+    /// Returns `Some(hidden)` only when the desired state changed.
+    pub fn update(&mut self, hidden: bool) -> Option<bool> {
+        if hidden != self.last_hidden {
+            self.last_hidden = hidden;
+            Some(hidden)
+        } else {
+            None
+        }
+    }
+
+    /// Re-send the desired state unconditionally and record it, converging
+    /// with a native side that restored the cursor without Rust's knowledge.
+    pub fn force(&mut self, hidden: bool) -> bool {
+        self.last_hidden = hidden;
+        hidden
+    }
+
+    /// Record an explicit native unhide sent outside `update` (session end).
+    pub fn note_unhidden(&mut self) {
+        self.last_hidden = false;
+    }
 }
 
 /// Fullscreen chrome state machine (mirrors DeskPaneCore.WindowChromeState).
@@ -924,6 +978,91 @@ impl VideoSourceRouter {
         self.active_video_device_id.is_none()
             || self.active_video_device_id.as_deref() == Some(NETWORK_VIDEO_DEVICE_ID)
             || snap_device_id.is_some_and(|id| Some(id) != self.active_video_device_id.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    fn hidden_eligible() -> CursorPresentationState {
+        let mut cur = CursorPresentationState::default();
+        cur.host_connected = true;
+        cur.control_active = true;
+        cur.window_focused = true;
+        cur.pointer_in_video_rect = true;
+        cur
+    }
+
+    #[test]
+    fn fast_exit_and_reentry_never_leaves_a_stale_hidden_state() {
+        let mut cur = hidden_eligible();
+        assert_eq!(cur.appearance(), LocalCursorAppearance::Hidden);
+        for _ in 0..3 {
+            cur.clear_pointer();
+            assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+            cur.clear_pointer();
+            assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+            cur.pointer_in_video_rect = true;
+            assert_eq!(cur.appearance(), LocalCursorAppearance::Hidden);
+        }
+    }
+
+    #[test]
+    fn focus_loss_and_disconnect_restore_the_cursor() {
+        let mut cur = hidden_eligible();
+        cur.window_focused = false;
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        cur.window_focused = true;
+        cur.host_connected = false;
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        cur.host_connected = true;
+        cur.reset_for_session_end();
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        assert!(!cur.window_focused && !cur.host_connected && !cur.control_active);
+        assert!(!cur.pointer_in_video_rect && !cur.pointer_over_hud);
+    }
+
+    #[test]
+    fn session_end_reset_preserves_mode_and_hide_toggle() {
+        let mut cur = hidden_eligible();
+        cur.mode = CursorMode::LocalSynced;
+        cur.hide_local_cursor_enabled = false;
+        cur.reset_for_session_end();
+        assert_eq!(cur.mode, CursorMode::LocalSynced);
+        assert!(!cur.hide_local_cursor_enabled);
+    }
+
+    #[test]
+    fn local_synced_never_hides_even_inside_the_video_rect() {
+        let mut cur = hidden_eligible();
+        cur.mode = CursorMode::LocalSynced;
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+    }
+
+    #[test]
+    fn visibility_tracker_emits_hide_and_unhide_exactly_once() {
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(tracker.update(false), None);
+        assert_eq!(tracker.update(true), Some(true));
+        assert_eq!(tracker.update(true), None);
+        assert_eq!(tracker.update(false), Some(false));
+        assert_eq!(tracker.update(false), None);
+        assert_eq!(tracker.update(true), Some(true));
+        assert_eq!(tracker.update(false), Some(false));
+        assert_eq!(tracker.update(false), None);
+    }
+
+    #[test]
+    fn visibility_tracker_force_resyncs_after_out_of_band_restore() {
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(tracker.update(true), Some(true));
+        assert_eq!(tracker.update(true), None);
+        assert_eq!(tracker.force(true), true);
+        assert_eq!(tracker.update(true), None);
+        assert_eq!(tracker.update(false), Some(false));
+        tracker.note_unhidden();
+        assert_eq!(tracker.update(false), None);
     }
 }
 

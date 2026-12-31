@@ -122,6 +122,7 @@ fn accept_files<V: 'static>(
     canvas: Stateful<Div>,
     cx: &Context<V>,
     on_move: fn(&mut V, &MouseMoveEvent, &mut Window, &mut Context<V>),
+    on_exit: fn(&mut V, &mut Context<V>),
     accept: fn(&mut V, Vec<std::path::PathBuf>, &mut Context<V>),
 ) -> Stateful<Div> {
     let canvas = canvas.on_mouse_move(cx.listener(move |view, ev, window, cx| {
@@ -129,6 +130,10 @@ fn accept_files<V: 'static>(
             on_move(view, ev, window, cx);
         }
     }));
+    // Leaving the canvas (title bar, HUD, or outside the window) delivers no
+    // mouse-move to `on_move`; without this exit, the last in-video position
+    // would keep the local macOS cursor hidden.
+    let canvas = canvas.on_mouse_exit(cx.listener(move |view, _, _, cx| on_exit(view, cx)));
     canvas.on_drop(cx.listener(move |view, files: &ExternalPaths, _, cx| {
         accept(view, files.paths().to_vec(), cx);
     }))
@@ -2536,6 +2541,12 @@ impl Render for SessionWindowView {
                     window.remove_window();
                 }
             }))
+            // Leaving the window entirely (another monitor, another app, or
+            // a pop-up outside it) must restore the local cursor even if no
+            // canvas or activation event reports the exit.
+            .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                this.controller.update(cx, |ctrl, _| ctrl.pointer_left_window())
+            }))
             .when(titlebar_visible, |root| {
                 root.child(self.render_titlebar(cx))
             })
@@ -2633,7 +2644,16 @@ impl Render for SessionWindowView {
                             })
                             .on_scroll(cx.listener(Self::handle_canvas_scroll))
                             .map(|canvas| {
-                                accept_files(canvas, cx, Self::handle_canvas_mouse_move, |this, paths, cx| {
+                                accept_files(
+                                    canvas,
+                                    cx,
+                                    Self::handle_canvas_mouse_move,
+                                    |this, cx| {
+                                        this.controller.update(cx, |ctrl, _| {
+                                            ctrl.pointer_left_window()
+                                        })
+                                    },
+                                    |this, paths, cx| {
                                     this.controller.update(cx, |ctrl, cx| {
                                         ctrl.drop_files_on_desktop(paths, cx);
                                     });

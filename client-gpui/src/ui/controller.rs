@@ -47,8 +47,9 @@ use crate::model::file_clipboard::{Fetch, Upload};
 use crate::model::paste::{self, Paste, Settled, Undelivered};
 use crate::model::input::InputSessionController;
 use crate::model::state::{
-    ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
-    HostConnectedVideoAction, HostLink, LocalCursorAppearance, LocalSelectAction,
+    ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, CursorVisibilityTracker,
+    FullscreenChromeState, HostConnectedVideoAction, HostLink, LocalCursorAppearance,
+    LocalSelectAction,
     NETWORK_VIDEO_DEVICE_ID, NetworkSelectAction, NetworkVideoAvailability, ScaleMode,
     SessionCommand, SessionLifecycle, TransportKind, VideoSignal, VideoSourcePreference,
     VideoSourceRouter, resolve_display_selection_on_connect, resolve_network_video_availability,
@@ -369,7 +370,7 @@ pub struct AppController {
     manual_disconnect: bool,
 
     // Last applied native states to avoid redundant FFI calls
-    last_cursor_hidden: bool,
+    cursor_visibility: CursorVisibilityTracker,
     last_key_capture: (bool, bool),
 
     _frame_task: Task<()>,
@@ -758,7 +759,7 @@ impl AppController {
             last_disconnect_at: None,
             retry_clock: Default::default(),
             manual_disconnect: false,
-            last_cursor_hidden: false,
+            cursor_visibility: CursorVisibilityTracker::default(),
             last_key_capture: (false, true),
             _frame_task: frame_task,
             _bridge_task: bridge_task,
@@ -935,6 +936,7 @@ impl AppController {
         self.session_window = None;
         self.session_started_at = None;
         self.bridge.set_cursor_hidden(false);
+        self.cursor_visibility.note_unhidden();
         self.bridge.set_key_capture(false, false);
         self.bridge.stop_video();
         self.mcp.shutdown();
@@ -1915,6 +1917,10 @@ impl AppController {
         let active = self.network_video_active();
         self.av_sync.lock().set_window_hidden(!visible);
         if !visible {
+            // A hidden / miniaturised window cannot hold the pointer. Drop
+            // the last in-video position so the local cursor is restored
+            // instead of staying hidden behind the hidden window.
+            self.cursor_state.clear_pointer();
             self.video_pacer.clear();
         }
         match self.stream.set_visible(visible, active) {
@@ -1934,6 +1940,9 @@ impl AppController {
             }
             Some(VideoAction::Start) => self.resume_visible_video(),
             None => {}
+        }
+        if !visible {
+            self.sync_native_control_hooks();
         }
     }
 
@@ -3239,6 +3248,9 @@ impl AppController {
         self.record_active_session_history();
         self.lifecycle.host_link = HostLink::Disconnected;
         self.lifecycle.active_host_id = None;
+        // Drop any stale in-video position: the sync below unhides via the
+        // disconnected host, and nothing may re-hide on a stale pointer.
+        self.cursor_state.clear_pointer();
         self.sync_native_control_hooks();
     }
 
@@ -3331,16 +3343,12 @@ impl AppController {
         self.session_toast = None;
         self.fullscreen_chrome.on_exit_fullscreen();
 
-        self.cursor_state.window_focused = false;
-        self.cursor_state.pointer_in_video_rect = false;
-        self.cursor_state.pointer_over_hud = false;
-        self.cursor_state.host_connected = false;
-        self.cursor_state.control_active = false;
+        self.cursor_state.reset_for_session_end();
 
         self.sync_native_control_hooks();
         self.bridge.set_cursor_hidden(false);
         self.bridge.set_key_capture(false, false);
-        self.last_cursor_hidden = false;
+        self.cursor_visibility.note_unhidden();
         self.last_key_capture = (false, self.forward_system_shortcuts);
 
         self.sync_selected_host_standby_prefs();
@@ -4559,10 +4567,24 @@ impl AppController {
         self.host_client.send_batch(msgs);
         self.cursor_state.window_focused = focused;
         if !focused {
-            self.cursor_state.pointer_in_video_rect = false;
+            self.cursor_state.clear_pointer();
             self.clipboard_controller.window_left();
         }
         self.bridge.set_window_active(focused);
+        self.sync_native_control_hooks();
+        if focused {
+            // The native cursor may have been restored out of band while
+            // inactive (resign key / app deactivate). Re-assert the desired
+            // state so Rust and the native side cannot drift apart.
+            self.force_cursor_visibility();
+        }
+    }
+
+    /// The pointer left the canvas, the title bar, or the window entirely.
+    /// Canvas mouse-move alone cannot report this, so the last in-video
+    /// position must not keep the local cursor hidden.
+    pub fn pointer_left_window(&mut self) {
+        self.cursor_state.clear_pointer();
         self.sync_native_control_hooks();
     }
 
@@ -4777,6 +4799,14 @@ impl AppController {
         self.push_session_toast(NoticeLevel::Warning, message);
     }
 
+    /// Re-send the desired cursor visibility unconditionally. Used after
+    /// activation, when the native side may have restored the cursor while
+    /// the window was inactive.
+    fn force_cursor_visibility(&mut self) {
+        let hidden = self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
+        self.bridge.set_cursor_hidden(self.cursor_visibility.force(hidden));
+    }
+
     pub fn sync_native_control_hooks(&mut self) {
         self.sync_clipboard_access();
         let controlling = self.effective_control_state() == ControlState::Controlling;
@@ -4789,9 +4819,8 @@ impl AppController {
             self.cursor_state.pointer_in_video_rect = false;
         }
         let should_hide_cursor = self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
-        if should_hide_cursor != self.last_cursor_hidden {
-            self.last_cursor_hidden = should_hide_cursor;
-            self.bridge.set_cursor_hidden(should_hide_cursor);
+        if let Some(hidden) = self.cursor_visibility.update(should_hide_cursor) {
+            self.bridge.set_cursor_hidden(hidden);
         }
 
         let should_capture_keys =
