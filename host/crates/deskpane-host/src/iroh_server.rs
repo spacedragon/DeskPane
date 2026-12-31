@@ -31,6 +31,9 @@ pub struct IrohConfig {
     /// - `Some(port)`: attempts to bind `0.0.0.0:port` (and optional `[::]:port`),
     ///   falling back to ephemeral port `0` with a warning if it cannot be had.
     pub bind_port: Option<u16>,
+    /// Optional STUN server for WebRTC public IPv4 discovery: `host[:port]`,
+    /// `stun:host[:port]`, or `"off"` to disable external STUN queries.
+    pub stun_server: Option<String>,
 }
 
 impl IrohConfig {
@@ -54,6 +57,7 @@ impl Default for IrohConfig {
             directory_url: if cfg!(test) { "off" } else { crate::directory::PUBLIC_DIRECTORY }.into(),
             relay_url: None,
             bind_port: None,
+            stun_server: None,
         }
     }
 }
@@ -193,6 +197,8 @@ impl IrohServer {
         let secret =
             load_secret(&runtime.store.dir().join("host_iroh.key")).map_err(|e| e.to_string())?;
         let mode = relay_mode(config.relay_url.as_deref())?;
+        let stun = crate::webrtc::ice::StunConfig::parse(config.stun_server.as_deref())?;
+        runtime.set_stun_server(stun);
         let relay_off = matches!(mode, RelayMode::Disabled);
         let use_relay = !relay_off && !deskpane_iroh::loopback_only();
         #[cfg(test)]
@@ -412,5 +418,44 @@ mod tests {
         .unwrap();
         assert!(matches!(mode(true), RelayMode::Disabled));
         assert!(!matches!(mode(false), RelayMode::Disabled));
+    }
+
+    #[test]
+    fn iroh_config_parses_optional_stun_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_cfg = IrohConfig::load(dir.path(), false).unwrap();
+        assert_eq!(
+            crate::webrtc::ice::StunConfig::parse(default_cfg.stun_server.as_deref()).unwrap(),
+            crate::webrtc::ice::StunConfig::Default
+        );
+
+        fs::write(
+            dir.path().join("iroh.json"),
+            r#"{"stun_server":"stun:stun.example.org:5349"}"#,
+        )
+        .unwrap();
+        let custom_cfg = IrohConfig::load(dir.path(), false).unwrap();
+        assert_eq!(
+            crate::webrtc::ice::StunConfig::parse(custom_cfg.stun_server.as_deref()).unwrap(),
+            crate::webrtc::ice::StunConfig::Custom {
+                host: "stun.example.org".into(),
+                port: 5349,
+            }
+        );
+
+        fs::write(dir.path().join("iroh.json"), r#"{"stun_server":"off"}"#).unwrap();
+        let off_cfg = IrohConfig::load(dir.path(), false).unwrap();
+        assert_eq!(
+            crate::webrtc::ice::StunConfig::parse(off_cfg.stun_server.as_deref()).unwrap(),
+            crate::webrtc::ice::StunConfig::Disabled
+        );
+
+        fs::write(
+            dir.path().join("iroh.json"),
+            r#"{"stun_server":"turn:turn.example.org:3478"}"#,
+        )
+        .unwrap();
+        let bad_cfg = IrohConfig::load(dir.path(), false).unwrap();
+        assert!(crate::webrtc::ice::StunConfig::parse(bad_cfg.stun_server.as_deref()).is_err());
     }
 }

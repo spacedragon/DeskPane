@@ -1,15 +1,119 @@
 // Only the authenticated desktop session carries SDP and trickled candidates.
 // Legacy Hosts remain passive. Full ICE adds public UDP, never a TURN relay.
-function scope(address = '') {
-  if (/^[\da-f:]+$/i.test(address) && address.includes(':')) {
-    if (/^f[cd]/i.test(address)) return 'overlay';
-    return /^[23][\da-f]{3}:/i.test(address) ? 'public6' : 'unknown';
+const DEFAULT_STUN = 'stun:stun.cloudflare.com:3478';
+const MAX_STUN_SERVERS = 4;
+
+function ipv6Segments(address) {
+  if (!/^[\da-f:]+$/i.test(address) || !address.includes(':')) return null;
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if ((halves.length === 1 && left.length !== 8) || (halves.length === 2 && missing < 1)) return null;
+  const parts = [...left, ...Array(missing).fill('0'), ...right];
+  if (parts.length !== 8 || parts.some((p) => !/^[\da-f]{1,4}$/i.test(p))) return null;
+  return parts.map((p) => parseInt(p, 16));
+}
+
+export function scope(address = '') {
+  if (typeof address !== 'string') return 'unknown';
+  if (address.includes(':')) {
+    const segs = ipv6Segments(address);
+    if (!segs) return 'unknown';
+    const [a, b] = segs;
+    if (a >= 0xfc00 && a <= 0xfdff) return 'overlay';
+    if (a < 0x2000 || a >= 0x4000) return 'unknown';
+    // Native global unicast only; exclude special-use, documentation, Teredo and 6to4.
+    if ((a === 0x2001 && (b <= 0x01ff || b === 0x0db8)) || a === 0x2002 || (a === 0x3fff && b <= 0x0fff)) {
+      return 'unknown';
+    }
+    return 'public6';
   }
-  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(address)) return 'unknown';
-  const [a, b] = address.split('.').map(Number);
-  if (a === 100 && b >= 64 && b < 128) return 'overlay';
+  if (!/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(address)) return 'unknown';
+  const parts = address.split('.').map(Number);
+  if (parts.some((n) => n > 255)) return 'unknown';
+  const [a, b, c] = parts;
+  // Shared CGNAT/Tailscale (100.64/10) and RFC 2544 / Fake-IP TUN (198.18/15).
+  if ((a === 100 && b >= 64 && b < 128) || (a === 198 && (b === 18 || b === 19))) return 'overlay';
   if (a === 10 || a === 127 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168)) return 'lan';
-  return !a || a >= 224 || (a === 169 && b === 254) ? 'unknown' : 'public4';
+  if (!a || a >= 224 || (a === 169 && b === 254)
+      || (a === 192 && b === 0 && (c === 0 || c === 2))
+      || (a === 192 && b === 88 && c === 99)
+      || (a === 198 && b === 51 && c === 100)
+      || (a === 203 && b === 0 && c === 113)) return 'unknown';
+  return 'public4';
+}
+
+function validStunUrl(token) {
+  if (!token || token.length > 265 || /[\s@/?#%]/.test(token)) return null;
+  if (!/^stun:/i.test(token)) return null;
+  const rest = token.slice(5);
+  if (!rest) return null;
+  let host, portText;
+  if (rest.startsWith('[')) {
+    const close = rest.indexOf(']');
+    if (close < 2) return null;
+    host = rest.slice(1, close).toLowerCase();
+    if (scope(host) !== 'public6') return null;
+    const after = rest.slice(close + 1);
+    if (after) {
+      if (!after.startsWith(':')) return null;
+      portText = after.slice(1);
+    }
+    host = `[${host}]`;
+  } else {
+    const colon = rest.indexOf(':');
+    if (colon !== -1 && rest.indexOf(':', colon + 1) !== -1) return null;
+    host = (colon === -1 ? rest : rest.slice(0, colon)).toLowerCase();
+    portText = colon === -1 ? undefined : rest.slice(colon + 1);
+    if (!host || host.length > 253) return null;
+    if (/^\d+(\.\d+)*$/.test(host)) {
+      if (scope(host) !== 'public4') return null;
+    } else {
+      const labels = host.split('.');
+      if (labels.some((l) => !l || l.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(l))) return null;
+      if (/^\d+$/.test(labels[labels.length - 1])) return null;
+    }
+  }
+  if (portText !== undefined) {
+    if (!/^[1-9]\d{0,4}$/.test(portText)) return null;
+    const port = Number(portText);
+    if (port < 1 || port > 65535) return null;
+    return `stun:${host}:${port}`;
+  }
+  return `stun:${host}:3478`;
+}
+
+/**
+ * Parses the trusted deployment-configured `<meta name="stun">` value.
+ * Never accept STUN addresses from URL fragments, query strings, or remote peers.
+ * Missing or empty config uses the default STUN service; explicit invalid values
+ * fail closed (`off`) so a misconfigured self-hosted deployment never silently
+ * contacts the default third-party STUN server.
+ */
+export function parseStunMeta(raw) {
+  if (raw == null || (typeof raw === 'string' && !raw.trim())) {
+    return { urls: [DEFAULT_STUN], mode: 'default' };
+  }
+  if (typeof raw !== 'string') return { urls: [], mode: 'off' };
+  const trimmed = raw.trim();
+  if (trimmed.toLowerCase() === 'off') return { urls: [], mode: 'off' };
+  const tokens = trimmed.split(/\s+/);
+  if (tokens.length > MAX_STUN_SERVERS) return { urls: [], mode: 'off' };
+  const urls = [];
+  for (const token of tokens) {
+    const normalized = validStunUrl(token);
+    if (!normalized) return { urls: [], mode: 'off' };
+    if (!urls.includes(normalized)) urls.push(normalized);
+  }
+  const mode = urls.length === 1 && urls[0] === DEFAULT_STUN ? 'default' : 'custom';
+  return { urls, mode };
+}
+
+function configuredStun() {
+  const meta = globalThis.document?.querySelector?.('meta[name="stun"]');
+  return parseStunMeta(meta?.content);
 }
 
 export function selectedPath(reports) {
@@ -37,6 +141,12 @@ function publicCandidate(line) {
   const [, component, protocol, , address, port, typ, kind] = line.split(/\s+/);
   return component === '1' && protocol?.toLowerCase() === 'udp' && typ === 'typ'
     && ['host', 'srflx'].includes(kind) && Number(port) >= 1024 && scope(address).startsWith('public');
+}
+
+function lanCandidate(line) {
+  const [, component, protocol, , address, port, typ, kind] = line.split(/\s+/);
+  return component === '1' && protocol?.toLowerCase() === 'udp' && typ === 'typ'
+    && kind === 'host' && Number(port) >= 1024 && scope(address) === 'lan';
 }
 
 const LOCAL_DEADLINE = 3500;
@@ -68,11 +178,12 @@ export class LanPath {
   #firstFrame;
   #waitingSince = null;
   #lastRtp = null;
+  #iceTransport = null;
   #on;
   #picture;
   #sound;
   active = false;
-  stats = { pair: false, rtt: null, video: 0, audio: 0, frames: 0, inputs: 0, bytes: 0 };
+  stats = { pair: false, rtt: null, stun: 'off', pairChanges: 0, video: 0, audio: 0, frames: 0, inputs: 0, bytes: 0 };
 
   constructor(picture, sound, on) {
     this.#on = on;
@@ -87,7 +198,9 @@ export class LanPath {
     this.#deadline = this.#started + budget;
     this.#timer = setTimeout(() => this.#fail('timeout'), budget);
     try {
-      const iceServers = internet ? [{ urls: 'stun:stun.cloudflare.com:3478' }] : [];
+      const stun = internet ? configuredStun() : { urls: [], mode: 'off' };
+      this.stats.stun = stun.mode;
+      const iceServers = stun.urls.map((urls) => ({ urls }));
       const pc = this.#pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
       if (internet) pc.onicecandidate = ({ candidate }) => {
         const line = candidate?.candidate;
@@ -159,11 +272,12 @@ export class LanPath {
       this.#ensureWindow(LAN_GRACE + PUBLIC_CHECK_WINDOW);
     }
     try {
-      // Start with private Host addresses. Defer public host and reflexive
-      // addresses in both directions until the LAN has had a head start.
+      // Start with private LAN Host addresses only. Defer public host and
+      // reflexive addresses in both directions until the LAN has had a head
+      // start, and drop non-LAN/non-public ranges (such as Fake-IP 198.18/15).
       if (this.#internet) sdp = sdp.replace(/^a=(candidate:[^\r\n]+)\r?\n/gm, (row, line) => {
-        if (!publicCandidate(line)) return row;
-        this.candidate(line);
+        if (lanCandidate(line)) return row;
+        if (publicCandidate(line)) this.candidate(line);
         return '';
       });
       await this.#pc.setRemoteDescription({ type: 'answer', sdp });
@@ -259,6 +373,13 @@ export class LanPath {
     if (this.stats.frames && this.#waitingSince !== null && now - this.#waitingSince > 3000) return this.#fail('stalled');
     if (this.#pc.connectionState === 'closed' || this.#dc.readyState !== 'open') return this.#fail('channel');
     if (!this.#write('ping')) return;
+    const ice = this.#pc.sctp?.transport?.iceTransport;
+    if (ice && ice !== this.#iceTransport) {
+      this.#iceTransport = ice;
+      ice.addEventListener?.('selectedcandidatepairchange', () => {
+        if (!this.#closed) this.stats.pairChanges++;
+      });
+    }
     try {
       const reports = await this.#pc.getStats();
       if (this.#closed) return;

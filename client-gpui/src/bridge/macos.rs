@@ -160,7 +160,7 @@ unsafe extern "C" {
         label: *const c_char,
     ) -> i32;
     fn dp_mac_network_video_discard(handle: *mut c_void, keep: u32);
-    fn dp_mac_network_video_metrics(handle: *mut c_void, peak: *mut u64) -> u64;
+    fn dp_mac_network_video_metrics_v2(handle: *mut c_void, peak: *mut u64, full: *mut u64) -> u64;
     fn dp_mac_network_video_push_au(
         handle: *mut c_void,
         stream_id: u16,
@@ -200,6 +200,25 @@ unsafe extern "C" {
         data_len: usize,
     ) -> i32;
     fn dp_mac_network_audio_stop(handle: *mut c_void);
+    fn dp_mac_stream_audio_start(
+        handle: *mut c_void,
+        pcm: u8,
+        stream_id: u16,
+        sample_rate: u32,
+        channels: u8,
+        frame_duration_ms: u16,
+    ) -> i32;
+    fn dp_mac_stream_audio_push_packet(
+        handle: *mut c_void,
+        pcm: u8,
+        stream_id: u16,
+        seq: u16,
+        timestamp_us: u64,
+        data_ptr: *const u8,
+        data_len: usize,
+    ) -> i32;
+    fn dp_mac_stream_audio_stop(handle: *mut c_void, stream_id: u16);
+    fn dp_mac_stream_audio_set_muted(handle: *mut c_void, stream_id: u16, muted: u8);
     fn dp_mac_network_audio_set_extra_buffer_ms(handle: *mut c_void, extra_ms: f64);
     fn dp_mac_network_audio_clock_snapshot(
         handle: *mut c_void,
@@ -631,10 +650,12 @@ impl NativeBridge {
         unsafe { dp_mac_network_video_discard(self.handle, keep.unwrap_or_default()) };
     }
 
-    pub fn take_video_metrics(&self) -> (u64, u64) {
-        let mut peak = 0;
-        let drops = unsafe { dp_mac_network_video_metrics(self.handle, &mut peak) };
-        (drops, peak)
+    pub fn take_video_metrics(&self) -> DecoderMetrics {
+        let mut metrics = DecoderMetrics::default();
+        metrics.drops = unsafe {
+            dp_mac_network_video_metrics_v2(self.handle, &mut metrics.peak_us, &mut metrics.queue_full)
+        };
+        metrics
     }
 
     pub fn push_network_video_au(
@@ -661,7 +682,12 @@ impl NativeBridge {
                 u8::from(is_idr),
             )
         };
-        if rc == 0 { Ok(()) } else { Err(rc) }
+        if rc == 0 {
+            self.shared.note_video_au_submitted(stream_id);
+            Ok(())
+        } else {
+            Err(rc)
+        }
     }
 
     pub fn close_network_video(&self, stream_id: u16) {
@@ -752,8 +778,66 @@ impl NativeBridge {
         if rc >= 0 { Ok(rc) } else { Err(rc) }
     }
 
+    pub fn shared(&self) -> &Arc<SharedBridgeState> {
+        &self.shared
+    }
+
     pub fn stop_network_audio(&self) {
         unsafe { dp_mac_network_audio_stop(self.handle) };
+    }
+
+    pub fn start_stream_audio(
+        &self,
+        pcm: bool,
+        stream_id: u16,
+        sample_rate: u32,
+        channels: u8,
+        frame_duration_ms: u16,
+    ) -> Result<(), i32> {
+        let rc = unsafe {
+            dp_mac_stream_audio_start(
+                self.handle,
+                u8::from(pcm),
+                stream_id,
+                sample_rate,
+                channels,
+                frame_duration_ms,
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn push_stream_audio_packet(
+        &self,
+        pcm: bool,
+        stream_id: u16,
+        seq: u16,
+        timestamp_us: u64,
+        data: &[u8],
+    ) -> Result<i32, i32> {
+        if data.is_empty() {
+            return Err(-1);
+        }
+        let rc = unsafe {
+            dp_mac_stream_audio_push_packet(
+                self.handle,
+                u8::from(pcm),
+                stream_id,
+                seq,
+                timestamp_us,
+                data.as_ptr(),
+                data.len(),
+            )
+        };
+        if rc >= 0 { Ok(rc) } else { Err(rc) }
+    }
+
+    pub fn stop_stream_audio(&self, stream_id: u16) {
+        unsafe { dp_mac_stream_audio_stop(self.handle, stream_id) };
+    }
+
+    pub fn set_stream_audio_muted(&self, stream_id: u16, muted: bool) {
+        unsafe { dp_mac_stream_audio_set_muted(self.handle, stream_id, u8::from(muted)) };
     }
 
     pub fn set_network_audio_extra_buffer_ms(&self, extra_ms: f64) {

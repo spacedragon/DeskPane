@@ -236,8 +236,9 @@ pub struct AppController {
     followed_virtual_id: Option<String>,
     /// Display ID reported by VirtualDisplayStatus before DisplayState lists it.
     pending_follow_virtual_id: Option<String>,
-    /// Ensures the virtual display is added by itself at most once per connection.
-    vd_auto_apply_done: bool,
+    /// Tracks per-connection automatic virtual display activation and mid-session
+    /// headless recovery while respecting manual removal.
+    vd_auto_apply: crate::model::virtual_display::AutoApply,
     /// This end and the Host each confirm that the current path is a LAN path.
     local_pcm: bool,
     remote_pcm: bool,
@@ -314,6 +315,8 @@ pub struct AppController {
     pub(super) awaiting_desktop: bool,
     pub terminal_windows: HashMap<String, AnyWindowHandle>,
     pub file_transfer_windows: HashMap<String, AnyWindowHandle>,
+    pub remote_app_manager: Arc<crate::remote_app::RemoteAppManager>,
+    pub remote_app_windows: HashMap<String, AnyWindowHandle>,
     file_transfer_views: HashMap<String, WeakEntity<super::file_transfer::FileTransferWorkspaceView>>,
     pub video_pressure: deskpane_host::file_transfer::VideoQueuePressure,
     pub(super) desktop_used: Instant,
@@ -623,6 +626,7 @@ impl AppController {
         let route_task = Self::spawn_learned_routes(learned, cx);
         let pairing_task = Self::spawn_written_changes(written.clone(), cx);
 
+        let remote_app_manager = Arc::new(crate::remote_app::RemoteAppManager::new(bridge.clone()));
         let mut controller = Self {
             bridge,
             shared_video,
@@ -651,7 +655,7 @@ impl AppController {
             virtual_display: None,
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
-            vd_auto_apply_done: false,
+            vd_auto_apply: Default::default(),
             local_pcm: false,
             remote_pcm: false,
             audio_stream_id: BROADCAST_STREAM_ID,
@@ -717,6 +721,8 @@ impl AppController {
             awaiting_desktop: false,
             terminal_windows: HashMap::new(),
             file_transfer_windows: HashMap::new(),
+            remote_app_manager,
+            remote_app_windows: HashMap::new(),
             file_transfer_views: HashMap::new(),
             video_pressure: deskpane_host::file_transfer::VideoQueuePressure::new(),
             desktop_used: Instant::now(),
@@ -1358,7 +1364,7 @@ impl AppController {
             self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
             bitrate.manual_limit_mbps,
             bitrate.wire_start_mbps(),
-            self.stream.decoder_limit.current(self.requested_fps()),
+            self.stream.decoder_limit.current(self.effective_requested_fps()),
         );
         policy.office_chroma_444 = self
             .session_host_id()
@@ -1380,6 +1386,10 @@ impl AppController {
         self.frame_rate().on(self.display_hz)
     }
 
+    pub fn effective_requested_fps(&self) -> u32 {
+        self.host_limits.start_fps(self.requested_fps())
+    }
+
     /// The rate the Host reports for the running stream.
     pub fn effective_fps(&self) -> Option<u32> {
         self.stream.target_fps().filter(|_| self.network_video_active())
@@ -1390,7 +1400,8 @@ impl AppController {
         if self.prepare_preferences().is_err() { return; }
         self.prefs.set_frame_rate(&id, rate);
         self.save_preferences();
-        self.follow_frame_rate();
+        self.stream.decoder_limit.reset(self.effective_requested_fps());
+        self.send_video_policy();
         cx.notify();
     }
 
@@ -1411,7 +1422,7 @@ impl AppController {
     }
 
     fn follow_frame_rate(&mut self) {
-        self.stream.decoder_limit.target(self.requested_fps());
+        self.stream.decoder_limit.target(self.effective_requested_fps());
         self.send_video_policy();
     }
 
@@ -1963,6 +1974,36 @@ impl AppController {
         })));
     }
 
+    fn sample_video(&mut self, metrics: crate::bridge::DecoderMetrics) {
+        let rtt = match self.lifecycle.host_link {
+            HostLink::Connected { quality, .. } => quality.rtt_ms,
+            _ => None,
+        };
+        let (submitted, decoded, dropped) = {
+            let primary = self.shared_video.primary_slot();
+            let slot = primary.lock();
+            (slot.submitted_frames, slot.received_frames, slot.dropped_frames)
+        };
+        self.received_frames = decoded;
+        self.dropped_frames = dropped;
+        self.stream.sample(
+            submitted,
+            decoded,
+            dropped,
+            metrics,
+            rtt,
+            self.network_video_encoder.as_deref(),
+            self.sync_snapshot,
+        );
+        if let Some(load) = self.stream.take_decoder_load()
+            && self.host_video_policy
+            && self.host_limits.max_fps.is_some()
+            && self.stream.decoder_limit.observe(load)
+        {
+            self.send_video_policy();
+        }
+    }
+
     fn on_periodic_tick(&mut self, ticks: u64) {
         if self.network_video_active() {
             if let Some(ack) = self.stream.receipt() {
@@ -2005,23 +2046,7 @@ impl AppController {
             }
             self.apply_audio_extra_buffer_if_needed();
             if ticks.is_multiple_of(5) {
-                let rtt = match self.lifecycle.host_link {
-                    HostLink::Connected { quality, .. } => quality.rtt_ms,
-                    _ => None,
-                };
-                self.stream.sample(
-                    self.received_frames,
-                    self.dropped_frames,
-                    self.bridge.take_video_metrics(),
-                    rtt,
-                    self.network_video_encoder.as_deref(),
-                    self.sync_snapshot,
-                );
-                if let Some((received, decoded)) = self.stream.decoder_load()
-                    && self.stream.decoder_limit.observe(received, decoded)
-                {
-                    self.send_video_policy();
-                }
+                self.sample_video(self.bridge.take_video_metrics());
             }
         }
         // 1. Poll local clipboard every 200ms while the session may use it.
@@ -2117,7 +2142,9 @@ impl AppController {
     pub(super) fn handle_bridge_event(&mut self, ev: BridgeEvent, _cx: &mut Context<Self>) {
         match ev {
             BridgeEvent::VideoSignal(snap) => {
-                self.apply_video_signal_snapshot(snap);
+                if snap.stream_id == 0 {
+                    self.apply_video_signal_snapshot(snap);
+                }
             }
             BridgeEvent::VideoDevices(devices) => {
                 self.update_video_devices(devices);
@@ -2227,6 +2254,8 @@ impl AppController {
                         self.send_video_policy();
                     }
                     self.recover_video(Request::Decoder);
+                } else {
+                    self.remote_app_manager.request_decoder_key(ev.stream_id);
                 }
             }
         }
@@ -2370,7 +2399,7 @@ impl AppController {
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
                 self.pending_follow_virtual_id = None;
-                self.vd_auto_apply_done = false;
+                self.vd_auto_apply.reset();
                 self.host_limits = HostLimits::from(&welcome.capabilities);
                 self.host_supports_video_stream =
                     self.desktop_access.available && transport == TransportKind::Iroh && welcome.capabilities.video_stream;
@@ -2533,9 +2562,14 @@ impl AppController {
                     self.report_host_update(status);
                 }
             }
-            HostClientEvent::VirtualDisplayStatus(status) => {
+            HostClientEvent::VirtualDisplayStatus(session, status) => {
                 use deskpane_protocol::VirtualDisplayState as State;
-                let follow = (status.state == State::Active).then(|| status.display_id.clone()).flatten();
+                if !self.host_client.is_current_session(session) {
+                    return;
+                }
+                let advance = self.vd_auto_apply.observe_status(&status);
+                let follow = (status.state == State::Active && !self.vd_auto_apply.manually_closed())
+                    .then(|| status.display_id.clone()).flatten();
                 if let Some(id) = follow.filter(|id| self.followed_virtual_id.as_ref() != Some(id)) {
                     if self.remote_displays.iter().any(|d| d.id == id) {
                         self.pending_follow_virtual_id = None;
@@ -2560,7 +2594,9 @@ impl AppController {
                     self.push_session_toast(NoticeLevel::Warning, warning);
                 }
                 self.virtual_display = Some(status);
-                self.maybe_auto_apply_virtual_display();
+                if advance {
+                    self.maybe_auto_apply_virtual_display();
+                }
             }
             event @ (HostClientEvent::ControlStateChanged(..)
                 | HostClientEvent::ClipboardUpdate(..) | HostClientEvent::ClipboardAck(..)) => {
@@ -2919,7 +2955,7 @@ impl AppController {
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
                 self.pending_follow_virtual_id = None;
-                self.vd_auto_apply_done = false;
+                self.vd_auto_apply.reset();
                 self.record_active_session_history();
                 self.last_disconnect_at = Some(self.retry_clock.now());
                 let is_manual = self.manual_disconnect;
@@ -3277,7 +3313,7 @@ impl AppController {
         self.virtual_display = None;
         self.followed_virtual_id = None;
         self.pending_follow_virtual_id = None;
-        self.vd_auto_apply_done = false;
+        self.vd_auto_apply.reset();
 
         self.clear_desktop_access();
         let _ = self.input_controller.set_user_control_enabled(false);
@@ -3445,6 +3481,188 @@ impl AppController {
 
     pub fn open_file_transfer_window(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
         self.open_file_transfer(host_id, Vec::new(), cx);
+    }
+
+    pub fn refresh_remote_apps(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
+        let host_id = host_id.or_else(|| self.selected_host_id.clone());
+        let Some(host) = host_id
+            .as_deref()
+            .and_then(|id| self.store_data.hosts.iter().find(|h| h.host_id == id))
+            .cloned()
+        else {
+            return;
+        };
+        let client_id = self.store_data.client_id.clone();
+        // Reserve before spawning. A later pairing can replace this request
+        // even if its network task starts first.
+        let request = self.remote_app_manager.begin_catalog(&host, &client_id);
+        if !host.host_id.starts_with(deskpane_iroh::PREFIX) {
+            self.remote_app_manager.finish_catalog(&request, &Err(
+                crate::remote_app::RemoteAppError::UnsupportedHost(tr::network_video_required().into()),
+            ));
+            cx.notify();
+            return;
+        }
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        cx.spawn(async move |weak, cx| {
+            let result = crate::transport::client::shared_runtime()
+                .spawn(crate::remote_app::fetch_remote_app_inventory(host, client_id, client_name, transport))
+                .await
+                .unwrap_or_else(|e| Err(crate::remote_app::RemoteAppError::Transport(e.to_string())));
+            let _ = weak.update(cx, |ctrl, cx| {
+                if ctrl.remote_app_manager.finish_catalog(&request, &result) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn toggle_remote_app_favorite(
+        &mut self,
+        host_id: String,
+        app_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_app_manager
+            .favorites()
+            .toggle_favorite(&host_id, &app_id);
+        cx.notify();
+    }
+
+    pub fn focus_remote_app_window(&mut self, session_id: &str, cx: &mut Context<Self>) -> bool {
+        if let Some(handle) = self.remote_app_windows.get(session_id).copied() {
+            let alive = handle
+                .update(cx, |_, window, _| super::chrome::activate(window))
+                .is_ok();
+            if alive {
+                return true;
+            }
+            self.remote_app_windows.remove(session_id);
+        }
+        false
+    }
+
+    pub fn launch_remote_app_window(
+        &mut self,
+        host_id: Option<String>,
+        app_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = host_id.or_else(|| self.selected_host_id.clone());
+        let Some(host) = host_id
+            .as_deref()
+            .and_then(|id| self.store_data.hosts.iter().find(|h| h.host_id == id))
+            .cloned()
+        else {
+            return;
+        };
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        match self
+            .remote_app_manager
+            .launch_remote_app(host.clone(), client_id, client_name, app_id, transport)
+        {
+            Ok((session, events)) => {
+                self.open_remote_app_window(session, events, &host.host_name, cx);
+            }
+            Err(err) => {
+                self.push_notice(NoticeLevel::Warning, err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn attach_remote_window(
+        &mut self,
+        host_id: Option<String>,
+        window_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = host_id.or_else(|| self.selected_host_id.clone());
+        let Some(host) = host_id
+            .as_deref()
+            .and_then(|id| self.store_data.hosts.iter().find(|h| h.host_id == id))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(existing) = self
+            .remote_app_manager
+            .find_session_for_window(&host.host_id, &window_id)
+        {
+            self.focus_remote_app_window(existing.session_id(), cx);
+            return;
+        }
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        match self
+            .remote_app_manager
+            .attach_remote_window(host.clone(), client_id, client_name, window_id, transport)
+        {
+            Ok((session, events)) => {
+                self.open_remote_app_window(session, events, &host.host_name, cx);
+            }
+            Err(err) => {
+                self.push_notice(NoticeLevel::Warning, err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_remote_app_window(
+        &mut self,
+        session: Arc<crate::remote_app::RemoteAppSessionHandle>,
+        events: crate::remote_app::RemoteAppEvents,
+        host_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let session_id = session.session_id().to_string();
+        let summary = session.summary();
+        let title = tr::remote_app_window_title(&summary.window.app_name, host_name);
+        let controller = cx.entity().clone();
+        let bounds = Bounds::centered(None, size(px(1020.0), px(700.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(480.0), px(320.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            show: !super::chrome::hidden(),
+            focus: !super::chrome::hidden(),
+            ..Default::default()
+        };
+        let pending = session.clone();
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            let handle = window.window_handle();
+            controller.update(cx, |ctrl, _| {
+                ctrl.remote_app_windows.insert(session_id.clone(), handle);
+            });
+            cx.new(|cx| {
+                super::remote_app_window::RemoteAppWindowView::new(
+                    controller,
+                    session,
+                    events,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Err(error) = opening.await {
+                pending.disconnect();
+                let _ = weak.update(cx, |controller, cx| {
+                    controller.push_notice(NoticeLevel::Warning, error.to_string());
+                    cx.notify();
+                });
+            }
+        }).detach();
     }
 
     fn open_file_transfer(
@@ -3752,6 +3970,13 @@ impl AppController {
             cx,
         );
         self.file_transfer_views.remove(host_id);
+        for session in self.remote_app_manager.list_remote_app_sessions() {
+            if session.host_id == host_id {
+                close_host_windows(&session.session_id, [&mut self.remote_app_windows], cx);
+            }
+        }
+        self.remote_app_manager.disconnect_host_sessions(host_id);
+        self.remote_app_manager.favorites().remove_host(host_id);
         self.host_offline(host_id);
         self.cached_displays_by_host.remove(host_id);
         if self
@@ -3894,7 +4119,14 @@ impl AppController {
         self.network_video_status_note = None;
         self.video_router.network_video_active = true;
         self.pause_video(None);
-        self.stream.start(self.received_frames, self.dropped_frames, self.awaiting_desktop);
+        let (submitted, decoded, dropped) = {
+            let primary = self.shared_video.primary_slot();
+            let slot = primary.lock();
+            (slot.submitted_frames, slot.received_frames, slot.dropped_frames)
+        };
+        self.received_frames = decoded;
+        self.dropped_frames = dropped;
+        self.stream.start(submitted, decoded, dropped, self.awaiting_desktop);
         self.stream.pending_audio = start_audio && self.host_supports_audio_stream;
         self.mode_classifier.reset_session();
         let initial_mode = self
@@ -4057,21 +4289,13 @@ impl AppController {
         mode: Option<deskpane_protocol::DisplayMode>,
         layout: deskpane_protocol::VirtualDisplayLayout,
     ) {
-        if !self.host_virtual_display || !self.host_link().is_connected() {
-            return;
+        if self.host_virtual_display && self.can_manage_virtual_display() {
+            if mode.is_none() {
+                self.pending_follow_virtual_id = None;
+            }
+            self.vd_auto_apply.manual_request(mode, layout);
+            self.maybe_auto_apply_virtual_display();
         }
-        if crate::model::virtual_display::is_unavailable(self.virtual_display.as_ref()) {
-            return;
-        }
-        if self.virtual_display.as_ref().map(|s| s.state)
-            == Some(deskpane_protocol::VirtualDisplayState::Starting)
-        {
-            return;
-        }
-        self.vd_auto_apply_done = true;
-        self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(
-            deskpane_protocol::VirtualDisplayRequest { mode, layout, exit: false },
-        )));
     }
 
     /// Whether the visitor may add, change or remove the virtual display:
@@ -4115,17 +4339,7 @@ impl AppController {
         if !self.is_host_connected_for(host_id) || !self.host_virtual_display {
             return;
         }
-        if !self.can_manage_virtual_display() {
-            return;
-        }
-        self.vd_auto_apply_done = true;
-        if enabled {
-            if !crate::model::virtual_display::is_unavailable(self.virtual_display.as_ref()) {
-                self.request_virtual_display_in(Some(pref.mode), pref.layout);
-            }
-        } else if crate::model::virtual_display::removable(self.virtual_display.as_ref()) {
-            self.request_virtual_display_in(None, pref.layout);
-        }
+        self.request_virtual_display_in(enabled.then_some(pref.mode), pref.layout);
     }
 
     /// Saves the preferred resolution and refresh rate for `host_id`, applying
@@ -4140,12 +4354,8 @@ impl AppController {
         pref.mode = mode;
         self.save_virtual_display_pref(host_id, pref);
         if self.is_host_connected_for(host_id)
-            && self.can_manage_virtual_display()
-            && self.virtual_display.as_ref().is_some_and(|s| {
-                s.display_id.is_some() || s.reason.as_deref() == Some("deskpane:vd_detached")
-            })
+            && let Some(layout) = self.vd_auto_apply.edit_layout(self.virtual_display.as_ref(), pref)
         {
-            let layout = crate::model::virtual_display::layout_for_mode(self.virtual_display.as_ref(), pref);
             self.request_virtual_display_in(Some(mode), layout);
         }
     }
@@ -4168,10 +4378,7 @@ impl AppController {
         pref.layout = layout;
         self.save_virtual_display_pref(host_id, pref);
         if self.is_host_connected_for(host_id)
-            && self.can_manage_virtual_display()
-            && self.virtual_display.as_ref().is_some_and(|s| {
-                s.display_id.is_some() || s.reason.as_deref() == Some("deskpane:vd_detached")
-            })
+            && self.vd_auto_apply.edit_layout(self.virtual_display.as_ref(), pref).is_some()
         {
             self.request_virtual_display_in(Some(pref.mode), layout);
         }
@@ -4216,19 +4423,19 @@ impl AppController {
         );
     }
 
-    /// Adds the virtual display at most once per connection: as saved, or
-    /// because the Host has no display at all, see `virtual_display::on_connect`.
+    /// Adds the virtual display on connect (if saved) or mid-session when the
+    /// Host reports it has no remaining displays, see `virtual_display::AutoApply`.
     fn maybe_auto_apply_virtual_display(&mut self) {
-        use crate::model::virtual_display::OnConnect;
-        if self.vd_auto_apply_done || !self.host_link().is_connected() || !self.host_virtual_display {
+        if !self.host_link().is_connected() || !self.host_virtual_display {
             return;
         }
         let Some(pref) = self.session_host_id().map(|id| self.virtual_display_pref(id)) else { return };
-        let next =
-            crate::model::virtual_display::on_connect(self.virtual_display.as_ref(), pref, self.can_manage_virtual_display());
-        self.vd_auto_apply_done = next != OnConnect::Wait;
-        if let OnConnect::Start(layout) = next {
-            self.request_virtual_display_in(Some(pref.mode), layout);
+        if let Some(request) = self.vd_auto_apply.next_request(
+            self.virtual_display.as_ref(),
+            pref,
+            self.can_manage_virtual_display(),
+        ) {
+            self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(request)));
         }
     }
 

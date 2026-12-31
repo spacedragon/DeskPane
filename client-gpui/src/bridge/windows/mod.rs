@@ -123,9 +123,9 @@ impl NativeBridge {
         }
     }
 
-    pub fn take_video_metrics(&self) -> (u64, u64) {
+    pub fn take_video_metrics(&self) -> DecoderMetrics {
         let state = self.state.lock();
-        state.video.get(&0).map_or((0, 0), |v| v.take_metrics())
+        state.video.get(&0).map_or_else(DecoderMetrics::default, |v| v.take_metrics())
     }
 
     pub fn push_network_video_au(
@@ -143,6 +143,7 @@ impl NativeBridge {
         let state = self.state.lock();
         let video = state.video.get(&stream_id).ok_or(-2)?;
         if video.push(codec, data, pts_us, frame_tag, is_idr) {
+            self.shared.note_video_au_submitted(stream_id);
             Ok(())
         } else {
             Err(-3)
@@ -195,9 +196,39 @@ impl NativeBridge {
         self.audio.push(pcm, stream_id, seq, timestamp_us, data)
     }
 
+    pub fn shared(&self) -> &Arc<SharedBridgeState> {
+        &self.shared
+    }
+
     pub fn stop_network_audio(&self) {
         self.audio.stop();
     }
+
+    pub fn start_stream_audio(
+        &self,
+        _pcm: bool,
+        _stream_id: u16,
+        _sample_rate: u32,
+        _channels: u8,
+        _frame_duration_ms: u16,
+    ) -> Result<(), i32> {
+        Err(-1)
+    }
+
+    pub fn push_stream_audio_packet(
+        &self,
+        _pcm: bool,
+        _stream_id: u16,
+        _seq: u16,
+        _timestamp_us: u64,
+        _data: &[u8],
+    ) -> Result<i32, i32> {
+        Err(-1)
+    }
+
+    pub fn stop_stream_audio(&self, _stream_id: u16) {}
+
+    pub fn set_stream_audio_muted(&self, _stream_id: u16, _muted: bool) {}
 
     pub fn set_network_audio_extra_buffer_ms(&self, extra_ms: f64) {
         self.audio.set_extra_ms(extra_ms);

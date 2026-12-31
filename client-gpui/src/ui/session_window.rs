@@ -1262,12 +1262,13 @@ impl SessionWindowView {
         let frame_rate = ctrl.frame_rate();
         let hz = ctrl.display_hz();
         let requested_fps = ctrl.requested_fps();
+        let effective_requested = host_limits.start_fps(requested_fps);
         let legacy = network_active && (!ctrl.host_video_policy || host_limits.max_fps.is_none());
         let fps_label = match (ctrl.effective_fps(), ctrl.stream.start_fps) {
             (Some(actual), _) => tr::effective_fps(actual),
             (None, Some(start)) if legacy => tr::frame_rate_start_request(start),
             (None, Some(_)) => tr::frame_rate_requested(
-                host_limits.start_fps(ctrl.stream.decoder_limit.current(requested_fps)),
+                host_limits.start_fps(ctrl.stream.decoder_limit.current(effective_requested)),
             ),
             (None, None) => tr::fps_value(requested_fps),
         };

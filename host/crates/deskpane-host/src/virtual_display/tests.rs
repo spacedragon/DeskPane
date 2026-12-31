@@ -1074,6 +1074,25 @@ fn if_nothing_brings_the_displays_back_the_virtual_display_stays_and_it_is_tried
 }
 
 #[test]
+fn a_retry_during_restore_failure_identifies_the_requested_mode() {
+    let mock = two_monitors();
+    let mut m = manager(&mock);
+    let mode = DisplayMode::new(2560, 1440, 120);
+    let shown = replace(&mut m, mode).display_id;
+    assert!(shown.is_some());
+    mock.state().fail_restore = 20;
+    mock.state().fail_database = 10;
+    let failed = m.request("mac", None, Instant::now());
+    assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+    assert_eq!(failed.requested, None);
+    let retry = DisplayMode::new(1920, 1080, 60);
+    let failed = m.request("mac", Some(retry), Instant::now());
+    assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+    assert_eq!(failed.display_id, shown);
+    assert_eq!(failed.requested, Some(retry));
+}
+
+#[test]
 fn what_a_failed_change_left_behind_is_put_back_by_itself_during_the_visit() {
     // Windows shrinks both displays and then refuses to undo it.
     let mock = MockBackend::with(|s| {

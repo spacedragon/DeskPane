@@ -6,6 +6,8 @@ pub mod controller;
 pub mod file_transfer;
 pub mod local_host;
 pub mod main_window;
+pub mod remote_app_window;
+pub mod remote_apps_panel;
 pub mod session_window;
 pub mod terminal;
 pub mod theme;

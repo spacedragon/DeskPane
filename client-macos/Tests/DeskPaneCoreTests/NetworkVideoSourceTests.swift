@@ -11,6 +11,40 @@ struct NetworkVideoSourceTests {
         (1 << 63) | (1 << 60) | (UInt64(epoch) << 16) | 1
     }
 
+    @Test("Only current work rejected by a full queue counts as decoder pressure")
+    func queuePressureExcludesStaleAndStoppedWork() {
+        let source = NetworkVideoSource(softwareOnly: true)
+        let data = Data([1])
+        // Hold the serial decoder inside the first callback. A delta before
+        // the first IDR takes this path without opening a hardware decoder.
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        source.onNeedKeyFrame = { _ in
+            entered.signal()
+            _ = resume.wait(timeout: .now() + 5)
+        }
+        source.start()
+        let push = { (epoch: UInt32) in
+            source.pushAccessUnit(data, ptsUs: 0, isIdr: false, frameTag: UInt64(epoch) << 16)
+        }
+        #expect(push(2))
+        #expect(entered.wait(timeout: .now() + 2) == .success)
+        for _ in 1..<6 { #expect(push(2)) }
+        let initial = source.takeDecodeMetrics()
+        for window in 1...3 {
+            #expect(!push(1))
+            for _ in 0..<5 { #expect(!push(2)) }
+            let metrics = source.takeDecodeMetrics()
+            #expect(metrics.queueFull == UInt64(window * 5))
+            #expect(metrics.drops - initial.drops == metrics.queueFull)
+        }
+        source.onNeedKeyFrame = nil
+        resume.signal()
+        source.stop()
+        #expect(!push(2))
+        #expect(source.takeDecodeMetrics().queueFull == 15)
+    }
+
     @Test("HEVC SPS chroma_format_idc parser distinguishes 4:2:0 and 4:4:4 and probes hardware decode")
     func hevcChromaParsingAndHardwareProbe() throws {
         // Real 4:2:0 SPS encoded by VideoToolbox must parse as chroma_format_idc == 1.

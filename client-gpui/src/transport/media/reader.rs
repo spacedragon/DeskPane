@@ -50,6 +50,7 @@ struct Body {
 }
 
 async fn header(
+    stream_id: u16,
     stream: &mut (impl AsyncRead + Unpin),
     healthy: Option<u32>,
     row: &mut VideoTrace,
@@ -68,7 +69,7 @@ async fn header(
         .map_err(|e| transport(e, row))?;
     row.open_us = start.elapsed().as_micros() as u64;
     let h = MediaDatagramHeader::decode(&header).map_err(|_| Failure::Invalid)?;
-    if h.kind != MediaKind::VideoFrameShard || h.stream_id != 0 || h.video_codec().is_none() {
+    if h.kind != MediaKind::VideoFrameShard || h.stream_id != stream_id || h.video_codec().is_none() {
         return Err(Failure::Invalid);
     }
     row.epoch = h.video_epoch();
@@ -253,7 +254,17 @@ impl Body {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn quic(
+    recv: RecvStream,
+    healthy: Option<u32>,
+    row: &mut VideoTrace,
+) -> Result<Frame, Failure> {
+    quic_for_stream(0, recv, healthy, row).await
+}
+
+pub(super) async fn quic_for_stream(
+    stream_id: u16,
     recv: RecvStream,
     healthy: Option<u32>,
     row: &mut VideoTrace,
@@ -264,7 +275,7 @@ pub(super) async fn quic(
     let mut max_wake = 0;
     let mut observer: Option<Arc<ReadWake>> = None;
     let result = {
-        let task = read_frame(recv, healthy, row, start);
+        let task = read_frame(stream_id, recv, healthy, row, start);
         tokio::pin!(task);
         poll_fn(|cx| {
             let now = Instant::now();
@@ -317,12 +328,13 @@ impl Wake for ReadWake {
 }
 
 async fn read_frame(
+    stream_id: u16,
     mut recv: RecvStream,
     healthy: Option<u32>,
     row: &mut VideoTrace,
     start: Instant,
 ) -> Result<Frame, Failure> {
-    let body = match header(&mut recv, healthy, row, start).await {
+    let body = match header(stream_id, &mut recv, healthy, row, start).await {
         Ok(body) => body,
         Err(e) => {
             if row.stage != TraceStage::PeerReset {
@@ -346,7 +358,7 @@ async fn finish_quic(recv: RecvStream, body: Body, row: &mut VideoTrace) -> Resu
 #[cfg(test)]
 pub(super) async fn held(mut recv: RecvStream, healthy: Option<u32>) -> Result<Frame, Failure> {
     let mut row = VideoTrace::default();
-    let body = header(&mut recv, healthy, &mut row, Instant::now()).await?;
+    let body = header(0, &mut recv, healthy, &mut row, Instant::now()).await?;
     tokio::time::sleep(std::time::Duration::from_millis(135)).await;
     finish_quic(recv, body, &mut row).await
 }
@@ -363,6 +375,27 @@ mod tests {
             MediaDatagramHeader::video_uni_frame(0, 1, 0, VideoCodec::Hevc, size, key, true);
         h.set_video_epoch(5);
         h
+    }
+
+    #[tokio::test]
+    async fn window_video_only_accepts_the_negotiated_wire_stream() {
+        let (server, client, tx, rx) = pair().await;
+        for (wire, expected) in [(17, 17), (17, 18), (0, 17), (17, 0), (0, 0)] {
+            let mut h = header(3, true);
+            h.stream_id = wire;
+            let mut send = tx.open_uni().await.unwrap();
+            send.write_all(&h.encode_packet(&[1, 2, 3]).unwrap()).await.unwrap();
+            send.finish().unwrap();
+            let recv = rx.accept_uni().await.unwrap();
+            let result = quic_for_stream(expected, recv, None, &mut VideoTrace::default()).await;
+            if wire == expected {
+                assert_eq!(result.unwrap().0.stream_id, wire);
+            } else {
+                assert!(matches!(result, Err(Failure::Invalid)));
+            }
+        }
+        server.close().await;
+        client.close().await;
     }
 
     #[tokio::test]

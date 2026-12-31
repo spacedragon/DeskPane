@@ -1,7 +1,7 @@
 //! Choices and status text for the Host's dedicated virtual display.
 
 use deskpane_i18n as tr;
-use deskpane_protocol::{DisplayMode, VirtualDisplayLayout, VirtualDisplayState, VirtualDisplayStatus};
+use deskpane_protocol::{DisplayMode, VirtualDisplayLayout, VirtualDisplayRequest, VirtualDisplayState, VirtualDisplayStatus};
 
 use super::state::{ControlState, SessionCommand, SessionLifecycle};
 use super::store::VirtualDisplayPreference;
@@ -53,6 +53,7 @@ impl Choice {
     }
 }
 
+const RESTORE_FAILED: &str = "deskpane:vd_restore_failed";
 const CLEANUP_PENDING: &str = "deskpane:vd_cleanup_pending";
 
 /// Whether the panel offers Remove: while the display is being added or is
@@ -119,6 +120,243 @@ pub fn on_connect(
         // A display that is there may be one of an earlier visitor, which
         // goes soon.
         VirtualDisplayState::Active | VirtualDisplayState::Starting | VirtualDisplayState::Off => OnConnect::Wait,
+    }
+}
+
+/// Older Hosts can omit the mode when rolling back a failed start.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum LegacyRestore {
+    #[default]
+    None,
+    Retry,
+    AwaitingOff,
+    CleanedUp,
+}
+
+/// Per-connection state for automatic virtual display activation:
+/// - Applies saved `pref.enabled` at most once on connect.
+/// - Recovers when the Host reports `alone: true` mid-session after physical
+///   outputs disappear, at most once per headless episode.
+/// - Respects manual virtual display removal and avoids retrying after
+///   `Unavailable` or `Failed`.
+#[derive(Debug, Default)]
+pub struct AutoApply {
+    connect_done: bool,
+    alone_done: bool,
+    manual_closed: bool,
+    blocked: bool,
+    // Starting and Failed may both omit the ID of an existing lease.
+    leased: bool,
+    // One outstanding operation and the latest explicit intent behind it.
+    pending: Option<VirtualDisplayRequest>,
+    // Older Hosts may omit the requested mode during cleanup, or the
+    // requested layout when a monitor comes back during a start.
+    restore: LegacyRestore,
+    ambiguous_layout: bool,
+    queued: Option<VirtualDisplayRequest>,
+}
+
+impl AutoApply {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn manual_request(&mut self, mode: Option<DisplayMode>, layout: VirtualDisplayLayout) {
+        self.connect_done = true;
+        self.manual_closed = mode.is_none();
+        // On an older Host the same Active can mean a late report or a
+        // completed fallback. Only a fresh user action may supersede it.
+        // Likewise, a first rollback followed by Off permits a new
+        // Apply, but cannot by itself acknowledge an unrelated start.
+        if self.ambiguous_layout || (mode.is_some() && self.restore == LegacyRestore::CleanedUp) {
+            self.pending = None;
+            self.restore = LegacyRestore::None;
+            self.ambiguous_layout = false;
+        }
+        let request = VirtualDisplayRequest { mode, layout, exit: false };
+        // An explicit reopen can withdraw a queued close. Reverting to
+        // the request already in flight needs no second round trip.
+        self.queued = (self.pending.as_ref() != Some(&request)).then_some(request);
+    }
+
+    pub fn manually_closed(&self) -> bool {
+        self.manual_closed
+    }
+
+    /// Settings edits may update a pending start, but never reopen a
+    /// display the visitor just closed. Keep a temporary Extend layout.
+    pub fn edit_layout(
+        &self,
+        status: Option<&VirtualDisplayStatus>,
+        pref: VirtualDisplayPreference,
+    ) -> Option<VirtualDisplayLayout> {
+        if self.manual_closed {
+            return None;
+        }
+        if let Some(request) = self.queued.as_ref().or(self.pending.as_ref()) {
+            return Some(request.layout);
+        }
+        status.filter(|s| s.display_id.is_some() || s.reason.as_deref() == Some("deskpane:vd_detached"))
+            .map(|_| layout_for_mode(status, pref))
+    }
+
+    /// An Active report describes the resulting layout, which is not
+    /// necessarily the one requested. Mirror may explicitly fall back to
+    /// Extend, Replace can mirror, and a headless Host can only extend.
+    fn matches_active(request: &VirtualDisplayRequest, status: &VirtualDisplayStatus) -> bool {
+        use VirtualDisplayLayout::{Extend, Mirror, Replace};
+        if request.mode.is_none() || request.mode != status.requested {
+            return false;
+        }
+        if let Some(layout) = status.requested_layout {
+            return layout == request.layout;
+        }
+        // Older Hosts report only the actual layout.
+        match status.layout {
+            None => true, // Detached or legacy display with no layout.
+            Some(layout) if request.layout == layout => true,
+            Some(Mirror) => request.layout == Replace,
+            Some(Extend) => status.alone || (request.layout == Mirror
+                && matches!(status.reason.as_deref(), Some("deskpane:vd_mirror_unavailable" | "deskpane:vd_restore_failed"))),
+            _ => false,
+        }
+    }
+
+    /// Whether this status can advance the queue. An ID-less failure
+    /// after a mode change leaves us waiting for a visible display or
+    /// renewed control. An unsuccessful first start leaves no lease.
+    pub fn observe_status(&mut self, status: &VirtualDisplayStatus) -> bool {
+        use VirtualDisplayState::{Active, Failed, Off, Starting, Unavailable};
+        self.ambiguous_layout = false;
+        if status.state == Unavailable {
+            self.pending = None;
+            self.queued = None;
+            self.leased = false;
+            self.blocked = true;
+            return false;
+        }
+        if let Some(request) = &self.pending {
+            let complete = match status.state {
+                Active => {
+                    let matched = Self::matches_active(request, status);
+                    self.ambiguous_layout = !matched && status.requested_layout.is_none()
+                        && request.mode.is_some() && request.mode == status.requested;
+                    matched
+                }
+                Failed => {
+                    let reason = status.reason.as_deref();
+                    let rollback = status.requested.is_none() && reason == Some(RESTORE_FAILED);
+                    if rollback && self.restore == LegacyRestore::None && !self.leased
+                        && request.mode.is_some() && request.layout != VirtualDisplayLayout::Extend
+                    {
+                        self.restore = LegacyRestore::AwaitingOff;
+                    }
+                    request.mode == status.requested
+                        || (status.requested.is_none() && reason == Some(CLEANUP_PENDING))
+                        || (rollback && self.restore == LegacyRestore::Retry)
+                        || (request.mode.is_none() && reason == Some("deskpane:vd_only_display"))
+                }
+                Off => {
+                    if self.restore == LegacyRestore::AwaitingOff {
+                        self.restore = LegacyRestore::CleanedUp;
+                    }
+                    request.mode.is_none()
+                }
+                Starting | Unavailable => false,
+            };
+            if !complete {
+                return false;
+            }
+            self.pending = None;
+            self.restore = LegacyRestore::None;
+        }
+        match status.state {
+            Failed => {
+                self.blocked = true;
+                self.leased |= removable(Some(status));
+                if self.manual_closed && !removable(Some(status)) {
+                    if !self.leased {
+                        self.queued = None;
+                        return false;
+                    }
+                    // A refusal inherits Starting's missing ID. Control
+                    // may already be back by the time the failure arrives.
+                    // Recheck permission now, without waiting for Active.
+                    // A vanished output still waits for a new observation.
+                    return status.reason.as_deref() == Some("deskpane:vd_controller_only");
+                }
+            }
+            Active | Off => {
+                self.leased = status.state == Active;
+                if !self.leased && self.manual_closed {
+                    self.queued = None;
+                }
+                if !status.alone {
+                    self.alone_done = false;
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Hold the next change until the current operation finishes and
+    /// this session still has permission. Never retry a failed removal.
+    pub fn next_request(
+        &mut self,
+        status: Option<&VirtualDisplayStatus>,
+        pref: VirtualDisplayPreference,
+        can_manage: bool,
+    ) -> Option<VirtualDisplayRequest> {
+        if !can_manage || self.pending.is_some() || is_unavailable(status)
+            || status.is_some_and(|s| s.state == VirtualDisplayState::Starting)
+        {
+            return None;
+        }
+        // A mode-less restoration failure can also be an unsolicited
+        // cleanup tick. Only accept it for a retry made during restoration.
+        self.restore = if status.is_some_and(|s| s.state == VirtualDisplayState::Failed
+            && s.reason.as_deref() == Some(RESTORE_FAILED))
+        {
+            LegacyRestore::Retry
+        } else {
+            LegacyRestore::None
+        };
+        if let Some(request) = self.queued.take() {
+            if request.mode.is_none() && !self.leased && !removable(status) {
+                return None;
+            }
+            self.pending = Some(request);
+        } else {
+            self.next(status, pref, can_manage);
+        }
+        self.pending.clone()
+    }
+
+    fn next(
+        &mut self,
+        status: Option<&VirtualDisplayStatus>,
+        pref: VirtualDisplayPreference,
+        can_manage: bool,
+    ) -> OnConnect {
+        if self.manual_closed || self.blocked {
+            return OnConnect::Done;
+        }
+        if self.pending.is_some() || self.alone_done {
+            return OnConnect::Wait;
+        }
+        let pref = VirtualDisplayPreference { enabled: pref.enabled && !self.connect_done, ..pref };
+        let action = on_connect(status, pref, can_manage);
+        match action {
+            OnConnect::Start(layout) => {
+                self.connect_done = true;
+                self.alone_done = status.is_some_and(|s| s.alone);
+                self.pending = Some(VirtualDisplayRequest { mode: Some(pref.mode), layout, exit: false });
+            }
+            OnConnect::Done => self.blocked = true,
+            OnConnect::Wait => {}
+        }
+        action
     }
 }
 
@@ -295,6 +533,7 @@ mod tests {
         VirtualDisplayStatus {
             state,
             requested: None,
+            requested_layout: None,
             actual: None,
             display_id: None,
             reason: None,
@@ -532,5 +771,197 @@ mod tests {
         let mut pending = status(VirtualDisplayState::Failed);
         pending.reason = Some(CLEANUP_PENDING.into());
         assert!(removable(Some(&pending)));
+    }
+
+    #[test]
+    fn older_hosts_without_a_layout_echo_can_still_report_a_fallback() {
+        use VirtualDisplayLayout::{Extend, Mirror, Replace, ReplaceOnly};
+        let mode = Some(DisplayMode::new(1920, 1080, 60));
+        let request = |layout| VirtualDisplayRequest { mode, layout, exit: false };
+        let mut active = VirtualDisplayStatus {
+            requested: mode, layout: Some(Extend), ..status(VirtualDisplayState::Active)
+        };
+        assert!(!AutoApply::matches_active(&request(ReplaceOnly), &active));
+        assert!(!AutoApply::matches_active(&request(Mirror), &active));
+        active.reason = Some("deskpane:vd_mirror_unavailable".into());
+        assert!(AutoApply::matches_active(&request(Mirror), &active));
+        active.reason = None;
+        active.alone = true;
+        assert!(AutoApply::matches_active(&request(ReplaceOnly), &active));
+        active.alone = false;
+        active.layout = Some(Mirror);
+        assert!(AutoApply::matches_active(&request(Replace), &active));
+    }
+
+    #[test]
+    fn only_a_fresh_manual_action_can_supersede_an_ambiguous_legacy_layout() {
+        use VirtualDisplayLayout::{Extend, ReplaceOnly};
+        let pref = VirtualDisplayPreference::default();
+        let legacy = VirtualDisplayStatus {
+            requested: Some(pref.mode), layout: Some(Extend), ..status(VirtualDisplayState::Active)
+        };
+        let mut auto = AutoApply::default();
+        auto.observe_status(&legacy);
+        auto.manual_request(Some(pref.mode), ReplaceOnly);
+        assert_eq!(auto.next_request(Some(&legacy), pref, true).unwrap().layout, ReplaceOnly);
+        auto.manual_request(Some(DisplayMode::new(2560, 1440, 120)), ReplaceOnly);
+        for _ in 0..2 {
+            assert!(!auto.observe_status(&legacy));
+            assert!(auto.next_request(Some(&legacy), pref, true).is_none());
+        }
+        auto.manual_request(None, Extend);
+        assert!(auto.next_request(Some(&legacy), pref, true).unwrap().mode.is_none());
+        assert!(!auto.observe_status(&legacy));
+        assert!(auto.next_request(Some(&legacy), pref, true).is_none());
+    }
+
+    #[test]
+    fn late_reports_do_not_release_a_pending_replace() {
+        use VirtualDisplayLayout::Replace;
+        use VirtualDisplayState::{Active, Failed, Off};
+        let pref = VirtualDisplayPreference::default();
+        let off = status(Off);
+        let rollback = VirtualDisplayStatus {
+            reason: Some(RESTORE_FAILED.into()), ..status(Failed)
+        };
+        let other = VirtualDisplayStatus {
+            requested: Some(DisplayMode::new(2560, 1440, 120)), ..rollback.clone()
+        };
+        for reports in [vec![&off], vec![&other, &off], vec![&rollback], vec![&off, &rollback]] {
+            let mut auto = AutoApply::default();
+            auto.manual_request(Some(pref.mode), Replace);
+            auto.next_request(Some(&off), pref, true).unwrap();
+            for report in &reports {
+                assert!(!auto.observe_status(report));
+            }
+            auto.manual_request(Some(pref.mode), Replace);
+            assert!(auto.next_request(reports.last().copied(), pref, true).is_none());
+        }
+
+        // Even a complete failure/Off sequence can belong to another
+        // operation. Never drain a queued close until the real reply.
+        let mut auto = AutoApply::default();
+        auto.manual_request(Some(pref.mode), Replace);
+        auto.next_request(Some(&off), pref, true).unwrap();
+        auto.manual_request(None, Replace);
+        for report in [&rollback, &off, &off] {
+            assert!(!auto.observe_status(report));
+            assert!(auto.next_request(Some(report), pref, true).is_none());
+        }
+        let active = VirtualDisplayStatus {
+            requested: Some(pref.mode), requested_layout: Some(Replace), ..status(Active)
+        };
+        assert!(auto.observe_status(&active));
+        assert!(auto.next_request(Some(&active), pref, true).unwrap().mode.is_none());
+    }
+
+    #[test]
+    fn a_late_cleanup_failure_does_not_complete_an_unrelated_start() {
+        use VirtualDisplayLayout::Extend;
+        use VirtualDisplayState::{Active, Failed, Off};
+        let pref = VirtualDisplayPreference::default();
+        let mut auto = AutoApply::default();
+        auto.manual_request(Some(pref.mode), Extend);
+        assert!(auto.next_request(Some(&status(Off)), pref, true).is_some());
+        auto.manual_request(None, Extend);
+        for mode in [None, Some(DisplayMode::new(2560, 1440, 120))] {
+            let failed = VirtualDisplayStatus {
+                requested: mode, reason: Some(RESTORE_FAILED.into()), ..status(Failed)
+            };
+            assert!(!auto.observe_status(&failed));
+            assert!(!auto.observe_status(&status(Off)));
+            assert!(auto.next_request(Some(&status(Off)), pref, true).is_none());
+        }
+        let active = VirtualDisplayStatus { requested: Some(pref.mode), ..status(Active) };
+        assert!(auto.observe_status(&active));
+        assert!(auto.next_request(Some(&active), pref, true).unwrap().mode.is_none());
+    }
+
+    #[test]
+    fn an_idless_failure_cannot_transfer_a_close_to_another_display() {
+        use VirtualDisplayLayout::Extend;
+        use VirtualDisplayState::{Active, Failed, Off};
+        let pref = VirtualDisplayPreference::default();
+        let old = VirtualDisplayStatus {
+            requested: Some(pref.mode), layout: Some(Extend), display_id: Some("first".into()), ..status(Active)
+        };
+        let new_mode = DisplayMode::new(2560, 1440, 120);
+        let failed = VirtualDisplayStatus { requested: Some(new_mode), ..status(Failed) };
+        for boundary in ["first start", "off", "disconnect", "reopen"] {
+            let mut auto = AutoApply::default();
+            let initial = if boundary == "first start" { status(Off) } else { old.clone() };
+            auto.observe_status(&initial);
+            auto.manual_request(Some(new_mode), Extend);
+            assert_eq!(auto.next_request(Some(&initial), pref, true).unwrap().mode, Some(new_mode));
+            auto.manual_request(None, Extend);
+            assert!(!auto.observe_status(&failed));
+            match boundary {
+                "off" => { auto.observe_status(&status(Off)); }
+                "disconnect" => auto.reset(),
+                "reopen" => {
+                    auto.manual_request(Some(pref.mode), Extend);
+                    assert_eq!(auto.next_request(Some(&failed), pref, true).unwrap().mode, Some(pref.mode));
+                }
+                _ => {}
+            }
+            auto.observe_status(&old);
+            assert!(auto.next_request(Some(&old), pref, true).is_none(), "{boundary}");
+        }
+    }
+
+    #[test]
+    fn auto_apply_recovers_mid_session_without_duplicates_and_respects_manual_close() {
+        use VirtualDisplayLayout::{Extend, ReplaceOnly};
+        use VirtualDisplayState::{Active, Failed, Off, Starting, Unavailable};
+
+        let off_pref = VirtualDisplayPreference::default();
+        let mut auto = AutoApply::default();
+
+        // Connect while physical display is present: waits without requesting.
+        let normal_off = status(Off);
+        auto.observe_status(&normal_off);
+        assert_eq!(auto.next(Some(&normal_off), off_pref, true), OnConnect::Wait);
+
+        // Mid-session physical display disappears: requests Extend exactly once.
+        let alone_off = none(Off);
+        auto.observe_status(&alone_off);
+        assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Start(Extend));
+        // Duplicate alone report before Starting never triggers a second request.
+        assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Wait);
+        assert_eq!(auto.next(Some(&none(Starting)), off_pref, true), OnConnect::Wait);
+        assert_eq!(auto.next(Some(&none(Active)), off_pref, true), OnConnect::Wait);
+
+        auto.observe_status(&VirtualDisplayStatus { requested: Some(off_pref.mode), ..none(Active) });
+        // Physical display returns (alone = false) and VD goes off externally -> can recover again.
+        auto.observe_status(&normal_off);
+        assert_eq!(auto.next(Some(&normal_off), off_pref, true), OnConnect::Wait);
+        auto.observe_status(&alone_off);
+        assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Start(Extend));
+
+        // Manual close blocks any further mid-session auto-apply in this connection.
+        auto.manual_request(None, Extend);
+        auto.observe_status(&normal_off);
+        auto.observe_status(&alone_off);
+        assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Done);
+
+        // Reconnect resets state: resumed Active display waits (no duplicate), saved pref applies once.
+        auto.reset();
+        assert_eq!(auto.next(Some(&none(Active)), off_pref, true), OnConnect::Wait);
+        let on_pref = VirtualDisplayPreference { enabled: true, layout: ReplaceOnly, ..off_pref };
+        assert_eq!(auto.next(Some(&normal_off), on_pref, true), OnConnect::Start(ReplaceOnly));
+        assert_eq!(auto.next(Some(&normal_off), on_pref, true), OnConnect::Wait);
+
+        // The headless report raced the acknowledgment of the saved request.
+        auto.observe_status(&alone_off);
+        assert_eq!(auto.next(Some(&alone_off), on_pref, true), OnConnect::Wait);
+
+        // Failed or Unavailable blocks auto-retry loops.
+        for bad in [Failed, Unavailable] {
+            auto.reset();
+            let s = none(bad);
+            auto.observe_status(&s);
+            assert_eq!(auto.next(Some(&s), off_pref, true), OnConnect::Done);
+            assert_eq!(auto.next(Some(&alone_off), off_pref, true), OnConnect::Done);
+        }
     }
 }

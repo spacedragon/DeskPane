@@ -223,8 +223,45 @@ pub fn spawn_iroh_media_receiver(
     on_trace: Arc<dyn Fn(Vec<VideoTrace>) + Send + Sync>,
     is_current: impl Fn() -> bool + Send + Sync + 'static,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_iroh_stream_media_receiver(
+        MediaRoute::Desktop,
+        conn,
+        bridge,
+        on_need_idr,
+        on_metrics,
+        on_trace,
+        is_current,
+    )
+}
+
+pub(crate) enum MediaRoute {
+    Desktop,
+    Window {
+        wire_id: u16,
+        slot: u16,
+        audio: Box<WindowAudioSink>,
+    },
+}
+
+type WindowAudioSink = dyn Fn(bool, u16, u64, &[u8]) + Send + Sync;
+
+/// The Host may reassign a requested stream ID. Demultiplex using its
+/// assigned ID and decode into a separate local slot across all Hosts.
+pub(crate) fn spawn_iroh_stream_media_receiver(
+    route: MediaRoute,
+    conn: Connection,
+    bridge: Arc<NativeBridge>,
+    on_need_idr: Arc<dyn Fn(u32) + Send + Sync>,
+    on_metrics: Arc<dyn Fn(u16, NetworkVideoMetrics) + Send + Sync>,
+    on_trace: Arc<dyn Fn(Vec<VideoTrace>) + Send + Sync>,
+    is_current: impl Fn() -> bool + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let qpc = Arc::new(SharedQpcUnwrapper::new());
+        let (wire_id, target_stream_id) = match &route {
+            MediaRoute::Desktop => (0, 0),
+            MediaRoute::Window { wire_id, slot, .. } => (*wire_id, *slot),
+        };
         let qpc_audio = qpc.clone();
         let datagram_loop = async {
             let mut audio = audio::Reorder::default();
@@ -237,7 +274,8 @@ pub fn spawn_iroh_media_receiver(
                     bytes = conn.read_datagram() => {
                         let Ok(bytes) = bytes else { break };
                         match MediaDatagramHeader::decode_packet(&bytes) {
-                            Ok((h, payload)) if h.valid_audio(payload.len()) => {
+                            Ok((h, payload)) if h.valid_audio(payload.len())
+                                && (target_stream_id == 0 || h.stream_id == wire_id) => {
                                 Some((h, payload.to_vec()))
                             }
                             _ => {
@@ -255,13 +293,15 @@ pub fn spawn_iroh_media_receiver(
                 for (h, payload) in audio.drain(packet, Instant::now()) {
                     let ts_us = qpc_audio.unwrap(h.capture_ts_us).unwrap_or(0);
                     if !is_current() { return; }
-                    let _ = bridge.push_network_audio_packet(
-                        h.kind == MediaKind::PcmAudio,
-                        h.stream_id,
-                        h.frame_seq,
-                        ts_us,
-                        &payload,
-                    );
+                    let pcm = h.kind == MediaKind::PcmAudio;
+                    match &route {
+                        MediaRoute::Desktop => {
+                            let _ = bridge.push_network_audio_packet(
+                                pcm, h.stream_id, h.frame_seq, ts_us, &payload,
+                            );
+                        }
+                        MediaRoute::Window { audio, .. } => audio(pcm, h.frame_seq, ts_us, &payload),
+                    }
                 }
             }
         };
@@ -292,7 +332,7 @@ pub fn spawn_iroh_media_receiver(
                                 read:Some(deskpane_protocol::messages::VideoReadTrace{slots_at_accept,..Default::default()}),
                                 ..Default::default()
                             };
-                            let result=reader::quic(recv,healthy,&mut row).await;
+                            let result=reader::quic_for_stream(wire_id,recv,healthy,&mut row).await;
                             row.elapsed_us=start.elapsed().as_micros() as u64;
                             if let Err(ref failure)=result{
                                 use reader::Failure;
@@ -326,7 +366,7 @@ pub fn spawn_iroh_media_receiver(
                                         | (u64::from(header.video_epoch().unwrap_or(0))<<16) | u64::from(header.frame_seq);
                                     let ts_us = qpc.unwrap(header.capture_ts_us).unwrap_or(0);
                                     if !is_current() { return; }
-                                    if bridge.push_network_video_au(0, header.video_codec().unwrap_or(VideoCodec::Hevc),
+                                    if bridge.push_network_video_au(target_stream_id, header.video_codec().unwrap_or(VideoCodec::Hevc),
                                         &data, ts_us, tag, header.is_idr()).is_err() {
                                         order.fail();
                                         break;
@@ -365,7 +405,7 @@ pub fn spawn_iroh_media_receiver(
                             order.metrics.pcm_lan = verified
                                 .borrow()
                                 .is_some_and(|sa| Some(sa) == deskpane_iroh::pcm::candidate(&conn));
-                            on_metrics(0, order.metrics);
+                            on_metrics(target_stream_id, order.metrics);
                             bytes = 0; count = 0; window = Instant::now();
                         }
                     }

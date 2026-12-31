@@ -18,7 +18,7 @@ use openh264::{decoder::Decoder, formats::YUVSource};
 use parking_lot::{Condvar, Mutex};
 
 use crate::bridge::{
-    BridgeEvent, IncomingFrame, NetworkNeedIdrEvent, SharedBridgeState, VideoSignalSnapshot,
+    BridgeEvent, DecoderMetrics, IncomingFrame, NetworkNeedIdrEvent, SharedBridgeState, VideoSignalSnapshot,
     annexb::{Admission, Gate},
 };
 
@@ -48,6 +48,7 @@ struct Queue {
     floor: Option<u32>,
     stopped: bool,
     drops: u64,
+    queue_full: u64,
     peak_us: u64,
 }
 
@@ -126,7 +127,11 @@ impl NetworkVideo {
     /// Returns false when the decoder has fallen too far behind.
     pub fn push(&self, codec: VideoCodec, data: &[u8], pts_us: u64, tag: u64, idr: bool) -> bool {
         let mut queue = self.shared.queue.lock();
-        if queue.stopped || !queue.accepts(tag) || queue.units.len() >= MAX_QUEUE {
+        if queue.stopped || !queue.accepts(tag) {
+            return false;
+        }
+        if queue.units.len() >= MAX_QUEUE {
+            queue.queue_full += 1;
             queue.drops += 1;
             return false;
         }
@@ -147,9 +152,13 @@ impl NetworkVideo {
         self.shared.queue.lock().discard(keep);
     }
 
-    pub fn take_metrics(&self) -> (u64, u64) {
+    pub fn take_metrics(&self) -> DecoderMetrics {
         let mut queue = self.shared.queue.lock();
-        (queue.drops, std::mem::take(&mut queue.peak_us))
+        DecoderMetrics {
+            drops: queue.drops,
+            queue_full: queue.queue_full,
+            peak_us: std::mem::take(&mut queue.peak_us),
+        }
     }
 }
 
@@ -418,6 +427,34 @@ pub fn encode_synthetic(codec: VideoCodec, width: u32, height: u32) -> Result<Ve
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn queue_pressure_excludes_stale_and_stopped_work() {
+        let video = NetworkVideo {
+            shared: Arc::new(Shared {
+                queue: Mutex::default(),
+                wake: Condvar::new(),
+            }),
+            thread: None,
+        };
+        let push = |epoch: u64| video.push(VideoCodec::H264, &[1], 0, epoch << 16, true);
+        for epoch in 2..=4 {
+            video.discard(epoch as u32);
+            for _ in 0..MAX_QUEUE {
+                assert!(push(epoch));
+            }
+            assert!(!push(epoch - 1));
+            for _ in 0..5 {
+                assert!(!push(epoch));
+            }
+            let metrics = video.take_metrics();
+            assert_eq!(metrics.queue_full, 5 * (epoch - 1));
+            assert_eq!(metrics.drops, metrics.queue_full);
+        }
+        video.shared.queue.lock().stopped = true;
+        assert!(!push(4));
+        assert_eq!(video.take_metrics().queue_full, 15);
+    }
+
     #[test]
     fn delayed_keyframe_cannot_block_a_new_still_picture() {
         for (old, new) in [(30u64, 31u64), (0xff_ffff, 1)] {

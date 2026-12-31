@@ -96,8 +96,8 @@ impl NativeBridge {
         Err(-1)
     }
     pub fn discard_video(&self, _keep: Option<u32>) {}
-    pub fn take_video_metrics(&self) -> (u64, u64) {
-        (0, 0)
+    pub fn take_video_metrics(&self) -> DecoderMetrics {
+        DecoderMetrics::default()
     }
     pub fn push_network_video_au(
         &self,
@@ -133,7 +133,26 @@ impl NativeBridge {
     ) -> Result<i32, i32> {
         Err(-1)
     }
+    pub fn shared(&self) -> &Arc<SharedBridgeState> {
+        &self.shared
+    }
+
     pub fn stop_network_audio(&self) {}
+    pub fn start_stream_audio(&self, _: bool, _: u16, _: u32, _: u8, _: u16) -> Result<(), i32> {
+        Err(-1)
+    }
+    pub fn push_stream_audio_packet(
+        &self,
+        _: bool,
+        _: u16,
+        _: u16,
+        _: u64,
+        _: &[u8],
+    ) -> Result<i32, i32> {
+        Err(-1)
+    }
+    pub fn stop_stream_audio(&self, _: u16) {}
+    pub fn set_stream_audio_muted(&self, _: u16, _: bool) {}
     pub fn set_network_audio_extra_buffer_ms(&self, _extra_ms: f64) {}
     pub fn network_audio_clock_snapshot(&self) -> AudioClockObservation {
         AudioClockObservation::default()

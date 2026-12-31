@@ -101,6 +101,8 @@ pub enum TransportError {
     TlsHandshake(String),
     #[error("{}", tr::quic_connect_failed(.0))]
     Iroh(String),
+    #[error("{}", tr::quic_connect_failed(.0))]
+    IrohIdentity(String),
     #[error("{}", tr::configuration_error(.0))]
     Config(String),
 }

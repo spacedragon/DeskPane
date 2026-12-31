@@ -96,6 +96,9 @@ struct SelectedPair {
 pub(super) struct Counts {
     ice: Option<str0m::IceConnectionState>,
     pair: Option<SelectedPair>,
+    last_pair: Option<(Option<usize>, &'static str, bool)>,
+    pub pair_changes: u64,
+    pub stun_mode: Option<&'static str>,
     pub stun: super::ice::StunDiscovery,
     pub remote_candidates: u64,
     pub ready_ms: Option<u64>,
@@ -140,6 +143,15 @@ impl Counts {
                 replies: p.responses_received,
                 socket: index(p.local.addr),
             });
+        if let Some(selected) = self.pair {
+            let key = (selected.socket, selected.family, selected.remote_public);
+            if let Some(previous) = self.last_pair {
+                if previous != key {
+                    self.pair_changes += 1;
+                }
+            }
+            self.last_pair = Some(key);
+        }
     }
 }
 
@@ -174,11 +186,11 @@ impl Stats {
         let session = self.session.as_str();
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         tracing::info!(target: "deskpane_host::webrtc", session, elapsed_ms, reason=c.ended.unwrap_or(reason),
-            ice=?c.ice, pair_selected=c.pair.is_some(), family=pair.family, remote_public=pair.remote_public, rtt_ms=?pair.rtt_ms,
+            ice=?c.ice, pair_selected=c.pair.is_some(), pair_changes=c.pair_changes, family=pair.family, remote_public=pair.remote_public, rtt_ms=?pair.rtt_ms,
             remote_candidates=c.remote_candidates, selected_replies=pair.replies, socket=?pair.socket, ready_ms=?c.ready_ms, rtp_bytes=c.rtp_bytes,
             h264_frames=c.video, opus_packets=c.audio, dc_messages=c.dc_messages, dc_bytes=c.dc_bytes,
             input_received=c.input_received, input_applied=c.input_applied, presentation_reports=c.presentation_reports,
-            stun_outcome=c.stun.outcome.as_str(), stun_ms=?c.stun.elapsed_ms, stun_v4=c.stun.v4_total, stun_v6=c.stun.v6_total,
+            stun_mode=c.stun_mode.unwrap_or("default"), stun_outcome=c.stun.outcome.as_str(), stun_ms=?c.stun.elapsed_ms, stun_v4=c.stun.v4_total, stun_v6=c.stun.v6_total,
             stun_v4_public=c.stun.v4_public, stun_v4_bench=c.stun.v4_bench, stun_v4_other=c.stun.v4_other,
             "WebRTC session");
         for (index, socket) in self.sockets.iter().enumerate() {
@@ -255,6 +267,9 @@ mod tests {
         c.set_ice(Completed);
         c.select(Some(pair("10.0.0.2:12001", None, 1)), |_| Some(0));
         assert_eq!(snapshot(&c), Some((Some(0), "IPv4", false, None, 1)));
+        assert_eq!(c.pair_changes, 1);
+        c.select(Some(pair("10.0.0.2:12001", Some(Duration::from_millis(5)), 2)), |_| Some(0));
+        assert_eq!(c.pair_changes, 1);
         assert_eq!((c.remote_candidates, c.rtp_bytes), (4, 1000));
     }
 

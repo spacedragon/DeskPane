@@ -1,0 +1,740 @@
+use super::*;
+use crate::bridge::NativeBridge;
+use crate::remote_app::RemoteAppFavoritesStore;
+use crate::transport::client::{shared_runtime, shutdown::Pipe};
+use deskpane_host::{
+    config::{HostState, HostStore, PairedClient},
+    desktop::mock::MockDesktopBackend,
+    remote_app::MockRemoteAppBackend,
+    session::{HostRuntime, handle_connection},
+};
+use deskpane_protocol::RemoteAppLifecycleState;
+use gpui_kit::{
+    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Render, TestAppContext, Window, point,
+    size,
+};
+use std::time::Duration;
+
+// Render the same GPUI button as the catalog and favorites. A pipe lets
+// the test hold a handshake open or complete it between two mouse clicks.
+struct LaunchProbe {
+    manager: Arc<RemoteAppManager>,
+    record: PairedHostRecord,
+    pipe: Arc<Pipe>,
+}
+
+impl Render for LaunchProbe {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let manager = self.manager.clone();
+        let record = self.record.clone();
+        let pipe = self.pipe.clone();
+        launch_button(
+            Button::new("launch").label("Launch").small(),
+            manager.clone(),
+            record.host_id.clone(),
+            "app:calculator".into(),
+            move |_, app_id, _| {
+                manager
+                    .launch_remote_app(
+                        record.clone(),
+                        "mac".into(),
+                        "Mac".into(),
+                        app_id,
+                        pipe.clone(),
+                    )
+                    .unwrap();
+            },
+        )
+    }
+}
+
+fn sample_host(
+    dir: &std::path::Path,
+) -> (
+    PairedHostRecord,
+    Arc<HostRuntime>,
+    Arc<MockRemoteAppBackend>,
+) {
+    let store = HostStore::new(dir).unwrap();
+    let mut state = HostState::default();
+    state.paired_clients.push(PairedClient {
+        kind: deskpane_protocol::code::Kind::App,
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        auth_token: "token".into(),
+        clipboard_enabled: false,
+        terminal_enabled: false,
+        file_transfer_enabled: false,
+        gamepad_enabled: false,
+        gamepad_revision: 0,
+        paired_at_unix: 1,
+    });
+    store.save_state(&state).unwrap();
+    let record = PairedHostRecord {
+        host_id: state.host_id.clone(),
+        host_name: "Host".into(),
+        address: "127.0.0.1".into(),
+        port: 1,
+        cert_fingerprint: "test".into(),
+        auth_token: "token".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+    };
+    let apps = Arc::new(MockRemoteAppBackend::with_sample_apps());
+    let mut host = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
+    host.remote_app_backend = apps.clone();
+    let host = Arc::new(host);
+    (record, host, apps)
+}
+
+#[test]
+fn launch_clicks_coalesce_until_welcome_and_allow_another_instance_or_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (record, host, apps) = sample_host(dir.path());
+    let (bridge, _, _, _) = NativeBridge::decode_only();
+    let manager = Arc::new(RemoteAppManager::with_favorites(
+        Arc::new(bridge),
+        RemoteAppFavoritesStore::new(dir.path().join("favorites.json")),
+    ));
+    let (tx, peers) = async_channel::unbounded();
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (_, cx) = app.add_window_view(|_, _| LaunchProbe {
+        manager: manager.clone(),
+        record: record.clone(),
+        pipe: Arc::new(Pipe(tx)),
+    });
+    cx.simulate_resize(size(px(200.), px(80.)));
+    cx.run_until_parked();
+    let position = point(px(12.), px(12.));
+    cx.simulate_mouse_move(position, None, Modifiers::none());
+    let mut click = |click_count| {
+        cx.simulate_event(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+    };
+    let next = || {
+        shared_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), peers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let ready = |count| {
+        shared_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let sessions = manager.list_remote_app_sessions();
+                    if sessions.len() == count
+                        && sessions
+                            .iter()
+                            .all(|s| s.lifecycle == RemoteAppLifecycleState::Active)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        })
+    };
+
+    click(1);
+    let first = next();
+    click(2);
+    click(1); // another single click while the same handshake is pending
+    assert_eq!(manager.list_remote_app_sessions().len(), 1);
+    assert!(manager.accept_panel_launch("other-host", "app:calculator", 1));
+    assert!(manager.accept_panel_launch(&record.host_id, "app:notepad", 1));
+    assert!(!manager.accept_panel_launch(&record.host_id, "app:calculator", 1));
+    shared_runtime().spawn(handle_connection(first, host.clone()));
+    ready(1);
+    click(2); // a fast reply before the second half of a double click
+    assert_eq!(manager.list_remote_app_sessions().len(), 1);
+
+    click(1);
+    drop(next()); // a failed second launch must not poison future clicks
+    ready(1);
+    click(1);
+    shared_runtime().spawn(handle_connection(next(), host));
+    ready(2);
+    let sessions = manager.list_remote_app_sessions();
+    assert_ne!(sessions[0].window.pid, sessions[1].window.pid);
+    assert_eq!(
+        apps.state
+            .lock()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|n| n.pid != 4100)
+            .count(),
+        2
+    );
+    assert!(peers.is_empty());
+    manager.disconnect_host_sessions(&record.host_id);
+}
+
+#[tokio::test]
+async fn replacement_pairing_loads_before_the_previous_catalog_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, _, _, _) = NativeBridge::decode_only();
+    let manager = Arc::new(RemoteAppManager::with_favorites(
+        Arc::new(bridge),
+        RemoteAppFavoritesStore::new(dir.path().join("favorites.json")),
+    ));
+    let old = PairedHostRecord {
+        host_id: "host".into(),
+        host_name: "Host".into(),
+        address: "127.0.0.1".into(),
+        port: 1,
+        cert_fingerprint: "test".into(),
+        auth_token: "old".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+    };
+    let new = PairedHostRecord {
+        auth_token: "new".into(),
+        ..old.clone()
+    };
+    let (tx, peers) = async_channel::unbounded();
+    let request = |record| {
+        let manager = manager.clone();
+        let pipe = Arc::new(Pipe(tx.clone()));
+        tokio::spawn(async move {
+            manager
+                .list_remote_apps(record, "mac".into(), "Mac".into(), pipe)
+                .await
+                .unwrap()
+        })
+    };
+    let next = || async {
+        tokio::time::timeout(Duration::from_secs(3), peers.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let first = request(old.clone());
+    let delayed = next().await;
+    let state = |record| manager.catalog_state(record, "mac");
+    assert!(matches!(state(&old), RemoteAppCatalogState::Loading));
+    assert!(matches!(state(&new), RemoteAppCatalogState::Idle));
+    let other = PairedHostRecord {
+        host_id: "other".into(),
+        ..old.clone()
+    };
+    let other_request = manager.begin_catalog(&other, "mac");
+    let reconcile = |record: &PairedHostRecord| {
+        manager.reconcile_catalogs(&[record.clone(), other.clone()], "mac");
+    };
+    reconcile(&new);
+    assert!(matches!(state(&old), RemoteAppCatalogState::Idle));
+    assert!(matches!(state(&new), RemoteAppCatalogState::Idle));
+    let second = request(new.clone());
+    let current = next().await;
+    assert!(matches!(state(&new), RemoteAppCatalogState::Loading));
+    respond(current, "new").await;
+    assert!(second.await.unwrap().supports_process_audio);
+    respond(delayed, "old").await;
+    assert!(!first.await.unwrap().supports_process_audio);
+    let renamed = PairedHostRecord {
+        host_name: "Renamed".into(),
+        address: "127.0.0.2".into(),
+        ..new.clone()
+    };
+    reconcile(&renamed);
+    assert!(
+        matches!(state(&renamed), RemoteAppCatalogState::Ready(inv) if inv.supports_process_audio)
+    );
+    assert!(matches!(state(&old), RemoteAppCatalogState::Idle));
+    assert!(
+        manager
+            .cached_inventory("host")
+            .unwrap()
+            .supports_process_audio
+    );
+    assert!(matches!(
+        manager.catalog_state(&new, "another-client"),
+        RemoteAppCatalogState::Idle
+    ));
+    reconcile(&old);
+    assert!(manager.cached_inventory("host").is_none());
+    assert!(matches!(state(&other), RemoteAppCatalogState::Loading));
+    drop(other_request);
+    assert!(matches!(state(&other), RemoteAppCatalogState::Idle));
+
+    // Even the same credentials may be removed and restored before completion.
+    let stale = manager.begin_catalog(&old, "mac");
+    manager.disconnect_host_sessions(&old.host_id);
+    let current = manager.begin_catalog(&old, "mac");
+    let failure = Err(crate::remote_app::RemoteAppError::NotConnected);
+    assert!(!manager.finish_catalog(&stale, &failure));
+    assert!(matches!(state(&old), RemoteAppCatalogState::Loading));
+    assert!(manager.finish_catalog(&current, &failure));
+    assert!(matches!(state(&old), RemoteAppCatalogState::Error(_)));
+}
+
+async fn respond(mut peer: tokio::io::DuplexStream, token: &str) {
+    use deskpane_protocol::{
+        AppCatalogWelcome, Capabilities, MessageBody, Welcome, WireMessage, read_message,
+        write_message,
+    };
+
+    let MessageBody::Hello(hello) = read_message(&mut peer).await.unwrap().unwrap().body else {
+        panic!("expected catalog hello");
+    };
+    assert_eq!(hello.auth_token, token);
+    assert!(matches!(
+        hello.session,
+        Some(deskpane_protocol::SessionRequest::AppCatalog)
+    ));
+    let welcome = Welcome {
+        session_id: "test".into(),
+        host_id: "host".into(),
+        host_name: "Host".into(),
+        route_ticket: None,
+        selected_display: None,
+        displays: vec![],
+        clipboard_enabled: false,
+        control_enabled: false,
+        heartbeat_interval_ms: 1000,
+        heartbeat_timeout_ms: 5000,
+        terminal: None,
+        file_transfer: None,
+        remote_app: None,
+        app_catalog: Some(Box::new(AppCatalogWelcome {
+            session_id: token.into(),
+            apps: vec![deskpane_protocol::RemoteAppEntry {
+                app_id: format!("app:{token}"),
+                name: token.into(),
+                publisher: None,
+                category: None,
+                launchable: true,
+            }],
+            windows: vec![],
+        })),
+        capabilities: Capabilities {
+            remote_apps: true,
+            remote_app_audio: token == "new",
+            ..Default::default()
+        },
+    };
+    write_message(&mut peer, &WireMessage::v1(MessageBody::Welcome(welcome)))
+        .await
+        .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn isolated_child(name: &str) -> bool {
+    // A separate process gives AppController an empty profile and no access
+    // to the user's desktop, preferences or existing pairings.
+    const CHILD: &str = "REMOTE_APP_UI_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok(name) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("profile")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!("ui::remote_apps_panel::tests::{name}"))
+            .arg("--nocapture")
+            .env(CHILD, name)
+            .env(crate::platform::PROFILE_VAR, dir.path().join("profile"))
+            .env("HOME", dir.path())
+            .env("DESKPANE_LOOPBACK_ONLY", "1")
+            .env_remove("DESKPANE_PASTEBOARD")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return false;
+    }
+    NativeBridge::isolate_test_process();
+    true
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn replacing_a_pairing_automatically_refreshes_the_visible_card() {
+    use crate::transport::{
+        BoxFuture, ConnectedTransport, HostSessionClient, HostTransport, TransportError,
+        TransportTarget,
+    };
+    use gpui_kit::AppContext as _;
+
+    if !isolated_child("replacing_a_pairing_automatically_refreshes_the_visible_card") {
+        return;
+    }
+    struct CatalogPipe(Pipe, String);
+    impl HostTransport for CatalogPipe {
+        fn name(&self) -> &'static str {
+            "catalog"
+        }
+        fn connect<'a>(
+            &'a self,
+            target: &'a TransportTarget,
+        ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
+            Box::pin(async move {
+                let mut connection = self.0.connect(target).await?;
+                connection.transport_kind = crate::model::state::TransportKind::Iroh;
+                connection.peer_fingerprint.clone_from(&self.1);
+                Ok(connection)
+            })
+        }
+    }
+    struct Card(Entity<AppController>);
+    impl Render for Card {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let host = self.0.read(cx).store_data.hosts[0].clone();
+            div().child(render_remote_apps_card(&host, &self.0, cx))
+        }
+    }
+
+    let (tx, peers) = async_channel::unbounded();
+    let pin = deskpane_iroh::SecretKey::generate().public().to_string();
+    let (client, _events) = HostSessionClient::new(Arc::new(CatalogPipe(Pipe(tx), pin.clone())));
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let old = PairedHostRecord {
+        host_id: format!("iroh:{pin}"),
+        host_name: "Host".into(),
+        address: "memory".into(),
+        port: 1,
+        cert_fingerprint: pin,
+        auth_token: "old".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+    };
+    let new = PairedHostRecord {
+        auth_token: "new".into(),
+        ..old.clone()
+    };
+    let manager = ctrl.update(&mut app, |ctrl, _| {
+        ctrl.host_client = Arc::new(client);
+        ctrl.pair_now(old.clone());
+        ctrl.remote_app_manager.clone()
+    });
+    let (card, cx) = app.add_window_view(|_, _| Card(ctrl.clone()));
+    let next = || {
+        shared_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), peers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        })
+    };
+    cx.run_until_parked();
+    let delayed = next();
+    assert!(matches!(
+        manager.catalog_state(&old, ""),
+        RemoteAppCatalogState::Loading
+    ));
+    ctrl.update(cx, |c, _| c.pair_now(new.clone()));
+    card.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let current = next();
+    assert!(matches!(
+        manager.catalog_state(&new, ""),
+        RemoteAppCatalogState::Loading
+    ));
+    shared_runtime().block_on(respond(current, "new"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while manager.cached_inventory(&new.host_id).is_none() {
+        cx.run_until_parked();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shared_runtime().block_on(respond(delayed, "old"));
+    card.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(
+        matches!(manager.catalog_state(&new, ""), RemoteAppCatalogState::Ready(inv) if inv.apps[0].name == "new")
+    );
+    assert_eq!(
+        manager.cached_inventory(&new.host_id).unwrap().apps[0].name,
+        "new"
+    );
+    assert!(peers.is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
+    use crate::ui::remote_app_window::RemoteAppWindowView;
+    use gpui_kit::AppContext as _;
+    if !isolated_child("window_flushes_last_resize_and_blocks_overlapping_quit_clicks") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (record, host, apps) = sample_host(dir.path());
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let manager = ctrl.read_with(&app, |c, _| c.remote_app_manager.clone());
+    let (tx, peers) = async_channel::unbounded();
+    let (session, events) = manager
+        .launch_remote_app(
+            record.clone(),
+            "mac".into(),
+            "Mac".into(),
+            "app:calculator".into(),
+            Arc::new(Pipe(tx.clone())),
+        )
+        .unwrap();
+    let (resume, paused) = async_channel::unbounded::<()>();
+    let wait_for = |test: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !test() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Settle the handshake before creating the view. The virtual window
+    // has no OS focus, so the test activates control explicitly below.
+    shared_runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (host_stream, proxy) = tokio::io::duplex(65536);
+            let (mut replies, mut requests) = tokio::io::split(proxy);
+            let (mut client, mut view) = tokio::io::split(peers.recv().await.unwrap());
+            tokio::spawn(handle_connection(host_stream, host.clone()));
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut client, &mut requests).await;
+            });
+            tokio::spawn(async move {
+                use deskpane_protocol::{MessageBody, read_message, write_message};
+                while let Ok(Some(msg)) = read_message(&mut replies).await {
+                    if matches!(msg.body, MessageBody::RemoteAppQuitResult(_))
+                        && paused.recv().await.is_err()
+                    {
+                        break;
+                    }
+                    if write_message(&mut view, &msg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            loop {
+                match events.recv().await.unwrap() {
+                    crate::remote_app::RemoteAppSessionEvent::Connecting => {}
+                    crate::remote_app::RemoteAppSessionEvent::Ready(_) => break,
+                    other => panic!("unexpected event {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    });
+    let attach = |window_id: String| {
+        let (handle, events) = manager
+            .attach_remote_window(
+                record.clone(),
+                "mac".into(),
+                "Mac".into(),
+                window_id,
+                Arc::new(Pipe(tx.clone())),
+            )
+            .unwrap();
+        shared_runtime().block_on(async {
+            let peer = tokio::time::timeout(Duration::from_secs(3), peers.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::spawn(handle_connection(peer, host.clone()));
+        });
+        wait_for(&|| handle.is_connected());
+        (handle, events)
+    };
+    let (other, _other_events) = attach("win:00001000:4100:1".into());
+    let (view, cx) = app.add_window_view(|window, cx| {
+        RemoteAppWindowView::new(ctrl, session.clone(), events, window, cx)
+    });
+    cx.run_until_parked();
+    session.set_control_active(true, "test");
+    let sent = || {
+        apps.state
+            .lock()
+            .unwrap()
+            .resize_requests
+            .iter()
+            .map(|(_, w, h)| (*w, *h))
+            .collect::<Vec<_>>()
+    };
+    // A move acknowledgement is a barrier on this session's control wire.
+    let barrier = |x| {
+        session.move_window(x, 90).unwrap();
+        wait_for(&|| session.summary().window.x == x);
+    };
+    cx.simulate_resize(size(px(932.), px(654.)));
+    cx.run_until_parked();
+    barrier(201);
+    assert_eq!(sent(), [(932, 614)]);
+    cx.executor().advance_clock(Duration::from_millis(40));
+    cx.simulate_resize(size(px(970.), px(688.)));
+    cx.simulate_resize(size(px(1010.), px(720.)));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(139));
+    cx.run_until_parked();
+    barrier(202);
+    assert_eq!(sent(), [(932, 614)]);
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    barrier(203);
+    assert_eq!(sent(), [(932, 614), (1010, 680)]);
+    cx.simulate_resize(size(px(920.), px(720.)));
+    cx.simulate_resize(size(px(1010.), px(720.)));
+    cx.executor().advance_clock(Duration::from_millis(180));
+    cx.run_until_parked();
+    barrier(204);
+    assert_eq!(sent(), [(932, 614), (1010, 680)]);
+    // The mock application prompts to save. Hold that answer so the user
+    // can click again before the first request has completed.
+    #[cfg(debug_assertions)]
+    {
+        apps.state
+            .lock()
+            .unwrap()
+            .quit_prompts_save
+            .insert(session.summary().window.window_id, true);
+        cx.simulate_resize(size(px(480.), px(320.)));
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let shield = |cx: &mut gpui_kit::VisualTestContext| {
+            let point = cx.debug_bounds("rapp-info").unwrap().center();
+            cx.simulate_click(point, Modifiers::none());
+            cx.run_until_parked();
+        };
+        let check_notice = |cx: &mut gpui_kit::VisualTestContext, late: bool| {
+            let (selector, role, label) = if late {
+                (
+                    "rapp-quit-unknown",
+                    "Alert",
+                    deskpane_i18n::remote_app_quit_unknown(),
+                )
+            } else {
+                (
+                    "rapp-quit-waiting",
+                    "Status",
+                    deskpane_i18n::remote_app_quit_waiting(),
+                )
+            };
+            let notice = cx.debug_bounds(selector).unwrap();
+            assert!(notice.bottom() <= px(320.) && notice.right() <= px(480.));
+            if late {
+                assert!(notice.size.height >= px(52.), "{notice:?}");
+            }
+            let disconnect = cx.debug_bounds("rapp-disconnect").unwrap();
+            assert!(disconnect.left() >= px(0.) && disconnect.right() <= px(480.));
+            let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+            let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+            let readable = tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|node| node["aria"]["role"] == role && node["aria"]["label"] == label);
+            let panel = cx.debug_bounds("rapp-info-panel");
+            assert!(
+                panel.is_none() && readable,
+                "notice={notice:?} shield={panel:?} accessible={readable}"
+            );
+            shield(cx);
+            assert!(cx.debug_bounds("rapp-info-panel").is_none());
+            assert_eq!(cx.debug_bounds(selector).unwrap(), notice);
+        };
+        let confirm_quit = |cx: &mut gpui_kit::VisualTestContext| {
+            let quit = cx.debug_bounds("rapp-quit").unwrap().center();
+            cx.simulate_click(quit, Modifiers::none());
+            cx.run_until_parked();
+            let confirm = cx.debug_bounds("rapp-quit-confirm").unwrap().center();
+            cx.simulate_click(confirm, Modifiers::none());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("rapp-quit-waiting").is_some());
+            assert!(cx.debug_bounds("rapp-quit-unknown").is_none());
+        };
+        confirm_quit(cx);
+        wait_for(&|| !apps.state.lock().unwrap().quit_requests.is_empty());
+        assert!(session.quit_pending());
+        let quit = cx.debug_bounds("rapp-quit").unwrap().center();
+        cx.simulate_click(quit, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rapp-quit-confirm").is_none());
+        assert!(matches!(
+            session.request_quit(true),
+            Err(crate::remote_app::RemoteAppError::QuitPending)
+        ));
+        cx.executor().advance_clock(Duration::from_secs(4));
+        resume.try_send(()).unwrap();
+        barrier(205);
+        cx.run_until_parked();
+        assert!(!session.quit_pending());
+        assert!(cx.debug_bounds("rapp-quit-waiting").is_none());
+        assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 1);
+
+        // Exercise both overlay orders with the minimum window in each
+        // language. The previous timer would expire during the next attempt.
+        for (index, language) in ["zh-Hans", "zh-Hant", "en"].into_iter().enumerate() {
+            deskpane_i18n::apply(language);
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            shield(cx);
+            assert!(cx.debug_bounds("rapp-info-panel").is_some());
+            confirm_quit(cx);
+            check_notice(cx, false);
+            cx.executor().advance_clock(Duration::from_millis(4999));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("rapp-quit-waiting").is_some());
+            cx.executor().advance_clock(Duration::from_millis(1));
+            cx.run_until_parked();
+            check_notice(cx, true);
+            assert!(session.quit_pending());
+            assert!(cx.debug_bounds("rapp-quit-waiting").is_none());
+            let x = 320 + index as i32;
+            other.move_window(x, 90).unwrap();
+            wait_for(&|| other.summary().window.x == x);
+            assert!(!other.quit_pending());
+            resume.try_send(()).unwrap();
+            barrier(206 + index as i32);
+            cx.run_until_parked();
+            assert!(!session.quit_pending());
+            assert!(cx.debug_bounds("rapp-quit-unknown").is_none());
+            shield(cx);
+            assert!(cx.debug_bounds("rapp-info-panel").is_some());
+            shield(cx);
+            assert!(cx.debug_bounds("rapp-info-panel").is_none());
+        }
+
+        // No answer at all. Disconnect remains available without sending
+        // another quit. The still-open window can be attached again.
+        let id = session.summary().window.window_id;
+        confirm_quit(cx);
+        wait_for(&|| apps.state.lock().unwrap().quit_requests.len() == 5);
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rapp-quit-unknown").is_some());
+        let disconnect = cx.debug_bounds("rapp-disconnect").unwrap();
+        assert!(disconnect.left() >= px(0.) && disconnect.right() <= px(480.));
+        cx.simulate_click(disconnect.center(), Modifiers::none());
+        cx.run_until_parked();
+        wait_for(&|| manager.get_session(session.session_id()).is_none());
+        drop(resume);
+        let (again, _events) = attach(id);
+        assert!(!again.quit_pending());
+        assert!(other.is_connected());
+        assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 5);
+        again.disconnect();
+    }
+    other.disconnect();
+    session.disconnect();
+}
