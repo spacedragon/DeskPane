@@ -188,6 +188,10 @@ pub struct Saved {
     /// is right. Absent while the change was not finished.
     #[serde(default)]
     pub applied: Option<Vec<Output>>,
+    /// The last incomplete restore, used only to recognize subsequent edits.
+    /// Unlike `applied`, this never commits a pending layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Vec<Output>>,
 }
 
 /// How to end the change that a `Saved` describes.
@@ -196,8 +200,15 @@ enum Restore {
     /// The user or Windows arranged the displays since, or nothing changed.
     Leave,
     Put(Vec<SavedDisplay>),
-    /// Other monitors are there than before: Windows knows the layout for them.
-    Database,
+    /// New monitors must be included in any restore.
+    TopologyChanged,
+}
+
+/// Which layout to check after the last virtual mode change.
+#[derive(PartialEq, Eq)]
+enum Restored {
+    Original,
+    Current,
 }
 
 impl Saved {
@@ -234,7 +245,7 @@ impl Saved {
         let shown: Vec<&Output> = others(all).collect();
         let find = |path: &str| shown.iter().find(|o| o.device_path == path).map(|o| o.placement());
         let is_connected = |d: &&SavedDisplay| connected.contains(&d.output.device_path);
-        let touched = match &self.applied {
+        let touched = match self.fallback.as_ref().or(self.applied.as_ref()) {
             // The change was cut off before it was recorded as done.
             None => {
                 if self.displays.iter().all(|d| find(&d.output.device_path) == Some(d.output.placement())) {
@@ -253,11 +264,11 @@ impl Saved {
             return Restore::Leave;
         }
         if shown.iter().any(|o| self.displays.iter().all(|d| d.output.device_path != o.device_path)) {
-            return Restore::Database;
+            return Restore::TopologyChanged;
         }
         let still = self.remaining(connected);
         if still.is_empty() {
-            return if connected.is_empty() { Restore::Leave } else { Restore::Database };
+            return if connected.is_empty() { Restore::Leave } else { Restore::TopologyChanged };
         }
         Restore::Put(still)
     }
@@ -747,6 +758,7 @@ impl Manager {
             layout,
             displays: self.backend.capture()?,
             applied: None,
+            fallback: None,
         };
         // A cloned source has one primary path per target. Extending keeps
         // them all, but replacement must identify exactly one to detach.
@@ -1224,7 +1236,7 @@ impl Manager {
         let before = self.backend.outputs()?;
         let own = self.ours()?.actual();
         if self.saved.is_none() {
-            let saved = Saved { layout, displays: self.backend.capture()?, applied: None };
+            let saved = Saved { layout, displays: self.backend.capture()?, applied: None, fallback: None };
             let recorded = |o: &Output| saved.displays.iter().any(|d| d.output.placement() == o.placement());
             if !others(&before).all(recorded) {
                 return Err(Failure::new(reason::FAILED, "a display could not be recorded, so none is changed"));
@@ -1318,18 +1330,23 @@ impl Manager {
         if self.saved.is_none() {
             self.saved = self.ledger.saved()?;
         }
-        if self.saved.is_some() {
-            self.give_back(true)?;
-        }
+        let mut restored = self.give_back(true)?;
         self.unmirror()?;
         if let Some(mode) = rollback_mode {
-            if !self.ours()?.actual().matches(&mode) {
+            let ours = self.ours()?;
+            if !ours.actual().matches(&mode) {
                 if self.request.is_none() && self.lease.as_ref().is_some_and(|lease| !lease.controlled()) {
                     return Err(Failure::new(reason::CONTROLLER_ONLY, "mode recovery requires control"));
                 }
+                // Protect the layout just restored or edited, not the earlier
+                // database result. Our own mode change must not look like an edit.
+                if !ours.primary && self.saved.as_ref().is_some_and(|s| s.fallback.is_some()) {
+                    let snapshot = self.capture_topology(VirtualDisplayLayout::ReplaceOnly)?;
+                    self.record_topology(snapshot)?;
+                }
                 // Even a mode change that fails verification can promote our display.
                 let changed = self.set_own_mode(mode);
-                self.give_back(true)?;
+                restored = self.give_back(true)?;
                 changed?;
             }
         }
@@ -1341,7 +1358,9 @@ impl Manager {
             if !visible {
                 return Err(Failure::new(reason::RESTORE_FAILED, "extension rollback did not settle"));
             }
-            self.verify_restored(&all)?;
+            if restored == Restored::Original {
+                self.verify_restored(&all)?;
+            }
         }
         self.clear_restored()
     }
@@ -1354,6 +1373,7 @@ impl Manager {
         if saved.applied.is_none() {
             let all = self.backend.outputs()?;
             saved.layout = VirtualDisplayLayout::Extend;
+            saved.fallback = None;
             saved.applied = Some(others(&all).cloned().collect());
         }
         self.ledger.save(Some(saved))?;
@@ -1376,8 +1396,11 @@ impl Manager {
             if let Err(e) = self.ledger.save(None) {
                 // Close the crash window immediately if both writes failed.
                 // A longer outage leaves the checkpoint queued for cleanup.
-                if let Err(f) = self.checkpoint_restored() {
-                    tracing::warn!("retrying the restored display record failed: {}", f.detail);
+                for _ in 0..2 {
+                    match self.checkpoint_restored() {
+                        Ok(()) => break,
+                        Err(f) => tracing::warn!("retrying the restored display record failed: {}", f.detail),
+                    }
                 }
                 self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
                 return Err(e.into());
@@ -1409,39 +1432,58 @@ impl Manager {
         }
         // A database fallback is our change, not a later edit by the user.
         // Keep the original snapshot and compare future edits to this result.
-        if saved.applied.is_some() {
-            saved.applied = Some(others(all).cloned().collect());
-            self.ledger.save(Some(saved))?;
-        }
+        saved.fallback = Some(others(all).cloned().collect());
+        self.ledger.save(Some(saved))?;
         Err(Failure::new(reason::RESTORE_FAILED, "the original displays were not fully restored"))
     }
 
+    /// Include each newly active monitor with its current signal and position.
+    /// If the combined layout is ambiguous, let Windows select a safe layout.
+    fn with_additions(&mut self, saved: &Saved, all: &[Output], connected: &[String]) -> Option<Vec<SavedDisplay>> {
+        let mut displays = saved.remaining(connected);
+        if displays.is_empty() {
+            return None;
+        }
+        let captured = self.backend.capture().ok()?;
+        for new in others(all).filter(|o| saved.displays.iter().all(|d| d.output.device_path != o.device_path)) {
+            if new.primary {
+                return None;
+            }
+            let display = captured.iter().find(|d| d.output.placement() == new.placement())?;
+            displays.push(display.clone());
+        }
+        Some(displays)
+    }
+
     /// Puts the other displays back as recorded and checks them. `keep`:
-    /// DeskPane's display stays on the desktop. Falls back to the layout the
-    /// user saved in Windows. An incomplete restore keeps the record for retry.
-    fn give_back(&mut self, keep: bool) -> Result<(), Failure> {
-        let Some(saved) = self.saved.clone() else { return Ok(()) };
+    /// DeskPane's display stays on the desktop. An incomplete restore keeps
+    /// the record for retry.
+    fn give_back(&mut self, keep: bool) -> Result<Restored, Failure> {
+        let Some(saved) = self.saved.clone() else { return Ok(Restored::Current) };
         let all = self.backend.outputs()?;
         let connected = self.backend.connected()?;
-        match saved.plan(&all, &connected) {
+        let plan = saved.plan(&all, &connected);
+        let changed = plan == Restore::TopologyChanged;
+        let displays = match plan {
             Restore::Leave => {
                 tracing::info!("the other displays stay as they are now");
-                return Ok(());
+                return Ok(if saved.fallback.is_some() { Restored::Current } else { Restored::Original });
             }
-            Restore::Put(displays) => {
-                let wanted: Vec<Output> = displays.iter().map(|d| d.output.clone()).collect();
-                for _ in 0..2 {
-                    if keep {
-                        self.check_control()?;
-                    }
-                    match self.backend.restore(&displays, keep) {
-                        Ok(()) if self.settled(&wanted) => return Ok(()),
-                        Ok(()) => tracing::warn!("the other displays are not as before"),
-                        Err(f) => tracing::warn!("cannot put the other displays back: {}", f.detail),
-                    }
+            Restore::Put(displays) => Some(displays),
+            Restore::TopologyChanged => self.with_additions(&saved, &all, &connected),
+        };
+        if let Some(displays) = displays {
+            let wanted: Vec<Output> = displays.iter().map(|d| d.output.clone()).collect();
+            for _ in 0..2 {
+                if keep {
+                    self.check_control()?;
+                }
+                match self.backend.restore(&displays, keep) {
+                    Ok(()) if self.settled(&wanted) => return Ok(Restored::Original),
+                    Ok(()) => tracing::warn!("the other displays are not as before"),
+                    Err(f) => tracing::warn!("cannot put the other displays back: {}", f.detail),
                 }
             }
-            Restore::Database => {}
         }
         tracing::warn!("using the layout saved in Windows for the other displays");
         let dark = |detail: String| Failure::new(reason::RESTORE_FAILED, detail);
@@ -1450,17 +1492,28 @@ impl Manager {
         }
         self.backend.restore_database().map_err(|f| dark(f.detail))?;
         for _ in 0..30 {
-            let all = self.backend.outputs()?;
-            if others(&all).next().is_some() {
-                let result = self.verify_restored(&all);
-                if keep && result.is_err() {
-                    self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
+            let after = self.backend.outputs()?;
+            if others(&after).next().is_some() {
+                if changed {
+                    // New monitors can make the old coordinates impossible.
+                    // Require every remaining original and newcomer to be lit.
+                    let connected = self.backend.connected()?;
+                    let visible = |o: &Output| !connected.contains(&o.device_path)
+                        || others(&after).any(|a| a.device_path == o.device_path);
+                    if others(&all).chain(saved.displays.iter().map(|d| &d.output)).all(visible) {
+                        return Ok(Restored::Current);
+                    }
+                } else {
+                    let result = self.verify_restored(&after);
+                    if keep && result.is_err() {
+                        self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
+                    }
+                    return result.map(|()| Restored::Original);
                 }
-                return result;
             }
             self.backend.pause(Duration::from_millis(100));
         }
-        Err(dark("no other display shows a picture".into()))
+        Err(dark("the connected displays did not return".into()))
     }
 
     /// Waits until the other displays are as `wanted`, their scale included,

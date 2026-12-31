@@ -969,7 +969,7 @@ fn refused_detach_restores_the_previous_mode_before_the_next_tick() {
 
 #[test]
 fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
-    for (action, failures) in [("shutdown", 0), ("retry", 0), ("restart", 0), ("restart", 1), ("restart", 2)] {
+    for (action, failures) in [("shutdown", 0), ("retry", 0), ("restart", 0), ("restart", 1), ("restart", 2), ("restart", 3)] {
         let mock = two_monitors();
         let before = physical_before(&mock);
         let ledger = FlakyLedger::default();
@@ -988,8 +988,8 @@ fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
         let restores = mock.state().restores.clone();
         mock.state().physical[1].y += 120;
         let edited = physical_before(&mock);
-        if failures == 2 {
-            // Even the immediate checkpoint retry failed. The next cleanup
+        if failures == 3 {
+            // Even the immediate checkpoint retries failed. The next cleanup
             // must retry the original checkpoint without touching the desktop.
             assert!(ledger.get().saved.as_ref().unwrap().applied.is_none());
             ledger.get().fail_clear = true;
@@ -1180,33 +1180,78 @@ fn replacement_still_requires_a_unique_physical_primary() {
 
 #[test]
 fn mode_recovery_protects_the_current_layout_and_requires_a_durable_snapshot() {
-    let mock = two_monitors();
-    let ledger = FlakyLedger::default();
-    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
-    let mode = DisplayMode::new(2560, 1440, 60);
-    let now = Instant::now();
-    assert_eq!(m.request("mac", Some(mode), now).state, VirtualDisplayState::Active);
-    // The visitor moved a secondary after the original request.
-    mock.state().physical[1].y = 120;
-    let current = physical_before(&mock);
-    mock.state().primary_after_mode = true;
-    mock.state().bounce();
-    let sets = mock.state().mode_sets.len();
-    ledger.get().unsavable = 1;
-    m.tick(now);
-    assert_eq!(mock.state().mode_sets.len(), sets);
-    assert_eq!(mock.state().physical, current);
-    mock.state().fail_restore = 2;
-    m.tick(now + RESTORE_INTERVAL);
-    assert!(m.current().actual.unwrap().matches(&mode));
-    assert_eq!(mock.state().physical[1].y, 0);
-    assert_eq!(mock.state().restores, ["record", "record", "database"]);
-    assert!(ledger.get().saved.as_ref().is_some_and(|s| s.applied.is_none()));
-    m.tick(now + RESTORE_INTERVAL + CLEANUP_RETRY);
-    assert_eq!(mock.state().physical, current);
-    assert!(ledger.get().saved.is_none());
-    m.shutdown();
-    assert_eq!(mock.state().physical, current);
+    for action in ["unchanged", "retry", "shutdown", "restart"] {
+        let mock = two_monitors();
+        let ledger = FlakyLedger::default();
+        let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+        let mode = DisplayMode::new(2560, 1440, 60);
+        let now = Instant::now();
+        assert_eq!(m.request("mac", Some(mode), now).state, VirtualDisplayState::Active);
+        // The visitor moved a secondary after the original request.
+        mock.state().physical[1].y = 120;
+        let mut current = physical_before(&mock);
+        mock.state().primary_after_mode = true;
+        mock.state().bounce();
+        let sets = mock.state().mode_sets.len();
+        ledger.get().unsavable = 1;
+        m.tick(now);
+        assert_eq!(mock.state().mode_sets.len(), sets);
+        assert_eq!(mock.state().physical, current);
+        mock.state().fail_restore = 2;
+        m.tick(now + RESTORE_INTERVAL);
+        assert!(m.current().actual.unwrap().matches(&mode));
+        assert_eq!(mock.state().physical[1].y, 0);
+        assert_eq!(mock.state().restores, ["record", "record", "database"]);
+        assert!(ledger.get().saved.as_ref().is_some_and(|s| s.applied.is_none()));
+        if action != "unchanged" {
+            mock.state().physical[1].y = 240;
+            current[1].y = 240;
+        }
+        match action {
+            "restart" => {
+                drop(m);
+                let mut restarted = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+                assert!(restarted.recover().unwrap());
+            }
+            "shutdown" => m.shutdown(),
+            _ => {
+                m.tick(now + RESTORE_INTERVAL + CLEANUP_RETRY);
+                assert_eq!(mock.state().physical, current);
+                assert!(ledger.get().saved.is_none());
+                m.shutdown();
+            }
+        }
+        assert_eq!(mock.state().physical, current);
+        assert!(!mock.state().enabled);
+    }
+}
+
+#[test]
+fn a_rollback_mode_change_is_not_an_edit_to_the_fallback_layout() {
+    for edited in [false, true] {
+        let mock = two_monitors();
+        mock.state().physical[1].y = 120;
+        let mut expected = physical_before(&mock);
+        let mut m = manager(&mock);
+        let now = Instant::now();
+        let active = m.request("mac", Some(DisplayMode::new(2560, 1440, 60)), now);
+        mock.state().primary_after_mode = true;
+        mock.state().refuses_replace = true;
+        mock.state().fail_restore = 2;
+        let failed = m.request_in("mac", 0, Some(DisplayMode::new(3840, 2160, 60)),
+            VirtualDisplayLayout::ReplaceOnly, now);
+        assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+        assert_eq!(mock.state().physical[1].y, 0);
+        if edited {
+            mock.state().physical[1].y = 240;
+            expected[1].y = 240;
+        }
+        m.tick(now + CLEANUP_RETRY * 2);
+        assert_eq!(m.current().actual, active.actual);
+        assert_eq!(mock.state().physical, expected);
+        m.shutdown();
+        assert_eq!(mock.state().physical, expected);
+    }
 }
 
 #[test]
@@ -1605,6 +1650,35 @@ fn monitors_that_came_or_went_meanwhile_are_not_forced_into_the_old_layout() {
 }
 
 #[test]
+fn adding_a_monitor_during_replacement_does_not_block_adapter_shutdown() {
+    for refusals in [0, 2] {
+        let mock = two_monitors();
+        mock.state().physical[1].y = 120;
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let mode = Some(DisplayMode::new(2560, 1440, 60));
+        let active = m.request_in("mac", 1, mode, VirtualDisplayLayout::ReplaceOnly, Instant::now());
+        assert_eq!(active.state, VirtualDisplayState::Active);
+        let third = Output {
+            device_path: "new".into(), id: "DISPLAY3".into(), primary: false, x: 6400, ..monitor()
+        };
+        mock.state().physical.push(third.clone());
+        mock.state().fail_restore = refusals;
+        m.shutdown();
+        assert!(!mock.state().enabled);
+        assert!(!mock.state().went_dark);
+        assert!(mock.state().physical.contains(&before[0]));
+        assert!(mock.state().physical.contains(&third));
+        let mut expected = before[1].clone();
+        if refusals == 2 {
+            assert_eq!(mock.state().restores, ["record", "record", "database"]);
+            expected.y = 0;
+        }
+        assert!(mock.state().physical.contains(&expected));
+    }
+}
+
+#[test]
 fn if_the_recorded_layout_is_refused_the_one_saved_in_windows_is_used() {
     let mock = two_monitors();
     let before = physical_before(&mock);
@@ -1700,6 +1774,7 @@ fn the_end_of_a_change_is_planned_from_what_is_there_now() {
         layout: VirtualDisplayLayout::Replace,
         displays: vec![display(&main), display(&second)],
         applied: None,
+        fallback: None,
     };
     let both = paths(&[&main, &second]);
     // Cut off before anything changed, and in the middle of the change.
@@ -1718,8 +1793,8 @@ fn the_end_of_a_change_is_planned_from_what_is_there_now() {
     // Nothing to put back on, and a monitor nobody recorded.
     assert_eq!(saved.plan(&[], &[]), Restore::Leave);
     let new = Output { device_path: "new".into(), ..main.clone() };
-    assert_eq!(saved.plan(std::slice::from_ref(&new), &paths(&[&new])), Restore::Database);
-    assert_eq!(saved.plan(&[], &paths(&[&new])), Restore::Database);
+    assert_eq!(saved.plan(std::slice::from_ref(&new), &paths(&[&new])), Restore::TopologyChanged);
+    assert_eq!(saved.plan(&[], &paths(&[&new])), Restore::TopologyChanged);
 }
 
 #[test]
