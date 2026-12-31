@@ -210,7 +210,7 @@ impl State {
     }
 
     fn promote_ours(&mut self) {
-        if let Some(main) = self.physical.iter_mut().find(|o| o.primary) {
+        for main in self.physical.iter_mut().filter(|o| o.primary) {
             main.primary = false;
             main.x = -(main.width as i32);
         }

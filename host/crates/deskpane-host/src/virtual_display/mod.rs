@@ -201,9 +201,13 @@ enum Restore {
 }
 
 impl Saved {
+    fn primaries(&self) -> impl Iterator<Item = &Output> {
+        self.displays.iter().map(|d| &d.output).filter(|o| o.primary)
+    }
+
     fn primary_path(&self) -> Option<&str> {
-        let mut primary = self.displays.iter().filter(|d| d.output.primary);
-        let path = primary.next()?.output.device_path.as_str();
+        let mut primary = self.primaries();
+        let path = primary.next()?.device_path.as_str();
         (!path.is_empty() && primary.next().is_none()).then_some(path)
     }
 
@@ -222,6 +226,11 @@ impl Saved {
 
     /// `all` is what Windows shows now, `connected` the monitors it could.
     fn plan(&self, all: &[Output], connected: &[String]) -> Restore {
+        // Extend protects a mode change only while it is pending. Once the
+        // restored positions are recorded, only ledger cleanup remains.
+        if self.layout == VirtualDisplayLayout::Extend && self.applied.is_some() {
+            return Restore::Leave;
+        }
         let shown: Vec<&Output> = others(all).collect();
         let find = |path: &str| shown.iter().find(|o| o.device_path == path).map(|o| o.placement());
         let is_connected = |d: &&SavedDisplay| connected.contains(&d.output.device_path);
@@ -724,7 +733,14 @@ impl Manager {
             displays: self.backend.capture()?,
             applied: None,
         };
-        let valid = saved.primary_path().is_some()
+        // A cloned source has one primary path per target. Extending keeps
+        // them all, but replacement must identify exactly one to detach.
+        let primary_known = if layout == VirtualDisplayLayout::Extend {
+            saved.primaries().next().is_some()
+        } else {
+            saved.primary_path().is_some()
+        };
+        let valid = primary_known
             && saved.displays.len() == all.iter().filter(|o| !o.ours).count()
             && saved.displays.iter().all(|d| {
                 let mut matches = others(&all).filter(|o| o.device_path.eq_ignore_ascii_case(&d.output.device_path));
@@ -1307,15 +1323,21 @@ impl Manager {
             let visible = all.iter().any(|o| {
                 o.ours && !o.cloned && rollback_mode.is_none_or(|mode| o.actual().matches(&mode))
             });
-            let primary = self.saved.as_ref().and_then(Saved::primary_path);
-            let displaced = if let Some(path) = primary {
-                !others(&all).any(|o| o.primary && o.device_path.eq_ignore_ascii_case(path))
-                    && self.backend.connected()?.iter().any(|p| p.eq_ignore_ascii_case(path))
-            } else {
-                false
-            };
-            if !visible || displaced {
+            if !visible {
                 return Err(Failure::new(reason::RESTORE_FAILED, "extension rollback did not settle"));
+            }
+            // The database fallback can split a clone group or restore it
+            // at a different resolution. Check every still-connected target.
+            if let Some(saved) = &self.saved {
+                for primary in saved.primaries() {
+                    let present = others(&all).any(|o| {
+                        o.primary && o.device_path.eq_ignore_ascii_case(&primary.device_path)
+                            && (!primary.cloned || o.placement() == primary.placement())
+                    });
+                    if !present && self.backend.connected()?.iter().any(|p| p.eq_ignore_ascii_case(&primary.device_path)) {
+                        return Err(Failure::new(reason::RESTORE_FAILED, "a primary target was not restored"));
+                    }
+                }
             }
         }
         self.clear_restored()
@@ -1324,8 +1346,23 @@ impl Manager {
     // Forget the snapshot in memory before attempting the disk write. A
     // retry or shutdown must never replay it over a later desktop edit.
     fn clear_restored(&mut self) -> Result<(), Failure> {
-        if self.saved.take().is_some() || self.clear_pending {
+        if let Some(mut saved) = self.saved.take() {
             self.clear_pending = true;
+            // An interrupted layout has no user-edit guard. Checkpoint its
+            // restored extension first so a crash after a failed clear cannot
+            // replay the unfinished change. Still try removal if this fails.
+            if saved.applied.is_none() {
+                let checkpoint = self.backend.outputs().and_then(|all| {
+                    saved.layout = VirtualDisplayLayout::Extend;
+                    saved.applied = Some(others(&all).cloned().collect());
+                    self.ledger.save(Some(&saved)).map_err(Failure::from)
+                });
+                if let Err(f) = checkpoint {
+                    tracing::warn!("cannot record restored display positions: {}", f.detail);
+                }
+            }
+        }
+        if self.clear_pending {
             if let Err(e) = self.ledger.save(None) {
                 self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
                 return Err(e.into());

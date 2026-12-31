@@ -968,7 +968,7 @@ fn refused_detach_restores_the_previous_mode_before_the_next_tick() {
 
 #[test]
 fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
-    for retry in [false, true] {
+    for action in ["shutdown", "retry", "restart"] {
         let mock = two_monitors();
         let before = physical_before(&mock);
         let ledger = FlakyLedger::default();
@@ -983,16 +983,24 @@ fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
             VirtualDisplayLayout::ReplaceOnly, now);
         assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
         assert_eq!(mock.state().physical, before);
-        assert!(ledger.get().saved.is_some());
+        assert_eq!(ledger.get().saved.as_ref().unwrap().applied.as_ref(), Some(&before));
         mock.state().physical[1].y += 120;
         let edited = physical_before(&mock);
         let restores = mock.state().restores.clone();
-        if retry {
-            m.tick(now + CLEANUP_RETRY * 2);
-            assert!(ledger.get().saved.is_none());
-            assert_eq!(mock.state().physical, edited);
+        match action {
+            "restart" => {
+                drop(m);
+                let mut restarted = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+                assert!(restarted.recover().unwrap());
+            }
+            "retry" => {
+                m.tick(now + CLEANUP_RETRY * 2);
+                assert!(ledger.get().saved.is_none());
+                assert_eq!(mock.state().physical, edited);
+                m.shutdown();
+            }
+            _ => m.shutdown(),
         }
-        m.shutdown();
         assert_eq!(mock.state().physical, edited);
         assert_eq!(mock.state().restores, restores);
         assert!(!ledger.get().enabled);
@@ -1070,6 +1078,93 @@ fn refused_replacement_keeps_the_effective_mirror_mode_during_reconciliation() {
     assert_eq!(m.current().actual, active.actual);
     assert_eq!(mock.state().physical, before);
     m.shutdown();
+    assert_eq!(mock.state().physical, before);
+}
+
+fn cloned_primary() -> MockBackend {
+    MockBackend::with(|s| {
+        s.physical[0].cloned = true;
+        let twin = Output { device_path: monitor().device_path, ..s.physical[0].clone() };
+        s.physical.push(twin);
+        s.database = s.physical.clone();
+    })
+}
+
+#[test]
+fn extension_recovers_its_mode_beside_a_cloned_physical_primary() {
+    for promoted in [false, true] {
+        let mock = cloned_primary();
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let mode = DisplayMode::new(2560, 1440, 60);
+        let now = Instant::now();
+        let active = m.request("mac", Some(mode), now);
+        assert_eq!(active.layout, Some(VirtualDisplayLayout::Extend));
+        assert!(active.actual.unwrap().matches(&mode));
+        mock.state().primary_after_mode = promoted;
+        mock.state().bounce();
+        assert_eq!(mock.state().ours.as_ref().unwrap().height, 1080);
+        m.tick(now);
+        assert_eq!(m.current().actual, active.actual);
+        assert_eq!(mock.state().physical, before);
+        assert!(!mock.state().ours.as_ref().unwrap().primary);
+        assert!(!mock.state().ours.as_ref().unwrap().cloned);
+        assert_eq!(mock.state().restores.len(), usize::from(promoted));
+        m.shutdown();
+        assert_eq!(mock.state().physical, before);
+    }
+}
+
+#[test]
+fn a_partial_clone_restore_is_retried_before_forgetting_the_group() {
+    for split in [true, false] {
+        let mock = cloned_primary();
+        let before = physical_before(&mock);
+        let ledger = FlakyLedger::default();
+        let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+        let now = Instant::now();
+        let mode = DisplayMode::new(2560, 1440, 60);
+        let active = m.request("mac", Some(mode), now);
+        assert_eq!(active.layout, Some(VirtualDisplayLayout::Extend));
+        {
+            let mut s = mock.state();
+            s.bounce();
+            s.primary_after_mode = true;
+            s.fail_restore = 2;
+            // Windows has an older layout for the same pair of monitors.
+            if split {
+                s.database[0].cloned = false;
+                s.database[1].cloned = false;
+                s.database[1].primary = false;
+                s.database[1].x = 3840;
+                s.database[1].id = "DISPLAY2".into();
+            } else {
+                for o in &mut s.database {
+                    (o.width, o.height) = (1920, 1080);
+                }
+            }
+        }
+        m.tick(now);
+        assert_eq!(m.current().actual, active.actual);
+        assert_ne!(mock.state().physical, before);
+        assert!(ledger.get().saved.as_ref().unwrap().applied.is_none());
+        m.tick(now + CLEANUP_RETRY * 2);
+        assert_eq!(mock.state().physical, before);
+        assert!(ledger.get().saved.is_none());
+        m.shutdown();
+        assert_eq!(mock.state().physical, before);
+    }
+}
+
+#[test]
+fn replacement_still_requires_a_unique_physical_primary() {
+    let mock = cloned_primary();
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    let failed = m.request_in("mac", 1, Some(DisplayMode::new(2560, 1440, 60)),
+        VirtualDisplayLayout::ReplaceOnly, Instant::now());
+    assert_eq!(failed.reason.as_deref(), Some(reason::REPLACE_UNAVAILABLE));
+    assert!(mock.state().toggles.is_empty());
     assert_eq!(mock.state().physical, before);
 }
 
