@@ -224,15 +224,18 @@ impl Saved {
 
     /// During activation Windows can promote our display and move the old
     /// primary. Only the original snapshot identifies which output must go.
-    fn replaced(&self, ours: &Output, all: &[Output]) -> bool {
+    fn replaced(&self, ours: &Output, all: &[Output], before_resize: Option<&[Output]>) -> bool {
         let Some(path) = self.primary_path() else { return false };
         ours.primary
             && !ours.cloned
             && (ours.x, ours.y) == (0, 0)
             && all.iter().filter(|o| !o.ours).all(|o| o.is_monitor() && !o.device_path.eq_ignore_ascii_case(path))
-            && self.displays.iter()
-                .filter(|d| !d.output.primary)
-                .all(|d| others(all).any(|o| o.placement() == d.output.placement()))
+            && match before_resize {
+                Some(before) => placements(before) == placements(all),
+                None => self.displays.iter()
+                    .filter(|d| !d.output.primary)
+                    .all(|d| others(all).any(|o| o.placement() == d.output.placement())),
+            }
     }
 
     /// `all` is what Windows shows now, `connected` the monitors it could.
@@ -846,7 +849,8 @@ impl Manager {
             }
         }
         let mut offered = Vec::new();
-        let arranged = self.arrange(mode, layout, &mut offered, fresh_replace);
+        let mut before_resize = None;
+        let arranged = self.arrange(mode, layout, &mut offered, fresh_replace, &mut before_resize);
         let undo = |this: &mut Self, mut f: Failure, modes: Vec<DisplayMode>| {
             if created {
                 this.teardown_or_retry();
@@ -884,7 +888,9 @@ impl Manager {
             }
         };
         if layout == VirtualDisplayLayout::ReplaceOnly {
-            let valid = self.saved.as_ref().is_some_and(|s| s.layout == layout && s.replaced(&output, &all));
+            let valid = self.saved.as_ref().is_some_and(|s| {
+                s.layout == layout && s.replaced(&output, &all, before_resize.as_deref())
+            });
             tracing::info!(valid, displays = all.len(), ours_primary = output.primary, "virtual display final replacement check");
             if !valid {
                 return Err(undo(self, Failure::new(reason::REPLACE_UNAVAILABLE, "final replacement check failed"), offered));
@@ -996,6 +1002,7 @@ impl Manager {
         layout: VirtualDisplayLayout,
         offered: &mut Vec<DisplayMode>,
         fresh_replace: bool,
+        before_resize: &mut Option<Vec<Output>>,
     ) -> Result<Option<&'static str>, Failure> {
         use VirtualDisplayLayout::{Extend, Mirror, Replace, ReplaceOnly};
         // A partially restored layout can already look like the new request.
@@ -1013,17 +1020,20 @@ impl Manager {
         if want == Mirror && now == Mirror && self.lease.as_ref().is_some_and(|l| l.desired == mode) {
             return Ok(None);
         }
-        if matches!(want, Replace | ReplaceOnly)
-            && matches!(now, Replace | ReplaceOnly)
-            && now == want
+        if want == Replace && now == Replace
             && offered.contains(&mode)
             && self.lease.as_ref().is_some_and(|l| l.desired == mode)
         {
             return Ok(None);
         }
         if !fresh_replace && want == ReplaceOnly && now == ReplaceOnly && offered.contains(&mode) {
-            // The original primary stays off.
-            return self.set_own_mode(mode).map(|()| None);
+            // Secondary displays may have moved or left since activation.
+            // Keep this operation's baseline separate from the recovery record.
+            *before_resize = Some(all);
+            if !ours.actual().matches(&mode) {
+                self.set_own_mode(mode)?;
+            }
+            return Ok(None);
         }
 
         // A mode that is not possible is refused before anything changes.
@@ -1288,7 +1298,7 @@ impl Manager {
             };
             let done = ours.is_some_and(|ours| match layout {
                 VirtualDisplayLayout::ReplaceOnly => {
-                    ours.actual() == own && original.is_some_and(|s| s.replaced(ours, &after))
+                    ours.actual() == own && original.is_some_and(|s| s.replaced(ours, &after, None))
                 }
                 VirtualDisplayLayout::Replace => {
                     ours.primary
@@ -1459,10 +1469,24 @@ impl Manager {
     /// DeskPane's display stays on the desktop. An incomplete restore keeps
     /// the record for retry.
     fn give_back(&mut self, keep: bool) -> Result<Restored, Failure> {
-        let Some(saved) = self.saved.clone() else { return Ok(Restored::Current) };
+        let Some(mut saved) = self.saved.clone() else { return Ok(Restored::Current) };
         let all = self.backend.outputs()?;
         let connected = self.backend.connected()?;
-        let plan = saved.plan(&all, &connected);
+        let plan = match saved.plan(&all, &connected) {
+            // A secondary edit does not release the primary we turned off.
+            // Rejoin just that target to the live layout, keeping the durable
+            // recovery snapshot intact until the restore succeeds.
+            Restore::Leave if saved.layout == VirtualDisplayLayout::ReplaceOnly
+                && saved.applied.is_some() && saved.fallback.is_none()
+                && saved.primary_path().is_some_and(|path| {
+                    connected.iter().any(|p| p.eq_ignore_ascii_case(path))
+                        && others(&all).all(|o| !o.primary && !o.device_path.eq_ignore_ascii_case(path))
+                }) => {
+                    saved.displays.retain(|d| d.output.primary);
+                    Restore::TopologyChanged
+                }
+            plan => plan,
+        };
         let changed = plan == Restore::TopologyChanged;
         let displays = match plan {
             Restore::Leave => {

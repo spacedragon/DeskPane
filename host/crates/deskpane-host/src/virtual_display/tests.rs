@@ -989,8 +989,9 @@ fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
         mock.state().physical[1].y += 120;
         let edited = physical_before(&mock);
         if failures == 3 {
-            // Even the immediate checkpoint retries failed. The next cleanup
-            // must retry the original checkpoint without touching the desktop.
+            // All checkpoint writes and the clear failed. A crash before
+            // the next successful write cannot guarantee preservation of
+            // later edits. Live cleanup must retry without touching them.
             assert!(ledger.get().saved.as_ref().unwrap().applied.is_none());
             ledger.get().fail_clear = true;
             m.tick(now + CLEANUP_RETRY * 2);
@@ -1463,6 +1464,65 @@ fn replace_only_always_detaches_primary_even_when_compatible() {
     assert_eq!(mock.state().physical, vec![before[1].clone()]);
     assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off);
     assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn resizing_a_replacement_keeps_a_moved_or_unplugged_secondary() {
+    let layout = VirtualDisplayLayout::ReplaceOnly;
+    let hd = DisplayMode::new(1920, 1080, 60);
+    let uhd = DisplayMode::new(3840, 2160, 60);
+    for unplugged in [false, true] {
+        let mock = two_monitors();
+        let original = physical_before(&mock);
+        let ledger = FlakyLedger::default();
+        let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+        let now = Instant::now();
+        let active = m.request_in("mac", 1, Some(hd), layout, now);
+        assert_eq!(active.state, VirtualDisplayState::Active);
+        let recovery = ledger.get().saved.clone().unwrap();
+        if unplugged {
+            mock.state().physical.clear();
+        } else {
+            mock.state().physical[0].y = 120;
+        }
+        let current = physical_before(&mock);
+        let resized = m.request_in("mac", 1, Some(uhd), layout, now);
+        assert_eq!((resized.state, resized.layout, resized.reason), (VirtualDisplayState::Active, Some(layout), None));
+        assert!(resized.actual.unwrap().matches(&uhd));
+        m.tick(now + RESTORE_INTERVAL);
+        assert!(m.current().actual.unwrap().matches(&uhd));
+        assert_eq!(m.current().requested, Some(uhd));
+        assert_eq!(mock.state().physical, current);
+        assert_eq!(mock.state().off, original[..1]);
+        assert_eq!(mock.state().layouts, [layout]);
+        assert_eq!(ledger.get().saved.as_ref(), Some(&recovery));
+        m.shutdown();
+        assert!(!mock.state().enabled);
+        assert_eq!(mock.state().physical, [original[..1].to_vec(), current].concat());
+    }
+}
+
+#[test]
+fn resizing_a_replacement_still_rejects_a_returning_primary_or_a_new_output() {
+    let layout = VirtualDisplayLayout::ReplaceOnly;
+    for primary in [true, false] {
+        let mock = two_monitors();
+        let mut m = manager(&mock);
+        let now = Instant::now();
+        let hd = DisplayMode::new(1920, 1080, 60);
+        let active = m.request_in("mac", 1, Some(hd), layout, now);
+        assert_eq!(active.state, VirtualDisplayState::Active);
+        let mut returned = mock.state().off[0].clone();
+        if !primary {
+            returned.device_path = "new".into();
+        }
+        returned.primary = false;
+        returned.x = -3840;
+        mock.state().monitor_after_mode = Some(returned);
+        let failed = m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)), layout, now);
+        assert_eq!((failed.state, failed.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
+        assert_eq!(m.current().requested, Some(hd));
+    }
 }
 
 #[test]
