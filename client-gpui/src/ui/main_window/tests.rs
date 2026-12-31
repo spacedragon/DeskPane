@@ -1,10 +1,50 @@
 use deskpane_i18n as tr;
-use super::{DeviceAction, SidebarNav, app_settings::sidebar_entry, device_actions, tcp_entries};
+use super::{
+    DeviceAction, SidebarNav, app_settings::sidebar_entry, device_actions,
+    frosted_preview_image_bounds, tcp_entries,
+};
 use gpui_kit::{ParentElement, Styled, div};
 use gpui_kit::{
-    Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Render, TestAppContext,
-    Window, point, px, size,
+    Bounds, Context, DevicePixels, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    Render, TestAppContext, Window, point, px, size,
 };
+
+/// The frosted field is 320x200 (16:10), upscaled from the Host's color field.
+fn frosted_image_size() -> gpui_kit::Size<DevicePixels> {
+    size(DevicePixels(320), DevicePixels(200))
+}
+
+#[test]
+fn frosted_preview_covers_a_wider_card_without_side_bars() {
+    let bounds = Bounds {
+        origin: point(px(40.), px(20.)),
+        size: size(px(640.), px(260.)),
+    };
+    let target = frosted_preview_image_bounds(bounds, frosted_image_size());
+    // Cover keeps the card's width and overflows vertically, centered.
+    assert_eq!(target.size.width, px(640.));
+    assert_eq!(target.size.height, px(400.));
+    assert_eq!(target.origin.x, bounds.origin.x);
+    assert_eq!(target.origin.y, px(-50.));
+    assert!(target.origin.y < bounds.origin.y);
+    assert!(target.origin.y + target.size.height > bounds.origin.y + bounds.size.height);
+}
+
+#[test]
+fn frosted_preview_covers_a_taller_card_without_top_or_bottom_bars() {
+    let bounds = Bounds {
+        origin: point(px(40.), px(20.)),
+        size: size(px(320.), px(300.)),
+    };
+    let target = frosted_preview_image_bounds(bounds, frosted_image_size());
+    // Cover keeps the card's height and overflows horizontally, centered.
+    assert_eq!(target.size.width, px(480.));
+    assert_eq!(target.size.height, px(300.));
+    assert_eq!(target.origin.y, bounds.origin.y);
+    assert_eq!(target.origin.x, px(-40.));
+    assert!(target.origin.x < bounds.origin.x);
+    assert!(target.origin.x + target.size.width > bounds.origin.x + bounds.size.width);
+}
 
 struct SidebarProbe(SidebarNav);
 
