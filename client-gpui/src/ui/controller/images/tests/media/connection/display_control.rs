@@ -111,6 +111,39 @@ impl Traffic {
 }
 
 #[test]
+fn display_edits_apply_saved_replace_only_to_a_resumed_extension_once() {
+    use VirtualDisplayLayout::{Extend, ReplaceOnly};
+    offline(|c, cx, _| wait(async {
+        let (mut pref, events) = display_client(c);
+        pref.mode = DisplayMode::new(3840, 2160, 60);
+        pref.layout = ReplaceOnly;
+        c.save_virtual_display_pref("host", pref);
+        c.prefs = c.prefs_store.load();
+        assert_eq!(c.virtual_display_pref("host"), pref);
+
+        let (host, mock, vd) = display_host().await;
+        let previous = vd.request("client".into(), Some(pref.mode)).await;
+        assert_eq!(previous.layout, Some(Extend));
+        vd.release("client".into()).await;
+
+        let mut desk = connect(&host.runtime, "client", false).await;
+        c.input_controller.set_host_state(true, true);
+        c.set_control_state(Mode::Controlling);
+        let mut traffic = Traffic::default();
+        traffic.exchange(&mut desk, c, cx, &events).await;
+        assert_eq!(traffic.requests.len(), 1);
+        assert_eq!((traffic.requests[0].mode, traffic.requests[0].layout), (Some(pref.mode), ReplaceOnly));
+        assert_eq!(traffic.refusals, 0);
+        let current = vd.current().await;
+        assert_eq!(current.layout, Some(ReplaceOnly));
+        assert_eq!(current.display_id, previous.display_id);
+        assert!(current.actual.unwrap().matches(&pref.mode));
+        assert!(mock.state().physical.is_empty());
+        assert_eq!(mock.state().toggles, [true]);
+    }));
+}
+
+#[test]
 fn display_edits_require_the_desktop_grant_during_application_handoff() {
     for case in ["same", "view", "other", "closed", "dark"] {
         offline(|c, cx, _| wait(async {
