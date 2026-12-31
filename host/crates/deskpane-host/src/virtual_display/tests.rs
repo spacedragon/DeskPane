@@ -291,9 +291,8 @@ struct FlakyLedger(Arc<Mutex<FlakyState>>);
 struct FlakyState {
     enabled: bool,
     saved: Option<Saved>,
-    // Change the topology just after the 0 and 700 ms checks.
-    return_after_apply: Option<MockBackend>,
-    move_secondary_after_apply: Option<MockBackend>,
+    fail_commit: bool,
+    fail_clear: bool,
     /// Attempts to write what the other displays were that fail.
     unsavable: u32,
     unreadable: u32,
@@ -339,19 +338,13 @@ impl Ledger for FlakyLedger {
             s.unsavable -= 1;
             return Err(io::Error::other("record unwritable"));
         }
-        s.saved = saved.cloned();
-        if saved.is_some_and(|v| v.applied.is_some()) {
-            if let Some(mock) = s.return_after_apply.take() {
-                let mut state = mock.state();
-                let mut monitor = state.off.remove(0);
-                monitor.primary = false;
-                monitor.x = -(monitor.width as i32);
-                state.physical.push(monitor);
-            }
-            if let Some(mock) = s.move_secondary_after_apply.take() {
-                mock.state().physical[0].x += 100;
-            }
+        if saved.is_none() && std::mem::take(&mut s.fail_clear) {
+            return Err(io::Error::other("cannot clear the record"));
         }
+        if saved.is_some_and(|v| v.applied.is_some()) && std::mem::take(&mut s.fail_commit) {
+            return Err(io::Error::other("cannot commit the record"));
+        }
+        s.saved = saved.cloned();
         Ok(())
     }
 }
@@ -850,6 +843,65 @@ fn headless_extension_stays_visible_when_explicit_replacement_is_refused() {
     assert_eq!(mock.state().toggles, [true]);
 }
 
+fn return_primary(mock: &MockBackend) {
+    let mut state = mock.state();
+    let mut monitor = state.off.remove(0);
+    monitor.primary = false;
+    monitor.x = -(monitor.width as i32);
+    state.physical.push(monitor);
+}
+
+fn move_secondary(mock: &MockBackend) {
+    mock.state().physical[0].x += 100;
+}
+
+#[test]
+fn crash_during_final_verification_restores_the_original_primary() {
+    let mock = two_monitors();
+    let before = physical_before(&mock);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("virtual_display.json");
+    let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+    let mut m = start();
+    mock.state().on_final_read = Some(|mock| {
+        move_secondary(mock);
+        panic!("simulate exit before rollback");
+    });
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)),
+            VirtualDisplayLayout::ReplaceOnly, Instant::now());
+    }));
+    assert!(interrupted.is_err());
+    drop(m);
+    assert!(mock.state().restores.is_empty());
+    assert_eq!(mock.state().physical[0].x, before[1].x + 100);
+    let record = FileLedger(path.clone()).saved().unwrap().unwrap();
+    assert!(start().recover().unwrap());
+    assert_eq!(mock.state().physical, before);
+    assert!(!mock.state().enabled);
+    assert!(record.applied.is_none());
+}
+
+#[test]
+fn failed_final_commit_restores_the_monitors_and_keeps_the_existing_lease() {
+    let mock = two_monitors();
+    let before = physical_before(&mock);
+    let ledger = FlakyLedger::default();
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    let now = Instant::now();
+    let active = m.request("mac", Some(DisplayMode::new(2560, 1440, 60)), now);
+    assert_eq!(active.state, VirtualDisplayState::Active);
+    ledger.get().fail_commit = true;
+    let failed = m.request_in("mac", 0, Some(DisplayMode::new(3840, 2160, 60)),
+        VirtualDisplayLayout::ReplaceOnly, now);
+    assert_eq!((failed.state, failed.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
+    assert_eq!((failed.layout, failed.actual), (active.layout, active.actual));
+    assert_eq!(mock.state().physical, before);
+    assert!(ledger.get().saved.is_none());
+    m.shutdown();
+    assert_eq!(mock.state().physical, before);
+}
+
 #[test]
 fn failed_replacement_restores_monitors_before_reporting_failure_and_on_exit() {
     use VirtualDisplayLayout::{Extend, Mirror, Replace, ReplaceOnly};
@@ -866,9 +918,9 @@ fn failed_replacement_restores_monitors_before_reporting_failure_and_on_exit() {
         assert_eq!((active.state, active.layout), (VirtualDisplayState::Active, Some(initial)));
         let extension = mock.state().ours.clone();
         if primary_returns {
-            ledger.get().return_after_apply = Some(mock.clone());
+            mock.state().on_final_read = Some(return_primary);
         } else {
-            ledger.get().move_secondary_after_apply = Some(mock.clone());
+            mock.state().on_final_read = Some(move_secondary);
         }
         let failed = m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)), ReplaceOnly, Instant::now());
         assert_eq!((failed.state, failed.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
@@ -911,6 +963,39 @@ fn refused_detach_restores_the_previous_mode_before_the_next_tick() {
         assert!(!mock.state().ours.as_ref().unwrap().primary);
         m.shutdown();
         assert_eq!(mock.state().physical, before);
+    }
+}
+
+#[test]
+fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
+    for retry in [false, true] {
+        let mock = two_monitors();
+        let before = physical_before(&mock);
+        let ledger = FlakyLedger::default();
+        let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+        let now = Instant::now();
+        let active = m.request("mac", Some(DisplayMode::new(2560, 1440, 60)), now);
+        assert_eq!(active.state, VirtualDisplayState::Active);
+        mock.state().primary_after_mode = true;
+        mock.state().refuses_replace = true;
+        ledger.get().fail_clear = true;
+        let failed = m.request_in("mac", 0, Some(DisplayMode::new(3840, 2160, 60)),
+            VirtualDisplayLayout::ReplaceOnly, now);
+        assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+        assert_eq!(mock.state().physical, before);
+        assert!(ledger.get().saved.is_some());
+        mock.state().physical[1].y += 120;
+        let edited = physical_before(&mock);
+        let restores = mock.state().restores.clone();
+        if retry {
+            m.tick(now + CLEANUP_RETRY * 2);
+            assert!(ledger.get().saved.is_none());
+            assert_eq!(mock.state().physical, edited);
+        }
+        m.shutdown();
+        assert_eq!(mock.state().physical, edited);
+        assert_eq!(mock.state().restores, restores);
+        assert!(!ledger.get().enabled);
     }
 }
 
@@ -968,10 +1053,20 @@ fn refused_replacement_keeps_the_effective_mirror_mode_during_reconciliation() {
     assert_eq!(m.current().requested, Some(requested));
     m.tick(now + RESTORE_INTERVAL);
     assert_eq!(m.current().actual, active.actual);
+    // Another refusal before reconciliation must not adopt the driver's
+    // temporary 1080p mode as the new recovery target.
+    mock.state().bounce();
+    assert_eq!(mock.state().ours.as_ref().unwrap().height, 1080);
+    let again = m.request_in("mac", 1, Some(requested), ReplaceOnly, now + RESTORE_INTERVAL);
+    assert_eq!(again.reason.as_deref(), Some(reason::REPLACE_UNAVAILABLE));
+    assert_eq!((again.layout, again.actual), (Some(Extend), active.actual));
+    m.tick(now + RESTORE_INTERVAL * 2);
+    assert_eq!(m.current().actual, active.actual);
+    assert_eq!(mock.state().physical, before);
     // A real driver reset must still trigger recovery to the visible mode.
     mock.state().primary_after_mode = true;
     mock.state().bounce();
-    m.tick(now + RESTORE_INTERVAL * 2);
+    m.tick(now + RESTORE_INTERVAL * 3);
     assert_eq!(m.current().actual, active.actual);
     assert_eq!(mock.state().physical, before);
     m.shutdown();
@@ -1046,7 +1141,7 @@ fn interrupted_switch_still_restores_the_primary_when_rollback_needs_a_retry() {
     let mode = Some(DisplayMode::new(3840, 2160, 60));
     let now = Instant::now();
     assert_eq!(m.request("mac", mode, now).state, VirtualDisplayState::Active);
-    ledger.get().move_secondary_after_apply = Some(mock.clone());
+    mock.state().on_final_read = Some(move_secondary);
     mock.state().fail_restore = 2;
     mock.state().fail_database = 1;
     let failed = m.request_in("mac", 0, mode, VirtualDisplayLayout::ReplaceOnly, now);
@@ -1069,7 +1164,7 @@ fn an_accepted_replacement_survives_the_previous_rollback_deadline() {
     let mode = Some(DisplayMode::new(3840, 2160, 60));
     let now = Instant::now();
     assert_eq!(m.request("mac", mode, now).state, VirtualDisplayState::Active);
-    ledger.get().move_secondary_after_apply = Some(mock.clone());
+    mock.state().on_final_read = Some(move_secondary);
     mock.state().fail_restore = 2;
     mock.state().fail_database = 1;
     let failed = m.request_in("mac", 0, mode, ReplaceOnly, now);
@@ -1092,11 +1187,11 @@ fn replace_only_rejects_a_primary_that_returns_on_the_final_read() {
     let mock = MockBackend::default();
     let before = physical_before(&mock);
     let ledger = FlakyLedger::default();
-    ledger.get().return_after_apply = Some(mock.clone());
+    mock.state().on_final_read = Some(return_primary);
     let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
     let s = m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)),
         VirtualDisplayLayout::ReplaceOnly, Instant::now());
-    assert!(ledger.get().return_after_apply.is_none());
+    assert!(mock.state().on_final_read.is_none());
     assert_eq!((s.state, s.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
     assert!(m.owner().is_none());
     assert!(!mock.state().enabled);

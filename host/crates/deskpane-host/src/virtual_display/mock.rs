@@ -42,6 +42,11 @@ pub struct State {
     pub owned_config: bool,
     /// A test can pause the next read and revoke control before it returns.
     pub block_read: Option<Arc<(tokio::sync::Notify, std::sync::Barrier)>>,
+    /// Inject a late change after the immediate and settled layout reads.
+    #[cfg(test)]
+    pub on_final_read: Option<fn(&MockBackend)>,
+    #[cfg(test)]
+    layout_reads_left: Option<u8>,
     // Faults.
     pub fail_enable: bool,
     pub never_appears: bool,
@@ -112,6 +117,10 @@ impl Default for State {
             offered: fallback_modes(),
             owned_config: false,
             block_read: None,
+            #[cfg(test)]
+            on_final_read: None,
+            #[cfg(test)]
+            layout_reads_left: None,
             fail_enable: false,
             never_appears: false,
             becomes_primary: false,
@@ -331,6 +340,22 @@ impl Backend for MockBackend {
 
     fn outputs(&mut self) -> Result<Vec<Output>, Failure> {
         self.before_read();
+        #[cfg(test)]
+        {
+            let mut s = self.state();
+            match s.layout_reads_left {
+                Some(0) => {
+                    s.layout_reads_left = None;
+                    let hook = s.on_final_read.take();
+                    drop(s);
+                    if let Some(hook) = hook {
+                        hook(self);
+                    }
+                }
+                Some(n) => s.layout_reads_left = Some(n - 1),
+                None => {}
+            }
+        }
         let s = self.state();
         let mut all = s.physical.clone();
         all.extend(s.ours.clone());
@@ -403,6 +428,10 @@ impl Backend for MockBackend {
                     }
                 }
                 s.physical = kept;
+                #[cfg(test)]
+                if s.on_final_read.is_some() {
+                    s.layout_reads_left = Some(2);
+                }
                 let o = s.ours.as_mut().expect("ours");
                 (o.x, o.y, o.primary) = (0, 0, true);
             }
