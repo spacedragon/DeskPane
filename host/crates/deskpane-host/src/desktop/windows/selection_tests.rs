@@ -42,14 +42,16 @@ fn queued_or_delayed_text_cannot_follow_the_new_picture() {
             texts.send(t, "T".into());
         }
         // B is already native, even if the window has not announced it.
-        assert!(a.read(|| 43, || false, || Some(image())).is_none());
+        let mut read = || Some(image());
+        assert!(a.read(|| 43, || false, &mut read).is_none());
         if !queued {
             texts.send(t, "T".into());
         }
         images.send(43, ());
         hints.try_recv().unwrap();
         let b = images.received(&hints).unwrap();
-        let picture = b.read(|| 43, || false, || Some(image())).unwrap();
+        let mut read = || Some(image());
+        let picture = b.read(|| 43, || false, &mut read).unwrap();
         if order.accept(image_grant, b, 43) {
             relay.publish_image(image_grant, picture.clone());
         }
@@ -96,23 +98,30 @@ fn require_a_stable_nonzero_local_selection_not_a_pixel_hash() {
     let old = Selection::new(u32::MAX).unwrap();
     let new = Selection::new(1).unwrap();
     let seq = Cell::new(u32::MAX);
-    assert!(old.read(|| seq.get(), || false, || {
+    let mut read = || {
         seq.set(1);
         Some(image())
-    }).is_none());
-    assert!(new.read::<()>(|| 1, || true, || panic!("own image read")).is_none());
-    assert!(new.read(|| 1, || false, || None::<()>).is_none());
+    };
+    assert!(old.read(|| seq.get(), || false, &mut read).is_none());
+    let mut read = || panic!("own image read");
+    assert!(new.read::<()>(|| 1, || true, &mut read).is_none());
+    let mut read = || None::<()>;
+    assert!(new.read(|| 1, || false, &mut read).is_none());
     let own = Cell::new(false);
-    assert!(new.read(|| 1, || own.get(), || {
+    let mut read = || {
         own.set(true);
         Some(image())
-    }).is_none());
+    };
+    assert!(new.read(|| 1, || own.get(), &mut read).is_none());
     assert!(!order.accept(0, old, u32::MAX));
     assert!(order.accept(7, old, u32::MAX));
     assert!(!order.accept(7, old, u32::MAX));
     assert!(!order.accept(7, new, 0));
-    assert_eq!(old.read(|| u32::MAX, || false, || Some(image())),
-               new.read(|| 1, || false, || Some(image())));
+    let mut read = || Some(image());
+    assert_eq!(
+        old.read(|| u32::MAX, || false, &mut read),
+        new.read(|| 1, || false, &mut read)
+    );
     assert!(order.accept(7, new, 1));
     assert!(!order.accept(7, old, 1));
     assert!(order.accept(8, new, 1));
@@ -184,6 +193,45 @@ fn every_open_attempt_and_locked_read_needs_the_same_live_grant_and_stamp() {
         assert_eq!((opens.get(), reads.get()), expected, "{stop}");
         assert_eq!(sample, (stop == "ok").then_some("sample"), "{stop}");
     }
+}
+
+/// An owner that renders on demand returns a null handle on the first
+/// look. The read must be tried again while the selection still stands,
+/// and must give up once the attempts run out or the selection moves.
+#[test]
+fn a_null_handle_is_looked_at_again_while_the_selection_stands() {
+    let selection = Selection::new(7).unwrap();
+    for (render_on, expected) in [(1, Some("rendered")), (3, Some("rendered")), (9, None)] {
+        let reads = Cell::new(0);
+        let sample = selection.sample(
+            5,
+            || 7,
+            || Some(()),
+            || {},
+            || {
+                reads.set(reads.get() + 1);
+                (reads.get() == render_on).then_some("rendered")
+            },
+        );
+        assert_eq!(sample, expected, "render_on={render_on}");
+        assert_eq!(reads.get(), render_on.min(5), "render_on={render_on}");
+    }
+    // A selection that moves while the owner renders is never read.
+    let current = Cell::new(7);
+    let reads = Cell::new(0);
+    let sample: Option<&str> = selection.sample(
+        5,
+        || current.get(),
+        || Some(()),
+        || {},
+        || {
+            reads.set(reads.get() + 1);
+            current.set(8);
+            None
+        },
+    );
+    assert_eq!(sample, None);
+    assert_eq!(reads.get(), 1);
 }
 
 #[test]
