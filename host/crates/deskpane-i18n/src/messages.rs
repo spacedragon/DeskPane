@@ -4793,6 +4793,22 @@ message!(app_service_user_required,
     "An interactive user must be signed in on the Host to launch or attach remote applications",
     "主机须有普通用户登录交互桌面，才能启动或接入远程应用",
     "主機須有一般使用者登入互動桌面，才能啟動或接入遠端應用程式");
+message!(remote_app_hello_rejected,
+    "The Host rejected the initial application request. Check that the Host supports remote applications, update it if needed, and try again.",
+    "主机拒绝了最初的单应用请求。请确认主机支持远程应用，必要时更新主机后重试。",
+    "主機拒絕了最初的單應用程式要求。請確認主機支援遠端應用程式，必要時更新主機後重試。");
+message!(remote_app_input_backlog,
+    "Disconnected because the local input queue filled up. Reattach to the remote application to continue.",
+    "本地输入队列已满，连接已断开。请重新接入远程应用以继续。",
+    "本機輸入佇列已滿，連線已中斷。請重新連接遠端應用程式以繼續。");
+message!(remote_app_write_timeout,
+    "Disconnected because the Host stopped accepting data. Reconnect to continue.",
+    "主机未及时接收数据，连接已断开。请重新连接以继续。",
+    "主機未及時接收資料，連線已中斷。請重新連線以繼續。");
+message!(remote_app_epoch_required,
+    "Upgrade the Host to verify remote application video before viewing or sending input.",
+    "请升级主机，以便在查看远程应用或发送输入前验证视频画面。",
+    "請升級主機，以便在檢視遠端應用程式或傳送輸入前驗證視訊畫面。");
 message!(app_unsupported_host,
     "This Host does not support remote applications yet; upgrade the Host",
     "此主机暂不支持远程单应用，请升级主机",
@@ -4885,6 +4901,18 @@ message!(remote_app_quit,
     "Quit App…",
     "退出远端应用…",
     "結束遠端應用程式…");
+message!(remote_app_quit_waiting,
+    "Waiting for the Host to confirm the quit request…",
+    "正在等待主机确认退出请求…",
+    "正在等候主機確認結束請求…");
+message!(remote_app_quit_unknown,
+    "Quit result unknown. You can disconnect and refresh the app list.\nIf the app is still running, attach to its window again.",
+    "退出结果未知。可断开连接并刷新应用列表。\n若应用仍在运行，可重新接入其窗口。",
+    "結束結果未知。可中斷連線並重新整理應用程式清單。\n若應用程式仍在執行，可重新連接其視窗。");
+message!(remote_app_disconnect_during_quit,
+    "Disconnecting does not cancel a quit request already sent.",
+    "断开连接不会取消已发送的退出请求。",
+    "中斷連線不會取消已送出的結束請求。");
 message!(remote_app_quit_confirm_title(app: Display),
     "Quit {app} on the Host?",
     "确认退出主机上的 {app}？",

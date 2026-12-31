@@ -312,6 +312,8 @@ pub struct AppController {
     pub(super) awaiting_desktop: bool,
     pub terminal_windows: HashMap<String, AnyWindowHandle>,
     pub file_transfer_windows: HashMap<String, AnyWindowHandle>,
+    pub remote_app_manager: Arc<crate::remote_app::RemoteAppManager>,
+    pub remote_app_windows: HashMap<String, AnyWindowHandle>,
     file_transfer_views: HashMap<String, WeakEntity<super::file_transfer::FileTransferWorkspaceView>>,
     pub video_pressure: deskpane_host::file_transfer::VideoQueuePressure,
     pub(super) desktop_used: Instant,
@@ -620,6 +622,7 @@ impl AppController {
         let route_task = Self::spawn_learned_routes(learned, cx);
         let pairing_task = Self::spawn_written_changes(written.clone(), cx);
 
+        let remote_app_manager = Arc::new(crate::remote_app::RemoteAppManager::new(bridge.clone()));
         let mut controller = Self {
             bridge,
             shared_video,
@@ -711,6 +714,8 @@ impl AppController {
             awaiting_desktop: false,
             terminal_windows: HashMap::new(),
             file_transfer_windows: HashMap::new(),
+            remote_app_manager,
+            remote_app_windows: HashMap::new(),
             file_transfer_views: HashMap::new(),
             video_pressure: deskpane_host::file_transfer::VideoQueuePressure::new(),
             desktop_used: Instant::now(),
@@ -2016,7 +2021,9 @@ impl AppController {
     pub(super) fn handle_bridge_event(&mut self, ev: BridgeEvent, _cx: &mut Context<Self>) {
         match ev {
             BridgeEvent::VideoSignal(snap) => {
-                self.apply_video_signal_snapshot(snap);
+                if snap.stream_id == 0 {
+                    self.apply_video_signal_snapshot(snap);
+                }
             }
             BridgeEvent::VideoDevices(devices) => {
                 self.update_video_devices(devices);
@@ -2126,6 +2133,8 @@ impl AppController {
                         self.send_video_policy();
                     }
                     self.recover_video(Request::Decoder);
+                } else {
+                    self.remote_app_manager.request_decoder_key(ev.stream_id);
                 }
             }
         }
@@ -3349,6 +3358,188 @@ impl AppController {
         self.open_file_transfer(host_id, Vec::new(), cx);
     }
 
+    pub fn refresh_remote_apps(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
+        let host_id = host_id.or_else(|| self.selected_host_id.clone());
+        let Some(host) = host_id
+            .as_deref()
+            .and_then(|id| self.store_data.hosts.iter().find(|h| h.host_id == id))
+            .cloned()
+        else {
+            return;
+        };
+        let client_id = self.store_data.client_id.clone();
+        // Reserve before spawning. A later pairing can replace this request
+        // even if its network task starts first.
+        let request = self.remote_app_manager.begin_catalog(&host, &client_id);
+        if !host.host_id.starts_with(deskpane_iroh::PREFIX) {
+            self.remote_app_manager.finish_catalog(&request, &Err(
+                crate::remote_app::RemoteAppError::UnsupportedHost(tr::network_video_required().into()),
+            ));
+            cx.notify();
+            return;
+        }
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        cx.spawn(async move |weak, cx| {
+            let result = crate::transport::client::shared_runtime()
+                .spawn(crate::remote_app::fetch_remote_app_inventory(host, client_id, client_name, transport))
+                .await
+                .unwrap_or_else(|e| Err(crate::remote_app::RemoteAppError::Transport(e.to_string())));
+            let _ = weak.update(cx, |ctrl, cx| {
+                if ctrl.remote_app_manager.finish_catalog(&request, &result) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn toggle_remote_app_favorite(
+        &mut self,
+        host_id: String,
+        app_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_app_manager
+            .favorites()
+            .toggle_favorite(&host_id, &app_id);
+        cx.notify();
+    }
+
+    pub fn focus_remote_app_window(&mut self, session_id: &str, cx: &mut Context<Self>) -> bool {
+        if let Some(handle) = self.remote_app_windows.get(session_id).copied() {
+            let alive = handle
+                .update(cx, |_, window, _| super::chrome::activate(window))
+                .is_ok();
+            if alive {
+                return true;
+            }
+            self.remote_app_windows.remove(session_id);
+        }
+        false
+    }
+
+    pub fn launch_remote_app_window(
+        &mut self,
+        host_id: Option<String>,
+        app_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = host_id.or_else(|| self.selected_host_id.clone());
+        let Some(host) = host_id
+            .as_deref()
+            .and_then(|id| self.store_data.hosts.iter().find(|h| h.host_id == id))
+            .cloned()
+        else {
+            return;
+        };
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        match self
+            .remote_app_manager
+            .launch_remote_app(host.clone(), client_id, client_name, app_id, transport)
+        {
+            Ok((session, events)) => {
+                self.open_remote_app_window(session, events, &host.host_name, cx);
+            }
+            Err(err) => {
+                self.push_notice(NoticeLevel::Warning, err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn attach_remote_window(
+        &mut self,
+        host_id: Option<String>,
+        window_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = host_id.or_else(|| self.selected_host_id.clone());
+        let Some(host) = host_id
+            .as_deref()
+            .and_then(|id| self.store_data.hosts.iter().find(|h| h.host_id == id))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(existing) = self
+            .remote_app_manager
+            .find_session_for_window(&host.host_id, &window_id)
+        {
+            self.focus_remote_app_window(existing.session_id(), cx);
+            return;
+        }
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        match self
+            .remote_app_manager
+            .attach_remote_window(host.clone(), client_id, client_name, window_id, transport)
+        {
+            Ok((session, events)) => {
+                self.open_remote_app_window(session, events, &host.host_name, cx);
+            }
+            Err(err) => {
+                self.push_notice(NoticeLevel::Warning, err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_remote_app_window(
+        &mut self,
+        session: Arc<crate::remote_app::RemoteAppSessionHandle>,
+        events: crate::remote_app::RemoteAppEvents,
+        host_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let session_id = session.session_id().to_string();
+        let summary = session.summary();
+        let title = tr::remote_app_window_title(&summary.window.app_name, host_name);
+        let controller = cx.entity().clone();
+        let bounds = Bounds::centered(None, size(px(1020.0), px(700.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(480.0), px(320.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            show: !super::chrome::hidden(),
+            focus: !super::chrome::hidden(),
+            ..Default::default()
+        };
+        let pending = session.clone();
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            let handle = window.window_handle();
+            controller.update(cx, |ctrl, _| {
+                ctrl.remote_app_windows.insert(session_id.clone(), handle);
+            });
+            cx.new(|cx| {
+                super::remote_app_window::RemoteAppWindowView::new(
+                    controller,
+                    session,
+                    events,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Err(error) = opening.await {
+                pending.disconnect();
+                let _ = weak.update(cx, |controller, cx| {
+                    controller.push_notice(NoticeLevel::Warning, error.to_string());
+                    cx.notify();
+                });
+            }
+        }).detach();
+    }
+
     fn open_file_transfer(
         &mut self,
         host_id: Option<String>,
@@ -3653,6 +3844,13 @@ impl AppController {
             cx,
         );
         self.file_transfer_views.remove(host_id);
+        for session in self.remote_app_manager.list_remote_app_sessions() {
+            if session.host_id == host_id {
+                close_host_windows(&session.session_id, [&mut self.remote_app_windows], cx);
+            }
+        }
+        self.remote_app_manager.disconnect_host_sessions(host_id);
+        self.remote_app_manager.favorites().remove_host(host_id);
         self.host_offline(host_id);
         self.cached_displays_by_host.remove(host_id);
         if self

@@ -34,16 +34,20 @@ impl AppController {
         })
     }
 
-    pub(super) fn change_pairings(&mut self, change: Change) {
-        self.pairings.change(change);
+    fn sync_pairing_records(&mut self) {
         self.store_data = self.pairings.shown();
         self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
+        self.remote_app_manager.reconcile_catalogs(&self.store_data.hosts, &self.store_data.client_id);
+    }
+
+    pub(super) fn change_pairings(&mut self, change: Change) {
+        self.pairings.change(change);
+        self.sync_pairing_records();
     }
 
     /// Another client may have added, removed or replaced devices meanwhile.
     fn show_pairings(&mut self) {
-        self.store_data = self.pairings.shown();
-        self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
+        self.sync_pairing_records();
         let _ = self.prepare_preferences();
         if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
             self.save_preferences();
@@ -98,8 +102,7 @@ impl AppController {
         record.selected_display_id = None;
         self.pairing_in_progress = true;
         self.pairings.pair(record, attempt, self.pair_generation);
-        self.store_data = self.pairings.shown();
-        self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
+        self.sync_pairing_records();
     }
 
     fn pairing_written(
@@ -333,8 +336,7 @@ impl AppController {
         let (pending, prefs) = (self.codes.pending.clone(), self.prefs_store.clone());
         let (pairings, written) = Pairings::open(PairingStore::new(hosts), pending, prefs);
         (self.pairings, self.written) = (pairings, written);
-        self.store_data = self.pairings.shown();
-        self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
+        self.sync_pairing_records();
     }
 
     /// Waits for the writer and hears from it, like the window does.
@@ -345,13 +347,12 @@ impl AppController {
         }
     }
 
-    pub(super) fn pair_now(&mut self, record: PairedHostRecord) {
+    pub(in crate::ui) fn pair_now(&mut self, record: PairedHostRecord) {
         self.pairings.pair(record, None, 0);
         self.pairings.wait_idle();
         while let Ok(written) = self.written.try_recv() {
             assert!(written.result.is_ok());
         }
-        self.store_data = self.pairings.shown();
-        self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
+        self.sync_pairing_records();
     }
 }
