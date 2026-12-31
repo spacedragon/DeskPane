@@ -577,6 +577,9 @@ pub async fn handle_remote_app_session<S>(
     let mut control_generation = initial_grant.generation;
     let mut reply_grant = false;
 
+    let control_supported = runtime.desktop.desktop_control_supported();
+    let keyboard = hello.capabilities.keyboard && control_supported;
+    let mouse_absolute = hello.capabilities.mouse_absolute && control_supported;
     let can_video = iroh_conn.is_some()
         && hello.capabilities.video_stream
         && runtime.video_stream_provider.is_some();
@@ -603,9 +606,8 @@ pub async fn handle_remote_app_session<S>(
         host_id,
         host_name,
         capabilities: Capabilities {
-            keyboard: hello.capabilities.keyboard && runtime.desktop.desktop_control_supported(),
-            mouse_absolute: hello.capabilities.mouse_absolute
-                && runtime.desktop.desktop_control_supported(),
+            keyboard,
+            mouse_absolute,
             mouse_relative: false,
             // Clipboard, file clipboard, image clipboard, gamepad, and virtual display
             // are strictly disabled in single-application sessions for isolation.
@@ -940,8 +942,10 @@ pub async fn handle_remote_app_session<S>(
                     // recovered window is published with fresh bounds.
                     publish_geometry = true;
                     last_pointer_norm = None;
-                    video_input_allowed = false;
+                    // Lifecycle already blocks all input during a miss. Preserve
+                    // the existing no-video policy, including refusals and stops.
                     if let Some(video) = &resources.active_video {
+                        video_input_allowed = false;
                         min_video_gen = video.set_window_available(false);
                     }
                     if let Some(audio) = resources.active_audio.take() {
@@ -950,14 +954,19 @@ pub async fn handle_remote_app_session<S>(
                     }
                     if !window_close_confirmed(consecutive_inspection_misses) {
                         current_lifecycle = RemoteAppLifecycleState::Unavailable;
+                        current_focused = false;
+                        current_audio_isolation = RemoteAppAudioIsolation::Unavailable {
+                            reason: "deskpane:app_window_unavailable".into(),
+                        };
                         outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
                             RemoteAppStateUpdate {
                                 stream_id,
                                 state: RemoteAppLifecycleState::Unavailable,
                                 window: Some(current_window.clone()),
-                                audio_isolation: RemoteAppAudioIsolation::Unavailable {
-                                    reason: diag("deskpane:app_window_unavailable"),
-                                },
+                                audio_isolation: format_audio_isolation(
+                                    current_audio_isolation.clone(),
+                                    diagnostic_ids,
+                                ),
                                 read_only,
                                 focused: false,
                                 reason: Some(diag("deskpane:app_window_unavailable")),
@@ -1030,16 +1039,6 @@ pub async fn handle_remote_app_session<S>(
                         video_input_allowed = false;
                         min_video_gen = video.set_window_available(active);
                     }
-                } else if next_lifecycle == RemoteAppLifecycleState::Active
-                    && current_lifecycle != next_lifecycle
-                    && !can_video
-                {
-                    // Sessions negotiated without video never receive a
-                    // Running event to reopen input; restore the
-                    // negotiated readiness (still subject to the grant
-                    // and control checks in the input gate) on a
-                    // transition back to Active, e.g. after a miss.
-                    video_input_allowed = true;
                 }
 
                 if next_lifecycle == RemoteAppLifecycleState::Active && next_lifecycle == current_lifecycle {
@@ -1672,10 +1671,17 @@ pub async fn handle_remote_app_session<S>(
                                     }
                                     continue;
                                 }
+                                let input_negotiated = match ev.event {
+                                    InputEvent::Key { .. } => keyboard,
+                                    InputEvent::MouseMoveAbs { .. }
+                                    | InputEvent::MouseButton { .. }
+                                    | InputEvent::MouseWheel { .. } => mouse_absolute,
+                                };
                                 let picture_ready = || video_input_allowed
                                     && resources.active_video.as_ref().is_none_or(|video|
                                         video.accepts_window_input(min_video_gen, ev.video_epoch));
                                 if read_only
+                                    || !input_negotiated
                                     || !client_control_active
                                     || !picture_ready()
                                     || current_lifecycle != RemoteAppLifecycleState::Active

@@ -5147,6 +5147,84 @@ async fn transient_inspection_loss_suspends_and_recovers_media_and_input_before_
     ep_b.close().await;
 }
 
+async fn recover_no_video_window(stream: &mut DuplexStream, apps: &MockRemoteAppBackend) {
+    let node = {
+        let mut state = apps.state.lock().unwrap();
+        let idx = state.nodes.iter().position(|n| n.hwnd == 0x1000).unwrap();
+        state.nodes.remove(idx)
+    };
+    while !matches!(recv(stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Unavailable) {}
+    apps.state.lock().unwrap().nodes.insert(0, node);
+    while !matches!(recv(stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Active) {}
+}
+
+#[tokio::test]
+async fn no_video_recovery_keeps_refused_stopped_and_inactive_sessions_blocked() {
+    for restriction in [
+        MessageBody::StartStream(StartStream {
+            policy: None,
+            stream_id: 55,
+            target: CaptureTarget::Display { display_id: "DISPLAY1".into() },
+            codec_prefs: vec![],
+            max_width: 0,
+            max_height: 0,
+            scale_factor: 1.0,
+            max_fps: 60,
+            cursor_mode: Default::default(),
+        }),
+        MessageBody::StopStream(deskpane_protocol::StopStream { stream_id: 55 }),
+        MessageBody::ControlState(ControlState {
+            active: false,
+            reason: "inactive".into(),
+            text_control_epoch: None,
+        }),
+    ] {
+        let (rt, apps, desktop) = make_runtime();
+        let (mut stream, _task) = key_session(&rt, "mac-a", "tok-a", 55, false).await;
+        write_message(&mut stream, &WireMessage::v1(restriction.clone())).await.unwrap();
+        if !matches!(restriction, MessageBody::ControlState(_)) {
+            assert!(matches!(recv(&mut stream).await, MessageBody::VideoStreamStatus(s)
+                if matches!(s.state, VideoStreamState::Unsupported | VideoStreamState::Stopped)));
+        }
+        press_key(&mut stream, 55, 1, KeyCode::KeyA).await;
+        key_barrier(&mut stream).await;
+        assert!(desktop.recorded_inputs().is_empty());
+        recover_no_video_window(&mut stream, &apps).await;
+        press_key(&mut stream, 55, 2, KeyCode::KeyC).await;
+        key_barrier(&mut stream).await;
+        assert!(desktop.recorded_inputs().is_empty(), "recovery bypassed {restriction:?}");
+    }
+}
+
+#[tokio::test]
+async fn no_video_recovery_cannot_grant_unnegotiated_input() {
+    let (rt, apps, desktop) = make_runtime();
+    let (mut stream, server) = tokio::io::duplex(64 * 1024);
+    let _task = tokio::spawn(handle_connection(server, rt));
+    let mut hello = app_hello_struct("mac-a", "tok-a", SessionRequest::RemoteApp {
+        target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+        stream_id: Some(55),
+    });
+    hello.capabilities.keyboard = false;
+    hello.capabilities.mouse_absolute = false;
+    write_message(&mut stream, &WireMessage::v1(MessageBody::Hello(hello))).await.unwrap();
+    let MessageBody::Welcome(w) = recv(&mut stream).await else { panic!("expected welcome") };
+    assert!(!w.capabilities.keyboard && !w.capabilities.mouse_absolute);
+    assert!(!w.remote_app.unwrap().read_only);
+    recover_no_video_window(&mut stream, &apps).await;
+    press_key(&mut stream, 55, 1, KeyCode::KeyC).await;
+    write_message(&mut stream, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+        seq: 2,
+        event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+        video_epoch: None,
+        target: InputTarget::Window { stream_id: 55 },
+    }))).await.unwrap();
+    key_barrier(&mut stream).await;
+    assert!(desktop.recorded_inputs().is_empty());
+}
+
 #[tokio::test]
 async fn no_video_session_restores_input_after_transient_inspection_loss() {
     // A DuplexStream session has no iroh connection, so it is negotiated
@@ -5164,35 +5242,7 @@ async fn no_video_session_restores_input_after_transient_inspection_loss() {
         "input must work initially for a no-video session"
     );
 
-    // Transient inspection loss: first miss surfaces Unavailable.
-    let saved_node = {
-        let mut st = mock_apps.state.lock().unwrap();
-        let idx = st.nodes.iter().position(|n| n.hwnd == 0x1000).unwrap();
-        st.nodes.remove(idx)
-    };
-    let mut saw_unavailable = false;
-    for _ in 0..6 {
-        if let MessageBody::RemoteAppState(st) = recv(&mut stream).await {
-            if st.state == RemoteAppLifecycleState::Unavailable {
-                saw_unavailable = true;
-                break;
-            }
-        }
-    }
-    assert!(saw_unavailable);
-
-    // Recovery restores the negotiated (no-video) input readiness.
-    mock_apps.state.lock().unwrap().nodes.insert(0, saved_node);
-    let mut saw_active = false;
-    for _ in 0..6 {
-        if let MessageBody::RemoteAppState(st) = recv(&mut stream).await {
-            if st.state == RemoteAppLifecycleState::Active {
-                saw_active = true;
-                break;
-            }
-        }
-    }
-    assert!(saw_active);
+    recover_no_video_window(&mut stream, &mock_apps).await;
     press_key(&mut stream, 55, 2, KeyCode::KeyC).await;
     key_barrier(&mut stream).await;
     assert!(
@@ -5345,7 +5395,13 @@ async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation(
         }
     }
     assert!(saw_unavailable);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A grant reply republishes the cached state between inspection polls.
+    // It must not announce recovery while the window is still missing.
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::RemoteAppTakeover))
+        .await.unwrap();
+    assert!(matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Unavailable && !s.focused
+            && matches!(s.audio_isolation, RemoteAppAudioIsolation::Unavailable { .. })));
     assert_eq!(
         starts.load(Ordering::Acquire),
         1,
