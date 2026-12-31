@@ -1061,6 +1061,13 @@ pub struct VideoStreamStatus {
     pub chroma_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_diagnostics: Option<VideoEncoderDiagnostics>,
+    /// Effective cursor mode of the running stream. Absent from older
+    /// Hosts and non-running states. A Host that could not suppress its
+    /// cursor reports `RemoteOnly` here even when `LocalSynced` was
+    /// requested, so the client can adopt the fallback instead of
+    /// showing a second cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_mode: Option<StreamCursorMode>,
 }
 
 /// Default audio streaming parameters (M2 low-latency LAN profile: 48 kHz Stereo 5 ms Opus).

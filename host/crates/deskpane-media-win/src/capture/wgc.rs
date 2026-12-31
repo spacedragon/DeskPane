@@ -245,6 +245,14 @@ mod win_impl {
     unsafe impl Send for WgcCaptureBackend {}
 
     impl WgcCaptureBackend {
+        pub fn supports_cursor_suppression() -> bool {
+            use windows::Foundation::Metadata::ApiInformation;
+            ApiInformation::IsWriteablePropertyPresent(
+                &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
+                &HSTRING::from("IsCursorCaptureEnabled"),
+            ).unwrap_or(false)
+        }
+
         pub fn new(
             stream_id: u16,
             hwnd_raw: u64,
@@ -306,7 +314,19 @@ mod win_impl {
             let session = frame_pool
                 .CreateCaptureSession(&item)
                 .map_err(|e| CaptureError::Backend(format!("WGC CreateCaptureSession: {e}")))?;
-            let _ = session.SetIsCursorCaptureEnabled(cursor_mode == StreamCursorMode::RemoteOnly);
+            // Fresh WGC sessions include the pointer by default, including
+            // on older Windows versions that lack this property entirely.
+            if cursor_mode == StreamCursorMode::LocalSynced {
+                let enabled = session
+                    .SetIsCursorCaptureEnabled(false)
+                    .and_then(|()| session.IsCursorCaptureEnabled())
+                    .map_err(|e| CaptureError::CursorSuppressionUnsupported(e.to_string()))?;
+                if enabled {
+                    return Err(CaptureError::CursorSuppressionUnsupported(
+                        "WGC left cursor capture enabled".into(),
+                    ));
+                }
+            }
             // Best-effort border suppression (Windows 11 21H2+); ignore on older builds.
             let _ = session.SetIsBorderRequired(false);
             session

@@ -107,6 +107,7 @@ impl Rig {
             width: 1280,
             height: 800,
             fps: 30,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         });
         Live {
             video,
@@ -925,6 +926,7 @@ async fn portal_format_switch_fences_old_video_and_keeps_the_rate_controller() {
         width: 1920,
         height: 1080,
         fps: 60,
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
     });
     let policy = |max_mbps| VideoPolicy { max_mbps, ..Default::default() };
     let before = live.sink.portal_updates(1, 60);

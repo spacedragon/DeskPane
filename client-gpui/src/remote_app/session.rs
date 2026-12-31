@@ -72,6 +72,36 @@ fn remote_app_start_stream(
     }
 }
 
+/// One replaceable slot owned by the control loop, independent of the
+/// bounded input queue. Only a successful selection advances the sent
+/// mode. A reversal before then cancels the pending replacement.
+struct WindowCursor {
+    sent: Option<StreamCursorMode>,
+    pending: Option<StartStream>,
+}
+
+impl WindowCursor {
+    fn new(read_only: bool, negotiated: bool) -> Self {
+        Self {
+            sent: negotiated.then(|| StreamCursorMode::default_for(false, !read_only, true)),
+            pending: None,
+        }
+    }
+
+    fn update(&mut self, read_only: bool, closed: bool, request: impl FnOnce() -> StartStream) {
+        let desired = StreamCursorMode::default_for(false, !read_only, true);
+        self.pending = self.sent.filter(|sent| *sent != desired && !closed).map(|_| request());
+    }
+
+    async fn next_message(&mut self, queue: &mut mpsc::Receiver<WireMessage>) -> Option<WireMessage> {
+        if let Some(request) = self.pending.take() {
+            self.sent = Some(request.cursor_mode);
+            return Some(WireMessage::v1(MessageBody::StartStream(request)));
+        }
+        queue.recv().await
+    }
+}
+
 async fn write_control<W: AsyncWrite + Unpin>(writer: &mut W, msg: &WireMessage) -> Result<(), String> {
     tokio::time::timeout(WRITE_TIMEOUT, write_message(writer, msg)).await
         .map_err(|_| tr::remote_app_write_timeout().to_owned())?
@@ -186,10 +216,6 @@ struct SessionRuntimeState {
     video_codec: Option<VideoCodec>,
     video_width: u32,
     video_height: u32,
-    /// Cursor mode the running window stream was started with, if any.
-    /// Rebuilt when a state update flips read_only.
-    stream_cursor_mode: Option<StreamCursorMode>,
-    host_local_synced_cursor: bool,
     metrics: NetworkVideoMetrics,
     outbound: Option<mpsc::Sender<WireMessage>>,
     cancel: Option<oneshot::Sender<()>>,
@@ -296,8 +322,6 @@ impl RemoteAppSessionHandle {
                 video_codec: None,
                 video_width: 0,
                 video_height: 0,
-                stream_cursor_mode: None,
-                host_local_synced_cursor: false,
                 metrics: NetworkVideoMetrics::default(),
                 outbound: Some(outbound_tx),
                 cancel: Some(cancel_tx),
@@ -908,16 +932,10 @@ impl RemoteAppSessionHandle {
         };
 
         let initial_read_only = ready_summary.read_only;
-        let initial_cursor_mode = StreamCursorMode::default_for(
-            false,
-            !initial_read_only,
-            welcome.capabilities.local_synced_cursor,
+        let mut cursor = WindowCursor::new(
+            initial_read_only,
+            can_video && welcome.capabilities.local_synced_cursor,
         );
-        {
-            let mut st = self.state.lock();
-            st.host_local_synced_cursor = welcome.capabilities.local_synced_cursor;
-            st.stream_cursor_mode = can_video.then_some(initial_cursor_mode);
-        }
         self.emit(RemoteAppSessionEvent::Ready(ready_summary));
 
         // Open isolated video decoder slot + spawn QUIC media receiver for this stream_id.
@@ -1018,7 +1036,7 @@ impl RemoteAppSessionHandle {
 
         loop {
             tokio::select! {
-                maybe_out = outbound_rx.recv() => {
+                maybe_out = cursor.next_message(&mut outbound_rx) => {
                     let Some(msg) = maybe_out else { break };
                     if let Err(e) = write_control(&mut writer, &msg).await {
                         self.emit(RemoteAppSessionEvent::Disconnected { reason: e.to_string(), code: None });
@@ -1055,7 +1073,7 @@ impl RemoteAppSessionHandle {
                             if let MessageBody::Error(err) = &wire.body {
                                 transport.refusal(record, err);
                             }
-                            self.handle_host_message(wire.body);
+                            self.handle_host_message(wire.body, &mut cursor);
                             if self.state.lock().terminal.is_some() {
                                 break;
                             }
@@ -1083,7 +1101,7 @@ impl RemoteAppSessionHandle {
         self.state.lock().connected = false;
     }
 
-    fn handle_host_message(&self, body: MessageBody) {
+    fn handle_host_message(&self, body: MessageBody, cursor: &mut WindowCursor) {
         match body {
             MessageBody::Pong(_) => {}
             MessageBody::RemoteAppState(update) => {
@@ -1097,7 +1115,15 @@ impl RemoteAppSessionHandle {
                     }
                 }
                 let updated = self.apply_state_update(update);
-                if matches!(updated.lifecycle, RemoteAppLifecycleState::Closed) {
+                let closed = updated.lifecycle == RemoteAppLifecycleState::Closed;
+                cursor.update(updated.read_only, closed, || remote_app_start_stream(
+                    updated.stream_id,
+                    &updated.window,
+                    self.bridge.supported_codecs(),
+                    updated.read_only,
+                    true,
+                ));
+                if closed {
                     self.bridge.stop_stream_audio(self.stream_id);
                 }
                 self.emit(RemoteAppSessionEvent::StateUpdated(updated));
@@ -1250,29 +1276,6 @@ impl RemoteAppSessionHandle {
         } else {
             update.reason.map(|r| tr::peer_message(&r).to_string())
         };
-        // Control handoff flips the cursor mode the stream was started
-        // with: rebuild via a replacement StartStream (the Host stops the
-        // previous window capture) so losing control restores the Host
-        // cursor and gaining it stops double cursors.
-        if st.stream_cursor_mode.is_some_and(|mode| mode != StreamCursorMode::default_for(false, !read_only, st.host_local_synced_cursor))
-            && st.summary.lifecycle != RemoteAppLifecycleState::Closed
-            && let Some(tx) = st.outbound.as_ref()
-        {
-            let replacement = remote_app_start_stream(
-                st.summary.stream_id,
-                &st.summary.window,
-                self.bridge.supported_codecs(),
-                read_only,
-                st.host_local_synced_cursor,
-            );
-            if queue_batch(tx, [MessageBody::StartStream(replacement)].into_iter()).is_ok() {
-                st.stream_cursor_mode = Some(StreamCursorMode::default_for(
-                    false,
-                    !read_only,
-                    st.host_local_synced_cursor,
-                ));
-            }
-        }
         st.summary.clone()
     }
 }
@@ -1339,6 +1342,41 @@ mod tests {
             CaptureTarget::Window { hwnd: 0x1234, pid: 42, include_popups: true }
         );
         assert_eq!(req.stream_id, 7);
+    }
+
+    #[tokio::test]
+    async fn window_cursor_survives_a_full_queue_and_coalesces_reversals() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(WireMessage::v1(MessageBody::RemoteAppTakeover)).unwrap();
+        let update = |cursor: &mut WindowCursor, read_only| {
+            cursor.update(read_only, false, || {
+                remote_app_start_stream(7, &test_window(), vec![], read_only, true)
+            });
+        };
+        let mut cursor = WindowCursor::new(false, true);
+        update(&mut cursor, true);
+        update(&mut cursor, false);
+        assert!(cursor.pending.is_none());
+        for read_only in [true, false] {
+            update(&mut cursor, read_only);
+            assert_eq!(tx.capacity(), 0);
+            let MessageBody::StartStream(request) = cursor.next_message(&mut rx).await.unwrap().body
+            else { panic!("expected replacement before queued input") };
+            assert_eq!(request.stream_id, 7);
+            assert_eq!(request.cursor_mode, if read_only {
+                StreamCursorMode::RemoteOnly
+            } else {
+                StreamCursorMode::LocalSynced
+            });
+            update(&mut cursor, read_only);
+            assert!(cursor.pending.is_none());
+        }
+        update(&mut cursor, true);
+        cursor.update(true, true, || panic!("closed window"));
+        assert!(matches!(cursor.next_message(&mut rx).await.unwrap().body, MessageBody::RemoteAppTakeover));
+        let mut legacy = WindowCursor::new(true, false);
+        update(&mut legacy, false);
+        assert!(legacy.pending.is_none());
     }
 
     #[test]

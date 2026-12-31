@@ -95,6 +95,11 @@ pub enum CaptureError {
     WindowUnavailable(String),
     #[error("GPU/Win32 capture failure: {0}")]
     Backend(String),
+    /// Disabling cursor capture for `LocalSynced` was rejected by the
+    /// capture session. The frame would embed the Host cursor, so the
+    /// caller must fall back to `RemoteOnly` rather than proceed.
+    #[error("cursor capture suppression rejected: {0}")]
+    CursorSuppressionUnsupported(String),
 }
 
 /// Unified GPU capture frame produced by `CaptureBackend` (DXGI full-display in M1,

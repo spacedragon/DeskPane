@@ -929,6 +929,7 @@ impl VideoStreamProvider for Picture {
             width: 1280,
             height: 720,
             fps: 30,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         });
         #[cfg(not(windows))]
         sink.push(StreamPipelineEvent::Capture {

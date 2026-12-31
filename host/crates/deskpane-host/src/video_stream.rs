@@ -77,6 +77,11 @@ pub trait VideoStreamProvider: Send + Sync {
     fn supports_local_synced_cursor(&self) -> bool {
         false
     }
+
+    /// Window and display capture may use different backends.
+    fn supports_window_cursor_suppression(&self) -> bool {
+        self.supports_local_synced_cursor()
+    }
 }
 
 #[cfg(windows)]
@@ -109,8 +114,12 @@ pub struct WindowsVideoStreamProvider;
 #[cfg(windows)]
 impl VideoStreamProvider for WindowsVideoStreamProvider {
     fn supports_local_synced_cursor(&self) -> bool {
-        // DXGI omits the Plan1 overlay and WGC disables cursor capture.
+        // DXGI omits the Plan1 overlay.
         true
+    }
+
+    fn supports_window_cursor_suppression(&self) -> bool {
+        deskpane_media_win::capture::wgc::WgcCaptureBackend::supports_cursor_suppression()
     }
 
     fn start_stream(
@@ -1517,6 +1526,7 @@ fn status(stream_id: u16, state: VideoStreamState, reason: Option<String>) -> Vi
         chroma: None,
         chroma_reason: None,
         encoder_diagnostics: None,
+        cursor_mode: None,
     }
 }
 
@@ -1602,6 +1612,7 @@ impl VideoSink {
                 width,
                 height,
                 fps,
+                cursor_mode,
             } => {
                 if let Some((token, tx)) = &win_notify {
                     if g.window_started {
@@ -1657,6 +1668,7 @@ impl VideoSink {
                     encoder_diagnostics: g.last_diagnostics.clone(),
                     chroma: Some(chroma),
                     chroma_reason,
+                    cursor_mode: Some(cursor_mode),
                 });
                 return true;
             }
@@ -3574,6 +3586,7 @@ mod tests {
                 width: 3840,
                 height: 2160,
                 fps: 60,
+                cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
             }));
             assert_eq!(
                 gate.lock()
@@ -4093,6 +4106,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 60,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         });
         let epoch = gate.lock().unwrap().epoch;
         let capture = |acquire| {
@@ -4162,6 +4176,7 @@ mod tests {
             width: 3840,
             height: 2160,
             fps: 60,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         });
         let mut cadence = Cadence::new(60);
         for game in [false, true, false] {
@@ -4496,6 +4511,7 @@ mod tests {
             g.window_status_tx = Some((1, tx));
         }
         let start = || sink.push(StreamPipelineEvent::Started {
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
             stream_id: 12, codec: deskpane_protocol::VideoCodec::Hevc,
             tier: deskpane_media_win::EncoderTier::Nvenc, width: 640, height: 480, fps: 60,
         });
@@ -4708,6 +4724,7 @@ mod tests {
             width: 2560,
             height: 1440,
             fps: 60,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         }));
         let epoch_444 = {
             let g = gate.lock().unwrap();
@@ -4791,6 +4808,7 @@ mod tests {
             width: 3840,
             height: 2160,
             fps: 60,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         }));
         {
             let mut g = gate.lock().unwrap();
@@ -4836,6 +4854,7 @@ mod tests {
             width: 3840,
             height: 2160,
             fps: 120,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         }));
         assert_eq!(gate.lock().unwrap().rate.effective(), 20_000_000);
 
@@ -4866,6 +4885,7 @@ mod tests {
             width: 3840,
             height: 2160,
             fps: 60,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         }));
         assert_eq!(gate.lock().unwrap().rate.effective(), 160_000_000);
 
@@ -4936,6 +4956,7 @@ mod tests {
                     width,
                     height,
                     fps: 60,
+                    cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                 }));
                 let g = sink.gate.lock().unwrap();
                 (g.rate.effective(), g.rate.ceiling())

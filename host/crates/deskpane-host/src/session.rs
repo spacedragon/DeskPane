@@ -3947,6 +3947,7 @@ async fn handle_control_session<S>(
                                             chroma: None,
                                             chroma_reason: None,
                                             encoder_diagnostics: None,
+                                            cursor_mode: None,
                                         },
                                     )));
                                     outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage {
@@ -3981,6 +3982,7 @@ async fn handle_control_session<S>(
                                             chroma: None,
                                             chroma_reason: None,
                                             encoder_diagnostics: None,
+                                            cursor_mode: None,
                                         },
                                     )));
                                     match ActiveVideoStream::start(
@@ -4046,6 +4048,7 @@ async fn handle_control_session<S>(
                                                     chroma: None,
                                                     chroma_reason: None,
                                                     encoder_diagnostics: None,
+                                                    cursor_mode: None,
                                                 }),
                                             ));
                                         }
@@ -4072,6 +4075,7 @@ async fn handle_control_session<S>(
                                             chroma: None,
                                             chroma_reason: None,
                                             encoder_diagnostics: None,
+                                            cursor_mode: None,
                                         },
                                     )));
                                 }
@@ -4111,6 +4115,7 @@ async fn handle_control_session<S>(
                                         chroma: None,
                                         chroma_reason: None,
                                         encoder_diagnostics: None,
+                                        cursor_mode: None,
                                     },
                                 )));
                             }

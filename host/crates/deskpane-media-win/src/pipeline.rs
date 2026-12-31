@@ -151,6 +151,10 @@ pub enum StreamPipelineEvent {
         width: u32,
         height: u32,
         fps: u32,
+        /// Effective cursor mode actually applied by the capture backend.
+        /// May fall back to `RemoteOnly` when `LocalSynced` suppression
+        /// is rejected at runtime.
+        cursor_mode: StreamCursorMode,
     },
     /// Authoritative chroma format and optional fallback diagnostic ID (`deskpane:chroma_*`).
     Chroma {
@@ -1202,6 +1206,7 @@ fn run_windows_display_pipeline<F>(
                                     width,
                                     height,
                                     fps: cadence.fps(),
+                                    cursor_mode: config.cursor_mode,
                                 }) {
                                     return Ok(());
                                 }
@@ -1377,6 +1382,7 @@ fn run_windows_window_pipeline<F>(
     let fps = config.max_fps.clamp(15, 120);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
     let mut last_unavailable_reason: Option<String> = None;
+    let mut cursor_mode = config.cursor_mode;
 
     while !stop.load(Ordering::Acquire) {
         // Bind before creating the frame pool. On retirement drop the pool,
@@ -1385,13 +1391,9 @@ fn run_windows_window_pipeline<F>(
             std::thread::sleep(Duration::from_millis(16));
             continue;
         };
-        let mut backend = match WgcCaptureBackend::new(
-            stream_id,
-            hwnd,
-            pid,
-            include_popups,
-            config.cursor_mode,
-        ) {
+        let mut backend = match open_window_capture(&mut cursor_mode, |mode| {
+            WgcCaptureBackend::new(stream_id, hwnd, pid, include_popups, mode)
+        }) {
             Ok(b) => {
                 last_unavailable_reason = None;
                 b
@@ -1594,6 +1596,7 @@ fn run_windows_window_pipeline<F>(
                     width: cur_w,
                     height: cur_h,
                     fps,
+                    cursor_mode,
                 }) {
                     closed = true;
                     break;
@@ -1810,6 +1813,49 @@ impl KeyRecovery {
         self.pending = false;
         self.attempts = 0;
     }
+}
+
+/// A fresh WGC session defaults to embedding the cursor. If suppression
+/// fails, reopen once with that default and retain it across pool rebuilds.
+#[cfg(any(windows, test))]
+fn open_window_capture<T>(
+    mode: &mut StreamCursorMode,
+    mut open: impl FnMut(StreamCursorMode) -> Result<T, crate::capture::CaptureError>,
+) -> Result<T, crate::capture::CaptureError> {
+    match open(*mode) {
+        Err(crate::capture::CaptureError::CursorSuppressionUnsupported(_))
+            if *mode == StreamCursorMode::LocalSynced =>
+        {
+            *mode = StreamCursorMode::RemoteOnly;
+            open(*mode)
+        }
+        result => result,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn window_cursor_suppression_rejection_reopens_once_and_keeps_the_fallback() {
+    use crate::capture::CaptureError;
+    use StreamCursorMode::{LocalSynced, RemoteOnly};
+    let mut mode = LocalSynced;
+    let mut attempts = Vec::new();
+    for _ in 0..2 {
+        open_window_capture(&mut mode, |requested| {
+            attempts.push(requested);
+            match requested {
+                LocalSynced => Err(CaptureError::CursorSuppressionUnsupported("rejected".into())),
+                RemoteOnly => Ok(()),
+            }
+        }).unwrap();
+        assert_eq!(mode, RemoteOnly);
+    }
+    assert_eq!(attempts, [LocalSynced, RemoteOnly, RemoteOnly]);
+    let mut mode = LocalSynced;
+    assert!(open_window_capture::<()>(&mut mode, |_| {
+        Err(CaptureError::WindowClosed("closed".into()))
+    }).is_err());
+    assert_eq!(mode, LocalSynced);
 }
 
 #[cfg(test)]

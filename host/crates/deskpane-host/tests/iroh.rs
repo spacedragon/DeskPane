@@ -547,6 +547,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                     width: 1920,
                     height: 1080,
                     fps: 60,
+                    cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                 });
                 let mut idx: u64 = 0;
                 while !stop_task.load(Ordering::Acquire) {
@@ -563,6 +564,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                             width: 1920,
                             height: 1080,
                             fps: 60,
+                            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                         });
                         idr_task.store(true, Ordering::Release);
                     }
@@ -1428,6 +1430,7 @@ async fn office_chroma_444_negotiation_and_fallback() {
                         width: 1920,
                         height: 1080,
                         fps: 60,
+                        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                     });
                     let _ = sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
                         recovery: Default::default(),

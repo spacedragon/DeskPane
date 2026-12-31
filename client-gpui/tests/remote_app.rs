@@ -880,6 +880,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             let producer = Producer(stop.clone());
             tokio::spawn(async move {
                 sink.push(StreamPipelineEvent::Started {
+                    cursor_mode: cfg.cursor_mode,
                     stream_id: cfg.stream_id,
                     codec,
                     tier: EncoderTier::Nvenc,
@@ -1407,6 +1408,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     desktop.clear_recorded_inputs();
     assert!(b.send_frame_input(epoch, gesture()).is_err());
     assert!(sink.push(StreamPipelineEvent::Started {
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         stream_id: sb.stream_id,
         codec: VideoCodec::H264,
         tier: EncoderTier::Nvenc,

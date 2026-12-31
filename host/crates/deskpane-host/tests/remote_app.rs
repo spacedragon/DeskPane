@@ -1695,9 +1695,10 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
     impl VideoStreamProvider for ControllableVideoProvider {
         fn start_stream(
             &self,
-            _config: StreamPipelineConfig,
+            config: StreamPipelineConfig,
             event_tx: VideoSink,
         ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            assert_eq!(config.cursor_mode, deskpane_protocol::StreamCursorMode::RemoteOnly);
             self.sinks.lock().unwrap().push(event_tx);
             Ok(Box::new(ControllableVideoHandle))
         }
@@ -1713,7 +1714,7 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
     let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
     let rt_task = rt.clone();
     let control_rx = rt.control_tx.subscribe();
-    let hello = app_hello_struct(
+    let mut hello = app_hello_struct(
         "mac-a",
         "tok-a",
         SessionRequest::RemoteApp {
@@ -1723,6 +1724,7 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
             stream_id: Some(28),
         },
     );
+    hello.capabilities.local_synced_cursor = true;
     tokio::spawn(async move {
         handle_remote_app_session(
             &mut server_stream,
@@ -1743,6 +1745,7 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
         panic!("expected Welcome");
     };
     assert!(w.capabilities.video_stream);
+    assert!(!w.capabilities.local_synced_cursor, "provider cannot suppress the cursor");
 
     // Before video reaches Streaming, input MUST be blocked!
     write_message(
@@ -1779,7 +1782,7 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
         max_height: 0,
         scale_factor: 1.0,
         max_fps: 60,
-        cursor_mode: Default::default(),
+        cursor_mode: deskpane_protocol::StreamCursorMode::LocalSynced,
     };
 
     // Rapidly start stream #1 then replace with stream #2.
@@ -1812,6 +1815,7 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
         width: 802,
         height: 602,
         fps: 60,
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
     }));
     assert!(new_sink.push(StreamPipelineEvent::CompositeRect {
         stream_id: 28,
@@ -1948,6 +1952,7 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
         width: 802,
         height: 602,
         fps: 60,
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
     }));
     assert!(new_sink.push(StreamPipelineEvent::CompositeRect {
         stream_id: 28,
@@ -4384,11 +4389,16 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         requests: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl VideoStreamProvider for SyntheticVideoProvider {
+        fn supports_window_cursor_suppression(&self) -> bool {
+            true
+        }
+
         fn start_stream(
             &self,
-            _config: StreamPipelineConfig,
+            config: StreamPipelineConfig,
             sink: VideoSink,
         ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            assert_eq!(config.cursor_mode, deskpane_protocol::StreamCursorMode::LocalSynced);
             let sink = Arc::new(sink);
             self.sinks.lock().unwrap().push(sink.clone());
             Ok(Box::new(SyntheticVideoHandle {
@@ -4410,7 +4420,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
     let rt_task = rt.clone();
     let control_rx = rt.control_tx.subscribe();
-    let hello = app_hello_struct(
+    let mut hello = app_hello_struct(
         "mac-a",
         "tok-a",
         SessionRequest::RemoteApp {
@@ -4420,6 +4430,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
             stream_id: Some(52),
         },
     );
+    hello.capabilities.local_synced_cursor = true;
     tokio::spawn(async move {
         handle_remote_app_session(
             &mut server_stream,
@@ -4436,9 +4447,10 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         .await;
     });
 
-    let MessageBody::Welcome(_) = recv(&mut client_stream).await else {
+    let MessageBody::Welcome(welcome) = recv(&mut client_stream).await else {
         panic!("expected Welcome");
     };
+    assert!(welcome.capabilities.local_synced_cursor);
     write_message(
         &mut client_stream,
         &WireMessage::v1(MessageBody::StartStream(StartStream {
@@ -4454,7 +4466,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
             max_height: 0,
             scale_factor: 1.0,
             max_fps: 60,
-            cursor_mode: Default::default(),
+            cursor_mode: deskpane_protocol::StreamCursorMode::LocalSynced,
         })),
     )
     .await
@@ -4462,7 +4474,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     tokio::time::sleep(Duration::from_millis(40)).await;
     let sink = sinks.lock().unwrap().pop().unwrap();
 
-    // Send initial 802x602 Started + CompositeRect + IDR #1.
+    // WGC refused suppression at runtime. Report the effective mode with the first IDR.
     assert!(sink.push(StreamPipelineEvent::Started {
         stream_id: 52,
         codec: VideoCodec::Hevc,
@@ -4470,6 +4482,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         width: 802,
         height: 602,
         fps: 60,
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
     }));
     assert!(sink.push(StreamPipelineEvent::CompositeRect {
         stream_id: 52,
@@ -4500,6 +4513,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     };
     assert_eq!(vs1.state, VideoStreamState::Running);
     assert_eq!(vs1.window_epoch, hdr1.video_epoch());
+    assert_eq!(vs1.cursor_mode, Some(deskpane_protocol::StreamCursorMode::RemoteOnly));
 
     let old_run = sink.window_capture_generation().unwrap();
     // Part A (reveal_before_idr): Hide window node via poll_tick ONLY (no explicit WindowUnavailable),
@@ -4687,6 +4701,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         width: 802,
         height: 602,
         fps: 60,
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
     }));
     assert!(sink.push(StreamPipelineEvent::CompositeRect {
         stream_id: 52,
@@ -4827,6 +4842,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     key_barrier(&mut client_stream).await;
     assert!(desktop.recorded_inputs().is_empty());
     assert!(sink.push(StreamPipelineEvent::Started {
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         stream_id: 52, codec: VideoCodec::Hevc, tier: EncoderTier::Nvenc, width: 1024,
         height: 768, fps: 60,
     }));
@@ -4867,6 +4883,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     key_barrier(&mut client_stream).await;
     assert!(desktop.recorded_inputs().iter().all(|e| matches!(e, RecordedInput::Key { pressed: false, .. })));
     assert!(sink.push(StreamPipelineEvent::Started {
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         stream_id: 52, codec: VideoCodec::Hevc, tier: EncoderTier::Nvenc, width: 1280,
         height: 760, fps: 60,
     }));

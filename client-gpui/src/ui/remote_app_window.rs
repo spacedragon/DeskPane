@@ -177,6 +177,9 @@ pub struct RemoteAppWindowView {
     summary: RemoteAppSessionSummary,
     focus_handle: FocusHandle,
     window_active: bool,
+    embedded_cursor_epoch: Option<u32>,
+    pointer_over_frame: bool,
+    cursor_hidden: bool,
     current_frame: Option<RenderedFrame>,
     displayed: Option<(u32, u32, u32)>,
     canvas_size: SizeF,
@@ -207,10 +210,15 @@ impl RemoteAppWindowView {
                 this.session.set_control_active(true, "window_focus");
                 let _ = this.session.focus(false);
             } else {
+                this.set_cursor_hidden(false, cx);
                 this.session.release_all_input("window_blur");
                 this.session.set_control_active(false, "window_blur");
             }
             cx.notify();
+        });
+
+        let release_sub = cx.on_release(|this, cx| {
+            this.set_cursor_hidden(false, cx);
         });
 
         let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
@@ -293,6 +301,9 @@ impl RemoteAppWindowView {
             summary,
             focus_handle,
             window_active: window.is_window_active(),
+            embedded_cursor_epoch: None,
+            pointer_over_frame: false,
+            cursor_hidden: false,
             current_frame: None,
             displayed: None,
             canvas_size: SizeF {
@@ -304,7 +315,16 @@ impl RemoteAppWindowView {
             quit_confirm_open: false,
             quit_notice: None,
             info_open: false,
-            _subscriptions: vec![act_sub, bounds_sub],
+            _subscriptions: vec![act_sub, bounds_sub, release_sub],
+        }
+    }
+
+    fn set_cursor_hidden(&mut self, hidden: bool, cx: &mut App) {
+        if self.cursor_hidden != hidden {
+            self.cursor_hidden = hidden;
+            self.controller.update(cx, |ctrl, _| {
+                ctrl.set_remote_cursor_hidden(self.session.session_id(), self.session.host_id(), hidden);
+            });
         }
     }
 
@@ -358,6 +378,12 @@ impl RemoteAppWindowView {
                 self.summary = self.session.summary();
                 if status.state != deskpane_protocol::VideoStreamState::Running {
                     self.current_frame = None;
+                    self.embedded_cursor_epoch = None;
+                } else {
+                    // A WGC fallback applies to this capture generation only.
+                    self.embedded_cursor_epoch = status.window_epoch.filter(|_| {
+                        status.cursor_mode == Some(deskpane_protocol::StreamCursorMode::RemoteOnly)
+                    });
                 }
             }
             RemoteAppSessionEvent::AudioStatus(_) | RemoteAppSessionEvent::Metrics(_) => {
@@ -715,6 +741,13 @@ impl Render for RemoteAppWindowView {
         self.displayed = visible.map(|f| (f.epoch, f.width, f.height));
         let frame_pb = visible.map(|f| (f.pixel_buffer.clone(), f.width, f.height));
 
+        let hide = self.window_active
+            && self.pointer_over_frame
+            && self.input_frame().is_some_and(|(epoch, _, _)| {
+                Some(epoch) == self.embedded_cursor_epoch
+            });
+        self.set_cursor_hidden(hide, cx);
+
         let banner_text = self.disconnected_reason.clone().or_else(|| {
             if let Some(notice) = &self.quit_notice {
                 Some(if notice.timed_out {
@@ -785,13 +818,18 @@ impl Render for RemoteAppWindowView {
                     .when_some(frame_pb, |canvas, (pb, w, h)| {
                         let rect = effective_video_rect(self.canvas_size, w, h, ScaleMode::FitWindow);
                         canvas.child(
-                            video_surface(pb)
-                                .object_fit(ObjectFit::Contain)
+                            div()
+                                .id("remote-app-frame")
+                                .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                                    this.pointer_over_frame = *over;
+                                    cx.notify();
+                                }))
                                 .absolute()
                                 .left(px(rect.x as f32))
                                 .top(px(rect.y as f32))
                                 .w(px(rect.width as f32))
-                                .h(px(rect.height as f32)),
+                                .h(px(rect.height as f32))
+                                .child(video_surface(pb).object_fit(ObjectFit::Contain).size_full()),
                         )
                     })
                     .when_some(banner_text, |canvas, text| {

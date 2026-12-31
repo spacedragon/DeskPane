@@ -378,6 +378,7 @@ pub struct AppController {
 
     // Last applied native states to avoid redundant FFI calls
     last_cursor_hidden: bool,
+    remote_cursor_owner: Option<String>,
     last_key_capture: (bool, bool),
 
     _frame_task: Task<()>,
@@ -769,6 +770,7 @@ impl AppController {
             retry_clock: Default::default(),
             manual_disconnect: false,
             last_cursor_hidden: false,
+            remote_cursor_owner: None,
             last_key_capture: (false, true),
             _frame_task: frame_task,
             _bridge_task: bridge_task,
@@ -2812,6 +2814,13 @@ impl AppController {
                         self.network_video_encoder = Some(enc);
                     }
                     if status.state == VideoStreamState::Running {
+                        // Running can refer to an earlier request during a handoff.
+                        // Only adopt the capture result for presentation. The last
+                        // request still determines whether a replacement is due.
+                        if let Some(effective) = status.cursor_mode {
+                            self.cursor_state.mode = CursorMode::from(effective);
+                            self.sync_native_control_hooks();
+                        }
                         self.stream.desktop_size = status.width.zip(status.height);
                         self.network_video_chroma = status.chroma;
                         self.network_video_chroma_reason = status.chroma_reason;
@@ -3360,9 +3369,7 @@ impl AppController {
         self.cursor_state.control_active = false;
 
         self.sync_native_control_hooks();
-        self.bridge.set_cursor_hidden(false);
         self.bridge.set_key_capture(false, false);
-        self.last_cursor_hidden = false;
         self.last_key_capture = (false, self.forward_system_shortcuts);
 
         self.sync_selected_host_standby_prefs();
@@ -4096,6 +4103,10 @@ impl AppController {
         }
         if had_video {
             self.stream_cursor_mode = None;
+            // Capture-card pictures include their own pointer; never
+            // inherit a network LocalSynced presentation when leaving
+            // the network stream.
+            self.cursor_state.mode = CursorMode::RemoteOnly;
             self.stream.waiting_for_display = false;
             self.stream.pending_audio = false;
             self.app_scene = None;
@@ -4252,10 +4263,12 @@ impl AppController {
     /// accordingly. While suspended or waiting for a display, leave the
     /// restart to the next natural stream start, which re-decides.
     fn reconcile_cursor_mode(&mut self) {
-        let desired = self.desired_cursor_mode();
-        self.cursor_state.mode = CursorMode::from(desired);
-        if self.stream_cursor_mode == Some(desired)
-            || !self.network_video_active()
+        if !self.network_video_active() {
+            self.cursor_state.mode = CursorMode::RemoteOnly;
+            self.sync_native_control_hooks();
+            return;
+        }
+        if self.stream_cursor_mode == Some(self.desired_cursor_mode())
             || !self.host_link().is_connected()
             || self.stream.waiting_for_display
             || self.stream.visibility.suspended()
@@ -4330,6 +4343,7 @@ impl AppController {
             self.input_controller.picture_failed();
             self.teardown_network_media_streams(had_video, had_audio, "switch_to_local_device");
         }
+        self.reconcile_cursor_mode();
         self.activate_preview();
     }
 
@@ -4612,14 +4626,15 @@ impl AppController {
                 }
             }
         }
+        self.apply_control_intent();
+    }
+
+    fn apply_control_intent(&mut self) {
         let msgs = self.input_controller.set_user_control_enabled(
             self.lifecycle.desired_control_state == ControlState::Controlling,
         );
         self.send_control(msgs);
         self.maybe_auto_apply_virtual_display();
-        self.sync_native_control_hooks();
-        // Control handoff flips the cursor mode the stream was started
-        // with: viewers need the Host cursor, controllers the local one.
         self.reconcile_cursor_mode();
     }
 
@@ -4859,11 +4874,7 @@ impl AppController {
         if self.hud_visible {
             self.cursor_state.pointer_in_video_rect = false;
         }
-        let should_hide_cursor = self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
-        if should_hide_cursor != self.last_cursor_hidden {
-            self.last_cursor_hidden = should_hide_cursor;
-            self.bridge.set_cursor_hidden(should_hide_cursor);
-        }
+        self.sync_cursor_visibility();
 
         let should_capture_keys =
             self.input_controller.is_forwarding_active() && !self.hud_visible && !self.status_open;
@@ -4872,6 +4883,26 @@ impl AppController {
             self.last_key_capture = next_key_capture;
             self.bridge
                 .set_key_capture(next_key_capture.0, next_key_capture.1);
+        }
+    }
+
+    // Native cursor visibility is shared across windows. A late blur or
+    // release from one app must not unhide another app's pointer.
+    pub(super) fn set_remote_cursor_hidden(&mut self, session: &str, host: &str, hidden: bool) {
+        if hidden && self.prefs.profile(Some(host)).hide_cursor {
+            self.remote_cursor_owner = Some(session.to_owned());
+        } else if self.remote_cursor_owner.as_deref() == Some(session) {
+            self.remote_cursor_owner = None;
+        }
+        self.sync_cursor_visibility();
+    }
+
+    fn sync_cursor_visibility(&mut self) {
+        let should_hide_cursor = self.remote_cursor_owner.is_some()
+            || self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
+        if should_hide_cursor != self.last_cursor_hidden {
+            self.last_cursor_hidden = should_hide_cursor;
+            self.bridge.set_cursor_hidden(should_hide_cursor);
         }
     }
 
@@ -5022,12 +5053,7 @@ impl AppController {
             }
         }
 
-        let msgs = self.input_controller.set_user_control_enabled(
-            self.lifecycle.desired_control_state == ControlState::Controlling,
-        );
-        self.send_control(msgs);
-        self.maybe_auto_apply_virtual_display();
-        self.sync_native_control_hooks();
+        self.apply_control_intent();
 
         // Only a new remote session needs Welcome. Local previews and existing
         // windows (including a reconnect) keep their own lifecycle.

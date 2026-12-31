@@ -393,6 +393,7 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
             chroma: None,
             chroma_reason: None,
             encoder_diagnostics: None,
+            cursor_mode: None,
         })),
         WireMessage::v1(MessageBody::AudioCaptureMode(
             AudioCaptureMode::SelectedWindows {
@@ -433,6 +434,7 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
         reason: None,
         chroma: Some(deskpane_protocol::VideoChroma::Yuv420),
         chroma_reason: None,
+        cursor_mode: Some(deskpane_protocol::StreamCursorMode::RemoteOnly),
         encoder_diagnostics: Some(VideoEncoderDiagnostics {
             backend: Some("MFT-HW".into()),
             preference: "auto".into(),
@@ -947,6 +949,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
         fps: Some(60),
         reason: None,
         encoder_diagnostics: None,
+        cursor_mode: None,
         chroma: Some(VideoChroma::Yuv444),
         chroma_reason: None,
     }));
@@ -966,6 +969,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
         fps: Some(60),
         reason: None,
         encoder_diagnostics: None,
+        cursor_mode: None,
         chroma: Some(VideoChroma::Yuv420),
         chroma_reason: Some("deskpane:chroma_game_mode".into()),
     }));
