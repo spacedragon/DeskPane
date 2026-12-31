@@ -87,6 +87,32 @@ impl Reorder {
 }
 
 #[test]
+fn quick_process_audio_restart_delivers_first_packets_and_discards_old_ones() {
+    use deskpane_protocol::{AudioCodec, MediaDatagramHeader};
+    let frame = |seq| Some((
+        MediaDatagramHeader::audio_datagram(AudioCodec::Opus, 53, seq, 0, 48),
+        vec![0; 48],
+    ));
+    let mut reorder = Reorder::default();
+    let mut now = Instant::now();
+    for seq in 1..=1000 {
+        now += Duration::from_millis(5);
+        assert_eq!(reorder.drain(frame(seq), now).len(), 1);
+    }
+    // The same window resumes well before the one-second idle reset.
+    now += Duration::from_millis(250);
+    for seq in 1001..=1003 {
+        let delivered = reorder.drain(frame(seq), now);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0.frame_seq, seq);
+        assert!(reorder.drain(frame(999), now).is_empty());
+        now += Duration::from_millis(5);
+    }
+    assert_eq!((reorder.late, reorder.missing), (3, 0));
+    assert!(reorder.deadline.is_none());
+}
+
+#[test]
 fn wrap_gap_and_late() {
     use deskpane_protocol::{AudioCodec, MediaDatagramHeader};
     let frame = |n| {

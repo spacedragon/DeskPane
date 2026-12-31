@@ -727,6 +727,7 @@ pub async fn handle_remote_app_session<S>(
         mpsc::unbounded_channel::<(u64, AudioStreamStatus)>();
     let mut next_audio_token: u64 = 0;
     let mut active_audio_token: Option<u64> = None;
+    let audio_sequence = Arc::new(std::sync::atomic::AtomicU16::new(0));
     let captured_composite_rect: Arc<Mutex<Option<RemoteWindowRect>>> = Arc::new(Mutex::new(None));
 
     let mut pcm_address: Option<SocketAddr> = None;
@@ -1508,13 +1509,14 @@ pub async fn handle_remote_app_session<S>(
                                                 reason: None,
                                             }),
                                         ));
-                                        match ActiveAudioStream::start(
+                                        match ActiveAudioStream::start_with_sequence(
                                             provider,
                                             &req,
                                             conn.clone(),
                                             stream_status_tx,
                                             approved_pcm,
                                             route_rx.clone(),
+                                            audio_sequence.clone(),
                                         ) {
                                             Ok(active) => {
                                                 resources.active_audio = Some(active);

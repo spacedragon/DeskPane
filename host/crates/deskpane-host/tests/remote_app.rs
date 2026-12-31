@@ -5256,16 +5256,13 @@ async fn no_video_session_restores_input_after_transient_inspection_loss() {
 
 #[tokio::test]
 async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation() {
-    struct CountingAudioHandle {
-        stop: Arc<AtomicBool>,
-    }
+    struct CountingAudioHandle;
     impl AudioStreamProducerHandle for CountingAudioHandle {
-        fn stop(&self) {
-            self.stop.store(true, Ordering::Release);
-        }
+        fn stop(&self) {}
     }
     struct CountingAudioProvider {
         starts: Arc<std::sync::atomic::AtomicUsize>,
+        senders: mpsc::UnboundedSender<mpsc::Sender<AudioPipelineEvent>>,
     }
     impl AudioStreamProvider for CountingAudioProvider {
         fn start_stream(
@@ -5274,52 +5271,49 @@ async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation(
             event_tx: mpsc::Sender<AudioPipelineEvent>,
         ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
             self.starts.fetch_add(1, Ordering::AcqRel);
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_task = stop.clone();
-            tokio::spawn(async move {
-                let _ = event_tx
-                    .send(AudioPipelineEvent::Started {
-                        stream_id: config.stream_id,
-                        codec: config.codec,
-                        sample_rate: config.sample_rate,
-                        channels: config.channels,
-                        frame_duration_ms: config.frame_duration_ms,
-                        bitrate_bps: config.bitrate_bps,
-                        device_name: "MockProcessLoopback".into(),
-                    })
-                    .await;
-                let mut ts = 0u64;
-                while !stop_task.load(Ordering::Acquire) {
-                    let frame = EncodedAudioFrame {
-                        stream_id: config.stream_id,
-                        codec: config.codec,
-                        sample_rate: config.sample_rate,
-                        channels: config.channels,
-                        payload: vec![0xAA; 48],
-                        capture_ts_us: ts,
-                        frame_samples_per_channel: 240,
-                        input_peak_linear: 0.25,
-                    };
-                    if event_tx.send(AudioPipelineEvent::Frame(frame)).await.is_err() {
-                        break;
-                    }
-                    ts += 5_000;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                let _ = event_tx
-                    .send(AudioPipelineEvent::Stopped { stream_id: config.stream_id })
-                    .await;
-            });
-            Ok(Box::new(CountingAudioHandle { stop }))
+            event_tx.try_send(AudioPipelineEvent::Started {
+                stream_id: config.stream_id,
+                codec: config.codec,
+                sample_rate: config.sample_rate,
+                channels: config.channels,
+                frame_duration_ms: config.frame_duration_ms,
+                bitrate_bps: config.bitrate_bps,
+                device_name: "MockProcessLoopback".into(),
+            }).unwrap();
+            self.senders.send(event_tx).unwrap();
+            Ok(Box::new(CountingAudioHandle))
         }
     }
 
     let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (senders, mut producers) = mpsc::unbounded_channel();
     let provider: Arc<dyn AudioStreamProvider> = Arc::new(CountingAudioProvider {
         starts: starts.clone(),
+        senders,
     });
     let (rt, mock_apps, _) = make_runtime_with_media(None, Some(provider));
-    let (ep_a, ep_b, host_conn, _client_conn) = loopback_iroh_pair().await;
+    let (ep_a, ep_b, host_conn, client_conn) = loopback_iroh_pair().await;
+    // Drive exactly one packet at a time, independent of capture scheduling.
+    // A short sound after recovery cannot depend on later packets catching up.
+    let check_packet = |tx: &mpsc::Sender<AudioPipelineEvent>, seq: u16| {
+        let tx = tx.clone();
+        let conn = &client_conn;
+        async move {
+            tx.send(AudioPipelineEvent::Frame(EncodedAudioFrame {
+                stream_id: 53,
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+                payload: vec![0xAA; 48],
+                capture_ts_us: u64::from(seq) * 5_000,
+                frame_samples_per_channel: 240,
+                input_peak_linear: 0.25,
+            })).await.unwrap();
+            let (header, _) = timeout(Duration::from_secs(3), read_media_datagram(conn))
+                .await.unwrap().unwrap();
+            assert_eq!((header.stream_id, header.frame_seq), (53, seq));
+        }
+    };
     let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
     let rt_task = rt.clone();
     let control_rx = rt.control_tx.subscribe();
@@ -5379,6 +5373,11 @@ async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation(
     wait_audio_running(&mut client_stream).await;
     assert_eq!(starts.load(Ordering::Acquire), 1);
 
+    let first = producers.recv().await.unwrap();
+    for seq in 1..=1000 {
+        check_packet(&first, seq).await;
+    }
+
     // Transient inspection loss suspends audio.
     let saved_node = {
         let mut st = mock_apps.state.lock().unwrap();
@@ -5424,6 +5423,12 @@ async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation(
     start_audio(&mut client_stream).await;
     wait_audio_running(&mut client_stream).await;
     assert_eq!(starts.load(Ordering::Acquire), 2);
+
+    let restarted = producers.recv().await.unwrap();
+    assert!(first.is_closed());
+    for seq in 1001..=1003 {
+        check_packet(&restarted, seq).await;
+    }
 
     // Isolation lost (second main window of the same PID): renegotiation
     // must be refused and no new producer started.

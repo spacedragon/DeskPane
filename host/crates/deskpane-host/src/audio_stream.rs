@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU16, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -174,6 +174,20 @@ impl ActiveAudioStream {
         approved: Option<SocketAddr>,
         route: tokio::sync::watch::Receiver<Option<SocketAddr>>,
     ) -> Result<Self, String> {
+        Self::start_with_sequence(provider, req, path, status_tx, approved, route, Arc::default())
+    }
+
+    /// A window keeps its wire stream ID across capture restarts. Its receiver
+    /// also keeps the reorder queue, so the sequence belongs to the session.
+    pub(crate) fn start_with_sequence(
+        provider: &dyn AudioStreamProvider,
+        req: &StartAudioStream,
+        path: impl Into<crate::video_stream::MediaPath>,
+        status_tx: mpsc::UnboundedSender<AudioStreamStatus>,
+        approved: Option<SocketAddr>,
+        route: tokio::sync::watch::Receiver<Option<SocketAddr>>,
+        sequence: Arc<AtomicU16>,
+    ) -> Result<Self, String> {
         match req.capture_mode {
             AudioCaptureMode::SystemAll => {}
             AudioCaptureMode::ProcessLoopback { pid } if pid != 0 => {}
@@ -224,7 +238,6 @@ impl ActiveAudioStream {
         let task_stopped = stopped.clone();
 
         let sender_task = tokio::spawn(async move {
-            let mut frame_seq: u16 = 0;
             let mut waiting = Backlog::new(frame_duration_ms);
             let mut stats = DatagramMediaSendStats::default();
             let mut unsupported_logged = false;
@@ -268,7 +281,7 @@ impl ActiveAudioStream {
                             }).await.is_err() { break; }
                             continue;
                         }
-                        frame_seq = frame_seq.wrapping_add(1);
+                        let frame_seq = sequence.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                         if pcm
                             && !pcm_allowed(
                                 approved,
