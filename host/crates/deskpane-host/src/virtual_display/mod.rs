@@ -255,20 +255,29 @@ impl Saved {
         if shown.iter().any(|o| self.displays.iter().all(|d| d.output.device_path != o.device_path)) {
             return Restore::Database;
         }
-        let mut still: Vec<SavedDisplay> = self.displays.iter().filter(is_connected).cloned().collect();
+        let still = self.remaining(connected);
         if still.is_empty() {
             return if connected.is_empty() { Restore::Leave } else { Restore::Database };
         }
+        Restore::Put(still)
+    }
+
+    /// Use the same origin for planning and checking a partial reconnect.
+    fn remaining(&self, connected: &[String]) -> Vec<SavedDisplay> {
+        let mut still: Vec<_> = self.displays.iter()
+            .filter(|d| connected.contains(&d.output.device_path))
+            .cloned()
+            .collect();
         // Windows needs a display at the origin, the main one. If that one is
         // gone, the first of the others takes its place.
-        if !still.iter().any(|d| (d.output.x, d.output.y) == (0, 0)) {
+        if !still.is_empty() && !still.iter().any(|d| (d.output.x, d.output.y) == (0, 0)) {
             let (x, y) = (still[0].output.x, still[0].output.y);
             for o in still.iter_mut().map(|d| &mut d.output) {
                 (o.x, o.y) = (o.x - x, o.y - y);
                 o.primary = (o.x, o.y) == (0, 0);
             }
         }
-        Restore::Put(still)
+        still
     }
 }
 
@@ -474,6 +483,12 @@ impl Update {
     }
 }
 
+/// No desktop changes remain. Only these ledger operations may be retried.
+enum LedgerCleanup {
+    Checkpoint(Saved),
+    Clear,
+}
+
 pub struct Manager {
     backend: Box<dyn Backend>,
     ledger: Box<dyn Ledger>,
@@ -484,7 +499,7 @@ pub struct Manager {
     /// The same as in the ledger, which gets it first.
     saved: Option<Saved>,
     /// The desktop is restored. Only the stale ledger entry needs removal.
-    clear_pending: bool,
+    clear_pending: Option<LedgerCleanup>,
     /// Putting the other displays back failed while the visit goes on: tried
     /// again at this time.
     restore_retry: Option<Instant>,
@@ -535,7 +550,7 @@ impl Manager {
             request: None,
             lease: None,
             saved: None,
-            clear_pending: false,
+            clear_pending: None,
             restore_retry: None,
             cleanup_retry: None,
             grace: GRACE,
@@ -1297,7 +1312,7 @@ impl Manager {
     /// Keep the original layout until both the monitors and the previous
     /// video mode have survived the last change made during rollback.
     fn restore_extension(&mut self, rollback_mode: Option<DisplayMode>) -> Result<(), Failure> {
-        if self.clear_pending {
+        if self.clear_pending.is_some() {
             return self.clear_restored();
         }
         if self.saved.is_none() {
@@ -1326,48 +1341,48 @@ impl Manager {
             if !visible {
                 return Err(Failure::new(reason::RESTORE_FAILED, "extension rollback did not settle"));
             }
-            // The database fallback can split a clone group or restore it
-            // at a different resolution. Check every still-connected target.
-            if let Some(saved) = &self.saved {
-                for primary in saved.primaries() {
-                    let present = others(&all).any(|o| {
-                        o.primary && o.device_path.eq_ignore_ascii_case(&primary.device_path)
-                            && (!primary.cloned || o.placement() == primary.placement())
-                    });
-                    if !present && self.backend.connected()?.iter().any(|p| p.eq_ignore_ascii_case(&primary.device_path)) {
-                        return Err(Failure::new(reason::RESTORE_FAILED, "a primary target was not restored"));
-                    }
-                }
-            }
+            self.verify_restored(&all)?;
         }
         self.clear_restored()
     }
 
-    // Forget the snapshot in memory before attempting the disk write. A
-    // retry or shutdown must never replay it over a later desktop edit.
-    fn clear_restored(&mut self) -> Result<(), Failure> {
-        if let Some(mut saved) = self.saved.take() {
-            self.clear_pending = true;
-            // An interrupted layout has no user-edit guard. Checkpoint its
-            // restored extension first so a crash after a failed clear cannot
-            // replay the unfinished change. Still try removal if this fails.
-            if saved.applied.is_none() {
-                let checkpoint = self.backend.outputs().and_then(|all| {
-                    saved.layout = VirtualDisplayLayout::Extend;
-                    saved.applied = Some(others(&all).cloned().collect());
-                    self.ledger.save(Some(&saved)).map_err(Failure::from)
-                });
-                if let Err(f) = checkpoint {
-                    tracing::warn!("cannot record restored display positions: {}", f.detail);
-                }
-            }
+    /// Record the restored extension before clearing an unfinished change.
+    /// Keep the same readback through write failures, even if a user moves a
+    /// monitor between retries.
+    fn checkpoint_restored(&mut self) -> Result<(), Failure> {
+        let Some(LedgerCleanup::Checkpoint(saved)) = &mut self.clear_pending else { return Ok(()) };
+        if saved.applied.is_none() {
+            let all = self.backend.outputs()?;
+            saved.layout = VirtualDisplayLayout::Extend;
+            saved.applied = Some(others(&all).cloned().collect());
         }
-        if self.clear_pending {
+        self.ledger.save(Some(saved))?;
+        self.clear_pending = Some(LedgerCleanup::Clear);
+        Ok(())
+    }
+
+    fn clear_restored(&mut self) -> Result<(), Failure> {
+        if let Some(saved) = self.saved.take() {
+            self.clear_pending = Some(if saved.applied.is_none() {
+                LedgerCleanup::Checkpoint(saved)
+            } else {
+                LedgerCleanup::Clear
+            });
+        }
+        if self.clear_pending.is_some() {
+            if let Err(f) = self.checkpoint_restored() {
+                tracing::warn!("cannot record restored display positions: {}", f.detail);
+            }
             if let Err(e) = self.ledger.save(None) {
+                // Close the crash window immediately if both writes failed.
+                // A longer outage leaves the checkpoint queued for cleanup.
+                if let Err(f) = self.checkpoint_restored() {
+                    tracing::warn!("retrying the restored display record failed: {}", f.detail);
+                }
                 self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
                 return Err(e.into());
             }
-            self.clear_pending = false;
+            self.clear_pending = None;
         }
         self.restore_retry = None;
         Ok(())
@@ -1384,10 +1399,26 @@ impl Manager {
         Ok(())
     }
 
+    /// A working primary alone does not prove the other monitors kept their
+    /// positions, modes and scale. Ignore disconnected targets and new screens.
+    fn verify_restored(&mut self, all: &[Output]) -> Result<(), Failure> {
+        let Some(saved) = self.saved.as_mut() else { return Ok(()) };
+        let matches = |d: &SavedDisplay| others(all).any(|o| o.placement() == d.output.placement());
+        if saved.displays.iter().all(matches) || saved.remaining(&self.backend.connected()?).iter().all(matches) {
+            return Ok(());
+        }
+        // A database fallback is our change, not a later edit by the user.
+        // Keep the original snapshot and compare future edits to this result.
+        if saved.applied.is_some() {
+            saved.applied = Some(others(all).cloned().collect());
+            self.ledger.save(Some(saved))?;
+        }
+        Err(Failure::new(reason::RESTORE_FAILED, "the original displays were not fully restored"))
+    }
+
     /// Puts the other displays back as recorded and checks them. `keep`:
     /// DeskPane's display stays on the desktop. Falls back to the layout the
-    /// user saved in Windows. An error means that a monitor is connected but
-    /// none shows a picture; the record stays for another attempt.
+    /// user saved in Windows. An incomplete restore keeps the record for retry.
     fn give_back(&mut self, keep: bool) -> Result<(), Failure> {
         let Some(saved) = self.saved.clone() else { return Ok(()) };
         let all = self.backend.outputs()?;
@@ -1419,8 +1450,13 @@ impl Manager {
         }
         self.backend.restore_database().map_err(|f| dark(f.detail))?;
         for _ in 0..30 {
-            if others(&self.backend.outputs()?).next().is_some() {
-                return Ok(());
+            let all = self.backend.outputs()?;
+            if others(&all).next().is_some() {
+                let result = self.verify_restored(&all);
+                if keep && result.is_err() {
+                    self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
+                }
+                return result;
             }
             self.backend.pause(Duration::from_millis(100));
         }
@@ -1490,7 +1526,7 @@ impl Manager {
                 (held || !off, true)
             }
         };
-        if self.saved.is_none() && !self.clear_pending {
+        if self.saved.is_none() && self.clear_pending.is_none() {
             // Left by an earlier run. If it cannot be read, the check after
             // the stop still makes sure that there is a picture.
             self.saved = self.ledger.saved().unwrap_or_default();
@@ -1509,7 +1545,7 @@ impl Manager {
             self.ledger.record(false)?;
         }
         self.saved = None;
-        self.clear_pending = false;
+        self.clear_pending = None;
         self.restore_retry = None;
         self.cleanup_retry = None;
         Ok(())

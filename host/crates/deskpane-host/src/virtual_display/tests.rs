@@ -291,7 +291,7 @@ struct FlakyLedger(Arc<Mutex<FlakyState>>);
 struct FlakyState {
     enabled: bool,
     saved: Option<Saved>,
-    fail_commit: bool,
+    fail_commits: u32,
     fail_clear: bool,
     /// Attempts to write what the other displays were that fail.
     unsavable: u32,
@@ -341,7 +341,8 @@ impl Ledger for FlakyLedger {
         if saved.is_none() && std::mem::take(&mut s.fail_clear) {
             return Err(io::Error::other("cannot clear the record"));
         }
-        if saved.is_some_and(|v| v.applied.is_some()) && std::mem::take(&mut s.fail_commit) {
+        if saved.is_some_and(|v| v.applied.is_some()) && s.fail_commits > 0 {
+            s.fail_commits -= 1;
             return Err(io::Error::other("cannot commit the record"));
         }
         s.saved = saved.cloned();
@@ -891,7 +892,7 @@ fn failed_final_commit_restores_the_monitors_and_keeps_the_existing_lease() {
     let now = Instant::now();
     let active = m.request("mac", Some(DisplayMode::new(2560, 1440, 60)), now);
     assert_eq!(active.state, VirtualDisplayState::Active);
-    ledger.get().fail_commit = true;
+    ledger.get().fail_commits = 1;
     let failed = m.request_in("mac", 0, Some(DisplayMode::new(3840, 2160, 60)),
         VirtualDisplayLayout::ReplaceOnly, now);
     assert_eq!((failed.state, failed.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
@@ -968,7 +969,7 @@ fn refused_detach_restores_the_previous_mode_before_the_next_tick() {
 
 #[test]
 fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
-    for action in ["shutdown", "retry", "restart"] {
+    for (action, failures) in [("shutdown", 0), ("retry", 0), ("restart", 0), ("restart", 1), ("restart", 2)] {
         let mock = two_monitors();
         let before = physical_before(&mock);
         let ledger = FlakyLedger::default();
@@ -978,15 +979,23 @@ fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
         assert_eq!(active.state, VirtualDisplayState::Active);
         mock.state().primary_after_mode = true;
         mock.state().refuses_replace = true;
+        ledger.get().fail_commits = failures;
         ledger.get().fail_clear = true;
         let failed = m.request_in("mac", 0, Some(DisplayMode::new(3840, 2160, 60)),
             VirtualDisplayLayout::ReplaceOnly, now);
         assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
         assert_eq!(mock.state().physical, before);
-        assert_eq!(ledger.get().saved.as_ref().unwrap().applied.as_ref(), Some(&before));
+        let restores = mock.state().restores.clone();
         mock.state().physical[1].y += 120;
         let edited = physical_before(&mock);
-        let restores = mock.state().restores.clone();
+        if failures == 2 {
+            // Even the immediate checkpoint retry failed. The next cleanup
+            // must retry the original checkpoint without touching the desktop.
+            assert!(ledger.get().saved.as_ref().unwrap().applied.is_none());
+            ledger.get().fail_clear = true;
+            m.tick(now + CLEANUP_RETRY * 2);
+        }
+        let checkpoint = ledger.get().saved.clone().unwrap();
         match action {
             "restart" => {
                 drop(m);
@@ -1004,6 +1013,7 @@ fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
         assert_eq!(mock.state().physical, edited);
         assert_eq!(mock.state().restores, restores);
         assert!(!ledger.get().enabled);
+        assert_eq!(checkpoint.applied, Some(before));
     }
 }
 
@@ -1186,12 +1196,36 @@ fn mode_recovery_protects_the_current_layout_and_requires_a_durable_snapshot() {
     m.tick(now);
     assert_eq!(mock.state().mode_sets.len(), sets);
     assert_eq!(mock.state().physical, current);
+    mock.state().fail_restore = 2;
     m.tick(now + RESTORE_INTERVAL);
     assert!(m.current().actual.unwrap().matches(&mode));
+    assert_eq!(mock.state().physical[1].y, 0);
+    assert_eq!(mock.state().restores, ["record", "record", "database"]);
+    assert!(ledger.get().saved.as_ref().is_some_and(|s| s.applied.is_none()));
+    m.tick(now + RESTORE_INTERVAL + CLEANUP_RETRY);
     assert_eq!(mock.state().physical, current);
     assert!(ledger.get().saved.is_none());
     m.shutdown();
     assert_eq!(mock.state().physical, current);
+}
+
+#[test]
+fn an_inexact_database_restore_on_exit_keeps_the_original_secondary_mode_for_retry() {
+    let mock = two_monitors();
+    mock.state().physical[1].refresh_millihz = 59_951;
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    let now = Instant::now();
+    let mode = Some(DisplayMode::new(2560, 1440, 60));
+    let active = m.request_in("mac", 1, mode, VirtualDisplayLayout::ReplaceOnly, now);
+    assert_eq!(active.state, VirtualDisplayState::Active);
+    mock.state().fail_restore = 2;
+    let failed = m.request("mac", None, now);
+    assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+    assert_eq!(mock.state().physical[1].refresh_millihz, 60_000);
+    m.tick(now + CLEANUP_RETRY * 2);
+    assert_eq!(mock.state().physical, before);
+    assert!(!mock.state().enabled);
 }
 
 #[test]
