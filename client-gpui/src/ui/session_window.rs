@@ -2495,6 +2495,17 @@ impl Render for SessionWindowView {
             .map(|root| {
                 #[cfg(target_os = "linux")]
                 let root = root
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                        if titlebar_visible && ev.position.y < px(TITLEBAR_HEIGHT as f32)
+                            && this.controller.read(cx).cursor_state.pointer_in_video_rect
+                        {
+                            this.controller.update(cx, |ctrl, _| ctrl.update_pointer_state(false, false));
+                        }
+                    }))
+                    .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                        // The next move back inside must issue a fresh hide request.
+                        this.controller.update(cx, |ctrl, _| ctrl.update_pointer_state(false, false));
+                    }))
                     .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
                         if window.is_window_active() && this.focus_handle.is_focused(window) {
                             this.controller.update(cx, |ctrl, cx| ctrl.linux_input(ev.modifiers, None, cx));

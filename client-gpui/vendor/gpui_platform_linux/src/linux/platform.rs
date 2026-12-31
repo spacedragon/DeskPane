@@ -290,6 +290,15 @@ thread_local! {
         const { RefCell::new(std::rc::Weak::new()) };
 }
 
+/// Hide the local pointer over a stream until explicitly released or focus leaves.
+pub fn set_stream_cursor_hidden(hidden: bool) {
+    if let Some(display) = LOCAL_DISPLAY.with(|slot| slot.borrow().upgrade())
+        && let Ok(connection) = display.try_borrow()
+    {
+        connection.set_stream_cursor_hidden(hidden);
+    }
+}
+
 /// Read plain text for an explicit paste in a local window.
 pub fn local_clipboard_text() -> Option<String> {
     let display = LOCAL_DISPLAY.with(|slot| slot.borrow().upgrade())?;

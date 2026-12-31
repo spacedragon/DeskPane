@@ -409,6 +409,7 @@ pub(crate) struct WaylandClientState {
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
+    stream_cursor_hidden: bool,
     clipboard: Clipboard,
     data_offers: Vec<DataOffer<WlDataOffer>>,
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
@@ -846,6 +847,8 @@ impl WaylandClientStatePtr {
             && !window.ptr_eq(&closed_window)
         {
             state.cursor_hidden_window = Some(window);
+        } else {
+            state.stream_cursor_hidden = false;
         }
     }
 }
@@ -869,12 +872,11 @@ impl WaylandClientState {
     }
 
     fn restore_cursor_after_hide(&mut self) {
+        self.stream_cursor_hidden = false;
         if self.cursor_hidden_window.take().is_none() {
             return;
         }
-        let Some(style) = self.cursor_style else {
-            return;
-        };
+        let style = self.cursor_style.unwrap_or(CursorStyle::Arrow);
         let serial = self.serial_tracker.get(SerialKind::MouseEnter);
         if let Some(cursor_shape_device) = &self.cursor_shape_device {
             cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
@@ -1157,6 +1159,7 @@ impl WaylandConnection {
             enter_token: None,
             cursor_style: None,
             cursor_hidden_window: None,
+            stream_cursor_hidden: false,
             clipboard: Clipboard::new(conn.clone(), handle.clone()),
             data_offers: Vec::new(),
             primary_data_offer: None,
@@ -1436,6 +1439,23 @@ impl WaylandConnection {
                 cursor_style_to_icon_names(style),
                 scale,
             );
+        }
+    }
+
+    pub(crate) fn set_stream_cursor_hidden(&self, hidden: bool) {
+        let mut state = self.0.borrow_mut();
+        if !hidden {
+            if state.stream_cursor_hidden {
+                state.restore_cursor_after_hide();
+            }
+        } else if state
+            .mouse_focused_window
+            .as_ref()
+            .zip(state.keyboard_focused_window.as_ref())
+            .is_some_and(|(mouse, keyboard)| mouse.ptr_eq(keyboard))
+        {
+            state.hide_cursor_until_mouse_moves();
+            state.stream_cursor_hidden = state.cursor_hidden_window.is_some();
         }
     }
 
@@ -2514,6 +2534,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.mouse_focused_window = None;
                     state.mouse_location = None;
                     state.button_pressed = None;
+                    state.stream_cursor_hidden = false;
                     state.cursor_hidden_window = None;
 
                     drop(state);
@@ -2530,7 +2551,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     return;
                 }
                 state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
-                state.restore_cursor_after_hide();
+                if !state.stream_cursor_hidden {
+                    state.restore_cursor_after_hide();
+                }
 
                 if let Some(window) = state.mouse_focused_window.clone() {
                     if window.is_blocked() {
