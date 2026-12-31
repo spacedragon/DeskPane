@@ -3963,6 +3963,7 @@ async fn handle_control_session<S>(
                                     }
                                     network_selected = true;
                                     slot_guard.release_input();
+                                    let replacing = slot_guard.active_video.is_some();
                                     if let Some(prev) = slot_guard.active_video.take() {
                                         prev.stop();
                                     }
@@ -3997,12 +3998,19 @@ async fn handle_control_session<S>(
                                             if host_scene {
                                                 if scene_read.is_none() { scene_read = open_scene_source(&runtime); }
                                                 scene_retry = Instant::now() + Duration::from_secs(1);
-                                                cadence = crate::scene::Cadence::default();
-                                                if let Some(prefs) = preferences.as_mut() {
-                                                    prefs.focus(Default::default());
+                                                // A replacement (e.g. cursor-mode
+                                                // restart) keeps detector, cadence
+                                                // and the last reported scene, so
+                                                // sustained fullscreen does not
+                                                // re-report Office and loop.
+                                                if crate::scene::reset_scene_on_start(replacing) {
+                                                    cadence = crate::scene::Cadence::default();
+                                                    if let Some(prefs) = preferences.as_mut() {
+                                                        prefs.focus(Default::default());
+                                                    }
+                                                    last_app = None;
+                                                    reported = None;
                                                 }
-                                                last_app = None;
-                                                reported = None;
                                             }
                                             active.set_pcm(slot_guard.active_audio.as_ref().is_some_and(|a| a.pcm));
                                             active.set_video_pressure(runtime.video_pressure.clone());

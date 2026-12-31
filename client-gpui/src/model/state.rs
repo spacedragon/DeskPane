@@ -186,19 +186,24 @@ pub enum CursorMode {
 }
 
 /// Cursor mode to request when starting or rebuilding the network video
-/// stream. `game` covers relative-mouse / pointer-lock input; only a
-/// controlling, non-game stream may suppress the Host cursor, because a
-/// viewer sends no pointer positions and would otherwise see no cursor.
-/// `host_supports_local_synced` is the negotiated
+/// stream. `game` is the classifier's effective mode and `relative` is the
+/// raw relative-mouse toggle: either one keeps the Host cursor, because
+/// classification alone can report Office or Media while relative input
+/// is on. Only a controlling stream whose Host still grants control may
+/// suppress the Host cursor, because a viewer (or a paused/reassigned
+/// controller) sends no pointer positions and would otherwise see no
+/// cursor. `host_supports_local_synced` is the negotiated
 /// `Capabilities::local_synced_cursor` flag.
 pub fn desired_stream_cursor_mode(
     game: bool,
+    relative: bool,
     desired: ControlState,
+    host_control_enabled: bool,
     host_supports_local_synced: bool,
 ) -> StreamCursorMode {
     StreamCursorMode::default_for(
-        game,
-        desired == ControlState::Controlling,
+        game || relative,
+        desired == ControlState::Controlling && host_control_enabled,
         host_supports_local_synced,
     )
 }

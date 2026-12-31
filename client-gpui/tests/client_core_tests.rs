@@ -188,39 +188,62 @@ fn cursor_presentation_safety_invariants() {
 fn desired_stream_cursor_mode_tracks_control_and_classification() {
     use deskpane_gpui::model::state::desired_stream_cursor_mode;
     use deskpane_protocol::StreamCursorMode as Wire;
+    // (game, relative, desired control, host grant, host suppression)
     // Initial viewing: no pointer positions are sent, so the Host cursor
     // must stay in the frame even on a capable, non-game Host.
     assert_eq!(
-        desired_stream_cursor_mode(false, ControlState::ViewOnly, true),
+        desired_stream_cursor_mode(false, false, ControlState::ViewOnly, true, true),
         Wire::RemoteOnly
     );
     assert_eq!(
-        desired_stream_cursor_mode(false, ControlState::Paused, true),
+        desired_stream_cursor_mode(false, false, ControlState::Paused, true, true),
+        Wire::RemoteOnly
+    );
+    // Initial denial: desired control without a Host grant keeps the
+    // Host cursor, because input forwarding is paused.
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, false, true),
         Wire::RemoteOnly
     );
     // Handoff to control: non-game, capable Host -> client-rendered.
     assert_eq!(
-        desired_stream_cursor_mode(false, ControlState::Controlling, true),
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, true),
         Wire::LocalSynced
     );
-    // Handoff back to viewing: reconcile to Host-rendered.
+    // Handoff back to viewing, or loss of the Host grant: reconcile to
+    // Host-rendered.
     assert_eq!(
-        desired_stream_cursor_mode(false, ControlState::ViewOnly, true),
+        desired_stream_cursor_mode(false, false, ControlState::ViewOnly, true, true),
         Wire::RemoteOnly
     );
-    // Crossing into Game (incl. relative mouse) while controlling.
     assert_eq!(
-        desired_stream_cursor_mode(true, ControlState::Controlling, true),
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, false, true),
         Wire::RemoteOnly
     );
-    // Switching back to Office/Media while controlling.
+    // Recovery of the grant returns to the client-rendered cursor.
     assert_eq!(
-        desired_stream_cursor_mode(false, ControlState::Controlling, true),
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, true),
+        Wire::LocalSynced
+    );
+    // Crossing into Game while controlling.
+    assert_eq!(
+        desired_stream_cursor_mode(true, false, ControlState::Controlling, true, true),
+        Wire::RemoteOnly
+    );
+    // Relative input on its own keeps the Host cursor even when the
+    // classifier reports Office (Auto with host scenes) or Media.
+    assert_eq!(
+        desired_stream_cursor_mode(false, true, ControlState::Controlling, true, true),
+        Wire::RemoteOnly
+    );
+    // Toggling relative input off returns to the client-rendered cursor.
+    assert_eq!(
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, true),
         Wire::LocalSynced
     );
     // Legacy Host without suppression support, even when controlling.
     assert_eq!(
-        desired_stream_cursor_mode(false, ControlState::Controlling, false),
+        desired_stream_cursor_mode(false, false, ControlState::Controlling, true, false),
         Wire::RemoteOnly
     );
 }

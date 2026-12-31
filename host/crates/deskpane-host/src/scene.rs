@@ -525,6 +525,15 @@ impl Detector {
     }
 }
 
+/// Whether starting a stream should discard scene history. Replacing a
+/// running stream (e.g. a cursor-mode restart) must preserve the detector,
+/// cadence and last-reported scene, or the first tick re-reports Office
+/// and can trigger another restart in sustained fullscreen.
+/// A genuine first start has no history worth keeping.
+pub fn reset_scene_on_start(replacing: bool) -> bool {
+    !replacing
+}
+
 #[derive(Default)]
 pub struct Cadence {
     focus: u64,
@@ -1171,6 +1180,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sustained_fullscreen_stays_game_across_replacements_then_exits() {
+        // Replacement starts (cursor-mode restarts) preserve history:
+        // after qualifying as Game, further detector intervals in the same
+        // sustained fullscreen keep reporting Game on the first tick, and
+        // leaving fullscreen with static motion demotes to Office.
+        assert!(!reset_scene_on_start(true));
+        assert!(reset_scene_on_start(false));
+        let mut detector = Detector::default();
+        let t = Instant::now();
+        let sample = rendering();
+        // Qualify as Game, then keep ticking every detector interval
+        // through sustained fullscreen without any reset, as a
+        // replacement start would do.
+        let mut qualified = false;
+        for ms in (0..=3600).step_by(100) {
+            let scene = detector.tick(after(t, ms), sample, true);
+            if qualified {
+                assert_eq!(scene, Game, "lost Game at {ms} ms");
+            } else if scene == Game {
+                qualified = true;
+            }
+        }
+        assert!(qualified, "never qualified as Game");
+        assert_eq!(detector.tick(after(t, 3700), sample, true), Game);
+        // Exit fullscreen: static, windowed frames demote back to Office.
+        let windowed = Snapshot {
+            fullscreen: false,
+            gpu_3d: None,
+            ..app("code.exe")
+        };
+        let _ = transition(&mut detector, after(t, 3700), windowed, false, Office);
     }
 
     #[test]

@@ -1507,6 +1507,9 @@ impl AppController {
         let now = Instant::now();
         let next = self.mode_classifier.set_relative_mouse_mode(enabled, now);
         self.apply_classified_mode(next, now);
+        // Relative input decides the cursor even when classification
+        // does not change (Auto with host scenes, or manual Media).
+        self.reconcile_cursor_mode();
         cx.notify();
     }
 
@@ -2631,6 +2634,9 @@ impl AppController {
                     self.maybe_auto_apply_virtual_display();
                 }
                 self.sync_native_control_hooks();
+                // A grant change flips whether the Host cursor may be
+                // suppressed; reconcile capture and presentation.
+                self.reconcile_cursor_mode();
             }
             HostClientEvent::ClipboardPolicyChanged(id) => {
                 if self.host_client.is_current_session(id) {
@@ -4232,7 +4238,9 @@ impl AppController {
     fn desired_cursor_mode(&self) -> StreamCursorMode {
         desired_stream_cursor_mode(
             self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
+            self.relative_mouse_mode,
             self.lifecycle.desired_control_state,
+            self.host_control_enabled,
             self.host_local_synced_cursor,
         )
     }
@@ -4257,9 +4265,9 @@ impl AppController {
         }
         self.stream_cursor_mode = None;
         self.pause_video(None);
-        self.host_client.send(WireMessage::v1(MessageBody::StopStream(StopStream {
-            stream_id: 0,
-        })));
+        // Replace via StartStream only: the Host stops the previous
+        // stream on replacement and preserves scene history, whereas a
+        // StopStream would reset its detector and restart detection.
         self.request_network_video();
     }
 

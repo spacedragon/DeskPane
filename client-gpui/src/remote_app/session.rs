@@ -41,6 +41,37 @@ pub(crate) const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_OUTBOUND: usize = 128;
 
+/// The `StartStream` for a single-window stream. Non-game (no relative
+/// mouse); read-only sessions keep the Host cursor because they send no
+/// pointer positions, and legacy Hosts keep it via the capability gate.
+fn remote_app_start_stream(
+    stream_id: u16,
+    window: &RemoteWindowInfo,
+    codec_prefs: Vec<VideoCodec>,
+    read_only: bool,
+    host_supports_local_synced: bool,
+) -> StartStream {
+    StartStream {
+        policy: None,
+        stream_id,
+        target: CaptureTarget::Window {
+            hwnd: window.hwnd,
+            pid: window.pid,
+            include_popups: true,
+        },
+        codec_prefs,
+        max_width: 0,
+        max_height: 0,
+        scale_factor: 1.0,
+        max_fps: 60,
+        cursor_mode: StreamCursorMode::default_for(
+            false,
+            !read_only,
+            host_supports_local_synced,
+        ),
+    }
+}
+
 async fn write_control<W: AsyncWrite + Unpin>(writer: &mut W, msg: &WireMessage) -> Result<(), String> {
     tokio::time::timeout(WRITE_TIMEOUT, write_message(writer, msg)).await
         .map_err(|_| tr::remote_app_write_timeout().to_owned())?
@@ -155,6 +186,10 @@ struct SessionRuntimeState {
     video_codec: Option<VideoCodec>,
     video_width: u32,
     video_height: u32,
+    /// Cursor mode the running window stream was started with, if any.
+    /// Rebuilt when a state update flips read_only.
+    stream_cursor_mode: Option<StreamCursorMode>,
+    host_local_synced_cursor: bool,
     metrics: NetworkVideoMetrics,
     outbound: Option<mpsc::Sender<WireMessage>>,
     cancel: Option<oneshot::Sender<()>>,
@@ -261,6 +296,8 @@ impl RemoteAppSessionHandle {
                 video_codec: None,
                 video_width: 0,
                 video_height: 0,
+                stream_cursor_mode: None,
+                host_local_synced_cursor: false,
                 metrics: NetworkVideoMetrics::default(),
                 outbound: Some(outbound_tx),
                 cancel: Some(cancel_tx),
@@ -835,7 +872,6 @@ impl RemoteAppSessionHandle {
             endpoint.accepted();
         }
         transport.pairing_verified(record, started);
-        let bound_hwnd = remote_app.window.hwnd;
         let bound_pid = remote_app.window.pid;
         let can_video = iroh_conn.is_some() && welcome.capabilities.video_stream;
         let can_audio = can_video
@@ -872,6 +908,16 @@ impl RemoteAppSessionHandle {
         };
 
         let initial_read_only = ready_summary.read_only;
+        let initial_cursor_mode = StreamCursorMode::default_for(
+            false,
+            !initial_read_only,
+            welcome.capabilities.local_synced_cursor,
+        );
+        {
+            let mut st = self.state.lock();
+            st.host_local_synced_cursor = welcome.capabilities.local_synced_cursor;
+            st.stream_cursor_mode = can_video.then_some(initial_cursor_mode);
+        }
         self.emit(RemoteAppSessionEvent::Ready(ready_summary));
 
         // Open isolated video decoder slot + spawn QUIC media receiver for this stream_id.
@@ -935,29 +981,13 @@ impl RemoteAppSessionHandle {
                 ));
 
                 // Request native single-window capture on the Host.
-                let start_video = WireMessage::v1(MessageBody::StartStream(StartStream {
-                    policy: None,
-                    stream_id: assigned_stream_id,
-                    target: CaptureTarget::Window {
-                        hwnd: bound_hwnd,
-                        pid: bound_pid,
-                        include_popups: true,
-                    },
-                    codec_prefs: self.bridge.supported_codecs(),
-                    max_width: 0,
-                    max_height: 0,
-                    scale_factor: 1.0,
-                    max_fps: 60,
-                    // Single-window streams are non-game (no relative mouse).
-                    // The remote-app window never hides the local cursor, so
-                    // LocalSynced leaves exactly one cursor; older Hosts keep
-                    // the Host cursor composited into the frame.
-                    cursor_mode: StreamCursorMode::default_for(
-                        false,
-                        !initial_read_only,
-                        welcome.capabilities.local_synced_cursor,
-                    ),
-                }));
+                let start_video = WireMessage::v1(MessageBody::StartStream(remote_app_start_stream(
+                    assigned_stream_id,
+                    &remote_app.window,
+                    self.bridge.supported_codecs(),
+                    initial_read_only,
+                    welcome.capabilities.local_synced_cursor,
+                )));
                 if let Err(e) = write_control(stream, &start_video).await {
                     self.emit(RemoteAppSessionEvent::Disconnected { reason: e.to_string(), code: None });
                     return;
@@ -1220,6 +1250,29 @@ impl RemoteAppSessionHandle {
         } else {
             update.reason.map(|r| tr::peer_message(&r).to_string())
         };
+        // Control handoff flips the cursor mode the stream was started
+        // with: rebuild via a replacement StartStream (the Host stops the
+        // previous window capture) so losing control restores the Host
+        // cursor and gaining it stops double cursors.
+        if st.stream_cursor_mode.is_some_and(|mode| mode != StreamCursorMode::default_for(false, !read_only, st.host_local_synced_cursor))
+            && st.summary.lifecycle != RemoteAppLifecycleState::Closed
+            && let Some(tx) = st.outbound.as_ref()
+        {
+            let replacement = remote_app_start_stream(
+                st.summary.stream_id,
+                &st.summary.window,
+                self.bridge.supported_codecs(),
+                read_only,
+                st.host_local_synced_cursor,
+            );
+            if queue_batch(tx, [MessageBody::StartStream(replacement)].into_iter()).is_ok() {
+                st.stream_cursor_mode = Some(StreamCursorMode::default_for(
+                    false,
+                    !read_only,
+                    st.host_local_synced_cursor,
+                ));
+            }
+        }
         st.summary.clone()
     }
 }
@@ -1233,6 +1286,60 @@ impl Drop for RemoteAppSessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_window() -> RemoteWindowInfo {
+        RemoteWindowInfo {
+            window_id: "win:1".into(),
+            hwnd: 0x1234,
+            pid: 42,
+            app_id: Some("app".into()),
+            app_name: "App".into(),
+            title: "App".into(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            dpi_scale: 1.0,
+            minimized: false,
+            elevated: false,
+            protected: false,
+            attachable: true,
+            unavailable_reason: None,
+            composite_rect: None,
+        }
+    }
+
+    #[test]
+    fn window_stream_cursor_tracks_read_only_in_both_directions() {
+        // Controlling on a capable Host: client-rendered cursor.
+        assert_eq!(
+            remote_app_start_stream(7, &test_window(), vec![], false, true).cursor_mode,
+            StreamCursorMode::LocalSynced
+        );
+        // Losing control: Host cursor must reappear in the frame.
+        assert_eq!(
+            remote_app_start_stream(7, &test_window(), vec![], true, true).cursor_mode,
+            StreamCursorMode::RemoteOnly
+        );
+        // Gaining control again returns to the client-rendered cursor.
+        assert_eq!(
+            remote_app_start_stream(7, &test_window(), vec![], false, true).cursor_mode,
+            StreamCursorMode::LocalSynced
+        );
+        // Legacy Host: never send LocalSynced, in either direction.
+        for read_only in [false, true] {
+            assert_eq!(
+                remote_app_start_stream(7, &test_window(), vec![], read_only, false).cursor_mode,
+                StreamCursorMode::RemoteOnly
+            );
+        }
+        let req = remote_app_start_stream(7, &test_window(), vec![VideoCodec::Hevc], false, true);
+        assert_eq!(
+            req.target,
+            CaptureTarget::Window { hwnd: 0x1234, pid: 42, include_popups: true }
+        );
+        assert_eq!(req.stream_id, 7);
+    }
 
     #[test]
     fn one_free_slot_cannot_accept_half_of_a_click() {
