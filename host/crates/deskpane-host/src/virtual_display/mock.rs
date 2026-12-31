@@ -187,14 +187,26 @@ impl State {
             height: 1080,
             refresh_millihz: 60_000,
             scale: 100,
-            primary: self.becomes_primary || alone,
+            primary: alone,
             cloned: false,
         });
+        if self.becomes_primary {
+            self.promote_ours();
+        }
         if self.moves_others {
             for o in &mut self.physical {
                 o.x += 1;
             }
         }
+    }
+
+    fn promote_ours(&mut self) {
+        if let Some(main) = self.physical.iter_mut().find(|o| o.primary) {
+            main.primary = false;
+            main.x = -(main.width as i32);
+        }
+        let ours = self.ours.as_mut().unwrap();
+        (ours.x, ours.primary) = (0, true);
     }
 
     fn note_dark(&mut self) {
@@ -343,17 +355,16 @@ impl Backend for MockBackend {
             return Err(Failure::new(reason::MODE_UNSUPPORTED, "not offered"));
         }
         let ignores = s.ignores_mode;
-        let primary = s.primary_after_mode;
         let Some(o) = s.ours.as_mut().filter(|o| o.id == id) else {
             return Err(Failure::new(reason::FAILED, "unknown display"));
         };
-        if primary {
-            o.primary = true;
-        }
         if !ignores {
             o.width = mode.width;
             o.height = mode.height;
             o.refresh_millihz = mode.refresh_hz * 1000;
+        }
+        if s.primary_after_mode {
+            s.promote_ours();
         }
         if let Some(monitor) = s.monitor_after_mode.take() {
             s.physical.push(monitor);
@@ -364,7 +375,7 @@ impl Backend for MockBackend {
         Ok(())
     }
 
-    fn set_layout(&mut self, layout: VirtualDisplayLayout) -> Result<(), Failure> {
+    fn set_layout(&mut self, layout: VirtualDisplayLayout, primary: Option<&str>) -> Result<(), Failure> {
         let mut s = self.state();
         s.layouts.push(layout);
         if s.ours.is_none() {
@@ -378,9 +389,14 @@ impl Backend for MockBackend {
                 if s.ignores_replace {
                     return Ok(());
                 }
+                if layout == VirtualDisplayLayout::ReplaceOnly
+                    && s.physical.iter().filter(|o| Some(o.device_path.as_str()) == primary).count() != 1
+                {
+                    return Err(Failure::new(reason::REPLACE_UNAVAILABLE, "ambiguous replacement target"));
+                }
                 let mut kept = Vec::new();
                 for o in std::mem::take(&mut s.physical) {
-                    if o.primary && o.is_monitor() {
+                    if primary.map_or(o.primary, |path| o.device_path == path) && o.is_monitor() {
                         s.off.push(o);
                     } else {
                         kept.push(o);

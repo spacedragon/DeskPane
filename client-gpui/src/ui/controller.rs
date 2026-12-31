@@ -10,6 +10,7 @@ mod paste_tests;
 mod pairings;
 mod online_preview;
 mod preview;
+mod virtual_display_log;
 pub(in crate::ui) mod visits;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "controller/tests/remote_clipboard_tests.rs"]
@@ -239,6 +240,7 @@ pub struct AppController {
     /// Tracks per-connection automatic virtual display activation and mid-session
     /// headless recovery while respecting manual removal.
     vd_auto_apply: crate::model::virtual_display::AutoApply,
+    vd_log: virtual_display_log::SessionLog,
     /// This end and the Host each confirm that the current path is a LAN path.
     local_pcm: bool,
     remote_pcm: bool,
@@ -656,6 +658,7 @@ impl AppController {
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
             vd_auto_apply: Default::default(),
+            vd_log: Default::default(),
             local_pcm: false,
             remote_pcm: false,
             audio_stream_id: BROADCAST_STREAM_ID,
@@ -2391,6 +2394,7 @@ impl AppController {
                 self.app_scene = None;
                 self.host_video_policy = welcome.capabilities.video_policy;
                 self.host_virtual_display = welcome.capabilities.virtual_display;
+                self.vd_log = virtual_display_log::SessionLog::start(self.host_virtual_display, &welcome.displays);
                 self.host_office_chroma_444 = welcome.capabilities.office_chroma_444;
                 self.chroma_runtime_fallback = false;
                 self.network_video_chroma = None;
@@ -2531,6 +2535,7 @@ impl AppController {
                 }
             }
             HostClientEvent::DisplayStateChanged(ds) => {
+                self.vd_log.displays(&ds.displays);
                 let moved = self.selected_display_id != ds.selected_display_id;
                 self.remote_displays = ds.displays.clone();
                 if let Some(host_id) = self.lifecycle.active_host_id.clone() {
@@ -2567,6 +2572,7 @@ impl AppController {
                 if !self.host_client.is_current_session(session) {
                     return;
                 }
+                self.vd_log.status(&status);
                 let advance = self.vd_auto_apply.observe_status(&status);
                 let follow = (status.state == State::Active && !self.vd_auto_apply.manually_closed())
                     .then(|| status.display_id.clone()).flatten();
@@ -2956,6 +2962,7 @@ impl AppController {
                 self.followed_virtual_id = None;
                 self.pending_follow_virtual_id = None;
                 self.vd_auto_apply.reset();
+                self.vd_log = Default::default();
                 self.record_active_session_history();
                 self.last_disconnect_at = Some(self.retry_clock.now());
                 let is_manual = self.manual_disconnect;
@@ -3265,6 +3272,7 @@ impl AppController {
         );
         self.host_client.send_batch(self.input_controller.release_all(reason));
         if remove {
+            self.vd_log.request(None);
             self.host_client.disconnect_after_sending(WireMessage::v1(
                 MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest { mode: None, layout, exit: true }),
             ));
@@ -3314,6 +3322,7 @@ impl AppController {
         self.followed_virtual_id = None;
         self.pending_follow_virtual_id = None;
         self.vd_auto_apply.reset();
+        self.vd_log = Default::default();
 
         self.clear_desktop_access();
         let _ = self.input_controller.set_user_control_enabled(false);
@@ -4435,6 +4444,7 @@ impl AppController {
             pref,
             self.can_manage_virtual_display(),
         ) {
+            self.vd_log.request(request.mode.map(|_| request.layout));
             self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(request)));
         }
     }

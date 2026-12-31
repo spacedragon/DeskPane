@@ -44,8 +44,7 @@ pub mod reason {
     /// Not removed: it is the only display, and removing it would leave the
     /// computer without any.
     pub const ONLY_DISPLAY: &str = "deskpane:vd_only_display";
-    /// The other displays could not be turned off for the visit, so the
-    /// display extends the desktop instead.
+    /// The original primary could not be identified or turned off safely.
     pub const REPLACE_UNAVAILABLE: &str = "deskpane:vd_replace_unavailable";
     /// Windows could not mirror the main display, so the display extends the
     /// desktop instead.
@@ -202,6 +201,25 @@ enum Restore {
 }
 
 impl Saved {
+    fn primary_path(&self) -> Option<&str> {
+        let mut primary = self.displays.iter().filter(|d| d.output.primary);
+        let path = primary.next()?.output.device_path.as_str();
+        (!path.is_empty() && primary.next().is_none()).then_some(path)
+    }
+
+    /// During activation Windows can promote our display and move the old
+    /// primary. Only the original snapshot identifies which output must go.
+    fn replaced(&self, ours: &Output, all: &[Output]) -> bool {
+        let Some(path) = self.primary_path() else { return false };
+        ours.primary
+            && !ours.cloned
+            && (ours.x, ours.y) == (0, 0)
+            && all.iter().filter(|o| !o.ours).all(|o| o.is_monitor() && !o.device_path.eq_ignore_ascii_case(path))
+            && self.displays.iter()
+                .filter(|d| !d.output.primary)
+                .all(|d| others(all).any(|o| o.placement() == d.output.placement()))
+    }
+
     /// `all` is what Windows shows now, `connected` the monitors it could.
     fn plan(&self, all: &[Output], connected: &[String]) -> Restore {
         let shown: Vec<&Output> = others(all).collect();
@@ -266,7 +284,8 @@ pub trait Backend: Send {
     /// its own part of the desktop to the right of the others (`Extend`).
     /// Windows gets every mode and may adjust none, and nothing is saved for
     /// later. Success only means that Windows accepted it: callers read back.
-    fn set_layout(&mut self, layout: VirtualDisplayLayout) -> Result<(), Failure>;
+    /// For ReplaceOnly the recorded monitor path is the sole removal target.
+    fn set_layout(&mut self, layout: VirtualDisplayLayout, primary: Option<&str>) -> Result<(), Failure>;
     /// The device paths of all monitors Windows could show, on or off,
     /// without DeskPane's.
     fn connected(&mut self) -> Result<Vec<String>, Failure>;
@@ -688,6 +707,37 @@ impl Manager {
         }
     }
 
+    fn capture_replacement(&mut self) -> Result<Saved, Failure> {
+        let all = self.backend.outputs()?;
+        let saved = Saved {
+            layout: VirtualDisplayLayout::ReplaceOnly,
+            displays: self.backend.capture()?,
+            applied: None,
+        };
+        let valid = saved.primary_path().is_some()
+            && saved.displays.len() == all.iter().filter(|o| !o.ours).count()
+            && saved.displays.iter().all(|d| {
+                let mut matches = others(&all).filter(|o| o.device_path.eq_ignore_ascii_case(&d.output.device_path));
+                matches.next().is_some_and(|o| o.placement() == d.output.placement()) && matches.next().is_none()
+            });
+        tracing::info!(
+            valid, displays = saved.displays.len(), ours_primary = all.iter().any(|o| o.ours && o.primary),
+            "virtual display original primary snapshot"
+        );
+        if !valid {
+            return Err(Failure::new(reason::REPLACE_UNAVAILABLE, "cannot identify the original primary"));
+        }
+        Ok(saved)
+    }
+
+    fn record_replacement(&mut self, saved: Saved) -> Result<(), Failure> {
+        self.check_control()?;
+        self.ledger.save(Some(&saved))
+            .map_err(|_| Failure::new(reason::REPLACE_UNAVAILABLE, "cannot save the original layout"))?;
+        self.saved = Some(saved);
+        Ok(())
+    }
+
     fn apply(
         &mut self,
         client: &str,
@@ -714,14 +764,26 @@ impl Manager {
             }
         }
         let created = !existing;
+        let fresh_replace = created && layout == VirtualDisplayLayout::ReplaceOnly;
         if created {
+            // Even enabling the adapter can change which monitor is primary.
+            let original = if fresh_replace {
+                if self.cleanup_retry.is_some() {
+                    return Err(plain(Failure::new(reason::CLEANUP_PENDING, "previous cleanup pending")));
+                }
+                Some(self.capture_replacement().map_err(plain)?)
+            } else {
+                None
+            };
             // Recorded first, so a crash in between still cleans up.
             self.check_control().map_err(plain)?;
             self.ledger.record(true).map_err(|e| plain(e.into()))?;
-            if let Err(f) = self.check_control() {
+            let ready = original.map_or(Ok(()), |saved| self.record_replacement(saved));
+            if let Err(f) = ready.and_then(|()| self.check_control()) {
                 // No start was attempted, so undo only our own record.
                 if !recorded {
                     self.ledger.record(false).map_err(|e| plain(e.into()))?;
+                    self.saved = None;
                 }
                 return Err(plain(f));
             }
@@ -738,7 +800,7 @@ impl Manager {
             (f, modes)
         };
         let mut offered = Vec::new();
-        let note = match self.arrange(mode, layout, &mut offered) {
+        let note = match self.arrange(mode, layout, &mut offered, fresh_replace) {
             Ok(note) => note,
             Err(f) => {
                 let all = self.backend.outputs().unwrap_or_default();
@@ -772,6 +834,21 @@ impl Manager {
                 return Err(r);
             }
         };
+        if layout == VirtualDisplayLayout::ReplaceOnly {
+            let valid = self.saved.as_ref().is_some_and(|s| s.layout == layout && s.replaced(&output, &all));
+            tracing::info!(valid, displays = all.len(), ours_primary = output.primary, "virtual display final replacement check");
+            if !valid {
+                // The visit never started. Roll back this unfinished change
+                // instead of treating the displaced monitor as a user edit.
+                if fresh_replace {
+                    if let Some(saved) = self.saved.as_mut() {
+                        saved.applied = None;
+                    }
+                }
+                self.follow(&all, now);
+                return Err(undo(self, Failure::new(reason::REPLACE_UNAVAILABLE, "final replacement check failed"), offered));
+            }
+        }
         if !output.cloned && !output.actual().matches(&mode) {
             let f = Failure::new(reason::MODE_FAILED, format!("read back {:?}", output.actual()));
             return Err(undo(self, f, offered));
@@ -859,13 +936,14 @@ impl Manager {
         mode: DisplayMode,
         layout: VirtualDisplayLayout,
         offered: &mut Vec<DisplayMode>,
+        fresh_replace: bool,
     ) -> Result<Option<&'static str>, Failure> {
         use VirtualDisplayLayout::{Extend, Mirror, Replace, ReplaceOnly};
         let ours = self.wait_for_output()?;
         let all = self.backend.outputs()?;
         *offered = self.backend.modes(&ours.id).unwrap_or_default();
         let mut note = None;
-        let mut want = if self.alone(&all) { Extend } else { layout };
+        let mut want = if layout != ReplaceOnly && self.alone(&all) { Extend } else { layout };
         let now = self.layout_of(&ours, &all);
 
         if want == Mirror && now == Mirror && self.lease.as_ref().is_some_and(|l| l.desired == mode) {
@@ -879,16 +957,24 @@ impl Manager {
         {
             return Ok(None);
         }
-        if want == ReplaceOnly && now == ReplaceOnly && offered.contains(&mode) {
+        if !fresh_replace && want == ReplaceOnly && now == ReplaceOnly && offered.contains(&mode) {
             // The original primary stays off.
             return self.set_own_mode(mode).map(|()| None);
         }
 
         // A mode that is not possible is refused before anything changes.
         let restart = want != Mirror && self.offer(mode, offered)?;
-        // Restore original displays first so we inspect the true primary and
-        // never overwrite the original snapshot with an intermediate mode.
-        self.extend()?;
+        // A fresh replacement already recorded the original layout. Keep
+        // that snapshot across any driver restart needed to add a mode.
+        if fresh_replace {
+            self.unmirror()?;
+        } else {
+            self.extend()?;
+            if want == ReplaceOnly {
+                let saved = self.capture_replacement()?;
+                self.record_replacement(saved)?;
+            }
+        }
         if restart {
             self.restart(offered)?;
         }
@@ -1019,7 +1105,7 @@ impl Manager {
         match restarted {
             Ok(ours) => {
                 *offered = self.backend.modes(&ours.id).unwrap_or_default();
-                self.extend()
+                self.unmirror()
             }
             Err(f) => {
                 self.teardown_or_retry();
@@ -1109,7 +1195,8 @@ impl Manager {
             self.backend.pause(Duration::from_millis(700));
         }
         self.check_control()?;
-        self.backend.set_layout(layout)?;
+        let original = self.saved.as_ref().filter(|_| layout == VirtualDisplayLayout::ReplaceOnly);
+        self.backend.set_layout(layout, original.and_then(Saved::primary_path))?;
         // Accepted does not mean done: measured, Windows reported success for
         // a mirror and gave both displays another size. Look at once, and again
         // when late changes such as the scale have arrived.
@@ -1138,7 +1225,10 @@ impl Manager {
                 }
             };
             let done = ours.is_some_and(|ours| match layout {
-                VirtualDisplayLayout::Replace | VirtualDisplayLayout::ReplaceOnly => {
+                VirtualDisplayLayout::ReplaceOnly => {
+                    ours.actual() == own && original.is_some_and(|s| s.replaced(ours, &after))
+                }
+                VirtualDisplayLayout::Replace => {
                     ours.primary
                         && (ours.x, ours.y) == (0, 0)
                         && ours.actual() == own
@@ -1147,7 +1237,7 @@ impl Manager {
                 _ => ours.cloned && others(&before).all(as_asked_mirror),
             });
             if !done {
-                return Err(Failure::new(reason::FAILED, format!("Windows did something else: {after:?}")));
+                return Err(Failure::new(reason::FAILED, "Windows did not apply the requested layout"));
             }
         }
         let applied = others(&after).cloned().collect();
@@ -1172,9 +1262,13 @@ impl Manager {
             self.saved = None;
         }
         self.restore_retry = None;
+        self.unmirror()
+    }
+
+    fn unmirror(&mut self) -> Result<(), Failure> {
         if self.ours()?.cloned {
             self.check_control()?;
-            self.backend.set_layout(VirtualDisplayLayout::Extend)?;
+            self.backend.set_layout(VirtualDisplayLayout::Extend, None)?;
             if self.ours()?.cloned {
                 return Err(Failure::new(reason::FAILED, "the display still mirrors"));
             }

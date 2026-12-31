@@ -291,6 +291,8 @@ struct FlakyLedger(Arc<Mutex<FlakyState>>);
 struct FlakyState {
     enabled: bool,
     saved: Option<Saved>,
+    // Reattach the original monitor just after the 0 and 700 ms checks.
+    return_after_apply: Option<MockBackend>,
     /// Attempts to write what the other displays were that fail.
     unsavable: u32,
     unreadable: u32,
@@ -337,6 +339,15 @@ impl Ledger for FlakyLedger {
             return Err(io::Error::other("record unwritable"));
         }
         s.saved = saved.cloned();
+        if saved.is_some_and(|v| v.applied.is_some()) {
+            if let Some(mock) = s.return_after_apply.take() {
+                let mut state = mock.state();
+                let mut monitor = state.off.remove(0);
+                monitor.primary = false;
+                monitor.x = -(monitor.width as i32);
+                state.physical.push(monitor);
+            }
+        }
         Ok(())
     }
 }
@@ -818,6 +829,97 @@ fn replacing_mirrors_when_primary_supports_exact_mode_and_falls_back_to_detach_n
         assert_eq!(mock.state().physical, vec![before[1].clone()], "{fault}: secondary untouched");
         assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off, "{fault}");
         assert_eq!(mock.state().physical, before, "{fault}: fully restored");
+    }
+}
+
+#[test]
+fn replace_only_rejects_a_primary_that_returns_on_the_final_read() {
+    let mock = MockBackend::default();
+    let before = physical_before(&mock);
+    let ledger = FlakyLedger::default();
+    ledger.get().return_after_apply = Some(mock.clone());
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    let s = m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)),
+        VirtualDisplayLayout::ReplaceOnly, Instant::now());
+    assert!(ledger.get().return_after_apply.is_none());
+    assert_eq!((s.state, s.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
+    assert!(m.owner().is_none());
+    assert!(!mock.state().enabled);
+    assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn replace_only_uses_the_primary_from_before_enable_and_mode_change() {
+    for on_enable in [true, false] {
+        let mock = MockBackend::with(|s| {
+            let main = &mut s.physical[0];
+            (main.width, main.height, main.refresh_millihz) = (2560, 1440, 59_951);
+            s.becomes_primary = on_enable;
+            s.primary_after_mode = !on_enable;
+        });
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let layout = VirtualDisplayLayout::ReplaceOnly;
+        let s = m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)), layout, Instant::now());
+        assert_eq!((s.state, s.layout, s.reason), (VirtualDisplayState::Active, Some(layout), None));
+        assert!(mock.state().physical.is_empty());
+        assert!(mock.state().ours.as_ref().unwrap().primary);
+        m.shutdown();
+        assert_eq!(mock.state().physical, before);
+    }
+}
+
+#[test]
+fn promoted_virtual_display_does_not_replace_an_unrelated_secondary() {
+    let mock = two_monitors();
+    mock.state().becomes_primary = true;
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    let layout = VirtualDisplayLayout::ReplaceOnly;
+    let s = m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)), layout, Instant::now());
+    assert_eq!(s.layout, Some(layout));
+    assert_eq!(mock.state().physical, before[1..]);
+    m.shutdown();
+    assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn replace_only_keeps_the_snapshot_through_a_driver_restart() {
+    let mock = owned();
+    mock.state().becomes_primary = true;
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    let layout = VirtualDisplayLayout::ReplaceOnly;
+    let mode = DisplayMode::new(3440, 1440, 100);
+    let s = m.request_in("mac", 1, Some(mode), layout, Instant::now());
+    assert_eq!(mock.state().toggles, [true, false, true]);
+    assert_eq!(s.layout, Some(layout));
+    assert!(mock.state().physical.is_empty());
+    m.shutdown();
+    assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn replace_only_refuses_an_unknown_or_ambiguous_original_primary_before_enabling() {
+    for fault in ["missing", "unknown", "duplicate", "multiple"] {
+        let mock = two_monitors();
+        {
+            let mut s = mock.state();
+            match fault {
+                "missing" => s.physical[0].primary = false,
+                "unknown" => s.physical[0].device_path.clear(),
+                "duplicate" => s.physical[1].device_path = s.physical[0].device_path.clone(),
+                _ => s.physical[1].primary = true,
+            }
+        }
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let s = m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)),
+            VirtualDisplayLayout::ReplaceOnly, Instant::now());
+        assert_eq!((s.state, s.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
+        assert!(mock.state().toggles.is_empty());
+        assert_eq!(mock.state().physical, before);
+        assert!(m.owner().is_none());
     }
 }
 

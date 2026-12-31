@@ -331,7 +331,7 @@ impl Stream {
                 hidden: self.visibility.hidden,
                 stopping: false,
             },
-            log: log_writer(),
+            log: log_writer("Streams", "stream-", 4),
             counters: (submitted, received, dropped, DecoderMetrics::default()),
             decoder_window: DecoderWindow::Reset,
             decoder_sample: None,
@@ -956,10 +956,10 @@ impl Stream {
 
 // A slow disk cannot backlog frame delivery. Keep eight sessions, each with
 // one 4 MiB file and at most one rotated predecessor. Never log packet bodies.
-fn log_writer() -> Option<mpsc::SyncSender<String>> {
+pub(super) fn log_writer(folder: &str, prefix: &'static str, capacity: usize) -> Option<mpsc::SyncSender<String>> {
     use std::{fs, io::Write};
-    let dir = crate::platform::log_dir()?.join("Streams");
-    let (tx, rx) = mpsc::sync_channel::<String>(4);
+    let dir = crate::platform::log_dir()?.join(folder);
+    let (tx, rx) = mpsc::sync_channel::<String>(capacity);
     std::thread::Builder::new()
         .name("video-windows".into())
         .spawn(move || {
@@ -970,7 +970,7 @@ fn log_writer() -> Option<mpsc::SyncSender<String>> {
                     .map(|e| e.path())
                     .filter(|p| {
                         p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
-                            s.starts_with("stream-")
+                            s.starts_with(prefix)
                                 && s.ends_with(".jsonl")
                                 && !s.contains(".prev.")
                         })
@@ -982,7 +982,7 @@ fn log_writer() -> Option<mpsc::SyncSender<String>> {
                     let _ = fs::remove_file(stale);
                 }
                 let path = dir.join(format!(
-                    "stream-{}-{}.jsonl",
+                    "{prefix}{}-{}.jsonl",
                     chrono::Local::now().format("%Y%m%d-%H%M%S"),
                     uuid::Uuid::new_v4()
                 ));
