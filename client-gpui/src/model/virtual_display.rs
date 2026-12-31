@@ -148,6 +148,15 @@ enum LegacyRestore {
     CleanedUp,
 }
 
+/// The settled headless report can precede or follow a replacement refusal.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum AutoReplacement {
+    #[default]
+    Inactive,
+    Waiting,
+    Headless,
+}
+
 /// Per-connection state for automatic virtual display activation:
 /// - Applies saved `pref.enabled` at most once on connect.
 /// - Recovers when the Host reports `alone: true` mid-session after physical
@@ -160,8 +169,7 @@ pub struct AutoApply {
     alone_done: bool,
     manual_closed: bool,
     blocked: bool,
-    // An automatic replacement can precede the Host's settled headless report.
-    auto_replace: bool,
+    auto_replace: AutoReplacement,
     // Starting and Failed may both omit the ID of an existing lease.
     leased: bool,
     // One outstanding operation and the latest explicit intent behind it.
@@ -179,7 +187,7 @@ impl AutoApply {
     }
 
     pub fn manual_request(&mut self, mode: Option<DisplayMode>, layout: VirtualDisplayLayout) {
-        self.auto_replace = false;
+        self.auto_replace = AutoReplacement::Inactive;
         self.connect_done = true;
         self.manual_closed = mode.is_none();
         // On an older Host the same Active can mean a late report or a
@@ -239,7 +247,7 @@ impl AutoApply {
         use VirtualDisplayState::{Active, Failed, Off, Starting, Unavailable};
         self.ambiguous_layout = false;
         if status.state == Unavailable {
-            self.auto_replace = false;
+            self.auto_replace = AutoReplacement::Inactive;
             self.pending = None;
             self.queued = None;
             self.leased = false;
@@ -249,6 +257,7 @@ impl AutoApply {
         if let Some(request) = &self.pending {
             let complete = match status.state {
                 Active => {
+                    self.auto_replace = AutoReplacement::Inactive;
                     let matched = Self::matches_active(request, status);
                     self.ambiguous_layout = !matched && status.requested_layout.is_none()
                         && request.mode.is_some() && request.mode == status.requested;
@@ -268,6 +277,15 @@ impl AutoApply {
                         || (request.mode.is_none() && reason == Some("deskpane:vd_only_display"))
                 }
                 Off => {
+                    // Off does not acknowledge a start. Remember the latest
+                    // topology even while the request is still outstanding.
+                    if self.auto_replace != AutoReplacement::Inactive {
+                        self.auto_replace = if status.alone {
+                            AutoReplacement::Headless
+                        } else {
+                            AutoReplacement::Waiting
+                        };
+                    }
                     if self.restore == LegacyRestore::AwaitingOff {
                         self.restore = LegacyRestore::CleanedUp;
                     }
@@ -283,9 +301,12 @@ impl AutoApply {
         }
         match status.state {
             Failed => {
-                self.auto_replace &= !self.leased && status.display_id.is_none()
-                    && status.reason.as_deref() == Some("deskpane:vd_replace_unavailable");
-                self.blocked = true;
+                if self.leased || status.display_id.is_some()
+                    || status.reason.as_deref() != Some("deskpane:vd_replace_unavailable")
+                {
+                    self.auto_replace = AutoReplacement::Inactive;
+                }
+                self.blocked = self.auto_replace != AutoReplacement::Headless;
                 self.leased |= removable(Some(status));
                 if self.manual_closed && !removable(Some(status)) {
                     if !self.leased {
@@ -300,12 +321,12 @@ impl AutoApply {
                 }
             }
             Active | Off => {
-                if self.auto_replace && status.state == Off && status.alone {
+                if self.auto_replace != AutoReplacement::Inactive && status.state == Off && status.alone {
                     // Only a confirmed absence permits an extension after
                     // the saved replacement failed. Never retry replacement.
                     self.blocked = false;
                 }
-                self.auto_replace = false;
+                self.auto_replace = AutoReplacement::Inactive;
                 self.leased = status.state == Active;
                 if !self.leased && self.manual_closed {
                     self.queued = None;
@@ -373,12 +394,24 @@ impl AutoApply {
             }
             self.checked_active = true;
         }
-        let action = on_connect(status, pref, can_manage);
+        // The Host reports absence once. Consume it only when control
+        // permits the recovery, without waiting for a duplicate Off.
+        let recover = self.auto_replace == AutoReplacement::Headless
+            && status.is_some_and(|s| s.state == VirtualDisplayState::Failed);
+        let action = if recover && can_manage {
+            OnConnect::Start(VirtualDisplayLayout::Extend)
+        } else {
+            on_connect(status, pref, can_manage)
+        };
         match action {
             OnConnect::Start(layout) => {
-                self.auto_replace = layout == VirtualDisplayLayout::ReplaceOnly && !self.leased;
+                self.auto_replace = if layout == VirtualDisplayLayout::ReplaceOnly && !self.leased {
+                    AutoReplacement::Waiting
+                } else {
+                    AutoReplacement::Inactive
+                };
                 self.connect_done = true;
-                self.alone_done = status.is_some_and(|s| s.alone);
+                self.alone_done = recover || status.is_some_and(|s| s.alone);
                 self.pending = Some(VirtualDisplayRequest { mode: Some(pref.mode), layout, exit: false });
             }
             OnConnect::Done => self.blocked = true,
@@ -654,6 +687,50 @@ mod tests {
         assert!(auto.observe_status(&failed));
         auto.observe_status(&headless);
         assert!(auto.next_request(Some(&headless), pref, true).is_none());
+    }
+
+    #[test]
+    fn headless_report_during_auto_replace_survives_until_refusal_only_while_valid() {
+        use VirtualDisplayLayout::{Extend, ReplaceOnly};
+        use VirtualDisplayState::{Failed, Off, Starting};
+        let pref = VirtualDisplayPreference { enabled: true, layout: ReplaceOnly, ..Default::default() };
+        let initial = status(Off);
+        let headless = none(Off);
+        let failed = VirtualDisplayStatus {
+            requested: Some(pref.mode),
+            reason: Some("deskpane:vd_replace_unavailable".into()),
+            ..status(Failed)
+        };
+        for event in ["none", "monitor returns", "manual close", "return before control", "other failure"] {
+            let mut auto = AutoApply::default();
+            auto.observe_status(&initial);
+            assert_eq!(auto.next_request(Some(&initial), pref, true).unwrap().layout, ReplaceOnly);
+            assert!(!auto.observe_status(&headless));
+            assert!(auto.next_request(Some(&headless), pref, true).is_none());
+            assert!(!auto.observe_status(&status(Starting)));
+            let mut reply = failed.clone();
+            match event {
+                "monitor returns" => { auto.observe_status(&initial); }
+                "manual close" => auto.manual_request(None, Extend),
+                "other failure" => reply.reason = Some("deskpane:vd_mode_failed".into()),
+                _ => {}
+            }
+            auto.observe_status(&reply);
+            assert!(auto.next_request(Some(&reply), pref, false).is_none());
+            let latest = if event == "return before control" {
+                auto.observe_status(&initial);
+                &initial
+            } else {
+                &reply
+            };
+            let request = auto.next_request(Some(latest), pref, true);
+            if event == "none" {
+                assert_eq!(request, Some(VirtualDisplayRequest { mode: Some(pref.mode), layout: Extend, exit: false }));
+            } else {
+                assert!(request.is_none(), "{event}");
+            }
+            assert!(auto.next_request(Some(latest), pref, true).is_none());
+        }
     }
 
     #[test]

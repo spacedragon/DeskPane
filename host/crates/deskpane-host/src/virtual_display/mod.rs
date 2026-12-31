@@ -792,15 +792,14 @@ impl Manager {
                 return Err(plain(f));
             }
         }
-        // Only discard the applied marker for a new replacement. An already
-        // committed replacement still needs its user-edit guard on exit.
-        let previous_extension = self.lease.as_ref()
-            .filter(|l| existing && layout == VirtualDisplayLayout::ReplaceOnly
-                && self.saved.is_none() && l.layout == VirtualDisplayLayout::Extend)
-            .map(|l| l.desired);
+        let mut offered = Vec::new();
+        let mut switched_from = None;
+        let arranged = self.arrange(mode, layout, &mut offered, fresh_replace, &mut switched_from);
         let undo = |this: &mut Self, mut f: Failure, modes: Vec<DisplayMode>| {
+            // Only discard the applied marker for this attempt's snapshot.
+            // A committed replacement still needs its user-edit guard on exit.
             if let Some(saved) = this.saved.as_mut().filter(|s| {
-                (fresh_replace || previous_extension.is_some()) && s.layout == VirtualDisplayLayout::ReplaceOnly
+                (fresh_replace || switched_from.is_some()) && s.layout == VirtualDisplayLayout::ReplaceOnly
             }) {
                 if saved.applied.take().is_some() {
                     // A late topology change belongs to this unfinished switch.
@@ -812,7 +811,7 @@ impl Manager {
             }
             if created {
                 this.teardown_or_retry();
-            } else if let Some(previous) = previous_extension.filter(|_| this.saved.is_some() && this.restore_retry.is_none()) {
+            } else if let Some(previous) = switched_from {
                 if let Err(rf) = this.restore_extension(previous) {
                     this.restore_retry = Some(now + CLEANUP_RETRY);
                     f = Failure::new(reason::RESTORE_FAILED, rf.detail);
@@ -826,8 +825,7 @@ impl Manager {
             }
             (f, modes)
         };
-        let mut offered = Vec::new();
-        let note = match self.arrange(mode, layout, &mut offered, fresh_replace) {
+        let note = match arranged {
             Ok(note) => note,
             Err(f) => return Err(undo(self, f, offered)),
         };
@@ -932,13 +930,15 @@ impl Manager {
     ///   falling back to `Extend` with `MIRROR_UNAVAILABLE` if impossible.
     /// - `Extend`: extends the desktop beside existing displays.
     ///
-    /// `offered` gets the modes of the display.
+    /// `offered` gets the modes of the display. `switched_from` records the
+    /// previous mode only when this switch creates a new replacement snapshot.
     fn arrange(
         &mut self,
         mode: DisplayMode,
         layout: VirtualDisplayLayout,
         offered: &mut Vec<DisplayMode>,
         fresh_replace: bool,
+        switched_from: &mut Option<DisplayMode>,
     ) -> Result<Option<&'static str>, Failure> {
         use VirtualDisplayLayout::{Extend, Mirror, Replace, ReplaceOnly};
         let ours = self.wait_for_output()?;
@@ -975,6 +975,11 @@ impl Manager {
             if want == ReplaceOnly {
                 let saved = self.capture_replacement()?;
                 self.record_replacement(saved)?;
+                // The old lease may have mirrored or replaced the primary.
+                // Preserve the visible mode independently of the layout record.
+                *switched_from = self.lease.as_ref().map(|lease| {
+                    offered.iter().copied().find(|m| ours.actual().matches(m)).unwrap_or(lease.desired)
+                });
             }
         }
         if restart {
@@ -1031,18 +1036,10 @@ impl Manager {
 
         if want == ReplaceOnly {
             self.set_own_mode(mode)?;
-            return match self.take_over(ReplaceOnly, None) {
-                Ok(()) => Ok(None),
-                Err(f) => {
-                    tracing::warn!("replace_only detach failed: {}", f.detail);
-                    if let Err(rf) = self.extend() {
-                        tracing::error!("the other displays are not back: {}", rf.detail);
-                        self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
-                        return Err(Failure::new(reason::RESTORE_FAILED, rf.detail));
-                    }
-                    Err(Failure::new(reason::REPLACE_UNAVAILABLE, f.detail))
-                }
-            };
+            // Let apply undo both the layout and the mode together on failure.
+            self.take_over(ReplaceOnly, None)
+                .map_err(|f| Failure::new(reason::REPLACE_UNAVAILABLE, f.detail))?;
+            return Ok(None);
         }
 
         // Explicit Mirror: try closest shared mode; fall back to Extend with MIRROR_UNAVAILABLE.

@@ -851,16 +851,19 @@ fn headless_extension_stays_visible_when_explicit_replacement_is_refused() {
 }
 
 #[test]
-fn failed_replacement_restores_the_existing_extension_before_reporting_failure() {
-    use VirtualDisplayLayout::{Extend, ReplaceOnly};
-    for primary_returns in [false, true] {
+fn failed_replacement_restores_monitors_before_reporting_failure_and_on_exit() {
+    use VirtualDisplayLayout::{Extend, Mirror, Replace, ReplaceOnly};
+    for (initial, primary_returns) in [Extend, Mirror, Replace].into_iter()
+        .flat_map(|layout| [(layout, false), (layout, true)])
+    {
         let mock = two_monitors();
         let before = physical_before(&mock);
         let ledger = FlakyLedger::default();
         let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
-        let mode = DisplayMode::new(2560, 1440, 60);
-        let active = m.request_in("mac", 1, Some(mode), Extend, Instant::now());
-        assert_eq!(active.state, VirtualDisplayState::Active);
+        // At 120 Hz Replace must detach the primary instead of mirroring it.
+        let mode = DisplayMode::new(2560, 1440, if initial == Replace { 120 } else { 60 });
+        let active = m.request_in("mac", 1, Some(mode), initial, Instant::now());
+        assert_eq!((active.state, active.layout), (VirtualDisplayState::Active, Some(initial)));
         let extension = mock.state().ours.clone();
         if primary_returns {
             ledger.get().return_after_apply = Some(mock.clone());
@@ -869,17 +872,40 @@ fn failed_replacement_restores_the_existing_extension_before_reporting_failure()
         }
         let failed = m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)), ReplaceOnly, Instant::now());
         assert_eq!((failed.state, failed.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
-        assert_eq!(mock.state().physical, before);
-        assert_eq!(mock.state().ours, extension);
+        assert_eq!(mock.state().physical, before, "from {initial:?}, primary returned: {primary_returns}");
+        if initial == Extend {
+            assert_eq!(mock.state().ours, extension);
+        }
         assert_eq!(mock.state().toggles, [true]);
         assert_eq!(m.owner(), Some("mac"));
         assert_eq!((failed.layout, failed.actual), (Some(Extend), active.actual));
         assert_eq!(m.current().requested, Some(mode));
         assert!(ledger.get().saved.is_none());
         m.shutdown();
-        assert_eq!(mock.state().physical, before);
+        assert_eq!(mock.state().physical, before, "after exit from {initial:?}");
         assert!(!mock.state().enabled);
     }
+}
+
+#[test]
+fn refused_detach_restores_the_previous_mode_before_the_next_tick() {
+    let mock = two_monitors();
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    let now = Instant::now();
+    let original = DisplayMode::new(2560, 1440, 60);
+    let wanted = DisplayMode::new(3840, 2160, 60);
+    let active = m.request("mac", Some(original), now);
+    assert_eq!(active.state, VirtualDisplayState::Active);
+    mock.state().refuses_replace = true;
+    let failed = m.request_in("mac", 0, Some(wanted), VirtualDisplayLayout::ReplaceOnly, now);
+    assert_eq!((failed.state, failed.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
+    assert_eq!(failed.requested, Some(wanted));
+    assert_eq!(failed.actual, active.actual);
+    assert_eq!(m.current().requested, Some(original));
+    assert!(mock.state().ours.as_ref().unwrap().actual().matches(&original));
+    assert_eq!(mock.state().physical, before);
+    assert_eq!(mock.state().toggles, [true]);
 }
 
 #[test]
