@@ -146,6 +146,9 @@ fn offline_app(run: impl FnOnce(&mut TestAppContext, &gpui_kit::Entity<AppContro
         }).unwrap()).unwrap();
         c.use_files(dir.path().join("prefs"), hosts);
         c.prefs.initialize_profiles(&c.store_data.hosts, Default::default());
+        // The test pipe accepts only desktop handshakes. A background
+        // snapshot connection would consume the next reconnect slot.
+        c.prefs.skip_last_picture = true;
         c.host_client = Arc::new(client);
         c.local_clipboard = Box::new(Fake::default());
         c.clipboard_owner = ClipboardOwner::new(Some(dir.path().join("owner")));
@@ -1234,6 +1237,7 @@ fn automatic_redial_keeps_a_hotplugged_card_cursor_independent_of_network_video(
         assert!(matches!(c.video_router.on_host_connected(
             TransportKind::Iroh, true, false, c.external_capture_card_count(),
         ), crate::model::state::HostConnectedVideoAction::KeepLocal));
+        assert!(net.peers.is_empty());
         advance_retry(c, 4);
         let (_link, _) = net.accept(c, cx, Host::new(), 120_000);
         assert_eq!(c.active_video_device_id(), Some("card"));

@@ -458,6 +458,26 @@ fn cursor_handoffs(page: &mut Page, host: &mut Host) {
     expect(page, &[RemoteOnly, LocalSynced, RemoteOnly]);
     open(page, ControlState::Controlling);
     expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced]);
+    // Register a competing single window on this same Host. The desktop
+    // receives the actual revocation over QUIC and changes the live cursor.
+    let registry = &host.runtime().remote_apps;
+    let (_app, grant, _cancel) = registry.register_app(
+        "window".into(), "other".into(), "win:2".into(), Some(29),
+    ).unwrap();
+    assert!(grant.borrow().read_only);
+    registry.takeover("other").unwrap();
+    expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, RemoteOnly]);
+    page.ctrl.update(page.cx, |c, _| {
+        assert!(!c.host_control_enabled && c.input_controller.user_control_enabled);
+        // The mock producer sends statuses only. Model the next presentation
+        // at the same boundary the decoder uses for the first usable picture.
+        assert!(c.input_controller.set_video_signal_active(true).is_empty());
+        assert!(!grant.borrow().read_only);
+        assert_eq!(registry.controller_client_id().as_deref(), Some("other"));
+        c.set_control_state(ControlState::Controlling);
+    });
+    expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, RemoteOnly, LocalSynced]);
+    assert!(grant.borrow().read_only);
     assert_eq!(video.starts.load(SeqCst), 1);
     assert_eq!(video.stops.load(SeqCst), 0);
 
@@ -471,7 +491,7 @@ fn cursor_handoffs(page: &mut Page, host: &mut Host) {
         assert_eq!(c.cursor_state.mode, CursorMode::RemoteOnly);
         c.choose_source(Surface::Session, None);
     });
-    expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, LocalSynced]);
+    expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, LocalSynced]);
     page.ctrl.update(page.cx, |c, cx| c.exit_desktop_session("test", cx));
 }
 
