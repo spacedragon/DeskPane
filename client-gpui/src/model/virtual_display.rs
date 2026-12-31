@@ -117,9 +117,25 @@ pub fn on_connect(
         VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => OnConnect::Done,
         VirtualDisplayState::Off if can_manage && pref.enabled => OnConnect::Start(pref.layout),
         VirtualDisplayState::Off if can_manage && status.alone => OnConnect::Start(VirtualDisplayLayout::Extend),
-        // A display that is there may be one of an earlier visitor, which
-        // goes soon.
+        // A reconnect may keep an extension even if the original request
+        // asked for replacement while the Host had no physical monitor.
+        VirtualDisplayState::Active if can_manage && pref.enabled && status.display_id.is_some()
+            && !status.alone && !accepts_layout(pref.layout, status) => OnConnect::Start(pref.layout),
         VirtualDisplayState::Active | VirtualDisplayState::Starting | VirtualDisplayState::Off => OnConnect::Wait,
+    }
+}
+
+/// Compare the visible layout, allowing the Host's documented fallbacks.
+/// A detached display or an unknown layout gives no evidence of a mismatch.
+fn accepts_layout(wanted: VirtualDisplayLayout, status: &VirtualDisplayStatus) -> bool {
+    use VirtualDisplayLayout::{Extend, Mirror, Replace};
+    match status.layout {
+        None => true,
+        Some(layout) if wanted == layout => true,
+        Some(Mirror) => wanted == Replace,
+        Some(Extend) => status.alone || (wanted == Mirror
+            && matches!(status.reason.as_deref(), Some("deskpane:vd_mirror_unavailable" | "deskpane:vd_restore_failed"))),
+        _ => false,
     }
 }
 
@@ -142,6 +158,7 @@ enum LegacyRestore {
 #[derive(Debug, Default)]
 pub struct AutoApply {
     connect_done: bool,
+    checked_active: bool,
     alone_done: bool,
     manual_closed: bool,
     blocked: bool,
@@ -204,7 +221,6 @@ impl AutoApply {
     /// necessarily the one requested. Mirror may explicitly fall back to
     /// Extend, Replace can mirror, and a headless Host can only extend.
     fn matches_active(request: &VirtualDisplayRequest, status: &VirtualDisplayStatus) -> bool {
-        use VirtualDisplayLayout::{Extend, Mirror, Replace};
         if request.mode.is_none() || request.mode != status.requested {
             return false;
         }
@@ -212,14 +228,7 @@ impl AutoApply {
             return layout == request.layout;
         }
         // Older Hosts report only the actual layout.
-        match status.layout {
-            None => true, // Detached or legacy display with no layout.
-            Some(layout) if request.layout == layout => true,
-            Some(Mirror) => request.layout == Replace,
-            Some(Extend) => status.alone || (request.layout == Mirror
-                && matches!(status.reason.as_deref(), Some("deskpane:vd_mirror_unavailable" | "deskpane:vd_restore_failed"))),
-            _ => false,
-        }
+        accepts_layout(request.layout, status)
     }
 
     /// Whether this status can advance the queue. An ID-less failure
@@ -346,6 +355,14 @@ impl AutoApply {
             return OnConnect::Wait;
         }
         let pref = VirtualDisplayPreference { enabled: pref.enabled && !self.connect_done, ..pref };
+        // Check a resumed display once, without overriding later Windows
+        // changes. Keep Off eligible if a previous visitor's lease expires.
+        if can_manage && status.is_some_and(|s| s.state == VirtualDisplayState::Active && s.display_id.is_some()) {
+            if self.checked_active {
+                return OnConnect::Wait;
+            }
+            self.checked_active = true;
+        }
         let action = on_connect(status, pref, can_manage);
         match action {
             OnConnect::Start(layout) => {
@@ -771,6 +788,62 @@ mod tests {
         let mut pending = status(VirtualDisplayState::Failed);
         pending.reason = Some(CLEANUP_PENDING.into());
         assert!(removable(Some(&pending)));
+    }
+
+    #[test]
+    fn resumed_layout_uses_the_visible_result_once_control_is_available() {
+        use VirtualDisplayLayout::{Extend, Replace, ReplaceOnly};
+        let pref = VirtualDisplayPreference { enabled: true, layout: ReplaceOnly, ..Default::default() };
+        // A headless start can echo the saved layout even though the
+        // desktop still extends after the monitor comes back.
+        for echo in [None, Some(Extend), Some(ReplaceOnly)] {
+            let active = VirtualDisplayStatus {
+                display_id: Some("DISPLAY59".into()), requested: Some(pref.mode),
+                requested_layout: echo, layout: Some(Extend), ..status(VirtualDisplayState::Active)
+            };
+            let mut auto = AutoApply::default();
+            assert!(auto.observe_status(&active));
+            assert!(auto.next_request(Some(&active), pref, false).is_none());
+            let request = auto.next_request(Some(&active), pref, true).unwrap();
+            assert_eq!((request.mode, request.layout), (Some(pref.mode), ReplaceOnly));
+            auto.observe_status(&active);
+            assert!(auto.next_request(Some(&active), pref, true).is_none());
+            let replaced = VirtualDisplayStatus {
+                requested_layout: echo.map(|_| ReplaceOnly), layout: Some(ReplaceOnly), ..active.clone()
+            };
+            assert!(auto.observe_status(&replaced));
+            assert!(auto.next_request(Some(&replaced), pref, true).is_none());
+            assert_eq!(on_connect(Some(&active), VirtualDisplayPreference { layout: Replace, ..pref }, true),
+                OnConnect::Start(Replace));
+        }
+    }
+
+    #[test]
+    fn resumed_display_preserves_fallbacks_and_later_monitor_changes() {
+        use VirtualDisplayLayout::{Extend, Mirror, Replace, ReplaceOnly};
+        let pref = VirtualDisplayPreference { enabled: true, layout: ReplaceOnly, ..Default::default() };
+        let extended = VirtualDisplayStatus {
+            display_id: Some("DISPLAY59".into()), requested: Some(pref.mode),
+            layout: Some(Extend), ..status(VirtualDisplayState::Active)
+        };
+        assert_eq!(on_connect(Some(&extended), VirtualDisplayPreference::default(), true), OnConnect::Wait);
+        for (layout, initial) in [
+            (ReplaceOnly, VirtualDisplayStatus { alone: true, ..extended.clone() }),
+            (ReplaceOnly, VirtualDisplayStatus { layout: Some(ReplaceOnly), ..extended.clone() }),
+            (Replace, VirtualDisplayStatus { layout: Some(Mirror), ..extended.clone() }),
+            (Mirror, VirtualDisplayStatus { reason: Some("deskpane:vd_mirror_unavailable".into()), ..extended.clone() }),
+        ] {
+            let pref = VirtualDisplayPreference { layout, ..pref };
+            let mut auto = AutoApply::default();
+            for report in [&initial, &extended] {
+                assert!(auto.observe_status(report));
+                assert!(auto.next_request(Some(report), pref, true).is_none());
+            }
+            // A different visitor's display can still expire after connect.
+            let off = status(VirtualDisplayState::Off);
+            assert!(auto.observe_status(&off));
+            assert_eq!(auto.next_request(Some(&off), pref, true).unwrap().layout, layout);
+        }
     }
 
     #[test]
