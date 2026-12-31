@@ -59,12 +59,15 @@ impl WindowAudio {
             return (reorder.drain(packet, now), reorder.deadline);
         }
         let mut out = Vec::new();
-        for frame in self.pending.drain(..).map(|(_, frame)| frame).chain(packet) {
+        for (arrived, frame) in self.pending.drain(..) {
             if (frame.0.kind == MediaKind::PcmAudio) == *pcm {
-                out.extend(reorder.drain(Some(frame), now));
+                // Judge jump evidence at arrival, but start the playout
+                // deadline only once the player is ready.
+                reorder.accept(frame, arrived);
+                out.extend(reorder.drain(None, now));
             }
         }
-        out.extend(reorder.drain(None, now));
+        out.extend(reorder.drain(packet, now));
         (out, reorder.deadline)
     }
 }
@@ -375,6 +378,46 @@ mod legacy {
             vec![0; 48],
         ));
         audio.drain(packet, now).0.into_iter().map(|(h, _)| h.frame_seq).collect()
+    }
+
+    fn replay(packets: &[(u64, u16)], running_ms: u64) -> Vec<u16> {
+        let mut audio = WindowAudio::default();
+        audio.starting();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut played = Vec::new();
+        let split = packets.partition_point(|&(ms, _)| ms < running_ms);
+        for &(ms, seq) in &packets[..split] {
+            assert!(deliver(&mut audio, Some(seq), at(ms)).is_empty());
+        }
+        audio.confirm(53, false, None);
+        played.extend(deliver(&mut audio, None, at(running_ms)));
+        for &(ms, seq) in &packets[split..] {
+            played.extend(deliver(&mut audio, Some(seq), at(ms)));
+        }
+        let end = running_ms.max(packets.last().unwrap().0);
+        played.extend(deliver(&mut audio, None, at(end + 8)));
+        played
+    }
+
+    #[test]
+    fn delayed_running_does_not_turn_old_packets_into_a_fresh_jump() {
+        let packets = [(0, 1000), (5, 1001), (115, 1002), (120, 1)];
+        let played = [0, 110, 125].map(|running_ms| replay(&packets, running_ms));
+        assert_eq!(played, [vec![1], vec![1], vec![1]]);
+    }
+
+    #[test]
+    fn buffered_jump_keeps_the_inclusive_hundred_millisecond_limit() {
+        for running_ms in [0, 125] {
+            assert_eq!(replay(&[(0, 1000), (5, 1002), (100, 1001)], running_ms), [1000, 1001, 1002]);
+            assert!(replay(&[(0, 1000), (5, 1001), (101, 1002)], running_ms).is_empty());
+        }
+    }
+
+    #[test]
+    fn pending_packets_can_fill_a_gap_before_playout_starts() {
+        assert_eq!(replay(&[(0, 2), (10, 3), (15, 1)], 125), [1, 2, 3]);
     }
 
     #[test]
