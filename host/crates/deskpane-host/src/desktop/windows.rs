@@ -844,8 +844,8 @@ unsafe extern "system" fn clipboard_wnd_proc(
 }
 
 /// Passes on the files or the text on the clipboard. False if they are there
-/// but another program holds the clipboard. `first` for the first look at a
-/// copy.
+/// but another program holds the clipboard, or the owner has not rendered
+/// the text yet. `first` for the first look at a copy.
 unsafe fn report_copy(first: bool) -> bool {
     // Include file precedence and CloseClipboard in the sample. A switch
     // during either operation cannot give old text a new sequence.
@@ -882,8 +882,11 @@ unsafe fn report_copy(first: bool) -> bool {
             tx.send(stamp, value);
             true
         }
-        // Only OpenClipboard can fail here.
-        Err(_) if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 => {
+        // The format is offered but the text is not there yet: either
+        // OpenClipboard failed, or the owner renders on demand and returned
+        // a null handle. Look again, as for a busy clipboard, instead of
+        // dropping the copy. A clipboard with no text format ends here.
+        Ok(None) | Err(_) if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 => {
             // The foreground relay reads on its own from this hint.
             if first {
                 selection::text_busy(stamp);

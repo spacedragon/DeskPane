@@ -155,7 +155,7 @@ impl Selection {
         self,
         sequence: impl Fn() -> u32,
         own: impl Fn() -> bool,
-        read: impl FnOnce() -> Option<T>,
+        read: &mut (dyn FnMut() -> Option<T> + '_),
     ) -> Option<T> {
         if sequence() != self.0.get() || own() {
             return None;
@@ -172,7 +172,7 @@ impl Selection {
         current: impl Fn() -> u32,
         mut open: impl FnMut() -> Option<G>,
         pause: impl Fn(),
-        read: impl FnOnce() -> Option<T>,
+        mut read: impl FnMut() -> Option<T>,
     ) -> Option<T> {
         for attempt in 0..attempts {
             if attempt != 0 {
@@ -182,7 +182,12 @@ impl Selection {
                 break;
             }
             if let Some(_guard) = open() {
-                return self.read(current, || false, read);
+                // A null handle is "not yet", like a busy clipboard: the
+                // owner renders on demand. Keep looking while this
+                // selection still stands, instead of dropping the copy.
+                if let Some(value) = self.read(current, || false, &mut read) {
+                    return Some(value);
+                }
             }
         }
         None
@@ -192,7 +197,7 @@ impl Selection {
         self,
         kind: Kind,
         authorized: impl Fn() -> bool,
-        read: impl FnOnce() -> Option<T>,
+        mut read: impl FnMut() -> Option<T>,
     ) -> Option<T> {
         // Busy text is reported again. An image is not, and another program
         // can take a while over a large one.
