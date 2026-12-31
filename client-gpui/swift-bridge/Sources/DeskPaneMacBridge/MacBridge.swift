@@ -194,10 +194,15 @@ private struct AudioSnapshotDTO: Codable {
 
 private final class MacCursorHelper {
     private lazy var transparentCursor: NSCursor = Self.makeTransparentCursor()
-    private var hiddenActive = false
+    private(set) var hiddenActive = false
     private var cursorMonitor: Any?
 
     func setHidden(_ hidden: Bool) {
+        // Record bridge decisions synchronously without touching AppKit in tests.
+        if isolated {
+            hiddenActive = hidden
+            return
+        }
         let apply = { [weak self] in
             guard let self else { return }
             self.hiddenActive = hidden
@@ -217,17 +222,7 @@ private final class MacCursorHelper {
     }
 
     func forceRestoreImmediately() {
-        let apply = { [weak self] in
-            guard let self else { return }
-            self.hiddenActive = false
-            self.removeCursorMonitor()
-            NSCursor.arrow.set()
-        }
-        if Thread.isMainThread {
-            apply()
-        } else {
-            DispatchQueue.main.async(execute: apply)
-        }
+        setHidden(false)
     }
 
     private func installCursorMonitorIfNeeded() {
@@ -292,7 +287,7 @@ private final class MacBridgeController {
     private let networkAudioPlayer: NetworkAudioPlayer
     /// Independent per-window isolated audio players (`1..=65534`) for single-application sessions.
     private var streamAudioPlayers: [UInt16: NetworkAudioPlayer] = [:]
-    private let cursorHelper = MacCursorHelper()
+    fileprivate let cursorHelper = MacCursorHelper()
 
     // Hot-plug & app focus observers
     private var observers: [NSObjectProtocol] = []
@@ -1007,18 +1002,17 @@ private final class MacBridgeController {
     }
 
     func setWindowActive(_ active: Bool) {
+        // Main and desktop windows can report a late blur after another
+        // window has claimed the shared cursor. Only update audio here.
         guard let audioController else { return }
         audioController.setWindowActive(active)
         networkAudioPlayer.setMuted(audioController.effectiveMuted)
-        if !active {
-            cursorHelper.forceRestoreImmediately()
-        }
     }
 
     // MARK: - Cursor & Raw Key Capture (IME Bypass)
 
     func setCursorHidden(_ hidden: Bool) {
-        guard devicesEnabled else { return }
+        guard devicesEnabled || isolated else { return }
         cursorHelper.setHidden(hidden)
     }
 
@@ -1202,16 +1196,11 @@ private final class MacBridgeController {
             self.audioController?.setWindowActive(true)
             self.emitEvent(kind: 5, payload: "become_active")
         }
-        let resignWin = center.addObserver(
-            forName: NSWindow.didResignKeyNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.cursorHelper.forceRestoreImmediately()
-        }
 
+        // GPUI releases each window's own cursor on blur. Only app-wide
+        // deactivation can safely restore it regardless of the current owner.
         lock.lock()
-        observers = [conn, disc, resignApp, becomeApp, resignWin]
+        observers = [conn, disc, resignApp, becomeApp]
         lock.unlock()
     }
 
@@ -1901,6 +1890,14 @@ public func dp_mac_set_cursor_hidden(_ handle: UnsafeMutableRawPointer?, _ hidde
     let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
     controller.setCursorHidden(hidden != 0)
 }
+
+#if DESKPANE_ISOLATED_TESTS
+@_cdecl("dp_mac_test_cursor_hidden")
+public func dp_mac_test_cursor_hidden(_ handle: UnsafeMutableRawPointer) -> UInt8 {
+    let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
+    return controller.cursorHelper.hiddenActive ? 1 : 0
+}
+#endif
 
 @_cdecl("dp_mac_set_key_capture")
 public func dp_mac_set_key_capture(

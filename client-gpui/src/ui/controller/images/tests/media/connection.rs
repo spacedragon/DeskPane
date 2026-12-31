@@ -1184,27 +1184,45 @@ fn remote_cursor_owner_survives_late_blur_desktop_exit_and_reactivation() {
         use crate::ui::controller::RemoteCursor;
         use std::rc::Rc;
         let (first, second) = (Rc::new(RemoteCursor::default()), Rc::new(RemoteCursor::default()));
+        let check_cursor = |c: &AppController, hidden: bool| {
+            assert_eq!(c.should_hide_cursor(), hidden);
+            #[cfg(deskpane_isolated_tests)]
+            assert_eq!(c.bridge.test_cursor_hidden(), hidden, "Swift cursor state");
+        };
+        first.moved_inside();
+        first.hidden.set(true);
         c.set_remote_cursor_hidden(&first, "host", true);
-        assert!(c.should_hide_cursor());
+        check_cursor(c, true);
         second.moved_inside();
         second.hidden.set(true);
         c.set_remote_cursor_hidden(&second, "host", true);
         c.set_remote_cursor_hidden(&first, "host", false);
         c.set_session_window_focused(false);
-        assert!(c.should_hide_cursor());
+        check_cursor(c, true);
+        c.bridge.set_window_active(false); // A late main-window blur.
+        check_cursor(c, true);
         c.set_session_window_focused(true);
-        assert!(c.should_hide_cursor());
+        check_cursor(c, true);
         c.exit_desktop_session("test", cx);
-        assert!(c.should_hide_cursor());
-        c.handle_bridge_event(crate::bridge::BridgeEvent::WindowEvent("cursor_restored_outside_window".into()), cx);
-        assert!(!c.should_hide_cursor() && !second.hidden.get());
-        second.hover(true);
-        assert!(!second.over_frame.get(), "a stale hover cannot reclaim the native cursor");
-        assert!(second.moved_inside());
-        c.set_remote_cursor_hidden(&second, "host", true);
-        assert!(c.should_hide_cursor());
+        check_cursor(c, true);
+        for event in ["cursor_restored_outside_window", "resign_active"] {
+            // Both notifications arrive after the native side restored the arrow.
+            c.bridge.set_cursor_hidden(false);
+            c.handle_bridge_event(crate::bridge::BridgeEvent::WindowEvent(event.into()), cx);
+            check_cursor(c, false);
+            assert!(!second.hidden.get());
+            if event == "resign_active" {
+                c.handle_bridge_event(crate::bridge::BridgeEvent::WindowEvent("become_active".into()), cx);
+            }
+            second.hover(true);
+            assert!(!second.over_frame.get(), "a stale hover cannot reclaim the native cursor");
+            assert!(second.moved_inside());
+            second.hidden.set(true);
+            c.set_remote_cursor_hidden(&second, "host", true);
+            check_cursor(c, true);
+        }
         c.set_remote_cursor_hidden(&second, "host", false);
-        assert!(!c.should_hide_cursor());
+        check_cursor(c, false);
     });
 }
 
