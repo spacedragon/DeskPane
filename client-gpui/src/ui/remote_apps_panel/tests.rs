@@ -518,10 +518,10 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
             tokio::spawn(async move {
                 use deskpane_protocol::{MessageBody, read_message, write_message};
                 while let Ok(Some(msg)) = read_message(&mut replies).await {
-                    if matches!(msg.body, MessageBody::RemoteAppQuitResult(_)) {
-                        if held.send(()).await.is_err() || paused.recv().await.is_err() {
-                            break;
-                        }
+                    if matches!(msg.body, MessageBody::RemoteAppQuitResult(_))
+                        && (held.send(()).await.is_err() || paused.recv().await.is_err())
+                    {
+                        break;
                     }
                     if write_message(&mut view, &msg).await.is_err() {
                         break;
@@ -916,6 +916,19 @@ fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
     ))).unwrap();
     wait_for(&|| session.current_epoch() == Some(next));
     assert!(session.video_running(), "the early recovery IDR must survive control lag");
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| v.input_frame()), Some((next, 640, 360)));
+
+    // The GPUI event pump may also lag the frame poller. Replaying its
+    // queued snapshots must not permanently retire the static keyframe.
+    use crate::remote_app::RemoteAppSessionEvent::StateUpdated;
+    let mut late = session.summary();
+    late.lifecycle = RemoteAppLifecycleState::Unavailable;
+    view.update(cx, |v, cx| v.apply_event(StateUpdated(late), cx));
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| v.input_frame()), None);
+    view.update(cx, |v, cx| v.apply_event(StateUpdated(session.summary()), cx));
     cx.executor().advance_clock(Duration::from_millis(50));
     cx.run_until_parked();
     assert_eq!(view.update(cx, |v, _| v.input_frame()), Some((next, 640, 360)));

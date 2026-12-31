@@ -134,6 +134,7 @@ fn map_gpui_key(name: &str) -> Option<KeyCode> {
 }
 
 struct RenderedFrame {
+    sequence: u64,
     epoch: u32,
     pixel_buffer: PixelBuffer,
     width: u32,
@@ -261,7 +262,6 @@ impl RemoteAppWindowView {
         #[cfg(test)]
         let frame_polling_task = frame_polling.clone();
         let frame_task = cx.spawn(async move |weak, cx| {
-            let mut last_seq = 0u64;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
@@ -274,32 +274,30 @@ impl RemoteAppWindowView {
                 if session.is_disconnected() {
                     break;
                 }
-                let latest = session.with_current_frame(|frame| {
-                    (frame.sequence != last_seq).then(|| (frame.sequence, RenderedFrame {
-                        epoch: (frame.sequence >> 16) as u32,
-                        pixel_buffer: frame.pixel_buffer.0.clone(),
-                        width: frame.width,
-                        height: frame.height,
-                    }))
-                }).flatten();
-                if let Some((seq, rendered)) = latest {
-                    if session.current_epoch() == Some(rendered.epoch) {
-                        last_seq = seq;
-                        let ok = weak
-                            .update(cx, |this, cx| {
-                                this.current_frame = Some(rendered);
-                                cx.notify();
-                            })
-                            .is_ok();
-                        if !ok {
-                            break;
+                // A delayed UI event can clear the submitted frame after
+                // the next run's only IDR was rendered. Deduplicate against
+                // the frame the view still owns, so it can be restored.
+                if weak.update(cx, |this, cx| {
+                    let latest = session.with_current_frame(|frame| {
+                        if this.current_frame.as_ref().is_some_and(|old| old.sequence == frame.sequence) {
+                            return None;
                         }
+                        Some(RenderedFrame {
+                            sequence: frame.sequence,
+                            epoch: (frame.sequence >> 16) as u32,
+                            pixel_buffer: frame.pixel_buffer.0.clone(),
+                            width: frame.width,
+                            height: frame.height,
+                        })
+                    }).flatten();
+                    if let Some(rendered) = latest
+                        && session.current_epoch() == Some(rendered.epoch)
+                    {
+                        this.current_frame = Some(rendered);
+                        cx.notify();
                     }
-                } else {
-                    let still_alive = weak.upgrade().is_some();
-                    if !still_alive {
-                        break;
-                    }
+                }).is_err() {
+                    break;
                 }
             }
             #[cfg(test)]
@@ -353,7 +351,7 @@ impl RemoteAppWindowView {
         cx.notify();
     }
 
-    fn apply_event(&mut self, event: RemoteAppSessionEvent, cx: &mut Context<Self>) {
+    pub(super) fn apply_event(&mut self, event: RemoteAppSessionEvent, cx: &mut Context<Self>) {
         if matches!(event, RemoteAppSessionEvent::Ready(_)) {
             self.session.set_control_active(self.window_active, "window_focus");
             if self.window_active {
