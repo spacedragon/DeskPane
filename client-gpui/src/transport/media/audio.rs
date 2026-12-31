@@ -2,6 +2,7 @@ use super::{Duration, Frame, Instant, MediaKind};
 use std::collections::VecDeque;
 
 const MAX_PENDING: usize = 32;
+const REORDER_DEPTH: usize = 3;
 
 #[derive(Default)]
 pub(crate) struct WindowAudio {
@@ -22,6 +23,17 @@ impl WindowAudio {
     /// Wait for the player's codec and the Host's sequence boundary before
     /// touching the reorder cursor, even for a single short notification.
     pub fn confirm(&mut self, stream_id: u16, pcm: bool, first_seq: Option<u16>) {
+        // A legacy endpoint reopen repeats Running inside the same
+        // request. The sender keeps counting. Starting, a new request
+        // or loss of isolation clears active before a genuine restart.
+        if first_seq.is_none()
+            && self.active.as_ref().is_some_and(|(codec, reorder)| {
+                *codec == pcm && reorder.stream == Some(stream_id)
+                    && reorder.sequence == Sequence::LegacyWindow
+            })
+        {
+            return;
+        }
         let mut reorder = Reorder::default();
         reorder.begin_window(stream_id, first_seq, self.pending_since.take());
         self.active = Some((pcm, reorder));
@@ -76,6 +88,8 @@ pub(super) struct Reorder {
     stream: Option<u16>,
     next: u16,
     queue: Vec<Frame>,
+    // Unconfirmed jumps never enter the timed playout queue.
+    jump: Vec<(Instant, Frame)>,
     last: Option<Instant>,
 }
 
@@ -122,7 +136,7 @@ impl Reorder {
                 .min_by_key(|v| v.1)
                 .unwrap();
             if delta > 0
-                && self.queue.len() < 3
+                && self.queue.len() < REORDER_DEPTH
                 && *self.deadline.get_or_insert(now + Duration::from_millis(8)) > now
             {
                 break;
@@ -155,6 +169,7 @@ impl Reorder {
                 && self.last.is_some_and(|t| now.duration_since(t) > Duration::from_secs(1)))
         {
             self.queue.clear();
+            self.jump.clear();
             self.deadline = None;
             self.stream = Some(h.stream_id);
             self.next = h.frame_seq;
@@ -164,20 +179,64 @@ impl Reorder {
         // timeout, making all subsequent low sequences look late. Allow
         // one buffered burst plus frames lost during a real interruption.
         // With no generation marker, overlapping sequences are ambiguous.
-        let implausible_jump = self.sequence == Sequence::LegacyWindow && self.last.is_some_and(|last| {
-            let elapsed = now.saturating_duration_since(last).as_millis();
-            let frames = elapsed / u128::from(deskpane_protocol::AUDIO_FRAME_DURATION_MS);
-            u128::from(delta) > frames + MAX_PENDING as u128
-        });
-        if delta >= 0x8000 || implausible_jump || self.queue.iter().any(|(v, _)| v.frame_seq == h.frame_seq) {
+        let behind = delta >= 0x8000;
+        if self.sequence == Sequence::LegacyWindow && let Some(last) = self.last {
+            let elapsed = now.saturating_duration_since(last);
+            let frames = elapsed.as_millis() / u128::from(deskpane_protocol::AUDIO_FRAME_DURATION_MS);
+            // After a full second without playout the native player also
+            // releases its cursor. A sustained stream can then recover
+            // even if a delayed burst previously looked like a valid jump.
+            let needs_confirmation = if behind {
+                elapsed > Duration::from_secs(1)
+            } else {
+                u128::from(delta) > frames + MAX_PENDING as u128
+            };
+            if needs_confirmation {
+                self.observe_jump((h, data), now);
+                return;
+            }
+        }
+        if behind || self.queue.iter().any(|(v, _)| v.frame_seq == h.frame_seq) {
             self.late += 1;
             return;
         }
+        self.late += self.jump.len() as u64;
+        self.jump.clear();
         if self.sequence == Sequence::Desktop {
             self.last = Some(now);
         }
         self.reordered += u64::from(delta > 0);
         self.queue.push((h, data));
+    }
+
+    fn observe_jump(&mut self, frame: Frame, now: Instant) {
+        // Initial loss can put every packet ahead of the time estimate
+        // forever. Require a small cluster of distinct nearby sequences
+        // before skipping the gap. A single tail cannot win on timeout.
+        if !self.queue.is_empty() {
+            self.late += 1;
+            return;
+        }
+        // Allow inversions and a few lost frames within a short burst.
+        const MAX_SPAN: u16 = 6;
+        const MAX_AGE: Duration = Duration::from_millis(100);
+        let seq = frame.0.frame_seq;
+        let delta = seq.wrapping_sub(self.next);
+        let before = self.jump.len();
+        self.jump.retain(|(at, (h, _))| {
+            now.saturating_duration_since(*at) <= MAX_AGE
+                && delta.abs_diff(h.frame_seq.wrapping_sub(self.next)) <= MAX_SPAN
+        });
+        self.late += (before - self.jump.len()) as u64;
+        if self.jump.iter().any(|(_, (h, _))| h.frame_seq == seq) {
+            self.late += 1;
+            return;
+        }
+        self.jump.push((now, frame));
+        if self.jump.len() == REORDER_DEPTH {
+            // Let drain sort the burst and account for the missing frames.
+            self.queue.extend(self.jump.drain(..).map(|(_, frame)| frame));
+        }
     }
 }
 
@@ -316,6 +375,100 @@ mod legacy {
             vec![0; 48],
         ));
         audio.drain(packet, now).0.into_iter().map(|(h, _)| h.frame_seq).collect()
+    }
+
+    #[test]
+    fn endpoint_reopen_keeps_the_live_cursor_through_wrap() {
+        let mut audio = WindowAudio::default();
+        audio.starting();
+        audio.confirm(53, false, None);
+        // End the initial five seconds of playback at the real reopen
+        // time. The rest of this trace uses a simulated packet clock.
+        let mut now = Instant::now() - Duration::from_millis(5100);
+        for seq in 1..=1000 {
+            now += Duration::from_millis(5);
+            assert_eq!(deliver(&mut audio, Some(seq), now), [seq]);
+        }
+
+        // A capture interruption reopens the endpoint in the same sender.
+        // Running repeats without Starting and numbering continues.
+        now += Duration::from_millis(100);
+        audio.confirm(53, false, None);
+        let mut first = None;
+        let mut played = 0;
+        for offset in 1..=64_537u32 {
+            now += Duration::from_millis(5);
+            let seq = 1000u16.wrapping_add(offset as u16);
+            let frames = deliver(&mut audio, Some(seq), now);
+            if !frames.is_empty() {
+                first.get_or_insert(offset);
+                assert_eq!(frames, [seq]);
+                played += 1;
+            }
+        }
+        assert_eq!((first, played), (Some(1), 64_537));
+
+        // An explicit request restarts from one, even on the same wire ID.
+        audio.starting();
+        audio.confirm(53, false, None);
+        assert_eq!(deliver(&mut audio, Some(1), now), [1]);
+    }
+
+    #[test]
+    fn sustained_startup_loss_resynchronizes_within_two_frames() {
+        let mut audio = WindowAudio::default();
+        let start = Instant::now();
+        // Lose 1 through 40. Packet 41 beats both control messages.
+        assert!(deliver(&mut audio, Some(41), start).is_empty());
+        audio.starting();
+        audio.confirm(53, false, None);
+        let mut frames = deliver(&mut audio, None, start);
+        let mut delay = None;
+        for seq in 42..=2041 {
+            let elapsed = Duration::from_millis(u64::from(seq - 41) * 5);
+            frames.extend(deliver(&mut audio, Some(seq), start + elapsed));
+            if !frames.is_empty() {
+                delay.get_or_insert(elapsed);
+            }
+        }
+        assert_eq!((delay, frames.len()), (Some(Duration::from_millis(10)), 2001));
+        assert!(frames.into_iter().eq(41..=2041));
+    }
+
+    #[test]
+    fn far_packets_need_fresh_distinct_evidence_and_can_arrive_out_of_order() {
+        let mut audio = WindowAudio::default();
+        audio.confirm(53, false, None);
+        let now = Instant::now();
+        for seq in [1000, 1000, 1000, 1001] {
+            assert!(deliver(&mut audio, Some(seq), now).is_empty());
+        }
+        assert!(deliver(&mut audio, None, now + Duration::from_millis(9)).is_empty());
+        let later = now + Duration::from_millis(150);
+        assert!(deliver(&mut audio, Some(1002), later).is_empty());
+        assert!(deliver(&mut audio, Some(43), later).is_empty());
+        assert!(deliver(&mut audio, Some(41), later).is_empty());
+        assert_eq!(deliver(&mut audio, Some(42), later), [41, 42, 43]);
+        assert!(deliver(&mut audio, Some(1003), later).is_empty());
+        assert_eq!(deliver(&mut audio, Some(44), later), [44]);
+        assert!(deliver(&mut audio, None, later + Duration::from_millis(10)).is_empty());
+    }
+
+    #[test]
+    fn sustained_low_sequences_can_recover_after_a_misleading_old_burst() {
+        let mut audio = WindowAudio::default();
+        audio.confirm(53, false, None);
+        let now = Instant::now();
+        // Several delayed packets can be indistinguishable from a real gap.
+        for seq in 1000..=1002 {
+            deliver(&mut audio, Some(seq), now);
+        }
+        for seq in 1..=202 {
+            let at = now + Duration::from_millis(u64::from(seq) * 5);
+            assert!(deliver(&mut audio, Some(seq), at).is_empty());
+        }
+        assert_eq!(deliver(&mut audio, Some(203), now + Duration::from_millis(1015)), [201, 202, 203]);
+        assert_eq!(deliver(&mut audio, Some(204), now + Duration::from_millis(1020)), [204]);
     }
 
     fn single_notification(order: [u16; 2]) {

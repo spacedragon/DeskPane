@@ -761,6 +761,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             Pin::new(&mut self.stream).poll_shutdown(cx)
         }
     }
+    const REOPEN_AFTER: u16 = 64;
     // Forward control frames in order. Pause only the Host-to-client half
     // of B at a real loss of focus, while B can still send input.
     #[derive(Default)]
@@ -789,13 +790,17 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                     {
                         // Emulate a legacy peer on B. The only datagram on
                         // this connection is process audio (video uses uni streams).
-                        assert_eq!(st.first_seq.take(), Some(1));
-                        let mut poll = tokio::time::interval(Duration::from_millis(1));
-                        while conn.stats().frame_rx.datagram == 0 {
-                            poll.tick().await;
+                        let first = st.first_seq.take().unwrap();
+                        if first == 1 {
+                            let mut poll = tokio::time::interval(Duration::from_millis(1));
+                            while conn.stats().frame_rx.datagram == 0 {
+                                poll.tick().await;
+                            }
+                            replies.packet_arrived.notify_one();
+                            replies.allow_running.notified().await;
+                        } else {
+                            assert_eq!(first, REOPEN_AFTER + 1);
                         }
-                        replies.packet_arrived.notify_one();
-                        replies.allow_running.notified().await;
                     }
                     if matches!(&msg.body, MessageBody::RemoteAppState(state) if !state.focused)
                         && replies.armed.swap(false, Ordering::AcqRel)
@@ -957,6 +962,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             } else {
                 Some(self.continue_b.clone())
             };
+            let continue_b = self.continue_b.clone();
             let last_a = self.last_a.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let producer = Producer(stop.clone());
@@ -969,7 +975,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                     bitrate_bps: cfg.bitrate_bps,
                 })
                 .unwrap();
-                tx.send(AudioPipelineEvent::Started {
+                let started = || AudioPipelineEvent::Started {
                     stream_id: cfg.stream_id,
                     codec: AudioCodec::Opus,
                     sample_rate: cfg.sample_rate,
@@ -977,9 +983,9 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                     frame_duration_ms: cfg.frame_duration_ms,
                     bitrate_bps: cfg.bitrate_bps,
                     device_name: "Synthetic process".into(),
-                })
-                .await
-                .unwrap();
+                };
+                tx.send(started()).await.unwrap();
+                let mut sent = 0u32;
                 let mut frames = Vec::new();
                 let mut timestamp = 0;
                 while !stop.load(Ordering::Acquire) {
@@ -997,6 +1003,14 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                         }
                         if let Some(resume) = pause.take() {
                             resume.notified().await;
+                        }
+                        sent += 1;
+                        if pid == 4200 && sent == u32::from(REOPEN_AFTER) {
+                            // Same sender, same sequence counter, new endpoint.
+                            continue_b.notified().await;
+                            tx.send(started()).await.unwrap();
+                            continue_b.notified().await;
+                            pause = Some(continue_b.clone());
                         }
                     }
                 }
@@ -1207,7 +1221,30 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     .unwrap();
     let before_b = b.summary().audio_packets_delivered;
     assert_eq!(before_b, 1);
-    audio.continue_b.notify_one();
+    // Consume the initial legacy Running, then reopen the endpoint only
+    // after its last packet reached the player. Hold packet 65 until the
+    // repeated Running is processed, and packet 66 until 65 is accepted.
+    timeout(Duration::from_secs(8), async {
+        while !matches!(rx_b.recv().await.unwrap(), RemoteAppSessionEvent::AudioStatus(st)
+            if st.state == AudioStreamState::Running && st.first_seq.is_none()) {}
+        audio.continue_b.notify_one();
+        let mut poll = tokio::time::interval(Duration::from_millis(5));
+        while b.summary().audio_packets_delivered < u64::from(REOPEN_AFTER) {
+            poll.tick().await;
+        }
+        audio.continue_b.notify_one();
+        loop {
+            if let RemoteAppSessionEvent::AudioStatus(st) = rx_b.recv().await.unwrap() {
+                assert_eq!((st.state, st.first_seq), (AudioStreamState::Running, None));
+                break;
+            }
+        }
+        assert!(!b.summary().audio_active);
+        audio.continue_b.notify_one();
+        while !matches!(rx_b.recv().await.unwrap(), RemoteAppSessionEvent::StateUpdated(s)
+            if s.audio_active && s.audio_packets_delivered == u64::from(REOPEN_AFTER) + 1) {}
+        audio.continue_b.notify_one();
+    }).await.expect("the first packet after an in-place reopen must reach the player");
     assert!(a.summary().audio_packets_delivered > 0);
     let old_packet = audio.last_a.lock().unwrap().clone();
     assert!(!old_packet.is_empty());
