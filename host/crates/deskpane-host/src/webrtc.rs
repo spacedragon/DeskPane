@@ -1,6 +1,6 @@
 //! One optional media path owned by one authenticated temporary desktop.
 //! No standalone listener, signalling service, saved credentials or TURN.
-mod ice;
+pub(crate) mod ice;
 mod stats;
 use stats::Stats;
 use std::sync::atomic::Ordering::Relaxed;
@@ -146,7 +146,8 @@ pub(crate) async fn accept(
             _ = revoked_by_host(changes, &id) => (),
         }
     };
-    negotiate(sdp, session, revoked, full)
+    let stun = runtime.stun_server();
+    negotiate(sdp, session, revoked, full, stun)
         .with_subscriber(tracing::Dispatch::none())
         .await
 }
@@ -439,6 +440,7 @@ impl RouteSampler {
 struct PumpConfig {
     mode: IceMode,
     routes: RouteSampler,
+    stun: ice::StunConfig,
     #[cfg(test)]
     stun_server: Option<SocketAddr>,
 }
@@ -448,6 +450,7 @@ async fn negotiate(
     session: &str,
     revoked: impl std::future::Future<Output = ()> + Send + 'static,
     full: bool,
+    stun: ice::StunConfig,
 ) -> Option<(Peer, String)> {
     let mode = IceMode::normal(full);
     let networks: Vec<NetworkEntry> = deskpane_iroh::rtc_networks(mode.full)
@@ -466,6 +469,7 @@ async fn negotiate(
     let config = PumpConfig {
         mode,
         routes: RouteSampler::system(),
+        stun,
         #[cfg(test)]
         stun_server: None,
     };
@@ -619,7 +623,15 @@ async fn pump(
 ) -> Option<()> {
     let mode = config.mode;
     let routes = config.routes;
+    let stun_config = config.stun;
     let mut probes = Vec::new();
+    {
+        let mut counts = stats.counts.lock().unwrap();
+        counts.stun_mode = Some(stun_config.mode_str());
+        if stun_config == ice::StunConfig::Disabled {
+            counts.stun.outcome = ice::StunLookupOutcome::Disabled;
+        }
+    }
     #[cfg(test)]
     let has_stun_override = if let Some(server) = config.stun_server {
         for (i, bound) in sockets.iter().enumerate() {
@@ -637,8 +649,9 @@ async fn pump(
     let mut resolving = !has_stun_override
         && mode.full
         && !mode.isolated
+        && stun_config != ice::StunConfig::Disabled
         && sockets.iter().any(|s| s.local.is_ipv4());
-    let service = ice::server();
+    let service = ice::server(stun_config);
     tokio::pin!(service);
     let mut attempts = 0;
     let mut retry = tokio::time::Instant::now();
@@ -1221,6 +1234,7 @@ mod tests {
                     isolated: true,
                 },
                 routes: RouteSampler::system(),
+                stun: ice::StunConfig::Default,
                 stun_server: None,
             },
             vec![NetworkEntry {
@@ -1604,6 +1618,7 @@ mod tests {
                     isolated: true,
                 },
                 routes: RouteSampler::spawn(inspector),
+                stun: ice::StunConfig::Default,
                 stun_server: Some(fake_stun_addr),
             },
             vec![NetworkEntry {
@@ -1732,6 +1747,7 @@ mod tests {
                     isolated: true,
                 },
                 routes: RouteSampler::spawn(late_inspector),
+                stun: ice::StunConfig::Default,
                 stun_server: Some(fake_stun_addr),
             },
             vec![NetworkEntry {
@@ -1763,6 +1779,7 @@ mod tests {
                     isolated: true,
                 },
                 routes: RouteSampler::system(),
+                stun: ice::StunConfig::Default,
                 stun_server: None,
             },
             vec![NetworkEntry {
@@ -1816,6 +1833,7 @@ mod tests {
                     isolated: true,
                 },
                 routes: RouteSampler::spawn_with_permits(blocking, shared.clone()),
+                stun: ice::StunConfig::Default,
                 stun_server: Some(fake_stun_addr),
             },
             vec![NetworkEntry {
@@ -1861,6 +1879,7 @@ mod tests {
                     isolated: true,
                 },
                 routes: RouteSampler::spawn_with_permits(second_inspector, shared.clone()),
+                stun: ice::StunConfig::Default,
                 stun_server: Some(fake_stun_addr),
             },
             vec![NetworkEntry {
@@ -1922,6 +1941,7 @@ mod tests {
                     isolated: true,
                 },
                 routes: RouteSampler::spawn_with_permits(immediate, shared),
+                stun: ice::StunConfig::Default,
                 stun_server: Some(fake_stun_addr),
             },
             vec![NetworkEntry {
@@ -1979,6 +1999,7 @@ mod tests {
                         isolated: true,
                     },
                     routes: RouteSampler::spawn(inspector),
+                    stun: ice::StunConfig::Default,
                     stun_server: Some(fake_stun_addr),
                 },
                 vec![NetworkEntry {
@@ -2009,5 +2030,90 @@ mod tests {
         );
         assert!(timed_out.load(Relaxed));
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn disabled_stun_skips_external_discovery_without_breaking_local_ready() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let (mut client, dc_id, offer_sdp, pending) = make_test_client();
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (peer, answer_sdp) = negotiate_on(
+            &offer_sdp,
+            "disabled-stun-local-ready",
+            std::future::pending(),
+            PumpConfig {
+                mode: IceMode {
+                    full: true,
+                    isolated: false,
+                },
+                routes: RouteSampler::system(),
+                stun: ice::StunConfig::Disabled,
+                stun_server: None,
+            },
+            vec![NetworkEntry {
+                addr: loopback,
+                index: 0,
+                on_link: Box::new(move |ip| ip == loopback),
+                kind: "loopback",
+            }],
+        )
+        .await
+        .unwrap();
+        let answer = str0m::change::SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
+        client.sdp_api().accept_answer(pending, answer).unwrap();
+        client
+            .add_local_candidate(Candidate::host(client_addr, "udp").unwrap())
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut ready = false;
+        let mut buf = [0u8; 4096];
+        while Instant::now() < deadline && !ready {
+            let next = loop {
+                match client.poll_output().unwrap() {
+                    Output::Timeout(when) => break when,
+                    Output::Transmit(t) => {
+                        let _ = client_sock.send_to(&t.contents, t.destination).await;
+                    }
+                    Output::Event(Event::ChannelData(msg))
+                        if msg.id == dc_id && msg.data == b"ready" =>
+                    {
+                        ready = true;
+                    }
+                    Output::Event(_) => {}
+                }
+            };
+            if ready {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(next.min(deadline).into()) => {
+                    client.handle_input(Input::Timeout(Instant::now())).unwrap();
+                }
+                Ok((n, from)) = client_sock.recv_from(&mut buf) => {
+                    if let Ok(contents) = buf[..n].try_into() {
+                        let input = Input::Receive(
+                            Instant::now(),
+                            Receive {
+                                proto: Protocol::Udp,
+                                source: from,
+                                destination: client_addr,
+                                contents,
+                            },
+                        );
+                        if client.accepts(&input) {
+                            client.handle_input(input).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        assert!(ready, "local loopback WebRTC should still reach ready with stun=off");
+        assert_eq!(peer.stats.sockets[0].probes.load(Relaxed), 0);
+        let counts = peer.stats.counts.lock().unwrap();
+        assert_eq!(counts.stun_mode, Some("off"));
+        assert_eq!(counts.stun.outcome, ice::StunLookupOutcome::Disabled);
     }
 }
