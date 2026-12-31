@@ -188,6 +188,7 @@ pub struct RemoteAppWindowView {
     last_os_title: Option<String>,
     /// Cleared when the frame polling task exits (terminal disconnect
     /// or view disposal). Kept so tests can observe polling survival.
+    #[cfg(test)]
     frame_polling: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quit_confirm_open: bool,
     quit_notice: Option<QuitNotice>,
@@ -255,7 +256,9 @@ impl RemoteAppWindowView {
 
         // Frame polling loop strictly reading this window's own `stream_id` slot.
         let stream = Arc::downgrade(&session);
+        #[cfg(test)]
         let frame_polling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        #[cfg(test)]
         let frame_polling_task = frame_polling.clone();
         let frame_task = cx.spawn(async move |weak, cx| {
             let mut last_seq = 0u64;
@@ -299,6 +302,7 @@ impl RemoteAppWindowView {
                     }
                 }
             }
+            #[cfg(test)]
             frame_polling_task.store(false, std::sync::atomic::Ordering::Release);
         });
 
@@ -320,6 +324,7 @@ impl RemoteAppWindowView {
             resize: ResizeThrottle::default(),
             disconnected_reason: None,
             last_os_title: None,
+            #[cfg(test)]
             frame_polling,
             quit_confirm_open: false,
             quit_notice: None,
@@ -461,7 +466,7 @@ impl RemoteAppWindowView {
         }
     }
 
-    fn input_frame(&self) -> Option<(u32, u32, u32)> {
+    pub(super) fn input_frame(&self) -> Option<(u32, u32, u32)> {
         self.displayed.filter(|(epoch, _, _)| {
             !self.quit_confirm_open && !self.info_open
                 && Some(*epoch) == self.session.current_epoch()
@@ -584,6 +589,7 @@ impl RemoteAppWindowView {
             self.summary.audio_isolation,
             RemoteAppAudioIsolation::Available { .. }
         );
+        let retry_audio = !audio_available && self.session.can_retry_audio();
         let audio_tooltip = match &self.summary.audio_isolation {
             RemoteAppAudioIsolation::Available { .. } if audio_available => tr::remote_app_audio_isolated().to_string(),
             RemoteAppAudioIsolation::Available { .. } => self.summary.audio_error.clone()
@@ -655,7 +661,9 @@ impl RemoteAppWindowView {
                         LucideIcon::VolumeX
                     })
                     .size(px(14.0)))
-                    .when(self.canvas_size.width >= 720.0, |b| b.label(if audio_available {
+                    .when(self.canvas_size.width >= 720.0, |b| b.label(if retry_audio {
+                        tr::retry()
+                    } else if audio_available {
                         tr::remote_app_audio_isolated()
                     } else {
                         tr::remote_app_audio_unavailable()
@@ -663,6 +671,12 @@ impl RemoteAppWindowView {
                     .tooltip(audio_tooltip)
                     .ghost()
                     .small()
+                    .when(retry_audio, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.session.retry_audio();
+                            cx.notify();
+                        }))
+                    })
                     .when(audio_available, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| {
                             let next = !this.summary.audio_muted;

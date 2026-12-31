@@ -1133,7 +1133,7 @@ impl RemoteAppSessionHandle {
                         _ => Some(status.reason.as_deref().map(|r| tr::peer_message(r).to_string())
                             .unwrap_or_else(|| tr::app_audio_unsupported().into())),
                     };
-                    if matches!(status.state, AudioStreamState::Unsupported | AudioStreamState::Stopped) {
+                    if !running && status.state != AudioStreamState::Starting {
                         st.audio_requested = false;
                     }
                 }
@@ -1172,9 +1172,15 @@ impl RemoteAppSessionHandle {
         }
         // Announce active playback only once a matching packet has reached
         // this window's native player. Never route to the desktop player.
-        let delivered = self.bridge.push_stream_audio_packet(
+        let delivered = match self.bridge.push_stream_audio_packet(
             pcm, self.stream_id, seq, timestamp, payload,
-        ).is_ok();
+        ) {
+            // The player ignores duplicates and out-of-order packets.
+            // They neither prove playback nor interrupt an active stream.
+            Ok(0) => return,
+            Ok(frames) => frames > 0,
+            Err(_) => false,
+        };
         if delivered {
             st.summary.audio_packets_delivered = st.summary.audio_packets_delivered.saturating_add(1);
         }
@@ -1184,30 +1190,28 @@ impl RemoteAppSessionHandle {
         }
     }
 
-    /// Renegotiate process audio after isolation returns to Available:
-    /// a suspension (e.g. a transient inspection miss) cleared the
-    /// player, but initial negotiation alone would never start it again.
-    /// The Host re-validates isolation on the new request.
-    fn request_audio_renegotiation(&self) {
-        let (stream_id, pid) = {
-            let mut st = self.state.lock();
-            if !should_renegotiate_audio(
-                st.audio_eligible,
-                st.connected,
-                st.audio_requested,
-                &st.summary.audio_isolation,
-                st.summary.window.pid,
-            ) {
-                return;
-            }
-            st.audio_requested = true;
-            (st.summary.stream_id, st.summary.window.pid)
-        };
-        let _ = self.send_wire(MessageBody::StartAudioStream(StartAudioStream {
-            stream_id,
-            capture_mode: AudioCaptureMode::ProcessLoopback { pid },
+    pub fn can_retry_audio(&self) -> bool {
+        let st = self.state.lock();
+        !self.is_disconnected() && st.can_request_audio()
+    }
+
+    /// Only a return to isolation or an explicit retry may restart a failed
+    /// stream. The Host checks isolation again before starting capture.
+    pub fn retry_audio(&self) {
+        self.request_audio(self.state.lock());
+    }
+
+    fn request_audio(&self, mut st: parking_lot::MutexGuard<'_, SessionRuntimeState>) {
+        if !st.can_request_audio() {
+            return;
+        }
+        st.audio_requested = true;
+        let request = MessageBody::StartAudioStream(StartAudioStream {
+            stream_id: st.summary.stream_id,
+            capture_mode: AudioCaptureMode::ProcessLoopback { pid: st.summary.window.pid },
             ..Default::default()
-        }));
+        });
+        let _ = self.enqueue(st, std::iter::once(request));
     }
 
     fn apply_state_update(&self, update: RemoteAppStateUpdate) -> RemoteAppSessionSummary {
@@ -1227,6 +1231,7 @@ impl RemoteAppSessionHandle {
         if let Some(win) = update.window {
             st.summary.window = win;
         }
+        let isolation_changed = st.summary.audio_isolation != update.audio_isolation;
         st.summary.audio_isolation = update.audio_isolation;
         if !matches!(
             st.summary.audio_isolation,
@@ -1245,18 +1250,26 @@ impl RemoteAppSessionHandle {
             update.reason.map(|r| tr::peer_message(&r).to_string())
         };
         let summary = st.summary.clone();
-        drop(st);
-        // Isolation returned to Available after a suspension: renegotiate
-        // playback now instead of staying silent until reconnect.
-        self.request_audio_renegotiation();
+        if isolation_changed {
+            self.request_audio(st);
+        }
         summary
     }
 }
 
-/// Whether a state update should trigger a new process-audio request:
-/// audio was eligible at negotiation, we are connected, we are not
-/// already requesting it, and isolation is currently Available for the
-/// bound process.
+impl SessionRuntimeState {
+    fn can_request_audio(&self) -> bool {
+        self.summary.lifecycle != RemoteAppLifecycleState::Closed
+            && should_renegotiate_audio(
+                self.audio_eligible,
+                self.connected,
+                self.audio_requested,
+                &self.summary.audio_isolation,
+                self.summary.window.pid,
+            )
+    }
+}
+
 fn should_renegotiate_audio(
     audio_eligible: bool,
     connected: bool,

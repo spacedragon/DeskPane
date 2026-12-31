@@ -775,6 +775,10 @@ fn running_window_subtitle_keeps_process_name_with_restricted_reason() {
 #[test]
 fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
     use crate::ui::remote_app_window::RemoteAppWindowView;
+    use deskpane_protocol::{
+        MessageBody, VideoCodec, VideoStreamState, VideoStreamStatus, WireMessage,
+        read_message, write_message,
+    };
     use gpui_kit::AppContext as _;
     if !isolated_child("frame_polling_survives_delayed_welcome_and_stops_on_disconnect") {
         return;
@@ -813,13 +817,20 @@ fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
     );
     assert!(!session.is_connected());
 
-    // Complete the handshake; the view must still be polling afterwards.
-    shared_runtime().block_on(async {
-        let peer = tokio::time::timeout(Duration::from_secs(3), peers.recv())
+    // Relay a real Hello/Welcome, retaining the control pipe so the test can
+    // announce the epoch of a keyframe submitted to the native decoder.
+    let mut peer = shared_runtime().block_on(async {
+        let mut peer = tokio::time::timeout(Duration::from_secs(3), peers.recv())
             .await
             .unwrap()
             .unwrap();
-        tokio::spawn(handle_connection(peer, host.clone()));
+        let (mut relay, server) = tokio::io::duplex(65536);
+        tokio::spawn(handle_connection(server, host.clone()));
+        let hello = read_message(&mut peer).await.unwrap().unwrap();
+        write_message(&mut relay, &hello).await.unwrap();
+        let welcome = read_message(&mut relay).await.unwrap().unwrap();
+        write_message(&mut peer, &welcome).await.unwrap();
+        peer
     });
     let wait_for = |test: &dyn Fn() -> bool| {
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
@@ -833,6 +844,39 @@ fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
     assert!(
         view.update(cx, |v, _| v.frame_polling_alive()),
         "frame polling must remain alive after Welcome"
+    );
+
+    let codec = VideoCodec::H264;
+    let epoch = 7u32;
+    let stream = session.stream_id();
+    let bytes = NativeBridge::encode_synthetic_annex_b_for_test(codec, 640, 360).unwrap();
+    session.bridge().open_network_video(stream, codec, None).unwrap();
+    let tag = (1u64 << 63) | (u64::from(epoch) << 16) | 1;
+    session.bridge().push_network_video_au(stream, codec, &bytes, 1_000, tag, true).unwrap();
+    let status = VideoStreamStatus {
+        stream_id: session.summary().stream_id,
+        state: VideoStreamState::Running,
+        window_epoch: Some(epoch),
+        codec: Some(codec),
+        width: Some(640),
+        height: Some(360),
+        fps: Some(60),
+        encoder_name: None,
+        reason: None,
+        chroma: None,
+        chroma_reason: None,
+        encoder_diagnostics: None,
+    };
+    shared_runtime().block_on(write_message(
+        &mut peer, &WireMessage::v1(MessageBody::VideoStreamStatus(status)),
+    )).unwrap();
+    wait_for(&|| session.video_running());
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(
+        view.update(cx, |v, _| v.input_frame()),
+        Some((epoch, 640, 360)),
+        "the view must render the first decoded frame and enable frame-based input"
     );
 
     // Terminal disconnect stops polling promptly.

@@ -916,6 +916,8 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     #[derive(Default)]
     struct Audio {
         last_a: Arc<std::sync::Mutex<Vec<u8>>>,
+        starts_a: std::sync::atomic::AtomicUsize,
+        fail_a: AtomicBool,
     }
     impl AudioStreamProvider for Audio {
         fn start_stream(
@@ -927,6 +929,12 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                 panic!("system mix requested")
             };
             assert!(matches!(pid, 4100 | 4200));
+            if pid == 4100 {
+                self.starts_a.fetch_add(1, Ordering::AcqRel);
+                if self.fail_a.load(Ordering::Acquire) {
+                    return Err("synthetic process capture failure".into());
+                }
+            }
             let last_a = self.last_a.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let producer = Producer(stop.clone());
@@ -1074,6 +1082,70 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     })
     .await
     .unwrap();
+    // Lose A's window briefly. On its return, fail process capture while
+    // the Host still reports the PID as isolated.
+    let suspend_a = || async {
+        let (index, node) = {
+            let mut state = apps.state.lock().unwrap();
+            let index = state.nodes.iter().position(|n| n.hwnd == sa.window.hwnd).unwrap();
+            (index, state.nodes.remove(index))
+        };
+        timeout(Duration::from_secs(5), async {
+            while a.summary().lifecycle != RemoteAppLifecycleState::Unavailable {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert!(!a.summary().audio_active && !a.can_retry_audio());
+        let delivered = a.summary().audio_packets_delivered;
+        apps.state.lock().unwrap().nodes.insert(index, node);
+        delivered
+    };
+    assert_eq!(audio.starts_a.load(Ordering::Acquire), 1);
+    audio.fail_a.store(true, Ordering::Release);
+    let suspended = suspend_a().await;
+    let wait_for_failure = || async {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match rx_a.recv().await.unwrap() {
+                    RemoteAppSessionEvent::AudioStatus(s) if s.state == AudioStreamState::Unsupported => break,
+                    RemoteAppSessionEvent::Disconnected { reason, .. } => panic!("{reason}"),
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        assert!(a.can_retry_audio());
+        assert_eq!(a.summary().audio_packets_delivered, suspended);
+    };
+    wait_for_failure().await;
+    for title in ["First rename", "Second rename", "Third rename"] {
+        apps.state.lock().unwrap().nodes.iter_mut()
+            .find(|n| n.hwnd == sa.window.hwnd).unwrap().title = title.into();
+        timeout(Duration::from_secs(5), async {
+            while a.summary().window.title != title {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(audio.starts_a.load(Ordering::Acquire), 2);
+        assert!(a.can_retry_audio());
+    }
+    a.retry_audio();
+    wait_for_failure().await;
+    assert_eq!(audio.starts_a.load(Ordering::Acquire), 3);
+
+    // A new loss and recovery must trigger exactly one automatic request
+    // and deliver new Opus packets to the native player without user input.
+    audio.fail_a.store(false, Ordering::Release);
+    assert_eq!(suspend_a().await, suspended);
+    timeout(Duration::from_secs(10), async {
+        while !matches!(rx_a.recv().await.unwrap(), RemoteAppSessionEvent::StateUpdated(s)
+            if s.audio_active && s.audio_packets_delivered > suspended) {}
+        while a.summary().audio_packets_delivered < suspended + 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(a.summary().audio_active && !a.can_retry_audio());
+    assert_eq!(audio.starts_a.load(Ordering::Acquire), 4);
+
     let (b, rx_b) = manager
         .launch_remote_app(
             record.clone(),
