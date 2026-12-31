@@ -929,10 +929,11 @@ pub async fn handle_remote_app_session<S>(
                     // re-enables capture with a fresh generation and IDR,
                     // and `video_input_allowed` stays false until a
                     // Running status for that generation arrives. Audio is
-                    // bound to the PID, not the HWND, so it is left running
-                    // during the grace window and re-checked for isolation
-                    // on the next successful inspection; both streams are
-                    // stopped only on a confirmed close below.
+                    // suspended while isolation is uncertain: the client
+                    // clears its player on the Unavailable report below,
+                    // revalidates isolation on the next successful
+                    // inspection, and renegotiates playback when isolation
+                    // returns to Available.
                     consecutive_inspection_misses += 1;
                     resources.release_all();
                     // Invalidate stale geometry/pointer mapping so a
@@ -942,6 +943,10 @@ pub async fn handle_remote_app_session<S>(
                     video_input_allowed = false;
                     if let Some(video) = &resources.active_video {
                         min_video_gen = video.set_window_available(false);
+                    }
+                    if let Some(audio) = resources.active_audio.take() {
+                        audio.stop();
+                        active_audio_token = None;
                     }
                     if !window_close_confirmed(consecutive_inspection_misses) {
                         current_lifecycle = RemoteAppLifecycleState::Unavailable;
@@ -1025,6 +1030,16 @@ pub async fn handle_remote_app_session<S>(
                         video_input_allowed = false;
                         min_video_gen = video.set_window_available(active);
                     }
+                } else if next_lifecycle == RemoteAppLifecycleState::Active
+                    && current_lifecycle != next_lifecycle
+                    && !can_video
+                {
+                    // Sessions negotiated without video never receive a
+                    // Running event to reopen input; restore the
+                    // negotiated readiness (still subject to the grant
+                    // and control checks in the input gate) on a
+                    // transition back to Active, e.g. after a miss.
+                    video_input_allowed = true;
                 }
 
                 if next_lifecycle == RemoteAppLifecycleState::Active && next_lifecycle == current_lifecycle {

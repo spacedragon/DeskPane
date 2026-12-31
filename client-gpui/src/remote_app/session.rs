@@ -148,6 +148,9 @@ struct SessionRuntimeState {
     modifiers: AppModifiers,
     owed_key_ups: AppModifiers,
     audio_requested: bool,
+    /// Whether audio was eligible at initial negotiation. A later loss
+    /// clears `audio_requested`; returning to Available must renegotiate.
+    audio_eligible: bool,
     audio_codec: Option<deskpane_protocol::AudioCodec>,
     terminal: Option<RemoteAppSessionEvent>,
     video_epoch: Option<u32>,
@@ -253,6 +256,7 @@ impl RemoteAppSessionHandle {
                 modifiers: AppModifiers::default(),
                 owed_key_ups: AppModifiers::default(),
                 audio_requested: false,
+                audio_eligible: false,
                 audio_codec: None,
                 terminal: None,
                 video_epoch: None,
@@ -333,6 +337,13 @@ impl RemoteAppSessionHandle {
 
     pub fn is_connected(&self) -> bool {
         !self.disconnected.load(Ordering::Acquire) && self.state.lock().connected
+    }
+
+    /// Terminal disconnect (runner finished / `disconnect()` called).
+    /// Unlike `is_connected`, this stays false during setup before
+    /// Welcome, so background loops must use it for stop decisions.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
     }
 
     fn decoded<T>(&self, st: &SessionRuntimeState, read: impl FnOnce(&crate::bridge::IncomingFrame) -> T) -> Option<T> {
@@ -856,6 +867,7 @@ impl RemoteAppSessionHandle {
             st.input_negotiated = welcome.capabilities.keyboard && welcome.capabilities.mouse_absolute;
             st.summary.read_only = remote_app.read_only || !st.input_negotiated;
             st.audio_requested = can_audio;
+            st.audio_eligible = can_audio;
             if !can_audio && matches!(st.summary.audio_isolation, RemoteAppAudioIsolation::Available { .. }) {
                 st.summary.audio_error = Some(tr::app_audio_unsupported().into());
             }
@@ -1172,6 +1184,32 @@ impl RemoteAppSessionHandle {
         }
     }
 
+    /// Renegotiate process audio after isolation returns to Available:
+    /// a suspension (e.g. a transient inspection miss) cleared the
+    /// player, but initial negotiation alone would never start it again.
+    /// The Host re-validates isolation on the new request.
+    fn request_audio_renegotiation(&self) {
+        let (stream_id, pid) = {
+            let mut st = self.state.lock();
+            if !should_renegotiate_audio(
+                st.audio_eligible,
+                st.connected,
+                st.audio_requested,
+                &st.summary.audio_isolation,
+                st.summary.window.pid,
+            ) {
+                return;
+            }
+            st.audio_requested = true;
+            (st.summary.stream_id, st.summary.window.pid)
+        };
+        let _ = self.send_wire(MessageBody::StartAudioStream(StartAudioStream {
+            stream_id,
+            capture_mode: AudioCaptureMode::ProcessLoopback { pid },
+            ..Default::default()
+        }));
+    }
+
     fn apply_state_update(&self, update: RemoteAppStateUpdate) -> RemoteAppSessionSummary {
         let mut st = self.state.lock();
         let read_only = update.read_only || !st.input_negotiated;
@@ -1206,8 +1244,30 @@ impl RemoteAppSessionHandle {
         } else {
             update.reason.map(|r| tr::peer_message(&r).to_string())
         };
-        st.summary.clone()
+        let summary = st.summary.clone();
+        drop(st);
+        // Isolation returned to Available after a suspension: renegotiate
+        // playback now instead of staying silent until reconnect.
+        self.request_audio_renegotiation();
+        summary
     }
+}
+
+/// Whether a state update should trigger a new process-audio request:
+/// audio was eligible at negotiation, we are connected, we are not
+/// already requesting it, and isolation is currently Available for the
+/// bound process.
+fn should_renegotiate_audio(
+    audio_eligible: bool,
+    connected: bool,
+    audio_requested: bool,
+    isolation: &RemoteAppAudioIsolation,
+    pid: u32,
+) -> bool {
+    audio_eligible
+        && connected
+        && !audio_requested
+        && matches!(isolation, RemoteAppAudioIsolation::Available { pid: p } if *p == pid)
 }
 
 impl Drop for RemoteAppSessionHandle {
@@ -1221,6 +1281,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_renegotiation_requires_eligibility_connection_and_available_isolation() {
+        let avail = RemoteAppAudioIsolation::Available { pid: 4100 };
+        let other = RemoteAppAudioIsolation::Available { pid: 9999 };
+        let down = RemoteAppAudioIsolation::Unavailable {
+            reason: "deskpane:app_window_unavailable".into(),
+        };
+        assert!(should_renegotiate_audio(true, true, false, &avail, 4100));
+        assert!(!should_renegotiate_audio(false, true, false, &avail, 4100));
+        assert!(!should_renegotiate_audio(true, false, false, &avail, 4100));
+        assert!(!should_renegotiate_audio(true, true, true, &avail, 4100));
+        assert!(!should_renegotiate_audio(true, true, false, &other, 4100));
+        assert!(!should_renegotiate_audio(true, true, false, &down, 4100));
+    }
+
+#[test]
     fn one_free_slot_cannot_accept_half_of_a_click() {
         let (tx, mut rx) = mpsc::channel(2);
         tx.try_send(WireMessage::v1(MessageBody::RemoteAppTakeover)).unwrap();

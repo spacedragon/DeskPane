@@ -770,3 +770,79 @@ fn running_window_subtitle_keeps_process_name_with_restricted_reason() {
     attachable.unavailable_reason = None;
     assert_eq!(running_window_subtitle(&attachable), "magpie · 3179×1800");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
+    use crate::ui::remote_app_window::RemoteAppWindowView;
+    use gpui_kit::AppContext as _;
+    if !isolated_child("frame_polling_survives_delayed_welcome_and_stops_on_disconnect") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (record, host, _apps) = sample_host(dir.path());
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let manager = ctrl.read_with(&app, |c, _| c.remote_app_manager.clone());
+    let (tx, peers) = async_channel::unbounded();
+    let (session, events) = manager
+        .launch_remote_app(
+            record.clone(),
+            "mac".into(),
+            "Mac".into(),
+            "app:calculator".into(),
+            Arc::new(Pipe(tx.clone())),
+        )
+        .unwrap();
+
+    // Open the window before the Host handshake completes. The view's
+    // frame polling must survive many 16 ms ticks while `is_connected`
+    // is still false, or a slow Welcome leaves it permanently frame-less.
+    let (view, cx) = app.add_window_view(|window, cx| {
+        RemoteAppWindowView::new(ctrl.clone(), session.clone(), events, window, cx)
+    });
+    cx.run_until_parked();
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    assert!(
+        view.update(cx, |v, _| v.frame_polling_alive()),
+        "frame polling must stay alive during connection setup"
+    );
+    assert!(!session.is_connected());
+
+    // Complete the handshake; the view must still be polling afterwards.
+    shared_runtime().block_on(async {
+        let peer = tokio::time::timeout(Duration::from_secs(3), peers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::spawn(handle_connection(peer, host.clone()));
+    });
+    let wait_for = |test: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !test() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for(&|| session.is_connected());
+    cx.run_until_parked();
+    assert!(
+        view.update(cx, |v, _| v.frame_polling_alive()),
+        "frame polling must remain alive after Welcome"
+    );
+
+    // Terminal disconnect stops polling promptly.
+    session.disconnect();
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    assert!(
+        !view.update(cx, |v, _| v.frame_polling_alive()),
+        "frame polling must stop on terminal disconnect"
+    );
+}

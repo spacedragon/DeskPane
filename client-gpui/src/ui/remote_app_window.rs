@@ -186,6 +186,9 @@ pub struct RemoteAppWindowView {
     resize: ResizeThrottle,
     disconnected_reason: Option<String>,
     last_os_title: Option<String>,
+    /// Cleared when the frame polling task exits (terminal disconnect
+    /// or view disposal). Kept so tests can observe polling survival.
+    frame_polling: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quit_confirm_open: bool,
     quit_notice: Option<QuitNotice>,
     info_open: bool,
@@ -252,6 +255,8 @@ impl RemoteAppWindowView {
 
         // Frame polling loop strictly reading this window's own `stream_id` slot.
         let stream = Arc::downgrade(&session);
+        let frame_polling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let frame_polling_task = frame_polling.clone();
         let frame_task = cx.spawn(async move |weak, cx| {
             let mut last_seq = 0u64;
             loop {
@@ -259,9 +264,11 @@ impl RemoteAppWindowView {
                     .timer(Duration::from_millis(16))
                     .await;
                 let Some(session) = stream.upgrade() else { break };
-                // A disconnected view is retained only to show its error
-                // banner; do not keep polling its video slot forever.
-                if !session.is_connected() {
+                // Stop only on terminal disconnect (or view disposal
+                // above). `is_connected` is still false during setup
+                // before Welcome, and exiting then would leave a
+                // connected window permanently without frames/input.
+                if session.is_disconnected() {
                     break;
                 }
                 let latest = session.with_current_frame(|frame| {
@@ -292,6 +299,7 @@ impl RemoteAppWindowView {
                     }
                 }
             }
+            frame_polling_task.store(false, std::sync::atomic::Ordering::Release);
         });
 
         event_task.detach();
@@ -312,6 +320,7 @@ impl RemoteAppWindowView {
             resize: ResizeThrottle::default(),
             disconnected_reason: None,
             last_os_title: None,
+            frame_polling,
             quit_confirm_open: false,
             quit_notice: None,
             info_open: false,
@@ -406,6 +415,11 @@ impl RemoteAppWindowView {
             }
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frame_polling_alive(&self) -> bool {
+        self.frame_polling.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn can_resize(&self) -> bool {

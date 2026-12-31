@@ -1375,6 +1375,15 @@ fn should_log_window_error(
     match last.get(&key) {
         Some(seen) if now.duration_since(*seen) < cooldown => false,
         _ => {
+            // Bound the history: a flood of distinct errors must not grow
+            // the map without limit. Dropping stale entries on overflow
+            // only costs one extra log for an old error.
+            if last.len() >= 512 {
+                last.retain(|_, seen| now.duration_since(*seen) < cooldown);
+                if last.len() >= 512 {
+                    last.clear();
+                }
+            }
             last.insert(key, now);
             true
         }
@@ -1923,6 +1932,28 @@ fn repeated_window_errors_are_rate_limited_but_changes_log() {
     assert!(should_log_window_error(&mut last, "acquire_frame", "0x8000FFFF", t0 + Duration::from_secs(1), cooldown));
     // The original error logs again once the cooldown expires.
     assert!(should_log_window_error(&mut last, "encode", "0x8000FFFF", t0 + cooldown, cooldown));
+}
+
+#[cfg(test)]
+#[test]
+fn sustained_distinct_window_errors_bound_the_warning_history() {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    let mut last: HashMap<(String, String), Instant> = HashMap::new();
+    let t0 = Instant::now();
+    let cooldown = Duration::from_secs(5);
+    // A sustained burst of distinct failures must log (changes) but the
+    // history must stay bounded.
+    for i in 0..2000 {
+        assert!(should_log_window_error(
+            &mut last,
+            "encode",
+            &format!("0x{i:08X}"),
+            t0,
+            cooldown
+        ));
+    }
+    assert!(last.len() <= 512, "history grew unbounded: {}", last.len());
 }
 
 #[cfg(test)]

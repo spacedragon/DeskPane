@@ -5146,3 +5146,249 @@ async fn transient_inspection_loss_suspends_and_recovers_media_and_input_before_
     ep_a.close().await;
     ep_b.close().await;
 }
+
+#[tokio::test]
+async fn no_video_session_restores_input_after_transient_inspection_loss() {
+    // A DuplexStream session has no iroh connection, so it is negotiated
+    // without video and never receives a Running event to reopen input.
+    let (rt, mock_apps, desktop) = make_runtime();
+    let (mut stream, _task) = key_session(&rt, "mac-a", "tok-a", 55, false).await;
+
+    press_key(&mut stream, 55, 1, KeyCode::KeyA).await;
+    key_barrier(&mut stream).await;
+    assert!(
+        desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key { key: KeyCode::KeyA, pressed: true, .. }
+        )),
+        "input must work initially for a no-video session"
+    );
+
+    // Transient inspection loss: first miss surfaces Unavailable.
+    let saved_node = {
+        let mut st = mock_apps.state.lock().unwrap();
+        let idx = st.nodes.iter().position(|n| n.hwnd == 0x1000).unwrap();
+        st.nodes.remove(idx)
+    };
+    let mut saw_unavailable = false;
+    for _ in 0..6 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut stream).await {
+            if st.state == RemoteAppLifecycleState::Unavailable {
+                saw_unavailable = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_unavailable);
+
+    // Recovery restores the negotiated (no-video) input readiness.
+    mock_apps.state.lock().unwrap().nodes.insert(0, saved_node);
+    let mut saw_active = false;
+    for _ in 0..6 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut stream).await {
+            if st.state == RemoteAppLifecycleState::Active {
+                saw_active = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_active);
+    press_key(&mut stream, 55, 2, KeyCode::KeyC).await;
+    key_barrier(&mut stream).await;
+    assert!(
+        desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key { key: KeyCode::KeyC, pressed: true, .. }
+        )),
+        "no-video input must recover after a transient inspection loss"
+    );
+}
+
+#[tokio::test]
+async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation() {
+    struct CountingAudioHandle {
+        stop: Arc<AtomicBool>,
+    }
+    impl AudioStreamProducerHandle for CountingAudioHandle {
+        fn stop(&self) {
+            self.stop.store(true, Ordering::Release);
+        }
+    }
+    struct CountingAudioProvider {
+        starts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl AudioStreamProvider for CountingAudioProvider {
+        fn start_stream(
+            &self,
+            config: AudioCaptureConfig,
+            event_tx: mpsc::Sender<AudioPipelineEvent>,
+        ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+            self.starts.fetch_add(1, Ordering::AcqRel);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_task = stop.clone();
+            tokio::spawn(async move {
+                let _ = event_tx
+                    .send(AudioPipelineEvent::Started {
+                        stream_id: config.stream_id,
+                        codec: config.codec,
+                        sample_rate: config.sample_rate,
+                        channels: config.channels,
+                        frame_duration_ms: config.frame_duration_ms,
+                        bitrate_bps: config.bitrate_bps,
+                        device_name: "MockProcessLoopback".into(),
+                    })
+                    .await;
+                let mut ts = 0u64;
+                while !stop_task.load(Ordering::Acquire) {
+                    let frame = EncodedAudioFrame {
+                        stream_id: config.stream_id,
+                        codec: config.codec,
+                        sample_rate: config.sample_rate,
+                        channels: config.channels,
+                        payload: vec![0xAA; 48],
+                        capture_ts_us: ts,
+                        frame_samples_per_channel: 240,
+                        input_peak_linear: 0.25,
+                    };
+                    if event_tx.send(AudioPipelineEvent::Frame(frame)).await.is_err() {
+                        break;
+                    }
+                    ts += 5_000;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let _ = event_tx
+                    .send(AudioPipelineEvent::Stopped { stream_id: config.stream_id })
+                    .await;
+            });
+            Ok(Box::new(CountingAudioHandle { stop }))
+        }
+    }
+
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider: Arc<dyn AudioStreamProvider> = Arc::new(CountingAudioProvider {
+        starts: starts.clone(),
+    });
+    let (rt, mock_apps, _) = make_runtime_with_media(None, Some(provider));
+    let (ep_a, ep_b, host_conn, _client_conn) = loopback_iroh_pair().await;
+    let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_task = rt.clone();
+    let control_rx = rt.control_tx.subscribe();
+    let hello = app_hello_struct(
+        "mac-a",
+        "tok-a",
+        SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach {
+                window_id: "win:00001000:4100:1".into(),
+            },
+            stream_id: Some(53),
+        },
+    );
+    tokio::spawn(async move {
+        handle_remote_app_session(
+            &mut server_stream,
+            rt_task,
+            hello,
+            RemoteAppTarget::Attach {
+                window_id: "win:00001000:4100:1".into(),
+            },
+            Some(53),
+            Some(host_conn),
+            None,
+            control_rx,
+        )
+        .await;
+    });
+    let MessageBody::Welcome(_) = recv(&mut client_stream).await else {
+        panic!("expected Welcome");
+    };
+
+    async fn start_audio(stream: &mut DuplexStream) {
+        write_message(
+            stream,
+            &WireMessage::v1(MessageBody::StartAudioStream(StartAudioStream {
+                stream_id: 53,
+                capture_mode: AudioCaptureMode::ProcessLoopback { pid: 4100 },
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap();
+    }
+    async fn wait_audio_running(stream: &mut DuplexStream) {
+        for _ in 0..6 {
+            if let MessageBody::AudioStreamStatus(st) = recv(stream).await {
+                if st.state == AudioStreamState::Running {
+                    return;
+                }
+            }
+        }
+        panic!("audio never reached Running");
+    }
+
+    start_audio(&mut client_stream).await;
+    wait_audio_running(&mut client_stream).await;
+    assert_eq!(starts.load(Ordering::Acquire), 1);
+
+    // Transient inspection loss suspends audio.
+    let saved_node = {
+        let mut st = mock_apps.state.lock().unwrap();
+        let idx = st.nodes.iter().position(|n| n.hwnd == 0x1000).unwrap();
+        st.nodes.remove(idx)
+    };
+    let mut saw_unavailable = false;
+    for _ in 0..6 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut client_stream).await {
+            if st.state == RemoteAppLifecycleState::Unavailable {
+                saw_unavailable = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_unavailable);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        starts.load(Ordering::Acquire),
+        1,
+        "suspension must not restart audio by itself"
+    );
+
+    // Recovery + client renegotiation restarts playback.
+    let second_template = saved_node.clone();
+    mock_apps.state.lock().unwrap().nodes.insert(0, saved_node);
+    let mut saw_active = false;
+    for _ in 0..6 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut client_stream).await {
+            if st.state == RemoteAppLifecycleState::Active {
+                saw_active = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_active);
+    start_audio(&mut client_stream).await;
+    wait_audio_running(&mut client_stream).await;
+    assert_eq!(starts.load(Ordering::Acquire), 2);
+
+    // Isolation lost (second main window of the same PID): renegotiation
+    // must be refused and no new producer started.
+    let mut second = second_template;
+    second.hwnd = 0x2000;
+    second.rect.x = 900;
+    mock_apps.state.lock().unwrap().nodes.push(second);
+    start_audio(&mut client_stream).await;
+    let mut saw_unsupported = false;
+    for _ in 0..6 {
+        if let MessageBody::AudioStreamStatus(st) = recv(&mut client_stream).await {
+            if st.state == AudioStreamState::Unsupported {
+                saw_unsupported = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_unsupported, "shared-process isolation must refuse audio");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(starts.load(Ordering::Acquire), 2);
+
+    ep_a.close().await;
+    ep_b.close().await;
+}
