@@ -104,9 +104,8 @@ pub enum OnConnect {
     Start(VirtualDisplayLayout),
 }
 
-/// The saved switch adds the display in the saved layout. Without it, only a
-/// Host that has made sure that it has no display at all gets one. That one
-/// extends the desktop, so it never turns off a display that appears later.
+/// A confirmed headless Host always gets an extension. Otherwise use the
+/// saved layout only when automatic activation is enabled.
 pub fn on_connect(
     status: Option<&VirtualDisplayStatus>,
     pref: VirtualDisplayPreference,
@@ -115,8 +114,8 @@ pub fn on_connect(
     let Some(status) = status else { return OnConnect::Wait };
     match status.state {
         VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => OnConnect::Done,
-        VirtualDisplayState::Off if can_manage && pref.enabled => OnConnect::Start(pref.layout),
         VirtualDisplayState::Off if can_manage && status.alone => OnConnect::Start(VirtualDisplayLayout::Extend),
+        VirtualDisplayState::Off if can_manage && pref.enabled => OnConnect::Start(pref.layout),
         // A reconnect may keep an extension even if the original request
         // asked for replacement while the Host had no physical monitor.
         VirtualDisplayState::Active if can_manage && pref.enabled && status.display_id.is_some()
@@ -153,8 +152,7 @@ enum LegacyRestore {
 /// - Applies saved `pref.enabled` at most once on connect.
 /// - Recovers when the Host reports `alone: true` mid-session after physical
 ///   outputs disappear, at most once per headless episode.
-/// - Respects manual virtual display removal and avoids retrying after
-///   `Unavailable` or `Failed`.
+/// - Never retries a failed layout or overrides a manual removal.
 #[derive(Debug, Default)]
 pub struct AutoApply {
     connect_done: bool,
@@ -162,6 +160,8 @@ pub struct AutoApply {
     alone_done: bool,
     manual_closed: bool,
     blocked: bool,
+    // An automatic replacement can precede the Host's settled headless report.
+    auto_replace: bool,
     // Starting and Failed may both omit the ID of an existing lease.
     leased: bool,
     // One outstanding operation and the latest explicit intent behind it.
@@ -179,6 +179,7 @@ impl AutoApply {
     }
 
     pub fn manual_request(&mut self, mode: Option<DisplayMode>, layout: VirtualDisplayLayout) {
+        self.auto_replace = false;
         self.connect_done = true;
         self.manual_closed = mode.is_none();
         // On an older Host the same Active can mean a late report or a
@@ -238,6 +239,7 @@ impl AutoApply {
         use VirtualDisplayState::{Active, Failed, Off, Starting, Unavailable};
         self.ambiguous_layout = false;
         if status.state == Unavailable {
+            self.auto_replace = false;
             self.pending = None;
             self.queued = None;
             self.leased = false;
@@ -281,6 +283,8 @@ impl AutoApply {
         }
         match status.state {
             Failed => {
+                self.auto_replace &= !self.leased && status.display_id.is_none()
+                    && status.reason.as_deref() == Some("deskpane:vd_replace_unavailable");
                 self.blocked = true;
                 self.leased |= removable(Some(status));
                 if self.manual_closed && !removable(Some(status)) {
@@ -296,6 +300,12 @@ impl AutoApply {
                 }
             }
             Active | Off => {
+                if self.auto_replace && status.state == Off && status.alone {
+                    // Only a confirmed absence permits an extension after
+                    // the saved replacement failed. Never retry replacement.
+                    self.blocked = false;
+                }
+                self.auto_replace = false;
                 self.leased = status.state == Active;
                 if !self.leased && self.manual_closed {
                     self.queued = None;
@@ -366,6 +376,7 @@ impl AutoApply {
         let action = on_connect(status, pref, can_manage);
         match action {
             OnConnect::Start(layout) => {
+                self.auto_replace = layout == VirtualDisplayLayout::ReplaceOnly && !self.leased;
                 self.connect_done = true;
                 self.alone_done = status.is_some_and(|s| s.alone);
                 self.pending = Some(VirtualDisplayRequest { mode: Some(pref.mode), layout, exit: false });
@@ -603,12 +614,46 @@ mod tests {
         for state in [Active, Starting] {
             assert_eq!(on_connect(Some(&none(state)), off, true), OnConnect::Wait);
         }
-        // The saved switch works as before, with or without other displays.
+        // Only a Host with another display can mirror it.
         let on = VirtualDisplayPreference { enabled: true, ..off };
         assert_eq!(on_connect(Some(&status(Off)), on, true), OnConnect::Start(Mirror));
-        assert_eq!(on_connect(Some(&none(Off)), on, true), OnConnect::Start(Mirror));
+        assert_eq!(on_connect(Some(&none(Off)), on, true), OnConnect::Start(Extend));
         assert_eq!(on_connect(Some(&status(Off)), on, false), OnConnect::Wait);
         assert_eq!(on_connect(Some(&status(Active)), on, true), OnConnect::Wait);
+    }
+
+    #[test]
+    fn headless_reconnect_extends_once_even_with_saved_replacement() {
+        use VirtualDisplayLayout::{Extend, ReplaceOnly};
+        use VirtualDisplayState::{Failed, Off};
+        let pref = VirtualDisplayPreference { enabled: true, layout: ReplaceOnly, ..Default::default() };
+        let headless = none(Off);
+        let failed = VirtualDisplayStatus {
+            requested: Some(pref.mode),
+            reason: Some("deskpane:vd_replace_unavailable".into()),
+            ..status(Failed)
+        };
+        let mut auto = AutoApply::default();
+        for delayed in [false, true] {
+            auto.reset();
+            if delayed {
+                let initial = status(Off);
+                auto.observe_status(&initial);
+                assert_eq!(auto.next_request(Some(&initial), pref, true).unwrap().layout, ReplaceOnly);
+                assert!(auto.observe_status(&failed));
+                assert!(auto.next_request(Some(&failed), pref, true).is_none());
+            }
+            auto.observe_status(&headless);
+            let request = auto.next_request(Some(&headless), pref, true).unwrap();
+            assert_eq!((request.layout, request.mode), (Extend, Some(pref.mode)));
+            assert!(auto.next_request(Some(&headless), pref, true).is_none());
+        }
+        auto.reset();
+        auto.manual_request(Some(pref.mode), ReplaceOnly);
+        assert_eq!(auto.next_request(Some(&headless), pref, true).unwrap().layout, ReplaceOnly);
+        assert!(auto.observe_status(&failed));
+        auto.observe_status(&headless);
+        assert!(auto.next_request(Some(&headless), pref, true).is_none());
     }
 
     #[test]

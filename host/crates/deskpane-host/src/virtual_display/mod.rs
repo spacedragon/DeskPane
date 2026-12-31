@@ -792,28 +792,44 @@ impl Manager {
                 return Err(plain(f));
             }
         }
-        // A display that existed before stays.
-        let undo = |this: &mut Self, f: Failure, modes: Vec<DisplayMode>| {
+        // Only discard the applied marker for a new replacement. An already
+        // committed replacement still needs its user-edit guard on exit.
+        let previous_extension = self.lease.as_ref()
+            .filter(|l| existing && layout == VirtualDisplayLayout::ReplaceOnly
+                && self.saved.is_none() && l.layout == VirtualDisplayLayout::Extend)
+            .map(|l| l.desired);
+        let undo = |this: &mut Self, mut f: Failure, modes: Vec<DisplayMode>| {
+            if let Some(saved) = this.saved.as_mut().filter(|s| {
+                (fresh_replace || previous_extension.is_some()) && s.layout == VirtualDisplayLayout::ReplaceOnly
+            }) {
+                if saved.applied.take().is_some() {
+                    // A late topology change belongs to this unfinished switch.
+                    // Preserve that distinction across a cleanup retry or crash.
+                    if let Err(e) = this.ledger.save(Some(saved)) {
+                        tracing::warn!("cannot record unfinished replacement: {e}");
+                    }
+                }
+            }
             if created {
                 this.teardown_or_retry();
+            } else if let Some(previous) = previous_extension.filter(|_| this.saved.is_some() && this.restore_retry.is_none()) {
+                if let Err(rf) = this.restore_extension(previous) {
+                    this.restore_retry = Some(now + CLEANUP_RETRY);
+                    f = Failure::new(reason::RESTORE_FAILED, rf.detail);
+                }
+            }
+            if this.lease.is_some() {
+                // Report what survived the rollback, including a renamed or
+                // detached output, without replacing the previous lease.
+                let all = this.backend.outputs().unwrap_or_default();
+                this.follow(&all, now);
             }
             (f, modes)
         };
         let mut offered = Vec::new();
         let note = match self.arrange(mode, layout, &mut offered, fresh_replace) {
             Ok(note) => note,
-            Err(f) => {
-                let all = self.backend.outputs().unwrap_or_default();
-                let gone = !all.iter().any(|o| o.ours);
-                let r = undo(self, f, offered);
-                // A display kept from an earlier request is not reported
-                // under its old name or mode; `tick` finds it again.
-                self.follow(&all, now);
-                if let Some(lease) = self.lease.as_mut().filter(|_| gone) {
-                    lease.missing_since.get_or_insert(now);
-                }
-                return Err(r);
-            }
+            Err(f) => return Err(undo(self, f, offered)),
         };
         // One fresh reading decides what is reported.
         let all = match self.backend.outputs() {
@@ -825,27 +841,13 @@ impl Manager {
             Some(o) => o,
             None => {
                 let f = Failure::new(reason::MODE_FAILED, "the display disappeared after the change");
-                let r = undo(self, f, offered);
-                // A display kept from an earlier request is not reported
-                // under its old name; `tick` finds it again.
-                if let Some(lease) = self.lease.as_mut() {
-                    lease.missing_since.get_or_insert(now);
-                }
-                return Err(r);
+                return Err(undo(self, f, offered));
             }
         };
         if layout == VirtualDisplayLayout::ReplaceOnly {
             let valid = self.saved.as_ref().is_some_and(|s| s.layout == layout && s.replaced(&output, &all));
             tracing::info!(valid, displays = all.len(), ours_primary = output.primary, "virtual display final replacement check");
             if !valid {
-                // The visit never started. Roll back this unfinished change
-                // instead of treating the displaced monitor as a user edit.
-                if fresh_replace {
-                    if let Some(saved) = self.saved.as_mut() {
-                        saved.applied = None;
-                    }
-                }
-                self.follow(&all, now);
                 return Err(undo(self, Failure::new(reason::REPLACE_UNAVAILABLE, "final replacement check failed"), offered));
             }
         }
@@ -1245,6 +1247,15 @@ impl Manager {
         if let Some(saved) = self.saved.as_mut() {
             saved.applied = Some(applied);
             self.ledger.save(Some(saved))?;
+        }
+        Ok(())
+    }
+
+    /// Undo a failed switch without removing the visitor's existing display.
+    fn restore_extension(&mut self, mode: DisplayMode) -> Result<(), Failure> {
+        self.extend()?;
+        if !self.ours()?.actual().matches(&mode) {
+            self.set_own_mode(mode)?;
         }
         Ok(())
     }
