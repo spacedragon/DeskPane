@@ -118,8 +118,10 @@ fn require_a_stable_nonzero_local_selection_not_a_pixel_hash() {
     assert!(!order.accept(7, old, u32::MAX));
     assert!(!order.accept(7, new, 0));
     let mut read = || Some(image());
-    assert_eq!(old.read(|| u32::MAX, || false, &mut read),
-               new.read(|| 1, || false, &mut read));
+    assert_eq!(
+        old.read(|| u32::MAX, || false, &mut read),
+        new.read(|| 1, || false, &mut read)
+    );
     assert!(order.accept(7, new, 1));
     assert!(!order.accept(7, old, 1));
     assert!(order.accept(8, new, 1));
@@ -217,7 +219,7 @@ fn a_null_handle_is_looked_at_again_while_the_selection_stands() {
     // A selection that moves while the owner renders is never read.
     let current = Cell::new(7);
     let reads = Cell::new(0);
-    let sample = selection.sample(
+    let sample: Option<&str> = selection.sample(
         5,
         || current.get(),
         || Some(()),

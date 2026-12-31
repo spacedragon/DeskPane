@@ -185,7 +185,7 @@ impl Selection {
                 // A null handle is "not yet", like a busy clipboard: the
                 // owner renders on demand. Keep looking while this
                 // selection still stands, instead of dropping the copy.
-                if let Some(value) = self.read(current, || false, &mut read) {
+                if let Some(value) = self.read(&current, || false, &mut read) {
                     return Some(value);
                 }
             }
@@ -197,7 +197,7 @@ impl Selection {
         self,
         kind: Kind,
         authorized: impl Fn() -> bool,
-        mut read: impl FnMut() -> Option<T>,
+        read: impl FnMut() -> Option<T>,
     ) -> Option<T> {
         // Busy text is reported again. An image is not, and another program
         // can take a while over a large one.
