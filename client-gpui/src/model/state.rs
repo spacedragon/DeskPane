@@ -243,6 +243,16 @@ impl CursorPresentationState {
         self.pointer_over_hud = false;
     }
 
+    /// The native (Swift) fallback restored the system cursor because the
+    /// pointer left the key window, without a GPUI exit or focus change.
+    /// Clears the stale pointer position and invalidates the cached native
+    /// hide state, so the next confirmed in-video movement hides again
+    /// exactly once instead of being suppressed as a duplicate.
+    pub fn on_native_restore_outside_window(&mut self, tracker: &mut CursorVisibilityTracker) {
+        self.clear_pointer();
+        tracker.note_unhidden();
+    }
+
     /// Session ended, disconnected, or the window closed. Clears every gating
     /// flag so `appearance()` can only return `SystemDefault`, while keeping
     /// the negotiated mode and the user's hide toggle for the next session.
@@ -1051,6 +1061,43 @@ mod cursor_tests {
         assert_eq!(tracker.update(true), Some(true));
         assert_eq!(tracker.update(false), Some(false));
         assert_eq!(tracker.update(false), None);
+    }
+
+    #[test]
+    fn native_restore_outside_window_hides_exactly_once_on_reentry() {
+        // Simulates the P2 sequence: hidden in RemoteOnly, pointer leaves the
+        // key window with no GPUI exit and no focus change, Swift restores
+        // the cursor natively, then the pointer re-enters the video rect.
+        let mut cur = hidden_eligible();
+        let mut tracker = CursorVisibilityTracker::default();
+        let desired = |cur: &CursorPresentationState| cur.appearance() == LocalCursorAppearance::Hidden;
+        assert_eq!(tracker.update(desired(&cur)), Some(true)); // initial hide
+
+        // Native fallback restore, no GPUI exit, focus unchanged.
+        cur.on_native_restore_outside_window(&mut tracker);
+        assert!(cur.window_focused);
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        assert_eq!(tracker.update(desired(&cur)), None); // already visible
+
+        // Re-entry hides exactly once; subsequent movement does not repeat.
+        cur.pointer_in_video_rect = true;
+        assert_eq!(tracker.update(desired(&cur)), Some(true));
+        for _ in 0..3 {
+            assert_eq!(tracker.update(desired(&cur)), None);
+        }
+    }
+
+    #[test]
+    fn native_restore_outside_window_keeps_local_synced_visible() {
+        let mut cur = hidden_eligible();
+        cur.mode = CursorMode::LocalSynced;
+        let mut tracker = CursorVisibilityTracker::default();
+        let desired = |cur: &CursorPresentationState| cur.appearance() == LocalCursorAppearance::Hidden;
+        assert_eq!(tracker.update(desired(&cur)), None);
+        cur.on_native_restore_outside_window(&mut tracker);
+        cur.pointer_in_video_rect = true;
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        assert_eq!(tracker.update(desired(&cur)), None);
     }
 
     #[test]

@@ -2191,6 +2191,9 @@ impl AppController {
                 "become_active" => {
                     self.audio_snapshot = self.bridge.audio_snapshot();
                 }
+                "cursor_restored_outside_window" => {
+                    self.native_cursor_restored_outside_window();
+                }
                 _ => {}
             },
             BridgeEvent::RawKey(raw) => {
@@ -4585,6 +4588,16 @@ impl AppController {
     /// position must not keep the local cursor hidden.
     pub fn pointer_left_window(&mut self) {
         self.cursor_state.clear_pointer();
+        self.sync_native_control_hooks();
+    }
+
+    /// The Swift fallback restored the system cursor because the pointer
+    /// left the key window, with no GPUI exit or focus change. Clear the
+    /// stale pointer position and invalidate the cached hide state so the
+    /// next confirmed in-video movement hides exactly once.
+    pub fn native_cursor_restored_outside_window(&mut self) {
+        self.cursor_state
+            .on_native_restore_outside_window(&mut self.cursor_visibility);
         self.sync_native_control_hooks();
     }
 

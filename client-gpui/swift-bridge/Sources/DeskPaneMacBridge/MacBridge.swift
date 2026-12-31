@@ -48,7 +48,7 @@ public typealias DPFrameCallback = @convention(c) (
 ///   2 = video_devices_list JSON
 ///   3 = audio_snapshot JSON
 ///   4 = local_shortcut (payload string = "release_control" | "toggle_fullscreen" | "toggle_controls" | "toggle_mute")
-///   5 = window_event (payload string = "resign_active" | "become_active")
+///   5 = window_event (payload string = "resign_active" | "become_active" | "cursor_restored_outside_window")
 ///   6 = network_video_need_idr JSON ({ "streamId": UInt16, "reason": String })
 public typealias DPEventCallback = @convention(c) (
     UnsafeMutableRawPointer?, // userData
@@ -197,6 +197,11 @@ private final class MacCursorHelper {
     private var hiddenActive = false
     private var localCursorMonitor: Any?
     private var globalCursorMonitor: Any?
+    /// Called after a fallback restore (pointer left the key window) so Rust
+    /// can clear its stale pointer state and invalidate its cached hide
+    /// state. Explicit `setHidden(false)` calls do not notify: Rust already
+    /// knows about those through focus / session events.
+    var onFallbackRestore: (() -> Void)?
 
     /// Single entry point for every hide/unhide decision. Idempotent: the
     /// native side is stateful, so repeated hides or unhides must not stack
@@ -232,6 +237,14 @@ private final class MacCursorHelper {
         setHidden(false)
     }
 
+    /// Restore the cursor because the pointer left the key window, and tell
+    /// Rust so its pointer state and cached hide state do not go stale.
+    func restoreForPointerOutsideWindow() {
+        guard hiddenActive else { return }
+        setHidden(false)
+        onFallbackRestore?()
+    }
+
     /// True only while the pointer is over the app's key window (global
     /// screen coordinates). Outside it, the local cursor must be visible:
     /// title bars, other monitors, and other apps are not the video rect.
@@ -251,7 +264,7 @@ private final class MacCursorHelper {
                 } else {
                     // Safety net: the pointer left the window (or key window
                     // changed) without a Rust mouse-exit update arriving.
-                    self.setHidden(false)
+                    self.restoreForPointerOutsideWindow()
                 }
                 return event
             }
@@ -263,7 +276,7 @@ private final class MacCursorHelper {
                 matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
             ) { [weak self] _ in
                 guard let self, self.hiddenActive, !self.pointerInsideKeyWindow() else { return }
-                self.setHidden(false)
+                self.restoreForPointerOutsideWindow()
             }
         }
     }
@@ -347,6 +360,13 @@ private final class MacBridgeController {
         devices: Bool
     ) {
         self.devicesEnabled = devices
+        // Capture the callback values directly: `self` is not fully
+        // initialized yet, and the monitor may fire before observers install.
+        let fallbackCallback = eventCallback
+        let fallbackUserData = userData
+        cursorHelper.onFallbackRestore = {
+            fallbackCallback?(fallbackUserData, 5, "cursor_restored_outside_window".withCString { $0 })
+        }
         self.audioController = devices ? AudioPassthroughController(hostManagedPreferences: true) : nil
         self.networkAudioPlayer = devices ? NetworkAudioPlayer() : NetworkAudioPlayer.decodeOnly()
         self.frameCallback = frameCallback
