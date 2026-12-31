@@ -969,10 +969,70 @@ fn refused_replacement_keeps_the_effective_mirror_mode_during_reconciliation() {
     m.tick(now + RESTORE_INTERVAL);
     assert_eq!(m.current().actual, active.actual);
     // A real driver reset must still trigger recovery to the visible mode.
+    mock.state().primary_after_mode = true;
     mock.state().bounce();
     m.tick(now + RESTORE_INTERVAL * 2);
     assert_eq!(m.current().actual, active.actual);
     assert_eq!(mock.state().physical, before);
+    m.shutdown();
+    assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn mode_recovery_protects_the_current_layout_and_requires_a_durable_snapshot() {
+    let mock = two_monitors();
+    let ledger = FlakyLedger::default();
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    let mode = DisplayMode::new(2560, 1440, 60);
+    let now = Instant::now();
+    assert_eq!(m.request("mac", Some(mode), now).state, VirtualDisplayState::Active);
+    // The visitor moved a secondary after the original request.
+    mock.state().physical[1].y = 120;
+    let current = physical_before(&mock);
+    mock.state().primary_after_mode = true;
+    mock.state().bounce();
+    let sets = mock.state().mode_sets.len();
+    ledger.get().unsavable = 1;
+    m.tick(now);
+    assert_eq!(mock.state().mode_sets.len(), sets);
+    assert_eq!(mock.state().physical, current);
+    m.tick(now + RESTORE_INTERVAL);
+    assert!(m.current().actual.unwrap().matches(&mode));
+    assert_eq!(mock.state().physical, current);
+    assert!(ledger.get().saved.is_none());
+    m.shutdown();
+    assert_eq!(mock.state().physical, current);
+}
+
+#[test]
+fn failed_ledger_clear_after_unmirroring_keeps_the_negotiated_mode() {
+    use VirtualDisplayLayout::{Extend, Mirror, ReplaceOnly};
+    let effective = DisplayMode::new(2560, 1440, 60);
+    let requested = DisplayMode::new(3840, 2160, 60);
+    let mock = MockBackend::with(|s| s.main_modes = vec![effective]);
+    let before = physical_before(&mock);
+    let ledger = FlakyLedger::default();
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    let now = Instant::now();
+    let active = m.request_in("mac", 1, Some(requested), Mirror, now);
+    assert_eq!(active.layout, Some(Mirror));
+    assert!(active.actual.unwrap().matches(&effective));
+    ledger.get().unsavable = 1;
+    let failed = m.request_in("mac", 1, Some(requested), ReplaceOnly, now);
+    assert_eq!(failed.state, VirtualDisplayState::Failed);
+    assert_eq!((failed.layout, failed.actual), (Some(Extend), active.actual));
+    m.tick(now + RESTORE_INTERVAL);
+    assert_eq!(m.current().actual, active.actual);
+    assert_eq!(m.current().requested, Some(requested));
+    assert_eq!(mock.state().physical, before);
+    // A reset before the outstanding clear finishes must use a fresh
+    // snapshot for the new mode change, not the old mirror record.
+    mock.state().primary_after_mode = true;
+    mock.state().bounce();
+    m.tick(now + CLEANUP_RETRY * 2);
+    assert_eq!(m.current().actual, active.actual);
+    assert_eq!(mock.state().physical, before);
+    assert!(ledger.get().saved.is_none());
     m.shutdown();
     assert_eq!(mock.state().physical, before);
 }
@@ -997,6 +1057,34 @@ fn interrupted_switch_still_restores_the_primary_when_rollback_needs_a_retry() {
     assert_eq!(mock.state().physical, before);
     assert_eq!(mock.state().toggles, [true]);
     assert!(ledger.get().saved.is_none());
+}
+
+#[test]
+fn an_accepted_replacement_survives_the_previous_rollback_deadline() {
+    use VirtualDisplayLayout::ReplaceOnly;
+    let mock = two_monitors();
+    let before = physical_before(&mock);
+    let ledger = FlakyLedger::default();
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    let mode = Some(DisplayMode::new(3840, 2160, 60));
+    let now = Instant::now();
+    assert_eq!(m.request("mac", mode, now).state, VirtualDisplayState::Active);
+    ledger.get().move_secondary_after_apply = Some(mock.clone());
+    mock.state().fail_restore = 2;
+    mock.state().fail_database = 1;
+    let failed = m.request_in("mac", 0, mode, ReplaceOnly, now);
+    assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+    // Windows moved the secondary back. The layout now looks complete,
+    // but the previous change still has an unfinished recovery record.
+    mock.state().physical[0].x = before[1].x;
+    let accepted = m.request_in("mac", 0, mode, ReplaceOnly, now + CLEANUP_RETRY / 2);
+    assert_eq!((accepted.state, accepted.layout), (VirtualDisplayState::Active, Some(ReplaceOnly)));
+    m.tick(now + CLEANUP_RETRY * 2);
+    assert_eq!(m.current().layout, Some(ReplaceOnly));
+    assert_eq!(mock.state().physical, before[1..]);
+    assert!(ledger.get().saved.as_ref().unwrap().applied.is_some());
+    m.shutdown();
+    assert_eq!(mock.state().physical, before);
 }
 
 #[test]
