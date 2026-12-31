@@ -1957,15 +1957,16 @@ impl VideoSink {
                 return true;
             }
             StreamPipelineEvent::WindowUnavailable { stream_id, reason } => {
+                // A single-window capture/encode failure is NOT the secure
+                // desktop: report it as Error so clients do not show the
+                // lock-screen/UAC banner, and keep the sanitized reason
+                // (minimized / protected / capture_failed) intact.
+                tracing::warn!(stream_id, reason, "single-window stream unavailable");
                 if g.format.is_some() || g.window_started {
                     g.invalidate();
                 }
                 g.format = None;
-                let mut update = status(
-                    stream_id,
-                    VideoStreamState::SecureDesktopProtected,
-                    Some(reason),
-                );
+                let mut update = status(stream_id, VideoStreamState::Error, Some(reason));
                 update.encoder_diagnostics = g.last_diagnostics.clone();
                 (update, g.window_generation)
             }
@@ -4577,6 +4578,28 @@ mod tests {
             control.try_recv().unwrap().1.state,
             VideoStreamState::SecureDesktopProtected
         );
+    }
+
+    #[test]
+    fn window_unavailable_maps_to_error_not_secure_desktop_and_preserves_reason() {
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        let (frames, _rx) = mpsc::channel(2);
+        let (status, _control) = mpsc::unbounded_channel();
+        let (tx, mut updates) = mpsc::unbounded_channel();
+        let sink = VideoSink { frames, status, gate: gate.clone(), token: 1, release: None };
+        {
+            let mut g = gate.lock().unwrap();
+            g.window_capture = Some(WindowCapture::default());
+            g.window_status_tx = Some((1, tx));
+        }
+        assert!(sink.push(StreamPipelineEvent::WindowUnavailable {
+            stream_id: 12,
+            reason: "deskpane:app_capture_failed".into(),
+        }));
+        let (_, _, update) = updates.try_recv().unwrap();
+        assert_eq!(update.state, VideoStreamState::Error);
+        assert_ne!(update.state, VideoStreamState::SecureDesktopProtected);
+        assert_eq!(update.reason.as_deref(), Some("deskpane:app_capture_failed"));
     }
 
     #[test]

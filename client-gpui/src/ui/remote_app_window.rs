@@ -33,7 +33,10 @@ use crate::model::state::ScaleMode;
 use crate::model::viewport::{
     PointF, SizeF, effective_video_rect, normalized_video_point,
 };
-use crate::remote_app::{AppModifiers, RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle, RemoteAppSessionSummary};
+use crate::remote_app::{
+    AppModifiers, RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle,
+    RemoteAppSessionSummary, remote_app_display_title,
+};
 use crate::ui::controller::AppController;
 use crate::ui::theme::tokens;
 
@@ -182,6 +185,7 @@ pub struct RemoteAppWindowView {
     canvas_size: SizeF,
     resize: ResizeThrottle,
     disconnected_reason: Option<String>,
+    last_os_title: Option<String>,
     quit_confirm_open: bool,
     quit_notice: Option<QuitNotice>,
     info_open: bool,
@@ -301,6 +305,7 @@ impl RemoteAppWindowView {
             },
             resize: ResizeThrottle::default(),
             disconnected_reason: None,
+            last_os_title: None,
             quit_confirm_open: false,
             quit_notice: None,
             info_open: false,
@@ -377,21 +382,21 @@ impl RemoteAppWindowView {
                 }
             }
             RemoteAppSessionEvent::Disconnected { reason, .. } => {
+                // Do not blindly close the Mac window on a (possibly
+                // transient) disconnect: keep it open with the error
+                // banner so the user sees what happened. Disconnecting
+                // never kills the remote application; the window closes
+                // only via the explicit disconnect button or OS close.
                 self.quit_notice = None;
                 self.current_frame = None;
-                let sid = self.session.session_id().to_owned();
                 self.disconnected_reason = Some(reason.clone());
-                self.controller.update(cx, |ctrl, cx| {
-                    if let Some(handle) = ctrl.remote_app_windows.remove(&sid) {
-                        if self.summary.lifecycle != RemoteAppLifecycleState::Closed {
-                            ctrl.push_notice(super::controller::NoticeLevel::Warning, reason);
-                        }
-                        cx.defer(move |cx| {
-                            let _ = handle.update(cx, |_, window, _| window.remove_window());
-                        });
-                    }
-                    cx.notify();
-                });
+                if self.summary.lifecycle != RemoteAppLifecycleState::Closed {
+                    let reason = reason.clone();
+                    self.controller.update(cx, |ctrl, cx| {
+                        ctrl.push_notice(super::controller::NoticeLevel::Warning, reason);
+                        cx.notify();
+                    });
+                }
             }
         }
         cx.notify();
@@ -564,11 +569,7 @@ impl RemoteAppWindowView {
                 .unwrap_or_else(|| tr::remote_app_audio_unavailable().into()),
             RemoteAppAudioIsolation::Unavailable { reason } => tr::peer_message(reason).to_string(),
         };
-        let title = if self.summary.window.title.is_empty() {
-            self.summary.window.app_name.clone()
-        } else {
-            self.summary.window.title.clone()
-        };
+        let title = remote_app_display_title(&self.summary.window);
 
         div()
             .h(px(BAR_HEIGHT as f32))
@@ -703,6 +704,19 @@ impl Focusable for RemoteAppWindowView {
 
 impl Render for RemoteAppWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the macOS title bar in sync with the remote window's live
+        // title (e.g. `Orca — DRACO-PC`) instead of the launch-time
+        // placeholder (raw app:/win: id). Render runs after every state
+        // update, so this tracks `summary.window.title` changes.
+        let os_title = tr::remote_app_window_title(
+            remote_app_display_title(&self.summary.window),
+            &self.summary.host_name,
+        )
+        .to_string();
+        if self.last_os_title.as_deref() != Some(os_title.as_str()) {
+            self.last_os_title = Some(os_title.clone());
+            window.set_window_title(&os_title);
+        }
         let vp = window.viewport_size();
         self.canvas_size = SizeF {
             width: f64::from(vp.width).max(1.0),

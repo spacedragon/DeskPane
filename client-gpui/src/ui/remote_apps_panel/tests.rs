@@ -738,3 +738,35 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
     other.disconnect();
     session.disconnect();
 }
+
+#[test]
+fn running_window_subtitle_keeps_process_name_with_restricted_reason() {
+    let win = deskpane_protocol::RemoteWindowInfo {
+        window_id: "win:1".into(),
+        hwnd: 0x1F60AD0,
+        pid: 471656,
+        app_id: None,
+        app_name: "magpie".into(),
+        title: "magpie".into(),
+        x: 141,
+        y: 154,
+        width: 3179,
+        height: 1800,
+        dpi_scale: 2.0,
+        minimized: false,
+        elevated: false,
+        protected: true,
+        attachable: false,
+        unavailable_reason: Some("deskpane:app_window_protected".into()),
+        composite_rect: None,
+    };
+    let subtitle = running_window_subtitle(&win);
+    assert!(subtitle.starts_with("magpie · "), "{subtitle}");
+    assert!(!subtitle.contains("deskpane:"), "{subtitle}");
+
+    let mut attachable = win.clone();
+    attachable.protected = false;
+    attachable.attachable = true;
+    attachable.unavailable_reason = None;
+    assert_eq!(running_window_subtitle(&attachable), "magpie · 3179×1800");
+}

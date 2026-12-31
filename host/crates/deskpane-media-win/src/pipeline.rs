@@ -1341,6 +1341,29 @@ fn drain_window_idle_step<C: ?Sized, S, F, E>(
     drain_ready(ctx)
 }
 
+/// Wire reason for a single-window capture failure. Only genuinely distinct,
+/// client-visible states get their own reason; every other failure keeps the
+/// generic capture-failed reason, but callers must log the raw error first
+/// (see `log_window_pipeline_error`) so the underlying stage and HRESULT are
+/// never masked by this mapping.
+#[cfg(any(windows, test))]
+fn window_unavailable_reason(err: &crate::capture::CaptureError) -> &'static str {
+    match err {
+        crate::capture::CaptureError::WindowMinimized(_) => "deskpane:app_window_minimized",
+        crate::capture::CaptureError::WindowProtected(_) => "deskpane:app_window_protected",
+        _ => "deskpane:app_capture_failed",
+    }
+}
+
+/// Preserve the exact capture/encode stage and raw error (including the
+/// HRESULT embedded in `CaptureError`/`windows` error text) in host logs.
+/// The wire reason stays a sanitized diagnostic id; no private window
+/// titles or paths are included, and no fallback capture is attempted.
+#[cfg(windows)]
+fn log_window_pipeline_error(stream_id: u16, hwnd: u64, pid: u32, stage: &str, err: &dyn std::fmt::Display) {
+    tracing::warn!(stream_id, hwnd, pid, stage, %err, "single-window pipeline error");
+}
+
 /// Isolated single-window WGC capture -> D3D11 NV12 -> hardware/MFT encoder pipeline.
 /// Never falls back to full-desktop DXGI capture on any error, minimize, or protection state.
 #[cfg(windows)]
@@ -1404,12 +1427,8 @@ fn run_windows_window_pipeline<F>(
                 break;
             }
             Err(err) => {
-                let reason = match err {
-                    CaptureError::WindowMinimized(_) => "deskpane:app_window_minimized",
-                    CaptureError::WindowProtected(_) => "deskpane:app_window_protected",
-                    _ => "deskpane:app_capture_failed",
-                }
-                .to_string();
+                log_window_pipeline_error(stream_id, hwnd, pid, "backend_create", &err);
+                let reason = window_unavailable_reason(&err).to_string();
                 if last_unavailable_reason.as_deref() != Some(reason.as_str()) {
                     last_unavailable_reason = Some(reason.clone());
                     if !on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason }) {
@@ -1429,14 +1448,20 @@ fn run_windows_window_pipeline<F>(
         };
 
         let open_encode = |backend: &WgcCaptureBackend, w: u32, h: u32| {
-            let conv = D3d11Nv12Converter::new(
+            let conv = match D3d11Nv12Converter::new(
                 backend.device(),
                 backend.context(),
                 w,
                 h,
                 config.color_matrix,
-            )?;
-            let (enc, diag) = create_encoder_with_diagnostics(
+            ) {
+                Ok(conv) => conv,
+                Err(err) => {
+                    log_window_pipeline_error(stream_id, hwnd, pid, "nv12_converter_open", &err);
+                    return Err(err.to_string());
+                }
+            };
+            let (enc, diag) = match create_encoder_with_diagnostics(
                 backend.device(),
                 (w, h),
                 fps,
@@ -1446,15 +1471,23 @@ fn run_windows_window_pipeline<F>(
                 policy::PixelFormat::Nv12,
                 None,
                 initial_bps,
-            )
-            .map_err(|(e, _)| e.to_string())?;
+            ) {
+                Ok(ok) => ok,
+                Err((err, _)) => {
+                    // Keep the encoder diagnostics detail out of the wire
+                    // reason; the raw error (with HRESULT) goes to host logs.
+                    log_window_pipeline_error(stream_id, hwnd, pid, "encoder_open", &err);
+                    return Err(err.to_string());
+                }
+            };
             Ok::<_, String>((conv, enc, diag))
         };
 
         let (mut converter, mut encoder, diag) = match open_encode(&backend, cur_w, cur_h) {
             Ok(ok) => ok,
             Err(err) => {
-                tracing::warn!(stream_id, %err, "single-window encoder open failed");
+                // `open_encode` already logged the precise stage and raw error.
+                let _ = &err;
                 if !on_event(StreamPipelineEvent::WindowUnavailable {
                     stream_id,
                     reason: "deskpane:app_capture_failed".into(),
@@ -1516,7 +1549,7 @@ fn run_windows_window_pipeline<F>(
                             }
                         }
                         Err(err) => {
-                            tracing::warn!(stream_id, %err, "single-window idle drain failed");
+                            log_window_pipeline_error(stream_id, hwnd, pid, "idle_drain", &err);
                             let _ = on_event(StreamPipelineEvent::WindowUnavailable {
                                 stream_id,
                                 reason: "deskpane:app_capture_failed".into(),
@@ -1535,12 +1568,8 @@ fn run_windows_window_pipeline<F>(
                     break;
                 }
                 Err(err) => {
-                    let reason = match err {
-                        CaptureError::WindowMinimized(_) => "deskpane:app_window_minimized",
-                        CaptureError::WindowProtected(_) => "deskpane:app_window_protected",
-                        _ => "deskpane:app_capture_failed",
-                    }
-                    .to_string();
+                    log_window_pipeline_error(stream_id, hwnd, pid, "acquire_frame", &err);
+                    let reason = window_unavailable_reason(&err).to_string();
                     last_unavailable_reason = Some(reason.clone());
                     let _ = on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason });
                     break;
@@ -1574,7 +1603,8 @@ fn run_windows_window_pipeline<F>(
                         started = false;
                     }
                     Err(err) => {
-                        tracing::warn!(stream_id, %err, "single-window resize encoder reopen failed");
+                        // `open_encode` already logged the precise stage and raw error.
+                        let _ = &err;
                         let _ = on_event(StreamPipelineEvent::WindowUnavailable {
                             stream_id,
                             reason: "deskpane:app_capture_failed".into(),
@@ -1606,7 +1636,7 @@ fn run_windows_window_pipeline<F>(
             let nv12 = match converter.convert(&frame.texture, None) {
                 Ok(tex) => tex,
                 Err(err) => {
-                    tracing::warn!(stream_id, %err, "single-window NV12 convert failed");
+                    log_window_pipeline_error(stream_id, hwnd, pid, "nv12_convert", &err);
                     let _ = on_event(StreamPipelineEvent::WindowUnavailable {
                         stream_id,
                         reason: "deskpane:app_capture_failed".into(),
@@ -1629,7 +1659,7 @@ fn run_windows_window_pipeline<F>(
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(stream_id, %err, "single-window encode failed");
+                    log_window_pipeline_error(stream_id, hwnd, pid, "encode", &err);
                     let _ = on_event(StreamPipelineEvent::WindowUnavailable {
                         stream_id,
                         reason: "deskpane:app_capture_failed".into(),
@@ -1810,6 +1840,35 @@ impl KeyRecovery {
         self.pending = false;
         self.attempts = 0;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn window_unavailable_reason_preserves_distinct_states_without_masking_backend_errors() {
+    use crate::capture::CaptureError;
+    // Minimized / protected keep their distinct client-visible reasons.
+    assert_eq!(
+        window_unavailable_reason(&CaptureError::WindowMinimized("0x1F60AD0".into())),
+        "deskpane:app_window_minimized"
+    );
+    assert_eq!(
+        window_unavailable_reason(&CaptureError::WindowProtected("WGC CreateCaptureSession: 0x8000FFFF".into())),
+        "deskpane:app_window_protected"
+    );
+    // Backend / unavailable / secure-desktop failures collapse to the generic
+    // wire reason only; the raw stage + HRESULT must be logged by callers.
+    assert_eq!(
+        window_unavailable_reason(&CaptureError::Backend("WGC CreateCaptureSession: 0x88980BC0".into())),
+        "deskpane:app_capture_failed"
+    );
+    assert_eq!(
+        window_unavailable_reason(&CaptureError::WindowUnavailable("empty composite rect".into())),
+        "deskpane:app_capture_failed"
+    );
+    assert_eq!(
+        window_unavailable_reason(&CaptureError::SecureDesktopProtected("lock screen".into())),
+        "deskpane:app_capture_failed"
+    );
 }
 
 #[cfg(test)]

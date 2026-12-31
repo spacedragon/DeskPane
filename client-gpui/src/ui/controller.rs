@@ -3623,7 +3623,10 @@ impl AppController {
     ) {
         let session_id = session.session_id().to_string();
         let summary = session.summary();
-        let title = tr::remote_app_window_title(&summary.window.app_name, host_name);
+        let title = tr::remote_app_window_title(
+            crate::remote_app::remote_app_display_title(&summary.window),
+            host_name,
+        );
         let controller = cx.entity().clone();
         let bounds = Bounds::centered(None, size(px(1020.0), px(700.0)), cx);
         let options = WindowOptions {

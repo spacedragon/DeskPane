@@ -38,6 +38,15 @@ use crate::video_stream::ActiveVideoStream;
 
 const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Consecutive failed inspections required before declaring the bound
+/// window closed. A single miss (HWND swap during splash replacement,
+/// brief `IsWindow` flicker) must not close the Mac window; input and
+/// video are stopped on the first miss, but `Closed` waits for this grace.
+pub(crate) const WINDOW_CLOSE_GRACE_POLLS: u32 = 3;
+
+fn window_close_confirmed(consecutive_misses: u32) -> bool {
+    consecutive_misses >= WINDOW_CLOSE_GRACE_POLLS
+}
 const CURSOR_VERIFY_TOLERANCE_PX: i32 = 2;
 
 /// Verifies that the OS pointer actually resides at `expected` (not constrained
@@ -753,6 +762,7 @@ pub async fn handle_remote_app_session<S>(
         .as_ref()
         .is_some_and(|i| i.foreground_in_tree);
     let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
+    let mut consecutive_inspection_misses: u32 = 0;
     let mut publish_geometry = false;
 
     let size_changed = |prev: &RemoteWindowInfo, next: &RemoteWindowInfo| {
@@ -907,12 +917,38 @@ pub async fn handle_remote_app_session<S>(
                     break;
                 }
                 let Some(insp) = runtime.remote_app_backend.inspect_window(&window_id) else {
+                    // Stop input/video immediately on the first miss (the
+                    // bound window may be gone), but only declare `Closed`
+                    // after consecutive misses so a transient HWND swap
+                    // does not close the Mac window. The remote app itself
+                    // is never killed by this path.
+                    consecutive_inspection_misses += 1;
                     resources.release_all();
                     if let Some(v) = resources.active_video.take() {
                         v.stop();
                     }
                     if let Some(a) = resources.active_audio.take() {
                         a.stop();
+                    }
+                    if !window_close_confirmed(consecutive_inspection_misses) {
+                        // Mark Unavailable so a later successful inspection
+                        // re-enables video/input through the normal
+                        // lifecycle transition instead of staying stopped.
+                        current_lifecycle = RemoteAppLifecycleState::Unavailable;
+                        outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
+                            RemoteAppStateUpdate {
+                                stream_id,
+                                state: RemoteAppLifecycleState::Unavailable,
+                                window: Some(current_window.clone()),
+                                audio_isolation: RemoteAppAudioIsolation::Unavailable {
+                                    reason: diag("deskpane:app_window_unavailable"),
+                                },
+                                read_only,
+                                focused: false,
+                                reason: Some(diag("deskpane:app_window_unavailable")),
+                            },
+                        )));
+                        continue;
                     }
                     outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
                         RemoteAppStateUpdate {
@@ -932,6 +968,7 @@ pub async fn handle_remote_app_session<S>(
                     }
                     break;
                 };
+                consecutive_inspection_misses = 0;
 
                 let next_lifecycle = if !insp.info.attachable {
                     RemoteAppLifecycleState::Unavailable
@@ -1976,4 +2013,71 @@ pub async fn handle_remote_app_session<S>(
 
     drop(resources);
     drop(session_guard);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_close_requires_consecutive_misses() {
+        assert!(!window_close_confirmed(0));
+        assert!(!window_close_confirmed(1));
+        assert!(!window_close_confirmed(WINDOW_CLOSE_GRACE_POLLS - 1));
+        assert!(window_close_confirmed(WINDOW_CLOSE_GRACE_POLLS));
+        assert!(window_close_confirmed(WINDOW_CLOSE_GRACE_POLLS + 5));
+    }
+
+    fn test_app(idx: usize) -> RemoteAppEntry {
+        RemoteAppEntry {
+            app_id: format!("app:{idx:04}"),
+            name: format!("Application {idx} {}", "x".repeat(400)),
+            publisher: Some("Publisher".into()),
+            category: Some("Category".into()),
+            launchable: true,
+        }
+    }
+
+    fn test_window(idx: usize) -> RemoteWindowInfo {
+        RemoteWindowInfo {
+            window_id: format!("win:{idx:04}"),
+            hwnd: 0x1000 + idx as u64,
+            pid: 4000 + idx as u32,
+            app_id: None,
+            app_name: format!("magpie{idx}"),
+            title: format!("magpie {idx}"),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            dpi_scale: 1.0,
+            minimized: false,
+            elevated: false,
+            protected: false,
+            attachable: true,
+            unavailable_reason: None,
+            composite_rect: None,
+        }
+    }
+
+    #[test]
+    fn fit_catalog_preserves_running_windows_when_catalog_apps_overflow_frame() {
+        // 512 long-named catalog entries alone exceed the 128 KiB frame
+        // limit; running windows must survive intact while apps are trimmed.
+        let apps: Vec<_> = (0..REMOTE_APP_MAX_CATALOG_ENTRIES).map(test_app).collect();
+        let windows: Vec<_> = (0..3).map(test_window).collect();
+        let msg = fit_catalog_to_frame(apps, windows, |apps, windows| {
+            WireMessage::v1(MessageBody::RemoteAppsList(RemoteAppsList {
+                apps: apps.to_vec(),
+                windows: windows.to_vec(),
+            }))
+        });
+        let MessageBody::RemoteAppsList(ref list) = msg.body else {
+            panic!("expected RemoteAppsList");
+        };
+        assert_eq!(list.windows.len(), 3);
+        assert_eq!(list.windows[0].title, "magpie 0");
+        assert!(list.apps.len() < REMOTE_APP_MAX_CATALOG_ENTRIES);
+        assert!(encode_frame(&msg).is_ok());
+    }
 }

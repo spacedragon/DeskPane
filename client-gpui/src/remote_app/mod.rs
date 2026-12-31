@@ -10,7 +10,9 @@ pub mod session;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+pub(crate) const PANEL_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 use deskpane_protocol::{
     KeyCode, MouseButton, RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppLifecycleState,
@@ -20,6 +22,19 @@ use deskpane_protocol::{
 use parking_lot::Mutex;
 use thiserror::Error;
 use uuid::Uuid;
+
+/// Human-readable label for a remote window: its live OS title when one is
+/// known, falling back to the process/app name. Callers must use this (not
+/// `app_name` alone) so the Mac title bar follows the remote window's
+/// actual title (e.g. `Orca`) instead of a launch placeholder such as a
+/// raw `app:` / `win:` id.
+pub(crate) fn remote_app_display_title(window: &RemoteWindowInfo) -> String {
+    if !window.title.trim().is_empty() {
+        window.title.clone()
+    } else {
+        window.app_name.clone()
+    }
+}
 
 pub use catalog::fetch_remote_app_inventory;
 pub use favorites::RemoteAppFavoritesStore;
@@ -243,6 +258,25 @@ impl RemoteAppManager {
             return RemoteAppCatalogState::Idle;
         }
         entry.state.clone()
+    }
+
+    /// A `Ready` snapshot is stale once its inventory is older than
+    /// [`PANEL_CATALOG_REFRESH_INTERVAL`]. The panel defers a refresh in
+    /// that case so newly launched windows (e.g. an app opened after the
+    /// panel was first shown) appear without a manual refresh click.
+    pub(crate) fn catalog_refresh_due(&self, host: &PairedHostRecord, own: &str) -> bool {
+        let state = self.state.lock();
+        let Some(entry) = state.inventories.get(&host.host_id) else {
+            return false;
+        };
+        if !host.effective_pairing(own).same_pairing(&entry.request) {
+            return false;
+        }
+        matches!(
+            &entry.state,
+            RemoteAppCatalogState::Ready(inv)
+                if inv.refreshed_at.elapsed() >= PANEL_CATALOG_REFRESH_INTERVAL
+        )
     }
 
     pub(crate) fn reconcile_catalogs(&self, hosts: &[PairedHostRecord], own: &str) {
@@ -562,5 +596,47 @@ impl RemoteAppManager {
         for s in sessions {
             s.release_all_input(reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(title: &str, app_name: &str) -> RemoteWindowInfo {
+        RemoteWindowInfo {
+            window_id: "win:0000000000200db0:1:1".into(),
+            hwnd: 0x200DB0,
+            pid: 171996,
+            app_id: None,
+            app_name: app_name.into(),
+            title: title.into(),
+            x: 0,
+            y: 0,
+            width: 960,
+            height: 640,
+            dpi_scale: 1.0,
+            minimized: false,
+            elevated: false,
+            protected: false,
+            attachable: true,
+            unavailable_reason: None,
+            composite_rect: None,
+        }
+    }
+
+    #[test]
+    fn display_title_prefers_live_title_over_app_name() {
+        assert_eq!(remote_app_display_title(&window("Orca", "Orca")), "Orca");
+        assert_eq!(
+            remote_app_display_title(&window("magpie — Untitled", "magpie")),
+            "magpie — Untitled"
+        );
+    }
+
+    #[test]
+    fn display_title_falls_back_to_app_name_when_title_is_empty() {
+        assert_eq!(remote_app_display_title(&window("", "magpie")), "magpie");
+        assert_eq!(remote_app_display_title(&window("   ", "magpie")), "magpie");
     }
 }

@@ -1889,7 +1889,9 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
         }
     )));
 
-    // Now emit WindowUnavailable (SecureDesktopProtected) -> held KeyA MUST release & input blocks!
+    // Now emit WindowUnavailable -> held KeyA MUST release & input blocks!
+    // The wire state is Error (not SecureDesktopProtected): a protected
+    // single window is not the lock screen / UAC secure desktop.
     assert!(new_sink.push(StreamPipelineEvent::WindowUnavailable {
         stream_id: 28,
         reason: "deskpane:app_window_protected".into(),
@@ -1897,7 +1899,8 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
     let MessageBody::VideoStreamStatus(prot) = recv(&mut client_stream).await else {
         panic!("expected protected VideoStreamStatus");
     };
-    assert_eq!(prot.state, VideoStreamState::SecureDesktopProtected);
+    assert_eq!(prot.state, VideoStreamState::Error);
+    assert_eq!(prot.reason.as_deref(), Some("deskpane:app_window_protected"));
 
     let after_prot_count = desktop.recorded_inputs().len();
     assert!(desktop.recorded_inputs().iter().any(|e| matches!(
@@ -4672,7 +4675,11 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     let mut saw_prot = false;
     for _ in 0..4 {
         if let MessageBody::VideoStreamStatus(vs) = recv(&mut client_stream).await {
-            if vs.state == VideoStreamState::SecureDesktopProtected {
+            // WindowUnavailable is reported as Error, preserving the
+            // reason, rather than as the secure desktop.
+            if vs.state == VideoStreamState::Error
+                && vs.reason.as_deref() == Some("deskpane:app_window_protected")
+            {
                 saw_prot = true;
                 break;
             }
