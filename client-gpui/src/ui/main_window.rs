@@ -253,14 +253,28 @@ fn device_actions<V: 'static>(
         ))
 }
 
-/// Fitted like the live picture. `img` would grow past the card instead.
+/// Cover bounds for the frosted preview only. The Host-blurred field is a
+/// fixed 16:10 color field, narrower than the card, so `Contain` left black
+/// bars at the sides. Live pictures keep `Contain`; only this still fills
+/// the card edge to edge.
+fn frosted_preview_image_bounds(
+    bounds: Bounds<Pixels>,
+    image_size: Size<DevicePixels>,
+) -> Bounds<Pixels> {
+    ObjectFit::Cover.get_bounds(bounds, image_size)
+}
+
+/// Draws the frosted preview cropped to the card. `paint_image` receives the
+/// card bounds first and the cover bounds second, so it paints only the
+/// central sub-tile that fits; the card's `overflow_hidden` keeps the
+/// rounded top corners. `img` would grow past the card instead.
 fn still_picture(image: std::sync::Arc<RenderImage>) -> Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let target = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+            let target = frosted_preview_image_bounds(bounds, image.size(0));
             if let Err(error) =
-                window.paint_image(target, target, Corners::default(), image, 0, false)
+                window.paint_image(bounds, target, Corners::default(), image, 0, false)
             {
                 tracing::warn!(%error, "the frosted preview was not drawn");
             } else {
