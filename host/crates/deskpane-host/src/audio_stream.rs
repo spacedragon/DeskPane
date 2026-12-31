@@ -200,6 +200,7 @@ impl ActiveAudioStream {
         }
 
         let crate::video_stream::MediaPath { conn, direct } = path.into();
+        let process_audio = matches!(req.capture_mode, AudioCaptureMode::ProcessLoopback { .. });
         let stream_id = req.stream_id;
         let sample_rate = if req.sample_rate == 0 {
             48_000
@@ -246,6 +247,7 @@ impl ActiveAudioStream {
             let mut window_packets = 0u64;
             let mut window_bytes = 0u64;
             let mut window_peak = 0.0f32;
+            let mut reserved_seq = None;
 
             'stream: while let Some(ev) = event_rx.recv().await {
                 if task_stopped.load(Ordering::Acquire) {
@@ -261,7 +263,11 @@ impl ActiveAudioStream {
                         bitrate_bps,
                         device_name,
                     } => {
+                        // Reserve the first packet before publishing the boundary.
+                        // Control and media can arrive in either order.
+                        reserved_seq = process_audio.then(|| sequence.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
                         let _ = status_tx.send(AudioStreamStatus {
+                            first_seq: reserved_seq,
                             stream_id,
                             state: AudioStreamState::Running,
                             codec: Some(codec),
@@ -281,7 +287,9 @@ impl ActiveAudioStream {
                             }).await.is_err() { break; }
                             continue;
                         }
-                        let frame_seq = sequence.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                        let frame_seq = reserved_seq.take().unwrap_or_else(|| {
+                            sequence.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+                        });
                         if pcm
                             && !pcm_allowed(
                                 approved,
@@ -376,6 +384,7 @@ impl ActiveAudioStream {
                     AudioPipelineEvent::Error { stream_id, message } => {
                         tracing::warn!(stream_id, "audio stream failed: {message}");
                         let _ = status_tx.send(AudioStreamStatus {
+                            first_seq: None,
                             stream_id,
                             state: AudioStreamState::Error,
                             codec: None,
@@ -390,6 +399,7 @@ impl ActiveAudioStream {
                     }
                     AudioPipelineEvent::Stopped { stream_id } => {
                         let _ = status_tx.send(AudioStreamStatus {
+                            first_seq: None,
                             stream_id,
                             state: AudioStreamState::Stopped,
                             codec: None,

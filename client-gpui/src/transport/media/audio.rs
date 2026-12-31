@@ -1,4 +1,60 @@
-use super::{Duration, Frame, Instant};
+use super::{Duration, Frame, Instant, MediaKind};
+use std::collections::VecDeque;
+
+#[derive(Default)]
+pub(crate) struct WindowAudio {
+    pending: VecDeque<(Instant, Frame)>,
+    active: Option<(bool, Reorder)>,
+}
+
+impl WindowAudio {
+    pub fn starting(&mut self) {
+        // Keep packets that beat Starting as well as Running.
+        self.active = None;
+    }
+
+    /// Datagram delivery can beat Running on the reliable control stream.
+    /// Wait for the player's codec and the Host's sequence boundary before
+    /// touching the reorder cursor, even for a single short notification.
+    pub fn confirm(&mut self, stream_id: u16, pcm: bool, first_seq: Option<u16>) {
+        // Without a boundary, learn the first packet afresh. This also
+        // supports legacy Hosts restarting at one well before idle reset.
+        let mut reorder = Reorder::default();
+        if let Some(first_seq) = first_seq {
+            reorder.begin_window(stream_id, first_seq);
+        }
+        self.active = Some((pcm, reorder));
+    }
+
+    pub fn drain(&mut self, packet: Option<Frame>, now: Instant) -> (Vec<Frame>, Option<Instant>) {
+        const MAX_PENDING: usize = 32;
+        const MAX_AGE: Duration = Duration::from_millis(250);
+        while self.pending.front().is_some_and(|(at, _)| now.duration_since(*at) > MAX_AGE) {
+            self.pending.pop_front();
+        }
+        let Some((pcm, reorder)) = &mut self.active else {
+            if let Some(frame) = packet {
+                if self.pending.len() == MAX_PENDING {
+                    self.pending.pop_front();
+                }
+                self.pending.push_back((now, frame));
+            }
+            return (vec![], None);
+        };
+        let packet = packet.filter(|(h, _)| (h.kind == MediaKind::PcmAudio) == *pcm);
+        if self.pending.is_empty() {
+            return (reorder.drain(packet, now), reorder.deadline);
+        }
+        let mut out = Vec::new();
+        for frame in self.pending.drain(..).map(|(_, frame)| frame).chain(packet) {
+            if (frame.0.kind == MediaKind::PcmAudio) == *pcm {
+                out.extend(reorder.drain(Some(frame), now));
+            }
+        }
+        out.extend(reorder.drain(None, now));
+        (out, reorder.deadline)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Reorder {
@@ -7,6 +63,7 @@ pub(super) struct Reorder {
     pub reordered: u64,
     pub late: u64,
     pub missing: u64,
+    window: bool,
     stream: Option<u16>,
     next: u16,
     queue: Vec<Frame>,
@@ -26,6 +83,12 @@ impl Drop for Reorder {
 }
 
 impl Reorder {
+    fn begin_window(&mut self, stream_id: u16, first_seq: u16) {
+        self.stream = Some(stream_id);
+        self.next = first_seq;
+        self.window = true;
+    }
+
     /// Takes a packet, if any, and returns those due. Every call also checks the
     /// deadline, so packets that are dropped here cannot postpone it.
     pub fn drain(&mut self, packet: Option<Frame>, now: Instant) -> Vec<Frame> {
@@ -66,9 +129,7 @@ impl Reorder {
             return;
         }
         if self.stream != Some(h.stream_id)
-            || self
-                .last
-                .is_some_and(|t| now.duration_since(t) > Duration::from_secs(1))
+            || (!self.window && self.last.is_some_and(|t| now.duration_since(t) > Duration::from_secs(1)))
         {
             self.queue.clear();
             self.deadline = None;
@@ -84,6 +145,64 @@ impl Reorder {
         self.reordered += u64::from(delta > 0);
         self.queue.push((h, data));
     }
+}
+
+#[test]
+fn window_audio_confirm_preserves_a_single_early_packet_and_rejects_unseen_tail() {
+    use deskpane_protocol::{AudioCodec, MediaDatagramHeader};
+    let packet = |seq| Some((
+        MediaDatagramHeader::audio_datagram(AudioCodec::Opus, 53, seq, 0, 48),
+        vec![0; 48],
+    ));
+    let now = Instant::now();
+    let mut audio = WindowAudio::default();
+    audio.confirm(53, false, Some(999));
+    assert_eq!(audio.drain(packet(999), now).0.len(), 1);
+
+    // 1000 was sent by the old producer but never observed. The new
+    // notification may beat Running, or the old tail may arrive first.
+    let resumed = now + Duration::from_millis(100);
+    for early in [true, false] {
+        let mut audio = WindowAudio::default();
+        if early {
+            assert!(audio.drain(packet(1001), now).0.is_empty());
+            audio.starting();
+        }
+        audio.confirm(53, false, Some(1001));
+        let frames = if early {
+            audio.drain(None, resumed).0
+        } else {
+            assert!(audio.drain(packet(1000), resumed).0.is_empty());
+            audio.drain(packet(1001), resumed).0
+        };
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0.frame_seq, 1001);
+        assert!(audio.drain(packet(1000), resumed + Duration::from_secs(2)).0.is_empty());
+    }
+
+    // A legacy Host restarts at sequence one before the idle timeout.
+    audio.confirm(53, false, None);
+    assert_eq!(audio.drain(packet(1), resumed).0[0].0.frame_seq, 1);
+}
+
+#[test]
+fn window_audio_bounds_unconfirmed_packets_and_handles_wrapping_boundaries() {
+    use deskpane_protocol::{AudioCodec, MediaDatagramHeader};
+    let mut audio = WindowAudio::default();
+    let now = Instant::now();
+    let packet = |seq| Some((
+        MediaDatagramHeader::audio_datagram(AudioCodec::Opus, 53, seq, 0, 48),
+        vec![0; 48],
+    ));
+    for seq in 1..=1000 {
+        assert!(audio.drain(packet(seq), now).0.is_empty());
+    }
+    assert_eq!(audio.pending.len(), 32);
+    audio.confirm(53, false, Some(0));
+    let now = now + Duration::from_millis(251);
+    assert!(audio.drain(packet(u16::MAX), now).0.is_empty());
+    assert!(audio.pending.is_empty());
+    assert_eq!(audio.drain(packet(0), now).0[0].0.frame_seq, 0);
 }
 
 #[test]

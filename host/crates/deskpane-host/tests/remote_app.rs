@@ -5542,10 +5542,11 @@ async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation(
         .await
         .unwrap();
     }
-    async fn wait_audio_running(stream: &mut DuplexStream) {
+    async fn wait_audio_running(stream: &mut DuplexStream, first_seq: u16) {
         for _ in 0..6 {
             if let MessageBody::AudioStreamStatus(st) = recv(stream).await {
                 if st.state == AudioStreamState::Running {
+                    assert_eq!(st.first_seq, Some(first_seq));
                     return;
                 }
             }
@@ -5554,7 +5555,7 @@ async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation(
     }
 
     start_audio(&mut client_stream).await;
-    wait_audio_running(&mut client_stream).await;
+    wait_audio_running(&mut client_stream, 1).await;
     assert_eq!(starts.load(Ordering::Acquire), 1);
 
     let first = producers.recv().await.unwrap();
@@ -5605,7 +5606,7 @@ async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation(
     }
     assert!(saw_active);
     start_audio(&mut client_stream).await;
-    wait_audio_running(&mut client_stream).await;
+    wait_audio_running(&mut client_stream, 1001).await;
     assert_eq!(starts.load(Ordering::Acquire), 2);
 
     let restarted = producers.recv().await.unwrap();

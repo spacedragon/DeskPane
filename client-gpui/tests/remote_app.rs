@@ -765,6 +765,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     // of B at a real loss of focus, while B can still send input.
     #[derive(Default)]
     struct Lag {
+        allow_running: tokio::sync::Notify,
         armed: AtomicBool,
         held: tokio::sync::Notify,
         release: tokio::sync::Notify,
@@ -782,6 +783,11 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             tokio::spawn(async move {
                 let mut wait_for_return = false;
                 while let Ok(Some(msg)) = read_message(&mut from_host).await {
+                    if matches!(&msg.body, MessageBody::AudioStreamStatus(st)
+                        if st.state == AudioStreamState::Running)
+                    {
+                        replies.allow_running.notified().await;
+                    }
                     if matches!(&msg.body, MessageBody::RemoteAppState(state) if !state.focused)
                         && replies.armed.swap(false, Ordering::AcqRel)
                     {
@@ -915,6 +921,8 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     }
     #[derive(Default)]
     struct Audio {
+        first_b: Arc<tokio::sync::Notify>,
+        continue_b: Arc<tokio::sync::Notify>,
         last_a: Arc<std::sync::Mutex<Vec<u8>>>,
         starts_a: std::sync::atomic::AtomicUsize,
         fail_a: AtomicBool,
@@ -936,6 +944,9 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                 }
             }
             let last_a = self.last_a.clone();
+            let first_b = self.first_b.clone();
+            let continue_b = self.continue_b.clone();
+            let mut pause = pid == 4200;
             let stop = Arc::new(AtomicBool::new(false));
             let producer = Producer(stop.clone());
             tokio::spawn(async move {
@@ -972,6 +983,11 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                         }
                         if tx.send(AudioPipelineEvent::Frame(frame)).await.is_err() {
                             return;
+                        }
+                        if pause {
+                            pause = false;
+                            first_b.notify_one();
+                            continue_b.notified().await;
                         }
                     }
                 }
@@ -1161,6 +1177,13 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         sb.audio_isolation,
         RemoteAppAudioIsolation::Available { pid: 4200 }
     ));
+    // Only one packet can cross the loopback link before the reliable
+    // Running status. No second packet can wake the player afterwards.
+    timeout(Duration::from_secs(5), audio.first_b.notified()).await.unwrap();
+    sleep(Duration::from_millis(60)).await;
+    assert_eq!(b.summary().audio_packets_delivered, 0);
+    assert!(!b.summary().audio_active);
+    lag.allow_running.notify_one();
     // Wait for real packet delivery into both native players before
     // invalidating A. A Running status alone is insufficient.
     timeout(Duration::from_secs(10), async {
@@ -1171,7 +1194,9 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     .await
     .unwrap();
     let before_b = b.summary().audio_packets_delivered;
-    assert!(before_b > 0 && a.summary().audio_packets_delivered > 0);
+    assert_eq!(before_b, 1);
+    audio.continue_b.notify_one();
+    assert!(a.summary().audio_packets_delivered > 0);
     let old_packet = audio.last_a.lock().unwrap().clone();
     assert!(!old_packet.is_empty());
     let mut sibling = apps
