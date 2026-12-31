@@ -230,6 +230,9 @@ pub struct AppController {
     pub host_virtual_display: bool,
     /// Both peers probed and negotiated Office 4:4:4 HEVC support for this session.
     pub host_office_chroma_444: bool,
+    /// The Host negotiated `Capabilities::local_synced_cursor` for this session.
+    /// Only then may a non-game stream request `StreamCursorMode::LocalSynced`.
+    pub host_local_synced_cursor: bool,
     /// Last report about that display.
     pub virtual_display: Option<deskpane_protocol::VirtualDisplayStatus>,
     /// The display ID this client last followed, which Windows can change.
@@ -652,6 +655,7 @@ impl AppController {
             app_scene: None,
             host_virtual_display: false,
             host_office_chroma_444: false,
+            host_local_synced_cursor: false,
             virtual_display: None,
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
@@ -2392,6 +2396,7 @@ impl AppController {
                 self.host_video_policy = welcome.capabilities.video_policy;
                 self.host_virtual_display = welcome.capabilities.virtual_display;
                 self.host_office_chroma_444 = welcome.capabilities.office_chroma_444;
+                self.host_local_synced_cursor = welcome.capabilities.local_synced_cursor;
                 self.chroma_runtime_fallback = false;
                 self.network_video_chroma = None;
                 self.network_video_chroma_reason = None;
@@ -2988,6 +2993,7 @@ impl AppController {
                     self.current_frame = None;
                 }
                 self.host_office_chroma_444 = false;
+                self.host_local_synced_cursor = false;
                 self.chroma_runtime_fallback = false;
                 if self.video_router.preference == VideoSourcePreference::NetworkIroh {
                     self.current_frame = None;
@@ -4189,6 +4195,18 @@ impl AppController {
             .clone()
             .or_else(|| self.remote_displays.first().map(|d| d.id.clone()))
             .unwrap_or_else(|| "DISPLAY1".to_string());
+        // Non-game streams default to a client-rendered cursor when the
+        // Host can suppress its own cursor in the frame; game mode and
+        // older Hosts keep the Host-rendered cursor. Mirror the request in
+        // the local presentation state so `LocalSynced` never hides the
+        // only cursor. The mode is fixed for this stream; mid-stream mode
+        // changes only retune `VideoPolicy`, they do not restart capture.
+        let cursor_mode = StreamCursorMode::default_for(
+            self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
+            self.host_local_synced_cursor,
+        );
+        self.cursor_state.mode = CursorMode::from(cursor_mode);
+        self.sync_native_control_hooks();
         self.host_client
             .send(WireMessage::v1(MessageBody::StartStream(StartStream {
                 stream_id: 0,
@@ -4199,7 +4217,7 @@ impl AppController {
                 scale_factor: 2.0,
                 max_fps,
                 policy: self.host_video_policy.then(|| self.video_policy()),
-                cursor_mode: StreamCursorMode::RemoteOnly,
+                cursor_mode,
             })));
     }
 

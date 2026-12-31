@@ -324,6 +324,37 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
         start_win
     );
 
+    // 1b. Cursor mode defaults: game mode always draws the Host cursor;
+    // non-game uses LocalSynced only when the Host negotiated suppression,
+    // otherwise it falls back to RemoteOnly rather than showing no cursor.
+    assert_eq!(StreamCursorMode::default_for(true, true), StreamCursorMode::RemoteOnly);
+    assert_eq!(StreamCursorMode::default_for(true, false), StreamCursorMode::RemoteOnly);
+    assert_eq!(StreamCursorMode::default_for(false, true), StreamCursorMode::LocalSynced);
+    assert_eq!(StreamCursorMode::default_for(false, false), StreamCursorMode::RemoteOnly);
+    assert!(StreamCursorMode::RemoteOnly.draws_host_cursor());
+    assert!(!StreamCursorMode::LocalSynced.draws_host_cursor());
+    // The wire default stays RemoteOnly for streams from older clients.
+    assert_eq!(StreamCursorMode::default(), StreamCursorMode::RemoteOnly);
+
+    // 1c. `local_synced_cursor` is opt-in: absent (older peers) means false,
+    // and a negotiated value round-trips through the wire.
+    let legacy: deskpane_protocol::Capabilities = serde_json::from_str(
+        r#"{"keyboard":true,"mouse_absolute":true,"mouse_relative":false,"clipboard_text":true}"#,
+    )
+    .unwrap();
+    assert!(!legacy.local_synced_cursor);
+    let negotiated = deskpane_protocol::Capabilities {
+        local_synced_cursor: true,
+        ..Default::default()
+    };
+    let roundtripped: deskpane_protocol::Capabilities =
+        serde_json::from_str(&serde_json::to_string(&negotiated).unwrap()).unwrap();
+    assert!(roundtripped.local_synced_cursor);
+    // Unset capability is omitted from JSON, keeping older peers compatible.
+    assert!(!serde_json::to_string(&deskpane_protocol::Capabilities::default())
+        .unwrap()
+        .contains("local_synced_cursor"));
+
     // 2. StopStream, RequestIdr, VideoStreamStatus, AudioCaptureMode.
     for msg in [
         WireMessage::v1(MessageBody::StopStream(StopStream { stream_id: 0 })),

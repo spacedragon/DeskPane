@@ -185,6 +185,53 @@ fn cursor_presentation_safety_invariants() {
 }
 
 #[test]
+fn local_synced_never_hides_the_only_cursor() {
+    // Non-game default: the Host suppresses its cursor in the frame, so the
+    // local cursor must stay visible even while controlling in the video
+    // rect, and the debug hide toggle must not strand the user cursorless.
+    let mut cur = CursorPresentationState {
+        mode: CursorMode::LocalSynced,
+        ..CursorPresentationState::default()
+    };
+    cur.host_connected = true;
+    cur.control_active = true;
+    cur.window_focused = true;
+    cur.pointer_in_video_rect = true;
+    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+    cur.hide_local_cursor_enabled = true;
+    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+    cur.hide_local_cursor_enabled = false;
+    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+
+    // View-only never hides the local cursor, in either mode.
+    for mode in [CursorMode::RemoteOnly, CursorMode::LocalSynced] {
+        let view = CursorPresentationState {
+            mode,
+            host_connected: true,
+            control_active: false,
+            window_focused: true,
+            pointer_in_video_rect: true,
+            ..CursorPresentationState::default()
+        };
+        assert_eq!(
+            view.appearance(),
+            LocalCursorAppearance::SystemDefault,
+            "view-only must keep the local cursor in {mode:?}"
+        );
+    }
+
+    // The wire mode and the local presentation mode stay in sync.
+    assert_eq!(
+        CursorMode::from(deskpane_protocol::StreamCursorMode::LocalSynced),
+        CursorMode::LocalSynced
+    );
+    assert_eq!(
+        CursorMode::from(deskpane_protocol::StreamCursorMode::RemoteOnly),
+        CursorMode::RemoteOnly
+    );
+}
+
+#[test]
 fn viewport_letterbox_and_normalized_mapping() {
     // 16:9 4K frame inside a 1440x1000 container -> letterboxed top/bottom.
     let container = SizeF {

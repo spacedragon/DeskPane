@@ -1,7 +1,7 @@
 use deskpane_i18n as tr;
 use std::time::Instant;
 
-use deskpane_protocol::DisplayInfo;
+use deskpane_protocol::{DisplayInfo, StreamCursorMode};
 use serde::{Deserialize, Serialize};
 
 /// Canonical pseudo-device ID for the primary iroh network video stream (`stream_id = 0`).
@@ -175,10 +175,23 @@ pub enum ScaleMode {
 /// Local cursor presentation strategy (Plan 1 `.remoteOnly` + Plan 2 `.localSynced` reservation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorMode {
-    /// Plan 1: hide local macOS cursor inside active `videoDisplayRect` while controlling.
+    /// Plan 1: hide local cursor inside active `videoDisplayRect` while controlling,
+    /// because the Host cursor is composited into the streamed frame.
     RemoteOnly,
-    /// Plan 2 (reserved): render synced remote cursor shape locally.
+    /// Plan 2: the Host suppresses its cursor in the streamed frame, so the
+    /// local cursor is the only cursor and must never be hidden. Host cursor
+    /// shape sync is reserved; the system cursor is shown where shape sync
+    /// is not supported.
     LocalSynced,
+}
+
+impl From<StreamCursorMode> for CursorMode {
+    fn from(mode: StreamCursorMode) -> Self {
+        match mode {
+            StreamCursorMode::RemoteOnly => Self::RemoteOnly,
+            StreamCursorMode::LocalSynced => Self::LocalSynced,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +244,9 @@ impl CursorPresentationState {
                     LocalCursorAppearance::SystemDefault
                 }
             }
+            // The Host cursor is suppressed in the frame, so hiding the
+            // local cursor here would leave no cursor at all. The debug
+            // hide toggle only applies to RemoteOnly.
             CursorMode::LocalSynced => LocalCursorAppearance::SystemDefault,
         }
     }

@@ -606,6 +606,8 @@ pub async fn handle_remote_app_session<S>(
             pcm_s16le: can_audio && hello.capabilities.pcm_s16le,
             gpui_bt601_surface: hello.capabilities.gpui_bt601_surface,
             video_policy: can_video && hello.capabilities.video_policy,
+            // WGC suppresses the Host cursor for LocalSynced.
+            local_synced_cursor: can_video && hello.capabilities.local_synced_cursor,
             diagnostic_ids,
             control_state: hello.capabilities.control_state,
             remote_apps: true,

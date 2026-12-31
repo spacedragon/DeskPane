@@ -943,7 +943,14 @@ impl RemoteAppSessionHandle {
                     max_height: 0,
                     scale_factor: 1.0,
                     max_fps: 60,
-                    cursor_mode: StreamCursorMode::RemoteOnly,
+                    // Single-window streams are non-game (no relative mouse).
+                    // The remote-app window never hides the local cursor, so
+                    // LocalSynced leaves exactly one cursor; older Hosts keep
+                    // the Host cursor composited into the frame.
+                    cursor_mode: StreamCursorMode::default_for(
+                        false,
+                        welcome.capabilities.local_synced_cursor,
+                    ),
                 }));
                 if let Err(e) = write_control(stream, &start_video).await {
                     self.emit(RemoteAppSessionEvent::Disconnected { reason: e.to_string(), code: None });

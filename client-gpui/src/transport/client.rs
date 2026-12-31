@@ -1056,6 +1056,9 @@ impl HostSessionClient {
                     adaptive_encoding: cfg!(target_os = "macos"),
                     adaptive_encoding_steps: cfg!(target_os = "macos"),
                     virtual_display: true,
+                    // Client renders its own cursor in non-game streams when
+                    // the Host agrees to suppress its cursor in the frame.
+                    local_synced_cursor: true,
                     // This asks the hardware decoder, which unit tests leave alone.
                     office_chroma_444: !cfg!(test) && NativeBridge::supports_hevc_444_decode(),
                     ..Capabilities::default()

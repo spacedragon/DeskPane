@@ -2704,6 +2704,9 @@ async fn handle_control_session<S>(
         remote_app_audio: access == Access::App
             && hello.capabilities.remote_app_audio
             && runtime.remote_app_backend.process_audio_supported(),
+        // DXGI/WGC suppress the Host cursor for LocalSynced and the Linux
+        // portal already captures with a hidden cursor.
+        local_synced_cursor: hello.capabilities.local_synced_cursor && supports_video_stream,
     };
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),

@@ -463,6 +463,13 @@ pub struct Capabilities {
     /// Optional per-process audio isolation (Process Loopback) for single-app sessions.
     #[serde(default, skip_serializing_if = "is_false")]
     pub remote_app_audio: bool,
+    /// The Host honors `StreamCursorMode::LocalSynced` by suppressing its
+    /// own cursor in captured frames (DXGI overlay off, WGC cursor capture
+    /// off, Linux portal hidden cursor), so the client can render the cursor
+    /// itself. Absent in older Hosts, which may not parse `LocalSynced`;
+    /// clients must only send it after this capability is negotiated.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_synced_cursor: bool,
 }
 
 impl Default for Capabilities {
@@ -506,6 +513,7 @@ impl Default for Capabilities {
             clipboard_image: false,
             remote_apps: false,
             remote_app_audio: false,
+            local_synced_cursor: false,
         }
     }
 }
@@ -840,6 +848,31 @@ pub enum StreamCursorMode {
     #[default]
     RemoteOnly,
     LocalSynced,
+}
+
+impl StreamCursorMode {
+    /// Whether the Host draws its cursor into the captured/streamed frames.
+    pub fn draws_host_cursor(self) -> bool {
+        matches!(self, Self::RemoteOnly)
+    }
+
+    /// Default cursor mode for a newly started stream.
+    ///
+    /// Game mode (including relative-mouse / pointer-lock input) always uses
+    /// `RemoteOnly`: the Host cursor is composited into the frame and the
+    /// client hides its local cursor, preserving existing game behaviour.
+    /// Non-game streams use `LocalSynced` only when the Host negotiated
+    /// `Capabilities::local_synced_cursor`, so the Host suppresses its
+    /// cursor in the frame and the client renders a single local cursor.
+    /// Against an older Host that cannot honor `LocalSynced`, non-game
+    /// streams fall back to `RemoteOnly` instead of leaving no cursor.
+    pub fn default_for(game: bool, host_supports_local_synced: bool) -> Self {
+        if game || !host_supports_local_synced {
+            Self::RemoteOnly
+        } else {
+            Self::LocalSynced
+        }
+    }
 }
 
 /// Policy for the single active network video stream. None selects automatic
