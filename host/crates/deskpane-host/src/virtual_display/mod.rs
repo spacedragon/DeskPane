@@ -388,6 +388,7 @@ impl Ledger for MemoryLedger {
 struct Lease {
     client: String,
     desired: DisplayMode,
+    requested_layout: VirtualDisplayLayout,
     output: Output,
     /// No other monitor at the last reading, on or off.
     alone: bool,
@@ -462,6 +463,7 @@ fn status(state: VirtualDisplayState, reason: Option<&str>) -> VirtualDisplaySta
     VirtualDisplayStatus {
         state,
         requested: None,
+        requested_layout: None,
         actual: None,
         display_id: None,
         reason: reason.map(str::to_owned),
@@ -575,6 +577,7 @@ impl Manager {
         VirtualDisplayStatus {
             state: VirtualDisplayState::Active,
             requested: Some(lease.desired),
+            requested_layout: Some(lease.requested_layout),
             actual: shown.then(|| lease.output.actual()),
             display_id: shown.then(|| lease.output.id.clone()),
             reason: if shown { lease.note.map(str::to_owned) } else { Some(reason::DETACHED.to_owned()) },
@@ -668,7 +671,13 @@ impl Manager {
                         s
                     }
                     // Removing the display failed too: it can be removed again.
-                    None if self.cleanup_retry.is_some() => return self.pending(),
+                    None if self.cleanup_retry.is_some() => {
+                        // Keep the cleanup reason and visible display, but
+                        // identify the start that failed, unlike a tick.
+                        let mut pending = self.pending();
+                        pending.requested = Some(mode);
+                        return pending;
+                    }
                     None => status(VirtualDisplayState::Failed, None),
                 };
                 s.reason = Some(f.reason.to_owned());
@@ -770,6 +779,7 @@ impl Manager {
         if let Some(previous) = self.lease.as_ref().filter(|l| l.client != client) {
             tracing::info!(from = %previous.client, to = %client, "virtual display handed to the new controller");
         }
+        let requested_layout = layout;
         let (alone, layout) = (self.alone(&all), self.layout_of(&output, &all));
         if let Err(f) = self.check_control() {
             return Err(undo(self, f, offered));
@@ -777,6 +787,7 @@ impl Manager {
         self.lease = Some(Lease {
             client: client.to_owned(),
             desired: mode,
+            requested_layout,
             alone,
             layout,
             note,
@@ -1508,6 +1519,21 @@ impl VirtualDisplays {
         self.run(|m| m.current()).await
     }
 
+    /// End a reported absence only on positive evidence. An error or an
+    /// owned display is not evidence that a monitor has returned.
+    pub async fn display_returned(&self) -> Option<VirtualDisplayStatus> {
+        self.run(|m| {
+            if m.lease.is_some() {
+                return None;
+            }
+            let outputs = m.backend.outputs().ok()?;
+            if alone(&outputs) && m.backend.connected().ok()?.is_empty() {
+                return None;
+            }
+            Some(m.current())
+        }).await
+    }
+
     /// Looks until it is certain whether the Host has any display, and returns
     /// what to tell `client` if it has none. A monitor that sleeps can look
     /// unplugged, so `wake` turns the displays on before the answer counts.
@@ -1537,7 +1563,12 @@ impl VirtualDisplays {
                     since = None;
                 }
             }
-            tokio::time::sleep(LOOK_INTERVAL).await;
+            let interval = if settle.is_zero() {
+                LOOK_INTERVAL
+            } else {
+                LOOK_INTERVAL.min(settle / 4).max(Duration::from_millis(20))
+            };
+            tokio::time::sleep(interval).await;
         }
         None
     }
@@ -1681,6 +1712,27 @@ impl RequestState {
     }
 }
 
+/// Shared with the desktop revoke hook so a handoff cancels queued work
+/// immediately, even if the session has not yet read the ownership notice.
+#[derive(Clone, Default)]
+pub(crate) struct DisplayGrant {
+    control: Arc<std::sync::atomic::AtomicBool>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl DisplayGrant {
+    pub(crate) fn active(&self) -> bool {
+        self.control.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn set(&self, active: bool) {
+        use std::sync::atomic::Ordering;
+        if self.control.swap(active, Ordering::SeqCst) && !active {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// One session's channel to the display: requests run one after another in
 /// the order they arrived, and only while the session still has control.
 /// Losing control, pausing or ending the session invalidates everything
@@ -1691,11 +1743,9 @@ pub struct SessionRequests {
     client: String,
     /// Tells this session apart from the visitor's other sessions.
     session: u64,
-    epoch: Arc<std::sync::atomic::AtomicU64>,
+    grant: DisplayGrant,
     /// Set when the session ends, before its release.
     closed: Arc<std::sync::atomic::AtomicBool>,
-    /// Whether the session has control, for the manager, see `control`.
-    control: Arc<std::sync::atomic::AtomicBool>,
     /// Only the final exit message bypasses reconnect grace.
     exiting: bool,
     queue: tokio::sync::mpsc::Sender<(u64, Option<DisplayMode>, VirtualDisplayLayout)>,
@@ -1706,13 +1756,15 @@ static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 impl SessionRequests {
     pub fn new(vd: Arc<VirtualDisplays>, client: String) -> Self {
+        Self::with_grant(vd, client, DisplayGrant::default())
+    }
+
+    pub(crate) fn with_grant(vd: Arc<VirtualDisplays>, client: String, grant: DisplayGrant) -> Self {
         use std::sync::atomic::Ordering;
         let session = SESSIONS.fetch_add(1, Ordering::SeqCst);
-        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (queue, mut rx) = tokio::sync::mpsc::channel::<(u64, Option<DisplayMode>, VirtualDisplayLayout)>(QUEUE);
-        let control = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker = {
-            let (vd, client, epoch, control) = (vd.clone(), client.clone(), epoch.clone(), control.clone());
+            let (vd, client, epoch, control) = (vd.clone(), client.clone(), grant.epoch.clone(), grant.control.clone());
             tokio::spawn(async move {
                 while let Some((at, mode, layout)) = rx.recv().await {
                     if epoch.load(Ordering::SeqCst) != at {
@@ -1734,21 +1786,21 @@ impl SessionRequests {
             })
         };
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        Self { vd, client, session, epoch, closed, control, exiting: false, queue, worker }
+        Self { vd, client, session, grant, closed, exiting: false, queue, worker }
     }
 
     /// Takes back the visitor's display after a reconnect. From then on this session's end starts its grace
     /// period, also if the session is cancelled while this runs.
     pub async fn resume(&self) -> Option<VirtualDisplayStatus> {
         self.vd
-            .resume_in(self.client.clone(), self.session, self.closed.clone(), self.control.clone())
+            .resume_in(self.client.clone(), self.session, self.closed.clone(), self.grant.control.clone())
             .await
     }
 
     /// Queues a request of the visitor, who has control right now. False if
     /// too many are waiting.
     pub fn submit(&self, mode: Option<DisplayMode>, layout: VirtualDisplayLayout) -> bool {
-        let at = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let at = self.grant.epoch.load(std::sync::atomic::Ordering::SeqCst);
         if self.queue.try_send((at, mode, layout)).is_err() {
             return false;
         }
@@ -1759,13 +1811,11 @@ impl SessionRequests {
     /// Control was lost or paused: nothing that is still waiting may run,
     /// including a queued explicit removal.
     pub fn invalidate(&self) {
-        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.grant.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn control(&self, active: bool) {
-        if self.control.swap(active, std::sync::atomic::Ordering::SeqCst) && !active {
-            self.invalidate();
-        }
+        self.grant.set(active);
     }
 
     /// Consumes the session so no panel request can leave exit intent behind.
@@ -1777,7 +1827,7 @@ impl SessionRequests {
 impl Drop for SessionRequests {
     fn drop(&mut self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        let explicit_remove = self.control.swap(false, std::sync::atomic::Ordering::SeqCst) && self.exiting;
+        let explicit_remove = self.grant.control.swap(false, std::sync::atomic::Ordering::SeqCst) && self.exiting;
         self.invalidate();
         self.worker.abort();
         // A request already running finishes, then sees the new epoch and

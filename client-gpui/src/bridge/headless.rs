@@ -96,8 +96,8 @@ impl NativeBridge {
         Err(-1)
     }
     pub fn discard_video(&self, _keep: Option<u32>) {}
-    pub fn take_video_metrics(&self) -> (u64, u64) {
-        (0, 0)
+    pub fn take_video_metrics(&self) -> DecoderMetrics {
+        DecoderMetrics::default()
     }
     pub fn push_network_video_au(
         &self,

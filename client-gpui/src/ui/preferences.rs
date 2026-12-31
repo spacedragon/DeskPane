@@ -439,12 +439,15 @@ pub fn virtual_display_panel(
         .gap(px(8.))
         .child(
             div()
+                .debug_selector(|| "virtual-display-row".into())
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -899,6 +902,7 @@ mod tests {
         let unavail = VirtualDisplayStatus {
             state: VirtualDisplayState::Unavailable,
             requested: None,
+            requested_layout: None,
             actual: None,
             display_id: None,
             reason: Some("deskpane:vd_driver_missing".into()),

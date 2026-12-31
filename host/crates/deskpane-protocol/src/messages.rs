@@ -1399,6 +1399,10 @@ pub struct VirtualDisplayStatus {
     /// Modes the display offers now. Empty when unknown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<DisplayMode>,
+    /// Layout originally requested for the active lease. The actual
+    /// layout may differ, including when a monitor returns during setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_layout: Option<VirtualDisplayLayout>,
     /// How the display is part of the desktop now, while it is on the desktop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<VirtualDisplayLayout>,

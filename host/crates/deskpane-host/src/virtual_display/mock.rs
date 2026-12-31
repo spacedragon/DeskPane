@@ -52,6 +52,8 @@ pub struct State {
     pub primary_after_mode: bool,
     /// A mode change makes the display disappear.
     pub vanishes_after_mode: bool,
+    /// A monitor reconnects before the Host reads the final layout.
+    pub monitor_after_mode: Option<Output>,
     /// This monitor appears at the next pause, as a monitor switching back.
     pub connects_on_pause: Option<Output>,
     /// Windows refuses to mirror the main display.
@@ -117,6 +119,7 @@ impl Default for State {
             ignores_mode: false,
             primary_after_mode: false,
             vanishes_after_mode: false,
+            monitor_after_mode: None,
             connects_on_pause: None,
             refuses_mirror: false,
             mirror_shrinks: false,
@@ -243,6 +246,22 @@ impl MockBackend {
         mock
     }
 
+    /// Hold a manager read until the guard drops. A failed assertion must
+    /// also release the blocking worker before the test runtime shuts down.
+    pub async fn hold_manager(&self, reader: Arc<super::VirtualDisplays>) -> impl Drop {
+        struct Release(Arc<(tokio::sync::Notify, std::sync::Barrier)>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.1.wait();
+            }
+        }
+        let gate = Arc::new((tokio::sync::Notify::new(), std::sync::Barrier::new(2)));
+        self.state().block_read = Some(gate.clone());
+        tokio::spawn(async move { reader.current().await });
+        tokio::time::timeout(Duration::from_secs(5), gate.0.notified()).await.unwrap();
+        Release(gate)
+    }
+
     fn before_read(&self) {
         let gate = self.state().block_read.take();
         if let Some(gate) = gate {
@@ -335,6 +354,9 @@ impl Backend for MockBackend {
             o.width = mode.width;
             o.height = mode.height;
             o.refresh_millihz = mode.refresh_hz * 1000;
+        }
+        if let Some(monitor) = s.monitor_after_mode.take() {
+            s.physical.push(monitor);
         }
         if s.vanishes_after_mode {
             s.ours = None;

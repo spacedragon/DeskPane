@@ -167,7 +167,7 @@ pub enum HostClientEvent {
     DisplayStateChanged(DisplayState),
     ControlStateChanged(u64, u64, WireControlState),
     HostUpdateStatus(u64, deskpane_protocol::HostUpdateStatus),
-    VirtualDisplayStatus(deskpane_protocol::VirtualDisplayStatus),
+    VirtualDisplayStatus(u64, deskpane_protocol::VirtualDisplayStatus),
     ClipboardPolicyChanged(u64),
     ClipboardUpdate(u64, Arrived, ClipboardUpdate),
     ClipboardAck(u64, ClipboardAck),
@@ -1428,7 +1428,7 @@ impl HostSessionClient {
                                         emit(HostClientEvent::HostUpdateStatus(session_id, status)).await;
                                     }
                                     MessageBody::VirtualDisplayStatus(status) => {
-                                        emit(HostClientEvent::VirtualDisplayStatus(status)).await;
+                                        emit(HostClientEvent::VirtualDisplayStatus(session_id, status)).await;
                                     }
                                     MessageBody::ClipboardPolicy { generation } if live_policy => {
                                         if !outbound.lock().host_policy(generation) {

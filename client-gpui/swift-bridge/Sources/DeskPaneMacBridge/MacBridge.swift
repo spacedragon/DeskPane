@@ -470,11 +470,11 @@ private final class MacBridgeController {
         source?.discardNetworkFrames(keeping: epoch)
     }
 
-    func takeVideoMetrics() -> (UInt64, UInt64) {
+    func takeVideoMetrics() -> (UInt64, UInt64, UInt64) {
         lock.lock()
         let source = videoSources[0] as? NetworkVideoSource
         lock.unlock()
-        return source?.takeDecodeMetrics() ?? (0, 0)
+        return source?.takeDecodeMetrics() ?? (0, 0, 0)
     }
 
     func pushNetworkVideoAU(
@@ -1360,11 +1360,16 @@ public func dp_mac_network_video_discard(_ handle: UnsafeMutableRawPointer?, _ k
     Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue().discardVideo(keep)
 }
 
-@_cdecl("dp_mac_network_video_metrics")
-public func dp_mac_network_video_metrics(_ handle: UnsafeMutableRawPointer?, _ peak: UnsafeMutablePointer<UInt64>?) -> UInt64 {
+@_cdecl("dp_mac_network_video_metrics_v2")
+public func dp_mac_network_video_metrics_v2(
+    _ handle: UnsafeMutableRawPointer?,
+    _ peak: UnsafeMutablePointer<UInt64>?,
+    _ full: UnsafeMutablePointer<UInt64>?
+) -> UInt64 {
     guard let handle else { return 0 }
     let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
-    let (drops, us) = controller.takeVideoMetrics()
+    let (drops, us, rejected) = controller.takeVideoMetrics()
+    full?.pointee = rejected
     peak?.pointee = us
     return drops
 }

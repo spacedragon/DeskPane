@@ -120,6 +120,7 @@ public final class NetworkVideoSource: VideoSource {
     private var isRunning = false
     private var runGeneration: UInt64 = 0
     private var pending = 0
+    private var queueFull: UInt64 = 0
     private var decodePeakUs: UInt64 = 0
     private var queuedEpoch: UInt32?
     private var decoderEpoch: UInt32?
@@ -165,12 +166,12 @@ public final class NetworkVideoSource: VideoSource {
         needsIDR = true
     }
 
-    public func takeDecodeMetrics() -> (UInt64, UInt64) {
+    public func takeDecodeMetrics() -> (drops: UInt64, peakUs: UInt64, queueFull: UInt64) {
         stateLock.lock()
         defer { stateLock.unlock() }
         let peak = decodePeakUs
         decodePeakUs = 0
-        return (_stats.droppedFrames, peak)
+        return (_stats.droppedFrames, peak, queueFull)
     }
 
     // Decode-queue-only state
@@ -221,6 +222,7 @@ public final class NetworkVideoSource: VideoSource {
         runGeneration &+= 1
         generation = runGeneration
         _stats = VideoStats()
+        queueFull = 0
         stateLock.unlock()
 
         setSignalState(.searching(deviceName: "\(sourceName) (\(codec.displayName))"), expectedGeneration: generation)
@@ -252,13 +254,14 @@ public final class NetworkVideoSource: VideoSource {
         guard !annexB.isEmpty else { return false }
         let queuedNs = DispatchTime.now().uptimeNanoseconds
         stateLock.lock()
-        guard isRunning, pending < 6 else {
-            _stats.droppedFrames &+= 1
+        let epoch = frameTag.map { UInt32(truncatingIfNeeded: $0 >> 16) & Self.epochMask }
+        guard isRunning, !isOlderEpoch(epoch ?? 0) else {
             stateLock.unlock()
             return false
         }
-        let epoch = frameTag.map { UInt32(truncatingIfNeeded: $0 >> 16) & Self.epochMask }
-        if let epoch, isOlderEpoch(epoch) {
+        guard pending < 6 else {
+            queueFull &+= 1
+            _stats.droppedFrames &+= 1
             stateLock.unlock()
             return false
         }

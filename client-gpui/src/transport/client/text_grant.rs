@@ -82,6 +82,7 @@ impl HostSessionClient {
                 },
                 client_id: "client".into(), client_name: "client".into(),
             }),
+            ending: Default::default(),
             input_times: Default::default(), outbound: out.clone(),
             outbound_notify: Default::default(), cancel_tx: mpsc::unbounded_channel().0,
         });

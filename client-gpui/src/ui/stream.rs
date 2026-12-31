@@ -1,7 +1,7 @@
 //! Local monotonic timings only. Metal times are differenced only against Metal times.
 use deskpane_i18n as tr;
-use crate::bridge::NativeBridge;
-use crate::model::frame_rate::{DecoderLimit, FrameRate, HostLimits};
+use crate::bridge::{DecoderMetrics, NativeBridge};
+use crate::model::frame_rate::{DecoderLimit, DecoderSample, FrameRate, HostLimits};
 use crate::sync::{AvSyncEngine, AvSyncSnapshot};
 use crate::transport::NetworkVideoMetrics;
 use deskpane_protocol::{HostWindow, VideoHealth, VideoPresented};
@@ -200,6 +200,14 @@ pub(super) struct FrameRates {
     pub presented: Option<f64>,
 }
 
+/// Which counters can describe the interval since the last sample?
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecoderWindow {
+    Reset,
+    QueueOnly,
+    Steady,
+}
+
 pub(super) struct Stream {
     pub visibility: Visibility,
     pub game_draw: crate::sync::game::GameDraw,
@@ -246,7 +254,9 @@ pub(super) struct Stream {
     pub setup_ms: Option<u64>,
     window: Instant,
     host: Option<HostWindow>,
-    counters: (u64, u64, u64),
+    counters: (u64, u64, u64, DecoderMetrics),
+    decoder_window: DecoderWindow,
+    decoder_sample: Option<DecoderSample>,
     log: Option<mpsc::SyncSender<String>>,
 }
 
@@ -298,14 +308,16 @@ impl Default for Stream {
             setup_ms: None,
             window: Instant::now(),
             host: None,
-            counters: (0, 0, 0),
+            counters: Default::default(),
+            decoder_window: DecoderWindow::Reset,
+            decoder_sample: None,
             log: None,
         }
     }
 }
 
 impl Stream {
-    pub fn start(&mut self, received: u64, dropped: u64, waiting_for_display: bool) {
+    pub fn start(&mut self, submitted: u64, received: u64, dropped: u64, waiting_for_display: bool) {
         // A new viewer must report its own refresh rate even if the last one
         // was hidden and never sent another visibility event before closing.
         *self = Self {
@@ -320,9 +332,28 @@ impl Stream {
                 stopping: false,
             },
             log: log_writer(),
-            counters: (received, dropped, 0),
+            counters: (submitted, received, dropped, DecoderMetrics::default()),
+            decoder_window: DecoderWindow::Reset,
+            decoder_sample: None,
             ..Default::default()
         };
+    }
+
+    fn reset_decoder_window(&mut self) {
+        self.decoder_limit.interrupt();
+        self.decoder_window = DecoderWindow::Reset;
+        self.decoder_sample = None;
+    }
+
+    fn repair_decoder_window(&mut self) {
+        // VideoGap and Running can both follow a full queue. The native
+        // refusal counter keeps advancing through IDR repair, even though
+        // discarding old pictures invalidates the throughput comparison.
+        self.decoder_limit.interrupt_throughput();
+        if self.decoder_window != DecoderWindow::Reset {
+            self.decoder_window = DecoderWindow::QueueOnly;
+        }
+        self.decoder_sample = None;
     }
 
     fn reset_rates(&mut self) {
@@ -331,6 +362,7 @@ impl Stream {
         self.frame_rates = None;
         self.host = None;
         self.stats = Default::default();
+        self.reset_decoder_window();
     }
 
     pub fn set_visible(&mut self, visible: bool, active: bool) -> Option<VideoAction> {
@@ -341,7 +373,7 @@ impl Stream {
         if self.waiting_for_display || self.visibility.suspended() {
             return None;
         }
-        let requested = rate.on(hz);
+        let requested = limits.start_fps(rate.on(hz));
         self.decoder_limit.target(requested);
         let fps = limits.start_fps(self.decoder_limit.current(requested));
         self.begin_video_request(fps);
@@ -361,6 +393,7 @@ impl Stream {
     }
 
     pub fn note_suspension(&mut self) {
+        self.reset_decoder_window();
         self.suspended_at.get_or_insert_with(Instant::now);
     }
 
@@ -385,9 +418,9 @@ impl Stream {
         self.target.map(|(fps, _)| fps)
     }
 
-    /// Frames per second received and decoded in the last report.
-    pub fn decoder_load(&self) -> Option<(f64, f64)> {
-        self.frame_rates.as_ref().map(|r| (self.metrics.rx_fps, r.decoded))
+    /// Consumes the latest clean unified decoder throughput sample, if any.
+    pub fn take_decoder_load(&mut self) -> Option<DecoderSample> {
+        self.decoder_sample.take()
     }
 
     pub fn received_mbps(&self) -> Option<f64> {
@@ -459,12 +492,14 @@ impl Stream {
         }
         // The host has sent its first frame; it has not necessarily been shown.
         self.capture_blocked = false;
+        self.repair_decoder_window();
     }
 
     pub fn invalidate(&mut self) {
         self.frame_rates = None;
         self.metrics_at = None;
         self.host = None;
+        self.repair_decoder_window();
         self.game_draw.clear();
         crate::bridge::display::trace_surface(None);
         self.behind = None;
@@ -728,11 +763,18 @@ impl Stream {
         }
     }
 
+    #[cfg(all(test, deskpane_isolated_tests, target_os = "macos"))]
+    pub(super) fn advance_test_window(&mut self) {
+        self.window -= Duration::from_secs(1);
+        self.last_request = None;
+    }
+
     pub fn sample(
         &mut self,
+        submitted: u64,
         decoded: u64,
         overwritten: u64,
-        vt: (u64, u64),
+        vt: DecoderMetrics,
         rtt: Option<u64>,
         encoder: Option<&str>,
         av_sync: AvSyncSnapshot,
@@ -744,12 +786,13 @@ impl Stream {
         self.window = Instant::now();
         let mut d = self.display.lock();
         let shown = d.shown;
-        let submitted = d.submits;
+        let submitted_draws = d.submits;
         let fps = shown as f64 / seconds;
         let rx = self.metrics;
         let host = self.host.take();
         let send = host.map(|w| w.bytes as f64 * 0.008 / w.duration_ms.max(1) as f64);
-        let (prev, slots, drops) = self.counters;
+        let (prev_submitted, prev, slots, previous_metrics) = self.counters;
+        let delta_submitted = submitted.saturating_sub(prev_submitted);
         let delta = decoded.saturating_sub(prev);
         let decoded_fps = delta as f64 / seconds;
         let host_source_fps = host
@@ -765,8 +808,30 @@ impl Stream {
             presented: (!self.legacy && d.first_presented.is_some()).then_some(fps),
         });
         let slot_drops = overwritten.saturating_sub(slots);
-        let vt_drops = vt.0.saturating_sub(drops);
-        self.counters = (decoded, overwritten, vt.0);
+        let vt_drops = vt.drops.saturating_sub(previous_metrics.drops);
+        let queue_full = vt.queue_full.saturating_sub(previous_metrics.queue_full);
+        self.counters = (submitted, decoded, overwritten, vt);
+        let window = self.decoder_window;
+        let active = !self.visibility.suspended() && !self.capture_blocked && !self.waiting_for_display;
+        self.decoder_window = if active { DecoderWindow::Steady } else { DecoderWindow::Reset };
+        self.decoder_sample = if !active || window == DecoderWindow::Reset
+            || submitted < prev_submitted || decoded < prev
+            || vt.drops < previous_metrics.drops || vt.queue_full < previous_metrics.queue_full
+            || (window == DecoderWindow::QueueOnly && queue_full == 0)
+        {
+            self.decoder_limit.interrupt();
+            None
+        } else if window == DecoderWindow::QueueOnly {
+            Some(DecoderSample { submitted: 0, decoded: 0, drops: 0, queue_full, seconds })
+        } else {
+            Some(DecoderSample {
+                submitted: delta_submitted,
+                decoded: delta,
+                drops: vt_drops.saturating_sub(queue_full),
+                queue_full,
+                seconds,
+            })
+        };
         let tx_snapshot = host.zip(send).map(|(w, mbps)| {
             crate::model::stats_overlay::StatsTxSnapshot {
                 mbps,
@@ -786,7 +851,7 @@ impl Stream {
             tx: tx_snapshot,
             rx_mbps: rx.bitrate_mbps,
             decoded_fps,
-            submitted_fps: submitted as f64 / seconds,
+            submitted_fps: submitted_draws as f64 / seconds,
             displayed_fps: fps,
             max_gap_ms: d.max_ms,
             long_gaps: d.long,
@@ -835,12 +900,15 @@ impl Stream {
                 "request_watchdog_total":self.by_cause[2],"window_visible":!self.visibility.hidden,
                 "video_suspended":self.visibility.suspended(),"rebuild_active":self.rebuilding,
                 "last_rebuild":self.last_rebuild,"rebuild_total":self.rebuilds,"rebuild_presented_total":self.restored,
-                "decoded":delta,"decode_drops":vt_drops,"decode_queue_to_callback_max_us":vt.1,
+                "decoded":delta,"decode_drops":vt_drops,
+                "decode_queue_to_callback_max_us":vt.peak_us,
                 "slot_overwrites":slot_drops,"handoff_max_us":self.handoff_us,
-                "submit":submitted,"present":shown,"present_fps":fps,"present_seq":d.last.map(|v|v.0.seq),
+                "submit":submitted_draws,"present":shown,"present_fps":fps,"present_seq":d.last.map(|v|v.0.seq),
                 "interval_max_ms":d.max_ms,"interval_peak_seq":d.peak_seq,"over_33ms":d.long,
                 "input_queue_max_us":self.input_peak,"input_to_photon_ms":null
             });
+            row["decode_queue_full"] = queue_full.into();
+            row["submitted"] = json!(delta_submitted);
             row["picked"] = json!(d.picks);
             row["replaced_before_draw"] = json!(d.replaced);
             row["draw"] = json!(d.draws);
@@ -970,7 +1038,7 @@ mod tests {
                 for (hz, expected) in [(60, 30), (120, 60), (165, 83)] {
                     let mut s = Stream::default();
                     s.set_visible(!previous_hidden, true);
-                    s.start(0, 0, true);
+                    s.start(0, 0, 0, true);
                     assert_eq!(s.prepare_start_fps(60, FrameRate::Half, old), None);
                     // SessionWindowView reports visibility first, then refresh rate.
                     assert_eq!(s.set_visible(!initially_hidden, true), None);
@@ -986,7 +1054,7 @@ mod tests {
             }
         }
         let mut headless = Stream::default();
-        headless.start(0, 0, false);
+        headless.start(0, 0, 0, false);
         assert_eq!(headless.prepare_start_fps(60, FrameRate::Half, old), Some(30));
     }
 
@@ -995,7 +1063,7 @@ mod tests {
         let mut s = Stream::default();
         let old = HostLimits::default();
         let new = HostLimits { max_fps: Some(90), ..old };
-        s.start(0, 0, true);
+        s.start(0, 0, 0, true);
         assert_eq!(s.prepare_start_fps(60, FrameRate::Half, old), None);
         assert!(s.waiting_for_display);
         assert_eq!(s.request_number, 0);
@@ -1007,7 +1075,7 @@ mod tests {
         assert_eq!(old.policy(false, None, 240).max_fps, None);
         assert_eq!(s.start_fps, Some(60));
         assert_eq!(s.target_fps(), None);
-        s.start(0, 0, false);
+        s.start(0, 0, 0, false);
         assert_eq!(s.prepare_start_fps(165, FrameRate::Half, new), Some(83));
         for (choice, hz, expected) in [
             (FrameRate::Half, 24, 15), (FrameRate::Half, 75, 38),
@@ -1043,17 +1111,252 @@ mod tests {
         assert!(s.host.is_none());
         s.decoder_limit.target(120);
         for _ in 0..3 {
-            s.decoder_limit.observe(120., 80.);
+            s.decoder_limit.observe(DecoderSample {
+                submitted: 120,
+                decoded: 80,
+                drops: 0,
+                queue_full: 0,
+                seconds: 1.0,
+            });
         }
         assert_eq!(s.decoder_limit.current(120), 60);
         let limits = HostLimits { max_fps: Some(120), ..Default::default() };
         // Resuming a hidden stream retains its decoder limit. Reselecting
         // even the same display opens a new stream and probes again.
         assert_eq!(s.prepare_start_fps(120, FrameRate::Auto, limits), Some(60));
-        s.start(0, 0, false);
+        s.start(0, 0, 0, false);
         assert_eq!(s.decoder_limit.current(120), 120);
         assert_eq!(s.start_fps, None);
         assert_eq!(s.prepare_start_fps(120, FrameRate::Auto, limits), Some(120));
+    }
+
+    #[test]
+    fn repro_bursty_90fps_zero_drops_does_not_halve_to_45() {
+        let mut s = Stream::default();
+        s.start(0, 0, 0, false);
+        let limits = HostLimits { max_fps: Some(480), ..Default::default() };
+        assert_eq!(s.prepare_start_fps(60, FrameRate::Higher, limits), Some(90));
+        // Replay three zero-drop windows where 500ms rx_fps bursts exceed 1s+ decoded_fps.
+        let windows = [
+            (1600u64, 38.0f64, 24u64),
+            (1000, 80.0, 55),
+            (1050, 72.0, 60),
+            (1000, 76.0, 58),
+        ];
+        let mut total = 0u64;
+        for (win_ms, rx_fps, delta_frames) in windows {
+            total += delta_frames;
+            s.update_metrics(NetworkVideoMetrics {
+                rx_fps,
+                frames_received: total,
+                ..Default::default()
+            });
+            s.window -= Duration::from_millis(win_ms);
+            s.sample(total, total, 0, DecoderMetrics::default(), Some(1), None, AvSyncSnapshot::default());
+            if let Some(load) = s.take_decoder_load() {
+                s.decoder_limit.observe(load);
+            }
+        }
+        assert_eq!(s.decoder_limit.current(90), 90);
+    }
+
+    #[test]
+    fn stream_decoder_load_skips_warmup_rebuild_and_consumes_once() {
+        let mut s = Stream::default();
+        s.start(0, 0, 0, false);
+        let limits = HostLimits { max_fps: Some(480), ..Default::default() };
+        assert_eq!(s.prepare_start_fps(60, FrameRate::Higher, limits), Some(90));
+
+        // 1) Startup warmup window is skipped even if submitted > decoded.
+        s.window -= Duration::from_millis(1700);
+        s.sample(90, 20, 0, DecoderMetrics::default(), Some(1), None, AvSyncSnapshot::default());
+        assert_eq!(s.take_decoder_load(), None);
+
+        // 2) Clean steady 90 fps window produces one unified sample and consumes it once.
+        s.window -= Duration::from_millis(1000);
+        s.sample(180, 110, 0, DecoderMetrics::default(), Some(1), None, AvSyncSnapshot::default());
+        let first = s.take_decoder_load().expect("clean sample");
+        assert_eq!((first.submitted, first.decoded, first.drops), (90, 90, 0));
+        assert_eq!(s.take_decoder_load(), None);
+        // Calling sample() before 0.95s returns early and must never re-emit the previous sample.
+        s.sample(190, 120, 0, DecoderMetrics::default(), Some(1), None, AvSyncSnapshot::default());
+        assert_eq!(s.take_decoder_load(), None);
+
+        // 3) Rebuild / invalidate skips the dirty transition window.
+        s.unavailable("desktop_changed");
+        s.running(Some(90));
+        s.window -= Duration::from_millis(1000);
+        s.sample(280, 150, 0, DecoderMetrics::default(), Some(1), None, AvSyncSnapshot::default());
+        assert_eq!(s.take_decoder_load(), None);
+
+        // 4) Sustained genuine overload drops 90 -> 60, then healthy active windows recover -> 90.
+        let (mut sub, mut dec) = (280u64, 150u64);
+        for _ in 0..3 {
+            sub += 90;
+            dec += 50;
+            s.window -= Duration::from_millis(1000);
+            s.sample(sub, dec, 0, DecoderMetrics::default(), Some(1), None, AvSyncSnapshot::default());
+            let load = s.take_decoder_load().expect("overload sample");
+            s.decoder_limit.observe(load);
+        }
+        assert_eq!(s.decoder_limit.current(90), 60);
+
+        for _ in 0..DecoderLimit::RECOVER_BASE_WINDOWS {
+            sub += 60;
+            dec += 60;
+            s.window -= Duration::from_millis(1000);
+            s.sample(sub, dec, 0, DecoderMetrics::default(), Some(1), None, AvSyncSnapshot::default());
+            let load = s.take_decoder_load().expect("healthy sample");
+            s.decoder_limit.observe(load);
+        }
+        assert_eq!(s.decoder_limit.current(90), 90);
+    }
+
+    #[test]
+    fn sustained_full_queue_limits_successful_throughput_and_recovers() {
+        let mut s = Stream::default();
+        s.decoder_limit.target(90);
+        let mut frames = 0;
+        let mut metrics = DecoderMetrics::default();
+        let mut window = |s: &mut Stream, rejected: u64| {
+            frames += 55;
+            metrics.drops += rejected;
+            metrics.queue_full += rejected;
+            s.window -= Duration::from_secs(1);
+            s.sample(frames, frames, 0, metrics, None, None, AvSyncSnapshot::default());
+            assert_eq!(s.stats.decoder_drops, rejected);
+            s.take_decoder_load().is_some_and(|load| {
+                assert_eq!((load.submitted, load.decoded), (55, 55));
+                assert_eq!((load.drops, load.queue_full), (0, rejected));
+                s.decoder_limit.observe(load)
+            })
+        };
+        assert!(!window(&mut s, 0)); // warmup
+        assert_eq!([5, 5, 5].map(|n| window(&mut s, n)), [false, false, true]);
+        assert_eq!(s.decoder_limit.current(90), 60);
+        for _ in 1..DecoderLimit::RECOVER_BASE_WINDOWS {
+            assert!(!window(&mut s, 0));
+        }
+        assert!(window(&mut s, 0));
+        assert_eq!(s.decoder_limit.current(90), 90);
+    }
+
+    #[test]
+    fn local_refusals_survive_gap_repair_but_network_gaps_do_not_throttle() {
+        let mut s = Stream::default();
+        s.decoder_limit.target(90);
+        let mut metrics = DecoderMetrics::default();
+        let mut frames = 0;
+        let mut epoch = 0;
+        let mut window = |s: &mut Stream, gap: bool, refusals: u64| {
+            metrics.drops += refusals;
+            metrics.queue_full += refusals;
+            if gap {
+                // The transport asks for an IDR on both network loss and
+                // a failed local push. Reproduce the non-LTR repair path.
+                epoch += 1;
+                s.update(health(epoch, 42), Instant::now(), 0);
+                s.last_request = None;
+                assert!(s.request(Request::Gap(epoch)));
+                s.rejected = Some(epoch);
+                s.invalidate();
+                s.running(Some(s.decoder_limit.current(90)));
+            }
+            frames += match s.decoder_limit.current(90) {
+                60 if refusals > 0 => 42,
+                _ => 45,
+            };
+            s.window -= Duration::from_secs(1);
+            s.sample(frames, frames, 0, metrics, None, None, AvSyncSnapshot::default());
+            s.take_decoder_load().is_some_and(|load| s.decoder_limit.observe(load))
+        };
+        assert!(!window(&mut s, false, 0));
+        for _ in 0..6 {
+            assert!(!window(&mut s, true, 0));
+        }
+        assert_eq!(s.decoder_limit.current(90), 90);
+        // Two bursts followed by a network-only repair break the streak.
+        for refusals in [8, 8, 0] {
+            assert!(!window(&mut s, true, refusals));
+        }
+        // At 60 fps fewer frames are rejected, but the queue still fills.
+        for (refusals, expected) in [(6, 60), (2, 45)] {
+            for _ in 0..2 {
+                assert!(!window(&mut s, true, refusals));
+            }
+            assert!(window(&mut s, true, refusals));
+            assert_eq!(s.decoder_limit.current(90), expected);
+        }
+        for expected in [60, 90] {
+            for _ in 1..DecoderLimit::RECOVER_BASE_WINDOWS {
+                assert!(!window(&mut s, false, 0));
+            }
+            assert!(window(&mut s, false, 0));
+            assert_eq!(s.decoder_limit.current(90), expected);
+        }
+        // A real decoder rebuild, suspension or new stream ends the streak.
+        for boundary in 0..3 {
+            for _ in 0..2 {
+                assert!(!window(&mut s, true, 6));
+            }
+            match boundary {
+                0 => { s.unavailable("desktop_changed"); s.running(Some(90)); }
+                1 => s.note_suspension(),
+                _ => { s.start(0, 0, 0, false); s.decoder_limit.target(90); }
+            }
+            assert!(!window(&mut s, true, 6));
+            assert!(!window(&mut s, true, 6));
+            assert_eq!(s.decoder_limit.current(90), 90);
+            assert!(!window(&mut s, true, 0));
+        }
+    }
+
+    #[test]
+    fn long_windows_protect_a_slow_decoder_without_carrying_over_a_rebuild() {
+        let mut s = Stream::default();
+        s.decoder_limit.target(90);
+        let mut totals = (0, 0);
+        let mut sample = |s: &mut Stream, submitted: u64, decoded: u64| {
+            totals.0 += submitted;
+            totals.1 += decoded;
+            s.window -= Duration::from_millis(1360);
+            s.sample(totals.0, totals.1, 0, DecoderMetrics::default(), None, None, AvSyncSnapshot::default());
+            s.take_decoder_load().is_some_and(|load| s.decoder_limit.observe(load))
+        };
+        for _ in 0..3 { // warmup, then two slow windows
+            assert!(!sample(&mut s, 122, 62));
+        }
+        s.unavailable("desktop_changed");
+        s.running(Some(90));
+        for _ in 0..3 {
+            assert!(!sample(&mut s, 122, 62));
+        }
+        assert!(sample(&mut s, 122, 62));
+        assert_eq!(s.decoder_limit.current(90), 60);
+        for _ in 0..DecoderLimit::RECOVER_BASE_WINDOWS {
+            sample(&mut s, 81, 81);
+        }
+        assert_eq!(s.decoder_limit.current(90), 90);
+    }
+
+    #[test]
+    fn stream_decoder_limit_respects_host_fps_ceiling() {
+        let mut s = Stream::default();
+        s.start(0, 0, 0, false);
+        // User asks for 240 fps (Double on 120 Hz), but Host advertises a 120 fps ceiling.
+        let limits = HostLimits { max_fps: Some(120), ..Default::default() };
+        assert_eq!(s.prepare_start_fps(120, FrameRate::Double, limits), Some(120));
+        // Overload immediately steps 120 -> 60 (not a no-op 240 -> 120).
+        for _ in 0..3 {
+            s.decoder_limit.observe(DecoderSample {
+                submitted: 120,
+                decoded: 70,
+                drops: 0,
+                queue_full: 0,
+                seconds: 1.0,
+            });
+        }
+        assert_eq!(s.decoder_limit.current(limits.start_fps(240)), 60);
     }
 
     #[test]
@@ -1069,7 +1372,7 @@ mod tests {
                 ..Default::default()
             };
             s.window -= Duration::from_secs(1);
-            s.sample(0, 0, (0, 0), None, None, AvSyncSnapshot::default());
+            s.sample(0, 0, 0, DecoderMetrics::default(), None, None, AvSyncSnapshot::default());
             assert_eq!(s.frame_rates.unwrap().source, expected);
             assert_eq!(s.stats.tx.unwrap().source_fps, expected);
         }
@@ -1094,7 +1397,7 @@ mod tests {
             s.display.lock().presented(VideoPresented { epoch: 1, seq }, f64::from(seq));
         }
         s.window -= Duration::from_millis(1045);
-        s.sample(7, 0, (0, 0), Some(1), None, AvSyncSnapshot::default());
+        s.sample(7, 7, 0, DecoderMetrics::default(), Some(1), None, AvSyncSnapshot::default());
         let rates = s.frame_rates.unwrap();
         assert_eq!(s.received_mbps(), Some(1.8));
         assert_eq!(rates.source, Some(7.2));
@@ -1105,7 +1408,7 @@ mod tests {
 
         s.holding = true;
         s.window -= Duration::from_secs(1);
-        s.sample(7, 0, (0, 0), Some(1), None, AvSyncSnapshot::default());
+        s.sample(7, 7, 0, DecoderMetrics::default(), Some(1), None, AvSyncSnapshot::default());
         let rates = s.frame_rates.unwrap();
         assert_eq!(rates.source, None);
         assert_eq!(rates.presented, Some(0.));
@@ -1150,7 +1453,7 @@ mod tests {
         input.set_window_focused(true);
         input.set_user_control_enabled(true);
         s.desktop_input = true;
-        s.start(0, 0, false);
+        s.start(0, 0, 0, false);
         let mut h = health(7, 1);
         h.input_epoch = Some(81);
         s.update(h, Instant::now(), 0);
@@ -1319,7 +1622,7 @@ mod tests {
         assert!(!s.request(Request::Decoder));
         assert!(!s.stalled());
         s.window -= Duration::from_secs(1);
-        s.sample(0, 0, (0, 0), None, None, AvSyncSnapshot::default());
+        s.sample(0, 0, 0, DecoderMetrics::default(), None, None, AvSyncSnapshot::default());
         let blocked = rx.recv().unwrap();
         assert!(!blocked.contains("private_device_name"));
         let row: serde_json::Value = serde_json::from_str(&blocked).unwrap();
@@ -1336,7 +1639,7 @@ mod tests {
         assert_eq!(s.receipt(), Some(fresh));
         assert_eq!(s.receipt(), Some(fresh));
         s.window -= Duration::from_secs(1);
-        s.sample(1, 0, (0, 0), None, None, AvSyncSnapshot::default());
+        s.sample(1, 1, 0, DecoderMetrics::default(), None, None, AvSyncSnapshot::default());
         let row: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         assert!(row["rebuild_active"].is_null());
         assert_eq!(row["last_rebuild"], "desktop_access");
@@ -1489,7 +1792,7 @@ mod tests {
         assert!(s.display.lock().first_presented.is_none());
         s.display.lock().presented(frame, 12.);
         s.window -= Duration::from_secs(1);
-        s.sample(1, 0, (0, 0), None, None, AvSyncSnapshot::default());
+        s.sample(1, 1, 0, DecoderMetrics::default(), None, None, AvSyncSnapshot::default());
         let row: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         assert!(row["client_startup"]["first_decode_ms"].is_number());
         assert!(row["client_startup"]["first_present_callback_ms"].is_number());
@@ -1498,7 +1801,7 @@ mod tests {
         s.invalidate();
         s.begin_video_request(60);
         s.window -= Duration::from_secs(1);
-        s.sample(1, 0, (0, 0), None, None, AvSyncSnapshot::default());
+        s.sample(1, 1, 0, DecoderMetrics::default(), None, None, AvSyncSnapshot::default());
         let row: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         assert!(row["client_startup"]["first_decode_ms"].is_null());
         assert!(row["client_startup"]["first_present_callback_ms"].is_null());
@@ -1531,7 +1834,7 @@ mod tests {
         s.first_decode = Some(start + Duration::from_millis(291));
         s.note_suspension();
         s.window -= Duration::from_secs(1);
-        s.sample(1, 0, (0, 0), None, None, AvSyncSnapshot::default());
+        s.sample(1, 1, 0, DecoderMetrics::default(), None, None, AvSyncSnapshot::default());
         let row: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         let startup = &row["client_startup"];
         assert_eq!(startup["connect_to_welcome_ms"], 91);
@@ -1567,14 +1870,15 @@ mod tests {
         });
         s.sample(
             5,
+            5,
             1,
-            (2, 888),
+            DecoderMetrics { drops: 2, peak_us: 888, queue_full: 1 },
             Some(4),
             Some("never record arbitrary host text"),
             AvSyncSnapshot::default(),
         );
         s.window -= Duration::from_secs(1);
-        s.sample(5, 1, (2, 0), None, None, AvSyncSnapshot::default());
+        s.sample(5, 5, 1, DecoderMetrics { drops: 2, queue_full: 1, ..Default::default() }, None, None, AvSyncSnapshot::default());
         let first: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         let next: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         assert_eq!(first["present"], 2);
@@ -1582,6 +1886,7 @@ mod tests {
         assert_eq!(first["interval_peak_seq"], 8);
         assert_eq!(first["send_mbps"], 1.);
         assert_eq!(first["decode_drops"], 2);
+        assert_eq!(first["decode_queue_full"], 1);
         assert!(first["encoder"].is_null());
         assert_eq!(next["decode_drops"], 0);
         assert_eq!(next["present_fps"], 0.);

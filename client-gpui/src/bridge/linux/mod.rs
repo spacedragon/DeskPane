@@ -118,11 +118,11 @@ impl NativeBridge {
         }
     }
 
-    pub fn take_video_metrics(&self) -> (u64, u64) {
+    pub fn take_video_metrics(&self) -> DecoderMetrics {
         self.video
             .lock()
             .get(&0)
-            .map_or((0, 0), |v| v.take_metrics())
+            .map_or_else(DecoderMetrics::default, |v| v.take_metrics())
     }
 
     pub fn push_network_video_au(
@@ -140,6 +140,7 @@ impl NativeBridge {
         let video = self.video.lock();
         let video = video.get(&stream_id).ok_or(-2)?;
         if video.push(codec, data, pts_us, frame_tag, is_idr) {
+            self.shared.note_video_au_submitted(stream_id);
             Ok(())
         } else {
             Err(-3)
