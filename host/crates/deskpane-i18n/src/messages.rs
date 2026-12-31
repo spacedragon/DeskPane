@@ -1824,6 +1824,14 @@ message!(use_gamepad_hint,
     "A gamepad connected here also works on the other computer while you control it",
     "控制对方电脑时，接在本机上的手柄也能使用",
     "控制對方電腦時，接在本機上的手把也能使用");
+message!(vsync,
+    "Vertical sync (VSync)",
+    "垂直同步（VSync）",
+    "垂直同步（VSync）");
+message!(vsync_hint,
+    "On: video follows the display refresh rate. Off: new frames are submitted immediately, which may tear on a 60 Hz display and still cannot show more distinct frames than the panel refreshes.",
+    "开启：视频跟随屏幕刷新率。关闭：新帧立即提交，可能在 60 Hz 屏幕上出现撕裂，且无法显示超过面板刷新率的不同画面。",
+    "開啟：視訊跟隨螢幕更新率。關閉：新影格立即提交，可能在 60 Hz 螢幕上出現撕裂，且無法顯示超過面板更新率的不同畫面。");
 message!(gamepad_refused,
     "This Host does not take a gamepad now. If it runs an earlier version, allow it for this device there or update DeskPane.",
     "此主机目前不接收手柄。如果它是旧版本，请在主机上允许此设备使用手柄，或更新主机上的 DeskPane。",

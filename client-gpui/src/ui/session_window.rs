@@ -2115,6 +2115,20 @@ impl SessionWindowView {
                                         cx,
                                     )),
                             )
+                            .when(cfg!(target_os = "macos"), |col| {
+                                col.child(
+                                    div()
+                                        .pt(px(8.0))
+                                        .mt(px(4.0))
+                                        .border_t_1()
+                                        .border_color(tokens::hud_border())
+                                        .child(preferences::vsync_row(
+                                            &self.controller,
+                                            Surface::Session,
+                                            cx,
+                                        )),
+                                )
+                            })
                         }),
                 )
             })

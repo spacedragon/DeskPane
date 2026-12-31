@@ -19,6 +19,7 @@ impl EarlyFrame {
     pub fn request(self) {
         match self {}
     }
+    pub fn set_unsynced_video(self, _unsynced: bool) {}
 }
 
 /// The image identity for this frame's size. It changes only with resolution.

@@ -5,7 +5,17 @@ use objc2::{
     sel,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
-pub use objc2_quartz_core::CADisplayLink;
+pub use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
+
+/// Ask a display link for the display's native rate instead of the
+/// `(0, 0, 0)` default, which lets macOS throttle a ProMotion panel to
+/// 60 Hz while it judges the content static. A 60 Hz panel clamps this
+/// hint to its own rate, so one range is safe on every display. Applied
+/// in [`DisplayLink::attach`], which [`DisplayLink::recreate`] also uses,
+/// so a window moved between displays rebinds with the hint in place.
+fn promoted_frame_rate_range() -> CAFrameRateRange {
+    CAFrameRateRange::new(1.0, 120.0, 120.0)
+}
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -99,6 +109,7 @@ impl DisplayLink {
         create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
     ) -> Retained<CADisplayLink> {
         let link = create(target, sel!(displayLinkFired:));
+        link.setPreferredFrameRateRange(promoted_frame_rate_range());
         link.setPaused(paused);
         // SAFETY: `DisplayLinkTarget` is main-thread-only, so this runs on the
         // main thread, and the main run loop outlives the link.
@@ -161,6 +172,7 @@ pub struct DisplayLinkDebugState {
     pub active: bool,
     pub paused: bool,
     pub woken: bool,
+    pub unsynced_video: bool,
 }
 
 #[derive(Default)]
@@ -175,6 +187,12 @@ struct FrameDemand {
     // DeskPane modification. An early draw calls begin_frame too, so only a
     // native tick may allow the next extra video draw.
     extra_used: Cell<bool>,
+    /// DeskPane modification. When set by a video window with VSync off,
+    /// `request_video` may present again between native ticks. Only a
+    /// wake (a genuinely new decoded frame) can trigger it, so an idle
+    /// window still draws nothing; the plain `request` path keeps its
+    /// one-draw-per-tick limit.
+    unsynced_video: Cell<bool>,
 }
 
 impl FrameDemand {
@@ -182,6 +200,15 @@ impl FrameDemand {
         self.active.set(false);
         self.extra_used.set(false);
         self.presented.set(false);
+        self.unsynced_video.set(false);
+    }
+
+    fn set_unsynced_video(&self, unsynced: bool) {
+        self.unsynced_video.set(unsynced);
+    }
+
+    fn is_unsynced_video(&self) -> bool {
+        self.unsynced_video.get()
     }
 
     fn wake(&self) -> bool {
@@ -248,8 +275,18 @@ impl EarlyFrame {
 
     /// Two video pictures can arrive between native ticks. Draw the second one
     /// too, once per tick, instead of letting a third picture replace it.
+    /// With unsynced video, draw every woken picture instead of stopping
+    /// after the first present in the tick.
     pub fn request_video(self) {
         self.draw(true);
+    }
+
+    /// Toggles unsynced video presentation on the window this token was
+    /// captured from. A dead token (its window closed) is a no-op.
+    pub fn set_unsynced_video(self, unsynced: bool) {
+        if let Some(source) = self.0.upgrade() {
+            source.demand.set_unsynced_video(unsynced);
+        }
     }
 
     fn draw(self, extra: bool) {
@@ -260,7 +297,13 @@ impl EarlyFrame {
         if !demand.active.get() || !demand.woken.get() || CURRENT.with_borrow(Option::is_some) {
             return;
         }
-        if demand.presented.get() && (!extra || demand.extra_used.replace(true)) {
+        // Unsynced video bypasses only the presented/extra gate, and only
+        // for the video path: `request()` and unwoken draws stay gated, so
+        // this cannot spin when no new frame arrived.
+        if demand.presented.get()
+            && !(extra && demand.unsynced_video.get())
+            && (!extra || demand.extra_used.replace(true))
+        {
             return;
         }
         source.run();
@@ -335,6 +378,15 @@ impl DisplayLinkFrames {
         self.source.demand.presented.set(true);
     }
 
+    /// Whether new video pictures may present between native ticks.
+    pub fn set_unsynced_video(&self, unsynced: bool) {
+        self.source.demand.set_unsynced_video(unsynced);
+    }
+
+    pub fn is_unsynced_video(&self) -> bool {
+        self.source.demand.is_unsynced_video()
+    }
+
     /// Whether an input-triggered draw can present immediately without
     /// presenting more than once in the current refresh interval.
     pub fn can_draw_early(&self) -> bool {
@@ -361,6 +413,7 @@ impl DisplayLinkFrames {
             active: self.source.demand.active.get(),
             paused: self.link.borrow().is_paused(),
             woken: self.source.demand.woken.get(),
+            unsynced_video: self.source.demand.is_unsynced_video(),
         }
     }
 }
@@ -516,5 +569,74 @@ mod tests {
             demand.can_draw_early(),
             "stopping resets the presented flag"
         );
+    }
+
+    #[test]
+    fn promoted_range_requests_the_native_rate_without_forcing_minimum() {
+        let range = promoted_frame_rate_range();
+        assert_eq!(
+            (range.minimum, range.maximum, range.preferred),
+            (1.0, 120.0, 120.0)
+        );
+    }
+
+    #[test]
+    fn unsynced_video_draws_each_woken_picture_between_ticks() {
+        let count = Rc::new(Cell::new(0));
+        let window = video_source(count.clone());
+        let token = EarlyFrame(Rc::downgrade(&window));
+        window.demand.active.set(true);
+        // Synced: one present plus one extra draw per tick, then gated.
+        for _ in 0..3 {
+            window.demand.wake();
+            token.clone().request_video();
+        }
+        assert_eq!(count.get(), 2);
+        // Unsynced: every woken picture draws, with no tick in between.
+        token.clone().set_unsynced_video(true);
+        assert!(window.demand.is_unsynced_video());
+        for _ in 0..3 {
+            window.demand.wake();
+            token.clone().request_video();
+        }
+        assert_eq!(count.get(), 5);
+        // The plain request path keeps its one-draw-per-tick limit.
+        window.demand.wake();
+        token.clone().request();
+        assert_eq!(count.get(), 5);
+        // No wake, no draw: unsynced never spins on its own.
+        window.demand.begin_frame();
+        token.clone().request_video();
+        assert_eq!(count.get(), 5);
+        window.demand.wake();
+        token.clone().request_video();
+        assert_eq!(count.get(), 6);
+        // A native tick draws once and resets the extra-draw allowance.
+        window.tick();
+        assert_eq!(count.get(), 7);
+        // Turning it off restores the one-extra-draw cap for this tick.
+        token.clone().set_unsynced_video(false);
+        window.demand.wake();
+        token.clone().request_video();
+        assert_eq!(count.get(), 8);
+        window.demand.wake();
+        token.request_video();
+        assert_eq!(count.get(), 8);
+        window.demand.stop();
+        assert!(!window.demand.is_unsynced_video());
+    }
+
+    #[test]
+    fn unsynced_video_does_not_draw_without_a_wake() {
+        let count = Rc::new(Cell::new(0));
+        let window = video_source(count.clone());
+        let token = EarlyFrame(Rc::downgrade(&window));
+        window.demand.active.set(true);
+        token.clone().set_unsynced_video(true);
+        token.clone().request_video();
+        assert_eq!(count.get(), 0);
+        window.demand.wake();
+        token.request_video();
+        assert_eq!(count.get(), 1);
     }
 }

@@ -22,6 +22,7 @@ impl EarlyFrame {
     pub fn request(self) {
         match self {}
     }
+    pub fn set_unsynced_video(self, _unsynced: bool) {}
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -34,6 +34,7 @@ pub mod display {
         pub fn request(self) {
             match self {}
         }
+        pub fn set_unsynced_video(self, _unsynced: bool) {}
     }
 
     pub enum SurfaceEvent {

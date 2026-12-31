@@ -797,9 +797,14 @@ impl AppController {
     fn game_wake(&mut self, changed: bool, cx: &App) -> Option<impl FnOnce() + use<>> {
         let game = self.can_draw_game();
         let wake = self.stream.game_draw.after_update(cx, game, changed)?;
-        // A faster stream than the display cannot show every picture anyway.
+        // A faster stream than the display cannot show every picture anyway,
+        // unless VSync is off, when every new decoded frame is submitted at once.
         #[cfg(target_os = "macos")]
-        let pair = self.requested_fps() <= self.display_hz;
+        let pair = crate::sync::game::video_wake_is_pair(
+            self.requested_fps(),
+            self.display_hz,
+            self.vsync_enabled(),
+        );
         Some(move || {
             #[cfg(target_os = "macos")]
             if pair {
@@ -1395,6 +1400,16 @@ impl AppController {
         self.stream.target_fps().filter(|_| self.network_video_active())
     }
 
+    /// The saved VSync choice for the live session, on by default when
+    /// there is no saved profile for it yet.
+    pub fn vsync_enabled(&self) -> bool {
+        self.media_host_id
+            .as_deref()
+            .and_then(|id| self.prefs.host_profiles.get(id))
+            .map(|profile| profile.vsync)
+            .unwrap_or(true)
+    }
+
     pub fn set_frame_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
         let Some(id) = self.session_host_id().map(str::to_owned) else { return };
         if self.prepare_preferences().is_err() { return; }
@@ -1778,6 +1793,9 @@ impl AppController {
 
     pub(super) fn draw_paced_frame(&mut self, window: &mut Window) {
         self.stream.game_draw.observe(window, self.can_draw_game());
+        // Keep the session window's display link in step with the saved
+        // choice, including a change made while the session is running.
+        self.stream.game_draw.set_unsynced_video(!self.vsync_enabled());
         if let Some((frame, held_ms)) = self.video_pacer.pop_for_display(Instant::now()) {
             self.present_incoming_frame(frame, held_ms);
         }

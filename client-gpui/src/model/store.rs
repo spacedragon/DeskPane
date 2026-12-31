@@ -757,6 +757,11 @@ impl SessionHistoryStore {
     }
 }
 
+/// Default for a boolean choice that was on before the field existed.
+fn default_true() -> bool {
+    true
+}
+
 /// Reads a value this version does not know, such as a choice added by a newer
 /// one, as the default of that field instead of failing the whole file.
 pub(super) fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -817,6 +822,11 @@ pub struct DevicePreferences {
     pub stats_overlay: crate::model::stats_overlay::StatsOverlayPreferences,
     /// Prefer HEVC 4:4:4 full-chroma streaming during Office scenes (default off).
     pub office_chroma_444: bool,
+    /// Present decoded video only on a display refresh cycle. Off submits
+    /// each new decoded frame immediately on macOS; files written before
+    /// this choice existed default to on.
+    #[serde(default = "default_true")]
+    pub vsync: bool,
 }
 
 impl Default for DevicePreferences {
@@ -838,6 +848,7 @@ impl Default for DevicePreferences {
             show_stats: false,
             stats_overlay: Default::default(),
             office_chroma_444: false,
+            vsync: true,
         }
     }
 }
@@ -893,6 +904,18 @@ fn audio_requires_both_path_checks() {
     }
     assert_eq!(Opus.format(true, true), (AudioCodec::Opus, 128_000));
     assert_eq!(OpusHigh.format(true, true), (AudioCodec::Opus, 256_000));
+}
+
+#[test]
+fn vsync_defaults_on_for_profiles_written_before_the_switch() {
+    assert!(DevicePreferences::default().vsync);
+    let legacy = serde_json::from_str::<DevicePreferences>("{}").unwrap();
+    assert!(legacy.vsync);
+    let off = serde_json::from_str::<DevicePreferences>(r#"{"vsync":false}"#).unwrap();
+    assert!(!off.vsync);
+    let round_trip: DevicePreferences =
+        serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+    assert_eq!(round_trip, off);
 }
 
 #[test]
