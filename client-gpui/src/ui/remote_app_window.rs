@@ -230,6 +230,7 @@ impl RemoteAppWindowView {
             session_for_close.disconnect();
             let _ = ctrl_for_close.update(cx, |ctrl, cx| {
                 ctrl.remote_app_windows.remove(&session_id_for_close);
+                ctrl.remote_app_window_hosts.remove(&session_id_for_close);
                 cx.notify();
             });
             true
@@ -258,6 +259,11 @@ impl RemoteAppWindowView {
                     .timer(Duration::from_millis(16))
                     .await;
                 let Some(session) = stream.upgrade() else { break };
+                // A disconnected view is retained only to show its error
+                // banner; do not keep polling its video slot forever.
+                if !session.is_connected() {
+                    break;
+                }
                 let latest = session.with_current_frame(|frame| {
                     (frame.sequence != last_seq).then(|| (frame.sequence, RenderedFrame {
                         epoch: (frame.sequence >> 16) as u32,
@@ -552,6 +558,7 @@ impl RemoteAppWindowView {
         let sid = self.session.session_id().to_string();
         self.controller.update(cx, |ctrl, cx| {
             ctrl.remote_app_windows.remove(&sid);
+            ctrl.remote_app_window_hosts.remove(&sid);
             cx.notify();
         });
         window.remove_window();

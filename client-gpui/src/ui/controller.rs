@@ -188,6 +188,28 @@ fn close_host_windows<const N: usize>(
     }
 }
 
+/// Session ids of retained remote-app windows owned by `host_id`, including
+/// disconnected views whose sessions have already left the manager.
+fn retained_window_session_ids(
+    host_id: &str,
+    window_hosts: &HashMap<String, String>,
+) -> Vec<String> {
+    window_hosts
+        .iter()
+        .filter(|(_, owner)| owner.as_str() == host_id)
+        .map(|(session_id, _)| session_id.clone())
+        .collect()
+}
+
+/// Remove a remote-app window's tracking entries (live or retained).
+fn remove_remote_app_window_tracking(
+    controller: &mut AppController,
+    session_id: &str,
+) {
+    controller.remote_app_windows.remove(session_id);
+    controller.remote_app_window_hosts.remove(session_id);
+}
+
 pub fn sync_component_locale() {
     gpui_kit::component::set_locale(match tr::current() {
         tr::Language::English => "en",
@@ -317,6 +339,10 @@ pub struct AppController {
     pub file_transfer_windows: HashMap<String, AnyWindowHandle>,
     pub remote_app_manager: Arc<crate::remote_app::RemoteAppManager>,
     pub remote_app_windows: HashMap<String, AnyWindowHandle>,
+    /// Retained remote-app windows by session, recording the owning host.
+    /// A disconnected view stays alive (error banner) after its session is
+    /// removed from the manager, so unpairing must close it via this map.
+    pub remote_app_window_hosts: HashMap<String, String>,
     file_transfer_views: HashMap<String, WeakEntity<super::file_transfer::FileTransferWorkspaceView>>,
     pub video_pressure: deskpane_host::file_transfer::VideoQueuePressure,
     pub(super) desktop_used: Instant,
@@ -723,6 +749,7 @@ impl AppController {
             file_transfer_windows: HashMap::new(),
             remote_app_manager,
             remote_app_windows: HashMap::new(),
+            remote_app_window_hosts: HashMap::new(),
             file_transfer_views: HashMap::new(),
             video_pressure: deskpane_host::file_transfer::VideoQueuePressure::new(),
             desktop_used: Instant::now(),
@@ -3540,7 +3567,7 @@ impl AppController {
             if alive {
                 return true;
             }
-            self.remote_app_windows.remove(session_id);
+            remove_remote_app_window_tracking(self, session_id);
         }
         false
     }
@@ -3644,7 +3671,9 @@ impl AppController {
         let pending = session.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             let handle = window.window_handle();
+            let host_id = session.summary().host_id;
             controller.update(cx, |ctrl, _| {
+                ctrl.remote_app_window_hosts.insert(session_id.clone(), host_id);
                 ctrl.remote_app_windows.insert(session_id.clone(), handle);
             });
             cx.new(|cx| {
@@ -3976,7 +4005,14 @@ impl AppController {
         for session in self.remote_app_manager.list_remote_app_sessions() {
             if session.host_id == host_id {
                 close_host_windows(&session.session_id, [&mut self.remote_app_windows], cx);
+                self.remote_app_window_hosts.remove(&session.session_id);
             }
+        }
+        // Retained (disconnected) views are no longer in the manager, so
+        // close them via the host tracking map; other hosts stay open.
+        for session_id in retained_window_session_ids(host_id, &self.remote_app_window_hosts) {
+            close_host_windows(&session_id, [&mut self.remote_app_windows], cx);
+            self.remote_app_window_hosts.remove(&session_id);
         }
         self.remote_app_manager.disconnect_host_sessions(host_id);
         self.remote_app_manager.favorites().remove_host(host_id);
@@ -5057,7 +5093,7 @@ fn mcp_desktop_session_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, should_auto_select_network_video};
+    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, retained_window_session_ids, should_auto_select_network_video};
     use crate::model::state::VideoSourcePreference;
 
     #[test]
@@ -5246,5 +5282,21 @@ mod tests {
         .expect("open desktop session must be reported");
         assert_eq!(open.host_id, "host-open");
         assert_eq!(open.control_state, super::ControlState::Paused);
+    }
+
+    #[test]
+    fn retained_window_cleanup_selects_only_the_unpaired_host() {
+        let mut hosts = std::collections::HashMap::new();
+        hosts.insert("mac_rapp_disconnected".to_string(), "host-a".to_string());
+        hosts.insert("mac_rapp_live".to_string(), "host-a".to_string());
+        hosts.insert("mac_rapp_other".to_string(), "host-b".to_string());
+        let mut found = retained_window_session_ids("host-a", &hosts);
+        found.sort();
+        assert_eq!(found, vec!["mac_rapp_disconnected", "mac_rapp_live"]);
+        assert_eq!(
+            retained_window_session_ids("host-b", &hosts),
+            vec!["mac_rapp_other"]
+        );
+        assert!(retained_window_session_ids("host-missing", &hosts).is_empty());
     }
 }

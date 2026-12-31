@@ -188,10 +188,9 @@ impl RemoteAppSessionHandle {
         on_close: Box<dyn FnOnce() + Send>,
     ) -> (Arc<Self>, RemoteAppEvents) {
         let (event_tx, event_rx) = EventSender::channel();
-        let placeholder_title = match &target {
-            RemoteAppTarget::Launch { app_id } => app_id.clone(),
-            RemoteAppTarget::Attach { window_id } => window_id.clone(),
-        };
+        // Friendly placeholder until Welcome: never surface a raw
+        // `app:` / `win:` id as the window title if the connection fails.
+        let placeholder_title = tr::remote_apps_title().to_string();
         let placeholder_window = RemoteWindowInfo {
             window_id: match &target {
                 RemoteAppTarget::Attach { window_id } => window_id.clone(),

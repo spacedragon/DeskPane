@@ -1359,9 +1359,45 @@ fn window_unavailable_reason(err: &crate::capture::CaptureError) -> &'static str
 /// HRESULT embedded in `CaptureError`/`windows` error text) in host logs.
 /// The wire reason stays a sanitized diagnostic id; no private window
 /// titles or paths are included, and no fallback capture is attempted.
+/// Whether a repeated (stage, error) warning should be emitted again.
+/// The first occurrence and every change are logged; identical repeats
+/// are suppressed within the cooldown so a failing pipeline cannot flood
+/// host logs while still surfacing new failures immediately.
+#[cfg(any(windows, test))]
+fn should_log_window_error(
+    last: &mut std::collections::HashMap<(String, String), std::time::Instant>,
+    stage: &str,
+    error: &str,
+    now: std::time::Instant,
+    cooldown: std::time::Duration,
+) -> bool {
+    let key = (stage.to_string(), error.to_string());
+    match last.get(&key) {
+        Some(seen) if now.duration_since(*seen) < cooldown => false,
+        _ => {
+            last.insert(key, now);
+            true
+        }
+    }
+}
+
 #[cfg(windows)]
 fn log_window_pipeline_error(stream_id: u16, hwnd: u64, pid: u32, stage: &str, err: &dyn std::fmt::Display) {
-    tracing::warn!(stream_id, hwnd, pid, stage, %err, "single-window pipeline error");
+    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, String), std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let error = err.to_string();
+    if should_log_window_error(
+        &mut LAST
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap(),
+        stage,
+        &error,
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(5),
+    ) {
+        tracing::warn!(stream_id, hwnd, pid, stage, %error, "single-window pipeline error");
+    }
 }
 
 /// Isolated single-window WGC capture -> D3D11 NV12 -> hardware/MFT encoder pipeline.
@@ -1869,6 +1905,24 @@ fn window_unavailable_reason_preserves_distinct_states_without_masking_backend_e
         window_unavailable_reason(&CaptureError::SecureDesktopProtected("lock screen".into())),
         "deskpane:app_capture_failed"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_window_errors_are_rate_limited_but_changes_log() {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    let mut last: HashMap<(String, String), Instant> = HashMap::new();
+    let t0 = Instant::now();
+    let cooldown = Duration::from_secs(5);
+    assert!(should_log_window_error(&mut last, "encode", "0x8000FFFF", t0, cooldown));
+    assert!(!should_log_window_error(&mut last, "encode", "0x8000FFFF", t0 + Duration::from_secs(1), cooldown));
+    // A different error at the same stage, and the same error at a
+    // different stage, are changes and must log immediately.
+    assert!(should_log_window_error(&mut last, "encode", "0x88980BC0", t0 + Duration::from_secs(1), cooldown));
+    assert!(should_log_window_error(&mut last, "acquire_frame", "0x8000FFFF", t0 + Duration::from_secs(1), cooldown));
+    // The original error logs again once the cooldown expires.
+    assert!(should_log_window_error(&mut last, "encode", "0x8000FFFF", t0 + cooldown, cooldown));
 }
 
 #[cfg(test)]

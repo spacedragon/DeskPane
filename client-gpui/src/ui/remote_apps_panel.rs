@@ -39,8 +39,9 @@ pub fn render_remote_apps_card<V: 'static>(
 
     // Fetch on first open, and refresh a stale `Ready` snapshot (e.g. an
     // app launched after the panel was first shown) without requiring a
-    // manual refresh click. `begin_catalog` flips the state to `Loading`,
-    // so repeated renders cannot queue duplicate fetches.
+    // manual refresh click. `begin_catalog` flips the state to `Loading`
+    // (or `Refreshing`, keeping the last list visible), so repeated
+    // renders cannot queue duplicate fetches.
     let refresh_due = {
         let ctrl = controller.read(cx);
         ctrl.remote_app_manager
@@ -110,7 +111,10 @@ pub fn render_remote_apps_card<V: 'static>(
                     Button::new("btn-refresh-remote-apps")
                         .icon(Icon::new(LucideIcon::RefreshCw).size(px(14.0)))
                         .label(tr::remote_apps_refresh())
-                        .disabled(matches!(catalog_state, RemoteAppCatalogState::Loading))
+                        .disabled(matches!(
+                            catalog_state,
+                            RemoteAppCatalogState::Loading | RemoteAppCatalogState::Refreshing(_)
+                        ))
                         .ghost()
                         .small()
                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -135,7 +139,8 @@ pub fn render_remote_apps_card<V: 'static>(
                 .text_color(rgb(tokens::MUTED_FG))
                 .child(msg)
                 .into_any_element(),
-            RemoteAppCatalogState::Ready(inventory) => render_inventory_body(
+            RemoteAppCatalogState::Ready(inventory)
+            | RemoteAppCatalogState::Refreshing(inventory) => render_inventory_body(
                 &host_id,
                 &inventory,
                 &favorites,

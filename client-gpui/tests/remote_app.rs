@@ -1371,10 +1371,13 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         stream_id: sb.stream_id,
         reason: "deskpane:app_window_protected".into(),
     }));
+    // A single-window WindowUnavailable is reported as Error (preserving
+    // the reason), not as the secure desktop.
     timeout(Duration::from_secs(5), async {
         loop {
             if matches!(rx_b.recv().await.unwrap(), RemoteAppSessionEvent::VideoStatus(s)
-                if s.state == deskpane_protocol::VideoStreamState::SecureDesktopProtected)
+                if s.state == deskpane_protocol::VideoStreamState::Error
+                    && s.reason.as_deref() == Some("deskpane:app_window_protected"))
             {
                 break;
             }

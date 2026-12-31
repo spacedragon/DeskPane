@@ -917,23 +917,33 @@ pub async fn handle_remote_app_session<S>(
                     break;
                 }
                 let Some(insp) = runtime.remote_app_backend.inspect_window(&window_id) else {
-                    // Stop input/video immediately on the first miss (the
-                    // bound window may be gone), but only declare `Closed`
-                    // after consecutive misses so a transient HWND swap
-                    // does not close the Mac window. The remote app itself
-                    // is never killed by this path.
+                    // Disable input and suspend video immediately on the
+                    // first miss (the bound window may be gone), but only
+                    // declare `Closed` after consecutive misses so a
+                    // transient HWND swap does not close the Mac window.
+                    // The remote app itself is never killed by this path.
+                    //
+                    // Keep the video handle and suspend it through
+                    // `set_window_available(false)` instead of stopping it:
+                    // the normal lifecycle transition on recovery then
+                    // re-enables capture with a fresh generation and IDR,
+                    // and `video_input_allowed` stays false until a
+                    // Running status for that generation arrives. Audio is
+                    // bound to the PID, not the HWND, so it is left running
+                    // during the grace window and re-checked for isolation
+                    // on the next successful inspection; both streams are
+                    // stopped only on a confirmed close below.
                     consecutive_inspection_misses += 1;
                     resources.release_all();
-                    if let Some(v) = resources.active_video.take() {
-                        v.stop();
-                    }
-                    if let Some(a) = resources.active_audio.take() {
-                        a.stop();
+                    // Invalidate stale geometry/pointer mapping so a
+                    // recovered window is published with fresh bounds.
+                    publish_geometry = true;
+                    last_pointer_norm = None;
+                    video_input_allowed = false;
+                    if let Some(video) = &resources.active_video {
+                        min_video_gen = video.set_window_available(false);
                     }
                     if !window_close_confirmed(consecutive_inspection_misses) {
-                        // Mark Unavailable so a later successful inspection
-                        // re-enables video/input through the normal
-                        // lifecycle transition instead of staying stopped.
                         current_lifecycle = RemoteAppLifecycleState::Unavailable;
                         outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
                             RemoteAppStateUpdate {
@@ -949,6 +959,13 @@ pub async fn handle_remote_app_session<S>(
                             },
                         )));
                         continue;
+                    }
+                    // Confirmed close: now stop the suspended streams.
+                    if let Some(v) = resources.active_video.take() {
+                        v.stop();
+                    }
+                    if let Some(a) = resources.active_audio.take() {
+                        a.stop();
                     }
                     outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
                         RemoteAppStateUpdate {

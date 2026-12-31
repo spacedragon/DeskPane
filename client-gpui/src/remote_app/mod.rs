@@ -189,8 +189,17 @@ pub(crate) enum RemoteAppCatalogState {
     Idle,
     Loading,
     Ready(RemoteAppInventory),
+    /// A refresh is in flight; the last valid inventory stays visible.
+    Refreshing(RemoteAppInventory),
     Unsupported(String),
     Error(String),
+}
+
+/// Bounded exponential backoff before an automatic catalog retry after a
+/// failed refresh (manual refresh is never delayed by this).
+fn catalog_retry_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(4);
+    Duration::from_secs((5u64 << shift).min(60))
 }
 
 struct CatalogEntry {
@@ -206,6 +215,8 @@ struct ManagerState {
     sessions: HashMap<String, Arc<RemoteAppSessionHandle>>,
     inventories: HashMap<String, CatalogEntry>,
     last_panel_launch: Option<(String, String)>,
+    catalog_failures: HashMap<String, u32>,
+    catalog_retry_after: HashMap<String, Instant>,
 }
 
 /// Thread-safe client coordinator for all concurrent remote single-application sessions.
@@ -230,6 +241,8 @@ impl RemoteAppManager {
                 sessions: HashMap::new(),
                 inventories: HashMap::new(),
                 last_panel_launch: None,
+                catalog_failures: HashMap::new(),
+                catalog_retry_after: HashMap::new(),
             }),
         }
     }
@@ -240,7 +253,8 @@ impl RemoteAppManager {
 
     pub fn cached_inventory(&self, host_id: &str) -> Option<RemoteAppInventory> {
         match &self.state.lock().inventories.get(host_id)?.state {
-            RemoteAppCatalogState::Ready(inventory) => Some(inventory.clone()),
+            RemoteAppCatalogState::Ready(inventory)
+            | RemoteAppCatalogState::Refreshing(inventory) => Some(inventory.clone()),
             _ => None,
         }
     }
@@ -272,11 +286,12 @@ impl RemoteAppManager {
         if !host.effective_pairing(own).same_pairing(&entry.request) {
             return false;
         }
-        matches!(
+        let stale = matches!(
             &entry.state,
             RemoteAppCatalogState::Ready(inv)
                 if inv.refreshed_at.elapsed() >= PANEL_CATALOG_REFRESH_INTERVAL
-        )
+        );
+        stale && state.catalog_retry_after.get(&host.host_id).is_none_or(|after| Instant::now() >= *after)
     }
 
     pub(crate) fn reconcile_catalogs(&self, hosts: &[PairedHostRecord], own: &str) {
@@ -288,9 +303,24 @@ impl RemoteAppManager {
 
     pub(crate) fn begin_catalog(&self, host: &PairedHostRecord, own: &str) -> Arc<PairedHostRecord> {
         let request = Arc::new(host.effective_pairing(own).into_owned());
-        self.state.lock().inventories.insert(host.host_id.clone(), CatalogEntry {
+        let mut state = self.state.lock();
+        // Preserve the current pairing's last valid list while refreshing
+        // so a slow response does not blank the panel.
+        let preserved = state
+            .inventories
+            .get(&host.host_id)
+            .filter(|entry| host.effective_pairing(own).same_pairing(&entry.request))
+            .and_then(|entry| match &entry.state {
+                RemoteAppCatalogState::Ready(inv)
+                | RemoteAppCatalogState::Refreshing(inv) => Some(inv.clone()),
+                _ => None,
+            });
+        state.inventories.insert(host.host_id.clone(), CatalogEntry {
             request: request.clone(),
-            state: RemoteAppCatalogState::Loading,
+            state: match preserved {
+                Some(inv) => RemoteAppCatalogState::Refreshing(inv),
+                None => RemoteAppCatalogState::Loading,
+            },
         });
         request
     }
@@ -301,15 +331,57 @@ impl RemoteAppManager {
         result: &Result<RemoteAppInventory, RemoteAppError>,
     ) -> bool {
         let mut state = self.state.lock();
-        let Some(entry) = state.inventories.get_mut(&request.host_id) else { return false };
-        if !Arc::ptr_eq(&entry.request, request) {
+        let is_current = state
+            .inventories
+            .get(&request.host_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.request, request));
+        if !is_current {
             return false;
         }
-        entry.state = match result {
-            Ok(inv) => RemoteAppCatalogState::Ready(inv.clone()),
-            Err(RemoteAppError::UnsupportedHost(msg)) => RemoteAppCatalogState::Unsupported(msg.clone()),
-            Err(err) => RemoteAppCatalogState::Error(err.to_string()),
+        // Decide the next state (and any retry bookkeeping) from an
+        // immutable snapshot first; `state` cannot be borrowed twice.
+        let current_state = state.inventories.get(&request.host_id).map(|e| &e.state);
+        let is_refresh_failure = matches!((current_state, result), (Some(RemoteAppCatalogState::Refreshing(_)), Err(_)));
+        let preserved = match (current_state, result) {
+            (Some(RemoteAppCatalogState::Refreshing(inv)), Err(_)) => Some(inv.clone()),
+            _ => None,
         };
+        let next = match result {
+            Ok(inv) => RemoteAppCatalogState::Ready(inv.clone()),
+            Err(RemoteAppError::UnsupportedHost(msg)) => {
+                RemoteAppCatalogState::Unsupported(msg.clone())
+            }
+            Err(err) => match preserved {
+                Some(inv) => RemoteAppCatalogState::Ready(inv),
+                None => RemoteAppCatalogState::Error(err.to_string()),
+            },
+        };
+        match result {
+            Ok(_) => {
+                state.catalog_failures.remove(&request.host_id);
+                state.catalog_retry_after.remove(&request.host_id);
+            }
+            Err(_) if is_refresh_failure => {
+                let failures = {
+                    let failures = state
+                        .catalog_failures
+                        .entry(request.host_id.clone())
+                        .or_insert(0);
+                    *failures += 1;
+                    *failures
+                };
+                state.catalog_retry_after.insert(
+                    request.host_id.clone(),
+                    Instant::now() + catalog_retry_backoff(failures),
+                );
+            }
+            _ => {}
+        }
+        state
+            .inventories
+            .get_mut(&request.host_id)
+            .expect("checked above")
+            .state = next;
         true
     }
 
@@ -638,5 +710,104 @@ mod tests {
     fn display_title_falls_back_to_app_name_when_title_is_empty() {
         assert_eq!(remote_app_display_title(&window("", "magpie")), "magpie");
         assert_eq!(remote_app_display_title(&window("   ", "magpie")), "magpie");
+    }
+
+    fn test_host(host_id: &str) -> PairedHostRecord {
+        PairedHostRecord {
+            host_id: host_id.into(),
+            host_name: "Host".into(),
+            address: "127.0.0.1".into(),
+            port: 1,
+            cert_fingerprint: "test".into(),
+            auth_token: "token".into(),
+            clipboard_enabled: false,
+            selected_display_id: None,
+            client_id: None,
+        }
+    }
+
+    fn test_inventory(host_id: &str) -> RemoteAppInventory {
+        RemoteAppInventory {
+            host_id: host_id.into(),
+            apps: Vec::new(),
+            windows: Vec::new(),
+            supports_process_audio: false,
+            refreshed_at: Instant::now(),
+        }
+    }
+
+    fn test_manager() -> Arc<RemoteAppManager> {
+        let (bridge, _, _, _) = crate::bridge::NativeBridge::decode_only();
+        Arc::new(RemoteAppManager::with_favorites(
+            Arc::new(bridge),
+            RemoteAppFavoritesStore::new(std::path::PathBuf::from("/tmp/deskpane-test-favorites.json")),
+        ))
+    }
+
+    #[test]
+    fn refresh_preserves_last_valid_catalog_and_failed_refresh_restores_it() {
+        let manager = test_manager();
+        let host = test_host("host-1");
+        let first = manager.begin_catalog(&host, "mac");
+        assert!(manager.finish_catalog(&first, &Ok(test_inventory("host-1"))));
+        assert!(matches!(
+            manager.catalog_state(&host, "mac"),
+            RemoteAppCatalogState::Ready(_)
+        ));
+        // Slow refresh: the previous list stays visible as Refreshing.
+        let refresh = manager.begin_catalog(&host, "mac");
+        match manager.catalog_state(&host, "mac") {
+            RemoteAppCatalogState::Refreshing(inv) => assert_eq!(inv.host_id, "host-1"),
+            other => panic!("expected Refreshing, got {other:?}"),
+        }
+        // Failure restores the last valid list and backs off retries.
+        assert!(manager.finish_catalog(
+            &refresh,
+            &Err(RemoteAppError::Transport("slow host".into()))
+        ));
+        assert!(matches!(
+            manager.catalog_state(&host, "mac"),
+            RemoteAppCatalogState::Ready(_)
+        ));
+        assert!(
+            !manager.catalog_refresh_due(&host, "mac"),
+            "a just-failed refresh must not immediately retry"
+        );
+        assert_eq!(catalog_retry_backoff(1), Duration::from_secs(5));
+        assert_eq!(catalog_retry_backoff(2), Duration::from_secs(10));
+        assert_eq!(catalog_retry_backoff(20), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn out_of_order_catalog_completion_is_rejected() {
+        let manager = test_manager();
+        let host = test_host("host-2");
+        let stale = manager.begin_catalog(&host, "mac");
+        let current = manager.begin_catalog(&host, "mac");
+        assert!(!manager.finish_catalog(&stale, &Ok(test_inventory("host-2"))));
+        assert!(matches!(
+            manager.catalog_state(&host, "mac"),
+            RemoteAppCatalogState::Loading
+        ));
+        assert!(manager.finish_catalog(&current, &Ok(test_inventory("host-2"))));
+        assert!(matches!(
+            manager.catalog_state(&host, "mac"),
+            RemoteAppCatalogState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn first_load_failure_surfaces_error() {
+        let manager = test_manager();
+        let host = test_host("host-3");
+        let request = manager.begin_catalog(&host, "mac");
+        assert!(manager.finish_catalog(
+            &request,
+            &Err(RemoteAppError::Transport("host down".into()))
+        ));
+        assert!(matches!(
+            manager.catalog_state(&host, "mac"),
+            RemoteAppCatalogState::Error(_)
+        ));
     }
 }
