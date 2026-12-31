@@ -868,7 +868,7 @@ fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
         encoder_diagnostics: None,
     };
     shared_runtime().block_on(write_message(
-        &mut peer, &WireMessage::v1(MessageBody::VideoStreamStatus(status)),
+        &mut peer, &WireMessage::v1(MessageBody::VideoStreamStatus(status.clone())),
     )).unwrap();
     wait_for(&|| session.video_running());
     cx.executor().advance_clock(Duration::from_millis(50));
@@ -878,6 +878,42 @@ fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
         Some((epoch, 640, 360)),
         "the view must render the first decoded frame and enable frame-based input"
     );
+
+    // QUIC can deliver the only IDR of a static recovery before the
+    // preceding Unavailable notification on the control stream.
+    let next = epoch + 1;
+    let next_tag = (1u64 << 63) | (u64::from(next) << 16) | 1;
+    session.bridge().push_network_video_au(stream, codec, &bytes, 2_000, next_tag, true).unwrap();
+    let slot = session.bridge().shared().slot_for(stream);
+    wait_for(&|| slot.lock().pending.iter().any(|f| f.sequence == next_tag));
+    let summary = session.summary();
+    for state in [RemoteAppLifecycleState::Unavailable, RemoteAppLifecycleState::Active] {
+        let update = deskpane_protocol::RemoteAppStateUpdate {
+            stream_id: summary.stream_id,
+            state,
+            window: Some(summary.window.clone()),
+            audio_isolation: summary.audio_isolation.clone(),
+            read_only: false,
+            focused: true,
+            reason: None,
+        };
+        shared_runtime().block_on(write_message(
+            &mut peer, &WireMessage::v1(MessageBody::RemoteAppState(update)),
+        )).unwrap();
+        wait_for(&|| session.summary().lifecycle == state);
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert!(!session.video_running());
+        assert_eq!(view.update(cx, |v, _| v.input_frame()), None);
+    }
+    shared_runtime().block_on(write_message(&mut peer, &WireMessage::v1(
+        MessageBody::VideoStreamStatus(VideoStreamStatus { window_epoch: Some(next), ..status }),
+    ))).unwrap();
+    wait_for(&|| session.current_epoch() == Some(next));
+    assert!(session.video_running(), "the early recovery IDR must survive control lag");
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| v.input_frame()), Some((next, 640, 360)));
 
     // Terminal disconnect stops polling promptly.
     session.disconnect();

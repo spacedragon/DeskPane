@@ -168,7 +168,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         // launch handles, not the process.
         let deadline = Instant::now() + LAUNCH_WINDOW_TIMEOUT;
         let mut stability = LaunchWindowStability::default();
-        while Instant::now() < deadline {
+        loop {
             let nodes = snapshot_windows();
             let mains = independent_main_windows(&nodes, self_pid);
             // Prefer a newly appeared main window from the exact spawned PID first,
@@ -183,7 +183,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                                 .is_some_and(|e| e.eq_ignore_ascii_case(&target.exe_name_lower))
                     })
                 });
-            if !stability.observe(Instant::now(), candidate.map(|n| n.hwnd)) {
+            if !stability.observe_until(Instant::now(), deadline, candidate.map(|n| n.hwnd))? {
                 std::thread::sleep(Duration::from_millis(120));
                 continue;
             }
@@ -213,7 +213,6 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             std::thread::sleep(Duration::from_millis(120));
         }
 
-        Err(LaunchError::Timeout("deskpane:app_launch_timeout".into()))
     }
 
     fn inspect_window(&self, window_id: &str) -> Option<WindowInspection> {

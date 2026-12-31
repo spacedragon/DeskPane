@@ -1649,6 +1649,16 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         restored.audio_isolation,
         RemoteAppAudioIsolation::Unavailable { .. }
     ));
+    // Welcome did not negotiate process audio. Later isolation alone
+    // cannot grant it, even if a user requests a retry.
+    apps.state.lock().unwrap().nodes.retain(|node| node.hwnd != 0x1111);
+    timeout(Duration::from_secs(5), async {
+        while !matches!(again.summary().audio_isolation, RemoteAppAudioIsolation::Available { pid: 4100 }) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(!again.can_retry_audio());
+    again.retry_audio();
     let before = timeout(Duration::from_secs(8), async {
         loop {
             if let Some(f) = frame(&restored) {
@@ -1679,6 +1689,8 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     })
     .await
     .unwrap();
+    assert_eq!(audio.starts_a.load(Ordering::Acquire), 4);
+    assert_eq!(again.summary().audio_packets_delivered, 0);
     again.disconnect();
     assert_eq!(
         expect_one_disconnect(&rx_again).await,

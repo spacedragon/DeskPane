@@ -19,7 +19,7 @@ use deskpane_protocol::{
     ErrorMessage, FrameError, Hello, InputEvent, InputTarget, MessageBody, Pong,
     PrioritizedOutboundQueue, RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppLifecycleState,
     RemoteAppQuitResult, RemoteAppStateUpdate, RemoteAppTarget, RemoteAppWelcome, RemoteAppsList,
-    RemoteWindowInfo, RemoteWindowRect, VideoStreamState, VideoStreamStatus, VirtualPoint,
+    RemoteWindowInfo, RemoteWindowRect, StartStream, VideoStreamState, VideoStreamStatus, VirtualPoint,
     Welcome, WireMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, REMOTE_APP_MAX_CATALOG_ENTRIES,
     REMOTE_APP_MAX_TEXT_BYTES, REMOTE_APP_MAX_WINDOWS,
 };
@@ -729,6 +729,17 @@ pub async fn handle_remote_app_session<S>(
     let mut active_audio_token: Option<u64> = None;
     let audio_sequence = Arc::new(std::sync::atomic::AtomicU16::new(0));
     let captured_composite_rect: Arc<Mutex<Option<RemoteWindowRect>>> = Arc::new(Mutex::new(None));
+    // Only retain an accepted, normalized window request. An explicit stop
+    // or replacement cancels any pending recovery of the old producer.
+    let mut video_request: Option<StartStream> = None;
+    let start_video = iroh_conn.as_ref().zip(runtime.video_stream_provider.as_deref())
+        .map(|(conn, provider)| {
+            let rect = captured_composite_rect.clone();
+            move |req: &StartStream| ActiveVideoStream::start_window(
+                provider, req, hello.capabilities.gpui_bt601_surface,
+                conn.clone(), video_status_tx.clone(), Some(rect.clone()),
+            )
+        });
 
     let mut pcm_address: Option<SocketAddr> = None;
     let mut route_rx = iroh_conn
@@ -873,7 +884,12 @@ pub async fn handle_remote_app_session<S>(
                 let Some(active) = resources.active_video.as_ref() else {
                     continue;
                 };
-                if active.token != token || win_gen < min_video_gen {
+                // A poll can retire a capture generation after WGC has
+                // already exited. Stopped applies to the producer token,
+                // even if its final status predates that retirement.
+                if active.token != token
+                    || (win_gen < min_video_gen && status.state != VideoStreamState::Stopped)
+                {
                     continue;
                 }
                 if let Some(reason) = status.reason.as_deref() {
@@ -904,6 +920,10 @@ pub async fn handle_remote_app_session<S>(
                         }
                     }
                 }
+                if status.state == VideoStreamState::Stopped {
+                    resources.active_video.take();
+                    last_pointer_norm = None;
+                }
                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
             }
             Some((token, mut status)) = audio_status_rx.recv() => {
@@ -919,7 +939,10 @@ pub async fn handle_remote_app_session<S>(
                 if last_activity.elapsed() > runtime.heartbeat_timeout {
                     break;
                 }
-                let Some(insp) = runtime.remote_app_backend.inspect_window(&window_id) else {
+                let Some(insp) = runtime.remote_app_backend.inspect_window(&window_id).filter(|i|
+                    i.alive && i.info.window_id == window_id
+                        && i.info.hwnd == bound_hwnd && i.info.pid == bound_pid
+                ) else {
                     // Disable input and suspend video immediately on the
                     // first miss (the bound window may be gone), but only
                     // declare `Closed` after consecutive misses so a
@@ -1047,6 +1070,26 @@ pub async fn handle_remote_app_session<S>(
                         video_input_allowed = false;
                         min_video_gen = generation;
                         last_pointer_norm = None;
+                    }
+                }
+                // An item-closed callback can end WGC before the first
+                // missing poll, or entirely between two successful polls.
+                // Recreate only after inspecting the original window ID
+                // (including its process creation time on Windows).
+                if next_lifecycle == RemoteAppLifecycleState::Active && resources.active_video.is_none() {
+                    if let (Some(start), Some(req)) = (&start_video, &video_request) {
+                        video_input_allowed = false;
+                        *captured_composite_rect.lock().unwrap() = None;
+                        match start(req) {
+                            Ok(video) => {
+                                min_video_gen = video.window_generation();
+                                resources.active_video = Some(video);
+                            }
+                            Err(err) => {
+                                tracing::warn!(stream_id, %err, "single-window video restart failed");
+                                video_request = None;
+                            }
+                        }
                     }
                 }
                 let changed = std::mem::take(&mut publish_geometry)
@@ -1258,6 +1301,7 @@ pub async fn handle_remote_app_session<S>(
                                 }
                             }
                             MessageBody::StartStream(mut req) => {
+                                video_request = None;
                                 // Strictly require CaptureTarget::Window matching this session's
                                 // bound window & stream_id. Never allow CaptureTarget::Display!
                                 let target_matches = req.stream_id == stream_id
@@ -1290,9 +1334,7 @@ pub async fn handle_remote_app_session<S>(
                                     ));
                                     continue;
                                 }
-                                if let (Some(conn), Some(provider)) =
-                                    (iroh_conn.as_ref(), runtime.video_stream_provider.as_deref())
-                                {
+                                if let Some(start) = &start_video {
                                     if let Some(prev) = resources.active_video.take() {
                                         prev.stop();
                                     }
@@ -1304,15 +1346,9 @@ pub async fn handle_remote_app_session<S>(
                                         pid: bound_pid,
                                         include_popups: true,
                                     };
-                                    match ActiveVideoStream::start_window(
-                                        provider,
-                                        &req,
-                                        hello.capabilities.gpui_bt601_surface,
-                                        conn.clone(),
-                                        video_status_tx.clone(),
-                                        Some(captured_composite_rect.clone()),
-                                    ) {
+                                    match start(&req) {
                                         Ok(active) => {
+                                            video_request = Some(req);
                                             min_video_gen = active.set_window_available(
                                                 current_lifecycle == RemoteAppLifecycleState::Active,
                                             );
@@ -1362,6 +1398,7 @@ pub async fn handle_remote_app_session<S>(
                                 }
                             }
                             MessageBody::StopStream(stop) if stop.stream_id == stream_id => {
+                                video_request = None;
                                 if let Some(v) = resources.active_video.take() {
                                     v.stop();
                                 }
@@ -1392,6 +1429,9 @@ pub async fn handle_remote_app_session<S>(
                             }
                             MessageBody::SetVideoPolicy(policy) => {
                                 if policy.valid() {
+                                    if let Some(req) = &mut video_request {
+                                        req.policy = Some(policy);
+                                    }
                                     if let Some(v) = resources.active_video.as_ref() {
                                         v.set_policy(policy);
                                     }

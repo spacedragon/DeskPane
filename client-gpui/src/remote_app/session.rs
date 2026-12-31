@@ -1225,8 +1225,13 @@ impl RemoteAppSessionHandle {
         }
         st.summary.lifecycle = update.state;
         if update.state != RemoteAppLifecycleState::Active {
-            st.video_epoch = None;
-            self.bridge.shared().slot_for(self.stream_id).lock().pending.clear();
+            // Media can outrun the control stream. Retire only the displayed
+            // run: a static window's next IDR may already be in the bounded
+            // decoder queue. decoded() requires Active and a matching Running.
+            if let Some(retired) = st.video_epoch.take() {
+                self.bridge.shared().slot_for(self.stream_id).lock().pending
+                    .retain(|frame| (frame.sequence >> 16) as u32 != retired);
+            }
         }
         if let Some(win) = update.window {
             st.summary.window = win;

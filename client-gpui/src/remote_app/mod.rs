@@ -209,6 +209,20 @@ struct CatalogEntry {
     state: RemoteAppCatalogState,
 }
 
+impl CatalogEntry {
+    fn recover_cancelled(&mut self) {
+        // A cancelled fetch leaves only the cache's reference. Restore
+        // the snapshot with its original age so it can be refreshed again.
+        if Arc::strong_count(&self.request) == 1 {
+            self.state = match std::mem::replace(&mut self.state, RemoteAppCatalogState::Idle) {
+                RemoteAppCatalogState::Loading => RemoteAppCatalogState::Idle,
+                RemoteAppCatalogState::Refreshing(inv) => RemoteAppCatalogState::Ready(inv),
+                other => other,
+            };
+        }
+    }
+}
+
 struct ManagerState {
     next_stream_id: u16,
     used_stream_ids: HashSet<u16>,
@@ -260,17 +274,14 @@ impl RemoteAppManager {
     }
 
     pub(crate) fn catalog_state(&self, host: &PairedHostRecord, own: &str) -> RemoteAppCatalogState {
-        let state = self.state.lock();
-        let Some(entry) = state.inventories.get(&host.host_id) else {
+        let mut state = self.state.lock();
+        let Some(entry) = state.inventories.get_mut(&host.host_id) else {
             return RemoteAppCatalogState::Idle;
         };
         if !host.effective_pairing(own).same_pairing(&entry.request) {
             return RemoteAppCatalogState::Idle;
         }
-        // A cancelled request leaves only the cache's reference.
-        if matches!(entry.state, RemoteAppCatalogState::Loading) && Arc::strong_count(&entry.request) == 1 {
-            return RemoteAppCatalogState::Idle;
-        }
+        entry.recover_cancelled();
         entry.state.clone()
     }
 
@@ -279,13 +290,14 @@ impl RemoteAppManager {
     /// that case so newly launched windows (e.g. an app opened after the
     /// panel was first shown) appear without a manual refresh click.
     pub(crate) fn catalog_refresh_due(&self, host: &PairedHostRecord, own: &str) -> bool {
-        let state = self.state.lock();
-        let Some(entry) = state.inventories.get(&host.host_id) else {
+        let mut state = self.state.lock();
+        let Some(entry) = state.inventories.get_mut(&host.host_id) else {
             return false;
         };
         if !host.effective_pairing(own).same_pairing(&entry.request) {
             return false;
         }
+        entry.recover_cancelled();
         let stale = matches!(
             &entry.state,
             RemoteAppCatalogState::Ready(inv)
@@ -776,6 +788,24 @@ mod tests {
         assert_eq!(catalog_retry_backoff(1), Duration::from_secs(5));
         assert_eq!(catalog_retry_backoff(2), Duration::from_secs(10));
         assert_eq!(catalog_retry_backoff(20), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn cancelled_catalog_refresh_keeps_snapshot_and_allows_retry() {
+        let manager = test_manager();
+        let host = test_host("cancelled");
+        let mut inventory = test_inventory(&host.host_id);
+        inventory.refreshed_at -= PANEL_CATALOG_REFRESH_INTERVAL;
+        let initial = manager.begin_catalog(&host, "mac");
+        assert!(manager.finish_catalog(&initial, &Ok(inventory)));
+        let pending = manager.begin_catalog(&host, "mac");
+        assert!(!manager.catalog_refresh_due(&host, "mac"));
+        drop(pending);
+        assert!(manager.catalog_refresh_due(&host, "mac"));
+        assert!(matches!(manager.catalog_state(&host, "mac"), RemoteAppCatalogState::Ready(_)));
+        let retry = manager.begin_catalog(&host, "mac");
+        assert!(manager.finish_catalog(&retry, &Ok(test_inventory(&host.host_id))));
+        assert!(!manager.catalog_refresh_due(&host, "mac"));
     }
 
     #[test]

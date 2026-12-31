@@ -4903,6 +4903,242 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     ep_b.close().await;
 }
 
+async fn open_window_video(
+    rt: &Arc<HostRuntime>,
+) -> (Endpoint, Endpoint, deskpane_iroh::Connection, DuplexStream) {
+    let window = rt.remote_app_backend.list_windows().unwrap().remove(0);
+    let (ep_a, ep_b, host_conn, client_conn) = loopback_iroh_pair().await;
+    let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_task = rt.clone();
+    let control_rx = rt.control_tx.subscribe();
+    let hello = app_hello_struct(
+        "mac-a",
+        "tok-a",
+        SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach {
+                window_id: window.window_id.clone(),
+            },
+            stream_id: Some(52),
+        },
+    );
+    tokio::spawn(async move {
+        handle_remote_app_session(
+            &mut server_stream,
+            rt_task,
+            hello,
+            RemoteAppTarget::Attach {
+                window_id: window.window_id,
+            },
+            Some(52),
+            Some(host_conn),
+            None,
+            control_rx,
+        )
+        .await;
+    });
+
+    let MessageBody::Welcome(_) = recv(&mut client_stream).await else {
+        panic!("expected Welcome");
+    };
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::StartStream(StartStream {
+            policy: None,
+            stream_id: 52,
+            target: CaptureTarget::Window {
+                hwnd: window.hwnd,
+                pid: window.pid,
+                include_popups: true,
+            },
+            codec_prefs: vec![VideoCodec::Hevc],
+            max_width: 0,
+            max_height: 0,
+            scale_factor: 1.0,
+            max_fps: 60,
+            cursor_mode: Default::default(),
+        })),
+    )
+    .await
+    .unwrap();
+    (ep_a, ep_b, client_conn, client_stream)
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires an interactive Windows desktop and WGC"]
+async fn native_wgc_reopens_after_producer_exit() {
+    use deskpane_host::video_stream::WindowsVideoStreamProvider;
+    use windows_sys::{core::w, Win32::UI::WindowsAndMessaging::*};
+
+    // Own the only window captured by this test. No desktop or user
+    // application is used as a source.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE, w!("STATIC"), w!("DeskPane WGC recovery test"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+        );
+        tx.send(hwnd as usize).unwrap();
+        let mut msg = std::mem::zeroed();
+        while IsWindow(hwnd) != 0 && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+    });
+    struct Window(usize);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe { PostMessageW(self.0 as _, WM_CLOSE, 0, 0); }
+        }
+    }
+    let window = Window(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert_ne!(window.0, 0);
+    struct Handle(Arc<dyn VideoStreamProducerHandle>);
+    impl VideoStreamProducerHandle for Handle {
+        fn request_idr(&self) { self.0.request_idr(); }
+        fn stop(&self) { self.0.stop(); }
+    }
+    struct Provider(mpsc::UnboundedSender<Arc<dyn VideoStreamProducerHandle>>);
+    impl VideoStreamProvider for Provider {
+        fn start_stream(
+            &self, config: StreamPipelineConfig, sink: VideoSink,
+        ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            let handle: Arc<dyn VideoStreamProducerHandle> =
+                WindowsVideoStreamProvider.start_stream(config, sink)?.into();
+            self.0.send(handle.clone()).unwrap();
+            Ok(Box::new(Handle(handle)))
+        }
+    }
+    let (tx, mut producers) = mpsc::unbounded_channel();
+    let (rt, apps, _) = make_runtime_with_media(Some(Arc::new(Provider(tx))), None);
+    let mut node = apps.state.lock().unwrap().nodes.remove(0);
+    node.hwnd = window.0 as u64;
+    node.pid = std::process::id();
+    apps.add_window(node, None);
+    let (a, b, conn, mut stream) = open_window_video(&rt).await;
+    let mut previous = None;
+    for run in 0..2 {
+        let producer = timeout(Duration::from_secs(4), producers.recv()).await.unwrap().unwrap();
+        let epoch = timeout(Duration::from_secs(5), async {
+            loop {
+                let mut uni = conn.accept_uni().await.unwrap();
+                if let Ok((header, data)) = deskpane_iroh::read_media_uni_frame(&mut uni).await {
+                    if header.is_idr() && header.video_epoch() != previous && !data.is_empty() {
+                        break header.video_epoch().unwrap();
+                    }
+                }
+            }
+        }).await.expect("native window producer did not deliver a fresh keyframe");
+        while !matches!(recv(&mut stream).await, MessageBody::VideoStreamStatus(s)
+            if s.state == VideoStreamState::Running && s.window_epoch == Some(epoch)) {}
+        if run == 0 {
+            previous = Some(epoch);
+            let saved = apps.state.lock().unwrap().nodes.remove(0);
+            producer.stop();
+            while !matches!(recv(&mut stream).await, MessageBody::RemoteAppState(s)
+                if s.state == RemoteAppLifecycleState::Unavailable) {}
+            apps.state.lock().unwrap().nodes.push(saved);
+        }
+    }
+    drop(stream);
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test]
+async fn exited_window_producer_is_replaced_only_after_identity_and_input_are_revalidated() {
+    struct Producer(tokio::task::JoinHandle<()>);
+    impl VideoStreamProducerHandle for Producer {
+        fn stop(&self) { self.0.abort(); }
+        fn request_idr(&self) {}
+    }
+
+    // Each producer owns its sink and can only send one IDR. The first
+    // exits like WGC when its item closes, even before the next poll.
+    #[derive(Default)]
+    struct Provider {
+        starts: std::sync::atomic::AtomicUsize,
+        close: Arc<tokio::sync::Notify>,
+        resume: Arc<tokio::sync::Notify>,
+    }
+    impl VideoStreamProvider for Provider {
+        fn start_stream(
+            &self, config: StreamPipelineConfig, sink: VideoSink,
+        ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            assert!(matches!(config.target, CaptureTarget::Window {
+                hwnd: 0x1000, pid: 4100, include_popups: true
+            }));
+            let run = self.starts.fetch_add(1, Ordering::AcqRel);
+            let close = self.close.clone();
+            let resume = self.resume.clone();
+            Ok(Box::new(Producer(tokio::spawn(async move {
+                if run != 0 {
+                    resume.notified().await;
+                }
+                let stream_id = config.stream_id;
+                assert!(sink.push(StreamPipelineEvent::Started {
+                    stream_id, codec: VideoCodec::Hevc, tier: EncoderTier::Nvenc,
+                    width: 800, height: 600, fps: 60,
+                }));
+                assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+                    recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+                    capture_ts_us: 16_667, width: 800, height: 600,
+                    annex_b: vec![0, 0, 0, 1, 0x26, 1, run as u8],
+                }, sink.window_capture_generation().unwrap())));
+                close.notified().await;
+                sink.push(StreamPipelineEvent::WindowClosed {
+                    stream_id, reason: "deskpane:app_window_closed".into(),
+                });
+                sink.push(StreamPipelineEvent::Stopped { stream_id });
+            }))))
+        }
+    }
+    async fn read_idr(
+        conn: &deskpane_iroh::Connection, stream: &mut DuplexStream, run: u8,
+    ) -> u32 {
+        let mut uni = timeout(Duration::from_secs(3), conn.accept_uni()).await.unwrap().unwrap();
+        let bytes = uni.read_to_end(1024 * 1024).await.unwrap();
+        assert_eq!(bytes.last(), Some(&run));
+        loop {
+            if let MessageBody::VideoStreamStatus(s) = recv(stream).await {
+                if s.state == VideoStreamState::Running {
+                    return s.window_epoch.unwrap();
+                }
+            }
+        }
+    }
+    let provider = Arc::new(Provider::default());
+    let (rt, apps, desktop) = make_runtime_with_media(Some(provider.clone()), None);
+    let (a, b, conn, mut stream) = open_window_video(&rt).await;
+    let old = read_idr(&conn, &mut stream, 0).await;
+    let index = apps.state.lock().unwrap().nodes.iter().position(|n| n.hwnd == 0x1000).unwrap();
+    // A reused HWND from another process cannot authorize a restart.
+    apps.state.lock().unwrap().nodes[index].pid = 9999;
+    provider.close.notify_one();
+    while !matches!(recv(&mut stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Unavailable) {}
+    assert_eq!(provider.starts.load(Ordering::Acquire), 1);
+    apps.state.lock().unwrap().nodes[index].pid = 4100;
+    while !matches!(recv(&mut stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Active) {}
+    press_key(&mut stream, 52, 1, KeyCode::KeyA).await;
+    key_barrier(&mut stream).await;
+    assert!(desktop.recorded_inputs().is_empty());
+    provider.resume.notify_one();
+    let fresh = read_idr(&conn, &mut stream, 1).await;
+    assert_ne!(old, fresh);
+    for (seq, epoch) in [(2, old), (3, fresh)] {
+        pointer_event(&mut stream, 52, seq, InputEvent::Key {
+            key: KeyCode::KeyB, pressed: true, repeat: false,
+        }, Some(epoch)).await;
+        key_barrier(&mut stream).await;
+        assert_eq!(desktop.recorded_inputs().len(), usize::from(epoch == fresh));
+    }
+    assert_eq!(provider.starts.load(Ordering::Acquire), 2);
+    a.close().await;
+    b.close().await;
+}
+
 #[tokio::test]
 async fn transient_inspection_loss_suspends_and_recovers_media_and_input_before_close() {
     struct SyntheticVideoHandle {
@@ -4955,59 +5191,7 @@ async fn transient_inspection_loss_suspends_and_recovers_media_and_input_before_
         requests: requests.clone(),
     });
     let (rt, mock_apps, desktop) = make_runtime_with_media(Some(provider), None);
-    let (ep_a, ep_b, host_conn, client_conn) = loopback_iroh_pair().await;
-    let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
-    let rt_task = rt.clone();
-    let control_rx = rt.control_tx.subscribe();
-    let hello = app_hello_struct(
-        "mac-a",
-        "tok-a",
-        SessionRequest::RemoteApp {
-            target: RemoteAppTarget::Attach {
-                window_id: "win:00001000:4100:1".into(),
-            },
-            stream_id: Some(52),
-        },
-    );
-    tokio::spawn(async move {
-        handle_remote_app_session(
-            &mut server_stream,
-            rt_task,
-            hello,
-            RemoteAppTarget::Attach {
-                window_id: "win:00001000:4100:1".into(),
-            },
-            Some(52),
-            Some(host_conn),
-            None,
-            control_rx,
-        )
-        .await;
-    });
-
-    let MessageBody::Welcome(_) = recv(&mut client_stream).await else {
-        panic!("expected Welcome");
-    };
-    write_message(
-        &mut client_stream,
-        &WireMessage::v1(MessageBody::StartStream(StartStream {
-            policy: None,
-            stream_id: 52,
-            target: CaptureTarget::Window {
-                hwnd: 0x1000,
-                pid: 4100,
-                include_popups: true,
-            },
-            codec_prefs: vec![VideoCodec::Hevc],
-            max_width: 0,
-            max_height: 0,
-            scale_factor: 1.0,
-            max_fps: 60,
-            cursor_mode: Default::default(),
-        })),
-    )
-    .await
-    .unwrap();
+    let (ep_a, ep_b, client_conn, mut client_stream) = open_window_video(&rt).await;
     tokio::time::sleep(Duration::from_millis(40)).await;
     let sink = sinks.lock().unwrap().pop().unwrap();
 

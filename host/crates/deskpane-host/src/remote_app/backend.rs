@@ -31,6 +31,17 @@ pub struct LaunchWindowStability {
 }
 
 impl LaunchWindowStability {
+    /// The deadline limits discovery. Only a candidate already present at
+    /// the deadline may finish its stability check afterwards.
+    pub fn observe_until(
+        &mut self, now: Instant, deadline: Instant, candidate: Option<u64>,
+    ) -> Result<bool, LaunchError> {
+        if now >= deadline && !self.pending.is_some_and(|(hwnd, _)| Some(hwnd) == candidate) {
+            return Err(LaunchError::Timeout("deskpane:app_launch_timeout".into()));
+        }
+        Ok(self.observe(now, candidate))
+    }
+
     /// Observe the current best candidate (if any). Returns true only when
     /// the same HWND has been observed continuously for at least the
     /// stability interval.
@@ -589,6 +600,30 @@ impl RemoteAppBackend for MockRemoteAppBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_launch_gets_full_stability_check_without_extending_discovery() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(8);
+        let mut late = LaunchWindowStability::default();
+        assert!(!late.observe_until(start + Duration::from_millis(7800), deadline, Some(1)).unwrap());
+        assert!(!late.observe_until(deadline, deadline, Some(1)).unwrap());
+        assert!(late.observe_until(deadline + Duration::from_millis(150), deadline, Some(1)).unwrap());
+        for candidate in [None, Some(2)] {
+            assert!(matches!(late.observe_until(deadline, deadline, candidate), Err(LaunchError::Timeout(_))));
+        }
+        assert!(LaunchWindowStability::default().observe_until(deadline, deadline, Some(2)).is_err());
+    }
+
+    #[test]
+    fn splash_replaced_just_before_deadline_does_not_lend_time_to_main_window() {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut tracker = LaunchWindowStability::default();
+        assert!(!tracker.observe_until(deadline - Duration::from_millis(300), deadline, Some(1)).unwrap());
+        assert!(!tracker.observe_until(deadline - Duration::from_millis(10), deadline, Some(2)).unwrap());
+        assert!(!tracker.observe_until(deadline + Duration::from_millis(100), deadline, Some(2)).unwrap());
+        assert!(tracker.observe_until(deadline + Duration::from_millis(340), deadline, Some(2)).unwrap());
+    }
 
     #[test]
     fn launch_candidate_must_persist_for_stability_window() {
