@@ -36,6 +36,7 @@ impl AppController {
 
     fn sync_pairing_records(&mut self) {
         self.store_data = self.pairings.shown();
+        self.mcp.sync_paired_hosts(&self.store_data);
         self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
         self.remote_app_manager.reconcile_catalogs(&self.store_data.hosts, &self.store_data.client_id);
     }

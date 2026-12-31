@@ -23,6 +23,8 @@ use registry::{Attachment, TerminalInstance};
 pub use registry::{TerminalRegistry, MAX_TERMINALS_PER_CLIENT};
 
 const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOSE_CONFIRM_TIMEOUT: Duration =
+    registry::DRAIN_AFTER_EXIT.saturating_add(Duration::from_secs(1));
 
 pub struct TerminalOpen {
     pub cols: u16,
@@ -72,10 +74,7 @@ pub async fn handle_terminal_session<S>(
         End::Replaced => "resumed by another connection",
         End::Exited => "shell exited",
         End::Invalid(_) => "invalid message",
-        End::Closed => {
-            runtime.terminals.close(&hello.client_id, &session_id);
-            "closed by client"
-        }
+        End::Closed => "closed by client",
         End::Revoked(_) => {
             runtime.terminals.close(&hello.client_id, &session_id);
             "authorization withdrawn"
@@ -206,7 +205,15 @@ where
             ErrorCode::TerminalClosed,
             "this terminal was resumed by another connection".into(),
         )),
-        End::Detach(_) | End::Exited | End::Closed => None,
+        End::Closed => {
+            // Removing the session prevents resumes, but requesting a kill is
+            // not proof of exit. Keep the original writer (and any partial
+            // output frame) alive until the PTY wait thread reports exit.
+            runtime.terminals.close(&hello.client_id, &attachment.instance.id);
+            let _ = tokio::time::timeout(CLOSE_CONFIRM_TIMEOUT, outbound).await;
+            return End::Closed;
+        }
+        End::Detach(_) | End::Exited => None,
     };
     if let Some(last) = last {
         // The writer finishes its current frame first, so framing stays valid.
@@ -293,7 +300,9 @@ async fn read_client<R: AsyncRead + Unpin>(
                     rows: size.rows,
                 });
             }
-            MessageBody::TerminalClose(_) => return End::Closed,
+            MessageBody::TerminalClose(_) if instance.is_attached(attachment.id) => {
+                return End::Closed;
+            }
             _ => {}
         }
     }
@@ -356,6 +365,15 @@ async fn write_client<W: AsyncWrite + Unpin>(
                 )
                 .await;
                 return End::Revoked(rejection);
+            }
+            // A failed wait or a lost wait thread cannot confirm termination.
+            if exit.exit_code.is_none() {
+                let error = error_message(
+                    ErrorCode::TerminalUnavailable,
+                    "could not confirm shell exit".into(),
+                );
+                let _ = write_message(&mut writer, &error).await;
+                return LOST;
             }
             let message = WireMessage::v1(MessageBody::TerminalExit(TerminalExit {
                 session_id: instance.id.clone(),

@@ -61,6 +61,7 @@ pub struct MainWindowView {
     popover: OpenPopover,
     search_input: Entity<InputState>,
     search_query: String,
+    mcp_agent_input: Entity<InputState>,
 
     pairing: pairing::Pairing,
     lan_hosts: std::collections::BTreeMap<deskpane_iroh::EndpointId, deskpane_iroh::LanHost>,
@@ -341,6 +342,7 @@ impl MainWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::search_devices()));
+        let mcp_agent_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::mcp_agent_placeholder()));
         let pairing = pairing::Pairing::new(&controller, window, cx);
 
         let (audio_volume_slider, ctrl_obs, vol_sub) =
@@ -423,6 +425,7 @@ impl MainWindowView {
             popover: OpenPopover::None,
             search_input,
             search_query: String::new(),
+            mcp_agent_input,
             pairing,
             lan_hosts: Default::default(),
             lan_error: None,
@@ -642,6 +645,7 @@ impl MainWindowView {
                 ),
             )
             .child(div().flex_1())
+            .children(self.mcp_sidebar_banner(cx))
             .child(app_settings::sidebar_entry(
                 self.nav == SidebarNav::AppSettings,
                 update_offered,

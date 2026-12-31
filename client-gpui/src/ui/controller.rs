@@ -203,6 +203,9 @@ pub struct AppController {
     pub bridge: Arc<NativeBridge>,
     pub shared_video: Arc<SharedBridgeState>,
     pub host_client: Arc<HostSessionClient>,
+    pub mcp: Arc<crate::mcp::McpService>,
+    mcp_desktop_pairing: Option<uuid::Uuid>,
+    mcp_ui_digest: (u64, usize, usize, u64, u64),
     pub(crate) pairings: Arc<Pairings>,
     _pairing_task: Task<()>,
     #[cfg(all(test, target_os = "macos"))]
@@ -585,6 +588,7 @@ impl AppController {
         let host_client = Arc::new(host_client);
 
         let store_data = pairings.shown();
+        let mcp = crate::mcp::McpService::open_default(&store_data, host_client.transport());
         let initial_host = store_data.hosts.first();
         let selected_host_id = initial_host.map(|h| h.host_id.clone());
         let selected_display_id = initial_host.and_then(|h| h.selected_display_id.clone());
@@ -627,6 +631,9 @@ impl AppController {
             bridge,
             shared_video,
             host_client,
+            mcp,
+            mcp_desktop_pairing: None,
+            mcp_ui_digest: (0, 0, 0, 0, 0),
             pairings,
             _pairing_task: pairing_task,
             #[cfg(all(test, target_os = "macos"))]
@@ -870,6 +877,7 @@ impl AppController {
                         ctrl.on_periodic_tick(ticks);
                         ctrl.expire_unfinished(cx);
                         let pruned = ctrl.prune_preview(cx);
+                        let mcp_changed = ctrl.sync_mcp_runtime();
                         if ticks.is_multiple_of(15) && ctrl.is_session_open() {
                             ctrl.fetch_previews(cx);
                         }
@@ -885,7 +893,10 @@ impl AppController {
                         if should_exit {
                             ctrl.quit(cx);
                         }
-                        ctrl.notify_ui(pruned || ctrl.presented_frames != shown, cx);
+                        ctrl.notify_ui(
+                            pruned || mcp_changed || ctrl.presented_frames != shown,
+                            cx,
+                        );
                     })
                     .is_ok();
                 if !alive || should_exit {
@@ -926,7 +937,117 @@ impl AppController {
         self.bridge.set_cursor_hidden(false);
         self.bridge.set_key_capture(false, false);
         self.bridge.stop_video();
+        self.mcp.shutdown();
         self.host_client.wait_for_shutdown()
+    }
+
+    fn sync_mcp_runtime(&mut self) -> bool {
+        self.mcp.retry_policy_handoff();
+        // Only report a desktop session while a desktop session is actually
+        // open; standby preview also populates `media_host_id`.
+        let desktop = mcp_desktop_session_snapshot(
+            self.is_session_open(),
+            self.session_host_id(),
+            self.mcp_desktop_pairing,
+            self.effective_control_state(),
+        );
+        self.mcp.set_desktop_session(desktop);
+        let activity = self.mcp.activity.snapshot();
+        let latest_audit = self
+            .mcp
+            .audit
+            .recent(1)
+            .first()
+            .map_or(0, |record| record.event_id);
+        let sessions_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for s in self.mcp.sessions.list_all_terminal_sessions_for_ui() {
+                s.session_id.hash(&mut hasher);
+                s.status.hash(&mut hasher);
+                s.cols.hash(&mut hasher);
+                s.rows.hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        let digest = (
+            self.mcp.policy.revision(),
+            activity.connected_agents.len(),
+            activity.active_operations.len(),
+            latest_audit,
+            sessions_hash,
+        );
+        if digest != self.mcp_ui_digest {
+            self.mcp_ui_digest = digest;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_mcp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        let res = self.mcp.set_enabled(enabled).map_err(|err| err.to_string());
+        if res.is_err() {
+            self.push_notice(NoticeLevel::Error, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
+        res
+    }
+
+    pub fn mcp_stop_all(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.mcp.emergency_stop_all() {
+            tracing::warn!(%err, "failed to persist MCP emergency stop");
+            self.push_notice(NoticeLevel::Error, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn mcp_register_agent(&mut self, agent_id: &str, cx: &mut Context<Self>) -> bool {
+        let ok = self.mcp.register_agent(agent_id, agent_id).is_ok();
+        if !ok {
+            self.push_notice(NoticeLevel::Warning, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
+        ok
+    }
+
+    pub fn mcp_revoke_agent(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        if let Err(err) = self.mcp.revoke_agent(agent_id) {
+            tracing::warn!(%err, "failed to revoke MCP agent");
+            self.push_notice(NoticeLevel::Error, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn mcp_toggle_grant(
+        &mut self,
+        agent_id: &str,
+        host_id: &str,
+        action: crate::mcp::policy::McpAction,
+        scope: crate::mcp::policy::GrantScope,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.mcp.policy.snapshot();
+        let existing = snapshot.grants.into_iter().find(|g| {
+            g.agent_id == agent_id && g.host_id == host_id && g.action == action && g.scope == scope
+        });
+        let result = match existing {
+            Some(grant) => self.mcp.revoke_grant(&grant.grant_id).map(|_| ()),
+            None => self.mcp.grant(agent_id, host_id, action, scope).map(|_| ()),
+        };
+        if let Err(err) = result {
+            tracing::warn!(%err, "failed to update MCP grant");
+            self.push_notice(NoticeLevel::Error, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn mcp_revoke_grant(&mut self, grant_id: &str, cx: &mut Context<Self>) {
+        if let Err(err) = self.mcp.revoke_grant(grant_id) {
+            tracing::warn!(%err, "failed to revoke MCP grant");
+            self.push_notice(NoticeLevel::Error, tr::mcp_action_failed().to_string());
+        }
+        cx.notify();
     }
 
     // MARK: - Queries
@@ -3048,6 +3169,7 @@ impl AppController {
         let expected = self.host_update.expected_identity(Some(&record.host_id));
         let recovering = expected.is_some();
         let frosted_preview = self.legacy_preview(&record);
+        self.mcp_desktop_pairing = self.mcp.sessions.pairing_for(&record, &self.store_data.client_id);
         self.previews.session = (!crate::model::store::is_visit(&record.host_id))
             .then(|| record.effective_pairing(&self.store_data.client_id).into_owned());
         let session = self.host_client.connect_desktop(
@@ -3090,6 +3212,7 @@ impl AppController {
     }
 
     fn clear_desktop_access(&mut self) {
+        self.mcp_desktop_pairing = None;
         self.previews.session = None;
         self.desktop_access = DesktopAccess::default();
         self.host_control_enabled = false;
@@ -3289,6 +3412,7 @@ impl AppController {
         let client_id = self.store_data.client_id.clone();
         let client_name = self.store_data.client_name.clone();
         let transport = self.host_client.transport();
+        let mcp = self.mcp.clone();
         let controller = cx.entity().clone();
         let map_host_id = host.host_id.clone();
         let bounds = Bounds::centered(None, size(px(1120.0), px(740.0)), cx);
@@ -3315,6 +3439,7 @@ impl AppController {
                     client_id,
                     client_name,
                     transport,
+                    mcp,
                     window,
                     cx,
                 )
@@ -3838,6 +3963,7 @@ impl AppController {
             DesktopAfterUnpair::Keep => {}
         }
         self.store_data = updated;
+        self.mcp.sync_paired_hosts(&self.store_data);
         close_host_windows(
             host_id,
             [&mut self.terminal_windows, &mut self.file_transfer_windows],
@@ -4909,6 +5035,23 @@ fn missing_name(host: &PairedHostRecord, welcome_name: &str) -> Option<Change> {
         .then(|| Change::Name { host: host.clone(), name: name.to_owned() })
 }
 
+fn mcp_desktop_session_snapshot(
+    session_open: bool,
+    session_host_id: Option<&str>,
+    pairing: Option<uuid::Uuid>,
+    control_state: ControlState,
+) -> Option<crate::mcp::sessions::DesktopSessionSnapshot> {
+    let pairing_generation = pairing?;
+    session_open
+        .then_some(session_host_id)
+        .flatten()
+        .map(|host_id| crate::mcp::sessions::DesktopSessionSnapshot {
+            pairing_generation,
+            host_id: host_id.to_string(),
+            control_state,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, should_auto_select_network_video};
@@ -5080,5 +5223,25 @@ mod tests {
             reloaded.hosts.iter().find(|h| h.host_id == "h1").unwrap().host_name,
             if cfg!(target_os = "linux") { "workstation" } else { deskpane_host::config::UNNAMED }
         );
+    }
+
+    #[test]
+    fn mcp_desktop_session_snapshot_is_none_in_standby_and_some_when_open() {
+        assert!(super::mcp_desktop_session_snapshot(
+            false,
+            Some("host-standby"),
+            Some(uuid::Uuid::new_v4()),
+            super::ControlState::Controlling,
+        )
+        .is_none());
+        let open = super::mcp_desktop_session_snapshot(
+            true,
+            Some("host-open"),
+            Some(uuid::Uuid::new_v4()),
+            super::ControlState::Paused,
+        )
+        .expect("open desktop session must be reported");
+        assert_eq!(open.host_id, "host-open");
+        assert_eq!(open.control_state, super::ControlState::Paused);
     }
 }

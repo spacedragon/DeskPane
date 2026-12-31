@@ -4961,3 +4961,117 @@ message!(remote_apps_search_placeholder,
     "Filter applications or windows…",
     "筛选应用或窗口…",
     "篩選應用程式或視窗…");
+
+// Local MCP (AI Agent Access)
+message!(mcp_section_title,
+    "Local MCP (AI Agent Access)",
+    "本地 MCP（AI Agent 访问）",
+    "本機 MCP（AI Agent 存取）");
+message!(mcp_enable_label,
+    "Enable local MCP service",
+    "启用本地 MCP 服务",
+    "啟用本機 MCP 服務");
+message!(mcp_enable_hint,
+    "Off by default. Accepts local agents only over a private socket, opens no network port, and requires explicit per-agent, per-host, per-session, and per-action grants.",
+    "默认关闭。仅通过本机私有套接字接受本地 Agent，不开启网络端口，并按 Agent、主机、会话和动作独立授权。",
+    "預設關閉。僅透過本機私有 Socket 接受本機 Agent，不開啟網路埠，並依 Agent、主機、工作階段與動作獨立授權。");
+message!(mcp_stop_all,
+    "Stop all agents",
+    "一键停止全部 Agent",
+    "一鍵停止全部 Agent");
+message!(mcp_emergency_stopped,
+    "All agent activity is stopped. Turn local MCP back on to allow new calls.",
+    "已停止全部 Agent 活动。重新开启本地 MCP 后才会允许新的调用。",
+    "已停止全部 Agent 活動。重新開啟本機 MCP 後才會允許新的呼叫。");
+message!(mcp_status_listening(path: Display),
+    "Listening locally at {path}",
+    "正在本机监听：{path}",
+    "正在本機監聽：{path}");
+message!(mcp_status_off,
+    "Local MCP is turned off. All agent calls are refused.",
+    "本地 MCP 已关闭，所有 Agent 调用都会被拒绝。",
+    "本機 MCP 已關閉，所有 Agent 呼叫都會被拒絕。");
+message!(mcp_activity_summary(agents: Display, ops: Display),
+    "Connected agents: {agents} · Active operations: {ops}",
+    "已连接 Agent：{agents} · 在途操作：{ops}",
+    "已連線 Agent：{agents} · 進行中操作：{ops}");
+message!(mcp_agents_heading,
+    "Authorized agents",
+    "已登记 Agent",
+    "已登記 Agent");
+message!(mcp_agent_placeholder,
+    "Agent ID (for example: local-agent)",
+    "Agent ID（例如：local-agent）",
+    "Agent ID（例如：local-agent）");
+message!(mcp_add_agent,
+    "Add agent",
+    "添加 Agent",
+    "新增 Agent");
+message!(mcp_no_agents,
+    "No agents registered yet. Unregistered agents are denied by default.",
+    "尚未添加任何 Agent。未登记的 Agent 默认全部拒绝。",
+    "尚未新增任何 Agent。未登記的 Agent 預設一律拒絕。");
+message!(mcp_revoke,
+    "Revoke",
+    "撤销",
+    "撤銷");
+message!(mcp_grants_heading,
+    "Permissions (default deny)",
+    "细粒度授权（默认拒绝）",
+    "細粒度授權（預設拒絕）");
+message!(mcp_no_paired_hosts,
+    "Pair a Host first before granting agent permissions.",
+    "请先配对一台主机，再为 Agent 授予权限。",
+    "請先配對一台主機，再為 Agent 授予權限。");
+message!(mcp_host_queries_label,
+    "Host queries and opening terminals",
+    "主机查询与打开独立终端",
+    "主機查詢與開啟獨立終端機");
+message!(mcp_session_grants_label,
+    "Per-session terminal permissions",
+    "按终端会话独立授权",
+    "依終端機工作階段獨立授權");
+message!(mcp_no_terminal_sessions,
+    "No open terminal sessions on this Host yet.",
+    "此主机当前没有已打开的终端会话。",
+    "此主機目前沒有已開啟的終端機工作階段。");
+message!(mcp_scope_separation_note,
+    "Query, terminal, single-application, and full-desktop permissions are completely separate and never auto-expand. Remote single-application actions (P4) wait on single-app client integration and never fall back to full desktop.",
+    "查询、终端、单应用与整桌面控制权限完全独立，绝不自动扩大范围。远程单应用动作（P4）等待单应用客户端接口就绪，且绝不回退到整桌面。",
+    "查詢、終端機、單一應用程式與整桌面控制權限完全獨立，絕不自動擴大範圍。遠端單一應用程式動作（P4）等待單一應用程式用戶端介面就緒，且絕不退回整桌面。");
+message!(mcp_audit_heading,
+    "Recent audit log (redacted)",
+    "最近审计记录（已脱敏）",
+    "最近稽核紀錄（已去識別化）");
+message!(mcp_no_audit_entries,
+    "No local MCP events recorded yet.",
+    "尚无本地 MCP 审计记录。",
+    "尚無本機 MCP 稽核紀錄。");
+message!(mcp_sidebar_active(ops: Display),
+    "MCP active · {ops} running",
+    "MCP 已启用 · {ops} 个在途",
+    "MCP 已啟用 · {ops} 個進行中");
+message!(mcp_action_failed,
+    "Could not update local MCP settings.",
+    "未能更新本地 MCP 设置。",
+    "無法更新本機 MCP 設定。");
+message!(mcp_policy_waiting,
+    "Waiting for another DeskPane instance to release MCP settings.",
+    "正在等待另一个 DeskPane 实例释放 MCP 设置。",
+    "正在等候另一個 DeskPane 執行個體釋放 MCP 設定。");
+message!(mcp_policy_read_failed,
+    "MCP is off. Could not lock or read mcp_policy.json. Check profile access and restart DeskPane.",
+    "MCP 已关闭。无法锁定或读取 mcp_policy.json。请检查配置目录权限并重启 DeskPane。",
+    "MCP 已關閉。無法鎖定或讀取 mcp_policy.json。請檢查設定目錄權限並重新啟動 DeskPane。");
+message!(mcp_policy_invalid,
+    "MCP is off. Check the format of mcp_policy.json and restart DeskPane. The file was left unchanged.",
+    "MCP 已关闭。请检查 mcp_policy.json 的格式并重启 DeskPane。原文件未改动。",
+    "MCP 已關閉。請檢查 mcp_policy.json 的格式並重新啟動 DeskPane。原始檔案未變更。");
+message!(mcp_policy_save_failed,
+    "Could not save MCP permissions. Revoked access remains blocked. Check profile storage before restarting.",
+    "无法保存 MCP 权限。已撤销的访问仍被阻止。请在重启前检查配置目录的存储状态。",
+    "無法儲存 MCP 權限。已撤銷的存取仍會被封鎖。請在重新啟動前檢查設定目錄的儲存狀態。");
+message!(mcp_unsupported_platform,
+    "Local MCP socket listener is currently available on macOS and Linux.",
+    "本地 MCP 套接字监听目前仅在 macOS 和 Linux 上可用。",
+    "本機 MCP Socket 監聽目前僅在 macOS 與 Linux 上可用。");

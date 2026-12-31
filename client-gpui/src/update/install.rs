@@ -21,7 +21,7 @@ pub const UPDATED: &str = "--updated";
 #[cfg(windows)]
 pub const UPDATE_SERVICE: &str = "--update-service";
 const STAGING: &str = ".DeskPane-update-";
-const READY: Duration = Duration::from_secs(45);
+pub const READY: Duration = Duration::from_secs(45);
 
 /// What an update replaces: the app bundle on macOS, the program elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]

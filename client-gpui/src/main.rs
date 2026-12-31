@@ -58,7 +58,48 @@ impl CliOptions {
     }
 }
 
+struct McpStdioArgs {
+    agent_id: String,
+    socket: Option<std::path::PathBuf>,
+}
+
+fn parse_mcp_stdio_args() -> Option<McpStdioArgs> {
+    let mut args = std::env::args().skip(1);
+    let mut mcp_stdio = false;
+    let mut agent_id = std::env::var("DESKPANE_MCP_AGENT").unwrap_or_default();
+    let mut socket = std::env::var_os("DESKPANE_MCP_SOCKET")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--mcp-stdio" => mcp_stdio = true,
+            "--agent" => {
+                if let Some(val) = args.next() {
+                    agent_id = val;
+                }
+            }
+            "--socket" => {
+                if let Some(val) = args.next() {
+                    socket = Some(std::path::PathBuf::from(val));
+                }
+            }
+            _ => {}
+        }
+    }
+    mcp_stdio.then_some(McpStdioArgs { agent_id, socket })
+}
+
 fn main() {
+    if let Some(mcp_args) = parse_mcp_stdio_args() {
+        let socket = mcp_args
+            .socket
+            .unwrap_or_else(deskpane_gpui::mcp::ipc::default_socket_path);
+        if let Err(err) = deskpane_gpui::mcp::ipc::run_stdio_bridge(&mcp_args.agent_id, &socket) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os().nth(1).is_some_and(|arg| arg == install::watchdog::WATCH) {
         std::process::exit(i32::from(install::watchdog::run().is_err()));
     }

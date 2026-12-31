@@ -15,7 +15,7 @@ use deskpane_protocol::{
 };
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::client::shared_runtime;
 use super::{ConnectedTransport, HostTransport, TransportError, TransportTarget};
@@ -24,7 +24,9 @@ use crate::model::store::PairedHostRecord;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(8);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+// Allow the Host's three-second PTY drain and final frame, with transit
+// margin inside the MCP control deadline.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(4500);
 const INPUT_CHUNK_BYTES: usize = 16 * 1024;
 /// Typed or pasted bytes waiting for the network.
 pub const MAX_QUEUED_INPUT_BYTES: usize = 1024 * 1024;
@@ -68,9 +70,32 @@ pub enum InputRejected {
     TooLarge,
 }
 
+/// Outcome of closing a terminal connection with the Host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalCloseOutcome {
+    /// The Host sent TerminalExit for the attached shell.
+    Confirmed,
+    /// Writing `TerminalClose` failed or the transport broke before close
+    /// confirmation arrived.
+    TransportFailed,
+    /// Timed out waiting for the Host to confirm closure.
+    TimedOut,
+}
+
+/// Optional predicate checked right before writing an outbound terminal frame
+/// to the wire. User-originated frames pass `None` and are never dropped;
+/// agent-originated frames pass a live authorization guard so revoked or
+/// emergency-stopped queued frames are discarded before transmission.
+pub type OutboundGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
+struct OutboundFrame {
+    message: WireMessage,
+    allow: Option<OutboundGuard>,
+}
+
 struct ActiveConnection {
     generation: u64,
-    outbound: mpsc::UnboundedSender<WireMessage>,
+    outbound: mpsc::UnboundedSender<OutboundFrame>,
     queued_input: Arc<AtomicUsize>,
     ready: Arc<AtomicBool>,
     /// Ends the shell on the Host, then the connection.
@@ -86,6 +111,7 @@ pub struct TerminalConnection {
     transport: Arc<dyn HostTransport>,
     event_tx: Sender<TerminalEvent>,
     active: Mutex<Option<ActiveConnection>>,
+    last_done: Mutex<Option<watch::Receiver<Option<TerminalCloseOutcome>>>>,
     last_generation: AtomicU64,
 }
 
@@ -107,6 +133,7 @@ impl TerminalConnection {
                 transport,
                 event_tx,
                 active: Mutex::new(None),
+                last_done: Mutex::new(None),
                 last_generation: AtomicU64::new(0),
             },
             event_rx,
@@ -119,8 +146,10 @@ impl TerminalConnection {
         let (outbound, outbound_rx) = mpsc::unbounded_channel();
         let (close, close_rx) = oneshot::channel();
         let (cancel, cancel_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = watch::channel(None);
         let queued_input = Arc::new(AtomicUsize::new(0));
         let ready = Arc::new(AtomicBool::new(false));
+        *self.last_done.lock() = Some(done_rx);
         *self.active.lock() = Some(ActiveConnection {
             generation,
             outbound,
@@ -142,12 +171,13 @@ impl TerminalConnection {
             ready,
         };
         shared_runtime().spawn(async move {
-            tokio::select! {
+            let outcome = tokio::select! {
                 // First, so that a replaced attempt does nothing further.
                 biased;
-                _ = cancel_rx => {}
-                () = attempt.run(outbound_rx, close_rx) => {}
-            }
+                _ = cancel_rx => TerminalCloseOutcome::TransportFailed,
+                outcome = attempt.run(outbound_rx, close_rx) => outcome,
+            };
+            let _ = done_tx.send(Some(outcome));
         });
     }
 
@@ -161,6 +191,25 @@ impl TerminalConnection {
 
     /// All or nothing: a rejected paste is not sent in part.
     pub fn send_input(&self, bytes: &[u8]) -> Result<(), InputRejected> {
+        self.send_input_inner(bytes, None)
+    }
+
+    /// Sends input guarded by `allow`, which is re-evaluated right before each
+    /// chunk is written to the wire so revoked or stopped agent writes queued
+    /// behind backpressure are dropped without affecting user input.
+    pub fn send_input_guarded(
+        &self,
+        bytes: &[u8],
+        allow: OutboundGuard,
+    ) -> Result<(), InputRejected> {
+        self.send_input_inner(bytes, Some(allow))
+    }
+
+    fn send_input_inner(
+        &self,
+        bytes: &[u8],
+        allow: Option<OutboundGuard>,
+    ) -> Result<(), InputRejected> {
         let guard = self.active.lock();
         let active = guard
             .as_ref()
@@ -177,7 +226,10 @@ impl TerminalConnection {
             }));
             active
                 .outbound
-                .send(message)
+                .send(OutboundFrame {
+                    message,
+                    allow: allow.clone(),
+                })
                 .map_err(|_| InputRejected::NotConnected)?;
         }
         Ok(())
@@ -185,14 +237,26 @@ impl TerminalConnection {
 
     /// Ignored while disconnected. The next connection sends its own size.
     pub fn resize(&self, cols: u16, rows: u16) {
+        self.resize_inner(cols, rows, None);
+    }
+
+    /// Like `resize`, but drops the queued resize frame before writing to the
+    /// wire if `allow()` returns `false`.
+    pub fn resize_guarded(&self, cols: u16, rows: u16, allow: OutboundGuard) {
+        self.resize_inner(cols, rows, Some(allow));
+    }
+
+    fn resize_inner(&self, cols: u16, rows: u16, allow: Option<OutboundGuard>) {
         if let Some(active) = self.active.lock().as_ref()
             && active.ready.load(Ordering::SeqCst)
         {
-            let _ = active
-                .outbound
-                .send(WireMessage::v1(MessageBody::TerminalResize(
-                    TerminalResize { cols, rows },
-                )));
+            let _ = active.outbound.send(OutboundFrame {
+                message: WireMessage::v1(MessageBody::TerminalResize(TerminalResize {
+                    cols,
+                    rows,
+                })),
+                allow,
+            });
         }
     }
 
@@ -208,6 +272,31 @@ impl TerminalConnection {
             tokio::time::sleep(HANDSHAKE_TIMEOUT + CLOSE_TIMEOUT).await;
             drop(active.cancel);
         });
+    }
+
+    /// Waits until the most recent connection attempt has finished tearing down
+    /// and reports whether the Host actually confirmed shell closure.
+    pub async fn wait_closed(&self) -> TerminalCloseOutcome {
+        let done_rx = self.last_done.lock().clone();
+        let Some(mut done_rx) = done_rx else {
+            return TerminalCloseOutcome::TransportFailed;
+        };
+        match tokio::time::timeout(CLOSE_TIMEOUT + Duration::from_millis(500), async {
+            let _ = done_rx.wait_for(Option::is_some).await;
+            *done_rx.borrow()
+        })
+        .await
+        {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => TerminalCloseOutcome::TransportFailed,
+            Err(_) => TerminalCloseOutcome::TimedOut,
+        }
+    }
+
+    /// Ends the remote shell and waits for the Host's close outcome.
+    pub async fn close_and_wait(&self) -> TerminalCloseOutcome {
+        self.close();
+        self.wait_closed().await
     }
 }
 
@@ -266,13 +355,13 @@ impl Attempt {
 
     async fn run(
         self,
-        outbound_rx: mpsc::UnboundedReceiver<WireMessage>,
+        outbound_rx: mpsc::UnboundedReceiver<OutboundFrame>,
         mut close_rx: oneshot::Receiver<()>,
-    ) {
+    ) -> TerminalCloseOutcome {
         self.emit(TerminalClientEvent::Connecting).await;
         let connected = tokio::select! {
-            // No shell was requested yet, so there is nothing to end.
-            () = closed(&mut close_rx) => return,
+            // A cancelled dial cannot confirm exit (especially on resume).
+            () = closed(&mut close_rx) => return TerminalCloseOutcome::TransportFailed,
             connected = self.dial() => connected,
         };
         let result = match connected {
@@ -280,8 +369,12 @@ impl Attempt {
             Err(failure) => Err(failure),
         };
         self.ready.store(false, Ordering::SeqCst);
-        if let Err(failure) = result {
-            self.emit(failure.into_event()).await;
+        match result {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                self.emit(failure.into_event()).await;
+                TerminalCloseOutcome::TransportFailed
+            }
         }
     }
 
@@ -326,9 +419,9 @@ impl Attempt {
     async fn serve(
         &self,
         connected: ConnectedTransport,
-        outbound_rx: mpsc::UnboundedReceiver<WireMessage>,
+        outbound_rx: mpsc::UnboundedReceiver<OutboundFrame>,
         mut close_rx: oneshot::Receiver<()>,
-    ) -> Result<(), Failure> {
+    ) -> Result<TerminalCloseOutcome, Failure> {
         let client_id = connected.client_id(self.client_id.clone());
         // The QUIC endpoint has to outlive the stream.
         let ConnectedTransport {
@@ -349,17 +442,17 @@ impl Attempt {
         if let Some(guard) = &mut endpoint {
             guard.accepted();
         }
-        // A tab closed during the handshake still has to end the new shell.
-        if close_rx.try_recv().is_ok() {
-            return self.end_shell(reader, writer).await;
-        }
-        self.transport.pairing_verified(&self.record, started);
-        self.ready.store(true, Ordering::SeqCst);
-        self.emit(TerminalClientEvent::Ready(welcome)).await;
-
+        let session_id = welcome.session_id.clone();
         let last_rx = Mutex::new(Instant::now());
-        {
-            let receive = self.receive(&mut reader, &last_rx);
+        // read_message may already have consumed part of the next frame when
+        // transmit returns. Keep polling this exact future through close.
+        let receive = self.receive(&mut reader, &last_rx, &session_id);
+        tokio::pin!(receive);
+        // A close during the handshake still needs to end the new shell.
+        if close_rx.try_recv().is_err() {
+            self.transport.pairing_verified(&self.record, started);
+            self.ready.store(true, Ordering::SeqCst);
+            self.emit(TerminalClientEvent::Ready(welcome)).await;
             let transmit = self.transmit(&mut writer, outbound_rx, close_rx);
             let watchdog = async {
                 let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -371,12 +464,27 @@ impl Attempt {
                 }
             };
             tokio::select! {
-                result = receive => return result,
+                result = &mut receive => return result.map(|()| TerminalCloseOutcome::Confirmed),
                 result = transmit => result?,
                 () = watchdog => return Err(Failure::Lost(tr::terminal_heartbeat_timeout().into())),
             }
         }
-        self.end_shell(reader, writer).await
+        self.ready.store(false, Ordering::SeqCst);
+        let close = WireMessage::v1(MessageBody::TerminalClose(TerminalClose {
+            reason: "tab_closed".into(),
+        }));
+        Ok(match tokio::time::timeout(CLOSE_TIMEOUT, async {
+            write_message(&mut writer, &close)
+                .await
+                .map_err(|error| Failure::Lost(tr::terminal_send_failed(&error)))?;
+            receive.await
+        })
+        .await
+        {
+            Ok(Ok(())) => TerminalCloseOutcome::Confirmed,
+            Ok(Err(_)) => TerminalCloseOutcome::TransportFailed,
+            Err(_) => TerminalCloseOutcome::TimedOut,
+        })
     }
 
     async fn handshake(
@@ -418,7 +526,19 @@ impl Attempt {
             Ok(Some(message)) => match message.body {
                 // A Host that predates terminals ignores the request and
                 // answers as if the desktop had been asked for.
-                MessageBody::Welcome(welcome) => welcome.terminal.ok_or_else(outdated),
+                MessageBody::Welcome(welcome) => {
+                    let terminal = welcome.terminal.ok_or_else(outdated)?;
+                    // Never splice output or carry grants across shells on a
+                    // reconnect. A fresh shell must start with a fresh open.
+                    if terminal.resumed != self.resume.is_some()
+                        || self.resume.as_ref().is_some_and(|resume| {
+                            resume.session_id != terminal.session_id
+                        })
+                    {
+                        return Err(Failure::Permanent(tr::terminal_identity_changed().into()));
+                    }
+                    Ok(terminal)
+                }
                 MessageBody::Error(error) if error.code == ErrorCode::SessionBusy => {
                     Err(outdated())
                 }
@@ -437,6 +557,7 @@ impl Attempt {
         &self,
         reader: &mut (impl AsyncRead + Unpin),
         last_rx: &Mutex<Instant>,
+        session_id: &str,
     ) -> Result<(), Failure> {
         loop {
             let message = match read_message(reader).await {
@@ -446,6 +567,9 @@ impl Attempt {
             };
             match message.body {
                 MessageBody::TerminalOutput(output) => {
+                    if output.session_id != session_id {
+                        return Err(Failure::Permanent(tr::terminal_identity_changed().into()));
+                    }
                     let bytes = decode_terminal_bytes(&output.data).map_err(Failure::Permanent)?;
                     self.emit(TerminalClientEvent::Output {
                         seq: output.seq,
@@ -455,13 +579,16 @@ impl Attempt {
                     .await;
                 }
                 MessageBody::TerminalExit(exit) => {
+                    if exit.session_id != session_id {
+                        return Err(Failure::Permanent(tr::terminal_identity_changed().into()));
+                    }
                     self.ready.store(false, Ordering::SeqCst);
                     self.emit(TerminalClientEvent::Exit(exit)).await;
                     return Ok(());
                 }
                 MessageBody::Error(error) => {
                     self.transport.refusal(&self.record, &error);
-                    if error.fatal {
+                    if error.fatal || !self.ready.load(Ordering::SeqCst) {
                         return Err(Failure::Refused(error.code, error.message));
                     }
                 }
@@ -476,58 +603,48 @@ impl Attempt {
     async fn transmit(
         &self,
         writer: &mut (impl AsyncWrite + Unpin),
-        mut outbound_rx: mpsc::UnboundedReceiver<WireMessage>,
+        mut outbound_rx: mpsc::UnboundedReceiver<OutboundFrame>,
         mut close_rx: oneshot::Receiver<()>,
     ) -> Result<(), Failure> {
         let mut ping = tokio::time::interval(Duration::from_secs(2));
         let mut seq = 0u64;
         loop {
-            let message = tokio::select! {
+            let frame = tokio::select! {
                 biased;
                 () = closed(&mut close_rx) => return Ok(()),
                 _ = ping.tick() => {
                     seq = seq.wrapping_add(1);
-                    WireMessage::v1(MessageBody::Ping(Ping {
-                        seq,
-                        sent_at_ms: now_epoch_ms(),
-                    }))
+                    OutboundFrame {
+                        message: WireMessage::v1(MessageBody::Ping(Ping {
+                            seq,
+                            sent_at_ms: now_epoch_ms(),
+                        })),
+                        allow: None,
+                    }
                 }
-                message = outbound_rx.recv() => match message {
-                    Some(message) => message,
+                frame = outbound_rx.recv() => match frame {
+                    Some(frame) => frame,
                     // The tab is gone. close_rx reports that, or cancellation.
                     None => std::future::pending().await,
                 },
             };
-            let input = match &message.body {
+            let input = match &frame.message.body {
                 MessageBody::TerminalInput(input) => {
                     decode_terminal_bytes(&input.data).map_or(0, |bytes| bytes.len())
                 }
                 _ => 0,
             };
-            write_message(writer, &message)
+            if let Some(allow) = &frame.allow
+                && !allow()
+            {
+                self.queued_input.fetch_sub(input, Ordering::SeqCst);
+                continue;
+            }
+            write_message(writer, &frame.message)
                 .await
                 .map_err(|error| Failure::Lost(tr::terminal_send_failed(&error)))?;
             self.queued_input.fetch_sub(input, Ordering::SeqCst);
         }
-    }
-
-    /// Wait for the Host to hang up. Dropping a QUIC connection right after
-    /// writing could discard the request and leave the shell to expire.
-    async fn end_shell(
-        &self,
-        mut reader: impl AsyncRead + Unpin,
-        mut writer: impl AsyncWrite + Unpin,
-    ) -> Result<(), Failure> {
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
-            let close = WireMessage::v1(MessageBody::TerminalClose(TerminalClose {
-                reason: "tab_closed".into(),
-            }));
-            if write_message(&mut writer, &close).await.is_ok() {
-                while let Ok(Some(_)) = read_message(&mut reader).await {}
-            }
-        })
-        .await;
-        Ok(())
     }
 }
 

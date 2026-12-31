@@ -193,6 +193,8 @@ impl Client {
         match client.next().await {
             MessageBody::Welcome(welcome) => {
                 assert!(welcome.capabilities.terminal && !welcome.capabilities.keyboard);
+                assert!(!welcome.capabilities.remote_apps && !welcome.capabilities.remote_app_audio);
+                assert!(welcome.app_catalog.is_none() && welcome.remote_app.is_none());
                 assert!(!welcome.control_enabled && welcome.displays.is_empty());
                 let welcome = welcome.terminal.expect("terminal welcome");
                 (client, welcome)
@@ -405,8 +407,10 @@ async fn terminals_are_isolated_resizable_and_report_exit() {
     one.run(&sh::size(), "SIZE=37x113;").await;
     two.run(&sh::size(), "SIZE=24x80;").await;
 
+    two.type_text(&sh::join("FINAL_", "OUTPUT")).await;
     two.type_text("exit 7\r").await;
     assert_eq!(two.until_exit().await.exit_code, Some(7));
+    assert!(two.text.contains("FINAL_OUTPUT"));
     one.run(&sh::join("STILL_", "HERE"), "STILL_HERE").await;
     assert_eq!(fixture.runtime.terminals.running_count(), 1);
 }
@@ -596,13 +600,14 @@ async fn slow_reader_loses_nothing_and_detached_output_is_bounded() {
 async fn close_exit_and_expiry_end_the_whole_process_tree() {
     let fixture = fixture(Duration::from_millis(1500));
     require_console!(fixture);
-    let (mut closed, _) = Client::connect(&fixture, open(200, 24)).await;
+    let (mut closed, welcome) = Client::connect(&fixture, open(200, 24)).await;
     let pids = closed.pids().await;
     closed
         .send(MessageBody::TerminalClose(TerminalClose {
             reason: "tab_closed".into(),
         }))
         .await;
+    assert_eq!(closed.until_exit().await.session_id, welcome.session_id);
     assert_gone(&pids).await;
     assert_eq!(fixture.runtime.terminals.session_count(), 0);
 
