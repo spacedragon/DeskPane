@@ -889,23 +889,92 @@ fn failed_replacement_restores_monitors_before_reporting_failure_and_on_exit() {
 
 #[test]
 fn refused_detach_restores_the_previous_mode_before_the_next_tick() {
+    for promoted in [false, true] {
+        let mock = two_monitors();
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let now = Instant::now();
+        let original = DisplayMode::new(2560, 1440, 60);
+        let wanted = DisplayMode::new(3840, 2160, 60);
+        let active = m.request("mac", Some(original), now);
+        assert_eq!(active.state, VirtualDisplayState::Active);
+        mock.state().primary_after_mode = promoted;
+        mock.state().refuses_replace = true;
+        let failed = m.request_in("mac", 0, Some(wanted), VirtualDisplayLayout::ReplaceOnly, now);
+        assert_eq!((failed.state, failed.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
+        assert_eq!(failed.requested, Some(wanted));
+        assert_eq!(failed.actual, active.actual);
+        assert_eq!(m.current().requested, Some(original));
+        assert!(mock.state().ours.as_ref().unwrap().actual().matches(&original));
+        assert_eq!(mock.state().physical, before);
+        assert_eq!(mock.state().toggles, [true]);
+        assert!(!mock.state().ours.as_ref().unwrap().primary);
+        m.shutdown();
+        assert_eq!(mock.state().physical, before);
+    }
+}
+
+#[test]
+fn retry_keeps_the_snapshot_until_the_last_mode_change_is_verified() {
     let mock = two_monitors();
+    let before = physical_before(&mock);
+    let ledger = FlakyLedger::default();
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    let now = Instant::now();
+    let active = m.request("mac", Some(DisplayMode::new(2560, 1440, 60)), now);
+    assert_eq!(active.state, VirtualDisplayState::Active);
+    {
+        let mut s = mock.state();
+        s.primary_after_mode = true;
+        s.refuses_replace = true;
+        s.fail_restore = 2;
+        s.fail_database = 1;
+    }
+    let failed = m.request_in("mac", 0, Some(DisplayMode::new(3840, 2160, 60)), VirtualDisplayLayout::ReplaceOnly, now);
+    assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+    assert!(ledger.get().saved.is_some());
+    // Restore the monitors while control is absent, but defer the mode
+    // change and keep the snapshot until the visitor comes back.
+    m.release("mac", now);
+    m.tick(now + CLEANUP_RETRY);
+    assert_eq!(mock.state().physical, before);
+    assert!(ledger.get().saved.is_some());
+    assert_ne!(m.current().actual, active.actual);
+    assert!(m.resume("mac", 1, now + CLEANUP_RETRY).is_some());
+    m.tick(now + CLEANUP_RETRY * 2);
+    assert_eq!(m.current().actual, active.actual);
+    assert_eq!(mock.state().physical, before);
+    assert!(ledger.get().saved.is_none());
+    m.shutdown();
+    assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn refused_replacement_keeps_the_effective_mirror_mode_during_reconciliation() {
+    use VirtualDisplayLayout::{Extend, Mirror, ReplaceOnly};
+    let effective = DisplayMode::new(2560, 1440, 60);
+    let requested = DisplayMode::new(3840, 2160, 60);
+    let mock = MockBackend::with(|s| s.main_modes = vec![effective]);
     let before = physical_before(&mock);
     let mut m = manager(&mock);
     let now = Instant::now();
-    let original = DisplayMode::new(2560, 1440, 60);
-    let wanted = DisplayMode::new(3840, 2160, 60);
-    let active = m.request("mac", Some(original), now);
-    assert_eq!(active.state, VirtualDisplayState::Active);
+    let active = m.request_in("mac", 1, Some(requested), Mirror, now);
+    assert_eq!(active.layout, Some(Mirror));
+    assert!(active.actual.unwrap().matches(&effective));
     mock.state().refuses_replace = true;
-    let failed = m.request_in("mac", 0, Some(wanted), VirtualDisplayLayout::ReplaceOnly, now);
-    assert_eq!((failed.state, failed.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::REPLACE_UNAVAILABLE)));
-    assert_eq!(failed.requested, Some(wanted));
-    assert_eq!(failed.actual, active.actual);
-    assert_eq!(m.current().requested, Some(original));
-    assert!(mock.state().ours.as_ref().unwrap().actual().matches(&original));
+    let failed = m.request_in("mac", 1, Some(requested), ReplaceOnly, now);
+    assert_eq!(failed.reason.as_deref(), Some(reason::REPLACE_UNAVAILABLE));
+    assert_eq!((failed.layout, failed.actual), (Some(Extend), active.actual));
+    assert_eq!(m.current().requested, Some(requested));
+    m.tick(now + RESTORE_INTERVAL);
+    assert_eq!(m.current().actual, active.actual);
+    // A real driver reset must still trigger recovery to the visible mode.
+    mock.state().bounce();
+    m.tick(now + RESTORE_INTERVAL * 2);
+    assert_eq!(m.current().actual, active.actual);
     assert_eq!(mock.state().physical, before);
-    assert_eq!(mock.state().toggles, [true]);
+    m.shutdown();
+    assert_eq!(mock.state().physical, before);
 }
 
 #[test]

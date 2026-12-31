@@ -407,6 +407,9 @@ impl Ledger for MemoryLedger {
 struct Lease {
     client: String,
     desired: DisplayMode,
+    /// A failed replacement can leave an extension at the negotiated mirror
+    /// mode. Keep the original request for status and reconcile to this mode.
+    rollback_mode: Option<DisplayMode>,
     requested_layout: VirtualDisplayLayout,
     output: Output,
     /// No other monitor at the last reading, on or off.
@@ -430,6 +433,10 @@ struct Lease {
 }
 
 impl Lease {
+    fn recovery_mode(&self) -> DisplayMode {
+        self.rollback_mode.unwrap_or(self.desired)
+    }
+
     fn controlled(&self) -> bool {
         self.released.is_none()
             && self.control.as_ref().is_none_or(|c| c.load(std::sync::atomic::Ordering::SeqCst))
@@ -811,8 +818,9 @@ impl Manager {
             }
             if created {
                 this.teardown_or_retry();
-            } else if let Some(previous) = switched_from {
-                if let Err(rf) = this.restore_extension(previous) {
+            } else if let (Some(previous), Some(lease)) = (switched_from, this.lease.as_mut()) {
+                lease.rollback_mode = Some(previous);
+                if let Err(rf) = this.restore_extension(Some(previous)) {
                     this.restore_retry = Some(now + CLEANUP_RETRY);
                     f = Failure::new(reason::RESTORE_FAILED, rf.detail);
                 }
@@ -864,6 +872,7 @@ impl Manager {
         self.lease = Some(Lease {
             client: client.to_owned(),
             desired: mode,
+            rollback_mode: None,
             requested_layout,
             alone,
             layout,
@@ -978,7 +987,8 @@ impl Manager {
                 // The old lease may have mirrored or replaced the primary.
                 // Preserve the visible mode independently of the layout record.
                 *switched_from = self.lease.as_ref().map(|lease| {
-                    offered.iter().copied().find(|m| ours.actual().matches(m)).unwrap_or(lease.desired)
+                    offered.iter().copied().find(|m| ours.actual().matches(m))
+                        .unwrap_or_else(|| lease.recovery_mode())
                 });
             }
         }
@@ -1248,29 +1258,52 @@ impl Manager {
         Ok(())
     }
 
-    /// Undo a failed switch without removing the visitor's existing display.
-    fn restore_extension(&mut self, mode: DisplayMode) -> Result<(), Failure> {
-        self.extend()?;
-        if !self.ours()?.actual().matches(&mode) {
-            self.set_own_mode(mode)?;
-        }
-        Ok(())
-    }
-
     /// Ends whatever the visit changed about the other displays, and gives
     /// DeskPane's display its own part of the desktop.
     fn extend(&mut self) -> Result<(), Failure> {
+        self.restore_extension(None)
+    }
+
+    /// Keep the original layout until both the monitors and the previous
+    /// video mode have survived the last change made during rollback.
+    fn restore_extension(&mut self, rollback_mode: Option<DisplayMode>) -> Result<(), Failure> {
         if self.saved.is_none() {
             self.saved = self.ledger.saved()?;
         }
         if self.saved.is_some() {
             self.give_back(true)?;
+        }
+        self.unmirror()?;
+        if let Some(mode) = rollback_mode {
+            if !self.ours()?.actual().matches(&mode) {
+                if self.request.is_none() && self.lease.as_ref().is_some_and(|lease| !lease.controlled()) {
+                    return Err(Failure::new(reason::CONTROLLER_ONLY, "mode recovery requires control"));
+                }
+                // Even a mode change that fails verification can promote our display.
+                let changed = self.set_own_mode(mode);
+                self.give_back(true)?;
+                changed?;
+            }
+            let all = self.backend.outputs()?;
+            let visible = all.iter().any(|o| o.ours && !o.cloned && o.actual().matches(&mode));
+            let primary = self.saved.as_ref().and_then(Saved::primary_path);
+            let displaced = if let Some(path) = primary {
+                !others(&all).any(|o| o.primary && o.device_path.eq_ignore_ascii_case(path))
+                    && self.backend.connected()?.iter().any(|p| p.eq_ignore_ascii_case(path))
+            } else {
+                false
+            };
+            if !visible || displaced {
+                return Err(Failure::new(reason::RESTORE_FAILED, "extension rollback did not settle"));
+            }
+        }
+        if self.saved.is_some() {
             self.check_control()?;
             self.ledger.save(None)?;
             self.saved = None;
         }
         self.restore_retry = None;
-        self.unmirror()
+        Ok(())
     }
 
     fn unmirror(&mut self) -> Result<(), Failure> {
@@ -1525,7 +1558,7 @@ impl Manager {
         }
         let mut changed = false;
         if self.restore_retry.is_some_and(|at| now >= at) {
-            match self.extend() {
+            match self.restore_extension(lease.rollback_mode) {
                 Ok(()) => {
                     tracing::info!("the other displays are back");
                     let lease = self.lease.as_mut().expect("lease");
@@ -1546,17 +1579,19 @@ impl Manager {
         };
         changed |= self.follow(&all, now);
         let lease = self.lease.as_mut()?;
+        let target = lease.recovery_mode();
         // A display that mirrors has no mode of its own. Windows resets it when the display reappears.
-        if lease.missing_since.is_none()
+        if self.restore_retry.is_none()
+            && lease.missing_since.is_none()
             && !lease.output.cloned
-            && !lease.output.actual().matches(&lease.desired)
+            && !lease.output.actual().matches(&target)
             && lease.controlled()
             && lease.restores < MAX_RESTORES
             && now >= lease.next_restore
         {
             lease.restores += 1;
             lease.next_restore = now + RESTORE_INTERVAL;
-            let (id, desired) = (lease.output.id.clone(), lease.desired);
+            let (id, desired) = (lease.output.id.clone(), target);
             tracing::info!(%desired, "restoring the mode of the virtual display");
             if !lease.controlled() {
                 return changed.then(|| self.active(self.lease.as_ref().expect("lease")));
