@@ -1,15 +1,20 @@
 use super::{Duration, Frame, Instant, MediaKind};
 use std::collections::VecDeque;
 
+const MAX_PENDING: usize = 32;
+
 #[derive(Default)]
 pub(crate) struct WindowAudio {
     pending: VecDeque<(Instant, Frame)>,
+    pending_since: Option<Instant>,
     active: Option<(bool, Reorder)>,
 }
 
 impl WindowAudio {
     pub fn starting(&mut self) {
-        // Keep packets that beat Starting as well as Running.
+        // Count startup loss from the earlier of Starting or the first
+        // datagram. Either can arrive before the other over QUIC.
+        self.pending_since.get_or_insert_with(Instant::now);
         self.active = None;
     }
 
@@ -17,23 +22,19 @@ impl WindowAudio {
     /// Wait for the player's codec and the Host's sequence boundary before
     /// touching the reorder cursor, even for a single short notification.
     pub fn confirm(&mut self, stream_id: u16, pcm: bool, first_seq: Option<u16>) {
-        // Without a boundary, learn the first packet afresh. This also
-        // supports legacy Hosts restarting at one well before idle reset.
         let mut reorder = Reorder::default();
-        if let Some(first_seq) = first_seq {
-            reorder.begin_window(stream_id, first_seq);
-        }
+        reorder.begin_window(stream_id, first_seq, self.pending_since.take());
         self.active = Some((pcm, reorder));
     }
 
     pub fn drain(&mut self, packet: Option<Frame>, now: Instant) -> (Vec<Frame>, Option<Instant>) {
-        const MAX_PENDING: usize = 32;
         const MAX_AGE: Duration = Duration::from_millis(250);
         while self.pending.front().is_some_and(|(at, _)| now.duration_since(*at) > MAX_AGE) {
             self.pending.pop_front();
         }
         let Some((pcm, reorder)) = &mut self.active else {
             if let Some(frame) = packet {
+                self.pending_since.get_or_insert(now);
                 if self.pending.len() == MAX_PENDING {
                     self.pending.pop_front();
                 }
@@ -56,6 +57,14 @@ impl WindowAudio {
     }
 }
 
+#[derive(Default, PartialEq)]
+enum Sequence {
+    #[default]
+    Desktop,
+    Announced,
+    LegacyWindow,
+}
+
 #[derive(Default)]
 pub(super) struct Reorder {
     pub deadline: Option<Instant>,
@@ -63,7 +72,7 @@ pub(super) struct Reorder {
     pub reordered: u64,
     pub late: u64,
     pub missing: u64,
-    window: bool,
+    sequence: Sequence,
     stream: Option<u16>,
     next: u16,
     queue: Vec<Frame>,
@@ -83,10 +92,18 @@ impl Drop for Reorder {
 }
 
 impl Reorder {
-    fn begin_window(&mut self, stream_id: u16, first_seq: u16) {
+    fn begin_window(&mut self, stream_id: u16, first_seq: Option<u16>, pending_since: Option<Instant>) {
         self.stream = Some(stream_id);
-        self.next = first_seq;
-        self.window = true;
+        if let Some(first) = first_seq {
+            self.sequence = Sequence::Announced;
+            self.next = first;
+        } else {
+            // Older process producers restart at one. A delayed tail must
+            // not seed this cursor, even if it arrives before Running.
+            self.sequence = Sequence::LegacyWindow;
+            self.next = 1;
+            self.last = Some(pending_since.unwrap_or_else(Instant::now));
+        }
     }
 
     /// Takes a packet, if any, and returns those due. Every call also checks the
@@ -112,6 +129,11 @@ impl Reorder {
             }
             self.missing += u64::from(delta);
             self.next = self.next.wrapping_add(delta).wrapping_add(1);
+            // Charge the gap only when the cursor advances. Other packets
+            // in the same buffered burst may still be waiting behind it.
+            if self.sequence == Sequence::LegacyWindow {
+                self.last = Some(now);
+            }
             out.push(self.queue.swap_remove(index));
         }
         if self.queue.is_empty() {
@@ -129,7 +151,8 @@ impl Reorder {
             return;
         }
         if self.stream != Some(h.stream_id)
-            || (!self.window && self.last.is_some_and(|t| now.duration_since(t) > Duration::from_secs(1)))
+            || (self.sequence == Sequence::Desktop
+                && self.last.is_some_and(|t| now.duration_since(t) > Duration::from_secs(1)))
         {
             self.queue.clear();
             self.deadline = None;
@@ -137,11 +160,22 @@ impl Reorder {
             self.next = h.frame_seq;
         }
         let delta = h.frame_seq.wrapping_sub(self.next);
-        if delta >= 0x8000 || self.queue.iter().any(|(v, _)| v.frame_seq == h.frame_seq) {
+        // A far-ahead tail would otherwise be played after the 8 ms gap
+        // timeout, making all subsequent low sequences look late. Allow
+        // one buffered burst plus frames lost during a real interruption.
+        // With no generation marker, overlapping sequences are ambiguous.
+        let implausible_jump = self.sequence == Sequence::LegacyWindow && self.last.is_some_and(|last| {
+            let elapsed = now.saturating_duration_since(last).as_millis();
+            let frames = elapsed / u128::from(deskpane_protocol::AUDIO_FRAME_DURATION_MS);
+            u128::from(delta) > frames + MAX_PENDING as u128
+        });
+        if delta >= 0x8000 || implausible_jump || self.queue.iter().any(|(v, _)| v.frame_seq == h.frame_seq) {
             self.late += 1;
             return;
         }
-        self.last = Some(now);
+        if self.sequence == Sequence::Desktop {
+            self.last = Some(now);
+        }
         self.reordered += u64::from(delta > 0);
         self.queue.push((h, data));
     }
@@ -269,4 +303,103 @@ fn wrap_gap_and_late() {
     }
     assert!(q.drain(frame(4), t).is_empty());
     assert_eq!(q.late, 2);
+}
+
+#[cfg(test)]
+mod legacy {
+    use super::*;
+    use deskpane_protocol::{AudioCodec, MediaDatagramHeader};
+
+    fn deliver(audio: &mut WindowAudio, seq: Option<u16>, now: Instant) -> Vec<u16> {
+        let packet = seq.map(|seq| (
+            MediaDatagramHeader::audio_datagram(AudioCodec::Opus, 53, seq, 0, 48),
+            vec![0; 48],
+        ));
+        audio.drain(packet, now).0.into_iter().map(|(h, _)| h.frame_seq).collect()
+    }
+
+    fn single_notification(order: [u16; 2]) {
+        let mut audio = WindowAudio::default();
+        let now = Instant::now();
+        for seq in order {
+            assert!(deliver(&mut audio, Some(seq), now).is_empty());
+        }
+        audio.starting();
+        audio.confirm(53, false, None);
+        let mut played = deliver(&mut audio, None, now);
+        played.extend(deliver(&mut audio, None, now + Duration::from_millis(9)));
+        assert_eq!(played, [1]);
+    }
+
+    #[test]
+    fn old_tail_before_notification() {
+        single_notification([1000, 1]);
+    }
+
+    #[test]
+    fn old_tail_after_notification() {
+        single_notification([1, 1000]);
+    }
+
+    #[test]
+    fn stale_tail_cannot_claim_the_cursor_before_continuous_playback() {
+        let mut audio = WindowAudio::default();
+        audio.confirm(53, false, None);
+        let mut now = Instant::now();
+        let mut played = deliver(&mut audio, Some(1000), now);
+        now += Duration::from_millis(10);
+        played.extend(deliver(&mut audio, None, now));
+        for seq in 1..=200 {
+            now += Duration::from_millis(5);
+            played.extend(deliver(&mut audio, Some(seq), now));
+        }
+        assert_eq!(played, (1..=200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn missing_first_packet_uses_normal_reorder_deadline() {
+        let mut audio = WindowAudio::default();
+        audio.confirm(53, false, None);
+        let now = Instant::now();
+        assert!(deliver(&mut audio, Some(2), now).is_empty());
+        assert!(deliver(&mut audio, Some(1000), now + Duration::from_millis(7)).is_empty());
+        assert_eq!(deliver(&mut audio, None, now + Duration::from_millis(8)), [2]);
+        assert_eq!(deliver(&mut audio, Some(3), now + Duration::from_millis(10)), [3]);
+    }
+
+    #[test]
+    fn legitimate_loss_and_delayed_confirmation_can_exceed_the_burst_limit() {
+        let mut audio = WindowAudio::default();
+        let start = Instant::now();
+        for seq in 1..=100 {
+            let now = start + Duration::from_millis(u64::from(seq) * 5);
+            assert!(deliver(&mut audio, Some(seq), now).is_empty());
+        }
+        audio.confirm(53, false, None);
+        let now = start + Duration::from_millis(500);
+        assert_eq!(deliver(&mut audio, None, now), (69..=100).collect::<Vec<_>>());
+        let later = now + Duration::from_millis(500);
+        assert!(deliver(&mut audio, Some(201), later).is_empty());
+        assert_eq!(deliver(&mut audio, None, later + Duration::from_millis(8)), [201]);
+    }
+
+    #[test]
+    fn startup_loss_before_the_first_buffered_packet_is_recoverable() {
+        let mut audio = WindowAudio::default();
+        audio.starting();
+        let later = Instant::now() + Duration::from_millis(500);
+        assert!(deliver(&mut audio, Some(101), later).is_empty());
+        audio.confirm(53, false, None);
+        assert!(deliver(&mut audio, None, later).is_empty());
+        assert_eq!(deliver(&mut audio, None, later + Duration::from_millis(8)), [101]);
+    }
+
+    #[test]
+    fn first_packet_can_fill_the_gap_before_timeout() {
+        let mut audio = WindowAudio::default();
+        audio.confirm(53, false, None);
+        let now = Instant::now();
+        assert!(deliver(&mut audio, Some(2), now).is_empty());
+        assert_eq!(deliver(&mut audio, Some(1), now + Duration::from_millis(5)), [1, 2]);
+    }
 }
