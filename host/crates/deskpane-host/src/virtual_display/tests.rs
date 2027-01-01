@@ -1749,6 +1749,108 @@ fn a_moved_secondary_survives_database_fallback_when_rejoining_the_primary() {
 }
 
 #[test]
+fn a_refused_database_restore_preserves_later_edits_to_the_secondary() {
+    for action in ["retry", "restart", "second failure", "extend"] {
+        retry_after_secondary_edit(action, true);
+    }
+}
+
+#[test]
+fn a_later_edit_to_another_monitor_does_not_cancel_the_pending_restore() {
+    for action in ["retry", "restart", "second failure", "extend"] {
+        retry_after_secondary_edit(action, false);
+    }
+}
+
+fn retry_after_secondary_edit(action: &str, refuse_database: bool) {
+    let mock = two_monitors();
+    if !refuse_database {
+        let mut s = mock.state();
+        s.physical.push(Output {
+            device_path: "third".into(), id: "DISPLAY3".into(), primary: false, x: 6400, ..monitor()
+        });
+        s.database = s.physical.clone();
+    }
+    let mut expected = physical_before(&mock);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("virtual_display.json");
+    let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+    let mut m = start();
+    let now = Instant::now();
+    let mode = Some(DisplayMode::new(2560, 1440, 60));
+    let active = m.request_in("mac", 1, mode, VirtualDisplayLayout::ReplaceOnly, now);
+    assert_eq!(active.state, VirtualDisplayState::Active);
+    {
+        let mut s = mock.state();
+        s.physical[0].y = 120;
+        expected[1].y = 120;
+        s.fail_restore = 2;
+        s.fail_database = u32::from(refuse_database);
+    }
+    let failed = m.request("mac", if action == "extend" { mode } else { None }, now);
+    assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+    assert_eq!(mock.state().restores, ["record", "record", "database"]);
+    let after = physical_before(&mock);
+    assert_eq!(after[0].primary, !refuse_database);
+    let secondary = after.iter().find(|o| o.device_path == expected[1].device_path).unwrap();
+    assert_eq!(secondary.y, if refuse_database { 120 } else { 0 });
+    let pending = FileLedger(path.clone()).saved().unwrap().unwrap();
+    mock.state().physical.last_mut().unwrap().y = 240;
+    expected.last_mut().unwrap().y = 240;
+    if action == "second failure" {
+        mock.state().fail_restore = 2;
+        m.tick(now + CLEANUP_RETRY * 2);
+        let target = FileLedger(path.clone()).saved().unwrap().unwrap().displays;
+        assert!(target.iter().map(|d| &d.output).eq(&expected));
+    }
+    if matches!(action, "restart" | "second failure") {
+        drop(m);
+        assert!(start().recover().unwrap());
+    } else {
+        m.tick(now + CLEANUP_RETRY * 2);
+        assert_eq!(mock.state().physical, expected, "{action}");
+        assert_eq!(mock.state().enabled, action == "extend");
+        if action == "extend" {
+            // A repeated request after automatic recovery has no old snapshot.
+            mock.state().primary_after_mode = true;
+            let mode = DisplayMode::new(3840, 2160, 60);
+            let extended = m.request("mac", Some(mode), now + CLEANUP_RETRY * 3);
+            assert_eq!(extended.state, VirtualDisplayState::Active);
+            assert!(extended.actual.unwrap().matches(&mode));
+            assert_eq!(mock.state().physical, expected);
+        }
+        m.shutdown();
+    }
+    assert_eq!(mock.state().physical, expected, "{action}");
+    assert_eq!(pending.fallback, Some(after));
+    assert!(!mock.state().enabled);
+    assert!(!mock.state().went_dark);
+    assert!(FileLedger(path).saved().unwrap().is_none());
+}
+
+#[test]
+fn switching_to_extend_keeps_the_physical_primary_after_setting_the_mode() {
+    let mock = two_monitors();
+    let mut expected = physical_before(&mock);
+    let mut m = manager(&mock);
+    let now = Instant::now();
+    let active = m.request_in("mac", 1, Some(DisplayMode::new(2560, 1440, 60)),
+        VirtualDisplayLayout::ReplaceOnly, now);
+    assert_eq!(active.state, VirtualDisplayState::Active);
+    mock.state().physical[0].y = 120;
+    expected[1].y = 120;
+    mock.state().primary_after_mode = true;
+    let mode = DisplayMode::new(3840, 2160, 60);
+    let extended = m.request("mac", Some(mode), now);
+    assert_eq!(extended.state, VirtualDisplayState::Active);
+    assert_eq!(extended.layout, Some(VirtualDisplayLayout::Extend));
+    assert!(extended.actual.unwrap().matches(&mode));
+    assert_eq!(mock.state().physical, expected);
+    m.shutdown();
+    assert_eq!(mock.state().physical, expected);
+}
+
+#[test]
 fn adding_a_monitor_during_replacement_does_not_block_adapter_shutdown() {
     for (refusals, moved_during_visit) in [(0, false), (2, false), (0, true), (2, true)] {
         let mock = two_monitors();

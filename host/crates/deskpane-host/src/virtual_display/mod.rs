@@ -248,14 +248,14 @@ impl Saved {
         let shown: Vec<&Output> = others(all).collect();
         let find = |path: &str| shown.iter().find(|o| o.device_path == path).map(|o| o.placement());
         let is_connected = |d: &&SavedDisplay| connected.contains(&d.output.device_path);
+        // A pending operation may already match after merging later edits.
+        if (self.applied.is_none() || self.fallback.is_some())
+            && self.displays.iter().all(|d| find(&d.output.device_path) == Some(d.output.placement()))
+        {
+            return Restore::Leave;
+        }
         let touched = match self.fallback.as_ref().or(self.applied.as_ref()) {
-            // The change was cut off before it was recorded as done.
-            None => {
-                if self.displays.iter().all(|d| find(&d.output.device_path) == Some(d.output.placement())) {
-                    return Restore::Leave;
-                }
-                false
-            }
+            None => false,
             // A monitor that was unplugged is not a decision about the rest.
             Some(applied) => self.displays.iter().filter(is_connected).any(|d| {
                 let path = &d.output.device_path;
@@ -1054,9 +1054,16 @@ impl Manager {
                     .unwrap_or_else(|| lease.recovery_mode());
                 lease.rollback_mode = Some(previous);
             }
+            // A retry may already have cleared the old recovery record.
+            let switching_to_extend = want == Extend && self.lease.as_ref().is_some_and(|l| l.requested_layout != Extend);
             self.extend()?;
             if want == ReplaceOnly {
                 let saved = self.capture_topology(ReplaceOnly)?;
+                self.record_topology(saved)?;
+            } else if switching_to_extend && !self.ours()?.primary {
+                // The final restart or mode change can promote our display.
+                // Protect the restored desktop, including the user's edits.
+                let saved = self.capture_topology(Extend)?;
                 self.record_topology(saved)?;
             }
         }
@@ -1066,6 +1073,9 @@ impl Manager {
 
         if want == Extend {
             self.set_own_mode(mode)?;
+            if self.saved.is_some() {
+                self.extend()?;
+            }
             return Ok(None);
         }
 
@@ -1439,16 +1449,60 @@ impl Manager {
     /// A working primary alone does not prove the other monitors kept their
     /// positions, modes and scale. Ignore disconnected targets and new screens.
     fn verify_restored(&mut self, all: &[Output]) -> Result<(), Failure> {
-        let Some(saved) = self.saved.as_mut() else { return Ok(()) };
+        let Some(saved) = self.saved.as_ref() else { return Ok(()) };
         let matches = |d: &SavedDisplay| others(all).any(|o| o.placement() == d.output.placement());
         if saved.displays.iter().all(matches) || saved.remaining(&self.backend.connected()?).iter().all(matches) {
             return Ok(());
         }
-        // A database fallback is our change, not a later edit by the user.
-        // Keep the original snapshot and compare future edits to this result.
+        self.record_fallback(all)?;
+        Err(Failure::new(reason::RESTORE_FAILED, "the original displays were not fully restored"))
+    }
+
+    /// Even a refused database restore can leave a partially changed desktop.
+    /// Keep the recovery target separate from the baseline for later edits.
+    fn record_fallback(&mut self, all: &[Output]) -> Result<(), Failure> {
+        if let Some(saved) = self.saved.as_mut() {
+            saved.fallback = Some(others(all).cloned().collect());
+            self.ledger.save(Some(saved))?;
+        }
+        Ok(())
+    }
+
+    /// An edit to one secondary after fallback does not settle the others.
+    /// Only merge changes to existing secondary outputs. A different primary
+    /// or an explicit activation change still takes precedence as a layout.
+    fn merge_secondary_edits(&mut self, saved: &mut Saved, all: &[Output], connected: &[String]) -> Result<(), Failure> {
+        let Some(previous) = &saved.fallback else { return Ok(()) };
+        let mut edits = Vec::new();
+        for (index, display) in saved.displays.iter().enumerate() {
+            let path = &display.output.device_path;
+            if !connected.contains(path) {
+                continue;
+            }
+            let before = previous.iter().find(|o| o.device_path == *path);
+            let now = others(all).find(|o| o.device_path == *path);
+            if before.map(Output::placement) == now.map(Output::placement) {
+                continue;
+            }
+            let (Some(before), Some(now)) = (before, now) else { return Ok(()) };
+            if display.output.primary || before.primary || now.primary {
+                return Ok(());
+            }
+            edits.push((index, now));
+        }
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let captured = self.backend.capture()?;
+        for (index, now) in edits {
+            let current = captured.iter().find(|d| d.output.placement() == now.placement())
+                .ok_or_else(|| Failure::new(reason::RESTORE_FAILED, "secondary changed during capture"))?;
+            saved.displays[index] = current.clone();
+        }
         saved.fallback = Some(others(all).cloned().collect());
         self.ledger.save(Some(saved))?;
-        Err(Failure::new(reason::RESTORE_FAILED, "the original displays were not fully restored"))
+        self.saved = Some(saved.clone());
+        Ok(())
     }
 
     /// Include each newly active monitor with its current signal and position.
@@ -1476,6 +1530,7 @@ impl Manager {
         let Some(mut saved) = self.saved.clone() else { return Ok(Restored::Current) };
         let all = self.backend.outputs()?;
         let connected = self.backend.connected()?;
+        self.merge_secondary_edits(&mut saved, &all, &connected)?;
         let plan = match saved.plan(&all, &connected) {
             // Rejoin the primary to the live layout, preserving user edits.
             Restore::Leave if saved.layout == VirtualDisplayLayout::ReplaceOnly
@@ -1529,7 +1584,14 @@ impl Manager {
         if keep {
             self.check_control()?;
         }
-        self.backend.restore_database().map_err(|f| dark(f.detail))?;
+        if let Err(f) = self.backend.restore_database() {
+            if keep {
+                self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
+            }
+            let after = self.backend.outputs()?;
+            self.record_fallback(&after)?;
+            return Err(dark(f.detail));
+        }
         for _ in 0..30 {
             let after = self.backend.outputs()?;
             if others(&after).next().is_some() {
