@@ -41,6 +41,17 @@ pub struct NetworkVideoMetrics {
     pub path: &'static str,
 }
 
+// Decoder callbacks return this tag with the actual presentation buffer.
+// Preserve the low 48 bits used by the epoch and frame sequence.
+pub(crate) const WINDOW_CURSOR_TAG: u64 = 1 << 59;
+
+fn decoder_tag(header: MediaDatagramHeader) -> u64 {
+    (1u64 << 63) | (u64::from(header.marks_ltr()) << 62)
+        | (u64::from(header.uses_ltr()) << 61) | (u64::from(header.is_idr()) << 60)
+        | (u64::from(header.has_window_cursor()) * WINDOW_CURSOR_TAG)
+        | (u64::from(header.video_epoch().unwrap_or(0)) << 16) | u64::from(header.frame_seq)
+}
+
 type Frame = (MediaDatagramHeader, Vec<u8>);
 const REORDER: Duration = Duration::from_millis(22);
 const MAX_PENDING: usize = 4;
@@ -361,9 +372,7 @@ pub(crate) fn spawn_iroh_stream_media_receiver(
                                 order.metrics.codec = h.video_codec();
                                 order.metrics.bt601_full_range = h.is_bt601_full_range();
                                 for (header, data) in order.accept((h,payload),Instant::now()) {
-                                    let tag = (1u64<<63) | (u64::from(header.marks_ltr())<<62)
-                                        | (u64::from(header.uses_ltr())<<61) | (u64::from(header.is_idr())<<60)
-                                        | (u64::from(header.video_epoch().unwrap_or(0))<<16) | u64::from(header.frame_seq);
+                                    let tag = decoder_tag(header);
                                     let ts_us = qpc.unwrap(header.capture_ts_us).unwrap_or(0);
                                     if !is_current() { return; }
                                     if bridge.push_network_video_au(target_stream_id, header.video_codec().unwrap_or(VideoCodec::Hevc),
@@ -445,6 +454,19 @@ mod tests {
         let mut h = MediaDatagramHeader::video_uni_frame(0, seq, 0, VideoCodec::Hevc, 1, key, true);
         h.set_video_epoch(epoch);
         (h, vec![1])
+    }
+
+    #[test]
+    fn window_cursor_tag_follows_the_frame_across_sequence_wrap() {
+        let mut old = frame(u16::MAX, true, 18).0;
+        old.stream_id = 52;
+        let mut new = frame(0, false, 18).0;
+        new.stream_id = 52;
+        new.set_window_cursor();
+        assert_eq!(decoder_tag(old) & WINDOW_CURSOR_TAG, 0);
+        assert_ne!(decoder_tag(new) & WINDOW_CURSOR_TAG, 0);
+        assert_eq!((decoder_tag(new) >> 16) as u32, 18);
+        assert_eq!(decoder_tag(new) as u16, 0);
     }
 
     #[test]

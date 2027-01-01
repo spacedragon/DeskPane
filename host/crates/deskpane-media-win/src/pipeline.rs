@@ -1352,6 +1352,58 @@ impl MonotonicCaptureClock {
     }
 }
 
+/// WGC can time out after a property change, and an encoder can drain an
+/// earlier surface on the next submission. Associate cursor changes with
+/// fresh capture timestamps, never the time at which output becomes ready.
+#[cfg(any(windows, test))]
+struct WindowCursor {
+    changes: std::collections::VecDeque<(u64, StreamCursorMode)>,
+    reported: StreamCursorMode,
+}
+
+#[cfg(any(windows, test))]
+impl WindowCursor {
+    fn new(mode: StreamCursorMode) -> Self {
+        Self { changes: [(0, mode)].into(), reported: mode }
+    }
+
+    fn captured(&mut self, ts: u64, mode: StreamCursorMode) {
+        if self.changes.back().is_some_and(|&(_, last)| last == mode) {
+            return;
+        }
+        // Bound history even if the encoder stops returning samples.
+        if self.changes.len() == 256 {
+            self.changes.pop_front();
+        }
+        self.changes.push_back((ts, mode));
+    }
+
+    fn output_change(&mut self, ts: u64) -> Option<StreamCursorMode> {
+        let mode = self.changes.iter().rev().find(|(start, _)| *start <= ts)
+            .map_or(StreamCursorMode::LocalSynced, |&(_, mode)| mode);
+        (std::mem::replace(&mut self.reported, mode) != mode).then_some(mode)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn window_cursor_waits_for_a_fresh_surface_and_its_encoded_output() {
+    use StreamCursorMode::{LocalSynced, RemoteOnly};
+    let mut cursor = WindowCursor::new(LocalSynced);
+    cursor.captured(10, LocalSynced);
+    // The property changed, but WGC timed out. A static IDR still uses the
+    // old texture. It may drain even after the new capture was submitted.
+    assert_eq!(cursor.output_change(10), None);
+    cursor.captured(30, RemoteOnly);
+    assert_eq!(cursor.output_change(20), None);
+    cursor.captured(40, LocalSynced);
+    assert_eq!(cursor.output_change(30), Some(RemoteOnly));
+    assert_eq!(cursor.output_change(40), Some(LocalSynced));
+    cursor.captured(50, RemoteOnly);
+    assert_eq!(cursor.output_change(60), Some(RemoteOnly));
+    assert_eq!(cursor.output_change(61), None);
+}
+
 /// Idle-tick helper for single-window pipelines: drains delayed encoder outputs
 /// on static screens and services an explicit `force_idr` request from the last
 /// converted surface when available.
@@ -1509,6 +1561,7 @@ fn run_windows_window_pipeline<F>(
         let mut last_rect = None;
         let mut next_due = Instant::now();
         let mut capture_clock = MonotonicCaptureClock::default();
+        let mut window_cursor = WindowCursor::new(cursor_mode);
         let mut closed = false;
         while generation.current() && !stop.load(Ordering::Acquire) {
             let now = Instant::now();
@@ -1528,10 +1581,6 @@ fn run_windows_window_pipeline<F>(
                     break;
                 };
                 cursor_mode = effective;
-                if started && !on_event(StreamPipelineEvent::CursorMode(cursor_mode)) {
-                    closed = true;
-                    break;
-                }
             }
             let frame = match backend.acquire_frame(16) {
                 Ok(Some(f)) => f,
@@ -1554,7 +1603,10 @@ fn run_windows_window_pipeline<F>(
                     match pending {
                         Ok(frames) => {
                             for encoded in frames {
-                                if !on_event(StreamPipelineEvent::CapturedFrame(encoded, generation.clone())) {
+                                if window_cursor.output_change(encoded.capture_ts_us)
+                                    .is_some_and(|mode| !on_event(StreamPipelineEvent::CursorMode(mode)))
+                                    || !on_event(StreamPipelineEvent::CapturedFrame(encoded, generation.clone()))
+                                {
                                     closed = true;
                                     break;
                                 }
@@ -1635,6 +1687,7 @@ fn run_windows_window_pipeline<F>(
             // Announce the actual canvas once the first frame is known.
             // A resize can retire this run, even for identical coded dimensions.
             if !started {
+                window_cursor = WindowCursor::new(cursor_mode);
                 if !on_event(StreamPipelineEvent::Started {
                     stream_id,
                     codec: encoder.codec(),
@@ -1665,10 +1718,14 @@ fn run_windows_window_pipeline<F>(
             };
             let need_idr = frame.force_idr || force_idr.swap(false, Ordering::AcqRel);
             let frame_ts_us = capture_clock.next(frame.capture_ts_us);
+            window_cursor.captured(frame_ts_us, cursor_mode);
             match encoder.encode_nv12(&nv12, frame_ts_us, need_idr) {
                 Ok(frames) => {
                     for encoded in frames {
-                        if !on_event(StreamPipelineEvent::CapturedFrame(encoded, generation.clone())) {
+                        if window_cursor.output_change(encoded.capture_ts_us)
+                            .is_some_and(|mode| !on_event(StreamPipelineEvent::CursorMode(mode)))
+                            || !on_event(StreamPipelineEvent::CapturedFrame(encoded, generation.clone()))
+                        {
                             closed = true;
                             break;
                         }

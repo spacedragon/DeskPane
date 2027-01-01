@@ -131,10 +131,35 @@ fn map_gpui_key(name: &str) -> Option<KeyCode> {
 }
 
 struct RenderedFrame {
-    epoch: u32,
+    tag: u64,
     pixel_buffer: PixelBuffer,
     width: u32,
     height: u32,
+}
+
+impl RenderedFrame {
+    fn epoch(&self) -> u32 {
+        (self.tag >> 16) as u32
+    }
+}
+
+// Running can overtake video within an epoch. Require both the matching
+// control update and the marker carried by the buffer submitted for display.
+fn presents_window_cursor(tag: u64, remote_epoch: Option<u32>) -> bool {
+    Some((tag >> 16) as u32) == remote_epoch
+        && tag & crate::transport::media::WINDOW_CURSOR_TAG != 0
+}
+
+#[cfg(test)]
+#[test]
+fn a_running_update_cannot_hide_the_pointer_over_an_old_picture() {
+    let old = (1_u64 << 63) | (7 << 16) | 21;
+    let next = (old + 1) | crate::transport::media::WINDOW_CURSOR_TAG;
+    assert!(!presents_window_cursor(old, Some(7)));
+    assert!(!presents_window_cursor(next, Some(6)));
+    assert!(!presents_window_cursor(next, None));
+    assert!(presents_window_cursor(next, Some(7)));
+    assert!(!presents_window_cursor(old + 2, Some(7)));
 }
 
 const RESIZE_INTERVAL: Duration = Duration::from_millis(180);
@@ -263,14 +288,14 @@ impl RemoteAppWindowView {
                 let Some(session) = stream.upgrade() else { break };
                 let latest = session.with_current_frame(|frame| {
                     (frame.sequence != last_seq).then(|| (frame.sequence, RenderedFrame {
-                        epoch: (frame.sequence >> 16) as u32,
+                        tag: frame.sequence,
                         pixel_buffer: frame.pixel_buffer.0.clone(),
                         width: frame.width,
                         height: frame.height,
                     }))
                 }).flatten();
                 if let Some((seq, rendered)) = latest {
-                    if session.current_epoch() == Some(rendered.epoch) {
+                    if session.current_epoch() == Some(rendered.epoch()) {
                         last_seq = seq;
                         let ok = weak
                             .update(cx, |this, cx| {
@@ -765,15 +790,14 @@ impl Render for RemoteAppWindowView {
         // The decoder may have queued another frame before the next paint.
         // Keep input tied to the frame submitted by this render.
         let visible = self.current_frame.as_ref()
-            .filter(|f| Some(f.epoch) == self.session.current_epoch());
-        self.displayed = visible.map(|f| (f.epoch, f.width, f.height));
+            .filter(|f| Some(f.epoch()) == self.session.current_epoch());
+        self.displayed = visible.map(|f| (f.epoch(), f.width, f.height));
         let frame_pb = visible.map(|f| (f.pixel_buffer.clone(), f.width, f.height));
 
         let hide = self.window_active
             && self.cursor.over_frame.get()
-            && self.input_frame().is_some_and(|(epoch, _, _)| {
-                Some(epoch) == self.embedded_cursor_epoch
-            });
+            && self.input_frame().is_some()
+            && visible.is_some_and(|f| presents_window_cursor(f.tag, self.embedded_cursor_epoch));
         self.set_cursor_hidden(hide, cx);
 
         let banner_text = self.disconnected_reason.clone().or_else(|| {

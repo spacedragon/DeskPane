@@ -1485,6 +1485,7 @@ impl Drop for Release {
 }
 
 struct Queued {
+    window_cursor: bool,
     _release: Option<Release>,
     generation: Option<CaptureGeneration>,
     ticket: u32,
@@ -1941,6 +1942,10 @@ impl VideoSink {
                 tracing::trace!(target: "video_timing", epoch = g.epoch, seq = g.seq,
                     capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(), "enqueue");
                 let queued = Queued {
+                    // Snapshot before the next capture can switch modes. Control
+                    // and video travel independently and can arrive out of order.
+                    window_cursor: win_notify.is_some() && g.format.as_ref()
+                        .and_then(|f| f.cursor_mode).is_some_and(|mode| mode.draws_host_cursor()),
                     _release: release,
                     generation,
                     ticket: g.ticket,
@@ -2220,6 +2225,7 @@ impl ActiveVideoStream {
         let tracker_task = tracker.clone();
         let sender_task = tokio::spawn(async move {
             while let Some(Queued {
+                window_cursor,
                 _release,
                 frame,
                 seq,
@@ -2246,6 +2252,9 @@ impl ActiveVideoStream {
                     gpui_bt601_surface,
                 );
                 header.set_video_epoch(epoch);
+                if window_cursor {
+                    header.set_window_cursor();
+                }
                 let priority = if frame.is_idr {
                     deskpane_iroh::VIDEO_KEYFRAME_STREAM_PRIORITY
                 } else {

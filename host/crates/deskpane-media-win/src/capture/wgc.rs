@@ -43,6 +43,17 @@ pub struct WindowCompositeLayout {
     pub popups: Vec<CompositePlacement>,
 }
 
+/// An owned menu updates independently of the WGC parent. Repaint it even
+/// when the parent is static, including once after the last menu disappears.
+#[cfg(any(windows, test))]
+fn idle_parent<T>(parent: &mut Option<T>, had_popups: bool, popups: &[OwnedPopupRect]) -> Option<T> {
+    if had_popups || !popups.is_empty() {
+        parent.take()
+    } else {
+        None
+    }
+}
+
 #[cfg(any(windows, test))]
 fn popup_cursor_origin(
     mode: deskpane_protocol::StreamCursorMode,
@@ -184,7 +195,7 @@ mod win_impl {
     use windows::core::{Interface, HSTRING};
     use windows::Foundation::TypedEventHandler;
     use windows::Graphics::Capture::{
-        Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+        Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
     };
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -246,6 +257,10 @@ mod win_impl {
         frame_pool: Direct3D11CaptureFramePool,
         session: GraphicsCaptureSession,
         cursor_mode: StreamCursorMode,
+        cursor_changed_us: Option<u64>,
+        // Keep one of the two pool slots for repainting independent popups.
+        parent: Option<Direct3D11CaptureFrame>,
+        had_popups: bool,
         closed_flag: Arc<AtomicBool>,
         pool_size: SizeInt32,
         canvas_texture: Option<ID3D11Texture2D>,
@@ -371,6 +386,9 @@ mod win_impl {
                 frame_pool,
                 session,
                 cursor_mode,
+                cursor_changed_us: None,
+                parent: None,
+                had_popups: false,
                 closed_flag,
                 pool_size: initial_size,
                 canvas_texture: None,
@@ -384,13 +402,24 @@ mod win_impl {
             if self.cursor_mode != mode {
                 let _ = self.session.SetIsCursorCaptureEnabled(mode.draws_host_cursor());
                 // Trust the readback. Suppression can fail even with the property present.
-                self.cursor_mode = match self.session.IsCursorCaptureEnabled() {
+                let effective = match self.session.IsCursorCaptureEnabled() {
                     Ok(true) => StreamCursorMode::RemoteOnly,
                     Ok(false) if mode == StreamCursorMode::LocalSynced => mode,
                     _ => return None,
                 };
+                if effective != self.cursor_mode {
+                    self.cursor_mode = effective;
+                    self.cursor_changed_us = Some(self.now_capture_ts_us());
+                    self.release_parent();
+                }
             }
             Some(self.cursor_mode)
+        }
+
+        fn release_parent(&mut self) {
+            if let Some(frame) = self.parent.take() {
+                let _ = frame.Close();
+            }
         }
 
         pub fn device(&self) -> &ID3D11Device {
@@ -490,6 +519,7 @@ mod win_impl {
 
     impl Drop for WgcCaptureBackend {
         fn drop(&mut self) {
+            self.release_parent();
             let _ = self.session.Close();
             let _ = self.frame_pool.Close();
         }
@@ -519,16 +549,40 @@ mod win_impl {
                     ));
                 }
                 match self.frame_pool.TryGetNextFrame() {
-                    Ok(frame) => break frame,
+                    Ok(frame) => {
+                        // SystemRelativeTime is QPC in 100 ns units. A queued
+                        // surface from before the toggle still has the old mode.
+                        if let Some(changed) = self.cursor_changed_us {
+                            let stamp = frame.SystemRelativeTime()
+                                .map_err(|e| CaptureError::Backend(format!("WGC frame timestamp: {e}")))?;
+                            if stamp.Duration.max(0) as u64 / 10 <= changed {
+                                let _ = frame.Close();
+                                return Ok(None);
+                            }
+                            self.cursor_changed_us = None;
+                        }
+                        self.release_parent();
+                        break Some(frame);
+                    }
                     Err(_) => {
                         if Instant::now() >= deadline {
-                            return Ok(None);
+                            break None;
                         }
                         std::thread::sleep(Duration::from_millis(2));
                     }
                 }
             };
 
+            let popups = if self.include_popups {
+                enumerate_owned_popups(self.hwnd, self.pid)
+            } else {
+                Vec::new()
+            };
+            let Some(frame) = frame.or_else(|| super::idle_parent(
+                &mut self.parent, self.had_popups, &popups,
+            )) else {
+                return Ok(None);
+            };
             let content_size = frame
                 .ContentSize()
                 .map_err(|e| CaptureError::Backend(format!("WGC ContentSize: {e}")))?;
@@ -571,11 +625,6 @@ mod win_impl {
                 width: copy_w,
                 height: copy_h,
             });
-            let popups = if self.include_popups {
-                enumerate_owned_popups(self.hwnd, self.pid)
-            } else {
-                Vec::new()
-            };
 
             let layout = compute_composite_layout(
                 RemoteWindowRect {
@@ -648,7 +697,12 @@ mod win_impl {
             }
 
             self.last_composite_rect = layout.composite_rect;
-            let _ = frame.Close();
+            self.had_popups = !layout.popups.is_empty();
+            if self.include_popups {
+                self.parent = Some(frame);
+            } else {
+                let _ = frame.Close();
+            }
 
             Ok(Some(CapturedGpuFrame {
                 stream_id: self.stream_id,
@@ -668,6 +722,7 @@ mod win_impl {
             if new_width == 0 || new_height == 0 {
                 return Ok(());
             }
+            self.release_parent();
             let size = SizeInt32 {
                 Width: new_width as i32,
                 Height: new_height as i32,
@@ -980,12 +1035,20 @@ mod tests {
             hwnd: 1,
             rect: RemoteWindowRect { x: -50, y: 30, width: 140, height: 90 },
         };
-        let layout = compute_composite_layout(main, &[menu]).unwrap();
+        // No new parent frames while the pointer crosses the window edge.
+        let mut parent = Some(main);
+        assert!(idle_parent(&mut parent, false, &[]).is_none());
+        let still = idle_parent(&mut parent, false, &[menu]).unwrap();
+        let layout = compute_composite_layout(still, &[menu]).unwrap();
         let origin = |mode| popup_cursor_origin(mode, layout.composite_rect, &layout.popups[0]);
         assert_eq!(origin(LocalSynced), None);
         let (left, top) = origin(RemoteOnly).unwrap();
         assert_eq!((-10 - left, 50 - top), (40, 20));
         assert_eq!((20 - left, 50 - top), (70, 20));
+        parent = Some(still);
+        assert_eq!(idle_parent(&mut parent, true, &[]), Some(main));
+        // A mode switch invalidates the parent until a fresh frame arrives.
+        assert!(idle_parent(&mut parent, true, &[menu]).is_none());
     }
 
     #[test]

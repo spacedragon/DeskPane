@@ -4525,6 +4525,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     };
     assert_eq!(vs1.state, VideoStreamState::Running);
     assert_eq!(vs1.window_epoch, hdr1.video_epoch());
+    assert!(hdr1.has_window_cursor() && !hdr1.has_redundant_prev_audio());
     assert_eq!(vs1.cursor_mode, Some(deskpane_protocol::StreamCursorMode::RemoteOnly));
 
     for cursor_mode in [deskpane_protocol::StreamCursorMode::LocalSynced, deskpane_protocol::StreamCursorMode::RemoteOnly] {
@@ -4537,6 +4538,16 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         assert_eq!(status.state, VideoStreamState::Running);
         assert_eq!(status.window_epoch, vs1.window_epoch);
         assert_eq!(status.cursor_mode, Some(cursor_mode));
+        assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+            recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: false,
+            capture_ts_us: 33_334, width: 802, height: 602,
+            annex_b: vec![0, 0, 0, 1, 0x02, 0x01, 0x11, 0x22],
+        }, sink.window_capture_generation().unwrap())));
+        let mut uni = timeout(Duration::from_secs(2), client_conn.accept_uni()).await.unwrap().unwrap();
+        let packet = uni.read_to_end(1024).await.unwrap();
+        let header = MediaDatagramHeader::decode(&packet).unwrap();
+        assert_eq!(header.video_epoch(), vs1.window_epoch);
+        assert_eq!(header.has_window_cursor(), cursor_mode.draws_host_cursor());
         assert!(sinks.lock().unwrap().is_empty(), "unexpected replacement producer");
     }
     let old_run = sink.window_capture_generation().unwrap();
