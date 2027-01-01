@@ -1037,6 +1037,7 @@ fn a_deferred_mode_checkpoint_survives_transient_write_failures() {
 #[derive(Clone, Copy)]
 enum RollbackFault {
     Detached,
+    ConnectedAfterMode { fail_readback: bool },
     Read(usize),
 }
 
@@ -1081,6 +1082,39 @@ fn a_failed_read_while_preparing_the_mode_change_keeps_the_restored_baseline() {
     }
 }
 
+#[test]
+fn retry_keeps_edits_after_the_post_mode_output_query_fails() {
+    check_rollback_edit(false, 0, Some(RollbackFault::Read(7)), false);
+}
+
+#[test]
+fn restart_keeps_edits_after_the_post_mode_output_query_fails() {
+    check_rollback_edit(true, 0, Some(RollbackFault::Read(7)), false);
+}
+
+#[test]
+fn connection_failure_after_mode_readback_keeps_the_observed_layout() {
+    for restart in [false, true] {
+        for fail_readback in [false, true] {
+            // If the immediate mode readback also fails, recovery must
+            // obtain a new observation before querying connections.
+            let fault = RollbackFault::ConnectedAfterMode { fail_readback };
+            check_rollback_edit(restart, 0, Some(fault), false);
+        }
+    }
+}
+
+#[test]
+fn interrupted_mode_verification_preserves_later_edits() {
+    for restart in [false, true] {
+        // The first mode readback and the final extension check can
+        // each fail even though Windows accepted the requested mode.
+        for query in [6, 9] {
+            check_rollback_edit(restart, 0, Some(RollbackFault::Read(query)), false);
+        }
+    }
+}
+
 fn edit_during_deferred_rollback(restart: bool, fail_readbacks: usize, fault: Option<RollbackFault>) {
     check_rollback_edit(restart, fail_readbacks, fault, true);
     // With control the virtual queries still run after physical recovery.
@@ -1121,16 +1155,34 @@ fn check_rollback_edit(restart: bool, fail_readbacks: usize, fault: Option<Rollb
     match fault {
         Some(RollbackFault::Detached) => mock.state().detach(),
         Some(RollbackFault::Read(n)) => mock.state().fail_after_restore = Some(n),
+        Some(RollbackFault::ConnectedAfterMode { fail_readback }) => {
+            let mut s = mock.state();
+            s.fail_connected_after_mode = true;
+            s.fail_after_restore = fail_readback.then_some(6);
+        }
         None => {}
     }
     let sets = mock.state().mode_sets.len();
     let retry = m.restore_retry.unwrap();
     m.tick(retry);
-    assert_eq!(mock.state().physical, expected);
+    let after_mode = matches!(fault, Some(RollbackFault::Read(6..) | RollbackFault::ConnectedAfterMode { .. }));
+    let sets = sets + usize::from(after_mode);
+    let restored = physical_before(&mock);
+    if after_mode {
+        assert_eq!(m.current().actual, active.actual);
+        if matches!(fault, Some(RollbackFault::Read(7) | RollbackFault::ConnectedAfterMode { .. })) {
+            // The virtual display took over before the physical restore.
+            assert!(mock.state().ours.as_ref().unwrap().primary);
+            assert!(!restored[0].primary);
+        } else {
+            assert_eq!(restored, expected);
+        }
+    } else {
+        assert_eq!(restored, expected);
+        assert_ne!(m.current().actual, active.actual);
+    }
     assert_eq!(mock.state().mode_sets.len(), sets);
     let checkpoint = FileLedger(path.clone()).saved().unwrap().unwrap();
-    assert_ne!(m.current().actual, active.actual);
-    let restored = expected.clone();
     mock.state().physical[1].y = 240;
     expected[1].y = 240;
     if restart {
@@ -1154,6 +1206,7 @@ fn check_rollback_edit(restart: bool, fail_readbacks: usize, fault: Option<Rollb
         m.tick(resume + CLEANUP_RETRY);
         assert_eq!(m.current().actual, active.actual);
         assert_eq!(mock.state().physical, expected);
+        assert!(!mock.state().ours.as_ref().unwrap().primary);
         assert!(mock.state().enabled);
         assert!(FileLedger(path.clone()).saved().unwrap().is_none());
         m.shutdown();
@@ -1243,6 +1296,51 @@ fn extension_recovers_its_mode_beside_a_cloned_physical_primary() {
         assert_eq!(mock.state().restores.len(), usize::from(promoted));
         m.shutdown();
         assert_eq!(mock.state().physical, before);
+    }
+}
+
+#[test]
+fn a_connection_query_failure_during_extension_recovery_keeps_later_edits() {
+    for restart in [false, true] {
+        let mock = two_monitors();
+        let mut expected = physical_before(&mock);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("virtual_display.json");
+        let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+        let mut m = start();
+        let now = Instant::now();
+        let active = m.request("mac", Some(DisplayMode::new(2560, 1440, 60)), now);
+        assert_eq!(active.state, VirtualDisplayState::Active);
+        {
+            let mut s = mock.state();
+            s.bounce();
+            s.primary_after_mode = true;
+            s.fail_connected_after_mode = true;
+        }
+        m.tick(now);
+        assert_eq!(m.current().actual, active.actual);
+        assert!(mock.state().ours.as_ref().unwrap().primary);
+        let pending = FileLedger(path.clone()).saved().unwrap().unwrap();
+        assert_eq!(pending.fallback, Some(physical_before(&mock)));
+        assert!(pending.applied.is_none());
+
+        mock.state().physical[1].y = 240;
+        expected[1].y = 240;
+        if restart {
+            drop(m);
+            assert!(start().recover().unwrap());
+        } else {
+            m.tick(now + CLEANUP_RETRY * 2);
+            assert_eq!(m.current().actual, active.actual);
+            assert_eq!(mock.state().physical, expected);
+            assert!(FileLedger(path.clone()).saved().unwrap().is_none());
+            m.shutdown();
+        }
+        assert_eq!(mock.state().physical, expected);
+        assert!(!mock.state().enabled);
+        assert!(!mock.state().went_dark);
+        assert!(!FileLedger(path.clone()).enabled().unwrap());
+        assert!(FileLedger(path).saved().unwrap().is_none());
     }
 }
 

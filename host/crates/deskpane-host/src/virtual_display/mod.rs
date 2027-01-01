@@ -1211,13 +1211,29 @@ impl Manager {
     fn set_own_mode(&mut self, mode: DisplayMode) -> Result<(), Failure> {
         let id = self.ours()?.id;
         self.check_control()?;
-        self.apply_own_mode(&id, mode)
+        let protect = self.saved.as_ref().is_some_and(|s| s.layout == VirtualDisplayLayout::Extend && s.applied.is_none());
+        self.apply_own_mode(&id, mode, protect)
     }
 
-    fn apply_own_mode(&mut self, id: &str, mode: DisplayMode) -> Result<(), Failure> {
+    fn apply_own_mode(&mut self, id: &str, mode: DisplayMode, protect: bool) -> Result<(), Failure> {
         let failed = |detail: String| Failure::new(reason::MODE_FAILED, detail);
-        self.backend.set_mode(id, mode).map_err(|f| failed(f.detail))?;
-        let ours = self.ours().map_err(|_| failed("the display disappeared after the change".into()))?;
+        let changed = self.backend.set_mode(id, mode).map_err(|f| failed(f.detail));
+        if !protect && changed.is_err() {
+            return changed;
+        }
+        let after = self.backend.outputs();
+        if protect {
+            // Even a refused mode change can move the physical monitors.
+            // Keep their first observed positions before another output or
+            // connection query can fail. The snapshot remains the target.
+            match &after {
+                Ok(all) => self.record_fallback(all)?,
+                Err(_) => self.observe_failed_restore()?,
+            }
+        }
+        changed?;
+        let ours = after.as_ref().ok().and_then(|all| all.iter().find(|o| o.ours))
+            .ok_or_else(|| failed("the display disappeared after the change".into()))?;
         if !ours.actual().matches(&mode) {
             return Err(failed(format!("read back {:?}", ours.actual())));
         }
@@ -1430,7 +1446,7 @@ impl Manager {
                 // Control can be revoked during capture, persistence or readback.
                 self.require_rollback_control(mode, &observed)?;
                 // Even a mode change that fails verification can promote our display.
-                let changed = self.apply_own_mode(&ours.id, mode);
+                let changed = self.apply_own_mode(&ours.id, mode, true);
                 restored = self.restore_physical(rollback_mode)?.0;
                 changed?;
             }
@@ -1937,10 +1953,12 @@ impl Manager {
             self.record_topology(saved)?;
         }
         // Control can change while the driver or the ledger is busy.
-        let result = if self.lease.as_ref().is_some_and(Lease::controlled) {
-            self.backend.set_mode(id, mode)
-        } else {
+        let result = if !self.lease.as_ref().is_some_and(Lease::controlled) {
             Ok(())
+        } else if protect {
+            self.apply_own_mode(id, mode, true)
+        } else {
+            self.backend.set_mode(id, mode)
         };
         if protect {
             // Even a refused mode change may have moved another display.

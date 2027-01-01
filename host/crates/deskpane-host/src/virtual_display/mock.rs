@@ -89,6 +89,9 @@ pub struct State {
     /// Fail the nth output query after the next successful exact restore.
     #[cfg(test)]
     pub fail_after_restore: Option<usize>,
+    /// Fail the first connection query following a mode change.
+    #[cfg(test)]
+    pub fail_connected_after_mode: bool,
     #[cfg(test)]
     restore_reads_left: Option<usize>,
     #[cfg(test)]
@@ -158,6 +161,8 @@ impl Default for State {
             fail_after_database: None,
             #[cfg(test)]
             fail_after_restore: None,
+            #[cfg(test)]
+            fail_connected_after_mode: false,
             #[cfg(test)]
             restore_reads_left: None,
             #[cfg(test)]
@@ -423,6 +428,10 @@ impl Backend for MockBackend {
             o.height = mode.height;
             o.refresh_millihz = mode.refresh_hz * 1000;
         }
+        #[cfg(test)]
+        if std::mem::take(&mut s.fail_connected_after_mode) {
+            s.next_failure = Some(ReadFailure::Connected);
+        }
         if s.primary_after_mode {
             s.promote_ours();
         }
@@ -557,8 +566,8 @@ impl Backend for MockBackend {
         }
         s.off = leftover;
         #[cfg(test)]
-        {
-            s.restore_reads_left = s.fail_after_restore.take();
+        if let Some(n) = s.fail_after_restore.take() {
+            s.restore_reads_left = Some(n);
         }
         if keep {
             s.put_ours_beside();
