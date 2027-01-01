@@ -209,6 +209,12 @@ impl Reorder {
             }
             out.push(self.queue.swap_remove(index));
         }
+        // Enqueuing a predecessor does not settle a jump. Running can
+        // still confirm the other side of the split until playout.
+        if !out.is_empty() {
+            self.late += self.jump.len() as u64;
+            self.jump.clear();
+        }
         if self.queue.is_empty() {
             self.deadline = None;
         }
@@ -274,8 +280,6 @@ impl Reorder {
             self.late += 1;
             return;
         }
-        self.late += self.jump.len() as u64;
-        self.jump.clear();
         if self.sequence == Sequence::Desktop {
             self.last = Some(now);
         }
@@ -287,15 +291,21 @@ impl Reorder {
         // Initial loss can put every packet ahead of the time estimate
         // forever. Require a small cluster of distinct nearby sequences
         // before skipping the gap. A single tail cannot win on timeout.
-        if !self.queue.is_empty() {
-            self.late += 1;
-            return;
-        }
         // Allow inversions and a few lost frames within a short burst.
         const MAX_SPAN: u16 = 6;
         const MAX_AGE: Duration = Duration::from_millis(100);
         let seq = frame.0.frame_seq;
         let delta = seq.wrapping_sub(self.next);
+        // Adjacent packets can straddle the half range. Keep the new
+        // side available for Running while its predecessor waits.
+        if !self.queue.is_empty()
+            && !(matches!(self.sequence, Sequence::Announced { .. })
+                && delta >= 0x8000
+                && self.queue.iter().all(|(h, _)| delta.abs_diff(h.frame_seq.wrapping_sub(self.next)) <= MAX_SPAN))
+        {
+            self.late += 1;
+            return;
+        }
         let before = self.jump.len();
         self.jump.retain(|(at, (h, _))| {
             now.saturating_duration_since(*at) <= MAX_AGE
@@ -526,6 +536,26 @@ fn announced_reopen_after_half_range_delivers_short_notifications_once() {
             assert_eq!(deliver(&mut audio, Some(next), later), [next]);
         }
     }
+}
+
+#[test]
+fn announced_reopen_keeps_the_packet_across_the_half_range_split() {
+    let played = [[33_768, 33_769], [33_769, 33_768]].map(|order| {
+        let mut audio = WindowAudio::default();
+        let start = Instant::now();
+        let running = start + Duration::from_secs(165);
+        audio.confirm_at(53, OPUS, Some(1000), start);
+        assert_eq!(deliver(&mut audio, Some(1000), start), [1000]);
+        for (seq, ms) in order.into_iter().zip([6, 4]) {
+            assert!(deliver(&mut audio, Some(seq), running - Duration::from_millis(ms)).is_empty());
+        }
+        assert!(audio.confirm_at(53, OPUS, Some(33_769), running));
+        let frames = deliver(&mut audio, None, running);
+        assert!(audio.confirm_at(53, OPUS, Some(33_769), running));
+        assert!(deliver(&mut audio, None, running + Duration::from_millis(9)).is_empty());
+        frames
+    });
+    assert_eq!(played, [vec![33_769], vec![33_769]]);
 }
 
 #[test]
