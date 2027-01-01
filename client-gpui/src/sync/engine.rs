@@ -996,15 +996,21 @@ impl<T> VideoPacingQueue<T> {
     }
 }
 
-/// Bounded retry state for the pacer due-wake task. A no-progress
-/// attempt (the front frame is still due) backs off exponentially, so
-/// the task yields instead of polling; progress resets the backoff. A
-/// generation (epoch) change cancels a pending attempt.
+/// Bounded retry state for the pacer due-wake task. The backoff is
+/// bound to the front frame of the last unsuccessful attempt: it is
+/// reset as soon as that front changes or the queue clears, and it
+/// grows only once per attempt when the front is still due, so the
+/// task yields instead of polling. A generation (epoch) change
+/// cancels a pending attempt.
 #[derive(Default)]
 pub struct DueWakeRetry {
     failures: u32,
     not_before: Option<Instant>,
     generation: Option<Option<u32>>,
+    /// Front deadline of the last attempt not yet checked for progress.
+    attempt_front: Option<Instant>,
+    /// Whether an attempt is waiting to be checked at the next observe.
+    attempt_pending: bool,
 }
 
 impl DueWakeRetry {
@@ -1015,6 +1021,8 @@ impl DueWakeRetry {
         if self.generation.is_some_and(|armed| armed != generation) {
             self.failures = 0;
             self.not_before = None;
+            self.attempt_front = None;
+            self.attempt_pending = false;
             self.generation = Some(generation);
             return false;
         }
@@ -1022,23 +1030,33 @@ impl DueWakeRetry {
         true
     }
 
-    /// Minimum extra wait imposed by a previous no-progress attempt.
-    pub fn floor(&self, now: Instant) -> Duration {
+    /// Checks the queue state at the top of a loop iteration and
+    /// returns the backoff floor for the next wait. A changed or
+    /// cleared front resets the backoff immediately; an unchanged
+    /// front records one no-progress step per attempt, never more.
+    pub fn observe(&mut self, now: Instant, next_release: Option<Instant>, empty: bool) -> Duration {
+        if let Some(front) = self.attempt_front {
+            if next_release != Some(front) || empty {
+                self.failures = 0;
+                self.not_before = None;
+                self.attempt_front = None;
+                self.attempt_pending = false;
+            } else if self.attempt_pending {
+                self.attempt_pending = false;
+                self.failures = self.failures.saturating_add(1).min(4);
+                self.not_before =
+                    Some(now + Duration::from_millis(25 * (1u64 << (self.failures - 1))));
+            }
+        }
         self.not_before
             .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
     }
 
-    /// Records that the front frame was released since the last attempt.
-    pub fn record_progress(&mut self) {
-        self.failures = 0;
-        self.not_before = None;
-    }
-
-    /// Records an attempt whose front frame is still due.
-    pub fn record_no_progress(&mut self, now: Instant) {
-        self.failures = self.failures.saturating_add(1).min(4);
-        self.not_before =
-            Some(now + Duration::from_millis(25 * (1u64 << (self.failures - 1))));
+    /// Records an attempt against `front`, to be checked by the next
+    /// [`Self::observe`].
+    pub fn record_attempt(&mut self, front: Option<Instant>) {
+        self.attempt_front = front;
+        self.attempt_pending = true;
     }
 }
 
@@ -1465,20 +1483,61 @@ mod tests {
         let mut retry = DueWakeRetry::default();
         let now = Instant::now();
         assert!(retry.arm(Some(1)));
-        assert_eq!(retry.floor(now), Duration::ZERO);
-        retry.record_no_progress(now);
-        assert_eq!(retry.floor(now), Duration::from_millis(25));
-        retry.record_no_progress(now + Duration::from_millis(25));
-        assert_eq!(retry.floor(now + Duration::from_millis(25)), Duration::from_millis(50));
-        retry.record_progress();
-        assert_eq!(retry.floor(now), Duration::ZERO);
-        for _ in 0..6 {
-            retry.record_no_progress(now);
+        let front = now;
+        // Attempts that make no progress back off 25, 50, 100, then 200.
+        let mut at = now;
+        for expected in [25u64, 50, 100, 200, 200] {
+            retry.record_attempt(Some(front));
+            at += Duration::from_millis(expected / 2);
+            assert_eq!(retry.observe(at, Some(front), false), Duration::from_millis(expected));
+            at += Duration::from_millis(expected);
         }
-        assert_eq!(retry.floor(now), Duration::from_millis(200));
+        // A wake with no new attempt does not grow the backoff further.
+        assert_eq!(retry.observe(at, Some(front), false), Duration::ZERO);
         assert!(!retry.arm(Some(2)));
-        assert_eq!(retry.floor(now), Duration::ZERO);
         assert!(retry.arm(Some(2)));
+    }
+
+    #[test]
+    fn external_refresh_progress_resets_backoff_for_the_next_frame() {
+        // The review timeline: attempts back off to 200 ms, an external
+        // refresh clears the queue at 281 ms, and a new frame enqueued
+        // at 282 ms with a 100 ms hold must be due at 382 ms, not
+        // delayed by the stale backoff.
+        let mut retry = DueWakeRetry::default();
+        let t0 = Instant::now();
+        let front = t0;
+        assert!(retry.arm(Some(1)));
+        let mut at = t0;
+        for wait in [25u64, 50, 100, 200] {
+            retry.record_attempt(Some(front));
+            at += Duration::from_millis(wait);
+            assert_eq!(retry.observe(at, Some(front), false), Duration::from_millis(wait));
+        }
+        // External refresh at 281 ms clears the queue.
+        assert_eq!(retry.observe(t0 + Duration::from_millis(281), None, true), Duration::ZERO);
+        // New frame at 282 ms, due at 382 ms: no backoff remains.
+        let wait = due_wake_wait(true, false, Some(t0 + Duration::from_millis(382)), t0 + Duration::from_millis(282))
+            .max(retry.observe(t0 + Duration::from_millis(282), Some(t0 + Duration::from_millis(382)), false));
+        assert_eq!(wait, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn power_recovery_frame_is_not_delayed_by_a_stale_backoff() {
+        // A 20 ms hold attempted once under deferral, then delivered
+        // by the next allowed refresh: the backoff resets on that
+        // front change, so a following frame is not held to 43 ms.
+        let mut retry = DueWakeRetry::default();
+        let t0 = Instant::now();
+        assert!(retry.arm(Some(1)));
+        retry.record_attempt(Some(t0 + Duration::from_millis(20)));
+        assert_eq!(retry.observe(t0, Some(t0 + Duration::from_millis(20)), false), Duration::from_millis(25));
+        // The refresh pops the frame at 20 ms.
+        assert_eq!(retry.observe(t0 + Duration::from_millis(20), None, true), Duration::ZERO);
+        // The next frame's wait is its own hold, not a stale floor.
+        let wait = due_wake_wait(true, false, Some(t0 + Duration::from_millis(40)), t0 + Duration::from_millis(20))
+            .max(retry.observe(t0 + Duration::from_millis(20), Some(t0 + Duration::from_millis(40)), false));
+        assert_eq!(wait, Duration::from_millis(20));
     }
 
     #[test]

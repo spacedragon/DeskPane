@@ -822,26 +822,20 @@ impl AppController {
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
             let mut retry = crate::sync::engine::DueWakeRetry::default();
-            let mut attempt_front: Option<Instant> = None;
             loop {
                 let state = match this.update(cx, |ctrl, _| {
-                    if let Some(front) = attempt_front {
-                        if ctrl.video_pacer.next_release_at() != Some(front)
-                            || ctrl.video_pacer.is_empty()
-                        {
-                            retry.record_progress();
-                        } else {
-                            retry.record_no_progress(Instant::now());
-                        }
-                    }
-                    attempt_front = None;
+                    let now = Instant::now();
                     let wait = crate::sync::engine::due_wake_wait(
                         !ctrl.vsync_enabled(),
                         ctrl.video_pacer.is_empty(),
                         ctrl.video_pacer.next_release_at(),
-                        Instant::now(),
+                        now,
                     )
-                    .max(retry.floor(Instant::now()));
+                    .max(retry.observe(
+                        now,
+                        ctrl.video_pacer.next_release_at(),
+                        ctrl.video_pacer.is_empty(),
+                    ));
                     (wait, ctrl.stream.epoch())
                 }) {
                     Ok(state) => state,
@@ -870,7 +864,7 @@ impl AppController {
                     Some((ctrl.video_wake(true, cx), front))
                 });
                 let Ok(Some((wake, front))) = attempted else { continue };
-                attempt_front = front;
+                retry.record_attempt(front);
                 if let Some(wake) = wake {
                     wake();
                 }
