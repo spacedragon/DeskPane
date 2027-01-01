@@ -847,6 +847,21 @@ mod display_pause_tests {
     }
 
     #[test]
+    fn a_drag_out_release_lands_once_and_unmatched_releases_are_dropped() {
+        let mut input = active();
+        // Press inside the video, release outside it (clamped position,
+        // as on_mouse_up_out reports). The release must reach the Host.
+        assert!(!input.handle_mouse_button(MouseButton::Left, true, Some((0.5, 0.5))).is_empty());
+        assert!(input.pointer_down());
+        assert!(!input.handle_mouse_button(MouseButton::Left, false, Some((0.0, 0.0))).is_empty());
+        assert!(!input.pointer_down());
+        // Both handlers (on_mouse_up and on_mouse_up_out) and a stray
+        // release without a press must not send a second release.
+        assert!(input.handle_mouse_button(MouseButton::Left, false, Some((0.0, 0.0))).is_empty());
+        assert!(input.handle_mouse_button(MouseButton::Right, false, None).is_empty());
+    }
+
+    #[test]
     fn a_display_change_pauses_input_until_control_is_confirmed_again() {
         // The Host changes its displays: held keys are released, and nothing
         // is sent for the old layout. The Host still grants control.

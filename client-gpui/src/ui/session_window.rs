@@ -17,7 +17,9 @@ use crate::bridge::display::video_surface;
 use crate::model::frame_rate::{CUSTOM_MAX_FPS, CUSTOM_MIN_FPS, FrameRate, display_hz, step_mbps};
 use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, ScaleMode};
 use crate::model::virtual_display;
-use crate::model::viewport::{PointF, SizeF, effective_video_rect, normalized_video_point};
+use crate::model::viewport::{
+    PointF, SizeF, effective_video_rect, normalized_video_point, window_point_in_video_rect,
+};
 use crate::sync::{EffectiveSyncMode, SyncModePolicy};
 use crate::ui::controller::{AppController, NoticeLevel};
 use crate::ui::visit_card::{self, Actions};
@@ -144,6 +146,7 @@ fn accept_files<V: 'static>(
     canvas: Stateful<Div>,
     cx: &Context<V>,
     on_move: fn(&mut V, &MouseMoveEvent, &mut Window, &mut Context<V>),
+    on_exit: fn(&mut V, &mut Context<V>),
     accept: fn(&mut V, Vec<std::path::PathBuf>, &mut Context<V>),
 ) -> Stateful<Div> {
     let canvas = canvas.on_mouse_move(cx.listener(move |view, ev, window, cx| {
@@ -151,6 +154,10 @@ fn accept_files<V: 'static>(
             on_move(view, ev, window, cx);
         }
     }));
+    // Leaving the canvas (title bar, HUD, or outside the window) delivers no
+    // mouse-move to `on_move`; without this exit, the last in-video position
+    // would keep the local macOS cursor hidden.
+    let canvas = canvas.on_mouse_exit(cx.listener(move |view, _, _, cx| on_exit(view, cx)));
     canvas.on_drop(cx.listener(move |view, files: &ExternalPaths, _, cx| {
         accept(view, files.paths().to_vec(), cx);
     }))
@@ -524,12 +531,16 @@ impl SessionWindowView {
         }
     }
 
-    fn handle_canvas_mouse_move(
+    /// Real canvas boundary: map a window point into canvas coordinates and
+    /// test it against the displayed video rect. `on_mouse_exit` cannot do
+    /// this — GPUI only delivers `MouseExited` for the window, so moving
+    /// within the window onto the title bar or HUD fires no exit at all.
+    fn canvas_pointer_state(
         &mut self,
-        event: &MouseMoveEvent,
+        position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> (bool, PointF) {
         let titlebar_vis = self
             .controller
             .read(cx)
@@ -541,8 +552,35 @@ impl SessionWindowView {
             height: (f64::from(vp.height) - if titlebar_vis { TITLEBAR_HEIGHT } else { 0.0 })
                 .max(1.0),
         };
+        let pt = self.window_point_to_canvas(position, titlebar_vis);
+        let (vw, vh, scale_mode) = {
+            let ctrl = self.controller.read(cx);
+            match &ctrl.current_frame {
+                Some(f) => (f.width, f.height, ctrl.scale_mode),
+                None => (0, 0, ctrl.scale_mode),
+            }
+        };
+        let in_video = window_point_in_video_rect(
+            PointF {
+                x: f64::from(position.x),
+                y: f64::from(position.y),
+            },
+            if titlebar_vis { TITLEBAR_HEIGHT } else { 0.0 },
+            self.canvas_size,
+            vw,
+            vh,
+            scale_mode,
+        );
+        (in_video, pt)
+    }
 
-        let pt = self.window_point_to_canvas(event.position, titlebar_vis);
+    fn handle_canvas_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (in_video, pt) = self.canvas_pointer_state(event.position, window, cx);
         let local_drag = event.pressed_button.is_some()
             && !self.controller.read(cx).input_controller.pointer_down();
 
@@ -553,9 +591,6 @@ impl SessionWindowView {
                 None => (0, 0, ctrl.scale_mode),
             }
         };
-
-        let video_rect = effective_video_rect(self.canvas_size, vw, vh, scale_mode);
-        let in_video = pt.y >= 0.0 && video_rect.contains(pt);
 
         self.controller.update(cx, |ctrl, _| {
             ctrl.update_pointer_state(in_video, false);
@@ -2528,6 +2563,7 @@ impl Render for SessionWindowView {
         }
 
         div()
+            .id("session-window-root")
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
@@ -2577,6 +2613,22 @@ impl Render for SessionWindowView {
                     });
                     window.remove_window();
                 }
+            }))
+            // Every move inside the window, including onto the title bar
+            // and HUD, which no canvas handler or MouseExited ever sees.
+            // Only the video-rect flag is updated here; the HUD flag is
+            // owned by the HUD hover handler.
+            .on_mouse_move(cx.listener(
+                |this, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>| {
+                    let (in_video, _) = this.canvas_pointer_state(ev.position, window, cx);
+                this.controller
+                    .update(cx, |ctrl, _| ctrl.set_pointer_in_video(in_video));
+            }))
+            // Leaving the window entirely (another monitor, another app, or
+            // a pop-up outside it) must restore the local cursor even if no
+            // canvas or activation event reports the exit.
+            .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                this.controller.update(cx, |ctrl, _| ctrl.pointer_left_window())
             }))
             .when(titlebar_visible, |root| {
                 root.child(self.render_titlebar(cx))
@@ -2667,6 +2719,23 @@ impl Render for SessionWindowView {
                                 MouseButton::Middle,
                                 cx.listener(Self::handle_canvas_mouse_up),
                             )
+                            // Released on the title bar, HUD, or outside the
+                            // window: the input layer is not hovered, so
+                            // on_mouse_up never fires. handle_mouse_button
+                            // only releases a held button, so a release that
+                            // already landed cannot be sent twice.
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(Self::handle_canvas_mouse_up),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Right,
+                                cx.listener(Self::handle_canvas_mouse_up),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Middle,
+                                cx.listener(Self::handle_canvas_mouse_up),
+                            )
                             .map(|canvas| {
                                 #[cfg(target_os = "linux")]
                                 let canvas = navigation_buttons(canvas, cx,
@@ -2675,7 +2744,16 @@ impl Render for SessionWindowView {
                             })
                             .on_scroll(cx.listener(Self::handle_canvas_scroll))
                             .map(|canvas| {
-                                accept_files(canvas, cx, Self::handle_canvas_mouse_move, |this, paths, cx| {
+                                accept_files(
+                                    canvas,
+                                    cx,
+                                    Self::handle_canvas_mouse_move,
+                                    |this, cx| {
+                                        this.controller.update(cx, |ctrl, _| {
+                                            ctrl.pointer_left_window()
+                                        })
+                                    },
+                                    |this, paths, cx| {
                                     this.controller.update(cx, |ctrl, cx| {
                                         ctrl.drop_files_on_desktop(paths, cx);
                                     });

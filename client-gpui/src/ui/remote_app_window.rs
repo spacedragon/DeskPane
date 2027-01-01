@@ -328,6 +328,7 @@ impl RemoteAppWindowView {
             } else {
                 this.presentation.clear();
                 this.set_cursor_hidden(false, cx);
+                this.cursor.invalidate();
                 this.session.release_all_input("window_blur");
                 this.session.set_control_active(false, "window_blur");
             }
@@ -1025,6 +1026,7 @@ impl Render for RemoteAppWindowView {
                                     cx.notify();
                                 }))
                                 .on_mouse_move(cx.listener(|this, _, _, cx| {
+                                    this.controller.update(cx, |ctrl, _| ctrl.consume_pending_cursor_restore());
                                     if this.cursor.moved_inside() {
                                         cx.notify();
                                     }

@@ -240,9 +240,11 @@ unsafe extern "C" {
     fn dp_mac_audio_retry_permission(handle: *mut c_void);
     fn dp_mac_audio_refresh_devices(handle: *mut c_void);
     fn dp_mac_set_window_active(handle: *mut c_void, active: u8);
-    fn dp_mac_set_cursor_hidden(handle: *mut c_void, hidden: u8);
+    fn dp_mac_set_cursor_hidden(handle: *mut c_void, hidden: u8, generation: u64);
     #[cfg(all(test, deskpane_isolated_tests))]
     fn dp_mac_test_cursor_hidden(handle: *mut c_void) -> u8;
+    #[cfg(all(test, deskpane_isolated_tests))]
+    fn dp_mac_test_cursor_position(handle: *mut c_void, inside: u8) -> u8;
     fn dp_mac_set_key_capture(handle: *mut c_void, active: u8, forward_system_shortcuts: u8);
 
     #[cfg(deskpane_isolated_tests)]
@@ -322,6 +324,18 @@ extern "C" fn on_mac_event(user_data: *mut c_void, event_kind: i32, payload_cstr
         .to_string_lossy()
         .into_owned();
     let shared = unsafe { &*(user_data as *const SharedBridgeState) };
+
+    // Record a native cursor restore synchronously, in event order, so a
+    // GPUI pointer move dispatched after the restore sees the boundary
+    // before the async bridge-event task runs.
+    if event_kind == 5 && payload.starts_with("cursor_restored_outside_window:") {
+        if let Some(generation) = payload
+            .rsplit_once(':')
+            .and_then(|(_, seq)| seq.parse::<u64>().ok())
+        {
+            shared.note_cursor_restore(generation);
+        }
+    }
 
     let ev = match event_kind {
         1 => serde_json::from_str::<VideoSignalSnapshot>(&payload)
@@ -940,8 +954,13 @@ impl NativeBridge {
         unsafe { dp_mac_test_cursor_hidden(self.handle) != 0 }
     }
 
-    pub fn set_cursor_hidden(&self, hidden: bool) {
-        unsafe { dp_mac_set_cursor_hidden(self.handle, u8::from(hidden)) };
+    #[cfg(all(test, deskpane_isolated_tests))]
+    pub(crate) fn test_cursor_position(&self, inside: bool) -> u8 {
+        unsafe { dp_mac_test_cursor_position(self.handle, u8::from(inside)) }
+    }
+
+    pub fn set_cursor_hidden(&self, hidden: bool, generation: u64) {
+        unsafe { dp_mac_set_cursor_hidden(self.handle, u8::from(hidden), generation) };
     }
 
     pub fn set_key_capture(&self, active: bool, forward_system_shortcuts: bool) {

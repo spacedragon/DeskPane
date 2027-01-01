@@ -185,6 +185,28 @@ fn cursor_presentation_safety_invariants() {
 }
 
 #[test]
+fn cursor_presentation_fast_exit_and_local_synced() {
+    let mut cur = CursorPresentationState::default();
+    cur.host_connected = true;
+    cur.control_active = true;
+    cur.window_focused = true;
+    for _ in 0..3 {
+        cur.pointer_in_video_rect = true;
+        assert_eq!(cur.appearance(), LocalCursorAppearance::Hidden);
+        cur.clear_pointer();
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        cur.clear_pointer();
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+    }
+    cur.mode = CursorMode::LocalSynced;
+    cur.pointer_in_video_rect = true;
+    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+    cur.reset_for_session_end();
+    assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+    assert_eq!(cur.mode, CursorMode::LocalSynced);
+}
+
+#[test]
 fn viewport_letterbox_and_normalized_mapping() {
     // 16:9 4K frame inside a 1440x1000 container -> letterboxed top/bottom.
     let container = SizeF {

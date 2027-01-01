@@ -212,6 +212,8 @@ CASES = {
         "desktop_exit_stops_media_and_releases_input_before_display_removal",
         "closing_an_unconfirmed_virtual_display_removes_only_that_request",
         "remote_cursor_owner_survives_late_blur_desktop_exit_and_reactivation",
+        "cursor_handoff_rejects_an_outside_hide_and_consumes_restore_before_reentry",
+        "cursor_handoffs_between_desktop_and_app_keep_the_displayed_mode",
         "automatic_redial_keeps_a_hotplugged_card_cursor_independent_of_network_video",
         "display_edits_long_errors_keep_the_switch_clickable",
         "display_edits_retry_first_replace_after_a_failed_rollback",

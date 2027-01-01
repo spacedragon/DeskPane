@@ -1193,9 +1193,14 @@ fn remote_cursor_owner_survives_late_blur_desktop_exit_and_reactivation() {
         first.hidden.set(true);
         c.set_remote_cursor_hidden(&first, "host", true);
         check_cursor(c, true);
+        let old = c.cursor_visibility.generation();
         second.moved_inside();
         second.hidden.set(true);
         c.set_remote_cursor_hidden(&second, "host", true);
+        let current = c.cursor_visibility.generation();
+        assert!(current > old);
+        assert!(!first.over_frame.get() && !first.hidden.get());
+        c.native_cursor_restored_outside_window(old);
         c.set_remote_cursor_hidden(&first, "host", false);
         c.set_session_window_focused(false);
         check_cursor(c, true);
@@ -1205,10 +1210,11 @@ fn remote_cursor_owner_survives_late_blur_desktop_exit_and_reactivation() {
         check_cursor(c, true);
         c.exit_desktop_session("test", cx);
         check_cursor(c, true);
-        for event in ["cursor_restored_outside_window", "resign_active"] {
+        assert_eq!(c.cursor_visibility.generation(), current);
+        for event in [format!("cursor_restored_outside_window:{current}"), "resign_active".into()] {
             // Both notifications arrive after the native side restored the arrow.
-            c.bridge.set_cursor_hidden(false);
-            c.handle_bridge_event(crate::bridge::BridgeEvent::WindowEvent(event.into()), cx);
+            c.bridge.set_cursor_hidden(false, c.cursor_visibility.generation());
+            c.handle_bridge_event(crate::bridge::BridgeEvent::WindowEvent(event.clone()), cx);
             check_cursor(c, false);
             assert!(!second.hidden.get());
             if event == "resign_active" {
@@ -1223,6 +1229,132 @@ fn remote_cursor_owner_survives_late_blur_desktop_exit_and_reactivation() {
         }
         c.set_remote_cursor_hidden(&second, "host", false);
         check_cursor(c, false);
+    });
+}
+
+#[test]
+fn cursor_handoffs_between_desktop_and_app_keep_the_displayed_mode() {
+    use crate::transport::media::EMBEDDED_CURSOR_TAG;
+    use crate::ui::controller::RemoteCursor;
+    use std::rc::Rc;
+    offline(|c, _, _| {
+        let _client = display_client(c);
+        c.input_controller.set_host_state(true, true);
+        c.set_control_state(Mode::Controlling);
+        c.host_local_synced_cursor = true;
+        c.video_router.network_video_active = true;
+        c.stream.legacy = false;
+        c.hud_visible = false;
+        c.set_session_window_focused(true);
+        c.stream.update(deskpane_protocol::VideoHealth {
+            epoch: 7, latest: Some(1), input_epoch: Some(55), ordinary: Some(true),
+            repair: false, preview: None, window: None,
+        }, Instant::now(), 0);
+        c.stream.draw_without_window(EMBEDDED_CURSOR_TAG | (7 << 16) | 1);
+        c.update_pointer_state(true, false);
+        let desktop = c.cursor_visibility.generation();
+        assert!(c.bridge.test_cursor_hidden());
+        let app = Rc::new(RemoteCursor::default());
+        app.moved_inside();
+        app.hidden.set(true);
+        c.set_remote_cursor_hidden(&app, "host", true);
+        assert_eq!(c.cursor_visibility.generation(), desktop + 1);
+        c.native_cursor_restored_outside_window(desktop);
+        assert!(app.hidden.get() && c.bridge.test_cursor_hidden());
+        c.set_pointer_in_video(true);
+        assert_eq!(c.cursor_visibility.generation(), desktop + 2);
+        assert!(!app.hidden.get() && !app.over_frame.get());
+        c.set_remote_cursor_hidden(&app, "host", false);
+        c.native_cursor_restored_outside_window(desktop + 1);
+        c.force_cursor_visibility();
+        assert!(c.bridge.test_cursor_hidden());
+        c.stream.draw_without_window((7 << 16) | 2);
+        c.force_cursor_visibility();
+        assert!(!c.bridge.test_cursor_hidden());
+    });
+}
+
+#[test]
+fn cursor_handoff_rejects_an_outside_hide_and_consumes_restore_before_reentry() {
+    use crate::ui::controller::RemoteCursor;
+    use std::rc::Rc;
+    offline(|c, cx, _| {
+        let a = Rc::new(RemoteCursor::default());
+        let b = Rc::new(RemoteCursor::default());
+        let claim = |c: &mut AppController, cursor: &Rc<RemoteCursor>| {
+            c.consume_pending_cursor_restore();
+            if cursor.moved_inside() {
+                assert!(!cursor.hidden.replace(true));
+                c.set_remote_cursor_hidden(cursor, "host", true);
+            }
+        };
+        claim(c, &a);
+        let first = c.cursor_visibility.generation();
+        assert_eq!(c.bridge.test_cursor_position(true), 2);
+        claim(c, &b);
+        let second = c.cursor_visibility.generation();
+        assert_eq!(second, first + 1);
+        assert!(c.bridge.test_cursor_hidden());
+        c.native_cursor_restored_outside_window(first);
+        assert!(b.hidden.get() && c.bridge.test_cursor_hidden());
+
+        // Lose all exit events, then reassert a hide while outside. Even
+        // though Swift was already hidden it must remove both monitors.
+        assert_eq!(c.bridge.test_cursor_position(false), 2);
+        c.force_cursor_visibility();
+        assert!(!c.bridge.test_cursor_hidden());
+        assert_eq!(c.bridge.test_cursor_position(true), 0);
+        assert_eq!(*c.bridge.shared().cursor_restore_pending.lock(), Some(second));
+        // Re-enter before the queued event. No extra motion is needed.
+        claim(c, &b);
+        let third = c.cursor_visibility.generation();
+        assert_eq!(third, second + 1);
+        assert_eq!(c.bridge.test_cursor_position(true), 2);
+        c.handle_bridge_event(crate::bridge::BridgeEvent::WindowEvent(
+            format!("cursor_restored_outside_window:{second}"),
+        ), cx);
+        claim(c, &b);
+        assert_eq!(c.cursor_visibility.generation(), third);
+        assert!(c.bridge.test_cursor_hidden());
+
+        c.bridge.test_cursor_position(false);
+        c.force_cursor_visibility();
+        c.consume_pending_cursor_restore();
+        assert!(!b.hidden.get() && !b.over_frame.get());
+        // A cursor update over chrome or a stale hover is not a video hit.
+        use crate::model::viewport::{PointF, SizeF, window_point_in_video_rect};
+        use crate::model::state::ScaleMode;
+        for y in [20., 94., 790.] {
+            let hit = window_point_in_video_rect(
+                PointF { x: 500., y }, 44., SizeF { width: 1000., height: 800. },
+                1920, 1080, ScaleMode::FitWindow,
+            );
+            assert!(!hit);
+            assert_eq!(c.bridge.test_cursor_position(true), 0);
+            c.set_pointer_in_video(hit);
+            b.hover(true);
+            c.sync_cursor_visibility();
+            assert!(!b.over_frame.get() && !c.bridge.test_cursor_hidden());
+            assert_eq!(c.cursor_visibility.generation(), third);
+            assert!(c.bridge.shared().take_pending_cursor_restore().is_none());
+        }
+        // Reject a fresh hide too. Its callback must not trigger another
+        // hide while the window's old hover decision is cached.
+        c.bridge.test_cursor_position(false);
+        claim(c, &b);
+        let rejected = c.cursor_visibility.generation();
+        assert_eq!(rejected, third + 1);
+        assert!(!c.bridge.test_cursor_hidden());
+        c.native_cursor_restored_outside_window(rejected);
+        for _ in 0..3 {
+            c.sync_cursor_visibility();
+            assert_eq!(c.cursor_visibility.generation(), rejected);
+            assert!(c.bridge.shared().take_pending_cursor_restore().is_none());
+        }
+        assert_eq!(c.bridge.test_cursor_position(true), 0);
+        claim(c, &b);
+        assert_eq!(c.cursor_visibility.generation(), rejected + 1);
+        assert!(c.bridge.test_cursor_hidden());
     });
 }
 

@@ -490,6 +490,12 @@ pub struct SharedBridgeState {
     pub slots: RwLock<HashMap<u16, Arc<Mutex<FrameSlotState>>>>,
     pub frame_wakeup_tx: Sender<()>,
     pub event_tx: Sender<BridgeEvent>,
+    /// Native cursor restore recorded synchronously by the macOS event
+    /// callback, before the async bridge-event task runs. GPUI pointer
+    /// handlers consume it first, so a move dispatched after the restore
+    /// (including a direct re-entry with no intervening exit) sees the
+    /// restore boundary in event order.
+    pub cursor_restore_pending: Mutex<Option<u64>>,
 }
 
 impl SharedBridgeState {
@@ -507,6 +513,17 @@ impl SharedBridgeState {
         self.slot_for(0)
     }
 
+    /// Record a native cursor restore synchronously from the event callback.
+    /// The async `BridgeEvent` still follows as a fallback; consuming the
+    /// pending value first makes the later copy a no-op via generation.
+    pub fn note_cursor_restore(&self, generation: u64) {
+        *self.cursor_restore_pending.lock() = Some(generation);
+    }
+
+    pub fn take_pending_cursor_restore(&self) -> Option<u64> {
+        self.cursor_restore_pending.lock().take()
+    }
+
     /// Shared state plus the wakeup and event receivers the controller polls.
     fn create() -> (Arc<Self>, Receiver<()>, Receiver<BridgeEvent>) {
         let (frame_wakeup_tx, frame_wakeup_rx) = async_channel::bounded::<()>(1);
@@ -517,6 +534,7 @@ impl SharedBridgeState {
             slots: RwLock::new(initial_slots),
             frame_wakeup_tx,
             event_tx,
+            cursor_restore_pending: Mutex::new(None),
         });
         (shared, frame_wakeup_rx, event_rx)
     }
@@ -586,5 +604,19 @@ pub fn format_fourcc(fourcc: u32) -> String {
         String::from_utf8_lossy(&bytes).into_owned()
     } else {
         format!("0x{fourcc:08x}")
+    }
+}
+
+#[cfg(test)]
+mod shared_state_tests {
+    use super::*;
+
+    #[test]
+    fn pending_cursor_restore_is_taken_exactly_once() {
+        let (shared, _wake_rx, _event_rx) = SharedBridgeState::create();
+        assert_eq!(shared.take_pending_cursor_restore(), None);
+        shared.note_cursor_restore(3);
+        assert_eq!(shared.take_pending_cursor_restore(), Some(3));
+        assert_eq!(shared.take_pending_cursor_restore(), None);
     }
 }
