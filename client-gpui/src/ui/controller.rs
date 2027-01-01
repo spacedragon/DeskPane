@@ -935,7 +935,7 @@ impl AppController {
         self.finish_desktop_session("app_quit");
         self.session_window = None;
         self.session_started_at = None;
-        self.bridge.set_cursor_hidden(false);
+        self.bridge.set_cursor_hidden(false, self.cursor_visibility.generation());
         self.cursor_visibility.note_unhidden();
         self.bridge.set_key_capture(false, false);
         self.bridge.stop_video();
@@ -2191,8 +2191,12 @@ impl AppController {
                 "become_active" => {
                     self.audio_snapshot = self.bridge.audio_snapshot();
                 }
-                "cursor_restored_outside_window" => {
-                    self.native_cursor_restored_outside_window();
+                kind if kind.starts_with("cursor_restored_outside_window:") => {
+                    if let Some(generation) =
+                        kind.rsplit_once(':').and_then(|(_, seq)| seq.parse::<u64>().ok())
+                    {
+                        self.native_cursor_restored_outside_window(generation);
+                    }
                 }
                 _ => {}
             },
@@ -3349,7 +3353,7 @@ impl AppController {
         self.cursor_state.reset_for_session_end();
 
         self.sync_native_control_hooks();
-        self.bridge.set_cursor_hidden(false);
+        self.bridge.set_cursor_hidden(false, self.cursor_visibility.generation());
         self.bridge.set_key_capture(false, false);
         self.cursor_visibility.note_unhidden();
         self.last_key_capture = (false, self.forward_system_shortcuts);
@@ -4592,18 +4596,25 @@ impl AppController {
     }
 
     /// The Swift fallback restored the system cursor because the pointer
-    /// left the key window, with no GPUI exit or focus change. Clear the
-    /// stale pointer position and invalidate the cached hide state so the
-    /// next confirmed in-video movement hides exactly once.
-    pub fn native_cursor_restored_outside_window(&mut self) {
+    /// left the key window, with no GPUI exit or focus change. The hide
+    /// generation decides whether this restore is current; a re-entry
+    /// confirmed before it arrived is preserved and re-hidden by the sync.
+    pub fn native_cursor_restored_outside_window(&mut self, generation: u64) {
         self.cursor_state
-            .on_native_restore_outside_window(&mut self.cursor_visibility);
+            .on_native_restore_outside_window(generation, &mut self.cursor_visibility);
         self.sync_native_control_hooks();
     }
 
     pub fn update_pointer_state(&mut self, in_video_rect: bool, over_hud: bool) {
+        self.cursor_state.record_pointer_update(in_video_rect, over_hud);
+        self.sync_native_control_hooks();
+    }
+
+    /// Root-window move: update only the video-rect flag, preserving the
+    /// HUD flag that the HUD's own hover handler owns.
+    pub fn set_pointer_in_video(&mut self, in_video_rect: bool) {
         self.cursor_state.pointer_in_video_rect = in_video_rect;
-        self.cursor_state.pointer_over_hud = over_hud;
+        self.cursor_state.pointer_epoch = self.cursor_state.pointer_epoch.saturating_add(1);
         self.sync_native_control_hooks();
     }
 
@@ -4817,7 +4828,9 @@ impl AppController {
     /// the window was inactive.
     fn force_cursor_visibility(&mut self) {
         let hidden = self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
-        self.bridge.set_cursor_hidden(self.cursor_visibility.force(hidden));
+        let (hidden, generation) =
+            self.cursor_visibility.force(hidden, self.cursor_state.pointer_epoch);
+        self.bridge.set_cursor_hidden(hidden, generation);
     }
 
     pub fn sync_native_control_hooks(&mut self) {
@@ -4832,8 +4845,10 @@ impl AppController {
             self.cursor_state.pointer_in_video_rect = false;
         }
         let should_hide_cursor = self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
-        if let Some(hidden) = self.cursor_visibility.update(should_hide_cursor) {
-            self.bridge.set_cursor_hidden(hidden);
+        if let Some((hidden, generation)) =
+            self.cursor_visibility.update(should_hide_cursor, self.cursor_state.pointer_epoch)
+        {
+            self.bridge.set_cursor_hidden(hidden, generation);
         }
 
         let should_capture_keys =

@@ -240,7 +240,7 @@ unsafe extern "C" {
     fn dp_mac_audio_retry_permission(handle: *mut c_void);
     fn dp_mac_audio_refresh_devices(handle: *mut c_void);
     fn dp_mac_set_window_active(handle: *mut c_void, active: u8);
-    fn dp_mac_set_cursor_hidden(handle: *mut c_void, hidden: u8);
+    fn dp_mac_set_cursor_hidden(handle: *mut c_void, hidden: u8, generation: u64);
     fn dp_mac_set_key_capture(handle: *mut c_void, active: u8, forward_system_shortcuts: u8);
 
     #[cfg(deskpane_isolated_tests)]
@@ -933,8 +933,8 @@ impl NativeBridge {
         unsafe { dp_mac_set_window_active(self.handle, u8::from(active)) };
     }
 
-    pub fn set_cursor_hidden(&self, hidden: bool) {
-        unsafe { dp_mac_set_cursor_hidden(self.handle, u8::from(hidden)) };
+    pub fn set_cursor_hidden(&self, hidden: bool, generation: u64) {
+        unsafe { dp_mac_set_cursor_hidden(self.handle, u8::from(hidden), generation) };
     }
 
     pub fn set_key_capture(&self, active: bool, forward_system_shortcuts: bool) {

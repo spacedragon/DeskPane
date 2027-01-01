@@ -273,7 +273,7 @@ impl NativeBridge {
     pub fn set_window_active(&self, active: bool) {
         self.audio.prefs(|p| p.window_active = active);
     }
-    pub fn set_cursor_hidden(&self, _hidden: bool) {}
+    pub fn set_cursor_hidden(&self, _hidden: bool, _generation: u64) {}
     pub fn set_key_capture(&self, _active: bool, _system_shortcuts: bool) {}
     pub fn clipboard_change_count() -> i64 {
         match &*CLIPBOARD.lock() {
