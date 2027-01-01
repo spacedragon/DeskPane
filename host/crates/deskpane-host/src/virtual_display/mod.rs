@@ -1054,15 +1054,13 @@ impl Manager {
                     .unwrap_or_else(|| lease.recovery_mode());
                 lease.rollback_mode = Some(previous);
             }
-            // A retry may already have cleared the old recovery record.
-            let switching_to_extend = want == Extend && self.lease.as_ref().is_some_and(|l| l.requested_layout != Extend);
             self.extend()?;
             if want == ReplaceOnly {
                 let saved = self.capture_topology(ReplaceOnly)?;
                 self.record_topology(saved)?;
-            } else if switching_to_extend && !self.ours()?.primary {
-                // The final restart or mode change can promote our display.
-                // Protect the restored desktop, including the user's edits.
+            } else if want == Extend && self.lease.is_some() && !self.ours()?.primary {
+                // Resizing an existing extension can also promote our display.
+                // Protect the current desktop, including the user's edits.
                 let saved = self.capture_topology(Extend)?;
                 self.record_topology(saved)?;
             }
@@ -1072,10 +1070,18 @@ impl Manager {
         }
 
         if want == Extend {
-            self.set_own_mode(mode)?;
+            let changed = self.set_own_mode(mode);
             if self.saved.is_some() {
-                self.extend()?;
+                if changed.is_err() {
+                    // The virtual output may have vanished. Restore only the
+                    // physical layout and preserve the original mode error.
+                    self.give_back(true)?;
+                    self.clear_restored()?;
+                } else {
+                    self.extend()?;
+                }
             }
+            changed?;
             return Ok(None);
         }
 
@@ -1539,25 +1545,20 @@ impl Manager {
                     connected.iter().any(|p| p.eq_ignore_ascii_case(path))
                         && others(&all).all(|o| !o.primary && !o.device_path.eq_ignore_ascii_case(path))
                 }) => {
-                    let added = saved.has_additions(&all);
-                    saved.displays.retain(|d| d.output.primary);
-                    if added {
-                        Restore::TopologyChanged
-                    } else {
-                        // With the same monitors, positions and modes must match.
-                        // Persist the edited target before Windows can replace it
-                        // with older database settings, even across a restart.
-                        saved.displays = self.with_additions(&saved, &all, &connected)
-                            .ok_or_else(|| Failure::new(reason::RESTORE_FAILED, "cannot capture edited displays"))?;
-                        saved.applied = None;
-                        self.ledger.save(Some(&saved))?;
-                        self.saved = Some(saved.clone());
-                        Restore::Put(saved.displays.clone())
-                    }
+                    let mut primary = saved.clone();
+                    primary.displays.retain(|d| d.output.primary);
+                    let target = self.with_additions(&primary, &all, &connected)
+                        .ok_or_else(|| Failure::new(reason::RESTORE_FAILED, "cannot capture edited displays"))?;
+                    // Keep edits to original monitors durable. Newcomers stay
+                    // in the live plan, so a retry still recognizes additions.
+                    saved.displays = target.iter().filter(|d| saved.displays.iter()
+                        .any(|old| old.output.device_path == d.output.device_path))
+                        .cloned().collect();
+                    Restore::Put(target)
                 }
             plan => plan,
         };
-        let changed = plan == Restore::TopologyChanged;
+        let changed = plan == Restore::TopologyChanged || saved.has_additions(&all);
         let displays = match plan {
             Restore::Leave => {
                 tracing::info!("the other displays stay as they are now");
@@ -1566,6 +1567,15 @@ impl Manager {
             Restore::Put(displays) => Some(displays),
             Restore::TopologyChanged => self.with_additions(&saved, &all, &connected),
         };
+        // Once Windows starts changing outputs, a previous readback can no
+        // longer identify user edits. Persist the pending target first so a
+        // failed read or write (even followed by a crash) cannot revive it.
+        if saved.fallback.is_some() || (saved.layout == VirtualDisplayLayout::ReplaceOnly && saved.applied.is_some()) {
+            saved.applied = None;
+            saved.fallback = None;
+            self.ledger.save(Some(&saved))?;
+            self.saved = Some(saved.clone());
+        }
         if let Some(displays) = displays {
             let wanted: Vec<Output> = displays.iter().map(|d| d.output.clone()).collect();
             for _ in 0..2 {

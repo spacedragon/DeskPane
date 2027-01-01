@@ -23,6 +23,13 @@ pub fn fallback_modes() -> Vec<DisplayMode> {
     modes
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFailure {
+    Outputs,
+    Connected,
+}
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub adapter: Adapter,
@@ -76,6 +83,11 @@ pub struct State {
     pub fail_restore: u32,
     /// The next this many attempts to use the layout saved in Windows fail.
     pub fail_database: u32,
+    /// Fail one query after the next successful database restore.
+    #[cfg(test)]
+    pub fail_after_database: Option<ReadFailure>,
+    #[cfg(test)]
+    next_failure: Option<ReadFailure>,
     /// The next this many attempts to stop the adapter fail.
     pub fail_disable: u32,
     /// Calls to `set_enabled`, for assertions.
@@ -137,6 +149,10 @@ impl Default for State {
             ignores_replace: false,
             fail_restore: 0,
             fail_database: 0,
+            #[cfg(test)]
+            fail_after_database: None,
+            #[cfg(test)]
+            next_failure: None,
             fail_disable: 0,
             toggles: Vec::new(),
             layouts: Vec::new(),
@@ -343,6 +359,10 @@ impl Backend for MockBackend {
         #[cfg(test)]
         {
             let mut s = self.state();
+            if s.next_failure == Some(ReadFailure::Outputs) {
+                s.next_failure = None;
+                return Err(Failure::new(reason::FAILED, "cannot read restored outputs"));
+            }
             match s.layout_reads_left {
                 Some(0) => {
                     s.layout_reads_left = None;
@@ -481,6 +501,14 @@ impl Backend for MockBackend {
     }
 
     fn connected(&mut self) -> Result<Vec<String>, Failure> {
+        #[cfg(test)]
+        {
+            let mut s = self.state();
+            if s.next_failure == Some(ReadFailure::Connected) {
+                s.next_failure = None;
+                return Err(Failure::new(reason::FAILED, "cannot read connected monitors"));
+            }
+        }
         let s = self.state();
         Ok(s.physical.iter().chain(&s.off).filter(|o| o.is_monitor()).map(|o| o.device_path.clone()).collect())
     }
@@ -528,6 +556,10 @@ impl Backend for MockBackend {
         if s.fail_database > 0 {
             s.fail_database -= 1;
             return Err(Failure::new(reason::FAILED, "SetDisplayConfig refused the saved layout"));
+        }
+        #[cfg(test)]
+        {
+            s.next_failure = s.fail_after_database.take();
         }
         let connected = std::mem::take(&mut s.physical)
             .into_iter()

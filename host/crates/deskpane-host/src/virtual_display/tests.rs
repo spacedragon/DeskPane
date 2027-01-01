@@ -1851,6 +1851,168 @@ fn switching_to_extend_keeps_the_physical_primary_after_setting_the_mode() {
 }
 
 #[test]
+fn a_new_monitor_does_not_erase_an_edit_when_database_restore_is_refused() {
+    for extend in [false, true] {
+        for restart in [false, true] {
+            let mock = two_monitors();
+            let mut expected = physical_before(&mock);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("virtual_display.json");
+            let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+            let mut m = start();
+            let now = Instant::now();
+            let mode = Some(DisplayMode::new(2560, 1440, 60));
+            let active = m.request_in("mac", 1, mode, VirtualDisplayLayout::ReplaceOnly, now);
+            assert_eq!(active.state, VirtualDisplayState::Active);
+            let third = Output {
+                device_path: "third".into(), id: "DISPLAY3".into(), primary: false, x: 6400, ..monitor()
+            };
+            {
+                let mut s = mock.state();
+                s.physical[0].y = 120;
+                s.physical.push(third.clone());
+                s.fail_restore = 2;
+                s.fail_database = 1;
+            }
+            expected[1].y = 120;
+            expected.push(third);
+            let failed = m.request("mac", if extend { mode } else { None }, now);
+            assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+            let pending = FileLedger(path.clone()).saved().unwrap().unwrap();
+            if restart {
+                drop(m);
+                assert!(start().recover().unwrap());
+            } else {
+                m.tick(now + CLEANUP_RETRY * 2);
+                assert_eq!(mock.state().enabled, extend);
+                assert_eq!(mock.state().physical, expected);
+                m.shutdown();
+            }
+            assert_eq!(mock.state().physical, expected);
+            assert_eq!(pending.displays[1].output, expected[1]);
+            assert!(!mock.state().enabled);
+            assert!(!mock.state().went_dark);
+            assert!(FileLedger(path).saved().unwrap().is_none());
+        }
+    }
+}
+
+/// Reject only the new baseline after the database brings the primary back.
+struct RefuseFallback(FileLedger);
+
+impl Ledger for RefuseFallback {
+    fn enabled(&mut self) -> io::Result<bool> {
+        self.0.enabled()
+    }
+
+    fn record(&mut self, enabled: bool) -> io::Result<()> {
+        self.0.record(enabled)
+    }
+
+    fn saved(&mut self) -> io::Result<Option<Saved>> {
+        self.0.saved()
+    }
+
+    fn save(&mut self, saved: Option<&Saved>) -> io::Result<()> {
+        if saved.and_then(|s| s.fallback.as_ref()).is_some_and(|all| all.iter().any(|o| o.primary)) {
+            return Err(io::Error::other("cannot store the new fallback"));
+        }
+        self.0.save(saved)
+    }
+}
+
+#[test]
+fn unavailable_output_readback_does_not_reuse_the_previous_fallback() {
+    retry_with_missing_baseline(Some(mock::ReadFailure::Outputs));
+}
+
+#[test]
+fn unavailable_connection_readback_does_not_reuse_the_previous_fallback() {
+    retry_with_missing_baseline(Some(mock::ReadFailure::Connected));
+}
+
+#[test]
+fn a_failed_fallback_write_cannot_revive_the_old_baseline_after_a_crash() {
+    retry_with_missing_baseline(None);
+}
+
+fn retry_with_missing_baseline(read: Option<mock::ReadFailure>) {
+    for restart in [true, false] {
+        let mock = two_monitors();
+        let mut expected = physical_before(&mock);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("virtual_display.json");
+        let ledger = FileLedger(path.clone());
+        let ledger: Box<dyn Ledger> = if read.is_some() { Box::new(ledger) } else { Box::new(RefuseFallback(ledger)) };
+        let mut m = Manager::new(Box::new(mock.clone()), ledger);
+        let now = Instant::now();
+        let mode = Some(DisplayMode::new(2560, 1440, 60));
+        let active = m.request_in("mac", 1, mode, VirtualDisplayLayout::ReplaceOnly, now);
+        assert_eq!(active.state, VirtualDisplayState::Active);
+        {
+            let mut s = mock.state();
+            s.physical[0].y = 120;
+            s.fail_restore = 4;
+            s.fail_database = 1;
+            s.fail_after_database = read;
+        }
+        expected[1].y = 120;
+        let first = m.request("mac", None, now);
+        assert_eq!(first.reason.as_deref(), Some(reason::RESTORE_FAILED));
+        let first = FileLedger(path.clone()).saved().unwrap().unwrap();
+        assert_eq!(first.fallback.as_deref(), Some(&expected[1..]));
+        if !restart {
+            // If invalidating the baseline fails, no display may change yet.
+            let blocked = path.with_extension("json.tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            let retry = m.tick(m.cleanup_retry.unwrap()).expect("retry");
+            std::fs::remove_dir(blocked).unwrap();
+            assert_eq!(retry.reason.as_deref(), Some(reason::RESTORE_FAILED));
+            assert_eq!(mock.state().restores, ["record", "record", "database"]);
+            assert_eq!(FileLedger(path.clone()).saved().unwrap(), Some(first));
+        }
+        m.tick(now + CLEANUP_RETRY * 2);
+        assert_eq!(mock.state().physical[1].y, 0);
+        assert!(mock.state().physical[0].primary);
+        let pending = FileLedger(path.clone()).saved().unwrap().unwrap();
+        if restart {
+            drop(m);
+            let mut fresh = Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+            assert!(fresh.recover().unwrap());
+        } else {
+            m.tick(now + CLEANUP_RETRY * 4);
+        }
+        assert_eq!(mock.state().physical, expected);
+        assert!(pending.applied.is_none() && pending.fallback.is_none());
+        assert!(!mock.state().enabled);
+        assert!(!mock.state().went_dark);
+        assert!(FileLedger(path).saved().unwrap().is_none());
+    }
+}
+
+#[test]
+fn resizing_an_existing_extension_keeps_the_physical_primary() {
+    let mock = two_monitors();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("virtual_display.json");
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+    let now = Instant::now();
+    let active = m.request("mac", Some(DisplayMode::new(2560, 1440, 60)), now);
+    assert_eq!(active.state, VirtualDisplayState::Active);
+    mock.state().physical[1].y = 120;
+    let expected = physical_before(&mock);
+    mock.state().primary_after_mode = true;
+    let mode = DisplayMode::new(3840, 2160, 60);
+    let resized = m.request("mac", Some(mode), now);
+    assert_eq!(resized.state, VirtualDisplayState::Active);
+    assert!(resized.actual.unwrap().matches(&mode));
+    assert_eq!(mock.state().physical, expected);
+    m.shutdown();
+    assert_eq!(mock.state().physical, expected);
+    assert!(FileLedger(path).saved().unwrap().is_none());
+}
+
+#[test]
 fn adding_a_monitor_during_replacement_does_not_block_adapter_shutdown() {
     for (refusals, moved_during_visit) in [(0, false), (2, false), (0, true), (2, true)] {
         let mock = two_monitors();
