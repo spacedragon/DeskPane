@@ -3034,7 +3034,7 @@ impl Drop for ActiveVideoStream {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) struct ControlProbe {
     sink: VideoSink,
     gate: Arc<Mutex<Gate>>,
@@ -3044,7 +3044,7 @@ pub(crate) struct ControlProbe {
     _status: mpsc::UnboundedReceiver<(u32, VideoStreamStatus)>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 impl ControlProbe {
     pub(crate) fn new() -> Self {
         let (frames, frames_rx) = mpsc::channel(16);
