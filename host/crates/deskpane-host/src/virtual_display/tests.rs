@@ -2359,6 +2359,72 @@ fn a_moved_secondary_survives_database_fallback_when_rejoining_the_primary() {
 }
 
 #[test]
+fn database_readback_timeout_preserves_later_edits_on_retry_and_restart() {
+    for failed_reads in 31..=33 {
+        for restart in [false, true] {
+            check_database_readback(failed_reads, restart);
+        }
+    }
+}
+
+fn check_database_readback(failed_reads: usize, restart: bool) {
+    let mock = two_monitors();
+    // The database does not have the original primary's exact refresh rate.
+    // Recovery still has work to do after merging the secondary edit.
+    mock.state().physical[0].refresh_millihz = 59_951;
+    let mut expected = physical_before(&mock);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("virtual_display.json");
+    let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+    let mut m = start();
+    let now = Instant::now();
+    let mode = Some(DisplayMode::new(2560, 1440, 60));
+    let active = m.request_in("mac", 1, mode, VirtualDisplayLayout::ReplaceOnly, now);
+    assert_eq!(active.state, VirtualDisplayState::Active);
+    {
+        let mut s = mock.state();
+        s.fail_restore = 2;
+        s.fail_after_database = Some(mock::ReadFailure::Connected);
+        s.fail_reads_before_connection = failed_reads;
+    }
+    let failed = m.request("mac", None, now);
+    assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+    let waiting = FileLedger(path.clone()).saved().unwrap().unwrap();
+    assert!(waiting.awaiting_observation);
+    assert!(waiting.fallback.is_none());
+    assert!(waiting.applied.is_none());
+    // The database loop uses 30 reads and the pending status uses one.
+    // Each failed cleanup retry also polls once to report its status.
+    if failed_reads > 31 {
+        assert_eq!(m.tick(m.cleanup_retry.unwrap()).unwrap().state, VirtualDisplayState::Failed);
+    }
+    let failed = m.tick(m.cleanup_retry.unwrap()).unwrap();
+    assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+    assert_eq!(mock.state().restores, ["record", "record", "database"]);
+    assert!(mock.state().enabled);
+    let observed = physical_before(&mock);
+    assert_eq!(observed[0].refresh_millihz, 60_000);
+    let pending = FileLedger(path.clone()).saved().unwrap().unwrap();
+    assert!(!pending.awaiting_observation);
+    assert_eq!(pending.fallback, Some(observed));
+    assert!(pending.applied.is_none());
+    mock.state().physical[1].y = 240;
+    expected[1].y = 240;
+    if restart {
+        drop(m);
+        assert!(start().recover().unwrap());
+    } else {
+        assert_eq!(m.tick(m.cleanup_retry.unwrap()).unwrap().state, VirtualDisplayState::Off);
+    }
+    assert_eq!(mock.state().physical, expected, "failed reads: {failed_reads}, restart: {restart}");
+    assert_eq!(mock.state().restores, ["record", "record", "database", "record"]);
+    assert!(!mock.state().enabled);
+    assert!(!mock.state().went_dark);
+    assert!(!FileLedger(path.clone()).enabled().unwrap());
+    assert!(FileLedger(path).saved().unwrap().is_none());
+}
+
+#[test]
 fn a_refused_database_restore_preserves_later_edits_to_the_secondary() {
     for action in ["retry", "restart", "second failure", "extend"] {
         retry_after_secondary_edit(action, true);

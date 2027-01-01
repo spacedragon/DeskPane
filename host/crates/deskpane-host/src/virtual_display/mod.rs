@@ -1666,11 +1666,15 @@ impl Manager {
             }
             self.backend.pause(Duration::from_millis(100));
         }
+        self.await_observation()?;
+        Err(Failure::new(reason::RESTORE_FAILED, "cannot read displays after restoration"))
+    }
+
+    fn await_observation(&mut self) -> Result<(), Failure> {
         if let Some(saved) = self.saved.as_mut() {
             saved.awaiting_observation = true;
-            self.persist_observation()?;
         }
-        Err(Failure::new(reason::RESTORE_FAILED, "cannot read displays after restoration"))
+        self.persist_observation()
     }
 
     /// A status poll or reconnect can see the desktop before the next retry.
@@ -1886,6 +1890,9 @@ impl Manager {
         }
         if let Some(after) = last {
             self.record_fallback(&after)?;
+        } else {
+            // Windows accepted the database layout, but we never saw it.
+            self.await_observation()?;
         }
         Err(dark("the connected displays did not return".into()))
     }
