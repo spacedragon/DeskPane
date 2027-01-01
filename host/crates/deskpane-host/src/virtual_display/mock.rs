@@ -92,6 +92,9 @@ pub struct State {
     /// Fail the first connection query following a mode change.
     #[cfg(test)]
     pub fail_connected_after_mode: bool,
+    /// Fail this many output reads before the injected connection error.
+    #[cfg(test)]
+    pub fail_reads_before_connection: usize,
     #[cfg(test)]
     restore_reads_left: Option<usize>,
     #[cfg(test)]
@@ -163,6 +166,8 @@ impl Default for State {
             fail_after_restore: None,
             #[cfg(test)]
             fail_connected_after_mode: false,
+            #[cfg(test)]
+            fail_reads_before_connection: 0,
             #[cfg(test)]
             restore_reads_left: None,
             #[cfg(test)]
@@ -373,6 +378,10 @@ impl Backend for MockBackend {
         #[cfg(test)]
         {
             let mut s = self.state();
+            if s.next_failure == Some(ReadFailure::Connected) && s.fail_reads_before_connection > 0 {
+                s.fail_reads_before_connection -= 1;
+                return Err(Failure::new(reason::FAILED, "cannot read outputs before connection query"));
+            }
             if s.next_failure == Some(ReadFailure::Outputs) {
                 s.next_failure = None;
                 return Err(Failure::new(reason::FAILED, "cannot read restored outputs"));
