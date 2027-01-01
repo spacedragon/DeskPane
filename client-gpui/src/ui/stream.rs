@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 struct Display {
     last: Option<(VideoPresented, f64, Instant)>,
     embedded_cursor: bool,
+    presentation_delayed: bool,
     picked: Option<u16>,
     drawn: Option<VideoPresented>,
     submitted: Option<VideoPresented>,
@@ -98,31 +99,34 @@ impl Display {
         &mut self, frame: VideoPresented, tag: u64, event: SurfaceEvent,
         wake: &async_channel::Sender<()>,
     ) -> Option<f64> {
-        let previous = self.embedded_cursor;
+        let previous = (self.embedded_cursor, self.presentation_delayed);
         let shown = match event {
             SurfaceEvent::Committed => {
                 self.commit(frame);
                 return None;
             }
             #[cfg(windows)]
-            SurfaceEvent::Unconfirmed => {
+            SurfaceEvent::Unconfirmed | SurfaceEvent::Delayed => {
+                self.presentation_delayed |= matches!(event, SurfaceEvent::Delayed);
                 self.embedded_cursor = false;
                 None
             }
             SurfaceEvent::Presented(time) => {
                 if self.present_tag(frame, time, tag) {
+                    self.presentation_delayed = false;
                     Some(time)
                 } else {
                     if time.is_finite() && self.last.is_some_and(|(last, stamp, _)| {
                         last == frame && time > stamp
                     }) {
+                        self.presentation_delayed = false;
                         self.embedded_cursor = tag & crate::transport::media::EMBEDDED_CURSOR_TAG != 0;
                     }
                     None
                 }
             }
         };
-        if previous != self.embedded_cursor {
+        if previous != (self.embedded_cursor, self.presentation_delayed) {
             // Still images may never get another decoder notification.
             let _ = wake.try_send(());
         }
@@ -591,6 +595,7 @@ impl Stream {
         let previous = std::mem::take(&mut self.display);
         let mut counts = std::mem::take(&mut *previous.lock());
         counts.embedded_cursor = false;
+        counts.presentation_delayed = false;
         *self.display.lock() = counts;
     }
 
@@ -662,9 +667,12 @@ impl Stream {
         d.embedded_cursor && d.last.is_some_and(|(frame, _, _)| Some(frame.epoch) == self.epoch())
     }
 
-    pub fn observe(
+    pub fn presentation_delayed(&self) -> bool {
+        self.display.lock().presentation_delayed
+    }
+
+    pub fn surface_trace(
         &self,
-        ptr: usize,
         tag: u64,
         pts_us: u64,
         hold_ms: f64,
@@ -672,13 +680,13 @@ impl Stream {
         av_sync: &Arc<Mutex<AvSyncEngine>>,
         bridge: &Arc<NativeBridge>,
         wake: async_channel::Sender<()>,
-    ) {
+    ) -> Option<crate::bridge::SurfaceTrace> {
         let frame = VideoPresented {
             epoch: (tag >> 16) as u32,
             seq: tag as u16,
         };
         if Some(frame.epoch) != self.epoch() {
-            return;
+            return None;
         }
         let display = self.display.clone();
         let ready = (self.hevc_recovery && tag & ((1 << 60) | (1 << 61)) != 0)
@@ -687,41 +695,38 @@ impl Stream {
         let display = Arc::downgrade(&display);
         let sync_weak = Arc::downgrade(av_sync);
         let bridge_weak = Arc::downgrade(bridge);
-        crate::bridge::display::trace_surface(Some((
-            ptr,
-            Arc::new(move |event| {
-                let Some(display) = display.upgrade() else {
-                    return;
-                };
-                let mut d = display.lock();
-                let Some(time) = d.surface_event(frame, tag, event, &wake) else { return };
-                if let Some(client) = ready.as_ref().and_then(|c| c.upgrade()) {
-                    if let Some(start) = d.recovering.take() {
-                        d.repaired =
-                            Some((frame.epoch, frame.seq, start.elapsed().as_micros() as u64));
-                    }
-                    drop(d);
-                    client.send(deskpane_protocol::WireMessage::v1(
-                        deskpane_protocol::MessageBody::VideoPresented(frame),
-                    ));
-                } else {
-                    drop(d);
+        Some(Arc::new(move |event| {
+            let Some(display) = display.upgrade() else {
+                return;
+            };
+            let mut d = display.lock();
+            let Some(time) = d.surface_event(frame, tag, event, &wake) else { return };
+            if let Some(client) = ready.as_ref().and_then(|c| c.upgrade()) {
+                if let Some(start) = d.recovering.take() {
+                    d.repaired =
+                        Some((frame.epoch, frame.seq, start.elapsed().as_micros() as u64));
                 }
-                if let (Some(sync), Some(bridge)) = (sync_weak.upgrade(), bridge_weak.upgrade())
-                {
-                    let present_mac_ns = (time * 1_000_000_000.0).round() as u64;
-                    let audio_obs = bridge.network_audio_clock_snapshot();
-                    sync.lock().on_video_presented(
-                        frame.epoch,
-                        pts_us,
-                        present_mac_ns,
-                        hold_ms,
-                        audio_obs,
-                        Instant::now(),
-                    );
-                }
-            }),
-        )));
+                drop(d);
+                client.send(deskpane_protocol::WireMessage::v1(
+                    deskpane_protocol::MessageBody::VideoPresented(frame),
+                ));
+            } else {
+                drop(d);
+            }
+            if let (Some(sync), Some(bridge)) = (sync_weak.upgrade(), bridge_weak.upgrade())
+            {
+                let present_mac_ns = (time * 1_000_000_000.0).round() as u64;
+                let audio_obs = bridge.network_audio_clock_snapshot();
+                sync.lock().on_video_presented(
+                    frame.epoch,
+                    pts_us,
+                    present_mac_ns,
+                    hold_ms,
+                    audio_obs,
+                    Instant::now(),
+                );
+            }
+        }))
     }
 
     /// Only renewed by an ordered Host report. A late decoder callback
@@ -1554,49 +1559,96 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn flip_trace(s: &Stream, seq: u16, tag: u64) -> gpui_d3d11::video::SurfaceTrace {
+        let (wake, _) = async_channel::bounded(1);
+        let target = Arc::downgrade(&s.display);
+        Arc::new(move |event| {
+            if let Some(d) = target.upgrade() {
+                d.lock().surface_event(VideoPresented { epoch: 7, seq }, tag, event, &wake);
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_missing_statistics_back_off_without_authorizing_a_frame() {
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
+        use gpui_d3d11::video::PresentQueue;
+
+        for (numbered, count) in [(true, None), (true, Some(0)), (false, None)] {
+            let mut s = Stream::default();
+            let mut queue = PresentQueue::default();
+            for seq in 1..=32 {
+                s.update(health(7, seq), Instant::now(), 0);
+                s.picked(seq);
+                queue.submitted(
+                    numbered.then_some(u32::from(seq)),
+                    flip_trace(&s, seq, EMBEDDED_CURSOR_TAG),
+                );
+                queue.displayed(count, f64::from(seq));
+                assert!(s.caught_up());
+                assert!(s.receipt().is_none());
+                assert!(!s.presented_cursor());
+                assert_eq!(s.presentation_delayed(), seq >= 8);
+                let delay = queue.retry_delay().unwrap();
+                assert_eq!(delay.is_zero(), numbered && seq < 8);
+                assert!(delay <= Duration::from_millis(512));
+            }
+            // Evicted IDs cannot confirm a newer draw. No ID requires a redraw.
+            queue.displayed(Some(1), 33.);
+            assert!(s.receipt().is_none());
+            assert!(!queue.displayed(Some(32), 34.));
+            assert_eq!(s.receipt().map(|f| f.seq), numbered.then_some(32));
+            assert_eq!(s.presented_cursor(), numbered);
+            if !numbered {
+                assert_eq!(queue.retry_delay(), Some(Duration::from_millis(500)));
+                queue.submitted(Some(33), flip_trace(&s, 32, EMBEDDED_CURSOR_TAG));
+                assert!(s.receipt().is_none());
+                assert!(!queue.displayed(Some(33), 35.));
+                assert_eq!(s.receipt().unwrap().seq, 32);
+            }
+            assert!(!s.presentation_delayed());
+            assert!(queue.retry_delay().is_none());
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn flip_statistics_confirm_only_the_matching_desktop_submission() {
         use crate::transport::media::EMBEDDED_CURSOR_TAG;
-        use gpui_d3d11::video::{PresentQueue, SurfaceTrace};
+        use gpui_d3d11::video::PresentQueue;
         let mut s = Stream::default();
-        let (wake, _) = async_channel::bounded(1);
         s.update(health(7, 4), Instant::now(), 0);
-        let trace = |s: &Stream, seq, tag| -> SurfaceTrace {
-            let target = Arc::downgrade(&s.display);
-            let wake = wake.clone();
-            Arc::new(move |event| {
-                if let Some(d) = target.upgrade() {
-                    d.lock().surface_event(VideoPresented { epoch: 7, seq }, tag, event, &wake);
-                }
-            })
-        };
         let mut queue = PresentQueue::default();
-        queue.submitted(Some(10), trace(&s, 1, EMBEDDED_CURSOR_TAG));
+        queue.submitted(Some(10), flip_trace(&s, 1, EMBEDDED_CURSOR_TAG));
         assert!(!s.presented_cursor());
-        queue.submitted(Some(11), trace(&s, 2, 0));
+        queue.submitted(Some(11), flip_trace(&s, 2, 0));
         assert!(!queue.displayed(Some(11), 1.));
         assert!(!queue.displayed(Some(10), 2.));
         assert!(!s.presented_cursor());
         assert_eq!(s.display.lock().shown, 1);
 
-        queue.submitted(Some(12), trace(&s, 3, EMBEDDED_CURSOR_TAG));
+        queue.submitted(Some(12), flip_trace(&s, 3, EMBEDDED_CURSOR_TAG));
         assert!(queue.displayed(None, 3.));
         assert!(!s.presented_cursor());
         assert!(!queue.displayed(Some(12), 4.));
         assert!(s.presented_cursor());
-        queue.submitted(Some(13), trace(&s, 4, 0));
+        queue.submitted(Some(13), flip_trace(&s, 4, 0));
         for _ in 0..8 {
-            queue.displayed(None, 5.);
+            assert!(queue.displayed(None, 5.));
         }
+        assert!(s.presentation_delayed());
+        assert_eq!(s.display.lock().shown, 2);
         assert!(!queue.displayed(Some(13), 6.));
         assert!(!s.presented_cursor());
-        assert_eq!(s.display.lock().shown, 2);
+        assert!(!s.presentation_delayed());
+        assert_eq!(s.display.lock().shown, 3);
 
-        queue.submitted(Some(14), trace(&s, 4, EMBEDDED_CURSOR_TAG));
+        queue.submitted(Some(14), flip_trace(&s, 4, EMBEDDED_CURSOR_TAG));
         s.retire_presentations();
         queue.displayed(Some(14), 7.);
         assert!(!s.presented_cursor());
-        queue.submitted(None, trace(&s, 4, EMBEDDED_CURSOR_TAG));
+        queue.submitted(None, flip_trace(&s, 4, EMBEDDED_CURSOR_TAG));
         assert!(!queue.displayed(Some(14), 8.));
         assert!(!s.presented_cursor());
     }

@@ -42,10 +42,24 @@ fn identity(frame: &PixelBuffer, window: &mut Window) -> (Arc<RenderImage>, Arc<
 // GPUI runs these on the swap chain's UI thread, even if the decoder
 // never produces another frame. A closed window drops the callback.
 fn poll_display(window: &Window, surface: std::sync::Weak<VideoSurface>) {
-    window.on_next_frame(move |window, _| {
-        if surface.upgrade().is_some_and(|s| s.poll()) {
+    window.on_next_frame(move |window, cx| {
+        let Some(delay) = surface.upgrade().and_then(|s| s.poll()) else { return };
+        if delay.is_zero() {
             poll_display(window, surface);
+            return;
         }
+        window.spawn(cx, async move |cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = cx.update(|window, _| {
+                let Some(current) = surface.upgrade() else { return };
+                // A missing submission ID requires a fresh Present. When
+                // only statistics are late, leave the original flip intact.
+                if current.needs_redraw() {
+                    window.refresh();
+                }
+                poll_display(window, surface);
+            });
+        }).detach();
     });
 }
 

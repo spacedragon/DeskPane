@@ -40,7 +40,7 @@ use headless as native;
 
 pub use native::{NativeBridge, PixelBuffer, PreparedImage, SendablePixelBuffer, display};
 
-type SurfaceTrace = Arc<dyn Fn(display::SurfaceEvent) + Send + Sync>;
+pub(crate) type SurfaceTrace = Arc<dyn Fn(display::SurfaceEvent) + Send + Sync>;
 
 /// The view owns the registration for its current buffer. A renderer takes
 /// only the callback, so an in-flight drawable cannot pin a reused address.

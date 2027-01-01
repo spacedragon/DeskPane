@@ -2352,3 +2352,82 @@ fn a_visitor_returns_after_a_short_loss_of_the_network() {
     test.cable.set(false);
     test.app.connected();
 }
+
+#[cfg(windows)]
+#[test]
+fn dxgi_static_desktop_waits_for_the_ninth_sample_before_enabling_input() {
+    use crate::transport::media::EMBEDDED_CURSOR_TAG;
+    use gpui_d3d11::video::PresentQueue;
+    use std::{cell::Cell, rc::Rc};
+
+    struct Viewer {
+        ctrl: Entity<AppController>,
+        redraws: Rc<Cell<u32>>,
+    }
+    impl gpui_kit::Render for Viewer {
+        fn render(
+            &mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            // Track controller changes just like SessionWindowView. Count
+            // software redraws without generating any more DXGI submissions.
+            let _ = self.ctrl.read(cx);
+            self.redraws.set(self.redraws.get() + 1);
+            gpui_kit::div()
+        }
+    }
+
+    let mut app = App::new();
+    let mut queue = PresentQueue::default();
+    let redraws = Rc::new(Cell::new(0));
+    let _viewer = app.app.add_window(|_, _| Viewer {
+        ctrl: app.ctrl.clone(),
+        redraws: redraws.clone(),
+    });
+    let health = deskpane_protocol::VideoHealth {
+        epoch: 7,
+        latest: Some(1),
+        ordinary: Some(true),
+        input_epoch: Some(55),
+        repair: false,
+        preview: None,
+        window: None,
+    };
+    app.act(|ctrl, _| {
+        ctrl.video_router.network_video_active = true;
+        ctrl.stream.legacy = false;
+        ctrl.stream.desktop_input = true;
+        ctrl.hud_visible = true; // Keep native keyboard capture off in this headless test.
+        ctrl.input_controller.set_host_state(true, true);
+        ctrl.input_controller.set_user_control_enabled(true);
+        ctrl.input_controller.set_window_focused(true);
+        ctrl.input_controller.set_video_signal_active(false);
+        ctrl.stream.update(health, Instant::now(), 0);
+        ctrl.stream.picked(1);
+        let trace = ctrl.stream.surface_trace(
+            EMBEDDED_CURSOR_TAG | (7 << 16) | 1, 0, 0.,
+            &ctrl.host_client, &ctrl.av_sync, &ctrl.bridge,
+            ctrl.shared_video.frame_wakeup_tx.clone(),
+        ).unwrap();
+        queue.submitted(Some(8), trace);
+    });
+    // Exercise the controller's real 200 ms timer and UI notification.
+    // The host renews health but sends no new picture.
+    for sample in 1..=9 {
+        app.act(|ctrl, _| ctrl.stream.update(health, Instant::now(), 0));
+        let matched = sample == 9;
+        assert_eq!(queue.displayed(matched.then_some(8), sample as f64), !matched);
+        let before = redraws.get();
+        app.app.executor().advance_clock(Duration::from_millis(200));
+        app.app.run_until_parked();
+        assert!(redraws.get() > before);
+        app.act(|ctrl, _| {
+            assert!(ctrl.stream.caught_up());
+            assert_eq!(ctrl.stream.presentation_delayed(), sample == 8);
+            assert_eq!(ctrl.stream.receipt().map(|f| (f.epoch, f.seq)), matched.then_some((7, 1)));
+            assert_eq!(ctrl.stream.presented_cursor(), matched);
+            assert_eq!(ctrl.input_controller.video_epoch, matched.then_some(55));
+            assert_eq!(ctrl.input_controller.video_signal_active, matched);
+            assert_eq!(ctrl.input_controller.is_forwarding_active(), matched);
+        });
+    }
+}

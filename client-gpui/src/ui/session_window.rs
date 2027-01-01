@@ -2419,6 +2419,7 @@ impl Render for SessionWindowView {
         let network_selected = ctrl.is_network_video_selected();
         let network_active = ctrl.network_video_active();
         let holding = network_active && ctrl.stream.holding;
+        let delayed = current_viewer && network_active && ctrl.stream.presentation_delayed();
         let stats_profile = ctrl.profile(Surface::Session);
         let stats_state = network_active
             .then(|| stats_profile.stats_mode().detail())
@@ -2436,9 +2437,9 @@ impl Render for SessionWindowView {
                 }
                 (snapshot, detail, stats_profile.stats_position())
             });
-        if current_viewer && network_active && let Some(f) = &ctrl.current_frame {
-            ctrl.stream.observe(
-                crate::bridge::display::frame_id(&f.pixel_buffer),
+        if current_viewer && network_active
+            && let Some(f) = &ctrl.current_frame
+            && let Some(trace) = ctrl.stream.surface_trace(
                 f.sequence,
                 f.pts_us,
                 f.hold_ms,
@@ -2446,7 +2447,12 @@ impl Render for SessionWindowView {
                 &ctrl.av_sync,
                 &ctrl.bridge,
                 ctrl.shared_video.frame_wakeup_tx.clone(),
-            );
+            )
+        {
+            crate::bridge::display::trace_surface(Some((
+                crate::bridge::display::frame_id(&f.pixel_buffer),
+                trace,
+            )));
         }
         let no_desktop = ctrl.host_link().is_connected() && !ctrl.desktop_access.available;
         let signal_desc = if no_desktop {
@@ -2681,7 +2687,7 @@ impl Render for SessionWindowView {
                         ))
                     })
                     .child(file_drop_hint(drop_hint))
-                    .when(holding, |canvas| {
+                    .when(holding || delayed, |canvas| {
                         canvas.child(
                             div()
                                 .absolute()
@@ -2693,7 +2699,7 @@ impl Render for SessionWindowView {
                                 .px(px(12.))
                                 .py(px(6.))
                                 .text_size(px(13.))
-                                .child(tr::picture_stalled()),
+                                .child(if delayed { tr::waiting_for_display() } else { tr::picture_stalled() }),
                         )
                     })
                     // 3a. Live connecting status banner (visible EVEN in fullscreen pure mode!)

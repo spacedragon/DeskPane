@@ -11,6 +11,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -101,11 +102,17 @@ impl VideoSurface {
         !self.polling.swap(true, Relaxed)
     }
 
-    pub fn poll(&self) -> bool {
+    /// Zero waits for the next refresh. A positive delay keeps one timer
+    /// armed without continuously waking a static window.
+    pub fn poll(&self) -> Option<Duration> {
         let receipts = self.receipts.lock().upgrade();
-        let pending = receipts.is_some_and(|r| r.poll());
-        self.polling.store(pending, Relaxed);
-        pending
+        let next = receipts.and_then(|r| r.poll());
+        self.polling.store(next.is_some(), Relaxed);
+        next
+    }
+
+    pub fn needs_redraw(&self) -> bool {
+        self.receipts.lock().upgrade().is_some_and(|r| r.queue.lock().needs_redraw)
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -148,6 +155,8 @@ pub enum SurfaceEvent {
     Committed,
     /// No evidence of which image reached the screen. Never count as an ACK.
     Unconfirmed,
+    /// Statistics have been missing long enough to tell the user.
+    Delayed,
     /// Seconds on the QueryPerformanceCounter clock.
     Presented(f64),
 }
@@ -160,17 +169,24 @@ static OBSERVER: Mutex<Option<(usize, SurfaceTrace)>> = Mutex::new(None);
 pub struct PresentQueue {
     pending: std::collections::VecDeque<(u32, SurfaceTrace)>,
     polls: u8,
+    needs_redraw: bool,
 }
 
 impl PresentQueue {
+    const FAST_POLLS: u8 = 8;
+
     pub fn submitted(&mut self, id: Option<u32>, trace: SurfaceTrace) {
         trace(SurfaceEvent::Committed);
         let Some(id) = id.filter(|id| *id != 0) else {
+            // No statistic can identify this draw. Retry the draw itself,
+            // never associate its pixels with a previous ID.
             self.pending.clear();
-            self.polls = 0;
-            trace(SurfaceEvent::Unconfirmed);
+            self.needs_redraw = true;
+            self.polls = self.polls.saturating_add(1);
+            trace(self.missing_event());
             return;
         };
+        self.needs_redraw = false;
         if self.pending.len() == 16 {
             self.pending.pop_front();
         }
@@ -186,18 +202,30 @@ impl PresentQueue {
             self.polls = 0;
             trace(SurfaceEvent::Presented(time));
         } else {
-            self.polls += 1;
-            // Statistics can be disjoint on the first query or permanently
-            // unavailable. Fail visible and stop scheduling idle callbacks.
-            if count.is_none() || self.polls == 8 {
-                latest(SurfaceEvent::Unconfirmed);
-            }
-            if self.polls == 8 {
-                self.pending.clear();
-                self.polls = 0;
+            self.polls = self.polls.saturating_add(1);
+            if count.is_none() || self.polls >= Self::FAST_POLLS {
+                latest(self.missing_event());
             }
         }
         !self.pending.is_empty()
+    }
+
+    fn missing_event(&self) -> SurfaceEvent {
+        if self.polls >= Self::FAST_POLLS { SurfaceEvent::Delayed } else { SurfaceEvent::Unconfirmed }
+    }
+
+    /// A statistics gap is not evidence of displacement. Keep the bounded
+    /// history until a matching flip, eviction by newer draws or chain teardown.
+    pub fn retry_delay(&self) -> Option<Duration> {
+        if self.needs_redraw {
+            Some(Duration::from_millis(500))
+        } else if self.pending.is_empty() {
+            None
+        } else if self.polls < Self::FAST_POLLS {
+            Some(Duration::ZERO)
+        } else {
+            Some(Duration::from_millis(32 << (self.polls - Self::FAST_POLLS).min(4)))
+        }
     }
 }
 
@@ -216,15 +244,16 @@ impl SwapChainReceipts {
         self.queue.lock().submitted(id, trace);
     }
 
-    fn poll(&self) -> bool {
+    fn poll(&self) -> Option<Duration> {
         let mut queue = self.queue.lock();
         if queue.pending.is_empty() {
-            return false;
+            return queue.retry_delay();
         }
         let mut stats = Default::default();
         let count = unsafe { self.chain.GetFrameStatistics(&mut stats) }
             .ok().map(|()| stats.PresentCount);
-        queue.displayed(count, now_secs())
+        queue.displayed(count, now_secs());
+        queue.retry_delay()
     }
 }
 

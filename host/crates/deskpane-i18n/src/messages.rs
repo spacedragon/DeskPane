@@ -643,6 +643,10 @@ message!(network_video_from(name: Display),
     "Network video · {name}",
     "网络视频 · {name}",
     "網路視訊 · {name}");
+message!(waiting_for_display,
+    "Waiting for Windows to confirm the displayed frame…",
+    "正在等待 Windows 确认画面已显示…",
+    "正在等待 Windows 確認畫面已顯示…");
 message!(picture_stalled,
     "The picture has stopped. Recovering…",
     "画面暂时停滞，正在恢复…",
