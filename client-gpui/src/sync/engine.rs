@@ -1597,6 +1597,46 @@ mod tests {
     }
 
     #[test]
+    fn isolated_frame_after_drain_is_selected_on_first_eligible_refresh() {
+        // Synchronized Media at 60 Hz, 30 fps input, 12 ms hold.
+        // Frame A is picked at 0 ms, draining the queue. B arrives at
+        // 21 ms and is eligible at 33 ms; a render at 33 ms must
+        // select it, not wait for an unrelated wake.
+        let mut q = VideoPacingQueue::default();
+        q.set_refresh(Duration::from_micros(16_667));
+        let t0 = Instant::now();
+        q.push(1, 1, t0 - Duration::from_millis(12), 12.0);
+        assert_eq!(q.pop_for_display(t0).unwrap().0, 1);
+        assert!(q.is_empty());
+        q.push(2, 1, t0 + Duration::from_millis(21), 12.0);
+        assert!(q.pop_for_display(t0 + Duration::from_millis(21)).is_none());
+        assert_eq!(q.pop_for_display(t0 + Duration::from_millis(33)).unwrap().0, 2);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn continuous_30fps_synced_media_never_stalls() {
+        let mut q = VideoPacingQueue::default();
+        q.set_refresh(Duration::from_micros(16_667));
+        let t0 = Instant::now();
+        let mut next = 1u32;
+        let mut draw_at = t0;
+        let mut seen = Vec::new();
+        while draw_at <= t0 + Duration::from_micros(2_100_000) {
+            while next <= 60 && t0 + Duration::from_micros(u64::from(next) * 33_333) <= draw_at {
+                q.push(next, 1, t0 + Duration::from_micros(u64::from(next) * 33_333), 12.0);
+                next += 1;
+            }
+            if let Some((frame, _)) = q.pop_for_display(draw_at) {
+                seen.push(frame);
+            }
+            draw_at += Duration::from_micros(16_667);
+        }
+        assert_eq!(seen.len(), 60, "every frame selected on a refresh");
+        assert_eq!(seen, (1..=60u32).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn burst_over_the_hard_bound_keeps_first_and_last_frames() {
         let mut q = VideoPacingQueue::default();
         q.set_unsynced(true);

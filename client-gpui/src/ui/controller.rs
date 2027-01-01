@@ -225,6 +225,11 @@ pub struct AppController {
     /// Whether `display_hz` came from a reported interval. When false,
     /// the display-link range is cleared instead of guessing 60 Hz.
     display_hz_known: bool,
+    /// The synchronized pacing queue transitioned from empty to
+    /// nonempty since the last `notify_ui`. Consumed by `notify_ui` to
+    /// force a render, so a held frame is not stranded behind the
+    /// 100 ms notification suppression after an idle tick.
+    pacer_restarted: bool,
     /// The connected Host detects scenes. Otherwise Auto uses local signals.
     pub host_scene: bool,
     /// Foreground application on the Host, while its rule can be edited.
@@ -565,6 +570,14 @@ impl TextEvents for AppController {
     }
 }
 
+/// Whether a controller update should schedule a render. A
+/// synchronized pacing queue that just restarted from empty always
+/// notifies, even while the previous picture is still within the
+/// 100 ms suppression interval.
+pub(super) fn should_notify_ui(now: bool, pacer_restarted: bool, wait: bool) -> bool {
+    now || pacer_restarted || !wait
+}
+
 impl AppController {
     pub fn new(
         initial_source_override: Option<String>,
@@ -658,6 +671,7 @@ impl AppController {
             host_limits: HostLimits::default(),
             display_hz: DEFAULT_HZ,
             display_hz_known: false,
+            pacer_restarted: false,
             host_scene: false,
             app_scene: None,
             host_virtual_display: false,
@@ -931,12 +945,12 @@ impl AppController {
     /// Pass `now` when the update changed a picture. Anything else can wait for
     /// the next picture while a game streams, so that it does not use up a
     /// display refresh to draw the same picture again.
-    fn notify_ui(&self, now: bool, cx: &mut Context<Self>) {
+    fn notify_ui(&mut self, now: bool, cx: &mut Context<Self>) {
         // Only measured on macOS.
         let wait = cfg!(target_os = "macos")
             && self.can_draw_video()
             && self.stream.next_picture_is_near(Instant::now());
-        if now || !wait {
+        if should_notify_ui(now, std::mem::take(&mut self.pacer_restarted), wait) {
             cx.notify();
         }
     }
@@ -1890,10 +1904,14 @@ impl AppController {
             return;
         }
 
+        let was_empty = self.video_pacer.is_empty();
         let earliest_before = self.video_pacer.next_release_at();
         for frame in drained {
             let epoch = (frame.sequence >> 16) as u32;
             self.video_pacer.push(frame, epoch, now, hold_ms);
+        }
+        if was_empty && !self.video_pacer.is_empty() && self.vsync_enabled() {
+            self.pacer_restarted = true;
         }
         // Reset the due-wake sleep only when the earliest deadline
         // actually changed, so steady arrivals do not churn it.
@@ -5205,7 +5223,10 @@ fn mcp_desktop_session_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, should_auto_select_network_video};
+    use super::{
+        DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, should_auto_select_network_video,
+        should_notify_ui,
+    };
     use crate::model::state::VideoSourcePreference;
 
     #[test]
@@ -5394,5 +5415,16 @@ mod tests {
         .expect("open desktop session must be reported");
         assert_eq!(open.host_id, "host-open");
         assert_eq!(open.control_state, super::ControlState::Paused);
+    }
+
+    #[test]
+    fn pacer_restart_notifies_inside_the_suppression_interval() {
+        // A picked picture less than 100 ms ago suppresses ordinary
+        // notifications, but a queue restarting from empty must still
+        // render on the next refresh.
+        assert!(!should_notify_ui(false, false, true));
+        assert!(should_notify_ui(false, true, true));
+        assert!(should_notify_ui(true, false, true));
+        assert!(should_notify_ui(false, false, false));
     }
 }
