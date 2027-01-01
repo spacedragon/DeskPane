@@ -439,7 +439,8 @@ fn cursor_handoffs(page: &mut Page, host: &mut Host) {
     page.moved(host.start());
     page.check();
     let expect = |page: &mut Page, modes: &[_]| {
-        page.until("cursor handoff", |_| video.modes.lock().unwrap().len() >= modes.len());
+        let stage = format!("cursor handoff {} to {:?}", modes.len(), modes.last().unwrap());
+        page.until(&stage, |_| video.modes.lock().unwrap().len() >= modes.len());
         assert_eq!(video.modes.lock().unwrap().as_slice(), modes);
         page.ctrl.read_with(page.cx, |c, _| {
             // This mock sends statuses without pictures. No request or
@@ -480,13 +481,24 @@ fn cursor_handoffs(page: &mut Page, host: &mut Host) {
         assert_eq!(c.desired_control_state(), ControlState::ViewOnly);
         assert!(!c.input_controller.user_control_enabled && !c.input_controller.video_signal_active);
         assert_eq!(c.session_toast.as_ref().unwrap().message, deskpane_i18n::waiting_frame());
-        // The mock producer sends statuses only. Model the next presentation
-        // at the same boundary the decoder uses for the first usable picture.
+    });
+    // The first health report establishes the video epoch and invalidates
+    // earlier signals. This producer sends no pictures, so model one only
+    // after the controller has processed that boundary.
+    page.until("initial video epoch", |p| p.ctrl.read_with(p.cx, |c, _| c.stream.health.is_some()));
+    page.ctrl.update(page.cx, |c, _| {
+        assert!(c.start_control_waits_for_picture());
         assert!(c.input_controller.set_video_signal_active(true).is_empty());
         c.sync_native_control_hooks();
     });
-    wait(page, Duration::from_millis(100));
+    // A subsequent health report must leave the picture usable without
+    // transferring control to this viewer.
+    let presented = Instant::now();
+    page.until("video health after presentation", |p| {
+        p.ctrl.read_with(p.cx, |c, _| c.stream.health.is_some_and(|(_, at)| at > presented))
+    });
     page.ctrl.read_with(page.cx, |c, _| {
+        assert!(c.input_controller.video_signal_active);
         assert_eq!(c.desired_control_state(), ControlState::ViewOnly);
         assert!(!c.host_control_enabled && !c.input_controller.user_control_enabled);
         assert!(c.session_toast.is_none(), "{:?}", c.session_toast);
