@@ -364,14 +364,19 @@ impl SessionWindowView {
             });
         });
 
-        let visibility_sub = cx.observe_window_visibility(window, |this, visibility, _, cx| {
+        // GPUI can dispose of a previous viewer after the next dial has started.
+        // Only the current window owns desktop focus, visibility and teardown.
+        let owner = window.window_handle();
+        let visibility_sub = cx.observe_window_visibility(window, move |this, visibility, _, cx| {
             this.controller.update(cx, |ctrl, cx| {
+                if ctrl.session_window != Some(owner) { return; }
                 ctrl.set_session_visible(visibility.is_visible());
                 cx.notify();
             });
         });
 
-        let act_sub = cx.observe_window_activation(window, |this, window, cx| {
+        let act_sub = cx.observe_window_activation(window, move |this, window, cx| {
+            if this.controller.read(cx).session_window != Some(owner) { return; }
             let active = window.is_window_active();
             if !active {
                 this.corner.cancel_press();
@@ -394,6 +399,7 @@ impl SessionWindowView {
         let ctrl_close = controller.clone();
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            if ctrl_close.read(cx).session_window != Some(owner) { return true; }
             let _ = view.update(cx, |this, cx| this.finish_custom_fps(window, false, cx));
             ctrl_close.update(cx, |ctrl, cx| {
                 ctrl.exit_desktop_session("session_window_closed", cx);
@@ -405,7 +411,9 @@ impl SessionWindowView {
         let ctrl_release = controller.clone();
         let release_sub = cx.on_release(move |_this, cx| {
             ctrl_release.update(cx, |ctrl, cx| {
-                ctrl.exit_desktop_session("session_window_released", cx);
+                if ctrl.session_window == Some(owner) {
+                    ctrl.exit_desktop_session("session_window_released", cx);
+                }
             });
         });
 
@@ -2366,6 +2374,7 @@ impl Render for SessionWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_fullscreen(window, cx);
         let ctrl = self.controller.read(cx);
+        let current_viewer = ctrl.session_window == Some(window.window_handle());
         if ctrl.hud_visible {
             if !self.fps.visible || self.fps.host.as_deref() != ctrl.session_host_id() {
                 let host = ctrl.session_host_id().map(str::to_owned);
@@ -2374,8 +2383,9 @@ impl Render for SessionWindowView {
         } else if self.fps.visible {
             self.finish_custom_fps(window, true, cx);
         }
-        self.controller
-            .update(cx, |ctrl, _| ctrl.draw_paced_frame(window));
+        if current_viewer {
+            self.controller.update(cx, |ctrl, _| ctrl.draw_paced_frame(window));
+        }
         let ctrl = self.controller.read(cx);
         let is_fs = ctrl.fullscreen_chrome.is_fullscreen;
         let titlebar_visible = ctrl.fullscreen_chrome.titlebar_visible();
@@ -2404,6 +2414,7 @@ impl Render for SessionWindowView {
         let frame_pb = ctrl
             .current_frame
             .as_ref()
+            .filter(|_| current_viewer)
             .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
         let network_selected = ctrl.is_network_video_selected();
         let network_active = ctrl.network_video_active();
@@ -2425,7 +2436,7 @@ impl Render for SessionWindowView {
                 }
                 (snapshot, detail, stats_profile.stats_position())
             });
-        if network_active && let Some(f) = &ctrl.current_frame {
+        if current_viewer && network_active && let Some(f) = &ctrl.current_frame {
             ctrl.stream.observe(
                 crate::bridge::display::frame_id(&f.pixel_buffer),
                 f.sequence,

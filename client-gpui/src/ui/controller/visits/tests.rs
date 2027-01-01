@@ -1656,6 +1656,10 @@ impl Loss {
         app.enter(host.way(), &code(&host, Purpose::LongTerm));
         app.connected();
         app.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
+        // The paired connection must be gone at the Host before opening
+        // the one through the cable. Otherwise it can refuse our own dial
+        // as busy before the loss under test has even begun.
+        app.freed(&host);
         let cable = Cable::new(host.quic());
         let address = host.behind(cable.near);
         let id = app.act(|ctrl, cx| {
@@ -2038,6 +2042,26 @@ fn lose_until(back: Back) {
         assert_eq!(test.owner(), app);
         assert_eq!(test.app.hellos(), [TAKEOVER]);
     }
+}
+
+#[test]
+fn releasing_the_previous_window_cannot_disconnect_a_reopened_desktop() {
+    let (host, mut app) = (host("Office"), App::new());
+    app.enter(host.way(), &code(&host, Purpose::LongTerm));
+    app.connected();
+    let old = app.act(|ctrl, cx| {
+        let old = ctrl.session_window.unwrap();
+        ctrl.exit_desktop_session("test", cx);
+        old
+    });
+    app.freed(&host);
+    app.act(|ctrl, cx| ctrl.open_or_focus_session_window(ControlState::Controlling, cx));
+    // Delayed GPUI disposal can arrive after the next dial has begun.
+    app.app.update(|cx| {
+        old.update(cx, |_, window, _| window.remove_window()).unwrap();
+    });
+    app.act(|ctrl, _| assert!(ctrl.is_session_open(), "{:?}", ctrl.host_link()));
+    app.connected();
 }
 
 #[test]
