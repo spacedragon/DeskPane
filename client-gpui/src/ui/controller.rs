@@ -4613,8 +4613,10 @@ impl AppController {
     /// Root-window move: update only the video-rect flag, preserving the
     /// HUD flag that the HUD's own hover handler owns.
     pub fn set_pointer_in_video(&mut self, in_video_rect: bool) {
-        self.cursor_state.pointer_in_video_rect = in_video_rect;
-        self.cursor_state.pointer_epoch = self.cursor_state.pointer_epoch.saturating_add(1);
+        if in_video_rect != self.cursor_state.pointer_in_video_rect {
+            self.cursor_state.pointer_in_video_rect = in_video_rect;
+            self.cursor_state.pointer_epoch = self.cursor_state.pointer_epoch.saturating_add(1);
+        }
         self.sync_native_control_hooks();
     }
 

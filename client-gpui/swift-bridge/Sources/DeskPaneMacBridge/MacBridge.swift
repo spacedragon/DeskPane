@@ -372,6 +372,12 @@ private final class MacBridgeController {
         self.keyCallback = keyCallback
         self.userData = userData
 
+        // Assigned before the audio guard so decoder-only controllers also
+        // report native cursor fallbacks instead of silently dropping them.
+        cursorHelper.onFallbackRestore = { [weak self] generation in
+            self?.emitEvent(kind: 5, payload: "cursor_restored_outside_window:\(generation)")
+        }
+
         guard let audioController else { return }
         audioController.onStateChange = { [weak self] _ in
             self?.emitAudioSnapshot()
@@ -381,12 +387,6 @@ private final class MacBridgeController {
         }
         self.networkAudioPlayer.onStateChange = { [weak self] in
             self?.emitAudioSnapshot()
-        }
-
-        // Assigned after initialization completes, so the fallback can
-        // reuse emitEvent instead of capturing `self` mid-initialization.
-        cursorHelper.onFallbackRestore = { [weak self] generation in
-            self?.emitEvent(kind: 5, payload: "cursor_restored_outside_window:\(generation)")
         }
 
         installSystemObservers()

@@ -197,8 +197,11 @@ pub struct CursorPresentationState {
     pub window_focused: bool,
     pub pointer_in_video_rect: bool,
     pub pointer_over_hud: bool,
-    /// Incremented on every confirmed pointer update. Lets a late native
-    /// restore tell whether the pointer moved after the hide it restores.
+    /// Incremented only when the confirmed pointer state actually changes.
+    /// Ordinary moves inside the video rect and the same physical move
+    /// bubbling through both the root and canvas handlers do not bump it,
+    /// so a native restore can tell whether a confirmed exit or re-entry
+    /// was dispatched after the hide it restores.
     pub pointer_epoch: u64,
 }
 
@@ -243,27 +246,33 @@ impl CursorPresentationState {
     /// repeated exits (canvas exit, window exit, focus loss) must never leave
     /// a stale `pointer_in_video_rect` that keeps the local cursor hidden.
     pub fn clear_pointer(&mut self) {
-        self.pointer_in_video_rect = false;
-        self.pointer_over_hud = false;
-        self.pointer_epoch = self.pointer_epoch.saturating_add(1);
+        if self.pointer_in_video_rect || self.pointer_over_hud {
+            self.pointer_in_video_rect = false;
+            self.pointer_over_hud = false;
+            self.pointer_epoch = self.pointer_epoch.saturating_add(1);
+        }
     }
 
-    /// Record a confirmed pointer position from a GPUI move. Bumps the epoch
-    /// so a native restore for an older hide can be told apart from one
-    /// whose exit the pointer has already re-entered past.
+    /// Record a confirmed pointer position from a GPUI move. The epoch
+    /// moves only on a state change, so duplicate dispatches of one
+    /// physical move and ordinary in-video moves do not look like a
+    /// re-entry to a late native restore.
     pub fn record_pointer_update(&mut self, in_video_rect: bool, over_hud: bool) {
-        self.pointer_in_video_rect = in_video_rect;
-        self.pointer_over_hud = over_hud;
-        self.pointer_epoch = self.pointer_epoch.saturating_add(1);
+        if in_video_rect != self.pointer_in_video_rect || over_hud != self.pointer_over_hud {
+            self.pointer_in_video_rect = in_video_rect;
+            self.pointer_over_hud = over_hud;
+            self.pointer_epoch = self.pointer_epoch.saturating_add(1);
+        }
     }
 
     /// The native (Swift) fallback restored the system cursor because the
     /// pointer left the key window, without a GPUI exit or focus change.
     /// Stale generations are ignored. For the current generation, invalidate
     /// the cached native hide state; clear the stale pointer position only
-    /// when no confirmed pointer update arrived since the hide, so a
-    /// re-entry that raced ahead of this notification is preserved and the
-    /// next sync re-hides exactly once.
+    /// when no confirmed state change arrived since the hide (the exit was
+    /// outside the window and GPUI never saw it). If a confirmed exit or
+    /// re-entry was dispatched in between, the current pointer state is
+    /// authoritative and the sync re-hides exactly once.
     pub fn on_native_restore_outside_window(
         &mut self,
         generation: u64,
@@ -1125,17 +1134,20 @@ mod cursor_tests {
     }
 
     #[test]
-    fn native_restore_outside_window_hides_exactly_once_on_reentry() {
-        // Hidden in RemoteOnly, pointer leaves the key window with no GPUI
-        // exit and no focus change, Swift restores natively, then re-entry.
+    fn native_restore_without_reentry_clears_stale_pointer() {
+        // Hidden, then Swift restores with no confirmed GPUI state change
+        // at all (exit outside the window, no re-entry): the stale
+        // in-video position must be dropped, not re-hidden.
         let mut cur = hidden_eligible();
         cur.record_pointer_update(true, false);
         let mut tracker = CursorVisibilityTracker::default();
         assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
         cur.on_native_restore_outside_window(1, &mut tracker);
         assert!(cur.window_focused);
+        assert!(!cur.pointer_in_video_rect);
         assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
-        assert_eq!(sync(&cur, &mut tracker), None); // already visible
+        assert_eq!(sync(&cur, &mut tracker), None);
+        // A later genuine re-entry hides exactly once.
         cur.record_pointer_update(true, false);
         assert_eq!(sync(&cur, &mut tracker), Some((true, 2)));
         for _ in 0..3 {
@@ -1144,22 +1156,58 @@ mod cursor_tests {
     }
 
     #[test]
-    fn reentry_before_old_restore_notification_preserves_new_position() {
+    fn duplicate_bubble_and_in_video_moves_do_not_look_like_reentry() {
+        // One physical move dispatched through both the root and canvas
+        // handlers, plus ordinary in-video moves, must not bump the epoch:
+        // a restore for the current hide still clears the stale position.
+        let mut cur = hidden_eligible();
+        cur.pointer_in_video_rect = false;
+        cur.record_pointer_update(true, false);
+        cur.record_pointer_update(true, false);
+        cur.record_pointer_update(true, false);
+        assert_eq!(cur.pointer_epoch, 1);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        assert!(!cur.pointer_in_video_rect);
+        assert_eq!(sync(&cur, &mut tracker), None);
+    }
+
+    #[test]
+    fn real_reentry_before_late_restore_preserves_new_position() {
+        // Confirmed exit, then re-entry, then the restore notification for
+        // the previous hide arrives late: the new position wins and the
+        // next sync re-hides exactly once.
         let mut cur = hidden_eligible();
         cur.record_pointer_update(true, false);
         let mut tracker = CursorVisibilityTracker::default();
         assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
-        // The re-entry move is confirmed before the stale notification
-        // for the previous hide is consumed.
+        cur.record_pointer_update(false, false);
         cur.record_pointer_update(true, false);
         cur.on_native_restore_outside_window(1, &mut tracker);
         assert!(cur.pointer_in_video_rect);
-        // The next sync re-hides exactly once; invalidating the cache
-        // makes this a fresh visible-to-hidden transition (generation 2).
         assert_eq!(sync(&cur, &mut tracker), Some((true, 2)));
         for _ in 0..3 {
             assert_eq!(sync(&cur, &mut tracker), None);
         }
+    }
+
+    #[test]
+    fn late_restore_after_new_hide_is_ignored() {
+        // Exit, re-entry, and a fresh hide (generation 2) all happen before
+        // the restore for generation 1 is delivered: it must not mark the
+        // cursor visible or clear the new position.
+        let mut cur = hidden_eligible();
+        cur.record_pointer_update(true, false);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.record_pointer_update(false, false);
+        assert_eq!(sync(&cur, &mut tracker), Some((false, 1)));
+        cur.record_pointer_update(true, false);
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 2)));
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        assert!(cur.pointer_in_video_rect);
+        assert_eq!(sync(&cur, &mut tracker), None);
     }
 
     #[test]
