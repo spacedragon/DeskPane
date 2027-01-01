@@ -386,6 +386,7 @@ struct Gate {
     ticket: u32,
     sent: std::collections::VecDeque<u16>,
     presented: Option<(u16, Instant)>,
+    presented_index: Option<usize>,
     preview_presented: bool,
     preview_generation: u64,
     scene_frames: crate::scene::Frames,
@@ -458,6 +459,7 @@ impl Gate {
             ticket: 0,
             sent: Default::default(),
             presented: None,
+            presented_index: None,
             preview_presented: false,
             preview_generation: 0,
             scene_frames: Default::default(),
@@ -1205,6 +1207,7 @@ impl Gate {
         self.awaiting_key = true;
         self.presented = None;
         self.sent.clear();
+        self.presented_index = None;
         self.planned_ms.clear();
         self.rate.reset(Instant::now());
         self.due.clear();
@@ -1255,16 +1258,27 @@ impl Gate {
         }
     }
 
+    fn record_sent(&mut self, seq: u16) {
+        if self.sent.len() == 256 {
+            self.sent.pop_front();
+            self.presented_index = self.presented_index.and_then(|i| i.checked_sub(1));
+        }
+        self.sent.push_back(seq);
+    }
+
     fn ack(&mut self, ack: VideoPresented) {
-        if self.epoch != ack.epoch || !self.sent.contains(&ack.seq) {
+        if self.epoch != ack.epoch {
             return;
         }
-        if let Some((prev, _)) = self.presented {
-            let d = ack.seq.wrapping_sub(prev);
-            if d >= 0x8000 || (d == 0 && self.sent.back() != Some(&prev)) {
-                return;
-            }
+        // Once the previous presentation ages out, every retained send is
+        // newer, even if its wire sequence has advanced half a cycle or more.
+        let Some(index) = self.sent.iter().rposition(|&seq| seq == ack.seq) else { return };
+        if self.presented_index.is_some_and(|prev| {
+            index < prev || (index == prev && index + 1 != self.sent.len())
+        }) {
+            return;
         }
+        self.presented_index = Some(index);
         if self.retry_at.is_none() && self.repair.is_none_or(|r| r.seq == Some(ack.seq)) {
             self.failures = 0;
         }
@@ -1967,6 +1981,7 @@ impl VideoSink {
                         g.presented = None;
                         g.pause_preview();
                         g.sent.clear();
+                        g.presented_index = None;
                         g.planned_ms.clear();
                         g.rate.reset(Instant::now());
                         g.due.clear();
@@ -2477,8 +2492,7 @@ impl ActiveVideoStream {
                     if g.sent.is_empty() {
                         if let Some(info) = g.format.clone() { let _ = status_tx.send((token, info)); }
                     }
-                    if g.sent.len() == 256 { g.sent.pop_front(); }
-                    g.sent.push_back(seq);
+                    g.record_sent(seq);
                     g.sent_bytes(Instant::now(), seq, frame.annex_b.len() as u32);
                     g.stats.idrs += u32::from(frame.is_idr);
                     slot.send(crate::webrtc::Sample::Video {
@@ -2903,9 +2917,6 @@ impl ActiveVideoStream {
                         let _ = status_tx.send((token, info));
                     }
                 }
-                if g.sent.len() == 256 {
-                    g.sent.pop_front();
-                }
                 let elapsed = g.stream_start.elapsed().as_millis() as u64;
                 g.startup.first_sent_ms.get_or_insert(elapsed);
                 if measured != 0 {
@@ -2914,7 +2925,7 @@ impl ActiveVideoStream {
                 if !is_key && !media && bytes > MAX_DELTA {
                     g.stats.game_spike_pace_mbps = std::num::NonZeroU16::new((pace / 1_000_000) as u16);
                 }
-                g.sent.push_back(seq);
+                g.record_sent(seq);
                 g.sent_bytes(Instant::now(), seq, frame.annex_b.len() as u32);
                 g.stats.idrs += u32::from(frame.is_idr);
             }
@@ -4783,6 +4794,39 @@ mod tests {
             (g.stats.bytes, g.stats.peak_bytes, g.stats.peak_seq),
             (350, 200, 2)
         );
+    }
+
+    #[test]
+    fn a_late_presentation_is_ordered_by_sent_history_even_after_a_long_gap() {
+        for end in [32_768_u32, 32_769, 32_770, 65_536, 65_537, 65_538] {
+            let mut g = Gate::new(60);
+            g.bind(Some(1));
+            let epoch = g.epoch;
+            let ack = |seq| VideoPresented { epoch, seq };
+            g.record_sent(1);
+            g.ack(ack(1));
+            let token = g.input_epoch;
+            g.presented.as_mut().unwrap().1 -= LEASE;
+            for n in 2..=end {
+                g.record_sent(n as u16);
+            }
+            let seq = end as u16;
+            g.ack(VideoPresented { epoch: epoch.wrapping_add(1), seq });
+            g.ack(ack(seq.wrapping_add(1)));
+            assert!(!g.permits(Some(epoch)));
+            assert!(g.accepts_input(token, true));
+            g.ack(ack(seq));
+            assert_eq!(g.presented.unwrap().0, seq, "submission {end}");
+            assert!(g.permits(Some(epoch)));
+            g.presented.as_mut().unwrap().1 -= LEASE;
+            g.ack(ack(seq.wrapping_sub(1)));
+            assert!(!g.permits(Some(epoch)));
+            g.ack(ack(seq));
+            assert!(g.permits(Some(epoch)));
+            g.retire_input();
+            g.ack(ack(seq));
+            assert!(!g.accepts_input(token, true) && !g.permits(Some(epoch)));
+        }
     }
 
     #[test]

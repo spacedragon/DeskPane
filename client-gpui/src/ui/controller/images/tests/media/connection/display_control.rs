@@ -112,6 +112,7 @@ impl Traffic {
 
 #[test]
 fn desktop_cursor_follows_presented_pixels_across_auto_scene_changes() {
+    use crate::bridge::display::SurfaceEvent;
     use crate::transport::media::{EMBEDDED_CURSOR_TAG, decoder_tag};
     use deskpane_protocol::{MediaDatagramHeader, Scene, StreamCursorMode, VideoCodec, VideoHealth};
     use StreamCursorMode::{LocalSynced, RemoteOnly};
@@ -166,10 +167,15 @@ fn desktop_cursor_follows_presented_pixels_across_auto_scene_changes() {
         c.handle_host_event(HostClientEvent::SceneChanged(Scene::Game), cx);
         c.handle_host_event(running(RemoteOnly), cx);
         // Backpressure drains a previous Office picture and the first Game
-        // picture is picked but never presented.
+        // picture is submitted but its callback is delayed.
         c.stream.update(health(7, 4), Instant::now(), 0);
         c.stream.draw_without_window(tag(7, 2, false));
         c.stream.picked(3);
+        let late = c.stream.surface_trace(
+            tag(7, 3, true), 0, 0., &c.host_client, &c.av_sync, &c.bridge,
+            c.shared_video.frame_wakeup_tx.clone(),
+        ).unwrap();
+        late(SurfaceEvent::Committed);
         check(c, RemoteOnly, false);
         c.stream.draw_without_window(tag(7, 4, true));
         c.handle_host_event(running(LocalSynced), cx);
@@ -177,7 +183,8 @@ fn desktop_cursor_follows_presented_pixels_across_auto_scene_changes() {
         c.handle_host_event(HostClientEvent::SceneChanged(Scene::Office), cx);
         check(c, LocalSynced, true);
         c.stream.draw_without_window(tag(7, 5, false));
-        c.stream.draw_without_window(tag(7, 3, true)); // Late callback for a skipped draw.
+        let now = crate::bridge::NativeBridge::mach_now_ns() as f64 / 1e9;
+        late(SurfaceEvent::Presented(now + 1.)); // Even a later timestamp must not restore frame 3.
         c.handle_host_event(running(RemoteOnly), cx);
         check(c, LocalSynced, false);
         c.stream.invalidate();
