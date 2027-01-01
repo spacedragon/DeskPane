@@ -469,15 +469,29 @@ fn cursor_handoffs(page: &mut Page, host: &mut Host) {
     assert!(grant.borrow().read_only);
     registry.takeover("other").unwrap();
     expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, RemoteOnly]);
-    page.ctrl.update(page.cx, |c, _| {
+    page.ctrl.read_with(page.cx, |c, _| {
         assert!(!c.host_control_enabled && c.input_controller.user_control_enabled);
+    });
+    open(page, ControlState::ViewOnly);
+    let viewer = page.ctrl.read_with(page.cx, |c, _| c.session_window.unwrap().window_id());
+    open(page, ControlState::Controlling);
+    page.ctrl.update(page.cx, |c, _| {
+        assert_eq!(c.session_window.unwrap().window_id(), viewer);
+        assert_eq!(c.desired_control_state(), ControlState::ViewOnly);
+        assert!(!c.input_controller.user_control_enabled && !c.input_controller.video_signal_active);
+        assert_eq!(c.session_toast.as_ref().unwrap().message, deskpane_i18n::waiting_frame());
         // The mock producer sends statuses only. Model the next presentation
         // at the same boundary the decoder uses for the first usable picture.
         assert!(c.input_controller.set_video_signal_active(true).is_empty());
-        assert!(!grant.borrow().read_only);
-        assert_eq!(registry.controller_client_id().as_deref(), Some("other"));
-        c.set_control_state(ControlState::Controlling);
     });
+    wait(page, Duration::from_millis(100));
+    page.ctrl.read_with(page.cx, |c, _| {
+        assert_eq!(c.desired_control_state(), ControlState::ViewOnly);
+        assert!(!c.host_control_enabled && !c.input_controller.user_control_enabled);
+    });
+    assert!(!grant.borrow().read_only);
+    assert_eq!(registry.controller_client_id().as_deref(), Some("other"));
+    open(page, ControlState::Controlling);
     expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, RemoteOnly, LocalSynced]);
     assert!(grant.borrow().read_only);
     assert_eq!(video.starts.load(SeqCst), 1);

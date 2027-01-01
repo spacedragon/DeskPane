@@ -393,6 +393,11 @@ fn display_edits_apply_saved_replace_only_to_a_resumed_extension_once() {
 
 #[test]
 fn a_viewer_needs_a_presented_picture_and_a_new_click_to_take_over() {
+    check_viewer_takeover(|c, _| c.set_control_state(Mode::Controlling));
+    check_viewer_takeover(|c, cx| c.open_or_focus_session_window(Mode::Controlling, cx));
+}
+
+fn check_viewer_takeover(start_control: impl Fn(&mut AppController, &mut Cx<'_, AppController>)) {
     use crate::bridge::display::SurfaceEvent::{Committed, Presented};
     offline(|c, cx, _| wait(async {
         let (_, events) = display_client(c);
@@ -427,7 +432,7 @@ fn a_viewer_needs_a_presented_picture_and_a_new_click_to_take_over() {
         assert!(!c.input_controller.video_signal_active);
         assert!(c.start_control_waits_for_picture());
         // Even a click queued before the button was disabled cannot arm a takeover.
-        c.set_control_state(Mode::Controlling);
+        start_control(c, cx);
         assert_eq!(c.desired_control_state(), Mode::ViewOnly);
         assert!(!c.input_controller.user_control_enabled);
         c.set_control_state(Mode::ViewOnly);
@@ -450,7 +455,7 @@ fn a_viewer_needs_a_presented_picture_and_a_new_click_to_take_over() {
         assert_eq!(registry.controller_client_id().as_deref(), Some("third"));
         assert!(!grant.borrow().read_only);
 
-        c.set_control_state(Mode::Controlling);
+        start_control(c, cx);
         traffic.exchange(&mut desk, c, cx, &events).await;
         c.on_periodic_tick(1);
         traffic.exchange(&mut desk, c, cx, &events).await;

@@ -5190,6 +5190,12 @@ impl AppController {
             self.focus_session_window(cx);
             return;
         }
+        // Reopening a viewer must not arm a takeover before its first picture.
+        if control_mode == ControlState::Controlling && self.start_control_waits_for_picture() {
+            self.push_session_toast(NoticeLevel::Info, tr::waiting_frame());
+            self.show_session_window(cx);
+            return;
+        }
         // A connection that is already established can start video synchronously
         // below, before show_session_window creates the viewer.
         self.awaiting_desktop = self.session_window.is_none();
