@@ -1893,7 +1893,9 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
         }
     )));
 
-    // Now emit WindowUnavailable (SecureDesktopProtected) -> held KeyA MUST release & input blocks!
+    // Now emit WindowUnavailable -> held KeyA MUST release & input blocks!
+    // The wire state is Error (not SecureDesktopProtected): a protected
+    // single window is not the lock screen / UAC secure desktop.
     assert!(new_sink.push(StreamPipelineEvent::WindowUnavailable {
         stream_id: 28,
         reason: "deskpane:app_window_protected".into(),
@@ -1901,7 +1903,8 @@ async fn video_stream_filters_stale_tokens_preserves_composite_rect_and_gates_in
     let MessageBody::VideoStreamStatus(prot) = recv(&mut client_stream).await else {
         panic!("expected protected VideoStreamStatus");
     };
-    assert_eq!(prot.state, VideoStreamState::SecureDesktopProtected);
+    assert_eq!(prot.state, VideoStreamState::Error);
+    assert_eq!(prot.reason.as_deref(), Some("deskpane:app_window_protected"));
 
     let after_prot_count = desktop.recorded_inputs().len();
     assert!(desktop.recorded_inputs().iter().any(|e| matches!(
@@ -4725,7 +4728,11 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     let mut saw_prot = false;
     for _ in 0..4 {
         if let MessageBody::VideoStreamStatus(vs) = recv(&mut client_stream).await {
-            if vs.state == VideoStreamState::SecureDesktopProtected {
+            // WindowUnavailable is reported as Error, preserving the
+            // reason, rather than as the secure desktop.
+            if vs.state == VideoStreamState::Error
+                && vs.reason.as_deref() == Some("deskpane:app_window_protected")
+            {
                 saw_prot = true;
                 break;
             }
@@ -4948,6 +4955,805 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         if (p.desktop_x, p.desktop_y) == (1140, 680)));
 
     drop(client_stream);
+    ep_a.close().await;
+    ep_b.close().await;
+}
+
+async fn open_window_video(
+    rt: &Arc<HostRuntime>,
+) -> (Endpoint, Endpoint, deskpane_iroh::Connection, DuplexStream) {
+    let window = rt.remote_app_backend.list_windows().unwrap().remove(0);
+    let (ep_a, ep_b, host_conn, client_conn) = loopback_iroh_pair().await;
+    let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_task = rt.clone();
+    let control_rx = rt.control_tx.subscribe();
+    let hello = app_hello_struct(
+        "mac-a",
+        "tok-a",
+        SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach {
+                window_id: window.window_id.clone(),
+            },
+            stream_id: Some(52),
+        },
+    );
+    tokio::spawn(async move {
+        handle_remote_app_session(
+            &mut server_stream,
+            rt_task,
+            hello,
+            RemoteAppTarget::Attach {
+                window_id: window.window_id,
+            },
+            Some(52),
+            Some(host_conn),
+            None,
+            control_rx,
+        )
+        .await;
+    });
+
+    let MessageBody::Welcome(_) = recv(&mut client_stream).await else {
+        panic!("expected Welcome");
+    };
+    write_message(
+        &mut client_stream,
+        &WireMessage::v1(MessageBody::StartStream(StartStream {
+            policy: None,
+            stream_id: 52,
+            target: CaptureTarget::Window {
+                hwnd: window.hwnd,
+                pid: window.pid,
+                include_popups: true,
+            },
+            codec_prefs: vec![VideoCodec::Hevc],
+            max_width: 0,
+            max_height: 0,
+            scale_factor: 1.0,
+            max_fps: 60,
+            cursor_mode: Default::default(),
+        })),
+    )
+    .await
+    .unwrap();
+    (ep_a, ep_b, client_conn, client_stream)
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires an interactive Windows desktop and WGC"]
+async fn native_wgc_reopens_after_producer_exit() {
+    use deskpane_host::video_stream::WindowsVideoStreamProvider;
+    use windows_sys::{core::w, Win32::UI::WindowsAndMessaging::*};
+
+    // Own the only window captured by this test. No desktop or user
+    // application is used as a source.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE, w!("STATIC"), w!("DeskPane WGC recovery test"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+        );
+        tx.send(hwnd as usize).unwrap();
+        let mut msg = std::mem::zeroed();
+        while IsWindow(hwnd) != 0 && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+    });
+    struct Window(usize);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe { PostMessageW(self.0 as _, WM_CLOSE, 0, 0); }
+        }
+    }
+    let window = Window(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert_ne!(window.0, 0);
+    struct Handle(Arc<dyn VideoStreamProducerHandle>);
+    impl VideoStreamProducerHandle for Handle {
+        fn request_idr(&self) { self.0.request_idr(); }
+        fn stop(&self) { self.0.stop(); }
+    }
+    struct Provider(mpsc::UnboundedSender<Arc<dyn VideoStreamProducerHandle>>);
+    impl VideoStreamProvider for Provider {
+        fn start_stream(
+            &self, config: StreamPipelineConfig, sink: VideoSink,
+        ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            let handle: Arc<dyn VideoStreamProducerHandle> =
+                WindowsVideoStreamProvider.start_stream(config, sink)?.into();
+            self.0.send(handle.clone()).unwrap();
+            Ok(Box::new(Handle(handle)))
+        }
+    }
+    let (tx, mut producers) = mpsc::unbounded_channel();
+    let (rt, apps, _) = make_runtime_with_media(Some(Arc::new(Provider(tx))), None);
+    let mut node = apps.state.lock().unwrap().nodes.remove(0);
+    node.hwnd = window.0 as u64;
+    node.pid = std::process::id();
+    apps.add_window(node, None);
+    let (a, b, conn, mut stream) = open_window_video(&rt).await;
+    let mut previous = None;
+    for run in 0..2 {
+        let producer = timeout(Duration::from_secs(4), producers.recv()).await.unwrap().unwrap();
+        let epoch = timeout(Duration::from_secs(5), async {
+            loop {
+                let mut uni = conn.accept_uni().await.unwrap();
+                if let Ok((header, data)) = deskpane_iroh::read_media_uni_frame(&mut uni).await {
+                    if header.is_idr() && header.video_epoch() != previous && !data.is_empty() {
+                        break header.video_epoch().unwrap();
+                    }
+                }
+            }
+        }).await.expect("native window producer did not deliver a fresh keyframe");
+        while !matches!(recv(&mut stream).await, MessageBody::VideoStreamStatus(s)
+            if s.state == VideoStreamState::Running && s.window_epoch == Some(epoch)) {}
+        if run == 0 {
+            previous = Some(epoch);
+            let saved = apps.state.lock().unwrap().nodes.remove(0);
+            producer.stop();
+            while !matches!(recv(&mut stream).await, MessageBody::RemoteAppState(s)
+                if s.state == RemoteAppLifecycleState::Unavailable) {}
+            apps.state.lock().unwrap().nodes.push(saved);
+        }
+    }
+    drop(stream);
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test]
+async fn exited_window_producer_is_replaced_only_after_identity_and_input_are_revalidated() {
+    struct Producer(tokio::task::JoinHandle<()>);
+    impl VideoStreamProducerHandle for Producer {
+        fn stop(&self) { self.0.abort(); }
+        fn request_idr(&self) {}
+    }
+
+    // Each producer owns its sink and can only send one IDR. The first
+    // exits like WGC when its item closes, even before the next poll.
+    #[derive(Default)]
+    struct Provider {
+        starts: std::sync::atomic::AtomicUsize,
+        close: Arc<tokio::sync::Notify>,
+        resume: Arc<tokio::sync::Notify>,
+    }
+    impl VideoStreamProvider for Provider {
+        fn start_stream(
+            &self, config: StreamPipelineConfig, sink: VideoSink,
+        ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            assert!(matches!(config.target, CaptureTarget::Window {
+                hwnd: 0x1000, pid: 4100, include_popups: true
+            }));
+            let run = self.starts.fetch_add(1, Ordering::AcqRel);
+            let close = self.close.clone();
+            let resume = self.resume.clone();
+            Ok(Box::new(Producer(tokio::spawn(async move {
+                if run != 0 {
+                    resume.notified().await;
+                }
+                let stream_id = config.stream_id;
+                assert!(sink.push(StreamPipelineEvent::Started {
+                    stream_id, codec: VideoCodec::Hevc, tier: EncoderTier::Nvenc,
+                    width: 800, height: 600, fps: 60, cursor_mode: config.cursor_mode,
+                }));
+                assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+                    recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: true,
+                    capture_ts_us: 16_667, width: 800, height: 600,
+                    annex_b: vec![0, 0, 0, 1, 0x26, 1, run as u8],
+                }, sink.window_capture_generation().unwrap())));
+                close.notified().await;
+                sink.push(StreamPipelineEvent::WindowClosed {
+                    stream_id, reason: "deskpane:app_window_closed".into(),
+                });
+                sink.push(StreamPipelineEvent::Stopped { stream_id });
+            }))))
+        }
+    }
+    async fn read_idr(
+        conn: &deskpane_iroh::Connection, stream: &mut DuplexStream, run: u8,
+    ) -> u32 {
+        let mut uni = timeout(Duration::from_secs(3), conn.accept_uni()).await.unwrap().unwrap();
+        let bytes = uni.read_to_end(1024 * 1024).await.unwrap();
+        assert_eq!(bytes.last(), Some(&run));
+        loop {
+            if let MessageBody::VideoStreamStatus(s) = recv(stream).await {
+                if s.state == VideoStreamState::Running {
+                    return s.window_epoch.unwrap();
+                }
+            }
+        }
+    }
+    let provider = Arc::new(Provider::default());
+    let (rt, apps, desktop) = make_runtime_with_media(Some(provider.clone()), None);
+    let (a, b, conn, mut stream) = open_window_video(&rt).await;
+    let old = read_idr(&conn, &mut stream, 0).await;
+    let index = apps.state.lock().unwrap().nodes.iter().position(|n| n.hwnd == 0x1000).unwrap();
+    // A reused HWND from another process cannot authorize a restart.
+    apps.state.lock().unwrap().nodes[index].pid = 9999;
+    provider.close.notify_one();
+    while !matches!(recv(&mut stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Unavailable) {}
+    assert_eq!(provider.starts.load(Ordering::Acquire), 1);
+    apps.state.lock().unwrap().nodes[index].pid = 4100;
+    while !matches!(recv(&mut stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Active) {}
+    press_key(&mut stream, 52, 1, KeyCode::KeyA).await;
+    key_barrier(&mut stream).await;
+    assert!(desktop.recorded_inputs().is_empty());
+    provider.resume.notify_one();
+    let fresh = read_idr(&conn, &mut stream, 1).await;
+    assert_ne!(old, fresh);
+    for (seq, epoch) in [(2, old), (3, fresh)] {
+        pointer_event(&mut stream, 52, seq, InputEvent::Key {
+            key: KeyCode::KeyB, pressed: true, repeat: false,
+        }, Some(epoch)).await;
+        key_barrier(&mut stream).await;
+        assert_eq!(desktop.recorded_inputs().len(), usize::from(epoch == fresh));
+    }
+    assert_eq!(provider.starts.load(Ordering::Acquire), 2);
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test]
+async fn transient_inspection_loss_suspends_and_recovers_media_and_input_before_close() {
+    struct SyntheticVideoHandle {
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        cached: deskpane_media_win::pipeline::CaptureGeneration,
+        sink: Arc<VideoSink>,
+    }
+    impl VideoStreamProducerHandle for SyntheticVideoHandle {
+        fn stop(&self) {}
+        fn request_idr(&self) {
+            self.requests.fetch_add(1, Ordering::AcqRel);
+            let _ = self.sink.push(StreamPipelineEvent::CapturedFrame(
+                EncodedVideoFrame {
+                    recovery: Default::default(),
+                    codec: VideoCodec::Hevc,
+                    is_idr: true,
+                    capture_ts_us: 999_999,
+                    width: 800,
+                    height: 600,
+                    annex_b: vec![0x99; 40],
+                },
+                self.cached.clone(),
+            ));
+        }
+    }
+    struct SyntheticVideoProvider {
+        sinks: Arc<Mutex<Vec<Arc<VideoSink>>>>,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl VideoStreamProvider for SyntheticVideoProvider {
+        fn start_stream(
+            &self,
+            _config: StreamPipelineConfig,
+            sink: VideoSink,
+        ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            let sink = Arc::new(sink);
+            self.sinks.lock().unwrap().push(sink.clone());
+            Ok(Box::new(SyntheticVideoHandle {
+                cached: sink.window_capture_generation().unwrap(),
+                requests: self.requests.clone(),
+                sink,
+            }))
+        }
+    }
+
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sinks = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn VideoStreamProvider> = Arc::new(SyntheticVideoProvider {
+        sinks: sinks.clone(),
+        requests: requests.clone(),
+    });
+    let (rt, mock_apps, desktop) = make_runtime_with_media(Some(provider), None);
+    let (ep_a, ep_b, client_conn, mut client_stream) = open_window_video(&rt).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let sink = sinks.lock().unwrap().pop().unwrap();
+
+    assert!(sink.push(StreamPipelineEvent::Started {
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
+        stream_id: 52,
+        codec: VideoCodec::Hevc,
+        tier: EncoderTier::Nvenc,
+        width: 800,
+        height: 600,
+        fps: 60,
+    }));
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(
+        EncodedVideoFrame {
+            recovery: Default::default(),
+            codec: VideoCodec::Hevc,
+            is_idr: true,
+            capture_ts_us: 16_667,
+            width: 800,
+            height: 600,
+            annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0x11, 0x22],
+        },
+        sink.window_capture_generation().unwrap(),
+    )));
+    let mut uni = timeout(Duration::from_secs(2), client_conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = uni.read_to_end(1024 * 1024).await.unwrap();
+    while !matches!(recv(&mut client_stream).await, MessageBody::VideoStreamStatus(v)
+        if v.state == VideoStreamState::Running) {}
+
+    press_key(&mut client_stream, 52, 1, KeyCode::KeyA).await;
+    key_barrier(&mut client_stream).await;
+    assert!(desktop.recorded_inputs().iter().any(|e| matches!(
+        e,
+        RecordedInput::Key { key: KeyCode::KeyA, pressed: true, .. }
+    )));
+
+    // Transient loss: the bound node disappears for one poll. Video must be
+    // suspended (not stopped) and input disabled, without a Closed state.
+    let saved_node = {
+        let mut st = mock_apps.state.lock().unwrap();
+        let idx = st.nodes.iter().position(|n| n.hwnd == 0x1000).unwrap();
+        st.nodes.remove(idx)
+    };
+    let mut saw_unavailable = false;
+    for _ in 0..6 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut client_stream).await {
+            if st.state == RemoteAppLifecycleState::Unavailable {
+                saw_unavailable = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_unavailable, "transient miss must surface as Unavailable");
+    assert!(
+        sink.window_capture_generation().is_none(),
+        "suspended video must invalidate the capture generation"
+    );
+    press_key(&mut client_stream, 52, 2, KeyCode::KeyB).await;
+    key_barrier(&mut client_stream).await;
+    assert!(
+        !desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key { key: KeyCode::KeyB, pressed: true, .. }
+        )),
+        "input must stay disabled while video is suspended"
+    );
+
+    // Recovery: the same window returns. Capture re-enables with a fresh
+    // generation + IDR request, and input works again after a new Running.
+    mock_apps.state.lock().unwrap().nodes.insert(0, saved_node);
+    let mut saw_active = false;
+    for _ in 0..6 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut client_stream).await {
+            if st.state == RemoteAppLifecycleState::Active {
+                saw_active = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_active, "recovered window must return to Active");
+    assert_eq!(
+        requests.load(Ordering::Acquire),
+        1,
+        "recovery must request a fresh keyframe for the new generation"
+    );
+    assert!(sink.push(StreamPipelineEvent::CapturedFrame(
+        EncodedVideoFrame {
+            recovery: Default::default(),
+            codec: VideoCodec::Hevc,
+            is_idr: true,
+            capture_ts_us: 18_000,
+            width: 800,
+            height: 600,
+            annex_b: vec![0x42; 40],
+        },
+        sink.window_capture_generation().unwrap(),
+    )));
+    let mut uni = timeout(Duration::from_secs(2), client_conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = uni.read_to_end(1024 * 1024).await.unwrap();
+    while !matches!(recv(&mut client_stream).await, MessageBody::VideoStreamStatus(v)
+        if v.state == VideoStreamState::Running) {}
+    press_key(&mut client_stream, 52, 3, KeyCode::KeyC).await;
+    key_barrier(&mut client_stream).await;
+    assert!(
+        desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key { key: KeyCode::KeyC, pressed: true, .. }
+        )),
+        "input must recover after a fresh Running status"
+    );
+
+    // Close threshold: a sustained disappearance still closes, and only
+    // after the grace polls have elapsed.
+    mock_apps
+        .state
+        .lock()
+        .unwrap()
+        .nodes
+        .retain(|n| n.hwnd != 0x1000);
+    let mut saw_closed = false;
+    for _ in 0..10 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut client_stream).await {
+            if st.state == RemoteAppLifecycleState::Closed {
+                saw_closed = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_closed, "sustained loss must eventually declare Closed");
+
+    ep_a.close().await;
+    ep_b.close().await;
+}
+
+async fn recover_no_video_window(stream: &mut DuplexStream, apps: &MockRemoteAppBackend) {
+    let node = {
+        let mut state = apps.state.lock().unwrap();
+        let idx = state.nodes.iter().position(|n| n.hwnd == 0x1000).unwrap();
+        state.nodes.remove(idx)
+    };
+    while !matches!(recv(stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Unavailable) {}
+    apps.state.lock().unwrap().nodes.insert(0, node);
+    while !matches!(recv(stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Active) {}
+}
+
+#[tokio::test]
+async fn no_video_recovery_keeps_refused_stopped_and_inactive_sessions_blocked() {
+    for restriction in [
+        MessageBody::StartStream(StartStream {
+            policy: None,
+            stream_id: 55,
+            target: CaptureTarget::Display { display_id: "DISPLAY1".into() },
+            codec_prefs: vec![],
+            max_width: 0,
+            max_height: 0,
+            scale_factor: 1.0,
+            max_fps: 60,
+            cursor_mode: Default::default(),
+        }),
+        MessageBody::StopStream(deskpane_protocol::StopStream { stream_id: 55 }),
+        MessageBody::ControlState(ControlState {
+            active: false,
+            reason: "inactive".into(),
+            text_control_epoch: None,
+        }),
+    ] {
+        let (rt, apps, desktop) = make_runtime();
+        let (mut stream, _task) = key_session(&rt, "mac-a", "tok-a", 55, false).await;
+        write_message(&mut stream, &WireMessage::v1(restriction.clone())).await.unwrap();
+        if !matches!(restriction, MessageBody::ControlState(_)) {
+            assert!(matches!(recv(&mut stream).await, MessageBody::VideoStreamStatus(s)
+                if matches!(s.state, VideoStreamState::Unsupported | VideoStreamState::Stopped)));
+        }
+        press_key(&mut stream, 55, 1, KeyCode::KeyA).await;
+        key_barrier(&mut stream).await;
+        assert!(desktop.recorded_inputs().is_empty());
+        recover_no_video_window(&mut stream, &apps).await;
+        press_key(&mut stream, 55, 2, KeyCode::KeyC).await;
+        key_barrier(&mut stream).await;
+        assert!(desktop.recorded_inputs().is_empty(), "recovery bypassed {restriction:?}");
+    }
+}
+
+#[tokio::test]
+async fn no_video_recovery_cannot_grant_unnegotiated_input() {
+    let (rt, apps, desktop) = make_runtime();
+    let (mut stream, server) = tokio::io::duplex(64 * 1024);
+    let _task = tokio::spawn(handle_connection(server, rt));
+    let mut hello = app_hello_struct("mac-a", "tok-a", SessionRequest::RemoteApp {
+        target: RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() },
+        stream_id: Some(55),
+    });
+    hello.capabilities.keyboard = false;
+    hello.capabilities.mouse_absolute = false;
+    write_message(&mut stream, &WireMessage::v1(MessageBody::Hello(hello))).await.unwrap();
+    let MessageBody::Welcome(w) = recv(&mut stream).await else { panic!("expected welcome") };
+    assert!(!w.capabilities.keyboard && !w.capabilities.mouse_absolute);
+    assert!(!w.remote_app.unwrap().read_only);
+    recover_no_video_window(&mut stream, &apps).await;
+    press_key(&mut stream, 55, 1, KeyCode::KeyC).await;
+    write_message(&mut stream, &WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+        seq: 2,
+        event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+        video_epoch: None,
+        target: InputTarget::Window { stream_id: 55 },
+    }))).await.unwrap();
+    key_barrier(&mut stream).await;
+    assert!(desktop.recorded_inputs().is_empty());
+}
+
+#[tokio::test]
+async fn no_video_session_restores_input_after_transient_inspection_loss() {
+    // A DuplexStream session has no iroh connection, so it is negotiated
+    // without video and never receives a Running event to reopen input.
+    let (rt, mock_apps, desktop) = make_runtime();
+    let (mut stream, _task) = key_session(&rt, "mac-a", "tok-a", 55, false).await;
+
+    press_key(&mut stream, 55, 1, KeyCode::KeyA).await;
+    key_barrier(&mut stream).await;
+    assert!(
+        desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key { key: KeyCode::KeyA, pressed: true, .. }
+        )),
+        "input must work initially for a no-video session"
+    );
+
+    recover_no_video_window(&mut stream, &mock_apps).await;
+    press_key(&mut stream, 55, 2, KeyCode::KeyC).await;
+    key_barrier(&mut stream).await;
+    assert!(
+        desktop.recorded_inputs().iter().any(|e| matches!(
+            e,
+            RecordedInput::Key { key: KeyCode::KeyC, pressed: true, .. }
+        )),
+        "no-video input must recover after a transient inspection loss"
+    );
+}
+
+#[tokio::test]
+async fn audio_start_requires_welcome_permission_even_after_isolation_returns() {
+    struct UnexpectedAudio;
+    impl AudioStreamProvider for UnexpectedAudio {
+        fn start_stream(
+            &self,
+            _: AudioCaptureConfig,
+            _: mpsc::Sender<AudioPipelineEvent>,
+        ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+            panic!("audio was not negotiated in Welcome");
+        }
+    }
+
+    for shared_at_welcome in [true, false] {
+        let (rt, apps, _) = make_runtime_with_media(None, Some(Arc::new(UnexpectedAudio)));
+        if shared_at_welcome {
+            let mut st = apps.state.lock().unwrap();
+            let mut sibling = st.nodes[0].clone();
+            sibling.hwnd = 0x2000;
+            sibling.rect.x = 900;
+            st.nodes.push(sibling);
+        }
+        let (ep_a, ep_b, host_conn, _client_conn) = loopback_iroh_pair().await;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let target = RemoteAppTarget::Attach { window_id: "win:00001000:4100:1".into() };
+        let mut hello = app_hello_struct(
+            "mac-a", "tok-a",
+            SessionRequest::RemoteApp { target: target.clone(), stream_id: Some(53) },
+        );
+        // In the second case the peer did not advertise process audio.
+        hello.capabilities.remote_app_audio = shared_at_welcome;
+        let control_rx = rt.control_tx.subscribe();
+        let task = tokio::spawn(async move {
+            handle_remote_app_session(
+                &mut server, rt, hello, target, Some(53), Some(host_conn), None, control_rx,
+            ).await;
+        });
+        let MessageBody::Welcome(w) = recv(&mut client).await else { panic!("expected Welcome") };
+        assert!(!w.capabilities.audio_stream && !w.capabilities.remote_app_audio);
+        if shared_at_welcome {
+            apps.state.lock().unwrap().nodes.pop();
+            while !matches!(recv(&mut client).await, MessageBody::RemoteAppState(s)
+                if matches!(s.audio_isolation, RemoteAppAudioIsolation::Available { pid: 4100 })) {}
+        }
+        write_message(&mut client, &WireMessage::v1(MessageBody::StartAudioStream(StartAudioStream {
+            stream_id: 53,
+            capture_mode: AudioCaptureMode::ProcessLoopback { pid: 4100 },
+            ..Default::default()
+        }))).await.unwrap();
+        loop {
+            if let MessageBody::AudioStreamStatus(status) = recv(&mut client).await {
+                assert_eq!(status.state, AudioStreamState::Unsupported);
+                break;
+            }
+        }
+        drop(client);
+        timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+        ep_a.close().await;
+        ep_b.close().await;
+    }
+}
+
+#[tokio::test]
+async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation() {
+    struct CountingAudioHandle;
+    impl AudioStreamProducerHandle for CountingAudioHandle {
+        fn stop(&self) {}
+    }
+    struct CountingAudioProvider {
+        starts: Arc<std::sync::atomic::AtomicUsize>,
+        senders: mpsc::UnboundedSender<mpsc::Sender<AudioPipelineEvent>>,
+    }
+    impl AudioStreamProvider for CountingAudioProvider {
+        fn start_stream(
+            &self,
+            config: AudioCaptureConfig,
+            event_tx: mpsc::Sender<AudioPipelineEvent>,
+        ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+            self.starts.fetch_add(1, Ordering::AcqRel);
+            event_tx.try_send(AudioPipelineEvent::Started {
+                stream_id: config.stream_id,
+                codec: config.codec,
+                sample_rate: config.sample_rate,
+                channels: config.channels,
+                frame_duration_ms: config.frame_duration_ms,
+                bitrate_bps: config.bitrate_bps,
+                device_name: "MockProcessLoopback".into(),
+            }).unwrap();
+            self.senders.send(event_tx).unwrap();
+            Ok(Box::new(CountingAudioHandle))
+        }
+    }
+
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (senders, mut producers) = mpsc::unbounded_channel();
+    let provider: Arc<dyn AudioStreamProvider> = Arc::new(CountingAudioProvider {
+        starts: starts.clone(),
+        senders,
+    });
+    let (rt, mock_apps, _) = make_runtime_with_media(None, Some(provider));
+    let (ep_a, ep_b, host_conn, client_conn) = loopback_iroh_pair().await;
+    // Drive exactly one packet at a time, independent of capture scheduling.
+    // A short sound after recovery cannot depend on later packets catching up.
+    let check_packet = |tx: &mpsc::Sender<AudioPipelineEvent>, seq: u16| {
+        let tx = tx.clone();
+        let conn = &client_conn;
+        async move {
+            tx.send(AudioPipelineEvent::Frame(EncodedAudioFrame {
+                stream_id: 53,
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+                payload: vec![0xAA; 48],
+                capture_ts_us: u64::from(seq) * 5_000,
+                frame_samples_per_channel: 240,
+                input_peak_linear: 0.25,
+            })).await.unwrap();
+            let (header, _) = timeout(Duration::from_secs(3), read_media_datagram(conn))
+                .await.unwrap().unwrap();
+            assert_eq!((header.stream_id, header.frame_seq), (53, seq));
+        }
+    };
+    let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_task = rt.clone();
+    let control_rx = rt.control_tx.subscribe();
+    let hello = app_hello_struct(
+        "mac-a",
+        "tok-a",
+        SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach {
+                window_id: "win:00001000:4100:1".into(),
+            },
+            stream_id: Some(53),
+        },
+    );
+    tokio::spawn(async move {
+        handle_remote_app_session(
+            &mut server_stream,
+            rt_task,
+            hello,
+            RemoteAppTarget::Attach {
+                window_id: "win:00001000:4100:1".into(),
+            },
+            Some(53),
+            Some(host_conn),
+            None,
+            control_rx,
+        )
+        .await;
+    });
+    let MessageBody::Welcome(_) = recv(&mut client_stream).await else {
+        panic!("expected Welcome");
+    };
+
+    async fn start_audio(stream: &mut DuplexStream) {
+        write_message(
+            stream,
+            &WireMessage::v1(MessageBody::StartAudioStream(StartAudioStream {
+                stream_id: 53,
+                capture_mode: AudioCaptureMode::ProcessLoopback { pid: 4100 },
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap();
+    }
+    async fn wait_audio_running(stream: &mut DuplexStream, first_seq: u16) {
+        for _ in 0..6 {
+            if let MessageBody::AudioStreamStatus(st) = recv(stream).await {
+                if st.state == AudioStreamState::Running {
+                    assert_eq!(st.first_seq, Some(first_seq));
+                    return;
+                }
+            }
+        }
+        panic!("audio never reached Running");
+    }
+
+    start_audio(&mut client_stream).await;
+    wait_audio_running(&mut client_stream, 1).await;
+    assert_eq!(starts.load(Ordering::Acquire), 1);
+
+    let first = producers.recv().await.unwrap();
+    for seq in 1..=1000 {
+        check_packet(&first, seq).await;
+    }
+
+    // Transient inspection loss suspends audio.
+    let saved_node = {
+        let mut st = mock_apps.state.lock().unwrap();
+        let idx = st.nodes.iter().position(|n| n.hwnd == 0x1000).unwrap();
+        st.nodes.remove(idx)
+    };
+    let mut saw_unavailable = false;
+    for _ in 0..6 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut client_stream).await {
+            if st.state == RemoteAppLifecycleState::Unavailable {
+                saw_unavailable = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_unavailable);
+    // A grant reply republishes the cached state between inspection polls.
+    // It must not announce recovery while the window is still missing.
+    write_message(&mut client_stream, &WireMessage::v1(MessageBody::RemoteAppTakeover))
+        .await.unwrap();
+    assert!(matches!(recv(&mut client_stream).await, MessageBody::RemoteAppState(s)
+        if s.state == RemoteAppLifecycleState::Unavailable && !s.focused
+            && matches!(s.audio_isolation, RemoteAppAudioIsolation::Unavailable { .. })));
+    assert_eq!(
+        starts.load(Ordering::Acquire),
+        1,
+        "suspension must not restart audio by itself"
+    );
+
+    // Recovery + client renegotiation restarts playback.
+    let second_template = saved_node.clone();
+    mock_apps.state.lock().unwrap().nodes.insert(0, saved_node);
+    let mut saw_active = false;
+    for _ in 0..6 {
+        if let MessageBody::RemoteAppState(st) = recv(&mut client_stream).await {
+            if st.state == RemoteAppLifecycleState::Active {
+                saw_active = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_active);
+    start_audio(&mut client_stream).await;
+    wait_audio_running(&mut client_stream, 1001).await;
+    assert_eq!(starts.load(Ordering::Acquire), 2);
+
+    let restarted = producers.recv().await.unwrap();
+    assert!(first.is_closed());
+    for seq in 1001..=1003 {
+        check_packet(&restarted, seq).await;
+    }
+
+    // Isolation lost (second main window of the same PID): renegotiation
+    // must be refused and no new producer started.
+    let mut second = second_template;
+    second.hwnd = 0x2000;
+    second.rect.x = 900;
+    mock_apps.state.lock().unwrap().nodes.push(second);
+    start_audio(&mut client_stream).await;
+    let mut saw_unsupported = false;
+    for _ in 0..6 {
+        if let MessageBody::AudioStreamStatus(st) = recv(&mut client_stream).await {
+            if st.state == AudioStreamState::Unsupported {
+                saw_unsupported = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_unsupported, "shared-process isolation must refuse audio");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(starts.load(Ordering::Acquire), 2);
+
     ep_a.close().await;
     ep_b.close().await;
 }

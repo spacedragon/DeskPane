@@ -495,13 +495,15 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
         )
         .unwrap();
     let (resume, paused) = async_channel::unbounded::<()>();
-    let wait_for = |test: &dyn Fn() -> bool| {
+    let (held, replies) = async_channel::unbounded::<()>();
+    #[track_caller]
+    fn wait_for(test: &dyn Fn() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
         while !test() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-    };
+    }
     // Settle the handshake before creating the view. The virtual window
     // has no OS focus, so the test activates control explicitly below.
     shared_runtime().block_on(async {
@@ -517,7 +519,7 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
                 use deskpane_protocol::{MessageBody, read_message, write_message};
                 while let Ok(Some(msg)) = read_message(&mut replies).await {
                     if matches!(msg.body, MessageBody::RemoteAppQuitResult(_))
-                        && paused.recv().await.is_err()
+                        && (held.send(()).await.is_err() || paused.recv().await.is_err())
                     {
                         break;
                     }
@@ -660,11 +662,14 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
             let confirm = cx.debug_bounds("rapp-quit-confirm").unwrap().center();
             cx.simulate_click(confirm, Modifiers::none());
             cx.run_until_parked();
+            // Advance virtual time only after the real Host has replied
+            // and the relay is holding that specific response.
+            wait_for(&|| replies.try_recv().is_ok());
             assert!(cx.debug_bounds("rapp-quit-waiting").is_some());
             assert!(cx.debug_bounds("rapp-quit-unknown").is_none());
         };
         confirm_quit(cx);
-        wait_for(&|| !apps.state.lock().unwrap().quit_requests.is_empty());
+        assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 1);
         assert!(session.quit_pending());
         let quit = cx.debug_bounds("rapp-quit").unwrap().center();
         cx.simulate_click(quit, Modifiers::none());
@@ -719,7 +724,7 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
         // another quit. The still-open window can be attached again.
         let id = session.summary().window.window_id;
         confirm_quit(cx);
-        wait_for(&|| apps.state.lock().unwrap().quit_requests.len() == 5);
+        assert_eq!(apps.state.lock().unwrap().quit_requests.len(), 5);
         cx.executor().advance_clock(Duration::from_secs(6));
         cx.run_until_parked();
         assert!(cx.debug_bounds("rapp-quit-unknown").is_some());
@@ -737,4 +742,206 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
     }
     other.disconnect();
     session.disconnect();
+}
+
+#[test]
+fn running_window_subtitle_keeps_process_name_with_restricted_reason() {
+    let win = deskpane_protocol::RemoteWindowInfo {
+        window_id: "win:1".into(),
+        hwnd: 0x1F60AD0,
+        pid: 471656,
+        app_id: None,
+        app_name: "magpie".into(),
+        title: "magpie".into(),
+        x: 141,
+        y: 154,
+        width: 3179,
+        height: 1800,
+        dpi_scale: 2.0,
+        minimized: false,
+        elevated: false,
+        protected: true,
+        attachable: false,
+        unavailable_reason: Some("deskpane:app_window_protected".into()),
+        composite_rect: None,
+    };
+    let subtitle = running_window_subtitle(&win);
+    assert!(subtitle.starts_with("magpie · "), "{subtitle}");
+    assert!(!subtitle.contains("deskpane:"), "{subtitle}");
+
+    let mut attachable = win.clone();
+    attachable.protected = false;
+    attachable.attachable = true;
+    attachable.unavailable_reason = None;
+    assert_eq!(running_window_subtitle(&attachable), "magpie · 3179×1800");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
+    use crate::ui::remote_app_window::RemoteAppWindowView;
+    use deskpane_protocol::{
+        MessageBody, VideoCodec, VideoStreamState, VideoStreamStatus, WireMessage,
+        read_message, write_message,
+    };
+    use gpui_kit::AppContext as _;
+    if !isolated_child("frame_polling_survives_delayed_welcome_and_stops_on_disconnect") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (record, host, _apps) = sample_host(dir.path());
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let manager = ctrl.read_with(&app, |c, _| c.remote_app_manager.clone());
+    let (tx, peers) = async_channel::unbounded();
+    let (session, events) = manager
+        .launch_remote_app(
+            record.clone(),
+            "mac".into(),
+            "Mac".into(),
+            "app:calculator".into(),
+            Arc::new(Pipe(tx.clone())),
+        )
+        .unwrap();
+
+    // Open the window before the Host handshake completes. The view's
+    // frame polling must survive many 16 ms ticks while `is_connected`
+    // is still false, or a slow Welcome leaves it permanently frame-less.
+    let (view, cx) = app.add_window_view(|window, cx| {
+        RemoteAppWindowView::new(ctrl.clone(), session.clone(), events, window, cx)
+    });
+    cx.run_until_parked();
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    assert!(
+        view.update(cx, |v, _| v.frame_polling_alive()),
+        "frame polling must stay alive during connection setup"
+    );
+    assert!(!session.is_connected());
+
+    // Relay a real Hello/Welcome, retaining the control pipe so the test can
+    // announce the epoch of a keyframe submitted to the native decoder.
+    let mut peer = shared_runtime().block_on(async {
+        let mut peer = tokio::time::timeout(Duration::from_secs(3), peers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut relay, server) = tokio::io::duplex(65536);
+        tokio::spawn(handle_connection(server, host.clone()));
+        let hello = read_message(&mut peer).await.unwrap().unwrap();
+        write_message(&mut relay, &hello).await.unwrap();
+        let welcome = read_message(&mut relay).await.unwrap().unwrap();
+        write_message(&mut peer, &welcome).await.unwrap();
+        peer
+    });
+    let wait_for = |test: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !test() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for(&|| session.is_connected());
+    cx.run_until_parked();
+    assert!(
+        view.update(cx, |v, _| v.frame_polling_alive()),
+        "frame polling must remain alive after Welcome"
+    );
+
+    let codec = VideoCodec::H264;
+    let epoch = 7u32;
+    let stream = session.stream_id();
+    let bytes = NativeBridge::encode_synthetic_annex_b_for_test(codec, 640, 360).unwrap();
+    session.bridge().open_network_video(stream, codec, None).unwrap();
+    let tag = (1u64 << 63) | (u64::from(epoch) << 16) | 1;
+    session.bridge().push_network_video_au(stream, codec, &bytes, 1_000, tag, true).unwrap();
+    let status = VideoStreamStatus {
+        cursor_mode: None,
+        stream_id: session.summary().stream_id,
+        state: VideoStreamState::Running,
+        window_epoch: Some(epoch),
+        codec: Some(codec),
+        width: Some(640),
+        height: Some(360),
+        fps: Some(60),
+        encoder_name: None,
+        reason: None,
+        chroma: None,
+        chroma_reason: None,
+        encoder_diagnostics: None,
+    };
+    shared_runtime().block_on(write_message(
+        &mut peer, &WireMessage::v1(MessageBody::VideoStreamStatus(status.clone())),
+    )).unwrap();
+    wait_for(&|| session.video_running());
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(
+        view.update(cx, |v, _| v.input_frame()),
+        Some((epoch, 640, 360)),
+        "the view must render the first decoded frame and enable frame-based input"
+    );
+
+    // QUIC can deliver the only IDR of a static recovery before the
+    // preceding Unavailable notification on the control stream.
+    let next = epoch + 1;
+    let next_tag = (1u64 << 63) | (u64::from(next) << 16) | 1;
+    session.bridge().push_network_video_au(stream, codec, &bytes, 2_000, next_tag, true).unwrap();
+    let slot = session.bridge().shared().slot_for(stream);
+    wait_for(&|| slot.lock().pending.iter().any(|f| f.sequence == next_tag));
+    let summary = session.summary();
+    for state in [RemoteAppLifecycleState::Unavailable, RemoteAppLifecycleState::Active] {
+        let update = deskpane_protocol::RemoteAppStateUpdate {
+            stream_id: summary.stream_id,
+            state,
+            window: Some(summary.window.clone()),
+            audio_isolation: summary.audio_isolation.clone(),
+            read_only: false,
+            focused: true,
+            reason: None,
+        };
+        shared_runtime().block_on(write_message(
+            &mut peer, &WireMessage::v1(MessageBody::RemoteAppState(update)),
+        )).unwrap();
+        wait_for(&|| session.summary().lifecycle == state);
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert!(!session.video_running());
+        assert_eq!(view.update(cx, |v, _| v.input_frame()), None);
+    }
+    shared_runtime().block_on(write_message(&mut peer, &WireMessage::v1(
+        MessageBody::VideoStreamStatus(VideoStreamStatus { window_epoch: Some(next), ..status }),
+    ))).unwrap();
+    wait_for(&|| session.current_epoch() == Some(next));
+    assert!(session.video_running(), "the early recovery IDR must survive control lag");
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| v.input_frame()), Some((next, 640, 360)));
+
+    // The GPUI event pump may also lag the frame poller. Replaying its
+    // queued snapshots must not permanently retire the static keyframe.
+    use crate::remote_app::RemoteAppSessionEvent::StateUpdated;
+    let mut late = session.summary();
+    late.lifecycle = RemoteAppLifecycleState::Unavailable;
+    view.update(cx, |v, cx| v.apply_event(StateUpdated(late), cx));
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| v.input_frame()), None);
+    view.update(cx, |v, cx| v.apply_event(StateUpdated(session.summary()), cx));
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| v.input_frame()), Some((next, 640, 360)));
+
+    // Terminal disconnect stops polling promptly.
+    session.disconnect();
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    assert!(
+        !view.update(cx, |v, _| v.frame_polling_alive()),
+        "frame polling must stop on terminal disconnect"
+    );
 }

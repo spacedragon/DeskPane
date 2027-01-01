@@ -33,7 +33,10 @@ use crate::model::state::ScaleMode;
 use crate::model::viewport::{
     PointF, SizeF, effective_video_rect, normalized_video_point,
 };
-use crate::remote_app::{AppModifiers, RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle, RemoteAppSessionSummary};
+use crate::remote_app::{
+    AppModifiers, RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle,
+    RemoteAppSessionSummary, remote_app_display_title,
+};
 use crate::ui::controller::{AppController, RemoteCursor};
 use crate::ui::stream::WindowPresentation;
 use crate::ui::theme::tokens;
@@ -261,6 +264,11 @@ pub struct RemoteAppWindowView {
     canvas_size: SizeF,
     resize: ResizeThrottle,
     disconnected_reason: Option<String>,
+    last_os_title: Option<String>,
+    /// Cleared when the frame polling task exits (terminal disconnect
+    /// or view disposal). Kept so tests can observe polling survival.
+    #[cfg(test)]
+    frame_polling: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quit_confirm_open: bool,
     quit_notice: Option<QuitNotice>,
     info_open: bool,
@@ -311,6 +319,7 @@ impl RemoteAppWindowView {
             session_for_close.disconnect();
             let _ = ctrl_for_close.update(cx, |ctrl, cx| {
                 ctrl.remote_app_windows.remove(&session_id_for_close);
+                ctrl.remote_app_window_hosts.remove(&session_id_for_close);
                 cx.notify();
             });
             true
@@ -332,41 +341,50 @@ impl RemoteAppWindowView {
 
         // Frame polling loop strictly reading this window's own `stream_id` slot.
         let stream = Arc::downgrade(&session);
+        #[cfg(test)]
+        let frame_polling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        #[cfg(test)]
+        let frame_polling_task = frame_polling.clone();
         let frame_task = cx.spawn(async move |weak, cx| {
-            let mut last_seq = 0u64;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
                 let Some(session) = stream.upgrade() else { break };
-                let latest = session.with_current_frame(|frame| {
-                    (frame.sequence != last_seq).then(|| (frame.sequence, RenderedFrame {
-                        tag: frame.sequence,
-                        pixel_buffer: frame.pixel_buffer.0.clone(),
-                        width: frame.width,
-                        height: frame.height,
-                    }))
-                }).flatten();
-                if let Some((seq, rendered)) = latest {
-                    if session.current_epoch() == Some(rendered.epoch()) {
-                        last_seq = seq;
-                        let ok = weak
-                            .update(cx, |this, cx| {
-                                this.current_frame = Some(rendered);
-                                cx.notify();
-                            })
-                            .is_ok();
-                        if !ok {
-                            break;
+                // Stop only on terminal disconnect (or view disposal
+                // above). `is_connected` is still false during setup
+                // before Welcome, and exiting then would leave a
+                // connected window permanently without frames/input.
+                if session.is_disconnected() {
+                    break;
+                }
+                // A delayed UI event can clear the submitted frame after
+                // the next run's only IDR was rendered. Deduplicate against
+                // the frame the view still owns, so it can be restored.
+                if weak.update(cx, |this, cx| {
+                    let latest = session.with_current_frame(|frame| {
+                        if this.current_frame.as_ref().is_some_and(|old| old.tag == frame.sequence) {
+                            return None;
                         }
+                        Some(RenderedFrame {
+                            tag: frame.sequence,
+                            pixel_buffer: frame.pixel_buffer.0.clone(),
+                            width: frame.width,
+                            height: frame.height,
+                        })
+                    }).flatten();
+                    if let Some(rendered) = latest
+                        && session.current_epoch() == Some(rendered.epoch())
+                    {
+                        this.current_frame = Some(rendered);
+                        cx.notify();
                     }
-                } else {
-                    let still_alive = weak.upgrade().is_some();
-                    if !still_alive {
-                        break;
-                    }
+                }).is_err() {
+                    break;
                 }
             }
+            #[cfg(test)]
+            frame_polling_task.store(false, std::sync::atomic::Ordering::Release);
         });
 
         let (presentation_wake, presented) = async_channel::bounded(1);
@@ -399,6 +417,9 @@ impl RemoteAppWindowView {
             },
             resize: ResizeThrottle::default(),
             disconnected_reason: None,
+            last_os_title: None,
+            #[cfg(test)]
+            frame_polling,
             quit_confirm_open: false,
             quit_notice: None,
             info_open: false,
@@ -434,7 +455,7 @@ impl RemoteAppWindowView {
         cx.notify();
     }
 
-    fn apply_event(&mut self, event: RemoteAppSessionEvent, cx: &mut Context<Self>) {
+    pub(super) fn apply_event(&mut self, event: RemoteAppSessionEvent, cx: &mut Context<Self>) {
         if matches!(event, RemoteAppSessionEvent::Ready(_)) {
             self.session.set_control_active(self.window_active, "window_focus");
             if self.window_active {
@@ -491,24 +512,29 @@ impl RemoteAppWindowView {
                 }
             }
             RemoteAppSessionEvent::Disconnected { reason, .. } => {
+                // Do not blindly close the Mac window on a (possibly
+                // transient) disconnect: keep it open with the error
+                // banner so the user sees what happened. Disconnecting
+                // never kills the remote application; the window closes
+                // only via the explicit disconnect button or OS close.
                 self.quit_notice = None;
                 self.current_frame = None;
-                let sid = self.session.session_id().to_owned();
                 self.disconnected_reason = Some(reason.clone());
-                self.controller.update(cx, |ctrl, cx| {
-                    if let Some(handle) = ctrl.remote_app_windows.remove(&sid) {
-                        if self.summary.lifecycle != RemoteAppLifecycleState::Closed {
-                            ctrl.push_notice(super::controller::NoticeLevel::Warning, reason);
-                        }
-                        cx.defer(move |cx| {
-                            let _ = handle.update(cx, |_, window, _| window.remove_window());
-                        });
-                    }
-                    cx.notify();
-                });
+                if self.summary.lifecycle != RemoteAppLifecycleState::Closed {
+                    let reason = reason.clone();
+                    self.controller.update(cx, |ctrl, cx| {
+                        ctrl.push_notice(super::controller::NoticeLevel::Warning, reason);
+                        cx.notify();
+                    });
+                }
             }
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frame_polling_alive(&self) -> bool {
+        self.frame_polling.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn can_resize(&self) -> bool {
@@ -550,7 +576,7 @@ impl RemoteAppWindowView {
         }
     }
 
-    fn input_frame(&self) -> Option<(u32, u32, u32)> {
+    pub(super) fn input_frame(&self) -> Option<(u32, u32, u32)> {
         self.displayed.filter(|(epoch, _, _)| {
             !self.quit_confirm_open && !self.info_open
                 && Some(*epoch) == self.session.current_epoch()
@@ -661,6 +687,7 @@ impl RemoteAppWindowView {
         let sid = self.session.session_id().to_string();
         self.controller.update(cx, |ctrl, cx| {
             ctrl.remote_app_windows.remove(&sid);
+            ctrl.remote_app_window_hosts.remove(&sid);
             cx.notify();
         });
         window.remove_window();
@@ -672,17 +699,14 @@ impl RemoteAppWindowView {
             self.summary.audio_isolation,
             RemoteAppAudioIsolation::Available { .. }
         );
+        let retry_audio = !audio_available && self.session.can_retry_audio();
         let audio_tooltip = match &self.summary.audio_isolation {
             RemoteAppAudioIsolation::Available { .. } if audio_available => tr::remote_app_audio_isolated().to_string(),
             RemoteAppAudioIsolation::Available { .. } => self.summary.audio_error.clone()
                 .unwrap_or_else(|| tr::remote_app_audio_unavailable().into()),
             RemoteAppAudioIsolation::Unavailable { reason } => tr::peer_message(reason).to_string(),
         };
-        let title = if self.summary.window.title.is_empty() {
-            self.summary.window.app_name.clone()
-        } else {
-            self.summary.window.title.clone()
-        };
+        let title = remote_app_display_title(&self.summary.window);
 
         div()
             .h(px(BAR_HEIGHT as f32))
@@ -747,7 +771,9 @@ impl RemoteAppWindowView {
                         LucideIcon::VolumeX
                     })
                     .size(px(14.0)))
-                    .when(self.canvas_size.width >= 720.0, |b| b.label(if audio_available {
+                    .when(self.canvas_size.width >= 720.0, |b| b.label(if retry_audio {
+                        tr::retry()
+                    } else if audio_available {
                         tr::remote_app_audio_isolated()
                     } else {
                         tr::remote_app_audio_unavailable()
@@ -755,6 +781,12 @@ impl RemoteAppWindowView {
                     .tooltip(audio_tooltip)
                     .ghost()
                     .small()
+                    .when(retry_audio, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.session.retry_audio();
+                            cx.notify();
+                        }))
+                    })
                     .when(audio_available, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| {
                             let next = !this.summary.audio_muted;
@@ -848,6 +880,19 @@ fn remote_cursor_stays_over_the_frame_while_typing_and_leaves_with_the_pointer()
 
 impl Render for RemoteAppWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the macOS title bar in sync with the remote window's live
+        // title (e.g. `Orca — DRACO-PC`) instead of the launch-time
+        // placeholder (raw app:/win: id). Render runs after every state
+        // update, so this tracks `summary.window.title` changes.
+        let os_title = tr::remote_app_window_title(
+            remote_app_display_title(&self.summary.window),
+            &self.summary.host_name,
+        )
+        .to_string();
+        if self.last_os_title.as_deref() != Some(os_title.as_str()) {
+            self.last_os_title = Some(os_title.clone());
+            window.set_window_title(&os_title);
+        }
         let vp = window.viewport_size();
         self.canvas_size = SizeF {
             width: f64::from(vp.width).max(1.0),

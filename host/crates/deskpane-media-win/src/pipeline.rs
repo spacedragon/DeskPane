@@ -1452,6 +1452,74 @@ fn drain_window_idle_step<C: ?Sized, S, F, E>(
     drain_ready(ctx)
 }
 
+/// Wire reason for a single-window capture failure. Only genuinely distinct,
+/// client-visible states get their own reason; every other failure keeps the
+/// generic capture-failed reason, but callers must log the raw error first
+/// (see `log_window_pipeline_error`) so the underlying stage and HRESULT are
+/// never masked by this mapping.
+#[cfg(any(windows, test))]
+fn window_unavailable_reason(err: &crate::capture::CaptureError) -> &'static str {
+    match err {
+        crate::capture::CaptureError::WindowMinimized(_) => "deskpane:app_window_minimized",
+        crate::capture::CaptureError::WindowProtected(_) => "deskpane:app_window_protected",
+        _ => "deskpane:app_capture_failed",
+    }
+}
+
+/// Preserve the exact capture/encode stage and raw error (including the
+/// HRESULT embedded in `CaptureError`/`windows` error text) in host logs.
+/// The wire reason stays a sanitized diagnostic id; no private window
+/// titles or paths are included, and no fallback capture is attempted.
+/// Whether a repeated (stage, error) warning should be emitted again.
+/// The first occurrence and every change are logged; identical repeats
+/// are suppressed within the cooldown so a failing pipeline cannot flood
+/// host logs while still surfacing new failures immediately.
+#[cfg(any(windows, test))]
+fn should_log_window_error(
+    last: &mut std::collections::HashMap<(String, String), std::time::Instant>,
+    stage: &str,
+    error: &str,
+    now: std::time::Instant,
+    cooldown: std::time::Duration,
+) -> bool {
+    let key = (stage.to_string(), error.to_string());
+    match last.get(&key) {
+        Some(seen) if now.duration_since(*seen) < cooldown => false,
+        _ => {
+            // Bound the history: a flood of distinct errors must not grow
+            // the map without limit. Dropping stale entries on overflow
+            // only costs one extra log for an old error.
+            if last.len() >= 512 {
+                last.retain(|_, seen| now.duration_since(*seen) < cooldown);
+                if last.len() >= 512 {
+                    last.clear();
+                }
+            }
+            last.insert(key, now);
+            true
+        }
+    }
+}
+
+#[cfg(windows)]
+fn log_window_pipeline_error(stream_id: u16, hwnd: u64, pid: u32, stage: &str, err: &dyn std::fmt::Display) {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, String), std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let error = err.to_string();
+    if should_log_window_error(
+        &mut LAST
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap(),
+        stage,
+        &error,
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(5),
+    ) {
+        tracing::warn!(stream_id, hwnd, pid, stage, %error, "single-window pipeline error");
+    }
+}
+
 /// Isolated single-window WGC capture -> D3D11 NV12 -> hardware/MFT encoder pipeline.
 /// Never falls back to full-desktop DXGI capture on any error, minimize, or protection state.
 #[cfg(windows)]
@@ -1517,12 +1585,8 @@ fn run_windows_window_pipeline<F>(
                 break;
             }
             Err(err) => {
-                let reason = match err {
-                    CaptureError::WindowMinimized(_) => "deskpane:app_window_minimized",
-                    CaptureError::WindowProtected(_) => "deskpane:app_window_protected",
-                    _ => "deskpane:app_capture_failed",
-                }
-                .to_string();
+                log_window_pipeline_error(stream_id, hwnd, pid, "backend_create", &err);
+                let reason = window_unavailable_reason(&err).to_string();
                 if last_unavailable_reason.as_deref() != Some(reason.as_str()) {
                     last_unavailable_reason = Some(reason.clone());
                     if !on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason }) {
@@ -1542,14 +1606,20 @@ fn run_windows_window_pipeline<F>(
         };
 
         let open_encode = |backend: &WgcCaptureBackend, w: u32, h: u32| {
-            let conv = D3d11Nv12Converter::new(
+            let conv = match D3d11Nv12Converter::new(
                 backend.device(),
                 backend.context(),
                 w,
                 h,
                 config.color_matrix,
-            )?;
-            let (enc, diag) = create_encoder_with_diagnostics(
+            ) {
+                Ok(conv) => conv,
+                Err(err) => {
+                    log_window_pipeline_error(stream_id, hwnd, pid, "nv12_converter_open", &err);
+                    return Err(err.to_string());
+                }
+            };
+            let (enc, diag) = match create_encoder_with_diagnostics(
                 backend.device(),
                 (w, h),
                 fps,
@@ -1559,15 +1629,23 @@ fn run_windows_window_pipeline<F>(
                 policy::PixelFormat::Nv12,
                 None,
                 initial_bps,
-            )
-            .map_err(|(e, _)| e.to_string())?;
+            ) {
+                Ok(ok) => ok,
+                Err((err, _)) => {
+                    // Keep the encoder diagnostics detail out of the wire
+                    // reason; the raw error (with HRESULT) goes to host logs.
+                    log_window_pipeline_error(stream_id, hwnd, pid, "encoder_open", &err);
+                    return Err(err.to_string());
+                }
+            };
             Ok::<_, String>((conv, enc, diag))
         };
 
         let (mut converter, mut encoder, diag) = match open_encode(&backend, cur_w, cur_h) {
             Ok(ok) => ok,
             Err(err) => {
-                tracing::warn!(stream_id, %err, "single-window encoder open failed");
+                // `open_encode` already logged the precise stage and raw error.
+                let _ = &err;
                 if !on_event(StreamPipelineEvent::WindowUnavailable {
                     stream_id,
                     reason: "deskpane:app_capture_failed".into(),
@@ -1643,7 +1721,7 @@ fn run_windows_window_pipeline<F>(
                             }
                         }
                         Err(err) => {
-                            tracing::warn!(stream_id, %err, "single-window idle drain failed");
+                            log_window_pipeline_error(stream_id, hwnd, pid, "idle_drain", &err);
                             let _ = on_event(StreamPipelineEvent::WindowUnavailable {
                                 stream_id,
                                 reason: "deskpane:app_capture_failed".into(),
@@ -1662,12 +1740,8 @@ fn run_windows_window_pipeline<F>(
                     break;
                 }
                 Err(err) => {
-                    let reason = match err {
-                        CaptureError::WindowMinimized(_) => "deskpane:app_window_minimized",
-                        CaptureError::WindowProtected(_) => "deskpane:app_window_protected",
-                        _ => "deskpane:app_capture_failed",
-                    }
-                    .to_string();
+                    log_window_pipeline_error(stream_id, hwnd, pid, "acquire_frame", &err);
+                    let reason = window_unavailable_reason(&err).to_string();
                     last_unavailable_reason = Some(reason.clone());
                     let _ = on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason });
                     break;
@@ -1701,7 +1775,8 @@ fn run_windows_window_pipeline<F>(
                         started = false;
                     }
                     Err(err) => {
-                        tracing::warn!(stream_id, %err, "single-window resize encoder reopen failed");
+                        // `open_encode` already logged the precise stage and raw error.
+                        let _ = &err;
                         let _ = on_event(StreamPipelineEvent::WindowUnavailable {
                             stream_id,
                             reason: "deskpane:app_capture_failed".into(),
@@ -1735,7 +1810,7 @@ fn run_windows_window_pipeline<F>(
             let nv12 = match converter.convert(&frame.texture, None) {
                 Ok(tex) => tex,
                 Err(err) => {
-                    tracing::warn!(stream_id, %err, "single-window NV12 convert failed");
+                    log_window_pipeline_error(stream_id, hwnd, pid, "nv12_convert", &err);
                     let _ = on_event(StreamPipelineEvent::WindowUnavailable {
                         stream_id,
                         reason: "deskpane:app_capture_failed".into(),
@@ -1760,7 +1835,7 @@ fn run_windows_window_pipeline<F>(
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(stream_id, %err, "single-window encode failed");
+                    log_window_pipeline_error(stream_id, hwnd, pid, "encode", &err);
                     let _ = on_event(StreamPipelineEvent::WindowUnavailable {
                         stream_id,
                         reason: "deskpane:app_capture_failed".into(),
@@ -2010,6 +2085,75 @@ fn window_cursor_suppression_rejection_reopens_once_and_keeps_the_fallback() {
         Err(CaptureError::WindowClosed("closed".into()))
     }).is_err());
     assert_eq!(mode, LocalSynced);
+}
+
+#[cfg(test)]
+#[test]
+fn window_unavailable_reason_preserves_distinct_states_without_masking_backend_errors() {
+    use crate::capture::CaptureError;
+    // Minimized / protected keep their distinct client-visible reasons.
+    assert_eq!(
+        window_unavailable_reason(&CaptureError::WindowMinimized("0x1F60AD0".into())),
+        "deskpane:app_window_minimized"
+    );
+    assert_eq!(
+        window_unavailable_reason(&CaptureError::WindowProtected("WGC CreateCaptureSession: 0x8000FFFF".into())),
+        "deskpane:app_window_protected"
+    );
+    // Backend / unavailable / secure-desktop failures collapse to the generic
+    // wire reason only; the raw stage + HRESULT must be logged by callers.
+    assert_eq!(
+        window_unavailable_reason(&CaptureError::Backend("WGC CreateCaptureSession: 0x88980BC0".into())),
+        "deskpane:app_capture_failed"
+    );
+    assert_eq!(
+        window_unavailable_reason(&CaptureError::WindowUnavailable("empty composite rect".into())),
+        "deskpane:app_capture_failed"
+    );
+    assert_eq!(
+        window_unavailable_reason(&CaptureError::SecureDesktopProtected("lock screen".into())),
+        "deskpane:app_capture_failed"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_window_errors_are_rate_limited_but_changes_log() {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    let mut last: HashMap<(String, String), Instant> = HashMap::new();
+    let t0 = Instant::now();
+    let cooldown = Duration::from_secs(5);
+    assert!(should_log_window_error(&mut last, "encode", "0x8000FFFF", t0, cooldown));
+    assert!(!should_log_window_error(&mut last, "encode", "0x8000FFFF", t0 + Duration::from_secs(1), cooldown));
+    // A different error at the same stage, and the same error at a
+    // different stage, are changes and must log immediately.
+    assert!(should_log_window_error(&mut last, "encode", "0x88980BC0", t0 + Duration::from_secs(1), cooldown));
+    assert!(should_log_window_error(&mut last, "acquire_frame", "0x8000FFFF", t0 + Duration::from_secs(1), cooldown));
+    // The original error logs again once the cooldown expires.
+    assert!(should_log_window_error(&mut last, "encode", "0x8000FFFF", t0 + cooldown, cooldown));
+}
+
+#[cfg(test)]
+#[test]
+fn sustained_distinct_window_errors_bound_the_warning_history() {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    let mut last: HashMap<(String, String), Instant> = HashMap::new();
+    let t0 = Instant::now();
+    let cooldown = Duration::from_secs(5);
+    // A sustained burst of distinct failures must log (changes) but the
+    // history must stay bounded.
+    for i in 0..2000 {
+        assert!(should_log_window_error(
+            &mut last,
+            "encode",
+            &format!("0x{i:08X}"),
+            t0,
+            cooldown
+        ));
+    }
+    assert!(last.len() <= 512, "history grew unbounded: {}", last.len());
 }
 
 #[cfg(test)]

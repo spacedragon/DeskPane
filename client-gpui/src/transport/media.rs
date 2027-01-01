@@ -12,6 +12,7 @@ use crate::bridge::NativeBridge;
 use crate::sync::SharedQpcUnwrapper;
 use deskpane_protocol::messages::{TraceStage, VideoTrace};
 mod audio;
+pub(crate) use audio::{WindowAudio, WindowAudioFormat};
 #[cfg(test)]
 mod held;
 mod reader;
@@ -52,7 +53,7 @@ pub(crate) fn decoder_tag(header: MediaDatagramHeader) -> u64 {
         | (u64::from(header.video_epoch().unwrap_or(0)) << 16) | u64::from(header.frame_seq)
 }
 
-type Frame = (MediaDatagramHeader, Vec<u8>);
+pub(crate) type Frame = (MediaDatagramHeader, Vec<u8>);
 const REORDER: Duration = Duration::from_millis(22);
 const MAX_PENDING: usize = 4;
 const READ_LIMIT: Duration = Duration::from_millis(200);
@@ -251,10 +252,11 @@ pub(crate) enum MediaRoute {
         wire_id: u16,
         slot: u16,
         audio: Box<WindowAudioSink>,
+        audio_ready: Arc<tokio::sync::Notify>,
     },
 }
 
-type WindowAudioSink = dyn Fn(bool, u16, u64, &[u8]) + Send + Sync;
+type WindowAudioSink = dyn Fn(Option<Frame>, &SharedQpcUnwrapper) -> Option<Instant> + Send + Sync;
 
 /// The Host may reassign a requested stream ID. Demultiplex using its
 /// assigned ID and decode into a separate local slot across all Hosts.
@@ -276,12 +278,18 @@ pub(crate) fn spawn_iroh_stream_media_receiver(
         let qpc_audio = qpc.clone();
         let datagram_loop = async {
             let mut audio = audio::Reorder::default();
+            let mut reorder_deadline: Option<Instant> = None;
             loop {
-                let reorder_deadline = audio.deadline;
                 let packet = tokio::select! {
                     // After a late wake-up the missing packet may already be here.
                     // Read it before its deadline gives it up.
                     biased;
+                    () = async {
+                        match &route {
+                            MediaRoute::Window { audio_ready, .. } => audio_ready.notified().await,
+                            MediaRoute::Desktop => std::future::pending().await,
+                        }
+                    } => None,
                     bytes = conn.read_datagram() => {
                         let Ok(bytes) = bytes else { break };
                         match MediaDatagramHeader::decode_packet(&bytes) {
@@ -301,19 +309,19 @@ pub(crate) fn spawn_iroh_stream_media_receiver(
                         }
                     }, if reorder_deadline.is_some() => None,
                 };
+                if let MediaRoute::Window { audio, .. } = &route {
+                    reorder_deadline = audio(packet, &qpc_audio);
+                    continue;
+                }
                 for (h, payload) in audio.drain(packet, Instant::now()) {
                     let ts_us = qpc_audio.unwrap(h.capture_ts_us).unwrap_or(0);
                     if !is_current() { return; }
                     let pcm = h.kind == MediaKind::PcmAudio;
-                    match &route {
-                        MediaRoute::Desktop => {
-                            let _ = bridge.push_network_audio_packet(
-                                pcm, h.stream_id, h.frame_seq, ts_us, &payload,
-                            );
-                        }
-                        MediaRoute::Window { audio, .. } => audio(pcm, h.frame_seq, ts_us, &payload),
-                    }
+                    let _ = bridge.push_network_audio_packet(
+                        pcm, h.stream_id, h.frame_seq, ts_us, &payload,
+                    );
                 }
+                reorder_deadline = audio.deadline;
             }
         };
         let verified = deskpane_iroh::pcm::monitor(conn.clone());

@@ -764,10 +764,13 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             Pin::new(&mut self.stream).poll_shutdown(cx)
         }
     }
+    const REOPEN_AFTER: u16 = 64;
     // Forward control frames in order. Pause only the Host-to-client half
     // of B at a real loss of focus, while B can still send input.
     #[derive(Default)]
     struct Lag {
+        packet_arrived: tokio::sync::Notify,
+        allow_running: tokio::sync::Notify,
         armed: AtomicBool,
         held: tokio::sync::Notify,
         release: tokio::sync::Notify,
@@ -776,7 +779,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     }
 
     impl Lag {
-        fn relay(self: Arc<Self>, stream: BoxedHostStream) -> BoxedHostStream {
+        fn relay(self: Arc<Self>, stream: BoxedHostStream, conn: deskpane_iroh::Connection) -> BoxedHostStream {
             use deskpane_protocol::{MessageBody, read_message, write_message};
             let (client, proxy) = tokio::io::duplex(65536);
             let (mut from_host, mut to_host) = tokio::io::split(stream);
@@ -784,7 +787,24 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             let replies = self.clone();
             tokio::spawn(async move {
                 let mut wait_for_return = false;
-                while let Ok(Some(msg)) = read_message(&mut from_host).await {
+                while let Ok(Some(mut msg)) = read_message(&mut from_host).await {
+                    if let MessageBody::AudioStreamStatus(st) = &mut msg.body
+                        && st.state == AudioStreamState::Running
+                    {
+                        // Emulate a legacy peer on B. The only datagram on
+                        // this connection is process audio (video uses uni streams).
+                        let first = st.first_seq.take().unwrap();
+                        if first == 1 {
+                            let mut poll = tokio::time::interval(Duration::from_millis(1));
+                            while conn.stats().frame_rx.datagram == 0 {
+                                poll.tick().await;
+                            }
+                            replies.packet_arrived.notify_one();
+                            replies.allow_running.notified().await;
+                        } else {
+                            assert_eq!(first, REOPEN_AFTER + 1);
+                        }
+                    }
                     if matches!(&msg.body, MessageBody::RemoteAppState(state) if !state.focused)
                         && replies.armed.swap(false, Ordering::AcqRel)
                     {
@@ -830,7 +850,9 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             Box::pin(async move {
                 let mut connection = self.0.connect(target).await?;
                 if let Some(lag) = &self.2 {
-                    connection.stream = lag.clone().relay(connection.stream);
+                    connection.stream = lag.clone().relay(
+                        connection.stream, connection.iroh_connection.clone().unwrap(),
+                    );
                 }
                 connection.stream = Box::new(StalledWrites {
                     stream: connection.stream,
@@ -919,7 +941,11 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     }
     #[derive(Default)]
     struct Audio {
+        continue_a: Arc<tokio::sync::Notify>,
+        continue_b: Arc<tokio::sync::Notify>,
         last_a: Arc<std::sync::Mutex<Vec<u8>>>,
+        starts_a: std::sync::atomic::AtomicUsize,
+        fail_a: AtomicBool,
     }
     impl AudioStreamProvider for Audio {
         fn start_stream(
@@ -931,6 +957,16 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                 panic!("system mix requested")
             };
             assert!(matches!(pid, 4100 | 4200));
+            let mut pause = if pid == 4100 {
+                let previous = self.starts_a.fetch_add(1, Ordering::AcqRel);
+                if self.fail_a.load(Ordering::Acquire) {
+                    return Err("synthetic process capture failure".into());
+                }
+                (previous > 0).then(|| self.continue_a.clone())
+            } else {
+                Some(self.continue_b.clone())
+            };
+            let continue_b = self.continue_b.clone();
             let last_a = self.last_a.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let producer = Producer(stop.clone());
@@ -943,7 +979,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                     bitrate_bps: cfg.bitrate_bps,
                 })
                 .unwrap();
-                tx.send(AudioPipelineEvent::Started {
+                let started = || AudioPipelineEvent::Started {
                     stream_id: cfg.stream_id,
                     codec: AudioCodec::Opus,
                     sample_rate: cfg.sample_rate,
@@ -951,9 +987,9 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                     frame_duration_ms: cfg.frame_duration_ms,
                     bitrate_bps: cfg.bitrate_bps,
                     device_name: "Synthetic process".into(),
-                })
-                .await
-                .unwrap();
+                };
+                tx.send(started()).await.unwrap();
+                let mut sent = 0u32;
                 let mut frames = Vec::new();
                 let mut timestamp = 0;
                 while !stop.load(Ordering::Acquire) {
@@ -968,6 +1004,24 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                         }
                         if tx.send(AudioPipelineEvent::Frame(frame)).await.is_err() {
                             return;
+                        }
+                        if let Some(resume) = pause.take() {
+                            resume.notified().await;
+                            if pid == 4100 && sent == 0 {
+                                // Reopen in place. Let Running cross the wire
+                                // before releasing a single new notification.
+                                tx.send(started()).await.unwrap();
+                                resume.notified().await;
+                                pause = Some(resume);
+                            }
+                        }
+                        sent += 1;
+                        if pid == 4200 && sent == u32::from(REOPEN_AFTER) {
+                            // Same sender, same sequence counter, new endpoint.
+                            continue_b.notified().await;
+                            tx.send(started()).await.unwrap();
+                            continue_b.notified().await;
+                            pause = Some(continue_b.clone());
                         }
                     }
                 }
@@ -1078,6 +1132,96 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     })
     .await
     .unwrap();
+    // Lose A's window briefly. On its return, fail process capture while
+    // the Host still reports the PID as isolated.
+    let suspend_a = || async {
+        let (index, node) = {
+            let mut state = apps.state.lock().unwrap();
+            let index = state.nodes.iter().position(|n| n.hwnd == sa.window.hwnd).unwrap();
+            (index, state.nodes.remove(index))
+        };
+        timeout(Duration::from_secs(5), async {
+            while a.summary().lifecycle != RemoteAppLifecycleState::Unavailable {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert!(!a.summary().audio_active && !a.can_retry_audio());
+        let delivered = a.summary().audio_packets_delivered;
+        apps.state.lock().unwrap().nodes.insert(index, node);
+        delivered
+    };
+    assert_eq!(audio.starts_a.load(Ordering::Acquire), 1);
+    audio.fail_a.store(true, Ordering::Release);
+    let suspended = suspend_a().await;
+    let wait_for_failure = || async {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match rx_a.recv().await.unwrap() {
+                    RemoteAppSessionEvent::AudioStatus(s) if s.state == AudioStreamState::Unsupported => break,
+                    RemoteAppSessionEvent::Disconnected { reason, .. } => panic!("{reason}"),
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        assert!(a.can_retry_audio());
+        assert_eq!(a.summary().audio_packets_delivered, suspended);
+    };
+    wait_for_failure().await;
+    for title in ["First rename", "Second rename", "Third rename"] {
+        apps.state.lock().unwrap().nodes.iter_mut()
+            .find(|n| n.hwnd == sa.window.hwnd).unwrap().title = title.into();
+        timeout(Duration::from_secs(5), async {
+            while a.summary().window.title != title {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(audio.starts_a.load(Ordering::Acquire), 2);
+        assert!(a.can_retry_audio());
+    }
+    a.retry_audio();
+    wait_for_failure().await;
+    assert_eq!(audio.starts_a.load(Ordering::Acquire), 3);
+
+    // A new loss and recovery must trigger exactly one automatic request
+    // and deliver new Opus packets to the native player without user input.
+    audio.fail_a.store(false, Ordering::Release);
+    assert_eq!(suspend_a().await, suspended);
+    timeout(Duration::from_secs(10), async {
+        let first = loop {
+            if let RemoteAppSessionEvent::AudioStatus(st) = rx_a.recv().await.unwrap()
+                && st.state == AudioStreamState::Running
+            {
+                break st.first_seq.unwrap();
+            }
+        };
+        while !matches!(rx_a.recv().await.unwrap(), RemoteAppSessionEvent::StateUpdated(s)
+            if s.audio_active && s.audio_packets_delivered > suspended) {}
+        // The recovered producer is held after one packet until the
+        // native player has accepted that single notification.
+        assert_eq!(a.summary().audio_packets_delivered, suspended + 1);
+        audio.continue_a.notify_one();
+        loop {
+            if let RemoteAppSessionEvent::AudioStatus(st) = rx_a.recv().await.unwrap() {
+                assert_eq!(st.state, AudioStreamState::Running);
+                assert_eq!(st.first_seq, Some(first.wrapping_add(1)));
+                break;
+            }
+        }
+        assert!(a.summary().audio_active);
+        audio.continue_a.notify_one();
+        let mut poll = tokio::time::interval(Duration::from_millis(5));
+        while a.summary().audio_packets_delivered == suspended + 1 {
+            poll.tick().await;
+        }
+        assert_eq!(a.summary().audio_packets_delivered, suspended + 2);
+        audio.continue_a.notify_one();
+        while a.summary().audio_packets_delivered < suspended + 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(a.summary().audio_active && !a.can_retry_audio());
+    assert_eq!(audio.starts_a.load(Ordering::Acquire), 4);
+
     let (b, rx_b) = manager
         .launch_remote_app(
             record.clone(),
@@ -1093,6 +1237,12 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         sb.audio_isolation,
         RemoteAppAudioIsolation::Available { pid: 4200 }
     ));
+    // Only one packet can cross the loopback link before the reliable
+    // Running status. No second packet can wake the player afterwards.
+    timeout(Duration::from_secs(5), lag.packet_arrived.notified()).await.unwrap();
+    assert_eq!(b.summary().audio_packets_delivered, 0);
+    assert!(!b.summary().audio_active);
+    lag.allow_running.notify_one();
     // Wait for real packet delivery into both native players before
     // invalidating A. A Running status alone is insufficient.
     timeout(Duration::from_secs(10), async {
@@ -1103,7 +1253,35 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     .await
     .unwrap();
     let before_b = b.summary().audio_packets_delivered;
-    assert!(before_b > 0 && a.summary().audio_packets_delivered > 0);
+    assert_eq!(before_b, 1);
+    // Consume the initial legacy Running, then reopen the endpoint only
+    // after its last packet reached the player. Hold packet 65 until the
+    // repeated Running is processed, and packet 66 until 65 is accepted.
+    timeout(Duration::from_secs(8), async {
+        while !matches!(rx_b.recv().await.unwrap(), RemoteAppSessionEvent::AudioStatus(st)
+            if st.state == AudioStreamState::Running && st.first_seq.is_none()) {}
+        audio.continue_b.notify_one();
+        let mut poll = tokio::time::interval(Duration::from_millis(5));
+        while b.summary().audio_packets_delivered < u64::from(REOPEN_AFTER) {
+            poll.tick().await;
+        }
+        audio.continue_b.notify_one();
+        loop {
+            if let RemoteAppSessionEvent::AudioStatus(st) = rx_b.recv().await.unwrap() {
+                assert_eq!((st.state, st.first_seq), (AudioStreamState::Running, None));
+                break;
+            }
+        }
+        assert!(b.summary().audio_active, "same-format reopen must preserve playback");
+        audio.continue_b.notify_one();
+        while b.summary().audio_packets_delivered == u64::from(REOPEN_AFTER) {
+            poll.tick().await;
+        }
+        assert_eq!(b.summary().audio_packets_delivered, u64::from(REOPEN_AFTER) + 1);
+        assert!(b.summary().audio_active);
+        audio.continue_b.notify_one();
+    }).await.expect("the first packet after an in-place reopen must reach the player");
+    assert!(a.summary().audio_packets_delivered > 0);
     let old_packet = audio.last_a.lock().unwrap().clone();
     assert!(!old_packet.is_empty());
     let mut sibling = apps
@@ -1375,10 +1553,13 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         stream_id: sb.stream_id,
         reason: "deskpane:app_window_protected".into(),
     }));
+    // A single-window WindowUnavailable is reported as Error (preserving
+    // the reason), not as the secure desktop.
     timeout(Duration::from_secs(5), async {
         loop {
             if matches!(rx_b.recv().await.unwrap(), RemoteAppSessionEvent::VideoStatus(s)
-                if s.state == deskpane_protocol::VideoStreamState::SecureDesktopProtected)
+                if s.state == deskpane_protocol::VideoStreamState::Error
+                    && s.reason.as_deref() == Some("deskpane:app_window_protected"))
             {
                 break;
             }
@@ -1579,6 +1760,16 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
         restored.audio_isolation,
         RemoteAppAudioIsolation::Unavailable { .. }
     ));
+    // Welcome did not negotiate process audio. Later isolation alone
+    // cannot grant it, even if a user requests a retry.
+    apps.state.lock().unwrap().nodes.retain(|node| node.hwnd != 0x1111);
+    timeout(Duration::from_secs(5), async {
+        while !matches!(again.summary().audio_isolation, RemoteAppAudioIsolation::Available { pid: 4100 }) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(!again.can_retry_audio());
+    again.retry_audio();
     let before = timeout(Duration::from_secs(8), async {
         loop {
             if let Some(f) = frame(&restored) {
@@ -1609,6 +1800,8 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     })
     .await
     .unwrap();
+    assert_eq!(audio.starts_a.load(Ordering::Acquire), 4);
+    assert_eq!(again.summary().audio_packets_delivered, 0);
     again.disconnect();
     assert_eq!(
         expect_one_disconnect(&rx_again).await,

@@ -19,7 +19,7 @@ use deskpane_protocol::{
     ErrorMessage, FrameError, Hello, InputEvent, InputTarget, MessageBody, Pong,
     PrioritizedOutboundQueue, RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppLifecycleState,
     RemoteAppQuitResult, RemoteAppStateUpdate, RemoteAppTarget, RemoteAppWelcome, RemoteAppsList,
-    RemoteWindowInfo, RemoteWindowRect, VideoStreamState, VideoStreamStatus, VirtualPoint,
+    RemoteWindowInfo, RemoteWindowRect, StartStream, VideoStreamState, VideoStreamStatus, VirtualPoint,
     Welcome, WireMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, REMOTE_APP_MAX_CATALOG_ENTRIES,
     REMOTE_APP_MAX_TEXT_BYTES, REMOTE_APP_MAX_WINDOWS,
 };
@@ -38,6 +38,15 @@ use crate::video_stream::ActiveVideoStream;
 
 const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Consecutive failed inspections required before declaring the bound
+/// window closed. A single miss (HWND swap during splash replacement,
+/// brief `IsWindow` flicker) must not close the Mac window; input and
+/// video are stopped on the first miss, but `Closed` waits for this grace.
+pub(crate) const WINDOW_CLOSE_GRACE_POLLS: u32 = 3;
+
+fn window_close_confirmed(consecutive_misses: u32) -> bool {
+    consecutive_misses >= WINDOW_CLOSE_GRACE_POLLS
+}
 const CURSOR_VERIFY_TOLERANCE_PX: i32 = 2;
 
 /// Verifies that the OS pointer actually resides at `expected` (not constrained
@@ -217,6 +226,7 @@ fn reconcile_audio_eligibility(
             emitted_unsupported = true;
             outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                 AudioStreamStatus {
+                    first_seq: None,
                     stream_id,
                     state: AudioStreamState::Unsupported,
                     codec: None,
@@ -568,6 +578,9 @@ pub async fn handle_remote_app_session<S>(
     let mut control_generation = initial_grant.generation;
     let mut reply_grant = false;
 
+    let control_supported = runtime.desktop.desktop_control_supported();
+    let keyboard = hello.capabilities.keyboard && control_supported;
+    let mouse_absolute = hello.capabilities.mouse_absolute && control_supported;
     let can_video = iroh_conn.is_some()
         && hello.capabilities.video_stream
         && runtime.video_stream_provider.is_some();
@@ -584,7 +597,7 @@ pub async fn handle_remote_app_session<S>(
             current_audio_isolation,
             RemoteAppAudioIsolation::Available { pid } if pid == bound_pid
         );
-    let pcm = can_audio_transport && hello.capabilities.pcm_s16le;
+    let pcm = can_audio && hello.capabilities.pcm_s16le;
 
     let (host_id, host_name) = {
         let st = runtime.state.lock().await;
@@ -598,16 +611,15 @@ pub async fn handle_remote_app_session<S>(
         host_id,
         host_name,
         capabilities: Capabilities {
-            keyboard: hello.capabilities.keyboard && runtime.desktop.desktop_control_supported(),
-            mouse_absolute: hello.capabilities.mouse_absolute
-                && runtime.desktop.desktop_control_supported(),
+            keyboard,
+            mouse_absolute,
             mouse_relative: false,
             // Clipboard, file clipboard, image clipboard, gamepad, and virtual display
             // are strictly disabled in single-application sessions for isolation.
             clipboard_text: false,
             video_stream: can_video,
             audio_stream: can_audio,
-            pcm_s16le: can_audio && hello.capabilities.pcm_s16le,
+            pcm_s16le: pcm,
             gpui_bt601_surface: hello.capabilities.gpui_bt601_surface,
             video_policy: can_video && hello.capabilities.video_policy,
             local_synced_cursor,
@@ -721,7 +733,19 @@ pub async fn handle_remote_app_session<S>(
         mpsc::unbounded_channel::<(u64, AudioStreamStatus)>();
     let mut next_audio_token: u64 = 0;
     let mut active_audio_token: Option<u64> = None;
+    let audio_sequence = Arc::new(std::sync::atomic::AtomicU16::new(0));
     let captured_composite_rect: Arc<Mutex<Option<RemoteWindowRect>>> = Arc::new(Mutex::new(None));
+    // Only retain an accepted, normalized window request. An explicit stop
+    // or replacement cancels any pending recovery of the old producer.
+    let mut video_request: Option<StartStream> = None;
+    let start_video = iroh_conn.as_ref().zip(runtime.video_stream_provider.as_deref())
+        .map(|(conn, provider)| {
+            let rect = captured_composite_rect.clone();
+            move |req: &StartStream| ActiveVideoStream::start_window(
+                provider, req, hello.capabilities.gpui_bt601_surface,
+                conn.clone(), video_status_tx.clone(), Some(rect.clone()),
+            )
+        });
 
     let mut pcm_address: Option<SocketAddr> = None;
     let mut route_rx = iroh_conn
@@ -758,6 +782,7 @@ pub async fn handle_remote_app_session<S>(
         .as_ref()
         .is_some_and(|i| i.foreground_in_tree);
     let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
+    let mut consecutive_inspection_misses: u32 = 0;
     let mut publish_geometry = false;
 
     let size_changed = |prev: &RemoteWindowInfo, next: &RemoteWindowInfo| {
@@ -865,7 +890,12 @@ pub async fn handle_remote_app_session<S>(
                 let Some(active) = resources.active_video.as_ref() else {
                     continue;
                 };
-                if active.token != token || win_gen < min_video_gen {
+                // A poll can retire a capture generation after WGC has
+                // already exited. Stopped applies to the producer token,
+                // even if its final status predates that retirement.
+                if active.token != token
+                    || (win_gen < min_video_gen && status.state != VideoStreamState::Stopped)
+                {
                     continue;
                 }
                 if let Some(reason) = status.reason.as_deref() {
@@ -896,6 +926,10 @@ pub async fn handle_remote_app_session<S>(
                         }
                     }
                 }
+                if status.state == VideoStreamState::Stopped {
+                    resources.active_video.take();
+                    last_pointer_norm = None;
+                }
                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
             }
             Some((token, mut status)) = audio_status_rx.recv() => {
@@ -911,8 +945,66 @@ pub async fn handle_remote_app_session<S>(
                 if last_activity.elapsed() > runtime.heartbeat_timeout {
                     break;
                 }
-                let Some(insp) = runtime.remote_app_backend.inspect_window(&window_id) else {
+                let Some(insp) = runtime.remote_app_backend.inspect_window(&window_id).filter(|i|
+                    i.alive && i.info.window_id == window_id
+                        && i.info.hwnd == bound_hwnd && i.info.pid == bound_pid
+                ) else {
+                    // Disable input and suspend video immediately on the
+                    // first miss (the bound window may be gone), but only
+                    // declare `Closed` after consecutive misses so a
+                    // transient HWND swap does not close the Mac window.
+                    // The remote app itself is never killed by this path.
+                    //
+                    // Keep the video handle and suspend it through
+                    // `set_window_available(false)` instead of stopping it:
+                    // the normal lifecycle transition on recovery then
+                    // re-enables capture with a fresh generation and IDR,
+                    // and `video_input_allowed` stays false until a
+                    // Running status for that generation arrives. Audio is
+                    // suspended while isolation is uncertain: the client
+                    // clears its player on the Unavailable report below,
+                    // revalidates isolation on the next successful
+                    // inspection, and renegotiates playback when isolation
+                    // returns to Available.
+                    consecutive_inspection_misses += 1;
                     resources.release_all();
+                    // Invalidate stale geometry/pointer mapping so a
+                    // recovered window is published with fresh bounds.
+                    publish_geometry = true;
+                    last_pointer_norm = None;
+                    // Lifecycle already blocks all input during a miss. Preserve
+                    // the existing no-video policy, including refusals and stops.
+                    if let Some(video) = &resources.active_video {
+                        video_input_allowed = false;
+                        min_video_gen = video.set_window_available(false);
+                    }
+                    if let Some(audio) = resources.active_audio.take() {
+                        audio.stop();
+                        active_audio_token = None;
+                    }
+                    if !window_close_confirmed(consecutive_inspection_misses) {
+                        current_lifecycle = RemoteAppLifecycleState::Unavailable;
+                        current_focused = false;
+                        current_audio_isolation = RemoteAppAudioIsolation::Unavailable {
+                            reason: "deskpane:app_window_unavailable".into(),
+                        };
+                        outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
+                            RemoteAppStateUpdate {
+                                stream_id,
+                                state: RemoteAppLifecycleState::Unavailable,
+                                window: Some(current_window.clone()),
+                                audio_isolation: format_audio_isolation(
+                                    current_audio_isolation.clone(),
+                                    diagnostic_ids,
+                                ),
+                                read_only,
+                                focused: false,
+                                reason: Some(diag("deskpane:app_window_unavailable")),
+                            },
+                        )));
+                        continue;
+                    }
+                    // Confirmed close: now stop the suspended streams.
                     if let Some(v) = resources.active_video.take() {
                         v.stop();
                     }
@@ -937,6 +1029,7 @@ pub async fn handle_remote_app_session<S>(
                     }
                     break;
                 };
+                consecutive_inspection_misses = 0;
 
                 let next_lifecycle = if !insp.info.attachable {
                     RemoteAppLifecycleState::Unavailable
@@ -983,6 +1076,26 @@ pub async fn handle_remote_app_session<S>(
                         video_input_allowed = false;
                         min_video_gen = generation;
                         last_pointer_norm = None;
+                    }
+                }
+                // An item-closed callback can end WGC before the first
+                // missing poll, or entirely between two successful polls.
+                // Recreate only after inspecting the original window ID
+                // (including its process creation time on Windows).
+                if next_lifecycle == RemoteAppLifecycleState::Active && resources.active_video.is_none() {
+                    if let (Some(start), Some(req)) = (&start_video, &video_request) {
+                        video_input_allowed = false;
+                        *captured_composite_rect.lock().unwrap() = None;
+                        match start(req) {
+                            Ok(video) => {
+                                min_video_gen = video.window_generation();
+                                resources.active_video = Some(video);
+                            }
+                            Err(err) => {
+                                tracing::warn!(stream_id, %err, "single-window video restart failed");
+                                video_request = None;
+                            }
+                        }
                     }
                 }
                 let changed = std::mem::take(&mut publish_geometry)
@@ -1195,15 +1308,21 @@ pub async fn handle_remote_app_session<S>(
                             }
                             MessageBody::SetCursorMode { stream_id: id, cursor_mode }
                                 if local_synced_cursor && id == stream_id => {
+                                let mode = if read_only {
+                                    deskpane_protocol::StreamCursorMode::RemoteOnly
+                                } else {
+                                    cursor_mode
+                                };
+                                // A recovered WGC item must use the latest negotiated mode.
+                                if let Some(req) = &mut video_request {
+                                    req.cursor_mode = mode;
+                                }
                                 if let Some(video) = resources.active_video.as_ref() {
-                                    video.set_cursor_mode(if read_only {
-                                        deskpane_protocol::StreamCursorMode::RemoteOnly
-                                    } else {
-                                        cursor_mode
-                                    });
+                                    video.set_cursor_mode(mode);
                                 }
                             }
                             MessageBody::StartStream(mut req) => {
+                                video_request = None;
                                 // Strictly require CaptureTarget::Window matching this session's
                                 // bound window & stream_id. Never allow CaptureTarget::Display!
                                 let target_matches = req.stream_id == stream_id
@@ -1237,9 +1356,7 @@ pub async fn handle_remote_app_session<S>(
                                     ));
                                     continue;
                                 }
-                                if let (Some(conn), Some(provider)) =
-                                    (iroh_conn.as_ref(), runtime.video_stream_provider.as_deref())
-                                {
+                                if let Some(start) = &start_video {
                                     if let Some(prev) = resources.active_video.take() {
                                         prev.stop();
                                     }
@@ -1254,15 +1371,9 @@ pub async fn handle_remote_app_session<S>(
                                     if !local_synced_cursor || read_only {
                                         req.cursor_mode = deskpane_protocol::StreamCursorMode::RemoteOnly;
                                     }
-                                    match ActiveVideoStream::start_window(
-                                        provider,
-                                        &req,
-                                        hello.capabilities.gpui_bt601_surface,
-                                        conn.clone(),
-                                        video_status_tx.clone(),
-                                        Some(captured_composite_rect.clone()),
-                                    ) {
+                                    match start(&req) {
                                         Ok(active) => {
+                                            video_request = Some(req);
                                             min_video_gen = active.set_window_available(
                                                 current_lifecycle == RemoteAppLifecycleState::Active,
                                             );
@@ -1314,6 +1425,7 @@ pub async fn handle_remote_app_session<S>(
                                 }
                             }
                             MessageBody::StopStream(stop) if stop.stream_id == stream_id => {
+                                video_request = None;
                                 if let Some(v) = resources.active_video.take() {
                                     v.stop();
                                 }
@@ -1345,15 +1457,18 @@ pub async fn handle_remote_app_session<S>(
                             }
                             MessageBody::SetVideoPolicy(policy) => {
                                 if policy.valid() {
+                                    if let Some(req) = &mut video_request {
+                                        req.policy = Some(policy);
+                                    }
                                     if let Some(v) = resources.active_video.as_ref() {
                                         v.set_policy(policy);
                                     }
                                 }
                             }
                             MessageBody::StartAudioStream(mut req) => {
-                                // Strictly enforce ProcessLoopback for bound_pid only when
-                                // live isolation check confirms single-window process isolation.
-                                // NEVER fall back to SystemAll!
+                                // Welcome sets the session ceiling. A live check can
+                                // suspend negotiated process audio, never grant it
+                                // to a session that started without permission.
                                 let live_iso = runtime
                                     .remote_app_backend
                                     .inspect_window(&window_id)
@@ -1400,7 +1515,7 @@ pub async fn handle_remote_app_session<S>(
                                     runtime.audio_stream_provider.as_deref(),
                                 ) {
                                     (Ok(_pid), true, Some(conn), Some(provider))
-                                        if req.stream_id == stream_id =>
+                                        if can_audio && req.stream_id == stream_id =>
                                     {
                                         // Verify PCM route before allowing PCM_S16LE; fall back to
                                         // Opus when the direct low-latency route is not verified.
@@ -1451,6 +1566,7 @@ pub async fn handle_remote_app_session<S>(
                                         });
                                         outbound.push(WireMessage::v1(
                                             MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                first_seq: None,
                                                 stream_id,
                                                 state: AudioStreamState::Starting,
                                                 codec: Some(req.codec),
@@ -1462,13 +1578,14 @@ pub async fn handle_remote_app_session<S>(
                                                 reason: None,
                                             }),
                                         ));
-                                        match ActiveAudioStream::start(
+                                        match ActiveAudioStream::start_with_sequence(
                                             provider,
                                             &req,
                                             conn.clone(),
                                             stream_status_tx,
                                             approved_pcm,
                                             route_rx.clone(),
+                                            audio_sequence.clone(),
                                         ) {
                                             Ok(active) => {
                                                 resources.active_audio = Some(active);
@@ -1479,6 +1596,7 @@ pub async fn handle_remote_app_session<S>(
                                                 outbound.push(WireMessage::v1(
                                                     MessageBody::AudioStreamStatus(
                                                         AudioStreamStatus {
+                                                            first_seq: None,
                                                             stream_id,
                                                             state: AudioStreamState::Unsupported,
                                                             codec: None,
@@ -1500,6 +1618,7 @@ pub async fn handle_remote_app_session<S>(
                                         if !emitted_unsupported || req.stream_id != stream_id {
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                    first_seq: None,
                                                     stream_id: req.stream_id,
                                                     state: AudioStreamState::Unsupported,
                                                     codec: None,
@@ -1522,6 +1641,7 @@ pub async fn handle_remote_app_session<S>(
                                         }
                                         outbound.push(WireMessage::v1(
                                             MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                first_seq: None,
                                                 stream_id: req.stream_id,
                                                 state: AudioStreamState::Unsupported,
                                                 codec: None,
@@ -1545,6 +1665,7 @@ pub async fn handle_remote_app_session<S>(
                                 active_audio_token = None;
                                 outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                     AudioStreamStatus {
+                                        first_seq: None,
                                         stream_id,
                                         state: AudioStreamState::Stopped,
                                         codec: None,
@@ -1625,10 +1746,17 @@ pub async fn handle_remote_app_session<S>(
                                     }
                                     continue;
                                 }
+                                let input_negotiated = match ev.event {
+                                    InputEvent::Key { .. } => keyboard,
+                                    InputEvent::MouseMoveAbs { .. }
+                                    | InputEvent::MouseButton { .. }
+                                    | InputEvent::MouseWheel { .. } => mouse_absolute,
+                                };
                                 let picture_ready = || video_input_allowed
                                     && resources.active_video.as_ref().is_none_or(|video|
                                         video.accepts_window_input(min_video_gen, ev.video_epoch));
                                 if read_only
+                                    || !input_negotiated
                                     || !client_control_active
                                     || !picture_ready()
                                     || current_lifecycle != RemoteAppLifecycleState::Active
@@ -1998,4 +2126,71 @@ pub async fn handle_remote_app_session<S>(
 
     drop(resources);
     drop(session_guard);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_close_requires_consecutive_misses() {
+        assert!(!window_close_confirmed(0));
+        assert!(!window_close_confirmed(1));
+        assert!(!window_close_confirmed(WINDOW_CLOSE_GRACE_POLLS - 1));
+        assert!(window_close_confirmed(WINDOW_CLOSE_GRACE_POLLS));
+        assert!(window_close_confirmed(WINDOW_CLOSE_GRACE_POLLS + 5));
+    }
+
+    fn test_app(idx: usize) -> RemoteAppEntry {
+        RemoteAppEntry {
+            app_id: format!("app:{idx:04}"),
+            name: format!("Application {idx} {}", "x".repeat(400)),
+            publisher: Some("Publisher".into()),
+            category: Some("Category".into()),
+            launchable: true,
+        }
+    }
+
+    fn test_window(idx: usize) -> RemoteWindowInfo {
+        RemoteWindowInfo {
+            window_id: format!("win:{idx:04}"),
+            hwnd: 0x1000 + idx as u64,
+            pid: 4000 + idx as u32,
+            app_id: None,
+            app_name: format!("magpie{idx}"),
+            title: format!("magpie {idx}"),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            dpi_scale: 1.0,
+            minimized: false,
+            elevated: false,
+            protected: false,
+            attachable: true,
+            unavailable_reason: None,
+            composite_rect: None,
+        }
+    }
+
+    #[test]
+    fn fit_catalog_preserves_running_windows_when_catalog_apps_overflow_frame() {
+        // 512 long-named catalog entries alone exceed the 128 KiB frame
+        // limit; running windows must survive intact while apps are trimmed.
+        let apps: Vec<_> = (0..REMOTE_APP_MAX_CATALOG_ENTRIES).map(test_app).collect();
+        let windows: Vec<_> = (0..3).map(test_window).collect();
+        let msg = fit_catalog_to_frame(apps, windows, |apps, windows| {
+            WireMessage::v1(MessageBody::RemoteAppsList(RemoteAppsList {
+                apps: apps.to_vec(),
+                windows: windows.to_vec(),
+            }))
+        });
+        let MessageBody::RemoteAppsList(ref list) = msg.body else {
+            panic!("expected RemoteAppsList");
+        };
+        assert_eq!(list.windows.len(), 3);
+        assert_eq!(list.windows[0].title, "magpie 0");
+        assert!(list.apps.len() < REMOTE_APP_MAX_CATALOG_ENTRIES);
+        assert!(encode_frame(&msg).is_ok());
+    }
 }

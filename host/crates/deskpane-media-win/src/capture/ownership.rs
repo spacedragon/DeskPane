@@ -427,3 +427,48 @@ pub fn evaluate_audio_isolation(
     }
     RemoteAppAudioIsolation::Available { pid: main.pid }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wails_window() -> WindowNode {
+        // Shape verified live on Draco-PC: a normal, visible, uncloaked,
+        // unowned Wails/WebView2 top-level window (style 0x14CF0000,
+        // exstyle 0x00050100 including WS_EX_APPWINDOW, no popup bit).
+        WindowNode {
+            hwnd: 0x1F60AD0,
+            pid: 471656,
+            thread_id: 1,
+            owner_hwnd: 0,
+            root_owner_hwnd: 0,
+            class_name: "WailsWebviewWindow".into(),
+            is_popup: false,
+            is_tool_window: false,
+            is_app_window: true,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+            is_elevated: false,
+            is_protected: false,
+            rect: RemoteWindowRect {
+                x: 141,
+                y: 154,
+                width: 3179,
+                height: 1800,
+            },
+            title: "magpie".into(),
+            app_name: "magpie".into(),
+            dpi_scale: 2.0,
+        }
+    }
+
+    #[test]
+    fn wails_webview_window_is_an_independent_main_window() {
+        let magpie = wails_window();
+        assert!(is_valid_main_window_identity(&magpie, 424968));
+        assert!(is_structural_main_window(&magpie, 424968));
+        assert!(is_independent_main_window(&magpie, 424968));
+        assert_eq!(independent_main_windows(&[magpie], 424968).len(), 1);
+    }
+}

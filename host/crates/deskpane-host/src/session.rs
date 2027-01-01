@@ -4172,6 +4172,7 @@ async fn handle_control_session<S>(
                                 if !matches!(req.capture_mode, AudioCaptureMode::SystemAll) {
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                         AudioStreamStatus {
+                                            first_seq: None,
                                             stream_id: req.stream_id,
                                             state: AudioStreamState::Unsupported,
                                             codec: None,
@@ -4193,6 +4194,7 @@ async fn handle_control_session<S>(
                                     }
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                         AudioStreamStatus {
+                                            first_seq: None,
                                             stream_id: req.stream_id,
                                             state: AudioStreamState::Starting,
                                             codec: Some(req.codec),
@@ -4231,6 +4233,7 @@ async fn handle_control_session<S>(
                                             );
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                    first_seq: None,
                                                     stream_id: req.stream_id,
                                                     state: AudioStreamState::Error,
                                                     codec: None,
@@ -4254,6 +4257,7 @@ async fn handle_control_session<S>(
                                     };
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                         AudioStreamStatus {
+                                            first_seq: None,
                                             stream_id: req.stream_id,
                                             state: AudioStreamState::Unsupported,
                                             codec: None,
@@ -4280,6 +4284,7 @@ async fn handle_control_session<S>(
                                 }
                                 outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                     AudioStreamStatus {
+                                        first_seq: None,
                                         stream_id: stop.stream_id,
                                         state: AudioStreamState::Stopped,
                                         codec: None,
