@@ -321,6 +321,18 @@ extern "C" fn on_mac_event(user_data: *mut c_void, event_kind: i32, payload_cstr
         .into_owned();
     let shared = unsafe { &*(user_data as *const SharedBridgeState) };
 
+    // Record a native cursor restore synchronously, in event order, so a
+    // GPUI pointer move dispatched after the restore sees the boundary
+    // before the async bridge-event task runs.
+    if event_kind == 5 && payload.starts_with("cursor_restored_outside_window:") {
+        if let Some(generation) = payload
+            .rsplit_once(':')
+            .and_then(|(_, seq)| seq.parse::<u64>().ok())
+        {
+            shared.note_cursor_restore(generation);
+        }
+    }
+
     let ev = match event_kind {
         1 => serde_json::from_str::<VideoSignalSnapshot>(&payload)
             .ok()

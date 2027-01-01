@@ -196,6 +196,10 @@ private final class MacCursorHelper {
     private lazy var transparentCursor: NSCursor = Self.makeTransparentCursor()
     private var hiddenActive = false
     private var hideGeneration: UInt64 = 0
+    /// Hide requested while the pointer is outside the key window. Held
+    /// until the pointer returns, so a delayed hide never installs
+    /// monitors or hides the cursor outside the window.
+    private var deferredHideGeneration: UInt64?
     private var localCursorMonitor: Any?
     private var globalCursorMonitor: Any?
     /// Called after a fallback restore (pointer left the key window) so Rust
@@ -211,20 +215,28 @@ private final class MacCursorHelper {
         let apply = { [weak self] in
             guard let self else { return }
             if hidden {
-                if !self.hiddenActive {
-                    self.hideGeneration = generation
-                }
-                self.hiddenActive = true
-                self.installMonitorsIfNeeded()
-                // Only hide while the pointer is actually over the key
-                // window; a later move into it re-asserts via the monitor.
                 if self.pointerInsideKeyWindow() {
+                    self.deferredHideGeneration = nil
+                    if !self.hiddenActive {
+                        self.hideGeneration = generation
+                    }
+                    self.hiddenActive = true
+                    self.installMonitorsIfNeeded()
                     self.transparentCursor.set()
+                } else {
+                    // Defer: keep the cursor visible and do not install the
+                    // re-asserting monitors while the pointer is outside.
+                    self.deferredHideGeneration = generation
+                    self.installDeferredMonitorIfNeeded()
                 }
-            } else if self.hiddenActive {
+            } else {
+                let wasHidden = self.hiddenActive
                 self.hiddenActive = false
+                self.deferredHideGeneration = nil
                 self.removeMonitors()
-                NSCursor.arrow.set()
+                if wasHidden {
+                    NSCursor.arrow.set()
+                }
             }
         }
         if Thread.isMainThread {
@@ -258,31 +270,54 @@ private final class MacCursorHelper {
         return keyWindow.frame.contains(NSEvent.mouseLocation)
     }
 
-    private func installMonitorsIfNeeded() {
-        if localCursorMonitor == nil {
-            localCursorMonitor = NSEvent.addLocalMonitorForEvents(
-                matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .cursorUpdate]
-            ) { [weak self] event in
-                guard let self, self.hiddenActive else { return event }
+    /// One local monitor serves both states: it activates a deferred hide
+    /// when the pointer returns, and re-asserts (or restores) while active.
+    private func installLocalMonitorIfNeeded() {
+        guard localCursorMonitor == nil else { return }
+        localCursorMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .cursorUpdate]
+        ) { [weak self] event in
+            guard let self else { return event }
+            if let deferred = self.deferredHideGeneration {
                 if self.pointerInsideKeyWindow() {
+                    self.deferredHideGeneration = nil
+                    self.hiddenActive = true
+                    self.hideGeneration = deferred
+                    self.installGlobalMonitorIfNeeded()
                     self.transparentCursor.set()
-                } else {
-                    // Safety net: the pointer left the window (or key window
-                    // changed) without a Rust mouse-exit update arriving.
-                    self.restoreForPointerOutsideWindow()
                 }
                 return event
             }
-        }
-        if globalCursorMonitor == nil {
-            // Local monitors never fire for another app's window, which is
-            // exactly how the cursor used to stay invisible there.
-            globalCursorMonitor = NSEvent.addGlobalMonitorForEvents(
-                matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-            ) { [weak self] _ in
-                guard let self, self.hiddenActive, !self.pointerInsideKeyWindow() else { return }
+            guard self.hiddenActive else { return event }
+            if self.pointerInsideKeyWindow() {
+                self.transparentCursor.set()
+            } else {
+                // Safety net: the pointer left the window (or key window
+                // changed) without a Rust mouse-exit update arriving.
                 self.restoreForPointerOutsideWindow()
             }
+            return event
+        }
+    }
+
+    private func installDeferredMonitorIfNeeded() {
+        installLocalMonitorIfNeeded()
+    }
+
+    private func installMonitorsIfNeeded() {
+        installLocalMonitorIfNeeded()
+        installGlobalMonitorIfNeeded()
+    }
+
+    private func installGlobalMonitorIfNeeded() {
+        guard globalCursorMonitor == nil else { return }
+        // Local monitors never fire for another app's window, which is
+        // exactly how the cursor used to stay invisible there.
+        globalCursorMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        ) { [weak self] _ in
+            guard let self, self.hiddenActive, !self.pointerInsideKeyWindow() else { return }
+            self.restoreForPointerOutsideWindow()
         }
     }
 
@@ -292,7 +327,7 @@ private final class MacCursorHelper {
             localCursorMonitor = nil
         }
         if let monitor = globalCursorMonitor {
-            NSEvent.removeMonitor(monitor)
+            NSEvent.removeMonitor(globalCursorMonitor)
             globalCursorMonitor = nil
         }
     }

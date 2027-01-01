@@ -4590,7 +4590,18 @@ impl AppController {
     /// The pointer left the canvas, the title bar, or the window entirely.
     /// Canvas mouse-move alone cannot report this, so the last in-video
     /// position must not keep the local cursor hidden.
+    /// Consume a native cursor restore recorded synchronously by the
+    /// bridge callback, before the pointer state for this dispatch is
+    /// applied. This keeps a direct re-entry that stops moving from
+    /// being cleared by the queued notification afterwards.
+    fn consume_pending_cursor_restore(&mut self) {
+        if let Some(generation) = self.bridge.shared().take_pending_cursor_restore() {
+            self.native_cursor_restored_outside_window(generation);
+        }
+    }
+
     pub fn pointer_left_window(&mut self) {
+        self.consume_pending_cursor_restore();
         self.cursor_state.clear_pointer();
         self.sync_native_control_hooks();
     }
@@ -4606,6 +4617,7 @@ impl AppController {
     }
 
     pub fn update_pointer_state(&mut self, in_video_rect: bool, over_hud: bool) {
+        self.consume_pending_cursor_restore();
         self.cursor_state.record_pointer_update(in_video_rect, over_hud);
         self.sync_native_control_hooks();
     }
@@ -4613,6 +4625,7 @@ impl AppController {
     /// Root-window move: update only the video-rect flag, preserving the
     /// HUD flag that the HUD's own hover handler owns.
     pub fn set_pointer_in_video(&mut self, in_video_rect: bool) {
+        self.consume_pending_cursor_restore();
         if in_video_rect != self.cursor_state.pointer_in_video_rect {
             self.cursor_state.pointer_in_video_rect = in_video_rect;
             self.cursor_state.pointer_epoch = self.cursor_state.pointer_epoch.saturating_add(1);

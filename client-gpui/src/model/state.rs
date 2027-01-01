@@ -1211,6 +1211,22 @@ mod cursor_tests {
     }
 
     #[test]
+    fn direct_reentry_consumed_before_recording_hides_once_without_motion() {
+        // Swift restores synchronously; the pending boundary is consumed
+        // before the re-entry move is recorded, and the pointer then
+        // stops. No outside state was ever confirmed.
+        let mut cur = hidden_eligible();
+        cur.record_pointer_update(true, false);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        cur.record_pointer_update(true, false);
+        assert!(cur.pointer_in_video_rect);
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 2)));
+        assert_eq!(sync(&cur, &mut tracker), None);
+    }
+
+    #[test]
     fn stale_restore_generation_is_ignored() {
         let mut cur = hidden_eligible();
         cur.record_pointer_update(true, false);
