@@ -45,7 +45,7 @@ pub struct NetworkVideoMetrics {
 // Preserve the low 48 bits used by the epoch and frame sequence.
 pub(crate) const WINDOW_CURSOR_TAG: u64 = 1 << 59;
 
-fn decoder_tag(header: MediaDatagramHeader) -> u64 {
+pub(crate) fn decoder_tag(header: MediaDatagramHeader) -> u64 {
     (1u64 << 63) | (u64::from(header.marks_ltr()) << 62)
         | (u64::from(header.uses_ltr()) << 61) | (u64::from(header.is_idr()) << 60)
         | (u64::from(header.has_window_cursor()) * WINDOW_CURSOR_TAG)

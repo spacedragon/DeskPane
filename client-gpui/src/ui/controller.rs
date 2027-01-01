@@ -592,6 +592,10 @@ impl TextEvents for AppController {
     }
 }
 
+pub(crate) fn accepts_decode(last: Option<u16>, seq: u16) -> bool {
+    last.is_none_or(|prev| (1..0x8000).contains(&seq.wrapping_sub(prev)))
+}
+
 impl AppController {
     pub fn new(
         initial_source_override: Option<String>,
@@ -1834,11 +1838,7 @@ impl AppController {
         let handoff_us = incoming.received_at.elapsed().as_micros() as u64;
         if self.network_video_active() {
             let seq = incoming.sequence as u16;
-            if self
-                .stream
-                .last_decode
-                .is_some_and(|prev| !(1..0x8000).contains(&seq.wrapping_sub(prev)))
-            {
+            if !accepts_decode(self.stream.last_decode, seq) {
                 return;
             }
             self.stream.picked(seq);

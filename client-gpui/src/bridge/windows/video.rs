@@ -436,6 +436,7 @@ struct Stamp {
 #[derive(Default)]
 struct SampleTags {
     last_time: i64,
+    newest_output: i64,
     pending: VecDeque<(i64, Stamp)>,
 }
 
@@ -455,14 +456,18 @@ impl SampleTags {
     }
 
     fn output(&mut self, time: Option<i64>) -> Option<Stamp> {
-        if let Some(index) = self.pending.iter().position(|&(id, _)| Some(id) == time) {
-            return self.pending.remove(index).map(|(_, stamp)| stamp);
+        // A newer output can skip an input. Keep skipped samples available
+        // for exact, out-of-order matches, never for the in-order fallback.
+        let exact = self.pending.iter().position(|&(id, _)| Some(id) == time);
+        let index = exact.or_else(|| {
+            self.pending.iter().position(|&(id, _)| id > self.newest_output)
+        })?;
+        let (id, mut stamp) = self.pending.remove(index)?;
+        self.newest_output = self.newest_output.max(id);
+        if exact.is_none() {
+            // The no-B-frame fallback cannot vouch for an embedded cursor.
+            stamp.tag &= !crate::transport::media::WINDOW_CURSOR_TAG;
         }
-        // The low-latency stream has no B frames. A decoder that strips
-        // timestamps can still show the next picture in order, but cannot
-        // vouch for its embedded cursor.
-        let (_, mut stamp) = self.pending.pop_front()?;
-        stamp.tag &= !crate::transport::media::WINDOW_CURSOR_TAG;
         Some(stamp)
     }
 }
@@ -800,6 +805,54 @@ mod tests {
         let delivered = samples.next_time(60);
         samples.accepted(delivered, new);
         assert_eq!(samples.output(Some(delivered)), Some(new));
+    }
+
+    #[test]
+    fn missing_times_after_a_skipped_input_keep_desktop_frames_presentable() {
+        use crate::transport::media::{WINDOW_CURSOR_TAG, decoder_tag};
+        use crate::ui::controller::accepts_decode;
+        use deskpane_protocol::MediaDatagramHeader;
+
+        let mut samples = SampleTags::default();
+        let mut last = None;
+        for seq in 1..=4 {
+            let pts_us = u64::from(seq) * 1000;
+            let mut header = MediaDatagramHeader::video_uni_frame(
+                0, seq, pts_us as u32, VideoCodec::Hevc, 1, false, true,
+            );
+            header.set_video_epoch(7);
+            header.set_ltr(seq == 1 || seq == 4, false);
+            let id = samples.next_time(pts_us);
+            samples.accepted(id, Stamp { pts_us, tag: decoder_tag(header) });
+            if seq == 1 {
+                continue; // The decoder skips this reference picture.
+            }
+            let output = samples.output((seq == 2).then_some(id)).unwrap();
+            let actual = output.tag as u16;
+            assert!(accepts_decode(last, actual), "controller rejected {actual} after {last:?}");
+            assert_eq!((actual, output.pts_us), (seq, pts_us));
+            assert_eq!((output.tag >> 16) as u32, 7);
+            assert_eq!(output.tag & (1 << 62) != 0, seq == 4);
+            assert_eq!(output.tag & WINDOW_CURSOR_TAG, 0);
+            last = Some(actual);
+        }
+        assert_eq!(samples.output(None), None);
+    }
+
+    #[test]
+    fn late_exact_matches_do_not_move_the_fallback_backwards() {
+        use crate::transport::media::WINDOW_CURSOR_TAG;
+        let mut samples = SampleTags::default();
+        let stamp = |seq| Stamp { pts_us: seq, tag: WINDOW_CURSOR_TAG | seq };
+        for seq in 1..=4 {
+            samples.accepted(samples.next_time(seq), stamp(seq));
+        }
+        assert_eq!(samples.output(Some(30)), Some(stamp(3)));
+        assert_eq!(samples.output(Some(10)), Some(stamp(1)));
+        // An unknown time must skip 2 and clear the unconfirmed cursor on 4.
+        assert_eq!(samples.output(Some(0)), Some(Stamp { pts_us: 4, tag: 4 }));
+        assert_eq!(samples.output(None), None);
+        assert_eq!(samples.output(Some(20)), Some(stamp(2)));
     }
 
     #[test]
