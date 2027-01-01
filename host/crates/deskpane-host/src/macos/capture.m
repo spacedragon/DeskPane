@@ -15,6 +15,32 @@
 
 static const int kDpFailed = 2;
 static const int kDpPermission = 3;
+static const int kDpPictureLost = 4;
+static const int kDpAudioReady = 5;
+static const int kDpAudioFailed = 6;
+
+typedef struct {
+    int requested;
+    int exclusion;
+    int stream;
+    int output;
+    int capture_audio;
+    int add_output;
+    int update_config;
+    int announce_ready;
+} DpAudioPlan;
+
+static void dp_plan_audio(DpAudioPlan *plan) {
+    int enable = plan->requested && plan->exclusion;
+    plan->capture_audio = enable;
+    plan->add_output = enable && plan->stream && !plan->output;
+    plan->update_config = plan->stream;
+    plan->announce_ready = enable && plan->stream && (plan->output || plan->add_output);
+}
+
+static int dp_status_retires_picture(SCFrameStatus status) {
+    return status == SCFrameStatusBlank || status == SCFrameStatusSuspended || status == SCFrameStatusStopped;
+}
 
 typedef struct {
     uint32_t id;
@@ -37,7 +63,7 @@ typedef struct {
     uint8_t bt709;
 } DpCaptureRequest;
 
-typedef void (*DpVideoFn)(void *, const uint8_t *, size_t, uint8_t, uint32_t, uint32_t, uint64_t);
+typedef void (*DpVideoFn)(void *, const uint8_t *, size_t, uint8_t, uint8_t, uint32_t, uint32_t, uint64_t);
 typedef void (*DpAudioFn)(void *, const float *, uint32_t, uint32_t, uint32_t, uint64_t);
 typedef void (*DpEventFn)(void *, int32_t, const char *);
 
@@ -88,31 +114,31 @@ static BOOL dp_sample_to_annex(CMSampleBufferRef sample, NSMutableData *out, BOO
     if (block == NULL) {
         return NO;
     }
-    size_t total = 0;
-    char *bytes = NULL;
-    if (CMBlockBufferGetDataPointer(block, 0, NULL, &total, &bytes) != noErr || bytes == NULL) {
+    size_t total = CMBlockBufferGetDataLength(block);
+    if (total == 0) {
         return NO;
     }
+    NSMutableData *owned = [NSMutableData dataWithLength:total];
+    if (owned == nil || CMBlockBufferCopyDataBytes(block, 0, total, owned.mutableBytes) != noErr) {
+        return NO;
+    }
+    const uint8_t *bytes = owned.bytes;
     BOOL idr = NO;
-    BOOL saw_sps = NO;
     NSMutableData *body = [NSMutableData data];
     size_t offset = 0;
     while (offset + (size_t)length_size <= total) {
         uint32_t nal_len = 0;
         for (size_t i = 0; i < (size_t)length_size; i++) {
-            nal_len = (nal_len << 8) | (uint8_t)bytes[offset + i];
+            nal_len = (nal_len << 8) | bytes[offset + i];
         }
         offset += (size_t)length_size;
         if (nal_len == 0 || offset + nal_len > total) {
             break;
         }
-        const uint8_t *nal = (const uint8_t *)bytes + offset;
+        const uint8_t *nal = bytes + offset;
         uint8_t kind = nal[0] & 0x1f;
         if (kind == 5) {
             idr = YES;
-        }
-        if (kind == 7) {
-            saw_sps = YES;
         }
         if (kind != 7 && kind != 8) {
             dp_append_start(body, nal, nal_len);
@@ -122,7 +148,7 @@ static BOOL dp_sample_to_annex(CMSampleBufferRef sample, NSMutableData *out, BOO
     if (body.length == 0) {
         return NO;
     }
-    if (idr && !saw_sps) {
+    if (idr) {
         dp_append_start(out, sps, sps_len);
         dp_append_start(out, pps, pps_len);
     }
@@ -393,6 +419,8 @@ static void dp_decode_callback(void *refcon, void *source, OSStatus status, VTDe
 
 #pragma mark - Capture
 
+int dp_audio_exclusion_available(void);
+
 @interface DpCapture : NSObject <SCStreamOutput, SCStreamDelegate> {
 @public
     dispatch_queue_t queue;
@@ -409,9 +437,11 @@ static void dp_decode_callback(void *refcon, void *source, OSStatus status, VTDe
     uint32_t displayId;
     uint8_t showsCursor;
     uint8_t captureAudio;
+    uint8_t audioOutput;
     uint8_t bt709;
     int64_t frameIndex;
     BOOL sawPicture;
+    atomic_int pictureLost;
 }
 @end
 
@@ -425,13 +455,79 @@ static void dp_decode_callback(void *refcon, void *source, OSStatus status, VTDe
     }
 }
 
-- (void)emitVideo:(NSData *)annex idr:(BOOL)idr width:(uint32_t)w height:(uint32_t)h {
+- (void)emitVideo:(NSData *)annex idr:(BOOL)idr reused:(BOOL)reused width:(uint32_t)w height:(uint32_t)h {
     DpVideoFn fn = self->callbacks.on_video;
     void *ctx = self->callbacks.ctx;
     if (fn == NULL || ctx == NULL || annex.length == 0 || atomic_load(&self->stopped)) {
         return;
     }
-    fn(ctx, annex.bytes, annex.length, idr ? 1 : 0, w, h, dp_now_us());
+    atomic_store(&self->pictureLost, 0);
+    fn(ctx, annex.bytes, annex.length, idr ? 1 : 0, reused ? 1 : 0, w, h, dp_now_us());
+}
+
+- (void)losePicture {
+    if (self->lastFrame != NULL) {
+        CVPixelBufferRelease(self->lastFrame);
+        self->lastFrame = NULL;
+    }
+    self->sawPicture = NO;
+    if (!atomic_exchange(&self->pictureLost, 1)) {
+        [self emit:kDpPictureLost message:"picture-lost"];
+    }
+}
+
+- (BOOL)attachAudioOutput {
+    if (self->audioOutput || self->stream == nil) {
+        return self->audioOutput;
+    }
+    if (@available(macOS 13.0, *)) {
+        NSError *error = nil;
+        if (![self->stream addStreamOutput:self type:SCStreamOutputTypeAudio sampleHandlerQueue:self->queue error:&error]) {
+            return NO;
+        }
+        self->audioOutput = 1;
+        return YES;
+    }
+    return NO;
+}
+
+- (void)applyAudio:(BOOL)requested {
+    DpAudioPlan plan = {0};
+    plan.requested = requested ? 1 : 0;
+    plan.exclusion = dp_audio_exclusion_available();
+    plan.stream = self->stream != nil;
+    plan.output = self->audioOutput;
+    dp_plan_audio(&plan);
+    if (plan.add_output && ![self attachAudioOutput]) {
+        plan.capture_audio = 0;
+        plan.announce_ready = 0;
+        [self emit:kDpAudioFailed message:"audio-output-failed"];
+    }
+    self->captureAudio = plan.capture_audio ? 1 : 0;
+    if (!plan.update_config || self->stream == nil) {
+        return;
+    }
+    BOOL ready = plan.announce_ready;
+    __weak DpCapture *weakSelf = self;
+    [self->stream updateConfiguration:[self streamConfiguration] completionHandler:^(NSError *error) {
+        DpCapture *strong = weakSelf;
+        if (strong == nil) {
+            return;
+        }
+        dispatch_async(strong->queue, ^{
+            if (atomic_load(&strong->stopped)) {
+                return;
+            }
+            if (error != nil && ready) {
+                strong->captureAudio = 0;
+                [strong emit:kDpAudioFailed message:"audio-output-failed"];
+                return;
+            }
+            if (ready && strong->audioOutput) {
+                [strong emit:kDpAudioReady message:"audio-ready"];
+            }
+        });
+    }];
 }
 
 - (BOOL)ensureEncoder {
@@ -442,7 +538,7 @@ static void dp_decode_callback(void *refcon, void *source, OSStatus status, VTDe
     return self->encoder != NULL;
 }
 
-- (void)encodeBuffer:(CVPixelBufferRef)buffer force:(BOOL)force {
+- (void)encodeBuffer:(CVPixelBufferRef)buffer force:(BOOL)force reused:(BOOL)reused {
     if (buffer == NULL || atomic_load(&self->stopped) || ![self ensureEncoder]) {
         if (self->encoder == NULL) {
             [self emit:kDpFailed message:"encode-failed"];
@@ -469,7 +565,7 @@ static void dp_decode_callback(void *refcon, void *source, OSStatus status, VTDe
     self->sawPicture = YES;
     size_t px_w = CVPixelBufferGetWidth(buffer);
     size_t px_h = CVPixelBufferGetHeight(buffer);
-    [self emitVideo:annex idr:idr || force width:(uint32_t)px_w height:(uint32_t)px_h];
+    [self emitVideo:annex idr:idr || force reused:reused width:(uint32_t)px_w height:(uint32_t)px_h];
 }
 
 - (void)openLocked {
@@ -545,14 +641,22 @@ static void dp_decode_callback(void *refcon, void *source, OSStatus status, VTDe
         [self emit:kDpFailed message:"capture-start-failed"];
         return;
     }
-    if (audio && ![created addStreamOutput:self type:SCStreamOutputTypeAudio sampleHandlerQueue:self->queue error:&addError]) {
+    self->stream = created;
+    if (audio && ![self attachAudioOutput]) {
         self->captureAudio = 0;
     }
-    self->stream = created;
     __weak DpCapture *weakSelf = self;
     [created startCaptureWithCompletionHandler:^(NSError *startError) {
         DpCapture *strong = weakSelf;
-        if (strong == nil || startError == nil || atomic_load(&strong->stopped)) {
+        if (strong == nil || atomic_load(&strong->stopped)) {
+            return;
+        }
+        if (startError == nil) {
+            dispatch_async(strong->queue, ^{
+                if (strong->captureAudio && strong->audioOutput) {
+                    [strong emit:kDpAudioReady message:"audio-ready"];
+                }
+            });
             return;
         }
         dispatch_async(strong->queue, ^{
@@ -601,6 +705,7 @@ static void dp_decode_callback(void *refcon, void *source, OSStatus status, VTDe
     }
     if (!CGPreflightScreenCaptureAccess()) {
         if (!atomic_exchange(&self->revoked, 1)) {
+            [self losePicture];
             [self emit:kDpPermission message:"screen-recording-revoked"];
             SCStream *current = self->stream;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -630,12 +735,19 @@ static void dp_decode_callback(void *refcon, void *source, OSStatus status, VTDe
             }
             return;
         }
-        [self encodeBuffer:image force:want_idr];
+        [self encodeBuffer:image force:want_idr reused:NO];
         return;
     }
-    if (status == SCFrameStatusIdle && want_idr && self->lastFrame != NULL) {
-        [self encodeBuffer:self->lastFrame force:YES];
+    if (status == SCFrameStatusIdle) {
+        if (want_idr && self->lastFrame != NULL) {
+            [self encodeBuffer:self->lastFrame force:YES reused:YES];
+        } else if (want_idr) {
+            atomic_store(&self->forceIdr, 1);
+        }
         return;
+    }
+    if (dp_status_retires_picture(status)) {
+        [self losePicture];
     }
     if (want_idr) {
         atomic_store(&self->forceIdr, 1);
@@ -707,6 +819,7 @@ static void dp_decode_callback(void *refcon, void *source, OSStatus status, VTDe
         return;
     }
     dispatch_async(self->queue, ^{
+        [self losePicture];
         if (!CGPreflightScreenCaptureAccess()) {
             [self emit:kDpPermission message:"screen-recording-revoked"];
         } else {
@@ -839,12 +952,7 @@ void dp_capture_set_audio(void *handle, uint8_t enabled) {
     CFRetain((__bridge CFTypeRef)capture);
     dispatch_async(capture->queue, ^{
         if (!atomic_load(&capture->stopped)) {
-            capture->captureAudio = enabled && dp_audio_exclusion_available() ? 1 : 0;
-            if (capture->stream != nil) {
-                [capture->stream updateConfiguration:[capture streamConfiguration] completionHandler:^(NSError *error) {
-                    (void)error;
-                }];
-            }
+            [capture applyAudio:enabled ? YES : NO];
         }
         CFRelease((__bridge CFTypeRef)capture);
     });
@@ -1044,5 +1152,151 @@ int dp_post_scroll(int32_t lines_x, int32_t lines_y) {
     }
     CGEventPost(kCGHIDEventTap, event);
     CFRelease(event);
+    return 0;
+}
+
+static int dp_count_nal(NSData *annex, uint8_t kind) {
+    const uint8_t *bytes = annex.bytes;
+    int count = 0;
+    if (bytes == NULL) {
+        return 0;
+    }
+    for (NSUInteger i = 0; i + 4 < annex.length; i++) {
+        if (bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1) {
+            count += (bytes[i + 4] & 0x1f) == kind;
+        }
+    }
+    return count;
+}
+
+static NSData *dp_avcc(NSData *nal) {
+    NSMutableData *data = [NSMutableData data];
+    uint32_t len = CFSwapInt32HostToBig((uint32_t)nal.length);
+    [data appendBytes:&len length:4];
+    [data appendData:nal];
+    return data;
+}
+
+static CMBlockBufferRef dp_block(NSData *data, BOOL split) {
+    CMBlockBufferRef block = NULL;
+    if (!split) {
+        CMBlockBufferCreateWithMemoryBlock(NULL, NULL, data.length, NULL, NULL, 0, data.length, 0, &block);
+        if (block != NULL) {
+            CMBlockBufferReplaceDataBytes(data.bytes, block, 0, data.length);
+        }
+        return block;
+    }
+    size_t half = data.length / 2;
+    CMBlockBufferCreateEmpty(NULL, 0, 0, &block);
+    if (block == NULL || half == 0) {
+        return block;
+    }
+    void *left = malloc(half);
+    void *right = malloc(data.length - half);
+    if (left == NULL || right == NULL) {
+        free(left);
+        free(right);
+        CFRelease(block);
+        return NULL;
+    }
+    memcpy(left, data.bytes, half);
+    memcpy(right, (const uint8_t *)data.bytes + half, data.length - half);
+    CMBlockBufferRef first = NULL;
+    CMBlockBufferRef second = NULL;
+    CMBlockBufferCreateWithMemoryBlock(NULL, left, half, kCFAllocatorMalloc, NULL, 0, half, 0, &first);
+    CMBlockBufferCreateWithMemoryBlock(NULL, right, data.length - half, kCFAllocatorMalloc, NULL, 0, data.length - half, 0, &second);
+    if (first == NULL || second == NULL) {
+        free(left);
+        free(right);
+        if (first != NULL) CFRelease(first);
+        if (second != NULL) CFRelease(second);
+        CFRelease(block);
+        return NULL;
+    }
+    CMBlockBufferAppendBufferReference(block, first, 0, half, 0);
+    CMBlockBufferAppendBufferReference(block, second, 0, data.length - half, 0);
+    CFRelease(first);
+    CFRelease(second);
+    return block;
+}
+
+static int dp_annex_ok(CMVideoFormatDescriptionRef format, NSData *avcc, BOOL split) {
+    CMBlockBufferRef block = dp_block(avcc, split);
+    if (block == NULL) {
+        return 0;
+    }
+    CMSampleTimingInfo timing = {kCMTimeInvalid, kCMTimeZero, kCMTimeInvalid};
+    size_t sample_size = avcc.length;
+    CMSampleBufferRef sample = NULL;
+    OSStatus status = CMSampleBufferCreate(NULL, block, true, NULL, NULL, format, 1, 1, &timing, 1, &sample_size, &sample);
+    CFRelease(block);
+    if (status != noErr || sample == NULL) {
+        return 0;
+    }
+    NSMutableData *annex = [NSMutableData data];
+    BOOL idr = NO;
+    BOOL converted = dp_sample_to_annex(sample, annex, &idr);
+    CFRelease(sample);
+    return converted && idr && dp_count_nal(annex, 7) == 1 && dp_count_nal(annex, 8) == 1 && dp_count_nal(annex, 5) == 1;
+}
+
+int dp_test_idr_keeps_parameter_sets(void) {
+    const uint8_t sps_bytes[] = {0x67, 0x42, 0x00, 0x0a, 0xf8, 0x41, 0xa2};
+    const uint8_t pps_bytes[] = {0x68, 0xce, 0x38, 0x80};
+    const uint8_t *sets[] = {sps_bytes, pps_bytes};
+    const size_t set_sizes[] = {sizeof(sps_bytes), sizeof(pps_bytes)};
+    CMVideoFormatDescriptionRef format = NULL;
+    if (CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, set_sizes, 4, &format) != noErr) {
+        return 1;
+    }
+    NSData *sps = [NSData dataWithBytes:sps_bytes length:sizeof(sps_bytes)];
+    NSData *pps = [NSData dataWithBytes:pps_bytes length:sizeof(pps_bytes)];
+    NSData *idr = [NSData dataWithBytes:(uint8_t[]){0x65, 0x88, 0x84, 0x00} length:4];
+    NSMutableData *bare = [NSMutableData data];
+    [bare appendData:dp_avcc(idr)];
+    NSMutableData *in_band = [NSMutableData data];
+    [in_band appendData:dp_avcc(sps)];
+    [in_band appendData:dp_avcc(pps)];
+    [in_band appendData:dp_avcc(idr)];
+    int ok = dp_annex_ok(format, bare, NO) && dp_annex_ok(format, in_band, NO) && dp_annex_ok(format, bare, YES);
+    CFRelease(format);
+    return ok ? 0 : 2;
+}
+
+int dp_test_idle_keeps_the_picture(void) {
+    return !dp_status_retires_picture(SCFrameStatusIdle)
+        && !dp_status_retires_picture(SCFrameStatusComplete)
+        && !dp_status_retires_picture(SCFrameStatusStarted)
+        && dp_status_retires_picture(SCFrameStatusBlank)
+        && dp_status_retires_picture(SCFrameStatusSuspended)
+        && dp_status_retires_picture(SCFrameStatusStopped);
+}
+
+int dp_test_audio_plan(void) {
+    DpAudioPlan late = {.requested = 1, .exclusion = 1, .stream = 1, .output = 0};
+    dp_plan_audio(&late);
+    if (!late.add_output || !late.announce_ready || !late.capture_audio || !late.update_config) {
+        return 1;
+    }
+    DpAudioPlan early = {.requested = 1, .exclusion = 1, .stream = 0, .output = 0};
+    dp_plan_audio(&early);
+    if (early.add_output || early.announce_ready || early.update_config || !early.capture_audio) {
+        return 2;
+    }
+    DpAudioPlan again = {.requested = 1, .exclusion = 1, .stream = 1, .output = 1};
+    dp_plan_audio(&again);
+    if (again.add_output || !again.announce_ready || !again.update_config) {
+        return 3;
+    }
+    DpAudioPlan off = {.requested = 0, .exclusion = 1, .stream = 1, .output = 1};
+    dp_plan_audio(&off);
+    if (off.capture_audio || off.announce_ready || off.add_output || !off.update_config) {
+        return 4;
+    }
+    DpAudioPlan missing = {.requested = 1, .exclusion = 0, .stream = 1, .output = 0};
+    dp_plan_audio(&missing);
+    if (missing.capture_audio || missing.add_output || missing.announce_ready) {
+        return 5;
+    }
     return 0;
 }

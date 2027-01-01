@@ -30,7 +30,7 @@ pub struct DpCaptureRequest {
     pub bt709: u8,
 }
 
-pub type VideoFn = unsafe extern "C" fn(*mut c_void, *const u8, usize, u8, u32, u32, u64);
+pub type VideoFn = unsafe extern "C" fn(*mut c_void, *const u8, usize, u8, u8, u32, u32, u64);
 pub type AudioFn = unsafe extern "C" fn(*mut c_void, *const f32, u32, u32, u32, u64);
 pub type EventFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
 
@@ -70,6 +70,12 @@ extern "C" {
     ) -> c_int;
     #[cfg(test)]
     pub fn dp_free(ptr: *mut c_void);
+    #[cfg(test)]
+    pub fn dp_test_idr_keeps_parameter_sets() -> c_int;
+    #[cfg(test)]
+    pub fn dp_test_idle_keeps_the_picture() -> c_int;
+    #[cfg(test)]
+    pub fn dp_test_audio_plan() -> c_int;
     pub fn dp_post_key(keycode: u16, pressed: u8, flags: u64) -> c_int;
     pub fn dp_post_mouse(kind: i32, button: i32, x: f64, y: f64) -> c_int;
     pub fn dp_post_scroll(lines_x: i32, lines_y: i32) -> c_int;

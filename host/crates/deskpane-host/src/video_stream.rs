@@ -3035,6 +3035,80 @@ impl Drop for ActiveVideoStream {
 }
 
 #[cfg(test)]
+pub(crate) struct ControlProbe {
+    sink: VideoSink,
+    gate: Arc<Mutex<Gate>>,
+    // Dropping either receiver closes the channel, and `push` then returns
+    // before it updates the gate.
+    _frames: mpsc::Receiver<Queued>,
+    _status: mpsc::UnboundedReceiver<(u32, VideoStreamStatus)>,
+}
+
+#[cfg(test)]
+impl ControlProbe {
+    pub(crate) fn new() -> Self {
+        let (frames, frames_rx) = mpsc::channel(16);
+        let (status, status_rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        Self {
+            sink: VideoSink {
+                frames,
+                status,
+                token: 1,
+                gate: gate.clone(),
+                release: None,
+            },
+            gate,
+            _frames: frames_rx,
+            _status: status_rx,
+        }
+    }
+
+    pub(crate) fn sink(&self) -> VideoSink {
+        VideoSink {
+            frames: self.sink.frames.clone(),
+            status: self.sink.status.clone(),
+            token: self.sink.token,
+            gate: self.gate.clone(),
+            release: None,
+        }
+    }
+
+    pub(crate) fn input_epoch(&self) -> Option<u32> {
+        self.gate.lock().unwrap().input_epoch
+    }
+
+    pub(crate) fn accepts(&self, epoch: Option<u32>) -> bool {
+        self.gate.lock().unwrap().accepts_input(epoch, true)
+    }
+
+    pub(crate) fn media_epoch(&self) -> u32 {
+        self.gate.lock().unwrap().epoch
+    }
+
+    pub(crate) fn seq(&self) -> u16 {
+        self.gate.lock().unwrap().seq
+    }
+
+    pub(crate) fn confirm_latest(&self) {
+        let mut gate = self.gate.lock().unwrap();
+        let seq = gate.seq;
+        if seq == 0 {
+            return;
+        }
+        gate.sent.push_back(seq);
+        let ack = VideoPresented { epoch: gate.epoch, seq };
+        gate.ack(ack);
+    }
+
+    pub(crate) fn ack(&self, epoch: u32, seq: u16) {
+        let mut gate = self.gate.lock().unwrap();
+        gate.sent.push_back(seq);
+        gate.ack(VideoPresented { epoch, seq });
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

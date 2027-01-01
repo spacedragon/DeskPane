@@ -5,8 +5,10 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use deskpane_media_win::{
+    pipeline::{AcquireSample, SnapshotResult},
     AudioCaptureConfig, AudioPipelineEvent, EncodedVideoFrame, EncoderTier, OpusAudioEncoder,
     OpusEncoderConfig, StreamPipelineConfig, StreamPipelineEvent,
 };
@@ -26,13 +28,21 @@ struct Live {
     sink: crate::video_stream::VideoSink,
     stream_id: u16,
     fps: u32,
+    desktop_id: u64,
     announced: AtomicBool,
+    lost: AtomicBool,
 }
 
 struct AudioHook {
     tx: mpsc::Sender<AudioPipelineEvent>,
     encoder: Mutex<OpusAudioEncoder>,
     stream_id: u16,
+    ready: AtomicBool,
+    codec: deskpane_protocol::AudioCodec,
+    sample_rate: u32,
+    channels: u8,
+    frame_duration_ms: u16,
+    bitrate_bps: u32,
 }
 
 /// Capture handle currently owned by a video producer.
@@ -88,7 +98,9 @@ impl VideoStreamProvider for MacosVideoProvider {
             sink,
             stream_id: config.stream_id,
             fps,
+            desktop_id: u64::from(display.id),
             announced: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
         });
         let ctx = Box::into_raw(live);
         let request = DpCaptureRequest {
@@ -208,33 +220,79 @@ impl AudioStreamProvider for MacosAudioProvider {
             config.codec,
         )
         .map_err(|error| error.to_string())?;
-        {
-            let mut hook = AUDIO.lock().unwrap();
-            if hook.is_some() {
-                return Err("system audio is already running".into());
-            }
-            *hook = Some(AudioHook {
-                tx: event_tx.clone(),
-                encoder: Mutex::new(encoder),
-                stream_id: config.stream_id,
-            });
+        open_audio(config, event_tx, encoder)
+    }
+}
+
+fn open_audio(
+    config: AudioCaptureConfig,
+    event_tx: mpsc::Sender<AudioPipelineEvent>,
+    encoder: OpusAudioEncoder,
+) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+    {
+        let mut hook = AUDIO.lock().unwrap();
+        if hook.is_some() {
+            return Err("system audio is already running".into());
         }
-        let started = AudioPipelineEvent::Started {
+        *hook = Some(AudioHook {
+            tx: event_tx,
+            encoder: Mutex::new(encoder),
             stream_id: config.stream_id,
+            ready: AtomicBool::new(false),
             codec: config.codec,
             sample_rate: config.sample_rate,
             channels: config.channels,
             frame_duration_ms: config.frame_duration_ms,
             bitrate_bps: config.bitrate_bps,
-            device_name: "System audio".into(),
-        };
-        if event_tx.blocking_send(started).is_err() {
-            let _ = AUDIO.lock().unwrap().take();
-            return Err("system audio is already running".into());
-        }
-        set_live_audio(true);
-        Ok(Box::new(AudioProducer { stream_id: config.stream_id }))
+        });
     }
+    set_live_audio(true);
+    Ok(Box::new(AudioProducer { stream_id: config.stream_id }))
+}
+
+fn started_event(hook: &AudioHook) -> AudioPipelineEvent {
+    AudioPipelineEvent::Started {
+        stream_id: hook.stream_id,
+        codec: hook.codec,
+        sample_rate: hook.sample_rate,
+        channels: hook.channels,
+        frame_duration_ms: hook.frame_duration_ms,
+        bitrate_bps: hook.bitrate_bps,
+        device_name: "System audio".into(),
+    }
+}
+
+fn note_audio_ready() {
+    let pending = {
+        let guard = AUDIO.lock().unwrap();
+        let Some(hook) = guard.as_ref() else {
+            return;
+        };
+        if hook.ready.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        (hook.tx.clone(), started_event(hook))
+    };
+    if pending.0.try_send(pending.1).is_err() {
+        let mut guard = AUDIO.lock().unwrap();
+        if guard.as_ref().is_some_and(|hook| hook.tx.is_closed()) {
+            guard.take();
+        } else if let Some(hook) = guard.as_mut() {
+            hook.ready.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn note_audio_failed() {
+    let taken = AUDIO.lock().unwrap().take();
+    let Some(hook) = taken else {
+        return;
+    };
+    set_live_audio(false);
+    let _ = hook.tx.try_send(AudioPipelineEvent::Error {
+        stream_id: hook.stream_id,
+        message: "audio-output-failed".into(),
+    });
 }
 
 struct AudioProducer {
@@ -253,7 +311,7 @@ impl AudioStreamProducerHandle for AudioProducer {
         };
         let Some(hook) = taken else { return };
         set_live_audio(false);
-        let _ = hook.tx.blocking_send(AudioPipelineEvent::Stopped { stream_id: self.stream_id });
+        let _ = hook.tx.try_send(AudioPipelineEvent::Stopped { stream_id: self.stream_id });
     }
 }
 
@@ -265,6 +323,13 @@ impl Drop for AudioProducer {
 
 fn audio_installed() -> bool {
     AUDIO.lock().unwrap().is_some()
+}
+
+#[cfg(test)]
+fn test_clear_audio_ready() {
+    if let Some(hook) = AUDIO.lock().unwrap().as_ref() {
+        hook.ready.store(false, Ordering::Release);
+    }
 }
 
 fn set_live_audio(enabled: bool) {
@@ -284,6 +349,9 @@ fn deliver_audio(channels: u32, ts: u64, pcm: &[f32]) {
         let Some(hook) = guard.as_ref() else {
             return;
         };
+        if !hook.ready.load(Ordering::Acquire) {
+            return;
+        }
         let tx = hook.tx.clone();
         let mut encoded = Vec::new();
         if hook
@@ -304,20 +372,8 @@ fn deliver_audio(channels: u32, ts: u64, pcm: &[f32]) {
     }
 }
 
-unsafe extern "C" fn on_video(
-    ctx: *mut c_void,
-    bytes: *const u8,
-    len: usize,
-    idr: u8,
-    width: u32,
-    height: u32,
-    ts: u64,
-) {
-    if ctx.is_null() || bytes.is_null() || len == 0 || width == 0 || height == 0 {
-        return;
-    }
-    let live = &*ctx.cast::<Live>();
-    let annex_b = std::slice::from_raw_parts(bytes, len).to_vec();
+fn publish_picture(live: &Live, annex_b: Vec<u8>, idr: bool, reused: bool, width: u32, height: u32, ts: u64) {
+    live.lost.store(false, Ordering::Release);
     if live
         .announced
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -337,15 +393,61 @@ unsafe extern "C" fn on_video(
             reason: None,
         });
     }
+    let _ = live.sink.push(StreamPipelineEvent::Capture {
+        acquire: AcquireSample {
+            fps: live.fps,
+            ordinary: Some(true),
+            snapshot: SnapshotResult::Copied,
+            ..Default::default()
+        },
+        polled_at: Instant::now(),
+        desktop_id: live.desktop_id,
+        idle: reused,
+        reused,
+        wait_us: 0,
+        convert_us: 0,
+        encode_us: 0,
+        target_bps: 12_000_000,
+        rate: (false, None),
+    });
     let _ = live.sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::H264,
-        is_idr: idr != 0,
+        is_idr: idr,
         capture_ts_us: ts,
         width,
         height,
         annex_b,
     }));
+}
+
+fn publish_picture_lost(live: &Live) {
+    if live.lost.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    live.announced.store(false, Ordering::Release);
+    let _ = live.sink.push(StreamPipelineEvent::SecureDesktopProtected {
+        stream_id: live.stream_id,
+        reason: "picture-lost".into(),
+    });
+}
+
+unsafe extern "C" fn on_video(
+    ctx: *mut c_void,
+    bytes: *const u8,
+    len: usize,
+    idr: u8,
+    reused: u8,
+    width: u32,
+    height: u32,
+    ts: u64,
+) {
+    if ctx.is_null() || bytes.is_null() || len == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let live = &*ctx.cast::<Live>();
+    let annex_b = std::slice::from_raw_parts(bytes, len).to_vec();
+    publish_picture(live, annex_b, idr != 0, reused != 0, width, height, ts);
 }
 
 unsafe extern "C" fn on_audio(
@@ -369,6 +471,21 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, code: c_int, text: *const c_char
         return;
     }
     let live = &*ctx.cast::<Live>();
+    if code == 5 {
+        note_audio_ready();
+        return;
+    }
+    if code == 6 {
+        note_audio_failed();
+        return;
+    }
+    if code == 4 {
+        publish_picture_lost(live);
+        return;
+    }
+    if code == 3 {
+        publish_picture_lost(live);
+    }
     let message = if code == 3 {
         permissions::SCREEN_RECORDING.to_string()
     } else if text.is_null() {
@@ -385,6 +502,7 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, code: c_int, text: *const c_char
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::DesktopBackend;
     use deskpane_media_win::ColorMatrix;
 
     fn display_config(codecs: Vec<VideoCodec>) -> StreamPipelineConfig {
@@ -477,5 +595,193 @@ mod tests {
         let runtime = crate::session::HostRuntime::new(store, state, desktop, None);
         assert!(runtime.video_stream_provider.is_none());
         assert!(runtime.audio_stream_provider.is_none());
+    }
+
+    fn idr_frame(ts: u64) -> EncodedVideoFrame {
+        EncodedVideoFrame {
+            recovery: Default::default(),
+            codec: VideoCodec::H264,
+            is_idr: true,
+            capture_ts_us: ts,
+            width: 1280,
+            height: 800,
+            annex_b: vec![0, 0, 0, 1, 0x65],
+        }
+    }
+
+    #[test]
+    fn annex_b_keeps_one_parameter_set_pair_and_idle_keeps_the_picture() {
+        assert_eq!(unsafe { ffi::dp_test_idr_keeps_parameter_sets() }, 0);
+        assert_eq!(unsafe { ffi::dp_test_idle_keeps_the_picture() }, 1);
+        assert_eq!(unsafe { ffi::dp_test_audio_plan() }, 0);
+    }
+
+    #[test]
+    fn a_presented_picture_binds_independent_input_and_a_loss_clears_it() {
+        let probe = crate::video_stream::ControlProbe::new();
+        let live = Live {
+            sink: probe.sink(),
+            stream_id: 1,
+            fps: 60,
+            desktop_id: 42,
+            announced: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+        };
+        assert!(probe.input_epoch().is_none());
+        assert!(!probe.accepts(None));
+        assert!(!probe.accepts(Some(1)));
+
+        let desktop = crate::macos::MacosDesktop::with_probe(permissions::Grants {
+            screen_recording: true,
+            accessibility: true,
+            audio_exclusion: true,
+        });
+        desktop.inject_key(deskpane_protocol::KeyCode::KeyA, true, false).unwrap();
+        desktop
+            .inject_mouse_move(deskpane_protocol::VirtualPoint {
+                desktop_x: 8,
+                desktop_y: 9,
+                win32_abs_x: 0,
+                win32_abs_y: 0,
+            })
+            .unwrap();
+        desktop
+            .inject_mouse_button(deskpane_protocol::MouseButton::Left, true)
+            .unwrap();
+
+        publish_picture(&live, vec![0, 0, 0, 1, 0x65], true, false, 1280, 800, 10);
+        let epoch = probe.input_epoch().expect("capture binds a token");
+        assert!(!probe.accepts(Some(epoch)));
+        let media = probe.media_epoch();
+        let seq = probe.seq();
+        probe.confirm_latest();
+        assert!(probe.accepts(Some(epoch)));
+        assert!(!probe.accepts(Some(media)));
+
+        publish_picture(&live, vec![0, 0, 0, 1, 0x65], true, false, 1280, 800, 20);
+        publish_picture(&live, vec![0, 0, 0, 1, 0x65], true, true, 1280, 800, 30);
+        assert_eq!(probe.input_epoch(), Some(epoch));
+        assert!(probe.accepts(Some(epoch)));
+
+        publish_picture_lost(&live);
+        assert!(probe.input_epoch().is_none());
+        assert!(!probe.accepts(Some(epoch)));
+        assert!(live.sink.push(StreamPipelineEvent::Frame(idr_frame(40))));
+        probe.confirm_latest();
+        probe.ack(media, seq);
+        assert!(probe.input_epoch().is_none());
+        assert!(!probe.accepts(Some(epoch)));
+
+        publish_picture(&live, vec![0, 0, 0, 1, 0x65], true, false, 1280, 800, 50);
+        let resumed = probe.input_epoch().expect("a new picture binds a new token");
+        assert_ne!(resumed, epoch);
+        assert!(!probe.accepts(Some(resumed)));
+        probe.ack(media, seq);
+        assert!(!probe.accepts(Some(resumed)));
+        probe.confirm_latest();
+        assert!(probe.accepts(Some(resumed)));
+        assert!(!probe.accepts(Some(epoch)));
+
+        assert!(live.sink.push(StreamPipelineEvent::Stopped { stream_id: 1 }));
+        assert!(probe.input_epoch().is_none());
+        assert!(!probe.accepts(Some(resumed)));
+        assert!(live.sink.push(StreamPipelineEvent::Frame(idr_frame(60))));
+        probe.confirm_latest();
+        assert!(probe.input_epoch().is_none());
+        assert!(!probe.accepts(Some(resumed)));
+    }
+
+    #[tokio::test]
+    async fn audio_hooks_start_stop_and_survive_a_full_or_closed_queue() {
+        struct ClearAudio;
+        impl Drop for ClearAudio {
+            fn drop(&mut self) {
+                AUDIO.lock().unwrap().take();
+            }
+        }
+        let _clear = ClearAudio;
+        AUDIO.lock().unwrap().take();
+
+        let encoder = |id: u16| {
+            OpusAudioEncoder::new(OpusEncoderConfig {
+                stream_id: id,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let config = |id: u16| AudioCaptureConfig {
+            stream_id: id,
+            ..Default::default()
+        };
+        let pcm = vec![0.2_f32; 480];
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let running = open_audio(config(1), tx, encoder(1)).unwrap();
+        let (extra_tx, _extra_rx) = mpsc::channel(1);
+        assert!(open_audio(config(2), extra_tx, encoder(2)).is_err());
+        assert!(audio_installed());
+        deliver_audio(2, 1, &pcm);
+        assert!(rx.try_recv().is_err());
+        note_audio_ready();
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Started { stream_id: 1, .. }));
+        deliver_audio(2, 2, &pcm);
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Frame(_)));
+        deliver_audio(1, 3, &vec![0.2; 240]);
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Frame(_)));
+        running.stop();
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Stopped { stream_id: 1 }));
+        assert!(!audio_installed());
+        deliver_audio(2, 4, &pcm);
+        assert!(rx.try_recv().is_err());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let again = open_audio(config(3), tx, encoder(3)).unwrap();
+        note_audio_ready();
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Started { stream_id: 3, .. }));
+        deliver_audio(2, 5, &pcm);
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Frame(_)));
+        again.stop();
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Stopped { stream_id: 3 }));
+        assert!(!audio_installed());
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let full = open_audio(config(4), tx, encoder(4)).unwrap();
+        note_audio_ready();
+        test_clear_audio_ready();
+        note_audio_ready();
+        assert!(audio_installed());
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Started { stream_id: 4, .. }));
+        assert!(rx.try_recv().is_err());
+        deliver_audio(2, 6, &pcm);
+        assert!(rx.try_recv().is_err());
+        note_audio_ready();
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Started { stream_id: 4, .. }));
+        deliver_audio(2, 7, &pcm);
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Frame(_)));
+        deliver_audio(2, 8, &pcm);
+        full.stop();
+        assert!(!audio_installed());
+
+        let (tx, rx_closed) = mpsc::channel(1);
+        let closed = open_audio(config(6), tx, encoder(6)).unwrap();
+        drop(rx_closed);
+        note_audio_ready();
+        assert!(!audio_installed());
+        drop(closed);
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let failed = open_audio(config(7), tx, encoder(7)).unwrap();
+        note_audio_failed();
+        assert!(!audio_installed());
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Error { message, .. } if message == "audio-output-failed"));
+        drop(failed);
+        let (tx, mut rx) = mpsc::channel(2);
+        let recovered = open_audio(config(8), tx, encoder(8)).unwrap();
+        note_audio_ready();
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Started { stream_id: 8, .. }));
+        deliver_audio(2, 9, &pcm);
+        assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Frame(_)));
+        recovered.stop();
+        assert!(!audio_installed());
     }
 }
