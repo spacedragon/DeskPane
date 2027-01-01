@@ -1020,10 +1020,27 @@ fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
 
 #[test]
 fn retry_keeps_the_snapshot_until_the_last_mode_change_is_verified() {
+    edit_during_deferred_rollback(false, 0);
+}
+
+#[test]
+fn restart_after_deferred_mode_rollback_keeps_secondary_edits() {
+    edit_during_deferred_rollback(true, 0);
+}
+
+#[test]
+fn a_deferred_mode_checkpoint_survives_transient_write_failures() {
+    edit_during_deferred_rollback(true, 2);
+    edit_during_deferred_rollback(false, 2);
+}
+
+fn edit_during_deferred_rollback(restart: bool, fail_readbacks: usize) {
     let mock = two_monitors();
-    let before = physical_before(&mock);
-    let ledger = FlakyLedger::default();
-    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    let mut expected = physical_before(&mock);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("virtual_display.json");
+    let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+    let mut m = start();
     let now = Instant::now();
     let active = m.request("mac", Some(DisplayMode::new(2560, 1440, 60)), now);
     assert_eq!(active.state, VirtualDisplayState::Active);
@@ -1036,21 +1053,53 @@ fn retry_keeps_the_snapshot_until_the_last_mode_change_is_verified() {
     }
     let failed = m.request_in("mac", 0, Some(DisplayMode::new(3840, 2160, 60)), VirtualDisplayLayout::ReplaceOnly, now);
     assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
-    assert!(ledger.get().saved.is_some());
-    // Restore the monitors while control is absent, but defer the mode
-    // change and keep the snapshot until the visitor comes back.
+    assert!(FileLedger(path.clone()).saved().unwrap().is_some());
+    // The physical desktop returns before the virtual mode can change.
     m.release("mac", now);
-    m.tick(now + CLEANUP_RETRY);
-    assert_eq!(mock.state().physical, before);
-    assert!(ledger.get().saved.is_some());
+    if fail_readbacks > 0 {
+        m.ledger = Box::new(RestoreLedger {
+            file: FileLedger(path.clone()), fail_readbacks, block_pending: None,
+        });
+    }
+    let sets = mock.state().mode_sets.len();
+    let retry = m.restore_retry.unwrap();
+    m.tick(retry);
+    assert_eq!(mock.state().physical, expected);
+    assert_eq!(mock.state().mode_sets.len(), sets);
+    let checkpoint = FileLedger(path.clone()).saved().unwrap().unwrap();
     assert_ne!(m.current().actual, active.actual);
-    assert!(m.resume("mac", 1, now + CLEANUP_RETRY).is_some());
-    m.tick(now + CLEANUP_RETRY * 2);
-    assert_eq!(m.current().actual, active.actual);
-    assert_eq!(mock.state().physical, before);
-    assert!(ledger.get().saved.is_none());
-    m.shutdown();
-    assert_eq!(mock.state().physical, before);
+    let restored = expected.clone();
+    mock.state().physical[1].y = 240;
+    expected[1].y = 240;
+    if restart {
+        drop(m);
+        assert!(start().recover().unwrap());
+        assert_eq!(mock.state().mode_sets.len(), sets);
+    } else {
+        let mut resume = retry;
+        if fail_readbacks > 0 {
+            // Clearing a checkpoint while still disconnected must not
+            // consume the pending mode or undo the edit.
+            resume += CLEANUP_RETRY;
+            m.tick(resume);
+            assert_eq!(mock.state().mode_sets.len(), sets);
+            assert_eq!(mock.state().physical, expected);
+        }
+        assert!(m.resume("mac", 1, resume).is_some());
+        m.tick(resume + CLEANUP_RETRY);
+        assert_eq!(m.current().actual, active.actual);
+        assert_eq!(mock.state().physical, expected);
+        assert!(FileLedger(path.clone()).saved().unwrap().is_none());
+        m.shutdown();
+    }
+    assert_eq!(mock.state().physical, expected);
+    assert!(!mock.state().enabled);
+    assert!(!mock.state().went_dark);
+    assert!(!FileLedger(path.clone()).enabled().unwrap());
+    assert!(FileLedger(path).saved().unwrap().is_none());
+    assert_eq!(checkpoint.layout, VirtualDisplayLayout::Extend);
+    assert_eq!(checkpoint.applied, Some(restored));
+    assert!(checkpoint.fallback.is_none());
 }
 
 #[test]
@@ -1918,9 +1967,13 @@ impl Ledger for RestoreLedger {
     }
 
     fn save(&mut self, saved: Option<&Saved>) -> io::Result<()> {
-        if self.fail_readbacks > 0 && saved.and_then(|s| s.fallback.as_ref()).is_some_and(|all| all.iter().any(|o| o.primary)) {
+        let readback = saved.and_then(|s| match s.layout {
+            VirtualDisplayLayout::Extend if s.applied.is_some() => s.applied.as_ref(),
+            _ => s.fallback.as_ref(),
+        });
+        if self.fail_readbacks > 0 && readback.is_some_and(|all| all.iter().any(|o| o.primary)) {
             self.fail_readbacks -= 1;
-            return Err(io::Error::other("cannot store the new fallback"));
+            return Err(io::Error::other("cannot store the new readback"));
         }
         self.file.save(saved)?;
         if saved.is_some_and(|s| s.applied.is_none() && s.fallback.is_none()) {

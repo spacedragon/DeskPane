@@ -1209,10 +1209,14 @@ impl Manager {
 
     /// Sets the mode of DeskPane's display and checks it.
     fn set_own_mode(&mut self, mode: DisplayMode) -> Result<(), Failure> {
-        let failed = |detail: String| Failure::new(reason::MODE_FAILED, detail);
         let id = self.ours()?.id;
         self.check_control()?;
-        self.backend.set_mode(&id, mode).map_err(|f| failed(f.detail))?;
+        self.apply_own_mode(&id, mode)
+    }
+
+    fn apply_own_mode(&mut self, id: &str, mode: DisplayMode) -> Result<(), Failure> {
+        let failed = |detail: String| Failure::new(reason::MODE_FAILED, detail);
+        self.backend.set_mode(id, mode).map_err(|f| failed(f.detail))?;
         let ours = self.ours().map_err(|_| failed("the display disappeared after the change".into()))?;
         if !ours.actual().matches(&mode) {
             return Err(failed(format!("read back {:?}", ours.actual())));
@@ -1351,6 +1355,36 @@ impl Manager {
         self.restore_extension(mode)
     }
 
+    /// After physical restoration, only the live lease needs the old mode.
+    /// If control is lost, let reconciliation protect the desktop as it
+    /// looks when control returns. A restart only has to remove the adapter.
+    fn require_rollback_control(&mut self, mode: DisplayMode) -> Result<(), Failure> {
+        let controlled = self.request.as_ref().map_or_else(
+            || self.lease.as_ref().is_some_and(Lease::controlled),
+            RequestState::valid,
+        );
+        if controlled {
+            return Ok(());
+        }
+        if let Some(lease) = self.lease.as_mut() {
+            lease.rollback_mode = Some(mode);
+            lease.restores = 0;
+        }
+        // Keep the observed positions through a transient write failure.
+        // The next tick can finish cleanup without replaying the old layout.
+        if let Some(saved) = self.saved.take() {
+            self.clear_pending = Some(LedgerCleanup::Checkpoint(saved));
+            for attempt in 0..3 {
+                match self.checkpoint_restored() {
+                    Ok(()) => break,
+                    Err(f) if attempt == 2 => return Err(f),
+                    Err(_) => self.backend.pause(Duration::from_millis(100)),
+                }
+            }
+        }
+        Err(Failure::new(reason::CONTROLLER_ONLY, "mode recovery requires control"))
+    }
+
     /// Keep the original layout until both the monitors and the previous
     /// video mode have survived the last change made during rollback.
     fn restore_extension(&mut self, rollback_mode: Option<DisplayMode>) -> Result<(), Failure> {
@@ -1363,19 +1397,20 @@ impl Manager {
         let mut restored = self.give_back(true)?;
         self.unmirror()?;
         if let Some(mode) = rollback_mode {
-            let ours = self.ours()?;
+            let mut ours = self.ours()?;
             if !ours.actual().matches(&mode) {
-                if self.request.is_none() && self.lease.as_ref().is_some_and(|lease| !lease.controlled()) {
-                    return Err(Failure::new(reason::CONTROLLER_ONLY, "mode recovery requires control"));
-                }
                 // Protect the layout just restored or edited, not the earlier
                 // database result. Our own mode change must not look like an edit.
                 if !ours.primary && self.saved.as_ref().is_some_and(|s| s.fallback.is_some()) {
+                    self.require_rollback_control(mode)?;
                     let snapshot = self.capture_topology(VirtualDisplayLayout::ReplaceOnly)?;
                     self.record_topology(snapshot)?;
+                    ours = self.ours()?;
                 }
+                // Control can be revoked during capture, persistence or readback.
+                self.require_rollback_control(mode)?;
                 // Even a mode change that fails verification can promote our display.
-                let changed = self.set_own_mode(mode);
+                let changed = self.apply_own_mode(&ours.id, mode);
                 restored = self.give_back(true)?;
                 changed?;
             }
