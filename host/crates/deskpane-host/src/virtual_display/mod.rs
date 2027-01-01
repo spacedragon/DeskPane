@@ -1921,7 +1921,8 @@ impl Manager {
         let deadline = Instant::now() + self.appear_timeout;
         loop {
             self.check_control()?;
-            let outputs = self.backend.outputs()?;
+            // A new request can see the desktop before a pending cleanup retries.
+            let outputs = self.poll_outputs()?;
             let ours: Vec<_> = outputs.into_iter().filter(|o| o.ours).collect();
             match ours.as_slice() {
                 [one] => return Ok(one.clone()),
