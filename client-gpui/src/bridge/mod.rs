@@ -40,6 +40,38 @@ use headless as native;
 
 pub use native::{NativeBridge, PixelBuffer, PreparedImage, SendablePixelBuffer, display};
 
+type SurfaceTrace = Arc<dyn Fn(display::SurfaceEvent) + Send + Sync>;
+
+/// The view owns the registration for its current buffer. A renderer takes
+/// only the callback, so an in-flight drawable cannot pin a reused address.
+pub(crate) struct WindowSurface {
+    id: usize,
+    trace: SurfaceTrace,
+}
+
+static WINDOW_SURFACES: Mutex<Vec<std::sync::Weak<WindowSurface>>> = Mutex::new(Vec::new());
+
+impl WindowSurface {
+    pub(crate) fn watch(id: usize, trace: SurfaceTrace) -> Arc<Self> {
+        #[cfg(target_os = "macos")]
+        gpui_apple::metal_renderer::WINDOW_TRACE.get_or_init(|| Self::lookup);
+        #[cfg(windows)]
+        gpui_d3d11::video::WINDOW_TRACE.get_or_init(|| Self::lookup);
+        let surface = Arc::new(Self { id, trace });
+        let mut windows = WINDOW_SURFACES.lock();
+        windows.retain(|w| w.strong_count() != 0);
+        windows.push(Arc::downgrade(&surface));
+        surface
+    }
+
+    // Other renderers have no per-window presentation hook yet.
+    #[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+    pub(crate) fn lookup(id: usize) -> Option<SurfaceTrace> {
+        WINDOW_SURFACES.lock().iter().rev().filter_map(std::sync::Weak::upgrade)
+            .find(|s| s.id == id).map(|s| s.trace.clone())
+    }
+}
+
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 impl NativeBridge {
     // Choose before AppController reads preferences or reconciles standby

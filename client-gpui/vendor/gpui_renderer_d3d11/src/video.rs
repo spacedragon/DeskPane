@@ -132,6 +132,10 @@ pub enum SurfaceEvent {
 pub type SurfaceTrace = Arc<dyn Fn(SurfaceEvent) + Send + Sync>;
 static OBSERVER: Mutex<Option<(usize, SurfaceTrace)>> = Mutex::new(None);
 
+// Independent application windows can be drawn between desktop frames.
+type WindowLookup = fn(usize) -> Option<SurfaceTrace>;
+pub static WINDOW_TRACE: std::sync::OnceLock<WindowLookup> = std::sync::OnceLock::new();
+
 /// Watches for the frame at address `id` reaching a window.
 pub fn trace_surface(observer: Option<(usize, SurfaceTrace)>) {
     *OBSERVER.lock() = observer;
@@ -142,9 +146,10 @@ pub fn frame_id(frame: &Arc<VideoFrame>) -> usize {
 }
 
 pub(crate) fn observer_for(drawn: &[usize]) -> Option<SurfaceTrace> {
-    let observer = OBSERVER.lock();
-    let (id, callback) = observer.as_ref()?;
-    drawn.contains(id).then(|| callback.clone())
+    if let Some((_, callback)) = OBSERVER.lock().as_ref().filter(|(id, _)| drawn.contains(id)) {
+        return Some(callback.clone());
+    }
+    drawn.iter().copied().find_map(WINDOW_TRACE.get()?)
 }
 
 // ---- Device shared with the decoder ----

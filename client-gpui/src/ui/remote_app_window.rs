@@ -35,6 +35,7 @@ use crate::model::viewport::{
 };
 use crate::remote_app::{AppModifiers, RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle, RemoteAppSessionSummary};
 use crate::ui::controller::{AppController, RemoteCursor};
+use crate::ui::stream::WindowPresentation;
 use crate::ui::theme::tokens;
 
 const BAR_HEIGHT: f64 = 40.0;
@@ -143,23 +144,72 @@ impl RenderedFrame {
     }
 }
 
-// Running can overtake video within an epoch. Require both the matching
-// control update and the marker carried by the buffer submitted for display.
-fn presents_window_cursor(tag: u64, remote_epoch: Option<u32>) -> bool {
-    Some((tag >> 16) as u32) == remote_epoch
-        && tag & crate::transport::media::EMBEDDED_CURSOR_TAG != 0
-}
-
 #[cfg(test)]
-#[test]
-fn a_running_update_cannot_hide_the_pointer_over_an_old_picture() {
-    let old = (1_u64 << 63) | (7 << 16) | 21;
-    let next = (old + 1) | crate::transport::media::EMBEDDED_CURSOR_TAG;
-    assert!(!presents_window_cursor(old, Some(7)));
-    assert!(!presents_window_cursor(next, Some(6)));
-    assert!(!presents_window_cursor(next, None));
-    assert!(presents_window_cursor(next, Some(7)));
-    assert!(!presents_window_cursor(old + 2, Some(7)));
+mod presentation_tests {
+    use super::WindowPresentation;
+    use crate::bridge::{WindowSurface, display::SurfaceEvent::*};
+    use crate::transport::media::EMBEDDED_CURSOR_TAG as CURSOR;
+
+    #[test]
+    fn a_running_update_cannot_hide_the_pointer_over_an_old_picture() {
+        let (wake, redraw) = async_channel::bounded(1);
+        let mut window = WindowPresentation::default();
+        let old = (1_u64 << 63) | (7 << 16) | 21;
+        window.select(101, old, &wake);
+        WindowSurface::lookup(101).unwrap()(Presented(1.0));
+        window.select(105, (old + 1) | CURSOR, &wake);
+        WindowSurface::lookup(105).unwrap()(Committed);
+        window.select(102, (old + 2) | CURSOR, &wake);
+        assert!(WindowSurface::lookup(105).is_none());
+        let delayed = WindowSurface::lookup(102).unwrap();
+        delayed(Committed);
+        delayed(Presented(0.0));
+        assert!(!window.embedded(Some(7)));
+        assert!(redraw.is_empty());
+
+        // A newer selection can be dropped while the previous drawable is in flight.
+        window.select(103, old + 3, &wake);
+        let dropped = WindowSurface::lookup(103).unwrap();
+        dropped(Committed);
+        delayed(Presented(2.0));
+        assert!(redraw.try_recv().is_ok());
+        assert!(!window.embedded(None));
+        assert!(!window.embedded(Some(6)));
+        assert!(window.embedded(Some(7)));
+        window.select(104, old + 4, &wake);
+        assert!(window.embedded(Some(7)));
+        WindowSurface::lookup(104).unwrap()(Presented(4.0));
+        assert!(redraw.try_recv().is_ok());
+        delayed(Presented(3.0));
+        assert!(!window.embedded(Some(7)));
+        assert!(redraw.is_empty());
+    }
+
+    #[test]
+    fn late_presentations_cannot_follow_focus_or_a_reused_buffer_into_another_window() {
+        let (wake, redraw) = async_channel::bounded(1);
+        let (mut a, mut b) = (WindowPresentation::default(), WindowPresentation::default());
+        let marked = (1_u64 << 63) | (9 << 16) | 42 | CURSOR;
+        a.select(201, marked, &wake);
+        let before_blur = WindowSurface::lookup(201).unwrap();
+        a.clear();
+        assert!(WindowSurface::lookup(201).is_none());
+
+        b.select(201, marked, &wake);
+        a.select(202, marked, &wake);
+        before_blur(Presented(1.0));
+        assert!(!a.embedded(Some(9)) && !b.embedded(Some(9)));
+        assert!(redraw.is_empty());
+        let previous_epoch = WindowSurface::lookup(202).unwrap();
+        WindowSurface::lookup(201).unwrap()(Presented(2.0));
+        assert!(!a.embedded(Some(9)) && b.embedded(Some(9)));
+        a.select(203, marked + (1 << 16), &wake);
+        previous_epoch(Presented(3.0));
+        assert!(!a.embedded(Some(9)) && !a.embedded(Some(10)));
+        b.clear();
+        WindowSurface::lookup(203).unwrap()(Presented(4.0));
+        assert!(a.embedded(Some(10)) && !b.embedded(Some(9)));
+    }
 }
 
 const RESIZE_INTERVAL: Duration = Duration::from_millis(180);
@@ -203,6 +253,8 @@ pub struct RemoteAppWindowView {
     focus_handle: FocusHandle,
     window_active: bool,
     embedded_cursor_epoch: Option<u32>,
+    presentation: WindowPresentation,
+    presentation_wake: async_channel::Sender<()>,
     cursor: std::rc::Rc<RemoteCursor>,
     current_frame: Option<RenderedFrame>,
     displayed: Option<(u32, u32, u32)>,
@@ -234,6 +286,7 @@ impl RemoteAppWindowView {
                 this.session.set_control_active(true, "window_focus");
                 let _ = this.session.focus(false);
             } else {
+                this.presentation.clear();
                 this.set_cursor_hidden(false, cx);
                 this.session.release_all_input("window_blur");
                 this.session.set_control_active(false, "window_blur");
@@ -316,6 +369,15 @@ impl RemoteAppWindowView {
             }
         });
 
+        let (presentation_wake, presented) = async_channel::bounded(1);
+        cx.spawn(async move |weak, cx| {
+            while presented.recv().await.is_ok() {
+                if weak.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }).detach();
+
         event_task.detach();
         frame_task.detach();
 
@@ -326,6 +388,8 @@ impl RemoteAppWindowView {
             focus_handle,
             window_active: window.is_window_active(),
             embedded_cursor_epoch: None,
+            presentation: WindowPresentation::default(),
+            presentation_wake,
             cursor: Default::default(),
             current_frame: None,
             displayed: None,
@@ -388,6 +452,7 @@ impl RemoteAppWindowView {
                     self.resize.pending = None;
                 }
                 if self.summary.lifecycle != RemoteAppLifecycleState::Active {
+                    self.presentation.clear();
                     self.current_frame = None;
                 }
                 if self.summary.lifecycle == RemoteAppLifecycleState::Closed {
@@ -399,6 +464,7 @@ impl RemoteAppWindowView {
             RemoteAppSessionEvent::VideoStatus(status) => {
                 self.summary = self.session.summary();
                 if status.state != deskpane_protocol::VideoStreamState::Running {
+                    self.presentation.clear();
                     self.current_frame = None;
                     self.embedded_cursor_epoch = None;
                 } else {
@@ -794,10 +860,16 @@ impl Render for RemoteAppWindowView {
         self.displayed = visible.map(|f| (f.epoch(), f.width, f.height));
         let frame_pb = visible.map(|f| (f.pixel_buffer.clone(), f.width, f.height));
 
+        if let Some(frame) = visible.filter(|_| self.window_active) {
+            let id = crate::bridge::display::frame_id(&frame.pixel_buffer);
+            self.presentation.select(id, frame.tag, &self.presentation_wake);
+        } else {
+            self.presentation.clear();
+        }
         let hide = self.window_active
             && self.cursor.over_frame.get()
             && self.input_frame().is_some()
-            && visible.is_some_and(|f| presents_window_cursor(f.tag, self.embedded_cursor_epoch));
+            && self.presentation.embedded(self.embedded_cursor_epoch);
         self.set_cursor_hidden(hide, cx);
 
         let banner_text = self.disconnected_reason.clone().or_else(|| {

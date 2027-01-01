@@ -30,6 +30,50 @@ struct Display {
     repaired: Option<(u32, u16, u64)>,
 }
 
+/// One remote window during one uninterrupted period of focus. The registration
+/// follows the selected buffer, but only a presentation can change the cursor.
+#[derive(Default)]
+pub(super) struct WindowPresentation {
+    epoch: Option<u32>,
+    display: Arc<Mutex<Display>>,
+    surface: Option<Arc<crate::bridge::WindowSurface>>,
+}
+
+impl WindowPresentation {
+    pub fn clear(&mut self) {
+        if self.epoch.is_some() {
+            *self = Self::default();
+        }
+    }
+
+    pub fn select(&mut self, id: usize, tag: u64, wake: &async_channel::Sender<()>) {
+        if !cfg!(any(target_os = "macos", windows, test)) {
+            return;
+        }
+        let frame = VideoPresented { epoch: (tag >> 16) as u32, seq: tag as u16 };
+        if self.epoch != Some(frame.epoch) {
+            self.clear();
+            self.epoch = Some(frame.epoch);
+        }
+        let display = Arc::downgrade(&self.display);
+        let wake = wake.clone();
+        self.surface = Some(crate::bridge::WindowSurface::watch(id, Arc::new(move |event| {
+            let crate::bridge::display::SurfaceEvent::Presented(time) = event else { return };
+            let Some(display) = display.upgrade() else { return };
+            let mut display = display.lock();
+            let previous = display.embedded_cursor;
+            if display.present_tag(frame, time, tag) && previous != display.embedded_cursor {
+                // A still window may never get another decoder notification.
+                let _ = wake.try_send(());
+            }
+        })));
+    }
+
+    pub fn embedded(&self, remote_epoch: Option<u32>) -> bool {
+        remote_epoch.is_some() && remote_epoch == self.epoch && self.display.lock().embedded_cursor
+    }
+}
+
 impl Display {
     fn pick(&mut self, seq: u16) {
         if self.picked.replace(seq).is_some() {
