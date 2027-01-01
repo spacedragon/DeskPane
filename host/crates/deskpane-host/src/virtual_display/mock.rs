@@ -86,6 +86,11 @@ pub struct State {
     /// Fail one query after the next successful database restore.
     #[cfg(test)]
     pub fail_after_database: Option<ReadFailure>,
+    /// Fail the nth output query after the next successful exact restore.
+    #[cfg(test)]
+    pub fail_after_restore: Option<usize>,
+    #[cfg(test)]
+    restore_reads_left: Option<usize>,
     #[cfg(test)]
     next_failure: Option<ReadFailure>,
     /// The next this many attempts to stop the adapter fail.
@@ -151,6 +156,10 @@ impl Default for State {
             fail_database: 0,
             #[cfg(test)]
             fail_after_database: None,
+            #[cfg(test)]
+            fail_after_restore: None,
+            #[cfg(test)]
+            restore_reads_left: None,
             #[cfg(test)]
             next_failure: None,
             fail_disable: 0,
@@ -363,6 +372,12 @@ impl Backend for MockBackend {
                 s.next_failure = None;
                 return Err(Failure::new(reason::FAILED, "cannot read restored outputs"));
             }
+            if let Some(n) = s.restore_reads_left.take() {
+                if n <= 1 {
+                    return Err(Failure::new(reason::FAILED, "cannot read outputs after exact restore"));
+                }
+                s.restore_reads_left = Some(n - 1);
+            }
             match s.layout_reads_left {
                 Some(0) => {
                     s.layout_reads_left = None;
@@ -541,6 +556,10 @@ impl Backend for MockBackend {
             }
         }
         s.off = leftover;
+        #[cfg(test)]
+        {
+            s.restore_reads_left = s.fail_after_restore.take();
+        }
         if keep {
             s.put_ours_beside();
         } else {

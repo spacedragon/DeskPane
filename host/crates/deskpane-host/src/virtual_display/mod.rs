@@ -1075,7 +1075,7 @@ impl Manager {
                 if changed.is_err() {
                     // The virtual output may have vanished. Restore only the
                     // physical layout and preserve the original mode error.
-                    self.give_back(true)?;
+                    self.restore_physical(None)?;
                     self.clear_restored()?;
                 } else {
                     self.extend()?;
@@ -1358,7 +1358,7 @@ impl Manager {
     /// After physical restoration, only the live lease needs the old mode.
     /// If control is lost, let reconciliation protect the desktop as it
     /// looks when control returns. A restart only has to remove the adapter.
-    fn require_rollback_control(&mut self, mode: DisplayMode) -> Result<(), Failure> {
+    fn require_rollback_control(&mut self, mode: DisplayMode, observed: &[Output]) -> Result<(), Failure> {
         let controlled = self.request.as_ref().map_or_else(
             || self.lease.as_ref().is_some_and(Lease::controlled),
             RequestState::valid,
@@ -1372,7 +1372,10 @@ impl Manager {
         }
         // Keep the observed positions through a transient write failure.
         // The next tick can finish cleanup without replaying the old layout.
-        if let Some(saved) = self.saved.take() {
+        if let Some(mut saved) = self.saved.take() {
+            saved.layout = VirtualDisplayLayout::Extend;
+            saved.applied = Some(others(observed).cloned().collect());
+            saved.fallback = None;
             self.clear_pending = Some(LedgerCleanup::Checkpoint(saved));
             for attempt in 0..3 {
                 match self.checkpoint_restored() {
@@ -1385,6 +1388,22 @@ impl Manager {
         Err(Failure::new(reason::CONTROLLER_ONLY, "mode recovery requires control"))
     }
 
+    /// Use the reading that confirmed physical restoration. The virtual
+    /// display can disappear or become unreadable on the very next query.
+    fn restore_physical(&mut self, rollback_mode: Option<DisplayMode>) -> Result<(Restored, Vec<Output>), Failure> {
+        let (restored, observed) = self.give_back(true)?;
+        if let Some(mode) = rollback_mode {
+            self.require_rollback_control(mode, &observed)?;
+        }
+        // While a virtual change is still possible this is an edit
+        // baseline, not a completed layout. Invalidate it only when the
+        // next change is ready to run.
+        if self.saved.as_ref().is_some_and(|s| s.applied.is_none()) {
+            self.record_fallback(&observed)?;
+        }
+        Ok((restored, observed))
+    }
+
     /// Keep the original layout until both the monitors and the previous
     /// video mode have survived the last change made during rollback.
     fn restore_extension(&mut self, rollback_mode: Option<DisplayMode>) -> Result<(), Failure> {
@@ -1394,7 +1413,7 @@ impl Manager {
         if self.saved.is_none() {
             self.saved = self.ledger.saved()?;
         }
-        let mut restored = self.give_back(true)?;
+        let (mut restored, observed) = self.restore_physical(rollback_mode)?;
         self.unmirror()?;
         if let Some(mode) = rollback_mode {
             let mut ours = self.ours()?;
@@ -1402,16 +1421,17 @@ impl Manager {
                 // Protect the layout just restored or edited, not the earlier
                 // database result. Our own mode change must not look like an edit.
                 if !ours.primary && self.saved.as_ref().is_some_and(|s| s.fallback.is_some()) {
-                    self.require_rollback_control(mode)?;
+                    self.require_rollback_control(mode, &observed)?;
                     let snapshot = self.capture_topology(VirtualDisplayLayout::ReplaceOnly)?;
-                    self.record_topology(snapshot)?;
+                    // Keep the baseline through the last fallible read.
                     ours = self.ours()?;
+                    self.record_topology(snapshot)?;
                 }
                 // Control can be revoked during capture, persistence or readback.
-                self.require_rollback_control(mode)?;
+                self.require_rollback_control(mode, &observed)?;
                 // Even a mode change that fails verification can promote our display.
                 let changed = self.apply_own_mode(&ours.id, mode);
-                restored = self.give_back(true)?;
+                restored = self.restore_physical(rollback_mode)?.0;
                 changed?;
             }
         }
@@ -1614,8 +1634,13 @@ impl Manager {
     /// Puts the other displays back as recorded and checks them. `keep`:
     /// DeskPane's display stays on the desktop. An incomplete restore keeps
     /// the record for retry.
-    fn give_back(&mut self, keep: bool) -> Result<Restored, Failure> {
-        let Some(mut saved) = self.saved.clone() else { return Ok(Restored::Current) };
+    fn give_back(&mut self, keep: bool) -> Result<(Restored, Vec<Output>), Failure> {
+        let Some(mut saved) = self.saved.clone() else { return Ok((Restored::Current, Vec::new())) };
+        // A completed extension needs only ledger cleanup on restart. Do
+        // not depend on another successful display query to recognize it.
+        if !keep && saved.layout == VirtualDisplayLayout::Extend && saved.applied.is_some() {
+            return Ok((Restored::Current, Vec::new()));
+        }
         let all = self.backend.outputs()?;
         let connected = self.backend.connected()?;
         self.merge_secondary_edits(&mut saved, &all, &connected)?;
@@ -1644,7 +1669,8 @@ impl Manager {
         let displays = match plan {
             Restore::Leave => {
                 tracing::info!("the other displays stay as they are now");
-                return Ok(if saved.fallback.is_some() { Restored::Current } else { Restored::Original });
+                let restored = if saved.fallback.is_some() { Restored::Current } else { Restored::Original };
+                return Ok((restored, all));
             }
             Restore::Put(displays) => Some(displays),
             Restore::TopologyChanged => self.with_additions(&saved, &all, &connected),
@@ -1669,8 +1695,12 @@ impl Manager {
                     self.check_restore_control(before.take())?;
                 }
                 match self.backend.restore(&displays, keep) {
-                    Ok(()) if self.settled(&wanted) => return Ok(Restored::Original),
-                    Ok(()) => tracing::warn!("the other displays are not as before"),
+                    Ok(()) => {
+                        if let Some(after) = self.settled(&wanted) {
+                            return Ok((Restored::Original, after));
+                        }
+                        tracing::warn!("the other displays are not as before");
+                    }
                     Err(f) => tracing::warn!("cannot put the other displays back: {}", f.detail),
                 }
             }
@@ -1701,14 +1731,14 @@ impl Manager {
                     let visible = |o: &Output| !connected.contains(&o.device_path)
                         || others(&after).any(|a| a.device_path == o.device_path);
                     if others(&all).chain(saved.displays.iter().map(|d| &d.output)).all(visible) {
-                        return Ok(Restored::Current);
+                        return Ok((Restored::Current, after));
                     }
                 } else {
                     let result = self.verify_restored(&after);
                     if keep && result.is_err() {
                         self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
                     }
-                    return result.map(|()| Restored::Original);
+                    return result.map(|()| (Restored::Original, after));
                 }
             }
             last = Some(after);
@@ -1722,14 +1752,15 @@ impl Manager {
 
     /// Waits until the other displays are as `wanted`, their scale included,
     /// which Windows changes a moment after the mode.
-    fn settled(&mut self, wanted: &[Output]) -> bool {
+    fn settled(&mut self, wanted: &[Output]) -> Option<Vec<Output>> {
         for _ in 0..30 {
-            if self.backend.outputs().is_ok_and(|all| placements(&all) == placements(wanted)) {
-                return true;
+            let after = self.backend.outputs().ok().filter(|all| placements(all) == placements(wanted));
+            if after.is_some() {
+                return after;
             }
             self.backend.pause(Duration::from_millis(100));
         }
-        false
+        None
     }
 
     fn ours(&mut self) -> Result<Output, Failure> {
@@ -1811,7 +1842,7 @@ impl Manager {
     /// Windows arranges the displays again when the adapter stops. Whatever
     /// it does, a connected monitor must show a picture afterwards.
     fn keep_picture(&mut self, before: &[Output]) {
-        if others(before).next().is_some() && self.settled(before) {
+        if others(before).next().is_some() && self.settled(before).is_some() {
             return;
         }
         let dark = self.backend.outputs().is_ok_and(|all| others(&all).next().is_none());

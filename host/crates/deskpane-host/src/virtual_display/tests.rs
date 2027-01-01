@@ -1020,21 +1020,76 @@ fn a_failed_ledger_clear_never_replays_restoration_over_later_edits() {
 
 #[test]
 fn retry_keeps_the_snapshot_until_the_last_mode_change_is_verified() {
-    edit_during_deferred_rollback(false, 0);
+    edit_during_deferred_rollback(false, 0, None);
 }
 
 #[test]
 fn restart_after_deferred_mode_rollback_keeps_secondary_edits() {
-    edit_during_deferred_rollback(true, 0);
+    edit_during_deferred_rollback(true, 0, None);
 }
 
 #[test]
 fn a_deferred_mode_checkpoint_survives_transient_write_failures() {
-    edit_during_deferred_rollback(true, 2);
-    edit_during_deferred_rollback(false, 2);
+    edit_during_deferred_rollback(true, 2, None);
+    edit_during_deferred_rollback(false, 2, None);
 }
 
-fn edit_during_deferred_rollback(restart: bool, fail_readbacks: usize) {
+#[derive(Clone, Copy)]
+enum RollbackFault {
+    Detached,
+    Read(usize),
+}
+
+#[test]
+fn deferred_retry_keeps_edits_after_detach() {
+    edit_during_deferred_rollback(false, 0, Some(RollbackFault::Detached));
+}
+
+#[test]
+fn deferred_restart_keeps_edits_after_detach() {
+    edit_during_deferred_rollback(true, 0, Some(RollbackFault::Detached));
+}
+
+#[test]
+fn deferred_retry_keeps_edits_after_unmirror_query() {
+    edit_during_deferred_rollback(false, 0, Some(RollbackFault::Read(2)));
+}
+
+#[test]
+fn deferred_restart_keeps_edits_after_unmirror_query() {
+    edit_during_deferred_rollback(true, 0, Some(RollbackFault::Read(2)));
+}
+
+#[test]
+fn deferred_retry_keeps_edits_after_mode_query() {
+    edit_during_deferred_rollback(false, 0, Some(RollbackFault::Read(3)));
+}
+
+#[test]
+fn deferred_restart_keeps_edits_after_mode_query() {
+    edit_during_deferred_rollback(true, 0, Some(RollbackFault::Read(3)));
+}
+
+#[test]
+fn a_failed_read_while_preparing_the_mode_change_keeps_the_restored_baseline() {
+    for restart in [false, true] {
+        // Capture the current topology and recheck the virtual output
+        // before committing the snapshot for the mode change.
+        for query in [4, 5] {
+            check_rollback_edit(restart, 2, Some(RollbackFault::Read(query)), false);
+        }
+    }
+}
+
+fn edit_during_deferred_rollback(restart: bool, fail_readbacks: usize, fault: Option<RollbackFault>) {
+    check_rollback_edit(restart, fail_readbacks, fault, true);
+    // With control the virtual queries still run after physical recovery.
+    if fault.is_some() {
+        check_rollback_edit(restart, fail_readbacks, fault, false);
+    }
+}
+
+fn check_rollback_edit(restart: bool, fail_readbacks: usize, fault: Option<RollbackFault>, release: bool) {
     let mock = two_monitors();
     let mut expected = physical_before(&mock);
     let dir = tempfile::tempdir().unwrap();
@@ -1055,11 +1110,18 @@ fn edit_during_deferred_rollback(restart: bool, fail_readbacks: usize) {
     assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
     assert!(FileLedger(path.clone()).saved().unwrap().is_some());
     // The physical desktop returns before the virtual mode can change.
-    m.release("mac", now);
+    if release {
+        m.release("mac", now);
+    }
     if fail_readbacks > 0 {
         m.ledger = Box::new(RestoreLedger {
             file: FileLedger(path.clone()), fail_readbacks, block_pending: None,
         });
+    }
+    match fault {
+        Some(RollbackFault::Detached) => mock.state().detach(),
+        Some(RollbackFault::Read(n)) => mock.state().fail_after_restore = Some(n),
+        None => {}
     }
     let sets = mock.state().mode_sets.len();
     let retry = m.restore_retry.unwrap();
@@ -1077,7 +1139,7 @@ fn edit_during_deferred_rollback(restart: bool, fail_readbacks: usize) {
         assert_eq!(mock.state().mode_sets.len(), sets);
     } else {
         let mut resume = retry;
-        if fail_readbacks > 0 {
+        if release && fail_readbacks > 0 {
             // Clearing a checkpoint while still disconnected must not
             // consume the pending mode or undo the edit.
             resume += CLEANUP_RETRY;
@@ -1085,10 +1147,14 @@ fn edit_during_deferred_rollback(restart: bool, fail_readbacks: usize) {
             assert_eq!(mock.state().mode_sets.len(), sets);
             assert_eq!(mock.state().physical, expected);
         }
+        if matches!(fault, Some(RollbackFault::Detached)) {
+            mock.state().bounce();
+        }
         assert!(m.resume("mac", 1, resume).is_some());
         m.tick(resume + CLEANUP_RETRY);
         assert_eq!(m.current().actual, active.actual);
         assert_eq!(mock.state().physical, expected);
+        assert!(mock.state().enabled);
         assert!(FileLedger(path.clone()).saved().unwrap().is_none());
         m.shutdown();
     }
@@ -1097,9 +1163,14 @@ fn edit_during_deferred_rollback(restart: bool, fail_readbacks: usize) {
     assert!(!mock.state().went_dark);
     assert!(!FileLedger(path.clone()).enabled().unwrap());
     assert!(FileLedger(path).saved().unwrap().is_none());
-    assert_eq!(checkpoint.layout, VirtualDisplayLayout::Extend);
-    assert_eq!(checkpoint.applied, Some(restored));
-    assert!(checkpoint.fallback.is_none());
+    if release {
+        assert_eq!(checkpoint.layout, VirtualDisplayLayout::Extend);
+        assert_eq!(checkpoint.applied, Some(restored));
+        assert!(checkpoint.fallback.is_none());
+    } else {
+        assert_eq!(checkpoint.fallback, Some(restored));
+        assert!(checkpoint.applied.is_none());
+    }
 }
 
 #[test]
