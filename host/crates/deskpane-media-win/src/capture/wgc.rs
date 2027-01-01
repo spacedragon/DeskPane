@@ -43,6 +43,16 @@ pub struct WindowCompositeLayout {
     pub popups: Vec<CompositePlacement>,
 }
 
+#[cfg(any(windows, test))]
+impl WindowCompositeLayout {
+    fn needs_padding_clear(&self, copy_w: u32, copy_h: u32, had_popups: bool) -> bool {
+        // A menu can extend into the even-alignment padding without resizing
+        // the canvas. The parent blit cannot erase that strip on menu close.
+        (had_popups || !self.popups.is_empty())
+            && (self.canvas_width > copy_w || self.canvas_height > copy_h)
+    }
+}
+
 /// An owned menu updates independently of the WGC parent. Repaint it even
 /// when the parent is static, including once after the last menu disappears.
 #[cfg(any(windows, test))]
@@ -652,7 +662,7 @@ mod win_impl {
                 force_idr = true;
             }
             let canvas = self.ensure_canvas(layout.canvas_width, layout.canvas_height)?;
-            if !layout.popups.is_empty() && (layout.canvas_width > copy_w || layout.canvas_height > copy_h) {
+            if layout.needs_padding_clear(copy_w, copy_h, self.had_popups) {
                 self.clear_canvas_bg(&canvas, layout.canvas_width, layout.canvas_height);
             }
 
@@ -1088,6 +1098,24 @@ pub use win_impl::WgcCaptureBackend;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_the_last_menu_clears_reused_even_padding_once() {
+        for (width, height, x, y) in [(319, 240, 270, 30), (320, 239, 30, 190)] {
+            let main = RemoteWindowRect { x: 0, y: 0, width, height };
+            let menu = OwnedPopupRect {
+                hwnd: 1,
+                rect: RemoteWindowRect { x, y, width: 50, height: 50 },
+            };
+            let open = compute_composite_layout(main, &[menu]).unwrap();
+            let closed = compute_composite_layout(main, &[]).unwrap();
+            assert_eq!(open.composite_rect, closed.composite_rect);
+            assert!(open.needs_padding_clear(width, height, false));
+            assert!(closed.needs_padding_clear(width, height, true));
+            assert!(!closed.needs_padding_clear(width, height, false));
+            assert!(!closed.needs_padding_clear(320, 240, true));
+        }
+    }
 
     #[test]
     fn remote_cursor_on_a_menu_spanning_the_parent_edge_uses_popup_coordinates() {
