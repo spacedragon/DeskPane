@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use async_channel::Receiver;
+use async_channel::{Receiver, Sender};
 use deskpane_protocol::{
     AUDIO_CHANNELS, AUDIO_FRAME_DURATION_MS, AUDIO_SAMPLE_RATE_HZ, AppScene, AudioCodec,
     AudioStreamState, BROADCAST_STREAM_ID, CaptureTarget, ClipboardUpdate, DisplayInfo, MessageBody, RequestIdr,
@@ -384,6 +384,9 @@ pub struct AppController {
     _tick_task: Task<()>,
     _route_task: Task<()>,
     _pacer_due_task: Task<()>,
+    /// Wakes the due-wake task when a frame is enqueued, so its sleep
+    /// is reset to the new earliest release instead of overshooting.
+    pacer_due_tx: Sender<()>,
 }
 
 #[derive(Default)]
@@ -627,7 +630,8 @@ impl AppController {
         let bridge_task = Self::spawn_bridge_events(bridge_event_rx, cx);
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
-        let pacer_due_task = Self::spawn_pacer_due_wake(cx);
+        let (pacer_due_tx, pacer_due_rx) = async_channel::bounded(1);
+        let pacer_due_task = Self::spawn_pacer_due_wake(pacer_due_rx, cx);
         let route_task = Self::spawn_learned_routes(learned, cx);
         let pairing_task = Self::spawn_written_changes(written.clone(), cx);
 
@@ -774,6 +778,7 @@ impl AppController {
             _tick_task: tick_task,
             _route_task: route_task,
             _pacer_due_task: pacer_due_task,
+            pacer_due_tx,
         };
         controller.reconcile_standby_preview_for_selected_host();
         controller
@@ -801,10 +806,17 @@ impl AppController {
     }
 
     /// Releases held frames at their hold expiry with VSync off, even
-    /// when no new frame arrives and no refresh tick intervenes. Sleeps
-    /// until the next release (or slowly while idle or synced), so it
-    /// never spins; a power/thermal deferral retries after a short wait.
-    fn spawn_pacer_due_wake(cx: &mut Context<Self>) -> Task<()> {
+    /// when no new frame arrives and no refresh tick intervenes. The
+    /// sleep is raced against an enqueue signal, so the first frame
+    /// into an empty queue resets it to that frame's release instead of
+    /// waiting out a stale idle sleep. Idle and synced queues sleep
+    /// slowly and never spin; a power/thermal deferral retries after a
+    /// short wait, and a due frame that cannot draw early still gets an
+    /// explicit GPUI notification so the next refresh renders it.
+    fn spawn_pacer_due_wake(
+        mut rx: Receiver<()>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
                 let wait = match this.update(cx, |ctrl, _| {
@@ -818,14 +830,30 @@ impl AppController {
                     Ok(wait) => wait,
                     Err(_) => break,
                 };
-                cx.background_executor().timer(wait).await;
-                let wake = this.update(cx, |ctrl, cx| {
+                tokio::select! {
+                    _ = cx.background_executor().timer(wait) => {}
+                    received = rx.recv() => {
+                        if received.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let attempted = this.update(cx, |ctrl, cx| {
                     if ctrl.vsync_enabled() || !ctrl.video_pacer.has_due(Instant::now()) {
                         return None;
                     }
-                    ctrl.video_wake(true, cx)
+                    match ctrl.video_wake(true, cx) {
+                        Some(wake) => Some(Some(wake)),
+                        None => {
+                            // Deferred by power, thermal or eligibility:
+                            // schedule the next refresh explicitly.
+                            ctrl.notify_ui(true, cx);
+                            Some(None)
+                        }
+                    }
                 });
-                if let Ok(Some(wake)) = wake {
+                let Ok(attempted) = attempted else { break };
+                if let Some(Some(wake)) = attempted {
                     wake();
                 }
             }
@@ -867,6 +895,9 @@ impl AppController {
     fn sync_video_presentation(&mut self) {
         self.stream.video_draw.set_unsynced_video(!self.vsync_enabled());
         self.video_pacer.set_unsynced(!self.vsync_enabled());
+        if !self.vsync_enabled() {
+            let _ = self.pacer_due_tx.try_send(());
+        }
     }
 
     /// Pass `now` when the update changed a picture. Anything else can wait for
@@ -1835,6 +1866,8 @@ impl AppController {
             let epoch = (frame.sequence >> 16) as u32;
             self.video_pacer.push(frame, epoch, now, hold_ms);
         }
+        // Reset the due-wake sleep to the earliest new release.
+        let _ = self.pacer_due_tx.try_send(());
 
     }
 

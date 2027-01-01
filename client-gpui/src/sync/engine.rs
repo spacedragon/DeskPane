@@ -946,16 +946,20 @@ impl<T> VideoPacingQueue<T> {
         Some((item.frame, now.saturating_duration_since(item.enqueued_at).as_secs_f64() * 1_000.))
     }
 
-    /// Pops the oldest frame whose `release_at <= now`, in arrival
-    /// order. Returns `(frame, actual_hold_ms)` if a frame is ready now.
-    /// One pop per call, so repeated due wakes release every frame
-    /// instead of coalescing all but the newest.
+    /// Pops the newest frame whose `release_at <= now` and discards any
+    /// older due frames. Returns `(frame, actual_hold_ms)` if a frame is
+    /// ready now. Frames whose hold has not expired are never touched:
+    /// under backpressure the queue therefore holds only undue frames
+    /// and the next pop stays within about one hold of the newest
+    /// arrival, instead of draining oldest-first and lagging without
+    /// bound. One pop per call, so a due wake per release still
+    /// releases every frame when draws keep up.
     pub fn pop_due(&mut self, now: Instant) -> Option<(T, f64)> {
-        let item = self.queue.front()?;
-        if item.release_at > now {
-            return None;
+        let mut due: Option<PacedVideoFrame<T>> = None;
+        while self.queue.front().is_some_and(|front| front.release_at <= now) {
+            due = self.queue.pop_front();
         }
-        let item = self.queue.pop_front()?;
+        let item = due?;
         Some((
             item.frame,
             now.saturating_duration_since(item.enqueued_at).as_secs_f64() * 1_000.0,
@@ -995,10 +999,9 @@ pub fn due_wake_wait(
         return Duration::from_millis(250);
     }
     match next_release {
-        Some(at) if at > now => at.saturating_duration_since(now).clamp(
-            Duration::from_millis(1),
-            Duration::from_millis(50),
-        ),
+        // The caller races this against an enqueue signal, so waiting
+        // the full interval is safe and does not overshoot the release.
+        Some(at) if at > now => at.saturating_duration_since(now).max(Duration::from_millis(1)),
         _ => Duration::from_millis(25),
     }
 }
@@ -1249,12 +1252,10 @@ mod tests {
         assert!(q.has_due(t0 + Duration::from_millis(12)));
         // The hold still applies: nothing due before it expires.
         assert!(q.pop_due(t0 + Duration::from_millis(11)).is_none());
-        // Due frames release in arrival order, one per pop.
-        let mut released = Vec::new();
-        while let Some((frame, _)) = q.pop_due(t0 + Duration::from_millis(26)) {
-            released.push(frame);
-        }
-        assert_eq!(released, [1, 2, 3, 4, 5, 6, 7, 8]);
+        // All eight are due at t0+26: the newest is presented and the
+        // older due frames are coalesced, not kept for later draws.
+        let (frame, _) = q.pop_due(t0 + Duration::from_millis(26)).unwrap();
+        assert_eq!(frame, 8);
         assert!(q.is_empty());
     }
 
@@ -1268,7 +1269,7 @@ mod tests {
         assert!(!q.is_empty());
         q.set_unsynced(true);
         let (frame, _) = q.pop_due(t0 + Duration::from_millis(200)).unwrap();
-        assert_eq!(frame, 1);
+        assert_eq!(frame, 20);
     }
 
     #[test]
@@ -1280,17 +1281,20 @@ mod tests {
         q.set_unsynced(true);
         let t0 = Instant::now();
         let mut released: Vec<u32> = Vec::new();
-        for seq in 1..=180u32 {
-            let now = t0 + Duration::from_micros(u64::from(seq) * 11_111);
-            q.push(seq, 1, now, 100.0);
-            while let Some((frame, _)) = q.pop_due(now) {
+        // One due wake per release, as the independent task fires:
+        // push arrivals up to each release, then pop exactly once.
+        let mut next = 1u32;
+        let mut releasing = 1u32;
+        while releasing <= 180 {
+            let release = t0 + Duration::from_micros(u64::from(releasing) * 11_111 + 100_000);
+            while next <= 180 && t0 + Duration::from_micros(u64::from(next) * 11_111) <= release {
+                q.push(next, 1, t0 + Duration::from_micros(u64::from(next) * 11_111), 100.0);
+                next += 1;
+            }
+            if let Some((frame, _)) = q.pop_due(release) {
                 released.push(frame);
             }
-        }
-        // The last frame is still inside its hold at the final arrival;
-        // an independent due wake releases it, and the rest, on time.
-        while let Some((frame, _)) = q.pop_due(t0 + Duration::from_secs(2) + Duration::from_millis(100)) {
-            released.push(frame);
+            releasing += 1;
         }
         assert_eq!(released.len(), 180);
         assert_eq!(released, (1..=180u32).collect::<Vec<_>>());
@@ -1304,18 +1308,98 @@ mod tests {
         q.set_unsynced(true);
         let t0 = Instant::now();
         let mut released: Vec<u32> = Vec::new();
-        for seq in 1..=480u32 {
-            let now = t0 + Duration::from_micros(u64::from(seq) * 8_333);
-            q.push(seq, 1, now, 120.0);
-            while let Some((frame, _)) = q.pop_due(now) {
+        let mut next = 1u32;
+        let mut releasing = 1u32;
+        while releasing <= 480 {
+            let release = t0 + Duration::from_micros(u64::from(releasing) * 8_333 + 120_000);
+            while next <= 480 && t0 + Duration::from_micros(u64::from(next) * 8_333) <= release {
+                q.push(next, 1, t0 + Duration::from_micros(u64::from(next) * 8_333), 120.0);
+                next += 1;
+            }
+            if let Some((frame, _)) = q.pop_due(release) {
                 released.push(frame);
             }
-        }
-        while let Some((frame, _)) = q.pop_due(t0 + Duration::from_secs(4) + Duration::from_millis(120)) {
-            released.push(frame);
+            releasing += 1;
         }
         assert_eq!(released, (1..=480u32).collect::<Vec<_>>());
         assert_eq!(q.dropped_overflow(), 0);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn backpressure_coalesces_due_frames_and_bounds_tail_latency() {
+        // Draws only at 60 Hz while input runs at 120 fps. Expired
+        // frames merge into the newest due one; undue frames are kept,
+        // so the last frame is never more than about one hold late.
+        for (hold_ms, max_held_ms_bound) in [(40.0, 60.0), (120.0, 140.0)] {
+            let mut q = VideoPacingQueue::default();
+            q.set_unsynced(true);
+            let t0 = Instant::now();
+            let mut next = 1u32;
+            let mut draw_at = t0 + Duration::from_micros(16_667);
+            let mut max_held_ms = 0.0f64;
+            let mut max_depth = 0usize;
+            while draw_at <= t0 + Duration::from_secs(2) {
+                while next <= 240 && t0 + Duration::from_micros(u64::from(next) * 8_333) <= draw_at {
+                    q.push(next, 1, t0 + Duration::from_micros(u64::from(next) * 8_333), hold_ms);
+                    next += 1;
+                    max_depth = max_depth.max(q.len());
+                }
+                if let Some((_, held_ms)) = q.pop_due(draw_at) {
+                    max_held_ms = max_held_ms.max(held_ms);
+                }
+                draw_at += Duration::from_micros(16_667);
+            }
+            assert!(
+                max_held_ms <= max_held_ms_bound,
+                "hold {hold_ms}: max held {max_held_ms} ms"
+            );
+            assert_eq!(q.dropped_overflow(), 0);
+            // Depth stays within what one hold needs at 120 fps.
+            assert!(max_depth <= 32, "hold {hold_ms}: depth {max_depth}");
+            // Push the last arrivals the draw loop did not reach.
+            while next <= 240 {
+                q.push(next, 1, t0 + Duration::from_micros(u64::from(next) * 8_333), hold_ms);
+                next += 1;
+            }
+            // Tail: remaining frames are undue and release in order as
+            // due wakes fire, each within about one hold.
+            let mut tail_held_ms = 0.0f64;
+            let mut tail_count = 0usize;
+            let mut last_frame = 0u32;
+            while !q.is_empty() {
+                let release = q.next_release_at().unwrap();
+                let (frame, held_ms) = q.pop_due(release).unwrap();
+                assert!(frame > last_frame);
+                last_frame = frame;
+                tail_count += 1;
+                tail_held_ms = tail_held_ms.max(held_ms);
+            }
+            assert!(
+                tail_held_ms <= max_held_ms_bound + 1.0,
+                "hold {hold_ms}: tail held {tail_held_ms} ms"
+            );
+            assert_eq!(last_frame, 240);
+            assert!(tail_count > 0);
+        }
+    }
+
+    #[test]
+    fn a_burst_coalesces_only_expired_frames() {
+        let mut q = VideoPacingQueue::default();
+        q.set_unsynced(true);
+        let t0 = Instant::now();
+        // An 18-frame burst at 120 fps, then one draw 150 ms in.
+        for seq in 1..=18u32 {
+            q.push(seq, 1, t0 + Duration::from_micros(u64::from(seq) * 8_333), 100.0);
+        }
+        let (frame, _) = q.pop_due(t0 + Duration::from_millis(150)).unwrap();
+        assert_eq!(frame, 6);
+        // Frames 7..=18 are still inside their hold and are kept.
+        assert_eq!(q.len(), 12);
+        assert_eq!(q.dropped_overflow(), 0);
+        let (frame, _) = q.pop_due(t0 + Duration::from_millis(300)).unwrap();
+        assert_eq!(frame, 18);
         assert!(q.is_empty());
     }
 
@@ -1337,7 +1421,7 @@ mod tests {
             }
             let wait = due_wake_wait(true, q.is_empty(), q.next_release_at(), now);
             now += wait;
-            while let Some((frame, _)) = q.pop_due(now) {
+            if let Some((frame, _)) = q.pop_due(now) {
                 released.push(frame);
             }
         }
@@ -1370,7 +1454,7 @@ mod tests {
         );
         assert_eq!(
             due_wake_wait(true, false, Some(now + Duration::from_secs(1)), now),
-            Duration::from_millis(50)
+            Duration::from_secs(1)
         );
         assert_eq!(due_wake_wait(true, false, Some(now), now), Duration::from_millis(25));
         assert_eq!(due_wake_wait(true, false, None, now), Duration::from_millis(25));
