@@ -4834,20 +4834,25 @@ mod tests {
         // The wire identifies only epoch and sequence. The client must
         // suppress expired receipts, since a real new 1 can also arrive
         // while the producer has already sent 2, 13 or even 256.
-        for latest in [2, 13, 256, 257] {
+        for end in [32_769_u32, 65_536, 65_537, 65_538, 65_549, 65_792, 65_793] {
             let mut g = Gate::new(60);
             let ack = VideoPresented { epoch: g.epoch, seq: 1 };
             g.record_sent(1);
             g.ack(ack);
             g.presented.as_mut().unwrap().1 -= LEASE;
-            for seq in (2..=u16::MAX).chain(0..=latest) {
-                g.record_sent(seq);
+            for n in 2..=end {
+                g.record_sent(n as u16);
             }
+            assert!(!g.permits(Some(g.epoch)));
+            g.ack(VideoPresented { epoch: g.epoch.wrapping_add(1), ..ack });
+            assert!(!g.permits(Some(g.epoch)));
             g.ack(ack);
-            assert_eq!(g.permits(Some(g.epoch)), latest <= 256);
+            assert_eq!(g.permits(Some(g.epoch)), (65_537..=65_792).contains(&end), "send {end}");
             g.presented.as_mut().unwrap().1 -= LEASE;
             g.ack(ack);
-            assert!(!g.permits(Some(g.epoch)), "a non-latest repeat cannot renew");
+            assert_eq!(g.permits(Some(g.epoch)), end == 65_537, "only the latest can renew");
+            g.ack(VideoPresented { seq: end as u16, ..ack });
+            assert!(g.permits(Some(g.epoch)));
         }
     }
 

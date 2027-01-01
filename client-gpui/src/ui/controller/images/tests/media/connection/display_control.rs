@@ -111,6 +111,71 @@ impl Traffic {
 }
 
 #[test]
+fn queued_health_cannot_renew_an_old_picture_after_wrap() {
+    use deskpane_protocol::VideoHealth;
+
+    offline(|c, cx, _| {
+        let _client = display_client(c);
+        c.lifecycle.session_open = true;
+        c.video_router.network_video_active = true;
+        c.stream.legacy = false;
+        c.stream.desktop_input = true;
+        c.stream.hevc_recovery = true;
+        let report = |c: &mut AppController, cx: &mut Cx<AppController>, epoch, seq, at| {
+            let h = VideoHealth {
+                epoch, latest: Some(seq), input_epoch: Some(55), ordinary: Some(true),
+                repair: false, preview: None, window: None,
+            };
+            c.handle_host_event(HostClientEvent::VideoHealth(Box::new(h), at, 0, 1), cx);
+        };
+        let tick = |c: &mut AppController| {
+            c.on_periodic_tick(1);
+            c.host_client.memory_sent().into_iter().find_map(|msg| match msg {
+                MessageBody::VideoPresented(ack) => Some((ack.epoch, ack.seq)),
+                _ => None,
+            })
+        };
+        report(c, cx, 7, 1, Instant::now());
+        c.stream.picked(1);
+        c.stream.draw_without_window((7 << 16) | 1);
+        assert_eq!(tick(c), Some((7, 1)));
+
+        // Transport timestamps the events before the UI drains its queue.
+        // No tick ever sees a fresh successor in the first half cycle.
+        let queued = Instant::now();
+        std::thread::sleep(Duration::from_millis(900));
+        report(c, cx, 7, 1, queued);
+        assert_eq!(tick(c), None);
+        for (ms, seq) in [(1, 2), (2, 13), (3, 32_768)] {
+            report(c, cx, 7, seq, queued + Duration::from_millis(ms));
+        }
+        for n in [32_769_u32, 32_770, 65_536, 65_537] {
+            report(c, cx, 7, n as u16, Instant::now());
+            assert_eq!(tick(c), None, "health {n}");
+        }
+        c.stream.draw_without_window((7 << 16) | 1);
+        assert_eq!(tick(c), None);
+        report(c, cx, 7, 2, Instant::now());
+        c.stream.picked(2);
+        assert_eq!(tick(c), None);
+        c.stream.draw_without_window((7 << 16) | 2);
+        assert_eq!(tick(c), Some((7, 2)));
+
+        // A delayed report received before this presentation cannot expire it.
+        report(c, cx, 7, 3, queued);
+        for _ in 0..3 {
+            report(c, cx, 7, 2, Instant::now());
+            assert_eq!(tick(c), Some((7, 2)));
+        }
+        report(c, cx, 8, 1, Instant::now());
+        assert_eq!(tick(c), None);
+        c.stream.picked(1);
+        c.stream.draw_without_window((8 << 16) | 1);
+        assert_eq!(tick(c), Some((8, 1)));
+    });
+}
+
+#[test]
 fn a_full_decode_cycle_without_a_draw_cannot_renew_an_expired_receipt() {
     use crate::bridge::display::SurfaceEvent::{Committed, Presented};
     use crate::transport::media::EMBEDDED_CURSOR_TAG;

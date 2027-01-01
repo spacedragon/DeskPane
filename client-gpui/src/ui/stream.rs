@@ -662,6 +662,22 @@ impl Stream {
             self.rejected = None;
             self.waiting = None;
         }
+        // The UI may drain a whole backlog between receipt checks. Even a
+        // report too old to renew a lease can prove the picture fell behind.
+        // Count only progress received after this particular presentation.
+        if let Some(latest) = h.latest
+            && self.health.is_none_or(|(_, previous)| at >= previous)
+        {
+            let display = self.display.lock();
+            if let Some((shown, _, presented)) = display.last
+                && shown.epoch == h.epoch
+                && at >= presented
+                && (1..0x8000).contains(&latest.wrapping_sub(shown.seq))
+                && self.behind.is_none_or(|(order, _)| order != display.presented_order)
+            {
+                self.behind = Some((display.presented_order, at));
+            }
+        }
         self.health = Some((h, at));
         if let Some(w) = h.window {
             if w.target_fps > 0 {
@@ -1610,6 +1626,29 @@ mod tests {
         assert_eq!(show(&mut s.display.lock(), 3.), None);
         assert!(s.presented_cursor());
         assert_eq!(s.display.lock().shown, 1);
+    }
+
+    #[test]
+    fn only_ordered_progress_after_presentation_expires_a_still_picture() {
+        let start = Instant::now() - Duration::from_secs(5);
+        let shown = VideoPresented { epoch: 7, seq: 1 };
+        for (previous, seq, elapsed, expires) in [
+            (2, 1, 3, false), // Same still picture.
+            (0, 2, 1, false), // Received before this presentation.
+            (3, 2, 2, false), // Older than the last report.
+            (2, 2, 3, true),  // Progress, even if no tick saw a fresh 2.
+        ] {
+            let mut s = Stream::default();
+            s.display.lock().presented(shown, 1.);
+            s.display.lock().last.as_mut().unwrap().2 = start + Duration::from_millis(1500);
+            s.update(health(7, 1), start + Duration::from_secs(previous), 0);
+            s.update(health(7, seq), start + Duration::from_secs(elapsed), 0);
+            assert_eq!(s.receipt(), None);
+            for _ in 0..3 {
+                s.update(health(7, 1), Instant::now(), 0);
+                assert_eq!(s.receipt(), (!expires).then_some(shown));
+            }
+        }
     }
 
     #[test]

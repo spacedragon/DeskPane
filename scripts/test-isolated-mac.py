@@ -205,6 +205,7 @@ CASES = {
         "live_cursor_transitions_leave_held_keys_and_the_picture_alone",
         "desktop_cursor_follows_presented_pixels_across_auto_scene_changes",
         "a_full_decode_cycle_without_a_draw_cannot_renew_an_expired_receipt",
+        "queued_health_cannot_renew_an_old_picture_after_wrap",
         "display_edits_apply_saved_replace_only_to_a_resumed_extension_once",
         "display_edits_require_the_desktop_grant_during_application_handoff",
         "display_edits_cancel_requests_on_both_sides_of_the_host_queue",
