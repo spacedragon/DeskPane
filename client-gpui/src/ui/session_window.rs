@@ -52,6 +52,19 @@ const HUD_MARGIN: f64 = 16.0;
 const BANNER_TOP: f32 = 16.0;
 const BANNER_HEIGHT: f32 = 36.0;
 
+pub(super) fn control_action(ctrl: &AppController) -> (&'static str, Option<ControlState>) {
+    if ctrl.start_control_waits_for_picture() {
+        (tr::waiting_frame(), None)
+    } else if ctrl.desired_control_state() != ControlState::Controlling {
+        (tr::start_control(), Some(ControlState::Controlling))
+    } else if ctrl.needs_control_grant() {
+        // A first connection or reconnect can preserve intent without a grant.
+        (tr::remote_app_takeover(), Some(ControlState::Controlling))
+    } else {
+        (tr::switch_view(), Some(ControlState::ViewOnly))
+    }
+}
+
 fn picture_hint(holding: bool, delayed: bool) -> Option<&'static str> {
     if delayed {
         Some(tr::waiting_for_display())
@@ -1039,33 +1052,19 @@ impl SessionWindowView {
 
     fn control_button(ctrl: &AppController, fullscreen: bool, cx: &Context<Self>) -> Button {
         let retry = matches!(ctrl.host_link(), HostLink::Error(_));
-        let controlling = ctrl.desired_control_state() == ControlState::Controlling;
-        let waiting = ctrl.start_control_waits_for_picture();
-        let label = if retry {
-            tr::retry_connection()
-        } else if controlling {
-            tr::switch_view()
-        } else if waiting {
-            tr::waiting_frame()
-        } else {
-            tr::start_control()
-        };
+        let (label, target) = control_action(ctrl);
         Button::new(if fullscreen { "fullscreen-control" } else { "session-control" })
-            .label(label)
+            .label(if retry { tr::retry_connection() } else { label })
             .outline()
             .when(fullscreen, |button| button.w_full())
             .when(!fullscreen, |button| button.small())
-            .disabled(ctrl.host_link().is_connecting() || waiting)
+            .disabled(ctrl.host_link().is_connecting() || target.is_none())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.controller.update(cx, |c, cx| {
                     if retry {
                         c.retry_host_connection();
-                    } else if !c.host_link().is_connecting() {
-                        c.set_control_state(if controlling {
-                            ControlState::ViewOnly
-                        } else {
-                            ControlState::Controlling
-                        });
+                    } else if !c.host_link().is_connecting() && let Some(target) = target {
+                        c.set_control_state(target);
                     }
                     cx.notify();
                 });

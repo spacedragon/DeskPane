@@ -4663,18 +4663,23 @@ impl AppController {
         self.sync_selected_host_standby_prefs();
     }
 
+    pub(super) fn needs_control_grant(&self) -> bool {
+        self.host_link().is_connected() && self.desktop_access.input && !self.host_control_enabled
+    }
+
     pub(super) fn start_control_waits_for_picture(&self) -> bool {
         // Only a click with a usable picture can transfer ownership. An
         // existing grant can still wait for a display to come online.
-        self.desired_control_state() != ControlState::Controlling
-            && self.host_link().is_connected()
-            && self.desktop_access.input
-            && !self.host_control_enabled
-            && !self.input_controller.video_signal_active
+        self.needs_control_grant() && !self.input_controller.video_signal_active
     }
 
     pub fn set_control_state(&mut self, desired: ControlState) {
-        if desired == ControlState::Controlling && self.start_control_waits_for_picture() {
+        // Reasserting an existing intent on a dark desktop still sends the
+        // inactive awaiting_picture status. A viewer must not arm a new intent.
+        if desired == ControlState::Controlling
+            && self.desired_control_state() != ControlState::Controlling
+            && self.start_control_waits_for_picture()
+        {
             return;
         }
         self.resume_on_canvas_click = false;

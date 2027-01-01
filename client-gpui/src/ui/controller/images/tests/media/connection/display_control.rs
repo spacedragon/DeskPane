@@ -482,7 +482,63 @@ fn check_viewer_takeover(
 }
 
 #[test]
+fn first_connection_without_a_grant_offers_one_explicit_takeover() {
+    use crate::ui::session_window::control_action;
+    offline(|c, cx, net| {
+        let host = Host::new();
+        let (_app, grant, _cancel) = host.runtime.remote_apps.register_app(
+            "window".into(), "other".into(), "win:2".into(), Some(29),
+        ).unwrap();
+        c.lifecycle.session_open = false;
+        c.lifecycle.desired_control_state = Mode::ViewOnly;
+        c.input_controller.set_video_signal_active(false);
+        c.open_or_focus_session_window(Mode::Controlling, cx);
+        let (mut link, welcome) = net.accept(c, cx, host, 120_000);
+        assert!(!welcome.control_enabled && c.desktop_access.input);
+        assert_eq!(c.desired_control_state(), Mode::Controlling);
+        let before = control_action(c);
+        let ready = c.input_controller.set_video_signal_active(true);
+        c.send_control(ready);
+        c.sync_native_control_hooks();
+        let action = control_action(c);
+        assert_eq!(action, (tr::remote_app_takeover(), Some(Mode::Controlling)));
+        assert_eq!(before, (tr::waiting_frame(), None));
+
+        // Bound each turn by a FIFO marker, forwarding the Host's replies.
+        let mut active_reasons = |c: &AppController, seq| {
+            c.host_client.send(WireMessage::v1(MessageBody::Ping(Ping { seq, sent_at_ms: 0 })));
+            let mut reasons = Vec::new();
+            loop {
+                let frame = link.next();
+                if matches!(&frame, MessageBody::Ping(p) if p.seq == seq) { break; }
+                assert!(!matches!(frame, MessageBody::RemoteAppTakeover));
+                if let MessageBody::ControlState(s) = &frame && s.active {
+                    reasons.push(s.reason.clone());
+                }
+                for reply in link.wire.exchange([frame]) {
+                    wait(write_message(&mut link.peer, &WireMessage::v1(reply))).unwrap();
+                }
+            }
+            reasons
+        };
+        assert!(active_reasons(c, 1).is_empty());
+        assert!(!grant.borrow().read_only && !c.input_controller.is_forwarding_active());
+
+        c.set_control_state(action.1.unwrap());
+        assert_eq!(active_reasons(c, 2), ["user_toggle"]);
+        while !c.host_control_enabled {
+            c.handle_host_event(wait(net.events.recv()).unwrap(), cx);
+        }
+        assert!(grant.borrow().read_only && c.input_controller.is_forwarding_active());
+        assert_eq!(control_action(c), (tr::switch_view(), Some(Mode::ViewOnly)));
+        // The text channel can confirm the new grant, never request it again.
+        assert!(active_reasons(c, 3).iter().all(|reason| reason == "ready"));
+    });
+}
+
+#[test]
 fn automatic_redial_cannot_reclaim_control_from_an_application() {
+    use crate::ui::session_window::control_action;
     offline(|c, cx, net| {
         c.auto_reconnect = true;
         c.retry_host_connection();
@@ -501,8 +557,10 @@ fn automatic_redial_cannot_reclaim_control_from_an_application() {
         assert!(!welcome.control_enabled);
         assert_eq!(c.desired_control_state(), Mode::Controlling);
         c.pause_network_input();
+        assert_eq!(control_action(c), (tr::waiting_frame(), None));
         let ready = c.input_controller.set_video_signal_active(true);
         c.send_control(ready);
+        assert_eq!(control_action(c), (tr::remote_app_takeover(), Some(Mode::Controlling)));
         c.host_client.send(WireMessage::v1(MessageBody::Ping(Ping { seq: 1234, sent_at_ms: 0 })));
         loop {
             let frame = link.next();
