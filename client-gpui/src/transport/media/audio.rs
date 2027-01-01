@@ -3,6 +3,11 @@ use std::collections::VecDeque;
 
 const MAX_PENDING: usize = 32;
 const REORDER_DEPTH: usize = 3;
+const MAX_PENDING_AGE: Duration = Duration::from_millis(250);
+
+fn frames_since(start: Instant, now: Instant) -> u128 {
+    now.saturating_duration_since(start).as_millis() / u128::from(deskpane_protocol::AUDIO_FRAME_DURATION_MS)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct WindowAudioFormat {
@@ -32,6 +37,10 @@ impl WindowAudio {
     /// touching the reorder cursor, even for a single short notification.
     /// Returns true when the current native player can keep playing.
     pub fn confirm(&mut self, stream_id: u16, format: WindowAudioFormat, first_seq: Option<u16>) -> bool {
+        self.confirm_at(stream_id, format, first_seq, Instant::now())
+    }
+
+    fn confirm_at(&mut self, stream_id: u16, format: WindowAudioFormat, first_seq: Option<u16>, now: Instant) -> bool {
         // Starting, a new request and loss of isolation all retire active.
         // A repeated Running alone reopens the endpoint in the same sender.
         if let Some((current, reorder)) = &mut self.active
@@ -39,22 +48,23 @@ impl WindowAudio {
         {
             match (&reorder.sequence, first_seq) {
                 (Sequence::LegacyWindow, None) => return true,
-                (Sequence::Announced, Some(first)) => {
-                    reorder.advance_boundary(first);
+                (Sequence::Announced { first: previous, .. }, Some(first)) => {
+                    if first != *previous {
+                        reorder.advance_boundary(first, now);
+                    }
                     return true;
                 }
                 _ => {}
             }
         }
         let mut reorder = Reorder::default();
-        reorder.begin_window(stream_id, first_seq, self.pending_since.take());
+        reorder.begin_window(stream_id, first_seq, self.pending_since.take().unwrap_or(now));
         self.active = Some((format, reorder));
         false
     }
 
     pub fn drain(&mut self, packet: Option<Frame>, now: Instant) -> (Vec<Frame>, Option<Instant>) {
-        const MAX_AGE: Duration = Duration::from_millis(250);
-        while self.pending.front().is_some_and(|(at, _)| now.duration_since(*at) > MAX_AGE) {
+        while self.pending.front().is_some_and(|(at, _)| now.duration_since(*at) > MAX_PENDING_AGE) {
             self.pending.pop_front();
         }
         let Some((format, reorder)) = &mut self.active else {
@@ -76,8 +86,7 @@ impl WindowAudio {
             if (frame.0.kind == MediaKind::PcmAudio) == format.pcm {
                 // Judge jump evidence at arrival, but start the playout
                 // deadline only once the player is ready.
-                reorder.accept(frame, arrived);
-                out.extend(reorder.drain(None, now));
+                out.extend(reorder.drain_at(Some(frame), arrived, now));
             }
         }
         out.extend(reorder.drain(packet, now));
@@ -89,7 +98,7 @@ impl WindowAudio {
 enum Sequence {
     #[default]
     Desktop,
-    Announced,
+    Announced { first: u16, before_gap: Option<u16> },
     LegacyWindow,
 }
 
@@ -122,10 +131,10 @@ impl Drop for Reorder {
 }
 
 impl Reorder {
-    fn begin_window(&mut self, stream_id: u16, first_seq: Option<u16>, pending_since: Option<Instant>) {
+    fn begin_window(&mut self, stream_id: u16, first_seq: Option<u16>, since: Instant) {
         self.stream = Some(stream_id);
         if let Some(first) = first_seq {
-            self.sequence = Sequence::Announced;
+            self.sequence = Sequence::Announced { first, before_gap: None };
             self.next = first;
         } else {
             // Older process producers restart at one. A delayed tail must
@@ -133,27 +142,48 @@ impl Reorder {
             self.sequence = Sequence::LegacyWindow;
             self.next = 1;
         }
-        self.last = Some(pending_since.unwrap_or_else(Instant::now));
+        self.last = Some(since);
     }
 
-    fn advance_boundary(&mut self, first: u16) {
-        // Running may trail datagrams already played or waiting for a
-        // missing packet. Never rewind, and retain the new run's suffix.
-        if first.wrapping_sub(self.next) < 0x8000 {
-            self.next = first;
-            self.queue.retain(|(h, _)| h.frame_seq.wrapping_sub(first) < 0x8000);
-            if self.queue.is_empty() {
-                self.deadline = None;
+    fn advance_boundary(&mut self, first: u16, now: Instant) {
+        let step = first.wrapping_sub(self.next);
+        // Running may trail packets already played. Only cross the
+        // ambiguous half range if the silence can account for the gap.
+        let after_long_gap = step >= 0x8000;
+        if after_long_gap {
+            if self.last.is_none_or(|last| frames_since(last, now) < u128::from(step)) {
+                return;
             }
-            self.jump.clear();
+            self.last = Some(now);
+            self.queue.clear();
+        } else {
+            self.queue.retain(|(h, _)| h.frame_seq.wrapping_sub(first) < 0x8000);
+        }
+        self.sequence = Sequence::Announced { first, before_gap: after_long_gap.then_some(self.next) };
+        self.next = first;
+        if self.queue.is_empty() {
+            self.deadline = None;
+        }
+        // A short notification can beat Running and still be waiting
+        // for jump confirmation. The explicit boundary confirms it.
+        for (at, frame) in self.jump.drain(..) {
+            if now.saturating_duration_since(at) <= MAX_PENDING_AGE
+                && usize::from(frame.0.frame_seq.wrapping_sub(first)) < MAX_PENDING
+            {
+                self.queue.push(frame);
+            }
         }
     }
 
     /// Takes a packet, if any, and returns those due. Every call also checks the
     /// deadline, so packets that are dropped here cannot postpone it.
     pub fn drain(&mut self, packet: Option<Frame>, now: Instant) -> Vec<Frame> {
+        self.drain_at(packet, now, now)
+    }
+
+    fn drain_at(&mut self, packet: Option<Frame>, arrived: Instant, now: Instant) -> Vec<Frame> {
         if let Some(frame) = packet {
-            self.accept(frame, now);
+            self.accept(frame, arrived);
         }
         let mut out = vec![];
         while !self.queue.is_empty() {
@@ -175,7 +205,7 @@ impl Reorder {
             // Charge the gap only when the cursor advances. Other packets
             // in the same buffered burst may still be waiting behind it.
             if self.sequence != Sequence::Desktop {
-                self.last = Some(now);
+                self.last = Some(arrived);
             }
             out.push(self.queue.swap_remove(index));
         }
@@ -211,17 +241,29 @@ impl Reorder {
         let behind = delta >= 0x8000;
         if self.sequence != Sequence::Desktop && let Some(last) = self.last {
             let elapsed = now.saturating_duration_since(last);
-            let frames = elapsed.as_millis() / u128::from(deskpane_protocol::AUDIO_FRAME_DURATION_MS);
+            let frames = frames_since(last, now);
             // After a full second without playout the native player also
             // releases its cursor. A sustained stream can then recover
             // even if a delayed burst previously looked like a valid jump.
             let needs_confirmation = match self.sequence {
                 // With an explicit boundary, reject old packets until
                 // enough time has passed to lose half the sequence space.
-                Sequence::Announced => behind && frames >= 0x8000,
+                Sequence::Announced { .. } if behind => frames >= 0x8000,
                 Sequence::LegacyWindow if behind => elapsed > Duration::from_secs(1),
+                // After a half-range jump the old tail can look forward
+                // again. Don't use a burst around the retired cursor as
+                // evidence until the sender could have reached it again.
+                Sequence::Announced { before_gap: Some(old), .. }
+                    if u128::from(delta) > frames + MAX_PENDING as u128 =>
+                {
+                    if usize::from((h.frame_seq.wrapping_sub(old) as i16).unsigned_abs()) <= MAX_PENDING {
+                        self.late += 1;
+                        return;
+                    }
+                    true
+                }
                 Sequence::LegacyWindow => u128::from(delta) > frames + MAX_PENDING as u128,
-                Sequence::Desktop => false,
+                _ => false,
             };
             if needs_confirmation {
                 self.observe_jump((h, data), now);
@@ -460,6 +502,55 @@ fn announced_reopen_discards_old_pending_packets_across_wrap() {
 }
 
 #[test]
+fn announced_reopen_after_half_range_delivers_short_notifications_once() {
+    for (previous, first) in [(1000, 33_769), (40_000, 7233), (1000, 33_770)] {
+        for early in 0..=2 {
+            let mut audio = WindowAudio::default();
+            let start = Instant::now();
+            let now = start + Duration::from_secs(165);
+            audio.confirm_at(53, OPUS, Some(previous), start);
+            assert_eq!(deliver(&mut audio, Some(previous), start), [previous]);
+            for seq in (first..first + early).rev() {
+                assert!(deliver(&mut audio, Some(seq), now).is_empty());
+            }
+            assert!(audio.confirm_at(53, OPUS, Some(first), now));
+            let played = deliver(&mut audio, (early == 0).then_some(first), now);
+            let next = first + early.max(1);
+            assert!(played.into_iter().eq(first..next));
+            assert!(audio.confirm_at(53, OPUS, Some(first), now));
+            for late in [first, first - 1, previous - 2, previous - 1, previous] {
+                assert!(deliver(&mut audio, Some(late), now).is_empty());
+            }
+            let later = now + Duration::from_millis(9);
+            assert!(deliver(&mut audio, None, later).is_empty());
+            assert_eq!(deliver(&mut audio, Some(next), later), [next]);
+        }
+    }
+}
+
+#[test]
+fn announced_reopen_rejects_a_rewind_and_recovers_a_sustained_gap() {
+    let mut audio = WindowAudio::default();
+    let start = Instant::now();
+    audio.confirm_at(53, OPUS, Some(999), start);
+    assert_eq!(deliver(&mut audio, Some(999), start), [999]);
+    assert_eq!(deliver(&mut audio, Some(1000), start), [1000]);
+    let now = start + Duration::from_secs(165);
+    // A delayed boundary for a packet already played would need a full wrap.
+    assert!(audio.confirm_at(53, OPUS, Some(1000), now));
+    assert!(deliver(&mut audio, Some(1000), now).is_empty());
+    assert!(audio.confirm_at(53, OPUS, Some(33_769), now));
+    assert!(deliver(&mut audio, None, now).is_empty());
+    // Lost the first 40 packets before the control message arrived.
+    let mut played = vec![];
+    for offset in 0..4 {
+        let at = now + Duration::from_millis(u64::from(offset) * 5);
+        played.extend(deliver(&mut audio, Some(33_809 + offset), at));
+    }
+    assert_eq!(played, [33_809, 33_810, 33_811, 33_812]);
+}
+
+#[test]
 fn announced_stream_recovers_after_half_the_sequence_space_was_lost() {
     let mut audio = WindowAudio::default();
     audio.confirm(53, OPUS, Some(1000));
@@ -496,6 +587,13 @@ mod legacy {
         let end = running_ms.max(packets.last().unwrap().0);
         played.extend(deliver(&mut audio, None, at(end + 8)));
         played
+    }
+
+    #[test]
+    fn delayed_running_preserves_elapsed_loss_between_buffered_packets() {
+        for running_ms in [0, 225] {
+            assert_eq!(replay(&[(0, 1), (205, 42), (210, 43)], running_ms), [1, 42, 43]);
+        }
     }
 
     #[test]

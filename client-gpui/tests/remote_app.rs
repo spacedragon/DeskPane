@@ -1003,6 +1003,13 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                         }
                         if let Some(resume) = pause.take() {
                             resume.notified().await;
+                            if pid == 4100 && sent == 0 {
+                                // Reopen in place. Let Running cross the wire
+                                // before releasing a single new notification.
+                                tx.send(started()).await.unwrap();
+                                resume.notified().await;
+                                pause = Some(resume);
+                            }
                         }
                         sent += 1;
                         if pid == 4200 && sent == u32::from(REOPEN_AFTER) {
@@ -1176,11 +1183,33 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     audio.fail_a.store(false, Ordering::Release);
     assert_eq!(suspend_a().await, suspended);
     timeout(Duration::from_secs(10), async {
+        let first = loop {
+            if let RemoteAppSessionEvent::AudioStatus(st) = rx_a.recv().await.unwrap()
+                && st.state == AudioStreamState::Running
+            {
+                break st.first_seq.unwrap();
+            }
+        };
         while !matches!(rx_a.recv().await.unwrap(), RemoteAppSessionEvent::StateUpdated(s)
             if s.audio_active && s.audio_packets_delivered > suspended) {}
         // The recovered producer is held after one packet until the
         // native player has accepted that single notification.
         assert_eq!(a.summary().audio_packets_delivered, suspended + 1);
+        audio.continue_a.notify_one();
+        loop {
+            if let RemoteAppSessionEvent::AudioStatus(st) = rx_a.recv().await.unwrap() {
+                assert_eq!(st.state, AudioStreamState::Running);
+                assert_eq!(st.first_seq, Some(first.wrapping_add(1)));
+                break;
+            }
+        }
+        assert!(a.summary().audio_active);
+        audio.continue_a.notify_one();
+        let mut poll = tokio::time::interval(Duration::from_millis(5));
+        while a.summary().audio_packets_delivered == suspended + 1 {
+            poll.tick().await;
+        }
+        assert_eq!(a.summary().audio_packets_delivered, suspended + 2);
         audio.continue_a.notify_one();
         while a.summary().audio_packets_delivered < suspended + 3 {
             sleep(Duration::from_millis(10)).await;
