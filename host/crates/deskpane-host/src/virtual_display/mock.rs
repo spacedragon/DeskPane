@@ -95,6 +95,9 @@ pub struct State {
     /// Fail this many output reads before the injected connection error.
     #[cfg(test)]
     pub fail_reads_before_connection: usize,
+    /// Script successive output queries (true means the read fails).
+    #[cfg(test)]
+    pub output_failures: std::collections::VecDeque<bool>,
     #[cfg(test)]
     restore_reads_left: Option<usize>,
     #[cfg(test)]
@@ -168,6 +171,8 @@ impl Default for State {
             fail_connected_after_mode: false,
             #[cfg(test)]
             fail_reads_before_connection: 0,
+            #[cfg(test)]
+            output_failures: Default::default(),
             #[cfg(test)]
             restore_reads_left: None,
             #[cfg(test)]
@@ -378,6 +383,9 @@ impl Backend for MockBackend {
         #[cfg(test)]
         {
             let mut s = self.state();
+            if s.output_failures.pop_front() == Some(true) {
+                return Err(Failure::new(reason::FAILED, "cannot read outputs"));
+            }
             if s.next_failure == Some(ReadFailure::Connected) && s.fail_reads_before_connection > 0 {
                 s.fail_reads_before_connection -= 1;
                 return Err(Failure::new(reason::FAILED, "cannot read outputs before connection query"));
