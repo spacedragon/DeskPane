@@ -48,6 +48,32 @@ fn main() {
         println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTUAC:NO");
         println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTINPUT:{manifest_str}");
     }
+
+    if target_os == "macos" {
+        let manifest_dir =
+            env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo");
+        let source = PathBuf::from(manifest_dir).join("src/macos/capture.m");
+        println!("cargo:rerun-if-changed={}", source.display());
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-arc")
+            .flag("-mmacosx-version-min=13.0")
+            .compile("deskpane_capture");
+        for framework in [
+            "ScreenCaptureKit",
+            "VideoToolbox",
+            "CoreMedia",
+            "CoreVideo",
+            "CoreGraphics",
+            "CoreAudio",
+            "AudioToolbox",
+            "ApplicationServices",
+            "Foundation",
+            "AppKit",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
 }
 
 fn describe_build(version: &str) {

@@ -73,6 +73,9 @@ pub struct Snapshot {
     /// Only the Host in the Linux application has this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_sharing: Option<SystemSharing>,
+    /// Screen Recording and Accessibility on this Mac. Absent on other systems.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_access: Option<MacosAccess>,
     /// Over a pipe, only for the requests about it. Earlier readers reject it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary: Option<TemporarySession>,
@@ -89,6 +92,23 @@ pub struct TemporarySession {
     pub seconds: u64,
     /// The browser that used the key, for as long as it may come back.
     pub visitor: Option<String>,
+}
+
+/// A pane of System Settings that the local user asked to open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyPane {
+    ScreenRecording,
+    Accessibility,
+}
+
+/// Grants the Mac reports to the local Remote access page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacosAccess {
+    pub screen_recording: bool,
+    pub accessibility: bool,
+    pub system_audio: bool,
 }
 
 /// Linux lets nobody see its desktop until the user has allowed it once.
@@ -363,6 +383,10 @@ pub enum Request {
     Revoke {
         id: String,
     },
+    /// Opens one privacy pane. The click belongs to the person at this Mac.
+    OpenPrivacy {
+        pane: PrivacyPane,
+    },
 }
 
 impl Request {
@@ -380,7 +404,8 @@ impl Request {
             | Self::EndSession {}
             | Self::Pause {}
             | Self::Deny { .. }
-            | Self::Revoke { .. } => Channel::Operator,
+            | Self::Revoke { .. }
+            | Self::OpenPrivacy { .. } => Channel::Operator,
             #[cfg(target_os = "linux")]
             Self::OfferSessionWithAudio {} => Channel::Admin,
             // Whatever opens this computer to others.

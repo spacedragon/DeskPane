@@ -415,6 +415,17 @@ impl LocalHost {
             | Request::TrayStatus {}
             | Request::PanelStatus {}
             | Request::SessionStatus {} => (),
+            Request::OpenPrivacy { pane } => {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::macos::permissions::open_privacy(pane).map_err(io::Error::other)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = pane;
+                    return Err(denied());
+                }
+            }
             _ => return Err(denied()),
         }
         let (active, elapsed, viewing, desktop) = {
@@ -505,6 +516,14 @@ impl LocalHost {
             system_sharing: rt.sharing_status(),
             #[cfg(not(target_os = "linux"))]
             system_sharing: None,
+            #[cfg(target_os = "macos")]
+            macos_access: rt.desktop.macos_access_flags().map(|flags| super::MacosAccess {
+                screen_recording: flags.screen_recording,
+                accessibility: flags.accessibility,
+                system_audio: flags.system_audio,
+            }),
+            #[cfg(not(target_os = "macos"))]
+            macos_access: None,
             temporary: (!pipe || about_session).then(|| TemporarySession {
                 key: session_key,
                 seconds: rt.temporary.lock().unwrap().remaining_secs(),

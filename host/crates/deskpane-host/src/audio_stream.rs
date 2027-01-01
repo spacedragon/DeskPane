@@ -96,7 +96,11 @@ pub fn default_audio_stream_provider() -> Option<Arc<dyn AudioStreamProvider>> {
             }))
         })))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Some(crate::macos::audio_provider())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }

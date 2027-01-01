@@ -20,7 +20,7 @@ use crate::session::HostRuntime;
 #[command(
     name = "deskpane-host",
     version = env!("DESKPANE_FULL_VERSION"),
-    about = "DeskPane Host (Windows desktop features; Linux independent-terminal preview)"
+    about = "DeskPane Host. On macOS it captures and controls the local desktop when Screen Recording and Accessibility are granted."
 )]
 struct Cli {
     /// Custom state directory for TLS certs and paired devices.

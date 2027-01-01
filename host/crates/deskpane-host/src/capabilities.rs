@@ -28,7 +28,7 @@ pub struct HostCapabilities {
 impl HostCapabilities {
     pub fn detect(desktop: &dyn DesktopBackend) -> Self {
         let simulated_desktop = desktop.simulated();
-        Self {
+        let caps = Self {
             platform: std::env::consts::OS.to_string(),
             simulated_desktop,
             keyboard_mouse_input: !simulated_desktop
@@ -55,7 +55,23 @@ impl HostCapabilities {
             } else {
                 None
             },
-        }
+        };
+        #[cfg(target_os = "macos")]
+        let mut caps = caps;
+        #[cfg(target_os = "macos")]
+        apply_macos(&mut caps, desktop);
+        caps
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos(caps: &mut HostCapabilities, desktop: &dyn DesktopBackend) {
+    let patch = crate::macos::permissions::capability_patch(desktop);
+    caps.video_stream &= patch.video;
+    caps.audio_stream &= patch.audio;
+    caps.keyboard_mouse_input = patch.keyboard;
+    if !desktop.simulated() {
+        caps.graphical_session_reason = patch.guidance;
     }
 }
 
@@ -97,6 +113,8 @@ impl crate::session::HostRuntime {
             }
             None => (false, false),
         };
+        #[cfg(target_os = "macos")]
+        apply_macos(&mut capabilities, self.desktop.as_ref());
         let control_enabled = self.state.lock().await.control_enabled
             && self.service_gate.as_ref().is_none_or(|gate| *gate.borrow());
         let control_client_id = self.active_session_client_id.lock().await.clone();
@@ -115,6 +133,34 @@ impl crate::session::HostRuntime {
             detached_terminals,
             active_file_transfers,
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use crate::macos::MacosDesktop;
+    use crate::macos::permissions::{self, Grants};
+
+    #[test]
+    fn mac_capability_report_follows_the_desktop_probe() {
+        let denied = MacosDesktop::with_probe(Grants {
+            screen_recording: false,
+            accessibility: true,
+            audio_exclusion: true,
+        });
+        let caps = HostCapabilities::detect(&denied);
+        assert!(!caps.video_stream && !caps.audio_stream && !caps.keyboard_mouse_input);
+        assert_eq!(caps.graphical_session_reason, Some(permissions::SCREEN_RECORDING));
+
+        let input_off = MacosDesktop::with_probe(Grants {
+            screen_recording: true,
+            accessibility: false,
+            audio_exclusion: true,
+        });
+        let caps = HostCapabilities::detect(&input_off);
+        assert!(caps.video_stream && caps.audio_stream && !caps.keyboard_mouse_input);
+        assert_eq!(caps.graphical_session_reason, Some(permissions::ACCESSIBILITY));
     }
 }
 

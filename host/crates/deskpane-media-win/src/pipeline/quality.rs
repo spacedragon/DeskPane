@@ -5,11 +5,25 @@ use crate::EncoderTier;
 /// Leave headroom for hardware rate-control bursts in every mode. The
 /// byte budget still charges the full bitstream against the path rate.
 pub fn initial_target(path: u32, tier: EncoderTier) -> u32 {
-    if matches!(tier, EncoderTier::MediaFoundationHw | EncoderTier::Nvenc | EncoderTier::Amf) {
+    let burst = matches!(
+        tier,
+        EncoderTier::MediaFoundationHw | EncoderTier::Nvenc | EncoderTier::Amf
+    ) || macos_hardware(tier);
+    if burst {
         AdaptiveRate::start(path)
     } else {
         path
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_hardware(tier: EncoderTier) -> bool {
+    matches!(tier, EncoderTier::VideoToolbox)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_hardware(_: EncoderTier) -> bool {
+    false
 }
 
 #[derive(Default)]

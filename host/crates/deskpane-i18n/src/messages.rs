@@ -3344,6 +3344,50 @@ message!(linux_host_detail,
     "Runs with your user rights · Stops when you quit DeskPane",
     "以当前用户权限运行 · 退出 DeskPane 即停止",
     "以目前使用者權限執行 · 結束 DeskPane 即停止");
+message!(macos_host_detail,
+    "Runs with your user rights · Stops when you quit DeskPane",
+    "以当前用户权限运行 · 退出 DeskPane 即停止",
+    "以目前使用者權限執行 · 結束 DeskPane 即停止");
+message!(macos_permissions_title,
+    "Mac permissions",
+    "Mac 权限",
+    "Mac 權限");
+message!(macos_screen_recording_missing,
+    "Screen Recording is not granted. The desktop is not shared, and remote keyboard and mouse stay off.",
+    "尚未授予屏幕录制权限。桌面不会被共享，远程键盘和鼠标保持关闭。",
+    "尚未授予螢幕錄製權限。桌面不會被共享，遠端鍵盤和滑鼠保持關閉。");
+message!(macos_screen_recording_ok,
+    "Screen Recording is on",
+    "已允许屏幕录制",
+    "已允許螢幕錄製");
+message!(macos_accessibility_missing,
+    "Accessibility is not granted. The desktop picture can be shared, but remote keyboard and mouse stay off.",
+    "尚未授予辅助功能权限。可以共享桌面画面，但远程键盘和鼠标保持关闭。",
+    "尚未授予輔助使用權限。可以共享桌面畫面，但遠端鍵盤和滑鼠保持關閉。");
+message!(macos_accessibility_ok,
+    "Accessibility is on",
+    "已允许辅助功能",
+    "已允許輔助使用");
+message!(macos_open_screen_recording,
+    "Open Screen Recording settings",
+    "打开屏幕录制设置",
+    "開啟螢幕錄製設定");
+message!(macos_open_accessibility,
+    "Open Accessibility settings",
+    "打开辅助功能设置",
+    "開啟輔助使用設定");
+message!(macos_audio_ready,
+    "System audio can be shared, without this app’s own sound",
+    "可以共享系统音频，不包含本应用自己的声音",
+    "可以共享系統音訊，不包含這個 App 自己的聲音");
+message!(macos_audio_unavailable,
+    "System audio is not available",
+    "系统音频不可用",
+    "系統音訊無法使用");
+message!(macos_permissions_both_ok,
+    "Screen Recording and Accessibility are both on.",
+    "屏幕录制和辅助功能都已允许。",
+    "螢幕錄製和輔助使用都已允許。");
 message!(system_sharing,
     "System sharing",
     "系统共享",

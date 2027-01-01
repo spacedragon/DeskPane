@@ -139,6 +139,8 @@ If Screen Recording is denied or revoked, block both capture and remote input. I
 **Acceptance.** With both permissions granted, open the Mac desktop from a paired device, drag a window and type in a text editor. Check that the picture updates and that clicks and keystrokes reach the intended target. Disconnect while holding a key or mouse button and confirm that it is released.
 Test each permission separately by denying it before connecting and revoking it during a session. Reconnect to verify that the restrictions still apply. Restore both permissions and reconnect to confirm that the picture and input work again.
 
+Implementation notes are in [macOS Host](macos-host.md). The paired-device acceptance above is still manual and has not been run.
+
 ## File Transfer, Drag and Drop, Virtual Desktops and Clipboard
 
 The following requirements build on the [session and permission design of P0](#p0-design-and-target-experience). They are not scheduled and do not change the order of P0–P5 or the acceptance scope of P0. Except for the current state of the clipboard and of drag and drop, everything below is a plan or the original scope.

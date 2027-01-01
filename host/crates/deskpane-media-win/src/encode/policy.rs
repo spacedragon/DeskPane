@@ -1017,6 +1017,8 @@ where
             EncoderTier::MediaFoundationHw | EncoderTier::MediaFoundationSw => None,
             #[cfg(target_os = "linux")]
             EncoderTier::X264 | EncoderTier::Vaapi | EncoderTier::OpenH264 => None,
+            #[cfg(target_os = "macos")]
+            EncoderTier::VideoToolbox => None,
         };
         if let Some(req) = required_vendor {
             if adapter.vendor != req {

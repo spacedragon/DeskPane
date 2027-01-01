@@ -155,7 +155,7 @@ impl LocalHostControl {
         {
             return HostOwner::Service(running);
         }
-        if cfg!(any(windows, target_os = "linux")) || (Self::isolated() && mock()) {
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) || (Self::isolated() && mock()) {
             HostOwner::Application(false)
         } else {
             HostOwner::Unsupported
@@ -758,7 +758,22 @@ fn open(
             }
         })
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let desktop = deskpane_host::desktop::create_default_backend(false);
+        let errors = desktop.clone();
+        ForegroundHost::start(ForegroundOptions {
+            dir,
+            listen,
+            desktop,
+            input_error: Box::new(move || errors.permission_notice().map(str::to_string)),
+            ordinary: || true,
+            configure: Box::new(move |runtime| {
+                runtime.panel_closed = Some(closed);
+            }),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     Err(io::ErrorKind::Unsupported.into())
 }
 

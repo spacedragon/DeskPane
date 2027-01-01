@@ -117,7 +117,11 @@ pub fn default_video_stream_provider() -> Option<Arc<dyn VideoStreamProvider>> {
     {
         Some(Arc::new(WindowsVideoStreamProvider))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Some(crate::macos::video_provider())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }

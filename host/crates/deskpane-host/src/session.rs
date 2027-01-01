@@ -813,6 +813,17 @@ impl HostRuntime {
             let _ = codes.host.pairing_changed(crate::short_id::key(&c.client_id), true);
         }
         let simulated_desktop = desktop.simulated();
+        #[cfg(target_os = "macos")]
+        let (video_stream_provider, audio_stream_provider) = if simulated_desktop {
+            (None, None)
+        } else {
+            (default_video_stream_provider(), default_audio_stream_provider())
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (video_stream_provider, audio_stream_provider) = (
+            default_video_stream_provider(),
+            default_audio_stream_provider(),
+        );
         Self {
             store,
             state: Mutex::new(state),
@@ -837,13 +848,13 @@ impl HostRuntime {
             service_gate: None,
             service_clipboard: None,
             addresses: tokio::sync::watch::channel(HostAddresses::default()).0,
-            video_stream_provider: default_video_stream_provider(),
+            video_stream_provider,
             office_chroma_444_override: None,
             #[cfg(windows)]
             scene_source: Some(crate::scene::source),
             #[cfg(not(windows))]
             scene_source: None,
-            audio_stream_provider: default_audio_stream_provider(),
+            audio_stream_provider,
             virtual_display: None,
             display_poll_interval: Duration::from_secs(2),
             gamepad_source: crate::gamepad::source(),
@@ -2518,6 +2529,9 @@ async fn handle_control_session<S>(
         runtime.codes().host.guest(crate::short_id::key(&hello.client_id)).is_none_or(|g| g.audio)
     });
     let desktop = slot_guard.desktop.clone();
+    #[cfg(target_os = "macos")]
+    let (video_provider, audio_provider) =
+        crate::macos::session_media(desktop.as_ref(), video_provider, audio_provider);
     let mut displays = desktop.list_displays().unwrap_or_default();
     let mut selected_display_id =
         resolve_selected_display_id(&displays, preferred_display_id.as_deref());
