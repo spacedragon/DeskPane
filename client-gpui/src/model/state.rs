@@ -1227,6 +1227,30 @@ mod cursor_tests {
     }
 
     #[test]
+    fn rejected_hide_outside_window_waits_for_real_video_hit() {
+        // Rust sends a hide for a stale in-video position, but the pointer
+        // is actually outside the key window. Swift rejects it without
+        // installing monitors and reports the same generation back. Rust
+        // must not re-hide until a real video hit, however long the
+        // pointer stays outside (title bar, letterbox, other monitor).
+        let mut cur = hidden_eligible();
+        cur.record_pointer_update(true, false);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        assert!(!cur.pointer_in_video_rect);
+        assert_eq!(sync(&cur, &mut tracker), None);
+        // Stale or wrong-generation reports change nothing.
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        cur.on_native_restore_outside_window(99, &mut tracker);
+        assert_eq!(sync(&cur, &mut tracker), None);
+        // The first real video hit hides exactly once.
+        cur.record_pointer_update(true, false);
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 2)));
+        assert_eq!(sync(&cur, &mut tracker), None);
+    }
+
+    #[test]
     fn stale_restore_generation_is_ignored() {
         let mut cur = hidden_eligible();
         cur.record_pointer_update(true, false);

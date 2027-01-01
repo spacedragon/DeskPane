@@ -196,10 +196,6 @@ private final class MacCursorHelper {
     private lazy var transparentCursor: NSCursor = Self.makeTransparentCursor()
     private var hiddenActive = false
     private var hideGeneration: UInt64 = 0
-    /// Hide requested while the pointer is outside the key window. Held
-    /// until the pointer returns, so a delayed hide never installs
-    /// monitors or hides the cursor outside the window.
-    private var deferredHideGeneration: UInt64?
     private var localCursorMonitor: Any?
     private var globalCursorMonitor: Any?
     /// Called after a fallback restore (pointer left the key window) so Rust
@@ -216,23 +212,25 @@ private final class MacCursorHelper {
             guard let self else { return }
             if hidden {
                 if self.pointerInsideKeyWindow() {
-                    self.deferredHideGeneration = nil
                     if !self.hiddenActive {
                         self.hideGeneration = generation
                     }
                     self.hiddenActive = true
                     self.installMonitorsIfNeeded()
                     self.transparentCursor.set()
-                } else {
-                    // Defer: keep the cursor visible and do not install the
-                    // re-asserting monitors while the pointer is outside.
-                    self.deferredHideGeneration = generation
-                    self.installDeferredMonitorIfNeeded()
+                } else if !self.hiddenActive {
+                    // Reject the hide: the pointer is outside the key
+                    // window, so Rust's in-video position was stale. Install
+                    // no monitors and keep the cursor visible, then report
+                    // the same generation back so Rust clears the stale
+                    // position and waits for a real video hit. Activating
+                    // later on a bare cursorUpdate (title bar, letterbox)
+                    // would hide the cursor without any MouseMove.
+                    self.onFallbackRestore?(generation)
                 }
             } else {
                 let wasHidden = self.hiddenActive
                 self.hiddenActive = false
-                self.deferredHideGeneration = nil
                 self.removeMonitors()
                 if wasHidden {
                     NSCursor.arrow.set()
@@ -270,25 +268,12 @@ private final class MacCursorHelper {
         return keyWindow.frame.contains(NSEvent.mouseLocation)
     }
 
-    /// One local monitor serves both states: it activates a deferred hide
-    /// when the pointer returns, and re-asserts (or restores) while active.
     private func installLocalMonitorIfNeeded() {
         guard localCursorMonitor == nil else { return }
         localCursorMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .cursorUpdate]
         ) { [weak self] event in
-            guard let self else { return event }
-            if let deferred = self.deferredHideGeneration {
-                if self.pointerInsideKeyWindow() {
-                    self.deferredHideGeneration = nil
-                    self.hiddenActive = true
-                    self.hideGeneration = deferred
-                    self.installGlobalMonitorIfNeeded()
-                    self.transparentCursor.set()
-                }
-                return event
-            }
-            guard self.hiddenActive else { return event }
+            guard let self, self.hiddenActive else { return event }
             if self.pointerInsideKeyWindow() {
                 self.transparentCursor.set()
             } else {
@@ -298,10 +283,6 @@ private final class MacCursorHelper {
             }
             return event
         }
-    }
-
-    private func installDeferredMonitorIfNeeded() {
-        installLocalMonitorIfNeeded()
     }
 
     private func installMonitorsIfNeeded() {
@@ -327,7 +308,7 @@ private final class MacCursorHelper {
             localCursorMonitor = nil
         }
         if let monitor = globalCursorMonitor {
-            NSEvent.removeMonitor(globalCursorMonitor)
+            NSEvent.removeMonitor(monitor)
             globalCursorMonitor = nil
         }
     }
