@@ -1710,10 +1710,51 @@ fn monitors_that_came_or_went_meanwhile_are_not_forced_into_the_old_layout() {
 }
 
 #[test]
-fn adding_a_monitor_during_replacement_does_not_block_adapter_shutdown() {
-    for refusals in [0, 2] {
+fn a_moved_secondary_survives_database_fallback_when_rejoining_the_primary() {
+    for action in ["retry", "restart", "later edit", "extend"] {
         let mock = two_monitors();
-        mock.state().physical[1].y = 120;
+        let mut expected = physical_before(&mock);
+        let ledger = FlakyLedger::default();
+        let start = || Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+        let mut m = start();
+        let now = Instant::now();
+        let mode = Some(DisplayMode::new(2560, 1440, 60));
+        let active = m.request_in("mac", 1, mode, VirtualDisplayLayout::ReplaceOnly, now);
+        assert_eq!(active.state, VirtualDisplayState::Active);
+        mock.state().physical[0].y = 120;
+        expected[1].y = 120;
+        mock.state().fail_restore = 2;
+        let failed = m.request("mac", if action == "extend" { mode } else { None }, now);
+        assert_eq!(mock.state().restores, ["record", "record", "database"]);
+        assert_eq!(mock.state().physical[1].y, 0);
+        assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+        let pending = ledger.get().saved.clone().unwrap();
+        assert_eq!(pending.displays[1].output.y, 120);
+        assert_eq!(pending.fallback.unwrap()[1].y, 0);
+        if action == "later edit" {
+            mock.state().physical[1].y = 240;
+            expected[1].y = 240;
+        }
+        if action == "restart" {
+            drop(m);
+            assert!(start().recover().unwrap());
+        } else {
+            m.tick(now + CLEANUP_RETRY * 2);
+        }
+        assert_eq!(mock.state().physical, expected);
+        assert_eq!(mock.state().enabled, action == "extend");
+        assert!(!mock.state().went_dark);
+        assert!(ledger.get().saved.is_none());
+    }
+}
+
+#[test]
+fn adding_a_monitor_during_replacement_does_not_block_adapter_shutdown() {
+    for (refusals, moved_during_visit) in [(0, false), (2, false), (0, true), (2, true)] {
+        let mock = two_monitors();
+        if !moved_during_visit {
+            mock.state().physical[1].y = 120;
+        }
         let before = physical_before(&mock);
         let mut m = manager(&mock);
         let mode = Some(DisplayMode::new(2560, 1440, 60));
@@ -1722,6 +1763,9 @@ fn adding_a_monitor_during_replacement_does_not_block_adapter_shutdown() {
         let third = Output {
             device_path: "new".into(), id: "DISPLAY3".into(), primary: false, x: 6400, ..monitor()
         };
+        if moved_during_visit {
+            mock.state().physical[0].y = 120;
+        }
         mock.state().physical.push(third.clone());
         mock.state().fail_restore = refusals;
         m.shutdown();
@@ -1730,6 +1774,7 @@ fn adding_a_monitor_during_replacement_does_not_block_adapter_shutdown() {
         assert!(mock.state().physical.contains(&before[0]));
         assert!(mock.state().physical.contains(&third));
         let mut expected = before[1].clone();
+        expected.y = 120;
         if refusals == 2 {
             assert_eq!(mock.state().restores, ["record", "record", "database"]);
             expected.y = 0;

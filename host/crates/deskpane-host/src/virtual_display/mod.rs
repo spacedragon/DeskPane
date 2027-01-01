@@ -266,7 +266,7 @@ impl Saved {
         if touched && !shown.is_empty() {
             return Restore::Leave;
         }
-        if shown.iter().any(|o| self.displays.iter().all(|d| d.output.device_path != o.device_path)) {
+        if self.has_additions(all) {
             return Restore::TopologyChanged;
         }
         let still = self.remaining(connected);
@@ -274,6 +274,10 @@ impl Saved {
             return if connected.is_empty() { Restore::Leave } else { Restore::TopologyChanged };
         }
         Restore::Put(still)
+    }
+
+    fn has_additions(&self, all: &[Output]) -> bool {
+        others(all).any(|o| self.displays.iter().all(|d| d.output.device_path != o.device_path))
     }
 
     /// Use the same origin for planning and checking a partial reconnect.
@@ -1473,17 +1477,28 @@ impl Manager {
         let all = self.backend.outputs()?;
         let connected = self.backend.connected()?;
         let plan = match saved.plan(&all, &connected) {
-            // A secondary edit does not release the primary we turned off.
-            // Rejoin just that target to the live layout, keeping the durable
-            // recovery snapshot intact until the restore succeeds.
+            // Rejoin the primary to the live layout, preserving user edits.
             Restore::Leave if saved.layout == VirtualDisplayLayout::ReplaceOnly
                 && saved.applied.is_some() && saved.fallback.is_none()
                 && saved.primary_path().is_some_and(|path| {
                     connected.iter().any(|p| p.eq_ignore_ascii_case(path))
                         && others(&all).all(|o| !o.primary && !o.device_path.eq_ignore_ascii_case(path))
                 }) => {
+                    let added = saved.has_additions(&all);
                     saved.displays.retain(|d| d.output.primary);
-                    Restore::TopologyChanged
+                    if added {
+                        Restore::TopologyChanged
+                    } else {
+                        // With the same monitors, positions and modes must match.
+                        // Persist the edited target before Windows can replace it
+                        // with older database settings, even across a restart.
+                        saved.displays = self.with_additions(&saved, &all, &connected)
+                            .ok_or_else(|| Failure::new(reason::RESTORE_FAILED, "cannot capture edited displays"))?;
+                        saved.applied = None;
+                        self.ledger.save(Some(&saved))?;
+                        self.saved = Some(saved.clone());
+                        Restore::Put(saved.displays.clone())
+                    }
                 }
             plan => plan,
         };
