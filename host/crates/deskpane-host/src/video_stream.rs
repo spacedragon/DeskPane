@@ -4830,6 +4830,28 @@ mod tests {
     }
 
     #[test]
+    fn a_real_post_wrap_presentation_may_lag_the_latest_send() {
+        // The wire identifies only epoch and sequence. The client must
+        // suppress expired receipts, since a real new 1 can also arrive
+        // while the producer has already sent 2, 13 or even 256.
+        for latest in [2, 13, 256, 257] {
+            let mut g = Gate::new(60);
+            let ack = VideoPresented { epoch: g.epoch, seq: 1 };
+            g.record_sent(1);
+            g.ack(ack);
+            g.presented.as_mut().unwrap().1 -= LEASE;
+            for seq in (2..=u16::MAX).chain(0..=latest) {
+                g.record_sent(seq);
+            }
+            g.ack(ack);
+            assert_eq!(g.permits(Some(g.epoch)), latest <= 256);
+            g.presented.as_mut().unwrap().1 -= LEASE;
+            g.ack(ack);
+            assert!(!g.permits(Some(g.epoch)), "a non-latest repeat cannot renew");
+        }
+    }
+
+    #[test]
     fn unchanged_visible_screen_renews_but_stalled_updates_expire() {
         let mut g = Gate::new(60);
         g.sent.push_back(65535);

@@ -111,6 +111,71 @@ impl Traffic {
 }
 
 #[test]
+fn a_full_decode_cycle_without_a_draw_cannot_renew_an_expired_receipt() {
+    use crate::bridge::display::SurfaceEvent::{Committed, Presented};
+    use crate::transport::media::EMBEDDED_CURSOR_TAG;
+    use deskpane_protocol::VideoHealth;
+
+    offline(|c, _, _| {
+        let _client = display_client(c);
+        c.video_router.network_video_active = true;
+        c.stream.legacy = false;
+        let health = |seq| VideoHealth {
+            epoch: 7, latest: Some(seq), input_epoch: Some(55), ordinary: Some(true),
+            repair: false, preview: None, window: None,
+        };
+        let tick = |c: &mut AppController, seq| {
+            c.stream.update(health(seq), Instant::now(), 0);
+            c.on_periodic_tick(1);
+            c.host_client.memory_sent().into_iter().find_map(|msg| match msg {
+                MessageBody::VideoPresented(ack) => Some(ack.seq),
+                _ => None,
+            })
+        };
+        let submit = |c: &AppController, tag| {
+            let trace = c.stream.surface_trace(
+                (7 << 16) | tag, 0, 0., &c.host_client, &c.av_sync, &c.bridge,
+                c.shared_video.frame_wakeup_tx.clone(),
+            ).unwrap();
+            trace(Committed);
+            trace
+        };
+        c.stream.update(health(1), Instant::now(), 0);
+        c.stream.picked(1);
+        let first = submit(c, 1);
+        first(Presented(1.));
+        assert_eq!(tick(c, 1), Some(1));
+        c.stream.picked(2);
+        assert_eq!(tick(c, 2), Some(1));
+        c.stream.expire_pending_receipt();
+        for n in 3..=65_537_u32 {
+            let seq = n as u16;
+            c.stream.picked(seq);
+            if matches!(n, 32_768 | 32_769 | 65_536 | 65_537) {
+                assert_eq!(tick(c, seq), None, "decode {n}");
+            }
+        }
+        // A fresh frame with the old sequence is a distinct submission.
+        // Its exact match can legitimately lag the producer's latest frame.
+        let next = submit(c, EMBEDDED_CURSOR_TAG | 1);
+        for seq in 2..=256 {
+            c.stream.picked(seq);
+            if matches!(seq, 2 | 13 | 256) {
+                assert_eq!(tick(c, seq), None, "latest {seq}");
+            }
+        }
+        next(Presented(2.));
+        assert_eq!(tick(c, 256), Some(1));
+        first(Presented(3.));
+        assert!(c.stream.presented_cursor());
+        submit(c, 256)(Presented(4.));
+        for _ in 0..3 {
+            assert_eq!(tick(c, 256), Some(256));
+        }
+    });
+}
+
+#[test]
 fn desktop_cursor_follows_presented_pixels_across_auto_scene_changes() {
     use crate::bridge::display::SurfaceEvent;
     use crate::transport::media::{EMBEDDED_CURSOR_TAG, decoder_tag};

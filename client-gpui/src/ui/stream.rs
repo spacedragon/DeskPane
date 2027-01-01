@@ -17,7 +17,10 @@ struct Display {
     presentation_delayed: bool,
     picked: Option<u16>,
     drawn: Option<VideoPresented>,
-    submitted: Option<VideoPresented>,
+    // The decoder can keep replacing the selected picture while rendering
+    // is paused, even through a complete cycle of the wire sequence.
+    selection: u64,
+    submitted: Option<(VideoPresented, u64)>,
     submitted_order: u64,
     presented_order: u64,
     picks: u32,
@@ -38,12 +41,13 @@ struct Display {
 struct Submission {
     frame: VideoPresented,
     tag: u64,
+    selection: u64,
     order: OnceLock<u64>,
 }
 
 impl Submission {
     fn new(frame: VideoPresented, tag: u64) -> Self {
-        Self { frame, tag, order: OnceLock::new() }
+        Self { frame, tag, selection: 0, order: OnceLock::new() }
     }
 }
 
@@ -88,7 +92,12 @@ impl WindowPresentation {
 }
 
 impl Display {
+    fn desktop_submission(&self, frame: VideoPresented, tag: u64) -> Submission {
+        Submission { selection: self.selection, ..Submission::new(frame, tag) }
+    }
+
     fn pick(&mut self, seq: u16) {
+        self.selection += 1;
         if self.picked.replace(seq).is_some() {
             self.replaced += 1;
         }
@@ -104,8 +113,9 @@ impl Display {
         }
     }
 
-    fn commit(&mut self, frame: VideoPresented) -> u64 {
-        if self.submitted.replace(frame) != Some(frame) {
+    fn commit(&mut self, submission: &Submission) -> u64 {
+        let picture = (submission.frame, submission.selection);
+        if self.submitted.replace(picture) != Some(picture) {
             self.submits += 1;
             self.submitted_order += 1;
         }
@@ -121,7 +131,7 @@ impl Display {
         let previous = (self.embedded_cursor, self.presentation_delayed);
         let shown = match event {
             SurfaceEvent::Committed => {
-                submission.order.get_or_init(|| self.commit(submission.frame));
+                submission.order.get_or_init(|| self.commit(submission));
                 return None;
             }
             #[cfg(windows)]
@@ -146,7 +156,7 @@ impl Display {
 
     #[cfg(test)]
     fn presented(&mut self, frame: VideoPresented, time: f64) {
-        self.present_tag(&Submission::new(frame, 0), time);
+        self.present_tag(&self.desktop_submission(frame, 0), time);
     }
 
     fn present_tag(&mut self, submission: &Submission, time: f64) -> bool {
@@ -159,7 +169,7 @@ impl Display {
         }
         // A Metal presented handler may run before the commit notification.
         // A matched presentation itself also proves submission.
-        let order = *submission.order.get_or_init(|| self.commit(frame));
+        let order = *submission.order.get_or_init(|| self.commit(submission));
         let embedded = submission.tag & crate::transport::media::EMBEDDED_CURSOR_TAG != 0;
         if let Some((prev, stamp, _)) = self.last {
             if order < self.presented_order {
@@ -553,7 +563,9 @@ impl Stream {
         let frame = VideoPresented { epoch: (sequence >> 16) as u32, seq: sequence as u16 };
         let now = crate::bridge::NativeBridge::mach_now_ns() as f64 / 1e9;
         if Some(frame.epoch) == self.epoch() {
-            self.display.lock().present_tag(&Submission::new(frame, sequence), now);
+            let mut display = self.display.lock();
+            let submission = display.desktop_submission(frame, sequence);
+            display.present_tag(&submission, now);
         }
     }
 
@@ -632,6 +644,7 @@ impl Stream {
         counts.last = None;
         counts.picked = None;
         counts.drawn = None;
+        counts.selection = 0;
         counts.submitted = None;
         counts.submitted_order = 0;
         counts.presented_order = 0;
@@ -714,8 +727,11 @@ impl Stream {
         let display = self.display.clone();
         let ready = (self.hevc_recovery && tag & ((1 << 60) | (1 << 61)) != 0)
             .then(|| Arc::downgrade(client));
-        display.lock().draw(frame);
-        let submission = Submission::new(frame, tag);
+        let submission = {
+            let mut display = display.lock();
+            display.draw(frame);
+            display.desktop_submission(frame, tag)
+        };
         let display = Arc::downgrade(&display);
         let sync_weak = Arc::downgrade(av_sync);
         let bridge_weak = Arc::downgrade(bridge);
@@ -762,12 +778,18 @@ impl Stream {
             })
     }
 
+    #[cfg(all(test, target_os = "macos", deskpane_isolated_tests))]
+    pub fn expire_pending_receipt(&mut self) {
+        self.behind.as_mut().unwrap().1 -= Duration::from_secs(1);
+    }
+
     /// Renew a static frame only if the producer still reports that same frame.
     pub fn receipt(&mut self) -> Option<VideoPresented> {
         let display = self.display.lock();
         let (shown, _, at) = display.last?;
         let order = display.presented_order;
-        let pending = display.submitted_order > order;
+        let pending = display.submitted_order > order
+            || display.submitted.is_some_and(|(_, selection)| selection != display.selection);
         drop(display);
         if self.hevc_recovery
             && self.last_request.is_some_and(|request| at >= request)
@@ -782,7 +804,7 @@ impl Stream {
         let behind = latest.wrapping_sub(shown.seq);
         // Measure from the first evidence of a pending change. A minute-old
         // still image followed by a new packet is not a minute-long stall.
-        // A locally submitted successor stays pending even when the Host's
+        // A locally selected successor stays pending even when the Host's
         // 16-bit sequence would make the old receipt look current again.
         if pending || (1..0x8000).contains(&behind) {
             if let Some((previous, at)) = self.behind
@@ -1605,7 +1627,7 @@ mod tests {
                 s.picked(seq);
                 let frame = VideoPresented { epoch: 7, seq };
                 let tag = if n == end { EMBEDDED_CURSOR_TAG } else { 0 };
-                let submission = Submission::new(frame, tag);
+                let submission = s.display.lock().desktop_submission(frame, tag);
                 let display = Arc::downgrade(&s.display);
                 let wake = wake.clone();
                 let trace = move |event| {
@@ -1657,7 +1679,7 @@ mod tests {
     fn flip_trace(s: &Stream, seq: u16, tag: u64) -> gpui_d3d11::video::SurfaceTrace {
         let (wake, _) = async_channel::bounded(1);
         let target = Arc::downgrade(&s.display);
-        let submission = Submission::new(VideoPresented { epoch: 7, seq }, tag);
+        let submission = s.display.lock().desktop_submission(VideoPresented { epoch: 7, seq }, tag);
         Arc::new(move |event| {
             if let Some(d) = target.upgrade() {
                 d.lock().surface_event(&submission, event, &wake);
@@ -1787,8 +1809,9 @@ mod tests {
             d.draw(frame);
             d.draw(frame);
             assert_eq!((d.picks, d.replaced, d.draws, d.submits), (2, 1, 1, 0));
-            d.commit(frame);
-            d.commit(frame);
+            let submission = d.desktop_submission(frame, 0);
+            d.commit(&submission);
+            d.commit(&submission);
             assert_eq!((d.submits, d.shown), (1, 0));
             d.presented(frame, 1.);
             d.presented(frame, 2.);
