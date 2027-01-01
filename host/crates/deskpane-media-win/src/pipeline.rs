@@ -1350,7 +1350,7 @@ impl MonotonicCaptureClock {
     }
 }
 
-/// WGC can time out after a property change, and an encoder can drain an
+/// WGC can time out after a session change, and an encoder can drain an
 /// earlier surface on the next submission. Associate cursor changes with
 /// fresh capture timestamps, never the time at which output becomes ready.
 #[cfg(any(windows, test))]
@@ -1407,6 +1407,24 @@ fn window_cursor_waits_for_a_fresh_surface_and_its_encoded_output() {
     cursor.submit_surface(60);
     assert_eq!(cursor.output(60), Some(RemoteOnly));
     assert_eq!(cursor.output(50), Some(RemoteOnly));
+}
+
+#[cfg(test)]
+#[test]
+fn static_window_idrs_keep_the_previous_mode_until_the_replacement_pool_delivers() {
+    use StreamCursorMode::{LocalSynced, RemoteOnly};
+    for (old, new) in [(LocalSynced, RemoteOnly), (RemoteOnly, LocalSynced)] {
+        let mut cursor = WindowCursor::new(old);
+        cursor.captured(1, old);
+        // An IDR requested during the switch still uses the cached NV12 image.
+        cursor.submit_surface(2);
+        cursor.captured(3, new);
+        cursor.submit_surface(4);
+        assert_eq!(cursor.output(3), Some(new));
+        assert_eq!(cursor.output(2), Some(old));
+        assert_eq!(cursor.output(1), Some(old));
+        assert_eq!(cursor.output(4), Some(new));
+    }
 }
 
 #[cfg(test)]
@@ -1681,9 +1699,9 @@ fn run_windows_window_pipeline<F>(
             if desired != requested {
                 requested = desired;
                 let Some(effective) = backend.set_cursor_mode(desired) else {
-                    // Capture could not restore its default. A fresh WGC
-                    // session embeds the cursor even on older Windows.
-                    cursor_mode = StreamCursorMode::RemoteOnly;
+                    // Retry the requested mode through open_window_capture,
+                    // which also handles unsupported cursor suppression.
+                    cursor_mode = desired;
                     break;
                 };
                 cursor_mode = effective;

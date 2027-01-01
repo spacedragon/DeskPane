@@ -253,11 +253,10 @@ mod win_impl {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         winrt_device: IDirect3DDevice,
-        _item: GraphicsCaptureItem,
+        item: GraphicsCaptureItem,
         frame_pool: Direct3D11CaptureFramePool,
         session: GraphicsCaptureSession,
         cursor_mode: StreamCursorMode,
-        cursor_changed_us: Option<u64>,
         // Keep one of the two pool slots for repainting independent popups.
         parent: Option<Direct3D11CaptureFrame>,
         had_popups: bool,
@@ -331,35 +330,8 @@ mod win_impl {
                 ));
             }
 
-            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
-                initial_size,
-            )
-            .map_err(|e| CaptureError::Backend(format!("WGC CreateFreeThreaded: {e}")))?;
-
-            let session = frame_pool
-                .CreateCaptureSession(&item)
-                .map_err(|e| CaptureError::Backend(format!("WGC CreateCaptureSession: {e}")))?;
-            // Fresh WGC sessions include the pointer by default, including
-            // on older Windows versions that lack this property entirely.
-            if cursor_mode == StreamCursorMode::LocalSynced {
-                let enabled = session
-                    .SetIsCursorCaptureEnabled(false)
-                    .and_then(|()| session.IsCursorCaptureEnabled())
-                    .map_err(|e| CaptureError::CursorSuppressionUnsupported(e.to_string()))?;
-                if enabled {
-                    return Err(CaptureError::CursorSuppressionUnsupported(
-                        "WGC left cursor capture enabled".into(),
-                    ));
-                }
-            }
-            // Best-effort border suppression (Windows 11 21H2+); ignore on older builds.
-            let _ = session.SetIsBorderRequired(false);
-            session
-                .StartCapture()
-                .map_err(|e| CaptureError::Backend(format!("WGC StartCapture: {e}")))?;
+            let (frame_pool, session) =
+                Self::start_session(&winrt_device, &item, initial_size, cursor_mode)?;
 
             let main_rect = query_window_rect(hwnd).unwrap_or(RemoteWindowRect {
                 x: 0,
@@ -382,11 +354,10 @@ mod win_impl {
                 device,
                 context,
                 winrt_device,
-                _item: item,
+                item,
                 frame_pool,
                 session,
                 cursor_mode,
-                cursor_changed_us: None,
                 parent: None,
                 had_popups: false,
                 closed_flag,
@@ -398,22 +369,72 @@ mod win_impl {
             })
         }
 
-        pub fn set_cursor_mode(&mut self, mode: StreamCursorMode) -> Option<StreamCursorMode> {
-            if self.cursor_mode != mode {
-                let _ = self.session.SetIsCursorCaptureEnabled(mode.draws_host_cursor());
-                // Trust the readback. Suppression can fail even with the property present.
-                let effective = match self.session.IsCursorCaptureEnabled() {
-                    Ok(true) => StreamCursorMode::RemoteOnly,
-                    Ok(false) if mode == StreamCursorMode::LocalSynced => mode,
-                    _ => return None,
-                };
-                if effective != self.cursor_mode {
-                    self.cursor_mode = effective;
-                    self.cursor_changed_us = Some(self.now_capture_ts_us());
-                    self.release_parent();
+        fn start_session(
+            winrt_device: &IDirect3DDevice,
+            item: &GraphicsCaptureItem,
+            size: SizeInt32,
+            cursor_mode: StreamCursorMode,
+        ) -> Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession), CaptureError> {
+            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                winrt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                size,
+            )
+            .map_err(|e| CaptureError::Backend(format!("WGC CreateFreeThreaded: {e}")))?;
+
+            let session = frame_pool
+                .CreateCaptureSession(item)
+                .map_err(|e| CaptureError::Backend(format!("WGC CreateCaptureSession: {e}")))?;
+            // Fresh WGC sessions include the pointer by default, including
+            // on older Windows versions that lack this property entirely.
+            if cursor_mode == StreamCursorMode::LocalSynced {
+                let enabled = session
+                    .SetIsCursorCaptureEnabled(false)
+                    .and_then(|()| session.IsCursorCaptureEnabled())
+                    .map_err(|e| CaptureError::CursorSuppressionUnsupported(e.to_string()))?;
+                if enabled {
+                    return Err(CaptureError::CursorSuppressionUnsupported(
+                        "WGC left cursor capture enabled".into(),
+                    ));
                 }
+            } else if matches!(session.IsCursorCaptureEnabled(), Ok(false)) {
+                return Err(CaptureError::Backend("WGC left cursor capture disabled".into()));
             }
-            Some(self.cursor_mode)
+            // Best-effort border suppression (Windows 11 21H2+); ignore on older builds.
+            let _ = session.SetIsBorderRequired(false);
+            session
+                .StartCapture()
+                .map_err(|e| CaptureError::Backend(format!("WGC StartCapture: {e}")))?;
+
+            Ok((frame_pool, session))
+        }
+
+        pub fn set_cursor_mode(&mut self, mode: StreamCursorMode) -> Option<StreamCursorMode> {
+            if mode == self.cursor_mode {
+                return Some(mode);
+            }
+            // Toggling IsCursorCaptureEnabled in place need not produce a frame
+            // for a static HWND. Start a new pool with the mode set before its
+            // first capture. Neither queued pixels nor a cached popup background
+            // from the previous session can then acquire the new cursor tag.
+            let (pool, session) = match Self::start_session(
+                &self.winrt_device, &self.item, self.pool_size, mode,
+            ) {
+                Ok(pair) => pair,
+                Err(CaptureError::CursorSuppressionUnsupported(_)) => return Some(self.cursor_mode),
+                Err(err) => {
+                    tracing::warn!(%err, "Failed to refresh the WGC cursor session");
+                    return None;
+                }
+            };
+            self.release_parent();
+            let _ = self.session.Close();
+            let _ = self.frame_pool.Close();
+            self.frame_pool = pool;
+            self.session = session;
+            self.cursor_mode = mode;
+            Some(mode)
         }
 
         fn release_parent(&mut self) {
@@ -550,17 +571,6 @@ mod win_impl {
                 }
                 match self.frame_pool.TryGetNextFrame() {
                     Ok(frame) => {
-                        // SystemRelativeTime is QPC in 100 ns units. A queued
-                        // surface from before the toggle still has the old mode.
-                        if let Some(changed) = self.cursor_changed_us {
-                            let stamp = frame.SystemRelativeTime()
-                                .map_err(|e| CaptureError::Backend(format!("WGC frame timestamp: {e}")))?;
-                            if stamp.Duration.max(0) as u64 / 10 <= changed {
-                                let _ = frame.Close();
-                                return Ok(None);
-                            }
-                            self.cursor_changed_us = None;
-                        }
                         self.release_parent();
                         break Some(frame);
                     }
@@ -1017,6 +1027,58 @@ mod win_impl {
             let _ = QueryPerformanceCounter(&mut counter);
         }
         ((counter as u128 * 1_000_000) / (freq as u128)) as u64
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with WGC cursor suppression"]
+    fn static_window_refreshes_on_both_cursor_transitions_without_a_repaint() {
+        use deskpane_protocol::StreamCursorMode::{LocalSynced, RemoteOnly};
+        use windows::core::w;
+        use windows::Win32::Graphics::Gdi::UpdateWindow;
+        use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                    RoUninitialize();
+                }
+            }
+        }
+        let window = unsafe {
+            RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!("DeskPane WGC cursor test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 320, 240, None, None, None, None,
+            ).unwrap();
+            let _ = UpdateWindow(hwnd);
+            TestWindow(hwnd)
+        };
+        let mut capture = WgcCaptureBackend::new(
+            1, window.0.0 as u64, std::process::id(), true, LocalSynced,
+        ).unwrap();
+        // Only the initial paint above. Keep a parent for popup composition
+        // and verify it never leaks across a session boundary.
+        assert!(capture.acquire_frame(2000).unwrap().is_some());
+        for mode in [RemoteOnly, LocalSynced] {
+            assert!(capture.parent.is_some());
+            assert_eq!(capture.set_cursor_mode(mode), Some(mode));
+            assert!(capture.parent.is_none());
+            assert_eq!(capture.session.IsCursorCaptureEnabled().unwrap(), mode.draws_host_cursor());
+            assert!(capture.acquire_frame(2000).unwrap().is_some(), "{mode:?}");
+            assert_eq!(capture.set_cursor_mode(mode), Some(mode));
+            assert!(capture.parent.is_some(), "same mode must keep the cached parent");
+        }
+        // Reverse before consuming the first output. Only the last pool survives.
+        assert_eq!(capture.set_cursor_mode(RemoteOnly), Some(RemoteOnly));
+        assert_eq!(capture.set_cursor_mode(LocalSynced), Some(LocalSynced));
+        assert!(!capture.session.IsCursorCaptureEnabled().unwrap());
+        assert!(capture.acquire_frame(2000).unwrap().is_some());
     }
 }
 
