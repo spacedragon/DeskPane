@@ -482,6 +482,60 @@ fn check_viewer_takeover(
 }
 
 #[test]
+fn a_paused_controller_can_cancel_before_the_host_resumes() {
+    use crate::ui::session_window::control_action;
+    for (picture, cancel) in [(false, true), (true, true), (false, false), (true, false)] {
+        offline(|c, cx, _| wait(async {
+            let (_, events) = display_client(c);
+            c.host_virtual_display = false;
+            let (host, _, _) = display_host().await;
+            let mut desk = connect(&host.runtime, "client", false).await;
+            c.input_controller.set_host_state(true, true);
+            c.set_control_state(Mode::Controlling);
+            let mut traffic = Traffic::default();
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            assert!(c.input_controller.is_forwarding_active());
+            traffic.takeovers = 0;
+
+            host.runtime.set_control_enabled(false).await.unwrap();
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            assert!(!c.input_controller.is_forwarding_active());
+            let signal = c.input_controller.set_video_signal_active(picture);
+            c.send_control(signal);
+            // The session toolbar and fullscreen HUD use the same action.
+            let action = control_action(c);
+            assert_eq!(action, (tr::switch_view(), Some(Mode::ViewOnly)));
+            if cancel {
+                c.set_control_state(action.1.unwrap());
+            }
+            c.set_session_window_focused(false);
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            host.runtime.set_control_enabled(true).await.unwrap();
+            traffic.exchange(&mut desk, c, cx, &events).await;
+            assert!(c.host_control_enabled);
+            assert_eq!(c.input_controller.user_control_enabled, !cancel);
+            assert!(!c.input_controller.is_forwarding_active());
+            c.set_session_window_focused(true);
+            assert_eq!(c.input_controller.is_forwarding_active(), picture && !cancel);
+            if !picture {
+                let ready = c.input_controller.set_video_signal_active(true);
+                c.send_control(ready);
+                traffic.exchange(&mut desk, c, cx, &events).await;
+            }
+            assert_eq!(c.input_controller.is_forwarding_active(), !cancel);
+            if !cancel {
+                let mut app = connect(&host.runtime, "other", true).await;
+                take_over(&mut app).await;
+                traffic.exchange(&mut desk, c, cx, &events).await;
+                assert!(!c.input_controller.is_forwarding_active());
+                assert_eq!(control_action(c), (tr::remote_app_takeover(), Some(Mode::Controlling)));
+            }
+            assert_eq!(traffic.takeovers, 0);
+        }));
+    }
+}
+
+#[test]
 fn first_connection_without_a_grant_offers_one_explicit_takeover() {
     use crate::ui::session_window::control_action;
     offline(|c, cx, net| {
@@ -538,12 +592,27 @@ fn first_connection_without_a_grant_offers_one_explicit_takeover() {
 
 #[test]
 fn automatic_redial_cannot_reclaim_control_from_an_application() {
+    check_redial(false);
+    check_redial(true);
+}
+
+fn check_redial(paused: bool) {
     use crate::ui::session_window::control_action;
     offline(|c, cx, net| {
         c.auto_reconnect = true;
         c.retry_host_connection();
         let (mut link, _) = net.accept(c, cx, Host::new(), 120_000);
         link.take_control();
+        if paused {
+            wait(link.wire.host.runtime.set_control_enabled(false)).unwrap();
+            for frame in link.wire.exchange([]) {
+                wait(write_message(&mut link.peer, &WireMessage::v1(frame))).unwrap();
+            }
+            while c.host_control_enabled {
+                c.handle_host_event(wait(net.events.recv()).unwrap(), cx);
+            }
+            assert_eq!(control_action(c), (tr::switch_view(), Some(Mode::ViewOnly)));
+        }
         drop(link);
         disconnected(c, cx, net);
 

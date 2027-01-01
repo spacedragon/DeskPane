@@ -53,15 +53,18 @@ const BANNER_TOP: f32 = 16.0;
 const BANNER_HEIGHT: f32 = 36.0;
 
 pub(super) fn control_action(ctrl: &AppController) -> (&'static str, Option<ControlState>) {
-    if ctrl.start_control_waits_for_picture() {
+    let controlling = ctrl.desired_control_state() == ControlState::Controlling;
+    // A Host pause reserves the controller's place. Let them opt out of
+    // resuming even while the picture is unavailable.
+    if controlling && (ctrl.host_control_paused || !ctrl.needs_control_grant()) {
+        (tr::switch_view(), Some(ControlState::ViewOnly))
+    } else if ctrl.start_control_waits_for_picture() {
         (tr::waiting_frame(), None)
-    } else if ctrl.desired_control_state() != ControlState::Controlling {
-        (tr::start_control(), Some(ControlState::Controlling))
-    } else if ctrl.needs_control_grant() {
+    } else if controlling {
         // A first connection or reconnect can preserve intent without a grant.
         (tr::remote_app_takeover(), Some(ControlState::Controlling))
     } else {
-        (tr::switch_view(), Some(ControlState::ViewOnly))
+        (tr::start_control(), Some(ControlState::Controlling))
     }
 }
 

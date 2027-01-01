@@ -352,6 +352,7 @@ pub struct AppController {
     // Host & remote control state (strictly decoupled from video_signal!)
     pub lifecycle: SessionLifecycle,
     pub host_control_enabled: bool,
+    pub(super) host_control_paused: bool,
     pub(super) desktop_access: DesktopAccess,
     pub remote_displays: Vec<DisplayInfo>,
     pub cached_displays_by_host: HashMap<String, Vec<DisplayInfo>>,
@@ -768,6 +769,7 @@ impl AppController {
             audio_snapshot,
             lifecycle: SessionLifecycle::new(),
             host_control_enabled: false,
+            host_control_paused: false,
             desktop_access: DesktopAccess::default(),
             remote_displays: Vec::new(),
             cached_displays_by_host: HashMap::new(),
@@ -2469,6 +2471,7 @@ impl AppController {
                     self.release_hint_until = None;
                 }
                 self.host_control_enabled = self.desktop_access.input_enabled(welcome.control_enabled);
+                self.host_control_paused = false;
                 self.stream.legacy = !welcome.capabilities.video_visibility;
                 self.stream.desktop_input = welcome.capabilities.desktop_input;
                 self.stream.hevc_recovery = welcome.capabilities.hevc_recovery;
@@ -2692,10 +2695,13 @@ impl AppController {
             event @ (HostClientEvent::ControlStateChanged(..)
                 | HostClientEvent::ClipboardUpdate(..) | HostClientEvent::ClipboardAck(..)) => {
                 let Some(cs) = self.text_event(event) else { return };
-                if !cs.active && cs.reason == "host_paused" {
-                    self.protected_preview();
-                }
                 let displays_changed = !cs.active && cs.reason == "display_changed";
+                if !cs.active && cs.reason == "host_paused" {
+                    self.host_control_paused = true;
+                    self.protected_preview();
+                } else if !displays_changed {
+                    self.host_control_paused = false;
+                }
                 if displays_changed {
                     self.push_session_toast(NoticeLevel::Info, tr::displays_changed_input_paused().to_owned());
                 } else if !cs.active {
@@ -3313,6 +3319,7 @@ impl AppController {
         self.previews.session = None;
         self.desktop_access = DesktopAccess::default();
         self.host_control_enabled = false;
+        self.host_control_paused = false;
         self.gamepad_task = None;
         self.host_gamepad = false;
         let _ = self.input_controller.set_host_state(false, false);
