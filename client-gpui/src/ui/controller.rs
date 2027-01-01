@@ -4703,6 +4703,9 @@ impl AppController {
         if focused { self.desktop_used = Instant::now(); }
         let msgs = self.input_controller.set_window_focused(focused);
         self.host_client.send_batch(msgs);
+        if self.cursor_state.window_focused != focused {
+            self.stream.retire_presentations();
+        }
         self.cursor_state.window_focused = focused;
         if !focused {
             self.cursor_state.pointer_in_video_rect = false;

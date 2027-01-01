@@ -1,6 +1,6 @@
 //! Local monotonic timings only. Metal times are differenced only against Metal times.
 use deskpane_i18n as tr;
-use crate::bridge::{DecoderMetrics, NativeBridge};
+use crate::bridge::{DecoderMetrics, NativeBridge, display::SurfaceEvent};
 use crate::model::frame_rate::{DecoderLimit, DecoderSample, FrameRate, HostLimits};
 use crate::sync::{AvSyncEngine, AvSyncSnapshot};
 use crate::transport::NetworkVideoMetrics;
@@ -58,13 +58,8 @@ impl WindowPresentation {
         let display = Arc::downgrade(&self.display);
         let wake = wake.clone();
         self.surface = Some(crate::bridge::WindowSurface::watch(id, Arc::new(move |event| {
-            let crate::bridge::display::SurfaceEvent::Presented(time) = event else { return };
-            let Some(display) = display.upgrade() else { return };
-            let mut display = display.lock();
-            let previous = display.embedded_cursor;
-            if display.present_tag(frame, time, tag) && previous != display.embedded_cursor {
-                // A still window may never get another decoder notification.
-                let _ = wake.try_send(());
+            if let Some(display) = display.upgrade() {
+                display.lock().surface_event(frame, tag, event, &wake);
             }
         })));
     }
@@ -95,6 +90,43 @@ impl Display {
         if self.submitted.replace(frame) != Some(frame) {
             self.submits += 1;
         }
+    }
+
+    /// Only a new displayed frame advances recovery and A/V sync. Showing the
+    /// same still picture again can re-confirm its cursor after a focus change.
+    fn surface_event(
+        &mut self, frame: VideoPresented, tag: u64, event: SurfaceEvent,
+        wake: &async_channel::Sender<()>,
+    ) -> Option<f64> {
+        let previous = self.embedded_cursor;
+        let shown = match event {
+            SurfaceEvent::Committed => {
+                self.commit(frame);
+                return None;
+            }
+            #[cfg(windows)]
+            SurfaceEvent::Unconfirmed => {
+                self.embedded_cursor = false;
+                None
+            }
+            SurfaceEvent::Presented(time) => {
+                if self.present_tag(frame, time, tag) {
+                    Some(time)
+                } else {
+                    if time.is_finite() && self.last.is_some_and(|(last, stamp, _)| {
+                        last == frame && time > stamp
+                    }) {
+                        self.embedded_cursor = tag & crate::transport::media::EMBEDDED_CURSOR_TAG != 0;
+                    }
+                    None
+                }
+            }
+        };
+        if previous != self.embedded_cursor {
+            // Still images may never get another decoder notification.
+            let _ = wake.try_send(());
+        }
+        shown
     }
 
     fn present_tag(&mut self, frame: VideoPresented, time: f64, tag: u64) -> bool {
@@ -552,24 +584,30 @@ impl Stream {
         self.repair_decoder_window();
     }
 
+    /// In-flight traces retain only a weak reference to the old target.
+    /// Keep the actual last frame for input and metrics across a focus change.
+    pub fn retire_presentations(&mut self) {
+        crate::bridge::display::trace_surface(None);
+        let previous = std::mem::take(&mut self.display);
+        let mut counts = std::mem::take(&mut *previous.lock());
+        counts.embedded_cursor = false;
+        *self.display.lock() = counts;
+    }
+
     pub fn invalidate(&mut self) {
         self.frame_rates = None;
         self.metrics_at = None;
         self.host = None;
         self.repair_decoder_window();
         self.game_draw.clear();
-        crate::bridge::display::trace_surface(None);
         self.behind = None;
-        // Retire the callback target, not the counters already measured in
-        // this window. Old receipts must not unlock a resumed session.
-        let previous = std::mem::take(&mut self.display);
-        let mut counts = std::mem::take(&mut *previous.lock());
+        self.retire_presentations();
+        let mut counts = self.display.lock();
         counts.last = None;
-        counts.embedded_cursor = false;
         counts.picked = None;
         counts.drawn = None;
         counts.submitted = None;
-        *self.display.lock() = counts;
+        drop(counts);
         self.last_decode = None;
         self.picked_at = None;
         self.waiting = None;
@@ -649,7 +687,6 @@ impl Stream {
         let display = Arc::downgrade(&display);
         let sync_weak = Arc::downgrade(av_sync);
         let bridge_weak = Arc::downgrade(bridge);
-        use crate::bridge::display::SurfaceEvent;
         crate::bridge::display::trace_surface(Some((
             ptr,
             Arc::new(move |event| {
@@ -657,19 +694,8 @@ impl Stream {
                     return;
                 };
                 let mut d = display.lock();
-                let SurfaceEvent::Presented(time) = event else {
-                    d.commit(frame);
-                    return;
-                };
-                let previous_cursor = d.embedded_cursor;
-                let newly_presented = d.present_tag(frame, time, tag);
-                if newly_presented && previous_cursor != d.embedded_cursor {
-                    // Wake the UI even if the desktop stays still after this frame.
-                    let _ = wake.try_send(());
-                }
-                if newly_presented
-                    && let Some(client) = ready.as_ref().and_then(|c| c.upgrade())
-                {
+                let Some(time) = d.surface_event(frame, tag, event, &wake) else { return };
+                if let Some(client) = ready.as_ref().and_then(|c| c.upgrade()) {
                     if let Some(start) = d.recovering.take() {
                         d.repaired =
                             Some((frame.epoch, frame.seq, start.elapsed().as_micros() as u64));
@@ -681,10 +707,7 @@ impl Stream {
                 } else {
                     drop(d);
                 }
-                if newly_presented
-                    && time.is_finite()
-                    && time > 0.0
-                    && let (Some(sync), Some(bridge)) = (sync_weak.upgrade(), bridge_weak.upgrade())
+                if let (Some(sync), Some(bridge)) = (sync_weak.upgrade(), bridge_weak.upgrade())
                 {
                     let present_mac_ns = (time * 1_000_000_000.0).round() as u64;
                     let audio_obs = bridge.network_audio_clock_snapshot();
@@ -1505,6 +1528,76 @@ mod tests {
         s.invalidate();
         s.update(health(8, 1), Instant::now(), 0);
         old.lock().present_tag(next, 5., EMBEDDED_CURSOR_TAG);
+        assert!(!s.presented_cursor());
+    }
+
+    #[test]
+    fn a_late_desktop_receipt_cannot_follow_focus_but_a_still_picture_can_be_confirmed_again() {
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
+        let mut s = Stream::default();
+        let (wake, redraw) = async_channel::bounded(1);
+        s.update(health(7, 3), Instant::now(), 0);
+        let frame = VideoPresented { epoch: 7, seq: 3 };
+        let before_blur = s.display.clone();
+        let show = |d: &mut Display, t| {
+            d.surface_event(frame, EMBEDDED_CURSOR_TAG, SurfaceEvent::Presented(t), &wake)
+        };
+        assert_eq!(show(&mut before_blur.lock(), 1.), Some(1.));
+        assert!(s.presented_cursor());
+        redraw.try_recv().unwrap();
+        s.retire_presentations();
+        show(&mut before_blur.lock(), 2.);
+        assert!(!s.presented_cursor());
+        assert_eq!(show(&mut s.display.lock(), 3.), None);
+        assert!(s.presented_cursor());
+        assert_eq!(s.display.lock().shown, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flip_statistics_confirm_only_the_matching_desktop_submission() {
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
+        use gpui_d3d11::video::{PresentQueue, SurfaceTrace};
+        let mut s = Stream::default();
+        let (wake, _) = async_channel::bounded(1);
+        s.update(health(7, 4), Instant::now(), 0);
+        let trace = |s: &Stream, seq, tag| -> SurfaceTrace {
+            let target = Arc::downgrade(&s.display);
+            let wake = wake.clone();
+            Arc::new(move |event| {
+                if let Some(d) = target.upgrade() {
+                    d.lock().surface_event(VideoPresented { epoch: 7, seq }, tag, event, &wake);
+                }
+            })
+        };
+        let mut queue = PresentQueue::default();
+        queue.submitted(Some(10), trace(&s, 1, EMBEDDED_CURSOR_TAG));
+        assert!(!s.presented_cursor());
+        queue.submitted(Some(11), trace(&s, 2, 0));
+        assert!(!queue.displayed(Some(11), 1.));
+        assert!(!queue.displayed(Some(10), 2.));
+        assert!(!s.presented_cursor());
+        assert_eq!(s.display.lock().shown, 1);
+
+        queue.submitted(Some(12), trace(&s, 3, EMBEDDED_CURSOR_TAG));
+        assert!(queue.displayed(None, 3.));
+        assert!(!s.presented_cursor());
+        assert!(!queue.displayed(Some(12), 4.));
+        assert!(s.presented_cursor());
+        queue.submitted(Some(13), trace(&s, 4, 0));
+        for _ in 0..8 {
+            queue.displayed(None, 5.);
+        }
+        assert!(!queue.displayed(Some(13), 6.));
+        assert!(!s.presented_cursor());
+        assert_eq!(s.display.lock().shown, 2);
+
+        queue.submitted(Some(14), trace(&s, 4, EMBEDDED_CURSOR_TAG));
+        s.retire_presentations();
+        queue.displayed(Some(14), 7.);
+        assert!(!s.presented_cursor());
+        queue.submitted(None, trace(&s, 4, EMBEDDED_CURSOR_TAG));
+        assert!(!queue.displayed(Some(14), 8.));
         assert!(!s.presented_cursor());
     }
 

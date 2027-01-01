@@ -85,6 +85,7 @@ impl DirectXAtlas {
     /// Tiles that `visible` rejects are neither converted nor reported.
     pub(crate) fn refresh_videos(
         &self,
+        receipts: &std::sync::Arc<video::SwapChainReceipts>,
         visible: impl Fn(AtlasTextureId) -> bool,
         mut convert: impl FnMut(&VideoFrame, &ID3D11Texture2D) -> anyhow::Result<()>,
     ) -> Vec<usize> {
@@ -102,7 +103,10 @@ impl DirectXAtlas {
                     }
                 }
             }
-            shown.push(video.frame);
+            if let Some(surface) = video.surface.upgrade() {
+                surface.attach_receipts(receipts);
+                shown.push(video.frame);
+            }
         }
         shown
     }

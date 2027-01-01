@@ -39,6 +39,16 @@ fn identity(frame: &PixelBuffer, window: &mut Window) -> (Arc<RenderImage>, Arc<
     })
 }
 
+// GPUI runs these on the swap chain's UI thread, even if the decoder
+// never produces another frame. A closed window drops the callback.
+fn poll_display(window: &Window, surface: std::sync::Weak<VideoSurface>) {
+    window.on_next_frame(move |window, _| {
+        if surface.upgrade().is_some_and(|s| s.poll()) {
+            poll_display(window, surface);
+        }
+    });
+}
+
 pub struct VideoElement {
     frame: PixelBuffer,
     fit: ObjectFit,
@@ -77,6 +87,9 @@ impl IntoElement for VideoElement {
             move |bounds, _, window, _| {
                 let (image, surface) = identity(&frame, window);
                 surface.show(&frame);
+                if surface.begin_poll() {
+                    poll_display(window, Arc::downgrade(&surface));
+                }
                 let size = size(
                     DevicePixels(frame.width as i32),
                     DevicePixels(frame.height as i32),

@@ -188,6 +188,38 @@ mod presentation_tests {
         assert!(redraw.is_empty());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn flip_counts_are_local_to_one_window_and_retired_on_blur_or_epoch_change() {
+        use gpui_d3d11::video::PresentQueue;
+        let (wake, _) = async_channel::bounded(1);
+        let (mut a, mut b) = (WindowPresentation::default(), WindowPresentation::default());
+        let (mut first, mut second) = (PresentQueue::default(), PresentQueue::default());
+        let marked = CURSOR | (7 << 16) | 1;
+        a.select(301, marked, &wake);
+        b.select(302, marked, &wake);
+        first.submitted(Some(1), WindowSurface::lookup(301).unwrap());
+        second.submitted(Some(1), WindowSurface::lookup(302).unwrap());
+        assert!(!a.embedded(Some(7)) && !b.embedded(Some(7)));
+        a.clear();
+        first.displayed(Some(1), 1.);
+        assert!(!a.embedded(Some(7)) && !b.embedded(Some(7)));
+        b.select(303, (7 << 16) | 2, &wake);
+        second.submitted(Some(2), WindowSurface::lookup(303).unwrap());
+        second.displayed(Some(2), 2.);
+        assert!(!b.embedded(Some(7)));
+        b.select(304, marked + 2, &wake);
+        second.submitted(Some(3), WindowSurface::lookup(304).unwrap());
+        b.select(305, marked + (1 << 16), &wake);
+        second.displayed(Some(3), 3.);
+        assert!(!b.embedded(Some(8)));
+        second.submitted(Some(4), WindowSurface::lookup(305).unwrap());
+        assert!(second.displayed(None, 4.));
+        assert!(!b.embedded(Some(8)));
+        second.displayed(Some(4), 5.);
+        assert!(b.embedded(Some(8)));
+    }
+
     #[test]
     fn late_presentations_cannot_follow_focus_or_a_reused_buffer_into_another_window() {
         let (wake, redraw) = async_channel::bounded(1);

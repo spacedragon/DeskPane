@@ -112,6 +112,7 @@ pub(crate) struct DirectXRendererDevices {
 struct DirectXResources {
     // Direct3D rendering objects
     swap_chain: IDXGISwapChain1,
+    receipts: Arc<crate::video::SwapChainReceipts>,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
@@ -315,7 +316,7 @@ impl D3D11Renderer {
     }
 
     #[inline]
-    fn present(&mut self) -> Result<()> {
+    fn present(&mut self) -> Result<bool> {
         let result = unsafe {
             self.resources
                 .as_ref()
@@ -323,7 +324,9 @@ impl D3D11Renderer {
                 .swap_chain
                 .Present(0, DXGI_PRESENT(0))
         };
-        result.ok().context("Presenting swap chain failed")
+        result.ok().context("Presenting swap chain failed")?;
+        // DXGI_STATUS_OCCLUDED also succeeds but has no new present ID.
+        Ok(result.0 == 0)
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -415,11 +418,8 @@ impl D3D11Renderer {
             return Ok(());
         }
         self.render(scene, background_appearance)?;
-        self.present()?;
-        // DeskPane modification. Report only frames this window has presented.
-        if let Some(trace) = crate::video::observer_for(&self.videos_drawn) {
-            trace(crate::video::SurfaceEvent::Committed);
-            trace(crate::video::SurfaceEvent::Presented(crate::video::now_secs()));
+        if self.present()? && let Some(trace) = crate::video::observer_for(&self.videos_drawn) {
+            self.resources.as_ref().unwrap().receipts.submitted(trace);
         }
         Ok(())
     }
@@ -431,6 +431,7 @@ impl D3D11Renderer {
         let converter = &mut self.video;
         let mut restore = None;
         self.videos_drawn = self.atlas.refresh_videos(
+            &self.resources.as_ref().context("resources missing")?.receipts,
             |id| {
                 scene
                     .polychrome_sprites
@@ -690,6 +691,7 @@ impl D3D11Renderer {
         let devices = self.devices.as_ref().context("devices missing")?;
         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
         let resources = self.resources.as_mut().context("resources missing")?;
+        resources.receipts = crate::video::SwapChainReceipts::new(&resources.swap_chain);
         resources.render_target.take();
         resources.render_target_view.take();
 
@@ -1028,6 +1030,7 @@ impl DirectXResources {
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
+            receipts: crate::video::SwapChainReceipts::new(&swap_chain),
             swap_chain,
             render_target: Some(render_target),
             render_target_view,
