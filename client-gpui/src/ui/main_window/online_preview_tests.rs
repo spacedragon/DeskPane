@@ -442,7 +442,9 @@ fn cursor_handoffs(page: &mut Page, host: &mut Host) {
         page.until("cursor handoff", |_| video.modes.lock().unwrap().len() >= modes.len());
         assert_eq!(video.modes.lock().unwrap().as_slice(), modes);
         page.ctrl.read_with(page.cx, |c, _| {
-            assert_eq!(c.cursor_state.mode, CursorMode::from(*modes.last().unwrap()));
+            // This mock sends statuses without pictures. No request or
+            // acknowledgement proves a Host cursor has been displayed.
+            assert_eq!(c.cursor_state.mode, CursorMode::LocalSynced);
         });
     };
     let open = |page: &mut Page, mode| {

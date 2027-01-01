@@ -558,6 +558,22 @@ fn audio_streaming_protocol_and_datagram_header_roundtrip() {
 }
 
 #[test]
+fn embedded_cursor_survives_desktop_and_window_packet_roundtrips() {
+    use deskpane_protocol::{MediaDatagramHeader, VideoCodec};
+    for stream in [0, 1, 65534] {
+        let mut h = MediaDatagramHeader::video_uni_frame(stream, 42, 37, VideoCodec::Hevc, 1, false, true);
+        assert!(!h.has_embedded_cursor());
+        h.set_video_epoch(7);
+        h.set_embedded_cursor();
+        h.set_ltr(true, false);
+        let decoded = MediaDatagramHeader::decode(&h.encode()).unwrap();
+        assert!(decoded.has_embedded_cursor() && !decoded.has_redundant_prev_audio());
+        assert!(decoded.marks_ltr() && !decoded.uses_ltr());
+        assert_eq!(decoded.video_epoch(), Some(7));
+    }
+}
+
+#[test]
 fn negotiated_video_generation_roundtrip_does_not_change_legacy_headers() {
     use deskpane_protocol::{MediaDatagramHeader, VideoCodec};
     let mut h = MediaDatagramHeader::video_uni_frame(0, 65535, 37, VideoCodec::Hevc, 41, true, true);

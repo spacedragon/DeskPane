@@ -43,12 +43,12 @@ pub struct NetworkVideoMetrics {
 
 // Decoder callbacks return this tag with the actual presentation buffer.
 // Preserve the low 48 bits used by the epoch and frame sequence.
-pub(crate) const WINDOW_CURSOR_TAG: u64 = 1 << 59;
+pub(crate) const EMBEDDED_CURSOR_TAG: u64 = 1 << 59;
 
 pub(crate) fn decoder_tag(header: MediaDatagramHeader) -> u64 {
     (1u64 << 63) | (u64::from(header.marks_ltr()) << 62)
         | (u64::from(header.uses_ltr()) << 61) | (u64::from(header.is_idr()) << 60)
-        | (u64::from(header.has_window_cursor()) * WINDOW_CURSOR_TAG)
+        | (u64::from(header.has_embedded_cursor()) * EMBEDDED_CURSOR_TAG)
         | (u64::from(header.video_epoch().unwrap_or(0)) << 16) | u64::from(header.frame_seq)
 }
 
@@ -462,9 +462,9 @@ mod tests {
         old.stream_id = 52;
         let mut new = frame(0, false, 18).0;
         new.stream_id = 52;
-        new.set_window_cursor();
-        assert_eq!(decoder_tag(old) & WINDOW_CURSOR_TAG, 0);
-        assert_ne!(decoder_tag(new) & WINDOW_CURSOR_TAG, 0);
+        new.set_embedded_cursor();
+        assert_eq!(decoder_tag(old) & EMBEDDED_CURSOR_TAG, 0);
+        assert_ne!(decoder_tag(new) & EMBEDDED_CURSOR_TAG, 0);
         assert_eq!((decoder_tag(new) >> 16) as u32, 18);
         assert_eq!(decoder_tag(new) as u16, 0);
     }

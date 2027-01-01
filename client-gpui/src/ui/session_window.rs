@@ -2434,6 +2434,7 @@ impl Render for SessionWindowView {
                 &ctrl.host_client,
                 &ctrl.av_sync,
                 &ctrl.bridge,
+                ctrl.shared_video.frame_wakeup_tx.clone(),
             );
         }
         let no_desktop = ctrl.host_link().is_connected() && !ctrl.desktop_access.available;

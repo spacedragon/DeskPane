@@ -466,7 +466,7 @@ impl SampleTags {
         self.newest_output = self.newest_output.max(id);
         if exact.is_none() {
             // The no-B-frame fallback cannot vouch for an embedded cursor.
-            stamp.tag &= !crate::transport::media::WINDOW_CURSOR_TAG;
+            stamp.tag &= !crate::transport::media::EMBEDDED_CURSOR_TAG;
         }
         Some(stamp)
     }
@@ -782,10 +782,10 @@ mod tests {
 
     #[test]
     fn delayed_window_cursor_output_uses_the_accepted_sample_not_the_next_input() {
-        use crate::transport::media::WINDOW_CURSOR_TAG;
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
         let mut samples = SampleTags::default();
         let old = Stamp { pts_us: 42, tag: (7 << 16) | 1 };
-        let new = Stamp { pts_us: 42, tag: (7 << 16) | 2 | WINDOW_CURSOR_TAG };
+        let new = Stamp { pts_us: 42, tag: (7 << 16) | 2 | EMBEDDED_CURSOR_TAG };
         let first = samples.next_time(old.pts_us);
         samples.accepted(first, old);
         let second = samples.next_time(new.pts_us);
@@ -809,7 +809,7 @@ mod tests {
 
     #[test]
     fn missing_times_after_a_skipped_input_keep_desktop_frames_presentable() {
-        use crate::transport::media::{WINDOW_CURSOR_TAG, decoder_tag};
+        use crate::transport::media::{EMBEDDED_CURSOR_TAG, decoder_tag};
         use crate::ui::controller::accepts_decode;
         use deskpane_protocol::MediaDatagramHeader;
 
@@ -833,7 +833,7 @@ mod tests {
             assert_eq!((actual, output.pts_us), (seq, pts_us));
             assert_eq!((output.tag >> 16) as u32, 7);
             assert_eq!(output.tag & (1 << 62) != 0, seq == 4);
-            assert_eq!(output.tag & WINDOW_CURSOR_TAG, 0);
+            assert_eq!(output.tag & EMBEDDED_CURSOR_TAG, 0);
             last = Some(actual);
         }
         assert_eq!(samples.output(None), None);
@@ -841,9 +841,9 @@ mod tests {
 
     #[test]
     fn late_exact_matches_do_not_move_the_fallback_backwards() {
-        use crate::transport::media::WINDOW_CURSOR_TAG;
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
         let mut samples = SampleTags::default();
-        let stamp = |seq| Stamp { pts_us: seq, tag: WINDOW_CURSOR_TAG | seq };
+        let stamp = |seq| Stamp { pts_us: seq, tag: EMBEDDED_CURSOR_TAG | seq };
         for seq in 1..=4 {
             samples.accepted(samples.next_time(seq), stamp(seq));
         }
@@ -857,11 +857,11 @@ mod tests {
 
     #[test]
     fn unknown_window_cursor_sample_time_cannot_hide_the_local_pointer() {
-        use crate::transport::media::WINDOW_CURSOR_TAG;
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
         let mut samples = SampleTags::default();
         for time in [None, Some(0), Some(-1), Some(12345)] {
             let id = samples.next_time(0);
-            samples.accepted(id, Stamp { pts_us: 0, tag: WINDOW_CURSOR_TAG | 7 });
+            samples.accepted(id, Stamp { pts_us: 0, tag: EMBEDDED_CURSOR_TAG | 7 });
             assert_eq!(samples.output(time), Some(Stamp { pts_us: 0, tag: 7 }));
             assert_eq!(samples.output(Some(id)), None);
         }

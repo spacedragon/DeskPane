@@ -147,14 +147,14 @@ impl RenderedFrame {
 // control update and the marker carried by the buffer submitted for display.
 fn presents_window_cursor(tag: u64, remote_epoch: Option<u32>) -> bool {
     Some((tag >> 16) as u32) == remote_epoch
-        && tag & crate::transport::media::WINDOW_CURSOR_TAG != 0
+        && tag & crate::transport::media::EMBEDDED_CURSOR_TAG != 0
 }
 
 #[cfg(test)]
 #[test]
 fn a_running_update_cannot_hide_the_pointer_over_an_old_picture() {
     let old = (1_u64 << 63) | (7 << 16) | 21;
-    let next = (old + 1) | crate::transport::media::WINDOW_CURSOR_TAG;
+    let next = (old + 1) | crate::transport::media::EMBEDDED_CURSOR_TAG;
     assert!(!presents_window_cursor(old, Some(7)));
     assert!(!presents_window_cursor(next, Some(6)));
     assert!(!presents_window_cursor(next, None));

@@ -111,6 +111,87 @@ impl Traffic {
 }
 
 #[test]
+fn desktop_cursor_follows_presented_pixels_across_auto_scene_changes() {
+    use crate::transport::media::{EMBEDDED_CURSOR_TAG, decoder_tag};
+    use deskpane_protocol::{MediaDatagramHeader, Scene, StreamCursorMode, VideoCodec, VideoHealth};
+    use StreamCursorMode::{LocalSynced, RemoteOnly};
+    offline(|c, cx, _| {
+        let _client = display_client(c);
+        c.input_controller.set_host_state(true, true);
+        c.set_control_state(Mode::Controlling);
+        c.host_local_synced_cursor = true;
+        c.video_router.network_video_active = true;
+        c.stream.legacy = false;
+        c.stream_cursor_mode = Some(LocalSynced);
+        c.mode_classifier.set_policy(crate::sync::SyncModePolicy::Auto);
+        c.mode_classifier.use_host(true);
+        c.hud_visible = false;
+        c.update_pointer_state(true, false);
+        c.host_client.memory_sent();
+
+        let health = |epoch, latest| VideoHealth {
+            epoch, latest: Some(latest), input_epoch: Some(1), ordinary: Some(true),
+            repair: false, preview: None, window: None,
+        };
+        let tag = |epoch, seq, embedded| {
+            let mut header = MediaDatagramHeader::video_uni_frame(0, seq, 1, VideoCodec::Hevc, 1, false, true);
+            header.set_video_epoch(epoch);
+            if embedded { header.set_embedded_cursor(); }
+            let tag = decoder_tag(MediaDatagramHeader::decode(&header.encode()).unwrap());
+            assert_eq!(tag & EMBEDDED_CURSOR_TAG != 0, embedded);
+            tag
+        };
+        let running = |mode: StreamCursorMode| {
+            HostClientEvent::VideoStreamStatus(serde_json::from_value(serde_json::json!({
+                "state":"running", "cursor_mode":mode, "fps":60
+            })).unwrap())
+        };
+        let check = |c: &mut AppController, requested, hidden| {
+            c.sync_cursor_visibility();
+            assert_eq!(c.stream_cursor_mode, Some(requested));
+            assert!(c.cursor_state.control_active && c.cursor_state.pointer_in_video_rect);
+            assert_eq!(c.should_hide_cursor(), hidden);
+            #[cfg(deskpane_isolated_tests)]
+            assert_eq!(c.bridge.test_cursor_hidden(), hidden);
+        };
+        c.stream.update(health(7, 1), Instant::now(), 0);
+        c.stream.draw_without_window(tag(7, 1, false));
+        check(c, LocalSynced, false);
+        // Static desktop. The request is queued but no new pixels have arrived.
+        c.handle_host_event(HostClientEvent::SceneChanged(Scene::Game), cx);
+        check(c, RemoteOnly, false);
+        c.handle_host_event(HostClientEvent::SceneChanged(Scene::Office), cx);
+        c.handle_host_event(running(RemoteOnly), cx);
+        check(c, LocalSynced, false);
+        c.handle_host_event(HostClientEvent::SceneChanged(Scene::Game), cx);
+        c.handle_host_event(running(RemoteOnly), cx);
+        // Backpressure drains a previous Office picture and the first Game
+        // picture is picked but never presented.
+        c.stream.update(health(7, 4), Instant::now(), 0);
+        c.stream.draw_without_window(tag(7, 2, false));
+        c.stream.picked(3);
+        check(c, RemoteOnly, false);
+        c.stream.draw_without_window(tag(7, 4, true));
+        c.handle_host_event(running(LocalSynced), cx);
+        check(c, RemoteOnly, true);
+        c.handle_host_event(HostClientEvent::SceneChanged(Scene::Office), cx);
+        check(c, LocalSynced, true);
+        c.stream.draw_without_window(tag(7, 5, false));
+        c.stream.draw_without_window(tag(7, 3, true)); // Late callback for a skipped draw.
+        c.handle_host_event(running(RemoteOnly), cx);
+        check(c, LocalSynced, false);
+        c.stream.invalidate();
+        c.stream.update(health(8, 1), Instant::now(), 0);
+        c.stream.draw_without_window(tag(7, 6, true));
+        check(c, LocalSynced, false);
+        c.stream.draw_without_window(tag(8, 1, true));
+        check(c, LocalSynced, true);
+        c.stream.invalidate();
+        check(c, LocalSynced, false);
+    });
+}
+
+#[test]
 fn live_cursor_transitions_leave_held_keys_and_the_picture_alone() {
     use deskpane_protocol::StreamCursorMode::{LocalSynced, RemoteOnly};
     offline(|c, cx, _| {

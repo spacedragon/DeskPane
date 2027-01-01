@@ -185,7 +185,7 @@ pub enum StreamPipelineEvent {
     CapturedFrame(EncodedVideoFrame, CaptureGeneration),
     /// An unidentifiable output can still be displayed but cannot prove
     /// that its pixels include a cursor.
-    WindowFrame(EncodedVideoFrame, CaptureGeneration, Option<StreamCursorMode>),
+    CursorFrame(EncodedVideoFrame, CaptureGeneration, Option<StreamCursorMode>),
     /// An unsendable reference was discarded before any bytes were queued.
     OversizeDelta { bytes: usize, limit: usize, capture_ts_us: u64, marked_ltr: bool },
     MediaRestart {
@@ -1098,9 +1098,6 @@ fn run_windows_display_pipeline<F>(
                         if desired != cursor_mode {
                             cursor_mode = desired;
                             refresh = true;
-                            if started && !on_event(StreamPipelineEvent::CursorMode(cursor_mode)) {
-                                return Ok(());
-                            }
                         }
                         still.converted();
                         picture.converted(masked);
@@ -1134,14 +1131,14 @@ fn run_windows_display_pipeline<F>(
                         picture.encoded();
                     }
                     acquire.ordinary = Some(capture.ordinary() && picture.clear(masked));
-                    let mut frames = match sample {
+                    let frames = match sample {
                         Some(_) if skip => encoder.drain_ready().map_err(|e| {
                             runtime_failure = Some(policy::classify_runtime_error(tier, codec, &e));
                             e.to_string()
                         })?,
                         Some((tex, ts)) => encoder
                             .encode_nv12(&tex, output.submit(
-                                crate::capture::dxgi::qpc_us(), ts, capture.generation(),
+                                crate::capture::dxgi::qpc_us(), ts, capture.generation(), cursor_mode,
                             )?, force)
                             .map_err(|e| {
                                 runtime_failure = Some(policy::classify_runtime_error(tier, codec, &e));
@@ -1155,14 +1152,12 @@ fn run_windows_display_pipeline<F>(
                     let encode_us = encode.elapsed().as_micros() as u64;
                     // Restore delivery time only for an exact match. Never
                     // let an old IDR confirm the replacement or clear stalls.
-                    frames.retain_mut(|frame| {
-                        let Some(ts) = output.restore(frame.capture_ts_us, frame.is_idr) else {
-                            return false;
-                        };
+                    let frames: Vec<_> = frames.into_iter().filter_map(|mut frame| {
+                        let (ts, mode) = output.restore(frame.capture_ts_us, frame.is_idr)?;
                         frame.capture_ts_us = ts;
-                        true
-                    });
-                    if let Some(frame) = frames.first() {
+                        Some((frame, mode))
+                    }).collect();
+                    if let Some((frame, _)) = frames.first() {
                         tracing::trace!(target: "video_timing", stream_id = config.stream_id,
                             capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(),
                             encode_us, "encode_return");
@@ -1189,7 +1184,7 @@ fn run_windows_display_pipeline<F>(
                         media_only = capture.lost_duplication();
                         return Err("capture invalidated during encode".into());
                     }
-                    acquire.encoder_restarted = key.replacement.is_some() && frames.iter().any(|f| f.is_idr);
+                    acquire.encoder_restarted = key.replacement.is_some() && frames.iter().any(|(f, _)| f.is_idr);
                     if !on_event(StreamPipelineEvent::Capture {
                         acquire,
                         polled_at: before,
@@ -1207,7 +1202,7 @@ fn run_windows_display_pipeline<F>(
                     }
                     // Save the request before confirm() clears pending on delayed output.
                     let requested_idr = force || key.pending || explicit;
-                    for encoded in frames {
+                    for (encoded, frame_mode) in frames {
                         if !capture.generation().current() {
                             break;
                         }
@@ -1235,7 +1230,7 @@ fn run_windows_display_pipeline<F>(
                                     width,
                                     height,
                                     fps: cadence.fps(),
-                                    cursor_mode,
+                                    cursor_mode: frame_mode,
                                 }) {
                                     return Ok(());
                                 }
@@ -1259,7 +1254,7 @@ fn run_windows_display_pipeline<F>(
                             }
                             let event = match event {
                                 StreamPipelineEvent::Frame(frame) =>
-                                    StreamPipelineEvent::CapturedFrame(frame, capture.generation().clone()),
+                                    StreamPipelineEvent::CursorFrame(frame, capture.generation().clone(), Some(frame_mode)),
                                 other => other,
                             };
                             if !on_event(event) {
@@ -1638,7 +1633,7 @@ fn run_windows_window_pipeline<F>(
                         Ok(frames) => {
                             for encoded in frames {
                                 let mode = window_cursor.output(encoded.capture_ts_us);
-                                if !on_event(StreamPipelineEvent::WindowFrame(encoded, generation.clone(), mode)) {
+                                if !on_event(StreamPipelineEvent::CursorFrame(encoded, generation.clone(), mode)) {
                                     closed = true;
                                     break;
                                 }
@@ -1755,7 +1750,7 @@ fn run_windows_window_pipeline<F>(
                 Ok(frames) => {
                     for encoded in frames {
                         let mode = window_cursor.output(encoded.capture_ts_us);
-                        if !on_event(StreamPipelineEvent::WindowFrame(encoded, generation.clone(), mode)) {
+                        if !on_event(StreamPipelineEvent::CursorFrame(encoded, generation.clone(), mode)) {
                             closed = true;
                             break;
                         }
@@ -1792,7 +1787,7 @@ fn run_windows_window_pipeline<F>(
 #[derive(Default)]
 struct OutputFence {
     last_id: u64,
-    pending: std::collections::VecDeque<(u64, u64, CaptureGeneration)>,
+    pending: std::collections::VecDeque<(u64, u64, CaptureGeneration, StreamCursorMode)>,
     missing: bool,
     needs_idr: bool,
 }
@@ -1809,21 +1804,21 @@ impl OutputFence {
         self.missing
     }
 
-    fn submit(&mut self, now_us: u64, captured: u64, generation: &CaptureGeneration) -> Result<u64, String> {
+    fn submit(&mut self, now_us: u64, captured: u64, generation: &CaptureGeneration, mode: StreamCursorMode) -> Result<u64, String> {
         // Keep about a half-second of delayed samples at the maximum
         // frame rate. A wedged codec must not grow the ledger indefinitely.
         if self.pending.len() >= 256 {
             return Err("unmatched video encoder submissions".into());
         }
         self.last_id = now_us.max(self.last_id + 1);
-        self.pending.push_back((self.last_id, captured, generation.clone()));
+        self.pending.push_back((self.last_id, captured, generation.clone(), mode));
         self.missing = false;
         Ok(self.last_id)
     }
 
-    fn restore(&mut self, id: u64, idr: bool) -> Option<u64> {
+    fn restore(&mut self, id: u64, idr: bool) -> Option<(u64, StreamCursorMode)> {
         let index = self.pending.iter().position(|entry| entry.0 == id)?;
-        let (_, captured, generation) = self.pending.remove(index)?;
+        let (_, captured, generation, mode) = self.pending.remove(index)?;
         if !generation.current() || (self.needs_idr && !idr) {
             return None;
         }
@@ -1832,7 +1827,7 @@ impl OutputFence {
             self.pending.retain(|entry| entry.0 > id);
         }
         self.needs_idr = false;
-        Some(captured)
+        Some((captured, mode))
     }
 }
 
@@ -2120,6 +2115,7 @@ fn replacement_needs_an_idr_by_its_deadline_even_with_continuous_deltas() {
 
 #[test]
 fn missing_surface_fences_delayed_outputs_until_the_new_input() {
+    use StreamCursorMode::{LocalSynced, RemoteOnly};
     let mut key = KeyRecovery::default();
     assert!(!key.first_timeout(std::time::Duration::ZERO, true));
     key.missing_surface();
@@ -2127,27 +2123,27 @@ fn missing_surface_fences_delayed_outputs_until_the_new_input() {
     let mut output = OutputFence::default();
     let old = CaptureGeneration::default();
     let current = CaptureGeneration::default();
-    let early = output.submit(1, 900, &old).unwrap();
-    let late = output.submit(2, 900, &old).unwrap();
+    let early = output.submit(1, 900, &old, LocalSynced).unwrap();
+    let late = output.submit(2, 900, &old, LocalSynced).unwrap();
     old.retire();
     assert_eq!(output.restore(early, true), None);
     output.missing();
     assert!(output.waiting());
-    let delta = output.submit(2, 900, &current).unwrap();
-    let pre_key = output.submit(2, 950, &current).unwrap();
-    let key = output.submit(2, 30, &current).unwrap();
-    let next = output.submit(2, 12, &current).unwrap();
+    let delta = output.submit(2, 900, &current, LocalSynced).unwrap();
+    let pre_key = output.submit(2, 950, &current, LocalSynced).unwrap();
+    let key = output.submit(2, 30, &current, LocalSynced).unwrap();
+    let next = output.submit(2, 12, &current, RemoteOnly).unwrap();
     assert_ne!(delta, late);
     assert_eq!(output.restore(late, true), None);
     assert_eq!(output.restore(delta, false), None);
-    assert_eq!(output.restore(key, true), Some(30));
+    assert_eq!(output.restore(key, true), Some((30, LocalSynced)));
     assert_eq!(output.restore(pre_key, false), None);
     assert_eq!(output.restore(key, true), None);
-    assert_eq!(output.restore(next, false), Some(12));
-    let delayed = output.submit(4, 50, &current).unwrap();
-    let newer = output.submit(5, 20, &current).unwrap();
-    assert_eq!(output.restore(newer, false), Some(20));
-    assert_eq!(output.restore(delayed, true), Some(50));
+    assert_eq!(output.restore(next, false), Some((12, RemoteOnly)));
+    let delayed = output.submit(4, 50, &current, LocalSynced).unwrap();
+    let newer = output.submit(5, 20, &current, RemoteOnly).unwrap();
+    assert_eq!(output.restore(newer, false), Some((20, RemoteOnly)));
+    assert_eq!(output.restore(delayed, true), Some((50, LocalSynced)));
     output.missing();
     assert_eq!(output.restore(newer, true), None);
 }

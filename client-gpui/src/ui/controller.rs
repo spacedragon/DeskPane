@@ -820,6 +820,7 @@ impl AppController {
                     let last = ctrl.stream.last_decode;
                     let shown = ctrl.presented_frames;
                     ctrl.consume_latest_frame();
+                    ctrl.sync_cursor_visibility();
                     ctrl.notify_ui(ctrl.presented_frames != shown, cx);
                     ctrl.game_wake(ctrl.stream.last_decode != last, cx)
                 }) else {
@@ -1923,6 +1924,7 @@ impl AppController {
         let hold = self.stream.same_desktop(self.input_controller.video_epoch, desktop);
         self.preview.clear();
         self.stream.invalidate();
+        self.sync_cursor_visibility();
         self.bridge.discard_video(keep_epoch);
         if let Some(ep) = keep_epoch {
             self.video_pacer.retain_epoch(ep);
@@ -2050,6 +2052,7 @@ impl AppController {
 
     fn on_periodic_tick(&mut self, ticks: u64) {
         if self.network_video_active() {
+            self.sync_cursor_visibility();
             if let Some(ack) = self.stream.receipt() {
                 self.host_client
                     .send(WireMessage::v1(MessageBody::VideoPresented(ack)));
@@ -2843,12 +2846,7 @@ impl AppController {
                         self.network_video_encoder = Some(enc);
                     }
                     if status.state == VideoStreamState::Running {
-                        // The effective capture mode controls presentation. Keep
-                        // the last enqueued request independent of delayed status.
-                        if let Some(effective) = status.cursor_mode {
-                            self.cursor_state.mode = CursorMode::from(effective);
-                            self.sync_native_control_hooks();
-                        }
+                        // Running may be delayed or describe a frame that never arrives.
                         self.stream.desktop_size = status.width.zip(status.height);
                         self.network_video_chroma = status.chroma;
                         self.network_video_chroma_reason = status.chroma_reason;
@@ -4251,8 +4249,6 @@ impl AppController {
         // Non-game controlling streams default to a client-rendered cursor
         // when the Host can suppress its own cursor in the frame; game
         // mode, viewers, and older Hosts keep the Host-rendered cursor.
-        // Mirror the request in the local presentation state so
-        // `LocalSynced` never hides the only cursor.
         let cursor_mode = self.desired_cursor_mode();
         let request = StartStream {
             stream_id: 0,
@@ -4267,7 +4263,9 @@ impl AppController {
         };
         if self.host_client.try_send(WireMessage::v1(MessageBody::StartStream(request))) {
             self.stream_cursor_mode = Some(cursor_mode);
-            self.cursor_state.mode = CursorMode::from(cursor_mode);
+            if !self.host_local_synced_cursor {
+                self.cursor_state.mode = CursorMode::RemoteOnly;
+            }
             self.sync_native_control_hooks();
         }
     }
@@ -4303,7 +4301,6 @@ impl AppController {
             }))
         {
             self.stream_cursor_mode = Some(cursor_mode);
-            self.cursor_state.mode = CursorMode::from(cursor_mode);
         }
         self.sync_native_control_hooks();
     }
@@ -4934,6 +4931,15 @@ impl AppController {
     }
 
     fn sync_cursor_visibility(&mut self) {
+        // Only the presentation receipt for this video generation describes
+        // the visible desktop. Requests, status and queued draws can all race it.
+        if self.network_video_active() && self.host_local_synced_cursor {
+            self.cursor_state.mode = if self.stream.presented_cursor() {
+                CursorMode::RemoteOnly
+            } else {
+                CursorMode::LocalSynced
+            };
+        }
         let should_hide_cursor = self.should_hide_cursor();
         if should_hide_cursor != self.last_cursor_hidden {
             self.last_cursor_hidden = should_hide_cursor;

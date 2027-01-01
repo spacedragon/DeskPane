@@ -1503,7 +1503,7 @@ impl Drop for Release {
 }
 
 struct Queued {
-    window_cursor: bool,
+    embedded_cursor: bool,
     _release: Option<Release>,
     generation: Option<CaptureGeneration>,
     ticket: u32,
@@ -1614,9 +1614,9 @@ impl VideoSink {
     }
 
     pub fn push(&self, event: StreamPipelineEvent) -> bool {
-        let (generation, window_mode) = match &event {
+        let (generation, frame_mode) = match &event {
             StreamPipelineEvent::CapturedFrame(_, generation) => (Some(generation.clone()), None),
-            StreamPipelineEvent::WindowFrame(_, generation, mode) => (Some(generation.clone()), *mode),
+            StreamPipelineEvent::CursorFrame(_, generation, mode) => (Some(generation.clone()), *mode),
             _ => (None, None),
         };
         let release = (generation.is_some() || matches!(event, StreamPipelineEvent::Frame(_)))
@@ -1628,7 +1628,7 @@ impl VideoSink {
         let site = match &event {
             StreamPipelineEvent::Capture { .. } => "capture",
             StreamPipelineEvent::Frame(_) | StreamPipelineEvent::CapturedFrame(..)
-            | StreamPipelineEvent::WindowFrame(..) => "frame",
+            | StreamPipelineEvent::CursorFrame(..) => "frame",
             _ => "pipeline",
         };
         let mut g = lock_gate(&self.gate, site);
@@ -1839,7 +1839,7 @@ impl VideoSink {
                 return true;
             }
             StreamPipelineEvent::Frame(frame) | StreamPipelineEvent::CapturedFrame(frame, _)
-            | StreamPipelineEvent::WindowFrame(frame, _, _) => {
+            | StreamPipelineEvent::CursorFrame(frame, _, _) => {
                 if generation.as_ref().is_some_and(|g| !g.current())
                     || g.window_capture.as_ref().is_some_and(|capture| {
                         !generation.as_ref().zip(capture.snapshot()).is_some_and(
@@ -1850,7 +1850,7 @@ impl VideoSink {
                     g.stats.skipped += 1;
                     return true;
                 }
-                if let Some(mode) = window_mode {
+                if let Some(mode) = frame_mode {
                     if g.format.as_ref().and_then(|f| f.cursor_mode) != Some(mode) {
                         g.report_cursor_mode(mode);
                     }
@@ -1956,7 +1956,7 @@ impl VideoSink {
                 let queued = Queued {
                     // The last Running status is not evidence about an
                     // unmatched sample. Only this frame can confirm capture.
-                    window_cursor: window_mode.is_some_and(|mode| mode.draws_host_cursor()),
+                    embedded_cursor: frame_mode.is_some_and(|mode| mode.draws_host_cursor()),
                     _release: release,
                     generation,
                     ticket: g.ticket,
@@ -2236,7 +2236,7 @@ impl ActiveVideoStream {
         let tracker_task = tracker.clone();
         let sender_task = tokio::spawn(async move {
             while let Some(Queued {
-                window_cursor,
+                embedded_cursor,
                 _release,
                 frame,
                 seq,
@@ -2263,8 +2263,8 @@ impl ActiveVideoStream {
                     gpui_bt601_surface,
                 );
                 header.set_video_epoch(epoch);
-                if window_cursor {
-                    header.set_window_cursor();
+                if embedded_cursor {
+                    header.set_embedded_cursor();
                 }
                 let priority = if frame.is_idr {
                     deskpane_iroh::VIDEO_KEYFRAME_STREAM_PRIORITY
@@ -2410,6 +2410,7 @@ impl ActiveVideoStream {
                     item = rx.recv() => item,
                 };
                 let Some(Queued {
+                    embedded_cursor,
                     _release,
                     generation,
                     ticket,
@@ -2609,6 +2610,9 @@ impl ActiveVideoStream {
                 );
                 if visibility {
                     header.set_video_epoch(epoch);
+                    if embedded_cursor {
+                        header.set_embedded_cursor();
+                    }
                     header.set_ltr(
                         matches!(frame.recovery, Recovery::Mark(_)),
                         matches!(frame.recovery, Recovery::Ltr(_)),

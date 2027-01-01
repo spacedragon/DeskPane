@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct Display {
     last: Option<(VideoPresented, f64, Instant)>,
+    embedded_cursor: bool,
     picked: Option<u16>,
     drawn: Option<VideoPresented>,
     submitted: Option<VideoPresented>,
@@ -50,6 +51,16 @@ impl Display {
         if self.submitted.replace(frame) != Some(frame) {
             self.submits += 1;
         }
+    }
+
+    fn present_tag(&mut self, frame: VideoPresented, time: f64, tag: u64) -> bool {
+        let before = self.shown;
+        self.presented(frame, time);
+        if self.shown == before {
+            return false;
+        }
+        self.embedded_cursor = tag & crate::transport::media::EMBEDDED_CURSOR_TAG != 0;
+        true
     }
 
     fn presented(&mut self, frame: VideoPresented, time: f64) {
@@ -440,7 +451,9 @@ impl Stream {
     pub fn draw_without_window(&mut self, sequence: u64) {
         let frame = VideoPresented { epoch: (sequence >> 16) as u32, seq: sequence as u16 };
         let now = crate::bridge::NativeBridge::mach_now_ns() as f64 / 1e9;
-        self.display.lock().presented(frame, now);
+        if Some(frame.epoch) == self.epoch() {
+            self.display.lock().present_tag(frame, now, sequence);
+        }
     }
 
     pub fn input_token(&self, ack: VideoPresented) -> Option<u32> {
@@ -508,6 +521,7 @@ impl Stream {
         let previous = std::mem::take(&mut self.display);
         let mut counts = std::mem::take(&mut *previous.lock());
         counts.last = None;
+        counts.embedded_cursor = false;
         counts.picked = None;
         counts.drawn = None;
         counts.submitted = None;
@@ -561,6 +575,11 @@ impl Stream {
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100))
     }
 
+    pub fn presented_cursor(&self) -> bool {
+        let d = self.display.lock();
+        d.embedded_cursor && d.last.is_some_and(|(frame, _, _)| Some(frame.epoch) == self.epoch())
+    }
+
     pub fn observe(
         &self,
         ptr: usize,
@@ -570,6 +589,7 @@ impl Stream {
         client: &Arc<crate::transport::HostSessionClient>,
         av_sync: &Arc<Mutex<AvSyncEngine>>,
         bridge: &Arc<NativeBridge>,
+        wake: async_channel::Sender<()>,
     ) {
         let frame = VideoPresented {
             epoch: (tag >> 16) as u32,
@@ -597,9 +617,12 @@ impl Stream {
                     d.commit(frame);
                     return;
                 };
-                let before = d.shown;
-                d.presented(frame, time);
-                let newly_presented = d.shown != before;
+                let previous_cursor = d.embedded_cursor;
+                let newly_presented = d.present_tag(frame, time, tag);
+                if newly_presented && previous_cursor != d.embedded_cursor {
+                    // Wake the UI even if the desktop stays still after this frame.
+                    let _ = wake.try_send(());
+                }
                 if newly_presented
                     && let Some(client) = ready.as_ref().and_then(|c| c.upgrade())
                 {
@@ -1416,6 +1439,29 @@ mod tests {
         s.invalidate();
         assert!(s.frame_rates.is_none());
         assert!(s.received_mbps().is_none());
+    }
+
+    #[test]
+    fn desktop_cursor_changes_only_on_a_new_presentation_in_the_current_generation() {
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
+        let mut s = Stream::default();
+        s.update(health(7, 3), Instant::now(), 0);
+        let first = VideoPresented { epoch: 7, seq: 1 };
+        let skipped = VideoPresented { epoch: 7, seq: 2 };
+        let next = VideoPresented { epoch: 7, seq: 3 };
+        let old = s.display.clone();
+        old.lock().present_tag(first, 1., 0);
+        old.lock().draw(skipped);
+        old.lock().commit(skipped);
+        assert!(!old.lock().present_tag(skipped, 0., EMBEDDED_CURSOR_TAG));
+        assert!(!s.presented_cursor());
+        assert!(old.lock().present_tag(next, 3., EMBEDDED_CURSOR_TAG));
+        assert!(!old.lock().present_tag(skipped, 4., 0));
+        assert!(s.presented_cursor());
+        s.invalidate();
+        s.update(health(8, 1), Instant::now(), 0);
+        old.lock().present_tag(next, 5., EMBEDDED_CURSOR_TAG);
+        assert!(!s.presented_cursor());
     }
 
     #[test]

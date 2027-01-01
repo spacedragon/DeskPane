@@ -4505,7 +4505,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
             height: 602,
         },
     }));
-    assert!(sink.push(StreamPipelineEvent::WindowFrame(EncodedVideoFrame {
+    assert!(sink.push(StreamPipelineEvent::CursorFrame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::Hevc,
         is_idr: true,
@@ -4525,7 +4525,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
     };
     assert_eq!(vs1.state, VideoStreamState::Running);
     assert_eq!(vs1.window_epoch, hdr1.video_epoch());
-    assert!(hdr1.has_window_cursor() && !hdr1.has_redundant_prev_audio());
+    assert!(hdr1.has_embedded_cursor() && !hdr1.has_redundant_prev_audio());
     assert_eq!(vs1.cursor_mode, Some(deskpane_protocol::StreamCursorMode::RemoteOnly));
 
     for cursor_mode in [deskpane_protocol::StreamCursorMode::LocalSynced, deskpane_protocol::StreamCursorMode::RemoteOnly] {
@@ -4541,7 +4541,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         // Unknown output in between valid pictures must stay unmarked,
         // including when the last Running status announced RemoteOnly.
         for (stamp, mode) in [(33_334, Some(cursor_mode)), (0, None), (50_001, Some(cursor_mode))] {
-            assert!(sink.push(StreamPipelineEvent::WindowFrame(EncodedVideoFrame {
+            assert!(sink.push(StreamPipelineEvent::CursorFrame(EncodedVideoFrame {
                 recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: false,
                 capture_ts_us: stamp, width: 802, height: 602,
                 annex_b: vec![0, 0, 0, 1, 0x02, 0x01, 0x11, 0x22],
@@ -4550,7 +4550,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
             let packet = uni.read_to_end(1024).await.unwrap();
             let header = MediaDatagramHeader::decode(&packet).unwrap();
             assert_eq!(header.video_epoch(), vs1.window_epoch);
-            assert_eq!(header.has_window_cursor(), mode.is_some_and(|m| m.draws_host_cursor()));
+            assert_eq!(header.has_embedded_cursor(), mode.is_some_and(|m| m.draws_host_cursor()));
         }
         assert!(sinks.lock().unwrap().is_empty(), "unexpected replacement producer");
     }

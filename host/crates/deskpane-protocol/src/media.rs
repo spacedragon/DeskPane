@@ -36,8 +36,8 @@ pub const MEDIA_FLAG_IS_IDR: u8 = 1 << 0;
 pub const MEDIA_FLAG_IS_FEC_PARITY: u8 = 1 << 1;
 pub const MEDIA_FLAG_END_OF_FRAME: u8 = 1 << 2;
 pub const MEDIA_FLAG_HAS_REDUNDANT_PREV_AUDIO: u8 = 1 << 3;
-/// Bit 3 is kind-specific. Window video uses it for embedded cursor capture.
-const MEDIA_FLAG_WINDOW_CURSOR: u8 = 1 << 3;
+/// Bit 3 is kind-specific. Video uses it for embedded cursor capture.
+const MEDIA_FLAG_EMBEDDED_CURSOR: u8 = 1 << 3;
 /// Hint that the video stream was converted using BT.601 Full-Range (`420f`) for GPUI Metal surface.
 pub const MEDIA_FLAG_BT601_FULL_RANGE: u8 = 1 << 4;
 
@@ -214,14 +214,14 @@ impl MediaDatagramHeader {
             && (self.flags & MEDIA_FLAG_HAS_REDUNDANT_PREV_AUDIO) != 0
     }
 
-    pub fn set_window_cursor(&mut self) {
-        debug_assert!(self.kind == MediaKind::VideoFrameShard && (1..u16::MAX).contains(&self.stream_id));
-        self.flags |= MEDIA_FLAG_WINDOW_CURSOR;
+    pub fn set_embedded_cursor(&mut self) {
+        debug_assert!(self.kind == MediaKind::VideoFrameShard && self.stream_id != BROADCAST_STREAM_ID);
+        self.flags |= MEDIA_FLAG_EMBEDDED_CURSOR;
     }
 
-    pub fn has_window_cursor(&self) -> bool {
-        self.kind == MediaKind::VideoFrameShard && (1..u16::MAX).contains(&self.stream_id)
-            && self.flags & MEDIA_FLAG_WINDOW_CURSOR != 0
+    pub fn has_embedded_cursor(&self) -> bool {
+        self.kind == MediaKind::VideoFrameShard && self.stream_id != BROADCAST_STREAM_ID
+            && self.flags & MEDIA_FLAG_EMBEDDED_CURSOR != 0
     }
 
     pub fn is_bt601_full_range(&self) -> bool {
