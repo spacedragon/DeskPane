@@ -1829,9 +1829,9 @@ message!(vsync,
     "垂直同步（VSync）",
     "垂直同步（VSync）");
 message!(vsync_hint,
-    "On: video follows the display refresh rate. Off: new frames are submitted immediately, which may tear on a 60 Hz display and still cannot show more distinct frames than the panel refreshes.",
-    "开启：视频跟随屏幕刷新率。关闭：新帧立即提交，可能在 60 Hz 屏幕上出现撕裂，且无法显示超过面板刷新率的不同画面。",
-    "開啟：視訊跟隨螢幕更新率。關閉：新影格立即提交，可能在 60 Hz 螢幕上出現撕裂，且無法顯示超過面板更新率的不同畫面。");
+    "On: video follows the display refresh rate. Off: new frames are submitted as soon as they are due in every mode, which may tear on a 60 Hz display and still cannot show more distinct frames than the panel refreshes. Media still holds video for lip sync, and low-power or high thermal states still wait for a refresh.",
+    "开启：视频跟随屏幕刷新率。关闭：所有模式下，新帧一到就绪即提交，可能在 60 Hz 屏幕上出现撕裂，且无法显示超过面板刷新率的不同画面。Media 仍会为唇同步延迟视频，低电量或高温状态下仍会等待刷新。",
+    "開啟：視訊跟隨螢幕更新率。關閉：所有模式下，新影格一就緒即提交，可能在 60 Hz 螢幕上出現撕裂，且無法顯示超過面板更新率的不同畫面。Media 仍會為唇同步延遲視訊，低電量或高溫狀態下仍會等待刷新。");
 message!(gamepad_refused,
     "This Host does not take a gamepad now. If it runs an earlier version, allow it for this device there or update DeskPane.",
     "此主机目前不接收手柄。如果它是旧版本，请在主机上允许此设备使用手柄，或更新主机上的 DeskPane。",

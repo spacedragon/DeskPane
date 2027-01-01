@@ -780,7 +780,7 @@ impl AppController {
                     let shown = ctrl.presented_frames;
                     ctrl.consume_latest_frame();
                     ctrl.notify_ui(ctrl.presented_frames != shown, cx);
-                    ctrl.game_wake(ctrl.stream.last_decode != last, cx)
+                    ctrl.video_wake(ctrl.stream.last_decode != last, cx)
                 }) else {
                     break;
                 };
@@ -794,13 +794,22 @@ impl AppController {
     }
 
     /// An early draw for a picture that this update picked, if one is allowed.
-    fn game_wake(&mut self, changed: bool, cx: &App) -> Option<impl FnOnce() + use<>> {
-        let game = self.can_draw_game();
-        let wake = self.stream.game_draw.after_update(cx, game, changed)?;
+    /// Available in every video mode; power and thermal limits still defer
+    /// to the next refresh. With VSync off, a held frame whose audio-sync
+    /// hold has expired also wakes the window, so it need not wait for a
+    /// tick or for the next decoded frame.
+    fn video_wake(&mut self, changed: bool, cx: &App) -> Option<impl FnOnce() + use<>> {
+        let eligible = self.can_draw_video();
+        let changed = changed
+            || (!self.vsync_enabled() && self.video_pacer.has_due(Instant::now()));
+        let wake = self.stream.video_draw.after_update(cx, eligible, changed)?;
+        // Keep the session window's link and pacer in step with the saved
+        // choice at wake time, even if no draw has run since it changed.
+        self.sync_video_presentation();
         // A faster stream than the display cannot show every picture anyway,
         // unless VSync is off, when every new decoded frame is submitted at once.
         #[cfg(target_os = "macos")]
-        let pair = crate::sync::game::video_wake_is_pair(
+        let pair = crate::sync::video_draw::video_wake_is_pair(
             self.requested_fps(),
             self.display_hz,
             self.vsync_enabled(),
@@ -814,13 +823,20 @@ impl AppController {
         })
     }
 
+    /// Applies the saved VSync choice to the session window's display
+    /// link and to the pacing queue, without waiting for the next draw.
+    fn sync_video_presentation(&mut self) {
+        self.stream.video_draw.set_unsynced_video(!self.vsync_enabled());
+        self.video_pacer.set_unsynced(!self.vsync_enabled());
+    }
+
     /// Pass `now` when the update changed a picture. Anything else can wait for
     /// the next picture while a game streams, so that it does not use up a
     /// display refresh to draw the same picture again.
     fn notify_ui(&self, now: bool, cx: &mut Context<Self>) {
         // Only measured on macOS.
         let wait = cfg!(target_os = "macos")
-            && self.can_draw_game()
+            && self.can_draw_video()
             && self.stream.next_picture_is_near(Instant::now());
         if now || !wait {
             cx.notify();
@@ -854,7 +870,7 @@ impl AppController {
                     ctrl.notify_ui(pruned || ctrl.presented_frames != shown, cx);
                     // Health can release a decoded picture that waited for its
                     // epoch, before the frame pump gets to it.
-                    ctrl.game_wake(ctrl.stream.last_decode != last, cx)
+                    ctrl.video_wake(ctrl.stream.last_decode != last, cx)
                 }) else {
                     break;
                 };
@@ -1493,7 +1509,6 @@ impl AppController {
             sync.set_effective_mode(next, now);
             self.sync_snapshot = sync.snapshot(now, NativeBridge::mach_now_ns());
         }
-        if next != EffectiveSyncMode::Game { self.stream.game_draw.clear(); }
         if next != EffectiveSyncMode::Media {
             if let Some((frame, held_ms)) = self.video_pacer.flush_to_latest(now) {
                 self.present_incoming_frame(frame, held_ms);
@@ -1590,7 +1605,6 @@ impl AppController {
                 false
             }
         };
-        if changed { self.stream.game_draw.clear(); }
         if changed && next != EffectiveSyncMode::Media {
             // Instant low-latency return without reconnect, decoder restart, or forced keyframe.
             if let Some((frame, held_ms)) = self.video_pacer.flush_to_latest(now) {
@@ -1784,19 +1798,30 @@ impl AppController {
 
     }
 
-    fn can_draw_game(&self) -> bool {
-        self.network_video_active()
-            && !self.stream.visibility.suspended()
-            && self.stream.epoch().is_some()
-            && self.mode_classifier.effective_mode() == EffectiveSyncMode::Game
+    fn can_draw_video(&self) -> bool {
+        crate::sync::video_draw::video_early_draw_eligible(
+            self.network_video_active(),
+            self.stream.visibility.suspended(),
+            self.stream.epoch().is_some(),
+        )
     }
 
     pub(super) fn draw_paced_frame(&mut self, window: &mut Window) {
-        self.stream.game_draw.observe(window, self.can_draw_game());
+        self.stream.video_draw.observe(window, self.can_draw_video());
         // Keep the session window's display link in step with the saved
         // choice, including a change made while the session is running.
-        self.stream.game_draw.set_unsynced_video(!self.vsync_enabled());
-        if let Some((frame, held_ms)) = self.video_pacer.pop_for_display(Instant::now()) {
+        self.sync_video_presentation();
+        self.stream
+            .video_draw
+            .set_frame_rate_range_for_hz(self.display_hz);
+        let popped = if self.vsync_enabled() {
+            self.video_pacer.pop_for_display(Instant::now())
+        } else {
+            // Release at hold expiry instead of quantizing to a refresh;
+            // the audio-sync hold itself is unchanged.
+            self.video_pacer.pop_due(Instant::now())
+        };
+        if let Some((frame, held_ms)) = popped {
             self.present_incoming_frame(frame, held_ms);
         }
         if !self.video_pacer.is_empty() {

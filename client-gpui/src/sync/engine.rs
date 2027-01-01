@@ -741,6 +741,11 @@ pub struct VideoPacingQueue<T> {
     slot: Option<Instant>,
     /// Newest frame between two slots. Shown if nothing follows it.
     spare: Option<PacedVideoFrame<T>>,
+    /// DeskPane modification. With VSync off, frames are not thinned to
+    /// refresh slots or held back as spares; they release at their hold
+    /// expiry (`pop_due`), keeping the audio-sync hold but not the
+    /// refresh quantization.
+    unsynced: bool,
 }
 
 impl<T> Default for VideoPacingQueue<T> {
@@ -752,6 +757,7 @@ impl<T> Default for VideoPacingQueue<T> {
             arrivals: VecDeque::with_capacity(ARRIVALS),
             slot: None,
             spare: None,
+            unsynced: false,
         }
     }
 }
@@ -763,6 +769,23 @@ impl<T> VideoPacingQueue<T> {
     pub fn set_refresh(&mut self, refresh: Duration) {
         self.refresh = refresh;
         self.slot = None;
+    }
+
+    /// Enables or disables unsynced release. Enabling promotes any held
+    /// spare into the queue so it is not stranded.
+    pub fn set_unsynced(&mut self, unsynced: bool) {
+        if unsynced && !self.unsynced {
+            if let Some(spare) = self.spare.take() {
+                self.queue.push_back(spare);
+            }
+            self.slot = None;
+        }
+        self.unsynced = unsynced;
+    }
+
+    /// Whether the front frame's hold has expired.
+    pub fn has_due(&self, now: Instant) -> bool {
+        self.queue.front().is_some_and(|front| front.release_at <= now)
     }
 
     /// Above 60 fps or 60 Hz the longest hold needs more frames. Releasing
@@ -849,7 +872,8 @@ impl<T> VideoPacingQueue<T> {
         };
         // Thin before queueing, evenly and at one frame per refresh. Otherwise
         // surplus frames fill the queue and everything behind them gets late.
-        if self.surplus(now) {
+        // Unsynced frames skip thinning: they release at hold expiry.
+        if !self.unsynced && self.surplus(now) {
             let slot = self.slot.unwrap_or_else(|| self.thin());
             if adjusted_release + self.refresh / 32 < slot {
                 self.spare = Some(item);
@@ -1165,5 +1189,39 @@ mod tests {
         let (frame, held_ms) = q.pop_due(t0 + Duration::from_millis(55)).unwrap();
         assert_eq!(frame, 100);
         assert!(held_ms >= 50.0);
+    }
+
+    #[test]
+    fn unsynced_pacing_keeps_frames_and_releases_at_hold_expiry() {
+        let mut q = VideoPacingQueue::default();
+        q.set_unsynced(true);
+        let t0 = Instant::now();
+        // Arrive faster than the 60 Hz refresh; synced pacing would thin
+        // these to one per refresh and park the rest as spares.
+        for seq in 1..=8u32 {
+            q.push(seq, 1, t0 + Duration::from_millis(seq as u64 * 2), 10.0);
+        }
+        assert_eq!(q.len(), 8);
+        assert!(!q.has_due(t0 + Duration::from_millis(10)));
+        assert!(q.has_due(t0 + Duration::from_millis(12)));
+        // The hold still applies: nothing due before it expires.
+        assert!(q.pop_due(t0 + Duration::from_millis(11)).is_none());
+        // The newest due frame wins; older due frames coalesce.
+        let (frame, _) = q.pop_due(t0 + Duration::from_millis(26)).unwrap();
+        assert_eq!(frame, 8);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn enabling_unsynced_promotes_a_held_spare() {
+        let mut q = VideoPacingQueue::default();
+        let t0 = Instant::now();
+        for seq in 1..=20u32 {
+            q.push(seq, 1, t0 + Duration::from_millis(seq as u64 * 2), 0.0);
+        }
+        assert!(!q.is_empty());
+        q.set_unsynced(true);
+        let (frame, _) = q.pop_due(t0 + Duration::from_millis(100)).unwrap();
+        assert_eq!(frame, 20);
     }
 }

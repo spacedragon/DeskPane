@@ -6,18 +6,18 @@ use objc2::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 pub use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
-
-/// Ask a display link for the display's native rate instead of the
-/// `(0, 0, 0)` default, which lets macOS throttle a ProMotion panel to
-/// 60 Hz while it judges the content static. A 60 Hz panel clamps this
-/// hint to its own rate, so one range is safe on every display. Applied
-/// in [`DisplayLink::attach`], which [`DisplayLink::recreate`] also uses,
-/// so a window moved between displays rebinds with the hint in place.
-fn promoted_frame_rate_range() -> CAFrameRateRange {
-    CAFrameRateRange::new(1.0, 120.0, 120.0)
-}
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+
+/// Frame-rate range for a display link on a display refreshing at `hz`.
+/// Asking for the display's own rate instead of the `(0, 0, 0)` default
+/// keeps macOS from throttling a ProMotion panel to 60 Hz while it
+/// judges the content static. Returns `None` when the rate is unknown
+/// (`0`), so the link keeps the system default instead of guessing.
+/// Only video windows call this; ordinary windows never set a range.
+pub fn frame_rate_range_for_hz(hz: u32) -> Option<CAFrameRateRange> {
+    (hz > 0).then(|| CAFrameRateRange::new(1.0, hz as f32, hz as f32))
+}
 
 struct DisplayLinkTargetIvars {
     callback: Box<dyn Fn()>,
@@ -63,6 +63,9 @@ pub struct DisplayLink {
     link: Retained<CADisplayLink>,
     target: Retained<DisplayLinkTarget>,
     invalidated: Cell<bool>,
+    /// Video windows only. Reapplied by [`Self::recreate`], so a window
+    /// moved between displays keeps the range its owner last set.
+    frame_rate_range: Cell<Option<CAFrameRateRange>>,
     _main_thread: MainThreadMarker,
 }
 
@@ -94,11 +97,12 @@ impl DisplayLink {
         callback: impl Fn() + 'static,
     ) -> Self {
         let target = DisplayLinkTarget::new(main_thread, callback);
-        let link = Self::attach(&target, paused, create);
+        let link = Self::attach(&target, paused, None, create);
         Self {
             link,
             target,
             invalidated: Cell::new(false),
+            frame_rate_range: Cell::new(None),
             _main_thread: main_thread,
         }
     }
@@ -106,10 +110,13 @@ impl DisplayLink {
     fn attach(
         target: &DisplayLinkTarget,
         paused: bool,
+        frame_rate_range: Option<CAFrameRateRange>,
         create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
     ) -> Retained<CADisplayLink> {
         let link = create(target, sel!(displayLinkFired:));
-        link.setPreferredFrameRateRange(promoted_frame_rate_range());
+        if let Some(range) = frame_rate_range {
+            link.setPreferredFrameRateRange(range);
+        }
         link.setPaused(paused);
         // SAFETY: `DisplayLinkTarget` is main-thread-only, so this runs on the
         // main thread, and the main run loop outlives the link.
@@ -124,8 +131,24 @@ impl DisplayLink {
             return;
         }
         let paused = self.is_paused();
+        let frame_rate_range = self.frame_rate_range.get();
         self.link.invalidate();
-        self.link = Self::attach(&self.target, paused, create);
+        self.link = Self::attach(&self.target, paused, frame_rate_range, create);
+    }
+
+    /// Sets the frame-rate range for the display refreshing at `hz`, or
+    /// clears it when `hz` is unknown. The stored value survives
+    /// [`Self::recreate`]; `None` leaves the system default in place.
+    pub fn set_frame_rate_range_for_hz(&self, hz: u32) {
+        let range = frame_rate_range_for_hz(hz);
+        self.frame_rate_range.set(range);
+        if let Some(range) = range {
+            self.link.setPreferredFrameRateRange(range);
+        }
+    }
+
+    pub fn frame_rate_range(&self) -> Option<CAFrameRateRange> {
+        self.frame_rate_range.get()
     }
 
     /// Starts delivering vsync ticks for the main display on iOS/iPadOS.
@@ -173,6 +196,7 @@ pub struct DisplayLinkDebugState {
     pub paused: bool,
     pub woken: bool,
     pub unsynced_video: bool,
+    pub frame_rate_range: Option<CAFrameRateRange>,
 }
 
 #[derive(Default)]
@@ -235,6 +259,9 @@ impl FrameDemand {
 struct FrameSource {
     demand: FrameDemand,
     draw: Box<dyn Fn()>,
+    /// This window's link, once `DisplayLinkFrames::new` has created it,
+    /// so an early-frame token can set its frame-rate range.
+    link: RefCell<Option<Rc<RefCell<DisplayLink>>>>,
 }
 
 thread_local! {
@@ -289,6 +316,17 @@ impl EarlyFrame {
         }
     }
 
+    /// Sets the frame-rate range of this token's window for a display
+    /// refreshing at `hz`, or clears it when `hz` is unknown. Other
+    /// windows' links are untouched.
+    pub fn set_frame_rate_range_for_hz(self, hz: u32) {
+        if let Some(source) = self.0.upgrade() {
+            if let Some(link) = source.link.borrow().as_ref() {
+                link.borrow().set_frame_rate_range_for_hz(hz);
+            }
+        }
+    }
+
     fn draw(self, extra: bool) {
         let Some(source) = self.0.upgrade() else {
             return;
@@ -316,7 +354,7 @@ impl EarlyFrame {
 /// The link pauses after any tick in which GPUI neither presented nor asked for
 /// another frame, so an idle window receives no callbacks.
 pub struct DisplayLinkFrames {
-    link: RefCell<DisplayLink>,
+    link: Rc<RefCell<DisplayLink>>,
     source: Rc<FrameSource>,
 }
 
@@ -329,14 +367,16 @@ impl DisplayLinkFrames {
         let source = Rc::new(FrameSource {
             demand: FrameDemand::default(),
             draw: Box::new(callback),
+            link: RefCell::new(None),
         });
         let tick = source.clone();
-        Self {
-            link: RefCell::new(DisplayLink::new_paused(main_thread, create, move || {
-                tick.tick()
-            })),
-            source,
-        }
+        let link = Rc::new(RefCell::new(DisplayLink::new_paused(
+            main_thread,
+            create,
+            move || tick.tick(),
+        )));
+        *source.link.borrow_mut() = Some(link.clone());
+        Self { link, source }
     }
 
     pub fn resume(&self) {
@@ -407,6 +447,10 @@ impl DisplayLinkFrames {
         pause
     }
 
+    pub fn set_frame_rate_range_for_hz(&self, hz: u32) {
+        self.link.borrow().set_frame_rate_range_for_hz(hz);
+    }
+
     pub fn debug_state(&self) -> DisplayLinkDebugState {
         DisplayLinkDebugState {
             attached: !self.link.borrow().is_invalidated(),
@@ -414,6 +458,7 @@ impl DisplayLinkFrames {
             paused: self.link.borrow().is_paused(),
             woken: self.source.demand.woken.get(),
             unsynced_video: self.source.demand.is_unsynced_video(),
+            frame_rate_range: self.link.borrow().frame_rate_range(),
         }
     }
 }
@@ -434,6 +479,7 @@ mod tests {
                 source.demand.begin_frame();
                 source.demand.presented.set(true);
             }),
+            link: RefCell::new(None),
         })
     }
 
@@ -572,12 +618,62 @@ mod tests {
     }
 
     #[test]
-    fn promoted_range_requests_the_native_rate_without_forcing_minimum() {
-        let range = promoted_frame_rate_range();
-        assert_eq!(
-            (range.minimum, range.maximum, range.preferred),
-            (1.0, 120.0, 120.0)
-        );
+    fn frame_rate_range_follows_the_current_display_and_keeps_unknown_default() {
+        assert_eq!(frame_rate_range_for_hz(0), None);
+        for (hz, expected) in [(59, 59.0), (60, 60.0), (120, 120.0), (144, 144.0), (240, 240.0)] {
+            let range = frame_rate_range_for_hz(hz).expect("known rate");
+            assert_eq!(
+                (range.minimum, range.maximum, range.preferred),
+                (1.0, expected, expected),
+                "hz {hz}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsynced_video_is_scoped_to_one_window() {
+        let first = video_source(Rc::new(Cell::new(0)));
+        let second = video_source(Rc::new(Cell::new(0)));
+        let first_token = EarlyFrame(Rc::downgrade(&first));
+        first_token.clone().set_unsynced_video(true);
+        assert!(first.demand.is_unsynced_video());
+        assert!(!second.demand.is_unsynced_video());
+        // Setting a range on a source with no live link is a no-op.
+        first_token.set_frame_rate_range_for_hz(144);
+    }
+
+    #[test]
+    fn ninety_wakes_in_one_tick_submit_once_synced_and_ninety_times_unsynced() {
+        // Synthetic 90 fps input on a 60 Hz display: one tick interval,
+        // ninety wakes, no tick in between. The draw count is the
+        // submission count; actual display rate is decided downstream
+        // by the panel and is not asserted here.
+        let count = Rc::new(Cell::new(0));
+        let window = video_source(count.clone());
+        let token = EarlyFrame(Rc::downgrade(&window));
+        window.demand.active.set(true);
+        for _ in 0..90 {
+            window.demand.wake();
+            token.clone().request_video();
+        }
+        assert_eq!(count.get(), 2);
+        token.clone().set_unsynced_video(true);
+        for _ in 0..90 {
+            window.demand.wake();
+            token.clone().request_video();
+        }
+        assert_eq!(count.get(), 92);
+    }
+
+    #[test]
+    fn unsynced_video_does_not_draw_when_inactive() {
+        let count = Rc::new(Cell::new(0));
+        let window = video_source(count.clone());
+        let token = EarlyFrame(Rc::downgrade(&window));
+        token.clone().set_unsynced_video(true);
+        window.demand.wake();
+        token.request_video();
+        assert_eq!(count.get(), 0);
     }
 
     #[test]

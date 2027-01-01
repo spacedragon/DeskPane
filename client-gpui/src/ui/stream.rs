@@ -210,7 +210,7 @@ enum DecoderWindow {
 
 pub(super) struct Stream {
     pub visibility: Visibility,
-    pub game_draw: crate::sync::game::GameDraw,
+    pub video_draw: crate::sync::video_draw::VideoDraw,
     rebuilding: Option<Rebuild>,
     capture_blocked: bool,
     last_rebuild: Option<Rebuild>,
@@ -264,7 +264,7 @@ impl Default for Stream {
     fn default() -> Self {
         Self {
             visibility: Default::default(),
-            game_draw: Default::default(),
+            video_draw: Default::default(),
             rebuilding: None,
             capture_blocked: false,
             last_rebuild: None,
@@ -469,7 +469,7 @@ impl Stream {
     pub fn clear_source(&mut self) {
         self.desktop_size = None;
         self.reset_rates();
-        self.game_draw.clear();
+        self.video_draw.clear();
         self.health = None;
         self.display.lock().recovering = None;
         self.rejected = None;
@@ -500,7 +500,7 @@ impl Stream {
         self.metrics_at = None;
         self.host = None;
         self.repair_decoder_window();
-        self.game_draw.clear();
+        self.video_draw.clear();
         crate::bridge::display::trace_surface(None);
         self.behind = None;
         // Retire the callback target, not the counters already measured in
