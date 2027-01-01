@@ -482,6 +482,86 @@ fn check_viewer_takeover(
 }
 
 #[test]
+fn a_desktop_joining_a_paused_host_can_cancel_before_resume() {
+    for redial in [false, true] {
+        for picture in [false, true] {
+            for cancel in [false, true] {
+                check_paused_handshake(redial, picture, cancel);
+            }
+        }
+    }
+}
+
+fn check_paused_handshake(redial: bool, picture: bool, cancel: bool) {
+    use crate::ui::session_window::control_action;
+    offline(|c, cx, net| {
+        c.auto_reconnect = true;
+        let host = Host::new();
+        wait(host.runtime.set_control_enabled(false)).unwrap();
+        let host = if redial {
+            // Redial belongs to an already open session window.
+            c.retry_host_connection();
+            let old = {
+                let (link, _) = net.accept(c, cx, host, 120_000);
+                link.wire.host
+            };
+            disconnected(c, cx, net);
+            wait(async {
+                while old.runtime.active_session_client_id.lock().await.is_some() {
+                    tokio::task::yield_now().await;
+                }
+            });
+            advance_retry(c, 4);
+            old
+        } else {
+            c.lifecycle.session_open = false;
+            c.lifecycle.desired_control_state = Mode::ViewOnly;
+            c.open_or_focus_session_window(Mode::Controlling, cx);
+            host
+        };
+        c.input_controller.set_video_signal_active(picture);
+        let (mut link, welcome) = net.accept(c, cx, host, 120_000);
+        assert!(!welcome.control_enabled && !c.input_controller.is_forwarding_active());
+        assert_eq!(c.input_controller.video_signal_active, picture);
+        let action = control_action(c);
+        assert_eq!(action, (tr::switch_view(), Some(Mode::ViewOnly)), "redial={redial} picture={picture}");
+        if cancel {
+            c.set_control_state(action.1.unwrap());
+            let off = link.next();
+            assert!(matches!(&off, MessageBody::ControlState(s) if !s.active && s.reason == "user_toggle"));
+            link.wire.exchange([off]);
+        }
+        wait(link.wire.host.runtime.set_control_enabled(true)).unwrap();
+        for frame in link.wire.exchange([]) {
+            wait(write_message(&mut link.peer, &WireMessage::v1(frame))).unwrap();
+        }
+        while !c.host_control_enabled {
+            c.handle_host_event(wait(net.events.recv()).unwrap(), cx);
+        }
+        assert_eq!(c.input_controller.is_forwarding_active(), picture && !cancel);
+        if !picture {
+            let ready = c.input_controller.set_video_signal_active(true);
+            c.send_control(ready);
+        }
+        if !cancel {
+            assert_eq!(link.take_control().reason, "ready");
+        }
+        for pressed in [true, false] {
+            let (keys, _) = c.input_controller.handle_key(KeyCode::KeyA, pressed, false);
+            assert_eq!(keys.is_empty(), cancel);
+            c.host_client.send_batch(keys);
+            if !cancel {
+                let key = link.next();
+                link.wire.exchange([key]);
+            }
+        }
+        let typed = link.wire.host.desktop.recorded_inputs().into_iter()
+            .filter(|input| matches!(input, RecordedInput::Key { key: KeyCode::KeyA, .. })).count();
+        assert_eq!(typed, if cancel { 0 } else { 2 });
+    });
+}
+
+#[test]
 fn a_paused_controller_can_cancel_before_the_host_resumes() {
     use crate::ui::session_window::control_action;
     for (picture, cancel) in [(false, true), (true, true), (false, false), (true, false)] {

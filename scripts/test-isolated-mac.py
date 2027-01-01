@@ -206,6 +206,7 @@ CASES = {
         "desktop_cursor_follows_presented_pixels_across_auto_scene_changes",
         "a_viewer_needs_a_presented_picture_and_a_new_click_to_take_over",
         "a_paused_controller_can_cancel_before_the_host_resumes",
+        "a_desktop_joining_a_paused_host_can_cancel_before_resume",
         "first_connection_without_a_grant_offers_one_explicit_takeover",
         "automatic_redial_cannot_reclaim_control_from_an_application",
         "a_full_decode_cycle_without_a_draw_cannot_renew_an_expired_receipt",

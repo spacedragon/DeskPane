@@ -42,12 +42,21 @@ impl Net {
         let session = Box::pin(tokio::task::unconstrained(handle_connection(server, host.runtime.clone())));
         let mut wire =
             Wire { host, peer: end, session, marker: 0, epoch: 1, local: Fake::default(), events: self.events.clone() };
-        let mut seen = wire.exchange([hello]);
-        assert_eq!(seen.len(), 1, "{seen:?}");
-        let Some(MessageBody::Welcome(mut welcome)) = seen.pop() else { panic!() };
+        let mut seen = wire.exchange([hello]).into_iter();
+        let Some(MessageBody::Welcome(mut welcome)) = seen.next() else { panic!() };
+        // Forward an initial Host pause in wire order, before processing any
+        // later policy changes. A different controller gets no such notice.
+        let pause = seen.next();
+        assert!(seen.next().is_none());
         welcome.heartbeat_interval_ms = 60_000;
         welcome.heartbeat_timeout_ms = timeout_ms;
         wait(write_message(&mut peer, &WireMessage::v1(MessageBody::Welcome(welcome.clone())))).unwrap();
+        if let Some(frame) = &pause {
+            assert!(!welcome.control_enabled && !wait(wire.host.runtime.state.lock()).control_enabled);
+            assert!(matches!(frame, MessageBody::ControlState(s)
+                if !s.active && s.reason == "host_paused" && s.text_control_epoch.is_none()));
+            wait(write_message(&mut peer, &WireMessage::v1(frame.clone()))).unwrap();
+        }
         // The only heartbeat. The controller has not sent anything before it.
         assert!(matches!(wait(read_message(&mut peer)).unwrap().unwrap().body, MessageBody::Ping(_)));
         loop {
@@ -59,6 +68,9 @@ impl Net {
             }
         }
         assert!(c.host_link().is_connected());
+        while pause.is_some() && !c.host_control_paused {
+            c.handle_host_event(wait(self.events.recv()).unwrap(), cx);
+        }
         (Link { peer, wire }, welcome)
     }
 }

@@ -2738,6 +2738,20 @@ async fn handle_control_session<S>(
         return;
     }
 
+    // Welcome alone cannot distinguish a reserved desktop during a Host
+    // pause from a different controller. Send the initial policy before
+    // any transitions queued since the handshake snapshot.
+    if !host_control_enabled && desktop_has_control && hello.capabilities.control_state {
+        let paused = WireMessage::v1(MessageBody::ControlState(ControlState {
+            text_control_epoch: None,
+            active: false,
+            reason: "host_paused".into(),
+        }));
+        if write_message(stream, &paused).await.is_err() {
+            return;
+        }
+    }
+
     tracing::info!(
         session_id = %session_id,
         client_id = %hello.client_id,

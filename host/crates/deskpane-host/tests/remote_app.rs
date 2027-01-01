@@ -2470,6 +2470,30 @@ async fn failed_release_survives_disconnect_and_fences_new_desktop_and_app_grant
 }
 
 #[tokio::test]
+async fn a_paused_desktop_announces_its_reserved_slot_only_to_reporting_clients() {
+    for reporting in [false, true] {
+        let (rt, _, _) = make_runtime();
+        rt.set_control_enabled(false).await.unwrap();
+        let mut client = spawn_session(rt.clone());
+        let mut hello = desktop_hello("mac-a", "tok-a");
+        let MessageBody::Hello(h) = &mut hello.body else { unreachable!() };
+        h.capabilities.control_state = reporting;
+        write_message(&mut client, &hello).await.unwrap();
+        assert!(matches!(recv(&mut client).await, MessageBody::Welcome(w) if !w.control_enabled));
+        let ping = WireMessage::v1(MessageBody::Ping(Ping { seq: 1, sent_at_ms: 0 }));
+        write_message(&mut client, &ping).await.unwrap();
+        if reporting {
+            assert!(matches!(recv(&mut client).await, MessageBody::ControlState(s)
+                if !s.active && s.reason == "host_paused" && s.text_control_epoch.is_none()));
+        }
+        assert!(matches!(recv(&mut client).await, MessageBody::Pong(p) if p.seq == 1));
+        rt.set_control_enabled(true).await.unwrap();
+        assert!(matches!(recv(&mut client).await, MessageBody::ControlState(s)
+            if s.active && s.reason == "ready"));
+    }
+}
+
+#[tokio::test]
 async fn resumed_desktop_rejects_a_frame_started_while_paused() {
     use tokio::io::AsyncWriteExt;
     let (rt, _, desktop) = make_runtime();
