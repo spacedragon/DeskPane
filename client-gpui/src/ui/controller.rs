@@ -74,6 +74,7 @@ pub struct AppNotice {
     pub level: NoticeLevel,
     pub message: String,
     pub created_at: Instant,
+    control_wait: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5023,6 +5024,12 @@ impl AppController {
     }
 
     pub fn sync_native_control_hooks(&mut self) {
+        // A newer notice can replace the hint before the picture or grant arrives.
+        if self.session_toast.as_ref().is_some_and(|toast| toast.control_wait)
+            && !self.start_control_waits_for_picture()
+        {
+            self.session_toast = None;
+        }
         self.sync_clipboard_access();
         let controlling = self.effective_control_state() == ControlState::Controlling;
         self.cursor_state.host_connected = self.lifecycle.host_link.is_connected();
@@ -5122,6 +5129,7 @@ impl AppController {
                 level,
                 message,
                 created_at: Instant::now(),
+                control_wait: false,
             },
         );
         self.notices.truncate(20);
@@ -5132,6 +5140,7 @@ impl AppController {
             level,
             message: message.into(),
             created_at: Instant::now(),
+            control_wait: false,
         });
     }
 
@@ -5192,7 +5201,12 @@ impl AppController {
         }
         // Reopening a viewer must not arm a takeover before its first picture.
         if control_mode == ControlState::Controlling && self.start_control_waits_for_picture() {
-            self.push_session_toast(NoticeLevel::Info, tr::waiting_frame());
+            self.session_toast = Some(AppNotice {
+                level: NoticeLevel::Info,
+                message: tr::waiting_frame().into(),
+                created_at: Instant::now(),
+                control_wait: true,
+            });
             self.show_session_window(cx);
             return;
         }

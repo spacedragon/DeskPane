@@ -483,17 +483,23 @@ fn cursor_handoffs(page: &mut Page, host: &mut Host) {
         // The mock producer sends statuses only. Model the next presentation
         // at the same boundary the decoder uses for the first usable picture.
         assert!(c.input_controller.set_video_signal_active(true).is_empty());
+        c.sync_native_control_hooks();
     });
     wait(page, Duration::from_millis(100));
     page.ctrl.read_with(page.cx, |c, _| {
         assert_eq!(c.desired_control_state(), ControlState::ViewOnly);
         assert!(!c.host_control_enabled && !c.input_controller.user_control_enabled);
+        assert!(c.session_toast.is_none(), "{:?}", c.session_toast);
     });
     assert!(!grant.borrow().read_only);
     assert_eq!(registry.controller_client_id().as_deref(), Some("other"));
     open(page, ControlState::Controlling);
     expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, RemoteOnly, LocalSynced]);
     assert!(grant.borrow().read_only);
+    page.ctrl.read_with(page.cx, |c, _| {
+        assert!(c.host_control_enabled);
+        assert!(c.session_toast.is_none(), "{:?}", c.session_toast);
+    });
     assert_eq!(video.starts.load(SeqCst), 1);
     assert_eq!(video.stops.load(SeqCst), 0);
 

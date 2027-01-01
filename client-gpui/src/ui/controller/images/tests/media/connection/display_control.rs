@@ -393,11 +393,18 @@ fn display_edits_apply_saved_replace_only_to_a_resumed_extension_once() {
 
 #[test]
 fn a_viewer_needs_a_presented_picture_and_a_new_click_to_take_over() {
-    check_viewer_takeover(|c, _| c.set_control_state(Mode::Controlling));
-    check_viewer_takeover(|c, cx| c.open_or_focus_session_window(Mode::Controlling, cx));
+    let open = |c: &mut AppController, cx: &mut Cx<'_, AppController>| {
+        c.open_or_focus_session_window(Mode::Controlling, cx);
+    };
+    check_viewer_takeover(|c, _| c.set_control_state(Mode::Controlling), None);
+    check_viewer_takeover(open, None);
+    check_viewer_takeover(open, Some("newer warning"));
 }
 
-fn check_viewer_takeover(start_control: impl Fn(&mut AppController, &mut Cx<'_, AppController>)) {
+fn check_viewer_takeover(
+    start_control: impl Fn(&mut AppController, &mut Cx<'_, AppController>),
+    replacement: Option<&str>,
+) {
     use crate::bridge::display::SurfaceEvent::{Committed, Presented};
     offline(|c, cx, _| wait(async {
         let (_, events) = display_client(c);
@@ -440,6 +447,10 @@ fn check_viewer_takeover(start_control: impl Fn(&mut AppController, &mut Cx<'_, 
         late(Presented(1.));
         c.on_periodic_tick(1);
         assert!(!c.input_controller.video_signal_active);
+        if let Some(message) = replacement {
+            assert_eq!(c.session_toast.as_ref().unwrap().message, tr::waiting_frame());
+            c.push_session_toast(NoticeLevel::Warning, message);
+        }
         c.set_session_window_focused(true);
         let registry = &host.runtime.remote_apps;
         let (_guard, grant, _cancel) = registry.register_app(
@@ -450,6 +461,10 @@ fn check_viewer_takeover(start_control: impl Fn(&mut AppController, &mut Cx<'_, 
         c.on_periodic_tick(1);
         assert!(c.input_controller.video_signal_active);
         assert!(!c.start_control_waits_for_picture());
+        assert!(c.session_toast.as_ref().is_none_or(|t| t.message != tr::waiting_frame()));
+        if let Some(message) = replacement {
+            assert_eq!(c.session_toast.as_ref().unwrap().message, message);
+        }
         traffic.exchange(&mut desk, c, cx, &events).await;
         assert_eq!((traffic.waiting, traffic.takeovers), (0, 0));
         assert_eq!(registry.controller_client_id().as_deref(), Some("third"));
@@ -462,6 +477,7 @@ fn check_viewer_takeover(start_control: impl Fn(&mut AppController, &mut Cx<'_, 
         assert_eq!(traffic.takeovers, 1);
         assert_eq!(registry.controller_client_id().as_deref(), Some("client"));
         assert!(grant.borrow().read_only && c.input_controller.is_forwarding_active());
+        assert!(c.session_toast.as_ref().is_none_or(|t| t.message != tr::waiting_frame()));
     }));
 }
 
