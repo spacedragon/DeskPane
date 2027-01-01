@@ -1897,53 +1897,172 @@ fn a_new_monitor_does_not_erase_an_edit_when_database_restore_is_refused() {
     }
 }
 
-/// Reject only the new baseline after the database brings the primary back.
-struct RefuseFallback(FileLedger);
+/// Inject faults at the pending write or the first readback with a primary.
+struct RestoreLedger {
+    file: FileLedger,
+    fail_readbacks: usize,
+    block_pending: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+}
 
-impl Ledger for RefuseFallback {
+impl Ledger for RestoreLedger {
     fn enabled(&mut self) -> io::Result<bool> {
-        self.0.enabled()
+        self.file.enabled()
     }
 
     fn record(&mut self, enabled: bool) -> io::Result<()> {
-        self.0.record(enabled)
+        self.file.record(enabled)
     }
 
     fn saved(&mut self) -> io::Result<Option<Saved>> {
-        self.0.saved()
+        self.file.saved()
     }
 
     fn save(&mut self, saved: Option<&Saved>) -> io::Result<()> {
-        if saved.and_then(|s| s.fallback.as_ref()).is_some_and(|all| all.iter().any(|o| o.primary)) {
+        if self.fail_readbacks > 0 && saved.and_then(|s| s.fallback.as_ref()).is_some_and(|all| all.iter().any(|o| o.primary)) {
+            self.fail_readbacks -= 1;
             return Err(io::Error::other("cannot store the new fallback"));
         }
-        self.0.save(saved)
+        self.file.save(saved)?;
+        if saved.is_some_and(|s| s.applied.is_none() && s.fallback.is_none()) {
+            if let Some((entered, resume)) = self.block_pending.take() {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn cancelling_a_retry_during_invalidation_preserves_the_last_observation() {
+    for restart in [false, true] {
+        let mock = two_monitors();
+        let mut expected = physical_before(&mock);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("virtual_display.json");
+        let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+        let mut m = start();
+        let now = Instant::now();
+        let mode = Some(DisplayMode::new(2560, 1440, 60));
+        let active = m.request_in("mac", 1, mode, VirtualDisplayLayout::ReplaceOnly, now);
+        assert_eq!(active.state, VirtualDisplayState::Active);
+        mock.state().physical[0].y = 120;
+        mock.state().fail_restore = 2;
+        mock.state().fail_database = 1;
+        let failed = m.request("mac", mode, now);
+        assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+        let observed = physical_before(&mock);
+        let grant = DisplayGrant::default();
+        grant.set(true);
+        m.request = Some(RequestState { control: grant.control.clone(), epoch: grant.epoch.clone(), at: 0 });
+        let (entered, writing) = std::sync::mpsc::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        m.ledger = Box::new(RestoreLedger {
+            file: FileLedger(path.clone()), fail_readbacks: 0, block_pending: Some((entered, blocked)),
+        });
+        std::thread::scope(|scope| {
+            let retry = scope.spawn(|| m.request("mac", mode, now));
+            writing.recv_timeout(Duration::from_secs(5)).unwrap();
+            grant.set(false);
+            resume.send(()).unwrap();
+            assert_eq!(retry.join().unwrap().state, VirtualDisplayState::Failed);
+        });
+        m.request = None;
+        assert_eq!(mock.state().restores, ["record", "record", "database"]);
+        assert_eq!(physical_before(&mock), observed);
+        let pending = FileLedger(path.clone()).saved().unwrap().unwrap();
+        mock.state().physical[0].y = 240;
+        expected[1].y = 240;
+        if restart {
+            drop(m);
+            assert!(start().recover().unwrap());
+        } else {
+            m.tick(now + CLEANUP_RETRY * 2);
+            assert_eq!(physical_before(&mock), expected);
+            assert!(FileLedger(path.clone()).saved().unwrap().is_none());
+            m.shutdown();
+        }
+        assert_eq!(physical_before(&mock), expected);
+        assert_eq!(pending.fallback, Some(observed));
+        assert!(!mock.state().enabled);
+        assert!(FileLedger(path).saved().unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_transient_read_failure_after_a_complete_restore_does_not_replay_it() {
+    for restart in [false, true] {
+        let mock = two_monitors();
+        let mut expected = physical_before(&mock);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("virtual_display.json");
+        let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+        let mut m = start();
+        let now = Instant::now();
+        let mode = Some(DisplayMode::new(2560, 1440, 60));
+        assert_eq!(m.request_in("mac", 1, mode, VirtualDisplayLayout::ReplaceOnly, now).state, VirtualDisplayState::Active);
+        mock.state().fail_restore = 2;
+        mock.state().fail_after_database = Some(mock::ReadFailure::Outputs);
+        let removed = m.request("mac", None, now);
+        assert_eq!(physical_before(&mock), expected);
+        mock.state().physical[1].y = 240;
+        expected[1].y = 240;
+        if restart {
+            drop(m);
+            start().recover().unwrap();
+        } else {
+            m.tick(now + CLEANUP_RETRY * 2);
+        }
+        assert_eq!(physical_before(&mock), expected);
+        assert_eq!(removed.state, VirtualDisplayState::Off);
+        assert!(!mock.state().enabled);
+        assert!(FileLedger(path).saved().unwrap().is_none());
     }
 }
 
 #[test]
 fn unavailable_output_readback_does_not_reuse_the_previous_fallback() {
-    retry_with_missing_baseline(Some(mock::ReadFailure::Outputs));
+    retry_with_missing_baseline(Some(mock::ReadFailure::Outputs), false);
 }
 
 #[test]
 fn unavailable_connection_readback_does_not_reuse_the_previous_fallback() {
-    retry_with_missing_baseline(Some(mock::ReadFailure::Connected));
+    retry_with_missing_baseline(Some(mock::ReadFailure::Connected), false);
 }
 
 #[test]
 fn a_failed_fallback_write_cannot_revive_the_old_baseline_after_a_crash() {
-    retry_with_missing_baseline(None);
+    retry_with_missing_baseline(None, false);
 }
 
-fn retry_with_missing_baseline(read: Option<mock::ReadFailure>) {
+#[test]
+fn a_failed_connection_query_preserves_a_later_edit_to_a_third_monitor() {
+    retry_with_missing_baseline(Some(mock::ReadFailure::Connected), true);
+}
+
+#[test]
+fn a_transient_fallback_write_failure_preserves_a_later_edit_across_restart() {
+    retry_with_missing_baseline(None, true);
+}
+
+fn retry_with_missing_baseline(read: Option<mock::ReadFailure>, edit_third: bool) {
     for restart in [true, false] {
         let mock = two_monitors();
+        if edit_third {
+            let mut s = mock.state();
+            s.physical.push(Output {
+                device_path: "third".into(), id: "DISPLAY3".into(), primary: false, x: 6400, ..monitor()
+            });
+            s.database = s.physical.clone();
+        }
         let mut expected = physical_before(&mock);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("virtual_display.json");
         let ledger = FileLedger(path.clone());
-        let ledger: Box<dyn Ledger> = if read.is_some() { Box::new(ledger) } else { Box::new(RefuseFallback(ledger)) };
+        let ledger: Box<dyn Ledger> = if read.is_some() { Box::new(ledger) } else {
+            let fail_readbacks = if edit_third { 1 } else { usize::MAX };
+            Box::new(RestoreLedger { file: ledger, fail_readbacks, block_pending: None })
+        };
         let mut m = Manager::new(Box::new(mock.clone()), ledger);
         let now = Instant::now();
         let mode = Some(DisplayMode::new(2560, 1440, 60));
@@ -1975,6 +2094,11 @@ fn retry_with_missing_baseline(read: Option<mock::ReadFailure>) {
         assert_eq!(mock.state().physical[1].y, 0);
         assert!(mock.state().physical[0].primary);
         let pending = FileLedger(path.clone()).saved().unwrap().unwrap();
+        let observed = physical_before(&mock);
+        if edit_third {
+            mock.state().physical[2].y = 240;
+            expected[2].y = 240;
+        }
         if restart {
             drop(m);
             let mut fresh = Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
@@ -1983,7 +2107,13 @@ fn retry_with_missing_baseline(read: Option<mock::ReadFailure>) {
             m.tick(now + CLEANUP_RETRY * 4);
         }
         assert_eq!(mock.state().physical, expected);
-        assert!(pending.applied.is_none() && pending.fallback.is_none());
+        assert!(pending.applied.is_none());
+        if read.is_some() || edit_third {
+            assert_eq!(pending.fallback, Some(observed));
+        } else {
+            // A persistent write failure can only leave the pending target.
+            assert!(pending.fallback.is_none());
+        }
         assert!(!mock.state().enabled);
         assert!(!mock.state().went_dark);
         assert!(FileLedger(path).saved().unwrap().is_none());

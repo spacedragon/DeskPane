@@ -1457,21 +1457,68 @@ impl Manager {
     fn verify_restored(&mut self, all: &[Output]) -> Result<(), Failure> {
         let Some(saved) = self.saved.as_ref() else { return Ok(()) };
         let matches = |d: &SavedDisplay| others(all).any(|o| o.placement() == d.output.placement());
-        if saved.displays.iter().all(matches) || saved.remaining(&self.backend.connected()?).iter().all(matches) {
+        if saved.displays.iter().all(matches) {
+            return Ok(());
+        }
+        let connected = self.restored_connections(all)?;
+        if self.saved.as_ref().is_some_and(|s| s.remaining(&connected).iter().all(matches)) {
             return Ok(());
         }
         self.record_fallback(all)?;
         Err(Failure::new(reason::RESTORE_FAILED, "the original displays were not fully restored"))
     }
 
-    /// Even a refused database restore can leave a partially changed desktop.
-    /// Keep the recovery target separate from the baseline for later edits.
+    /// An active-path reading is still a valid baseline if the separate
+    /// query for connected monitors fails during a display transition.
+    fn restored_connections(&mut self, all: &[Output]) -> Result<Vec<String>, Failure> {
+        if let Ok(connected) = self.backend.connected() {
+            return Ok(connected);
+        }
+        self.backend.pause(Duration::from_millis(100));
+        self.backend.connected().or_else(|f| {
+            self.record_fallback(all)?;
+            Err(f)
+        })
+    }
+
+    /// Retry persistence of the same observation. A fresh reading here
+    /// could already include a later edit the next restore must preserve.
     fn record_fallback(&mut self, all: &[Output]) -> Result<(), Failure> {
         if let Some(saved) = self.saved.as_mut() {
             saved.fallback = Some(others(all).cloned().collect());
+            for _ in 0..2 {
+                if self.ledger.save(Some(saved)).is_ok() {
+                    return Ok(());
+                }
+                self.backend.pause(Duration::from_millis(100));
+            }
             self.ledger.save(Some(saved))?;
         }
         Ok(())
+    }
+
+    /// Before the first call, cancellation leaves the observed layout intact.
+    /// After any attempt even a refusal can have moved the physical displays.
+    fn check_restore_control(&mut self, before: Option<&[Output]>) -> Result<(), Failure> {
+        if let Err(f) = self.check_control() {
+            if let Some(all) = before {
+                self.record_fallback(all)?;
+            } else {
+                self.observe_failed_restore()?;
+            }
+            return Err(f);
+        }
+        Ok(())
+    }
+
+    fn observe_failed_restore(&mut self) -> Result<(), Failure> {
+        for _ in 0..30 {
+            if let Ok(all) = self.backend.outputs() {
+                return self.record_fallback(&all);
+            }
+            self.backend.pause(Duration::from_millis(100));
+        }
+        Err(Failure::new(reason::RESTORE_FAILED, "cannot read displays after restoration"))
     }
 
     /// An edit to one secondary after fallback does not settle the others.
@@ -1570,17 +1617,21 @@ impl Manager {
         // Once Windows starts changing outputs, a previous readback can no
         // longer identify user edits. Persist the pending target first so a
         // failed read or write (even followed by a crash) cannot revive it.
+        if keep {
+            self.check_control()?;
+        }
         if saved.fallback.is_some() || (saved.layout == VirtualDisplayLayout::ReplaceOnly && saved.applied.is_some()) {
             saved.applied = None;
             saved.fallback = None;
             self.ledger.save(Some(&saved))?;
             self.saved = Some(saved.clone());
         }
+        let mut before = Some(all.as_slice());
         if let Some(displays) = displays {
             let wanted: Vec<Output> = displays.iter().map(|d| d.output.clone()).collect();
             for _ in 0..2 {
                 if keep {
-                    self.check_control()?;
+                    self.check_restore_control(before.take())?;
                 }
                 match self.backend.restore(&displays, keep) {
                     Ok(()) if self.settled(&wanted) => return Ok(Restored::Original),
@@ -1592,23 +1643,26 @@ impl Manager {
         tracing::warn!("using the layout saved in Windows for the other displays");
         let dark = |detail: String| Failure::new(reason::RESTORE_FAILED, detail);
         if keep {
-            self.check_control()?;
+            self.check_restore_control(before)?;
         }
         if let Err(f) = self.backend.restore_database() {
             if keep {
                 self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
             }
-            let after = self.backend.outputs()?;
-            self.record_fallback(&after)?;
+            self.observe_failed_restore()?;
             return Err(dark(f.detail));
         }
+        let mut last = None;
         for _ in 0..30 {
-            let after = self.backend.outputs()?;
+            let Ok(after) = self.backend.outputs() else {
+                self.backend.pause(Duration::from_millis(100));
+                continue;
+            };
             if others(&after).next().is_some() {
                 if changed {
                     // New monitors can make the old coordinates impossible.
                     // Require every remaining original and newcomer to be lit.
-                    let connected = self.backend.connected()?;
+                    let connected = self.restored_connections(&after)?;
                     let visible = |o: &Output| !connected.contains(&o.device_path)
                         || others(&after).any(|a| a.device_path == o.device_path);
                     if others(&all).chain(saved.displays.iter().map(|d| &d.output)).all(visible) {
@@ -1622,7 +1676,11 @@ impl Manager {
                     return result.map(|()| Restored::Original);
                 }
             }
+            last = Some(after);
             self.backend.pause(Duration::from_millis(100));
+        }
+        if let Some(after) = last {
+            self.record_fallback(&after)?;
         }
         Err(dark("the connected displays did not return".into()))
     }
