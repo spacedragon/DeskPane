@@ -226,6 +226,30 @@ impl Saved {
         self.fallback_extension_size = extension.map(|o| (o.width, o.height));
     }
 
+    /// Track the virtual source without absorbing edits to the physical displays.
+    fn update_extension(&mut self, all: &[Output]) -> bool {
+        let Some(previous) = &self.fallback else { return false };
+        let Some(found) = all.iter().find(|o| o.ours && !o.cloned) else { return false };
+        let size = (found.width, found.height);
+        let unchanged = self.fallback_extension_id.as_ref() == Some(&found.id)
+            && self.fallback_extension_size == Some(size);
+        let physical_primary = others(all).any(|o| o.primary);
+        if !found.primary && physical_primary && !unchanged {
+            self.fallback_extension_id = Some(found.id.clone());
+            self.fallback_extension_size = Some(size);
+        } else if found.primary && !physical_primary && unchanged && previous.iter().any(|before| {
+            before.primary && others(all).any(|o| o.device_path == before.device_path)
+        }) {
+            // We saw the same source become primary before any mode reset.
+            // A later resize cannot turn that choice into a driver restart.
+            self.fallback_extension_id = None;
+            self.fallback_extension_size = None;
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn clear_observation(&mut self) {
         self.fallback = None;
         self.fallback_extension_id = None;
@@ -1647,7 +1671,9 @@ impl Manager {
         // Windows can move the physical primary away from the origin when
         // our extension restarts. A user-selected physical primary or an
         // unchanged virtual source must still win over the saved layout.
-        // An older ledger may have only a name or no extension evidence.
+        // If resize and promotion are first observed together, we cannot
+        // distinguish a manual change from a driver reset. Prefer recovery
+        // only when the ledger contains evidence of a name or size change.
         let promoted = all.iter().find(|o| o.ours && o.primary && !o.cloned).is_some_and(|o| {
             let renamed = saved.fallback_extension_id.as_ref().is_some_and(|id| *id != o.id);
             let resized = saved.fallback_extension_size.is_some_and(|size| size != (o.width, o.height));
@@ -1984,6 +2010,7 @@ impl Manager {
         if self.lease.is_none() {
             return false;
         }
+        self.follow_extension(all);
         let alone = self.alone(all);
         let layout = all.iter().find(|o| o.ours).map(|o| self.layout_of(o, all));
         let lease = self.lease.as_mut().expect("lease");
@@ -2002,25 +2029,15 @@ impl Manager {
         }
         let changed = was != (lease.alone, false, lease.layout) || *found != lease.output;
         lease.output = found.clone();
-        if !found.primary && !found.cloned && others(all).any(|o| o.primary) {
-            self.follow_extension(found);
-        }
         changed
     }
 
-    /// An independent extension observed before promotion did not displace
-    /// the primary when it restarted. Refresh only the virtual evidence,
-    /// leaving physical edits for the next restore to merge.
-    fn follow_extension(&mut self, found: &Output) {
+    fn follow_extension(&mut self, all: &[Output]) {
         let Some(saved) = self.saved.as_mut().filter(|s| s.fallback.is_some()) else { return };
-        let size = (found.width, found.height);
-        if !self.extension_write_pending && saved.fallback_extension_id.as_ref() == Some(&found.id)
-            && saved.fallback_extension_size == Some(size)
-        {
+        // Retry a failed checkpoint even when the display is now primary.
+        if !saved.update_extension(all) && !self.extension_write_pending {
             return;
         }
-        saved.fallback_extension_id = Some(found.id.clone());
-        saved.fallback_extension_size = Some(size);
         let result = self.persist_observation();
         self.extension_write_pending = result.is_err();
         if let Err(f) = result {

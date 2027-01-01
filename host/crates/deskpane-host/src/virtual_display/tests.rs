@@ -1159,6 +1159,7 @@ enum ExtensionEvent {
     RenamedBeforeSelection,
     ReusedBeforeSelection,
     ReusedOnRestart,
+    SelectedBeforeResize { block_save: bool },
 }
 
 #[test]
@@ -1192,18 +1193,51 @@ fn a_renamed_extension_keeps_the_selected_primary_across_mode_recovery() {
 
 #[test]
 fn retry_detects_a_mode_reset_even_if_windows_reuses_the_source_name() {
-    check_extension_recovery(ExtensionEvent::ReusedOnRestart, false, false, 1440);
+    for connection in [false, true] {
+        check_extension_recovery(ExtensionEvent::ReusedOnRestart, false, connection, 1440);
+    }
 }
 
 #[test]
 fn recovery_detects_a_mode_reset_even_if_windows_reuses_the_source_name() {
-    check_extension_recovery(ExtensionEvent::ReusedOnRestart, true, false, 1440);
+    for connection in [false, true] {
+        check_extension_recovery(ExtensionEvent::ReusedOnRestart, true, connection, 1440);
+    }
 }
 
 #[test]
 fn reusing_a_name_with_an_observed_resize_respects_a_later_selection() {
     for restart in [false, true] {
         check_extension_recovery(ExtensionEvent::ReusedBeforeSelection, restart, false, 1440);
+    }
+}
+
+#[test]
+fn a_selected_primary_survives_resize_after_an_output_error_on_retry() {
+    check_extension_recovery(ExtensionEvent::SelectedBeforeResize { block_save: false }, false, false, 1440);
+}
+
+#[test]
+fn a_selected_primary_survives_resize_after_a_connection_error_on_retry() {
+    check_extension_recovery(ExtensionEvent::SelectedBeforeResize { block_save: false }, false, true, 1440);
+}
+
+#[test]
+fn a_selected_primary_survives_resize_after_an_output_error_on_recovery() {
+    check_extension_recovery(ExtensionEvent::SelectedBeforeResize { block_save: false }, true, false, 1440);
+}
+
+#[test]
+fn a_selected_primary_survives_resize_after_a_connection_error_on_recovery() {
+    check_extension_recovery(ExtensionEvent::SelectedBeforeResize { block_save: false }, true, true, 1440);
+}
+
+#[test]
+fn a_selection_checkpoint_is_retried_even_after_the_selected_display_resizes() {
+    for restart in [false, true] {
+        for connection in [false, true] {
+            check_extension_recovery(ExtensionEvent::SelectedBeforeResize { block_save: true }, restart, connection, 1440);
+        }
     }
 }
 
@@ -1280,7 +1314,13 @@ fn check_extension_recovery(event: ExtensionEvent, restart: bool, connection: bo
     assert_eq!(checkpoint.fallback_extension_id.as_deref(), Some("DISPLAY46"));
     let selected = event != ExtensionEvent::ReusedOnRestart;
     let renamed = event == ExtensionEvent::RenamedBeforeSelection;
-    {
+    let mut interim = retry + Duration::from_secs(2);
+    if matches!(event, ExtensionEvent::SelectedBeforeResize { .. }) {
+        let mut s = mock.state();
+        let ours = s.ours.as_mut().unwrap();
+        (ours.width, ours.height) = (1920, 1080);
+        interim = retry + Duration::from_secs(1);
+    } else {
         let mut s = mock.state();
         s.becomes_primary = !selected;
         if !renamed {
@@ -1288,9 +1328,8 @@ fn check_extension_recovery(event: ExtensionEvent, restart: bool, connection: bo
         }
         s.bounce();
     }
-    let interim = retry + Duration::from_secs(2);
     if selected {
-        if !renamed {
+        if event == ExtensionEvent::ReusedBeforeSelection {
             // A failed save must be retried even on a steady source.
             let blocked = path.with_extension("json.tmp");
             std::fs::create_dir(&blocked).unwrap();
@@ -1317,6 +1356,39 @@ fn check_extension_recovery(event: ExtensionEvent, restart: bool, connection: bo
     }
     mock.state().physical[1].y = 240;
     expected[1].y = 240;
+    if let ExtensionEvent::SelectedBeforeResize { block_save } = event {
+        let blocked = path.with_extension("json.tmp");
+        if block_save {
+            std::fs::create_dir(&blocked).unwrap();
+        }
+        m.tick(retry + Duration::from_secs(3));
+        let selected = &m.lease.as_ref().unwrap().output;
+        assert_eq!(selected.id, "DISPLAY46");
+        assert!(selected.primary);
+        assert_eq!((selected.width, selected.height), (1920, 1080));
+        let at_selection = FileLedger(path.clone()).saved().unwrap().unwrap();
+        assert_eq!(at_selection.fallback, checkpoint.fallback);
+        if block_save {
+            std::fs::remove_dir(blocked).unwrap();
+            assert_eq!(at_selection.fallback_extension_size, Some((1920, 1080)));
+        } else {
+            assert_eq!(at_selection.fallback_extension_id, None);
+            assert_eq!(at_selection.fallback_extension_size, None);
+        }
+        {
+            let mut s = mock.state();
+            let ours = s.ours.as_mut().unwrap();
+            (ours.width, ours.height) = (2560, 1440);
+        }
+        interim = retry + Duration::from_secs(4);
+        m.tick(interim);
+        assert_eq!(m.current().actual, active.actual);
+        assert!(m.lease.as_ref().unwrap().output.primary);
+        let resized = FileLedger(path.clone()).saved().unwrap().unwrap();
+        assert_eq!(resized.fallback_extension_id, None);
+        assert_eq!(resized.fallback_extension_size, None);
+        assert_eq!(resized.fallback, checkpoint.fallback);
+    }
     if restart {
         drop(m);
         assert!(start().recover().unwrap());
