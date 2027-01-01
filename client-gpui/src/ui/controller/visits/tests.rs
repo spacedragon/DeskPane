@@ -675,6 +675,11 @@ impl SlowDisk {
 
     /// The answer of the Host has arrived, but the pairing is not saved.
     fn code_accepted(&mut self, host: &Host) {
+        // Leaving the first desktop starts asynchronous Host cleanup. A Host
+        // still releasing that session cannot issue another long-term code.
+        self.app.until("the Host to release the previous desktop", |_| {
+            host.rt.active_session_client_id.try_lock().is_ok_and(|active| active.is_none())
+        });
         let (way, code) = (host.way(), Zeroizing::new(code(host, Purpose::LongTerm)));
         let before = self.app.act(|ctrl, _| {
             ctrl.connect_with_code(Plan::New(way), code);
