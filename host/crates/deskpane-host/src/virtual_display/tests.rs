@@ -1037,7 +1037,7 @@ fn a_deferred_mode_checkpoint_survives_transient_write_failures() {
 #[derive(Clone, Copy)]
 enum RollbackFault {
     Detached,
-    ConnectedAfterMode { fail_readback: bool },
+    ConnectedAfterMode { failed_reads: usize },
     Read(usize),
 }
 
@@ -1095,13 +1095,27 @@ fn restart_keeps_edits_after_the_post_mode_output_query_fails() {
 #[test]
 fn connection_failure_after_mode_readback_keeps_the_observed_layout() {
     for restart in [false, true] {
-        for fail_readback in [false, true] {
+        for failed_reads in [0, 1] {
             // If the immediate mode readback also fails, recovery must
             // obtain a new observation before querying connections.
-            let fault = RollbackFault::ConnectedAfterMode { fail_readback };
+            let fault = RollbackFault::ConnectedAfterMode { failed_reads };
             check_rollback_edit(restart, 0, Some(fault), false);
         }
     }
+}
+
+// Exhaust the immediate mode readback and all 30 observation retries.
+// The first successful read is followed by a failed connection query.
+#[test]
+fn retry_keeps_edits_after_exhausting_mode_readbacks() {
+    let fault = RollbackFault::ConnectedAfterMode { failed_reads: 31 };
+    check_rollback_edit(false, 0, Some(fault), false);
+}
+
+#[test]
+fn restart_keeps_edits_after_exhausting_mode_readbacks() {
+    let fault = RollbackFault::ConnectedAfterMode { failed_reads: 31 };
+    check_rollback_edit(true, 0, Some(fault), false);
 }
 
 #[test]
@@ -1144,13 +1158,13 @@ fn recovery_after_an_output_error_and_driver_promotion_keeps_secondary_edits() {
 
 #[test]
 fn retry_after_a_connection_error_and_driver_promotion_keeps_secondary_edits() {
-    let fault = RollbackFault::ConnectedAfterMode { fail_readback: false };
+    let fault = RollbackFault::ConnectedAfterMode { failed_reads: 0 };
     check_primary_change(false, fault, PrimaryChange::DriverRestart);
 }
 
 #[test]
 fn recovery_after_a_connection_error_and_driver_promotion_keeps_secondary_edits() {
-    let fault = RollbackFault::ConnectedAfterMode { fail_readback: false };
+    let fault = RollbackFault::ConnectedAfterMode { failed_reads: 0 };
     check_primary_change(true, fault, PrimaryChange::DriverRestart);
 }
 
@@ -1411,7 +1425,7 @@ fn check_extension_recovery(event: ExtensionEvent, restart: bool, connection: bo
 #[test]
 fn a_new_physical_primary_chosen_during_recovery_is_preserved() {
     for restart in [false, true] {
-        for fault in [RollbackFault::Read(7), RollbackFault::ConnectedAfterMode { fail_readback: false }] {
+        for fault in [RollbackFault::Read(7), RollbackFault::ConnectedAfterMode { failed_reads: 0 }] {
             check_primary_change(restart, fault, PrimaryChange::UserSelectedSecondary);
         }
     }
@@ -1427,6 +1441,8 @@ fn selecting_the_same_virtual_source_as_primary_is_not_a_driver_restart() {
 #[test]
 fn an_extension_restart_does_not_authorize_a_mode_change_after_release() {
     check_primary_change(false, RollbackFault::Read(7), PrimaryChange::RestartAfterRelease);
+    let fault = RollbackFault::ConnectedAfterMode { failed_reads: 31 };
+    check_primary_change(false, fault, PrimaryChange::RestartAfterRelease);
 }
 
 fn check_primary_change(restart: bool, fault: RollbackFault, change: PrimaryChange) {
@@ -1470,10 +1486,10 @@ fn check_rollback(restart: bool, fail_readbacks: usize, fault: Option<RollbackFa
     match fault {
         Some(RollbackFault::Detached) => mock.state().detach(),
         Some(RollbackFault::Read(n)) => mock.state().fail_after_restore = Some(n),
-        Some(RollbackFault::ConnectedAfterMode { fail_readback }) => {
+        Some(RollbackFault::ConnectedAfterMode { failed_reads }) => {
             let mut s = mock.state();
             s.fail_connected_after_mode = true;
-            s.fail_after_restore = fail_readback.then_some(6);
+            s.fail_reads_before_connection = failed_reads;
         }
         None => {}
     }
@@ -1660,7 +1676,9 @@ fn extension_recovers_its_mode_beside_a_cloned_physical_primary() {
 
 #[test]
 fn a_connection_query_failure_during_extension_recovery_keeps_later_edits() {
-    for restart in [false, true] {
+    // After 32 failures the status poll sees the first usable layout.
+    // After 33 it is startup cleanup that sees it.
+    for (restart, failed_reads) in [(false, 0), (true, 0), (false, 32), (true, 33)] {
         let mock = two_monitors();
         let mut expected = physical_before(&mock);
         let dir = tempfile::tempdir().unwrap();
@@ -1675,11 +1693,21 @@ fn a_connection_query_failure_during_extension_recovery_keeps_later_edits() {
             s.bounce();
             s.primary_after_mode = true;
             s.fail_connected_after_mode = true;
+            s.fail_reads_before_connection = failed_reads;
         }
         m.tick(now);
-        assert_eq!(m.current().actual, active.actual);
+        if failed_reads == 33 {
+            assert!(FileLedger(path.clone()).saved().unwrap().unwrap().awaiting_observation);
+            drop(m);
+            m = start();
+            // The first successful output read is during startup cleanup.
+            assert!(m.recover().is_err());
+        } else {
+            assert_eq!(m.current().actual, active.actual);
+        }
         assert!(mock.state().ours.as_ref().unwrap().primary);
         let pending = FileLedger(path.clone()).saved().unwrap().unwrap();
+        assert!(!pending.awaiting_observation);
         assert_eq!(pending.fallback, Some(physical_before(&mock)));
         assert!(pending.applied.is_none());
 
@@ -1689,6 +1717,11 @@ fn a_connection_query_failure_during_extension_recovery_keeps_later_edits() {
             drop(m);
             assert!(start().recover().unwrap());
         } else {
+            if failed_reads == 32 {
+                // The connection error is still pending until the next retry.
+                m.tick(now + CLEANUP_RETRY);
+                assert_eq!(FileLedger(path.clone()).saved().unwrap(), Some(pending));
+            }
             m.tick(now + CLEANUP_RETRY * 2);
             assert_eq!(m.current().actual, active.actual);
             assert_eq!(mock.state().physical, expected);
@@ -2855,6 +2888,7 @@ fn the_end_of_a_change_is_planned_from_what_is_there_now() {
         displays: vec![display(&main), display(&second)],
         applied: None,
         fallback: None,
+        awaiting_observation: false,
         fallback_extension_id: None,
         fallback_extension_size: None,
     };

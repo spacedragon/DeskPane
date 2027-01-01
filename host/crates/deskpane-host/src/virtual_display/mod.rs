@@ -192,6 +192,9 @@ pub struct Saved {
     /// Unlike `applied`, this never commits a pending layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Vec<Output>>,
+    /// If all readbacks failed, save the first usable layout even after a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_observation: bool,
     /// Last confirmed independent extension. Its name and size can change
     /// between physical readbacks, including while a retry is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +223,7 @@ enum Restored {
 
 impl Saved {
     fn observe(&mut self, all: &[Output]) {
+        self.awaiting_observation = false;
         self.fallback = Some(others(all).cloned().collect());
         let extension = all.iter().find(|o| o.ours && !o.primary && !o.cloned);
         self.fallback_extension_id = extension.map(|o| o.id.clone());
@@ -251,6 +255,7 @@ impl Saved {
     }
 
     fn clear_observation(&mut self) {
+        self.awaiting_observation = false;
         self.fallback = None;
         self.fallback_extension_id = None;
         self.fallback_extension_size = None;
@@ -560,8 +565,8 @@ pub struct Manager {
     /// The other displays as they were, while they are changed for the visit.
     /// The same as in the ledger, which gets it first.
     saved: Option<Saved>,
-    /// Retry a failed extension observation even if its name stops changing.
-    extension_write_pending: bool,
+    /// Retry a failed observation even if the extension stops changing.
+    observation_write_pending: bool,
     /// The desktop is restored. Only the stale ledger entry needs removal.
     clear_pending: Option<LedgerCleanup>,
     /// Putting the other displays back failed while the visit goes on: tried
@@ -614,7 +619,7 @@ impl Manager {
             request: None,
             lease: None,
             saved: None,
-            extension_write_pending: false,
+            observation_write_pending: false,
             clear_pending: None,
             restore_retry: None,
             cleanup_retry: None,
@@ -673,7 +678,7 @@ impl Manager {
     /// no monitor on or off, real or of another program, only at most the
     /// placeholder of Windows. `None` if there is a display.
     pub fn without_display(&mut self, client: &str) -> Result<Option<VirtualDisplayStatus>, Failure> {
-        let all = self.backend.outputs()?;
+        let all = self.poll_outputs()?;
         if !alone(&all) || !self.backend.connected()?.is_empty() {
             return Ok(None);
         }
@@ -710,7 +715,7 @@ impl Manager {
     fn pending(&mut self) -> VirtualDisplayStatus {
         let why = if self.saved.is_some() { reason::RESTORE_FAILED } else { reason::CLEANUP_PENDING };
         let mut s = status(VirtualDisplayState::Failed, Some(why));
-        if let Ok(Some(o)) = self.backend.outputs().map(|all| all.into_iter().find(|o| o.ours)) {
+        if let Ok(Some(o)) = self.poll_outputs().map(|all| all.into_iter().find(|o| o.ours)) {
             s.actual = Some(o.actual());
             s.display_id = Some(o.id);
         }
@@ -756,7 +761,7 @@ impl Manager {
         let Some(mode) = mode else {
             // Displays that are off for the visit come back first, so only a
             // Host without any other monitor would be left without a picture.
-            let shown = self.backend.outputs().unwrap_or_default();
+            let shown = self.poll_outputs().unwrap_or_default();
             let only = shown.iter().any(|o| o.ours) && self.alone(&shown);
             if let Some(lease) = &self.lease {
                 if only {
@@ -813,6 +818,7 @@ impl Manager {
             displays: self.backend.capture()?,
             applied: None,
             fallback: None,
+            awaiting_observation: false,
             fallback_extension_id: None,
             fallback_extension_size: None,
         };
@@ -918,7 +924,7 @@ impl Manager {
             if this.lease.is_some() {
                 // Report what survived the rollback, including a renamed or
                 // detached output, without replacing the previous lease.
-                let all = this.backend.outputs().unwrap_or_default();
+                let all = this.poll_outputs().unwrap_or_default();
                 this.follow(&all, now);
             }
             (f, modes)
@@ -1337,7 +1343,7 @@ impl Manager {
         if self.saved.is_none() {
             let saved = Saved {
                 layout, displays: self.backend.capture()?, applied: None, fallback: None,
-                fallback_extension_id: None, fallback_extension_size: None,
+                awaiting_observation: false, fallback_extension_id: None, fallback_extension_size: None,
             };
             let recorded = |o: &Output| saved.displays.iter().any(|d| d.output.placement() == o.placement());
             if !others(&before).all(recorded) {
@@ -1660,7 +1666,33 @@ impl Manager {
             }
             self.backend.pause(Duration::from_millis(100));
         }
+        if let Some(saved) = self.saved.as_mut() {
+            saved.awaiting_observation = true;
+            self.persist_observation()?;
+        }
         Err(Failure::new(reason::RESTORE_FAILED, "cannot read displays after restoration"))
+    }
+
+    /// A status poll or reconnect can see the desktop before the next retry.
+    /// Keep reporting what is visible even if the ledger is unavailable.
+    fn poll_outputs(&mut self) -> Result<Vec<Output>, Failure> {
+        let all = self.backend.outputs()?;
+        if let Err(f) = self.observe_pending(&all) {
+            tracing::warn!("cannot save the first available layout: {}", f.detail);
+        }
+        Ok(all)
+    }
+
+    fn observe_pending(&mut self, all: &[Output]) -> Result<(), Failure> {
+        let Some(saved) = self.saved.as_mut() else { return Ok(()) };
+        if saved.awaiting_observation {
+            saved.observe(all);
+        } else if !self.observation_write_pending || saved.fallback.is_none() {
+            return Ok(());
+        }
+        let result = self.persist_observation();
+        self.observation_write_pending = result.is_err();
+        result
     }
 
     /// An edit to one secondary after fallback does not settle the others.
@@ -1740,13 +1772,16 @@ impl Manager {
     /// DeskPane's display stays on the desktop. An incomplete restore keeps
     /// the record for retry.
     fn give_back(&mut self, keep: bool) -> Result<(Restored, Vec<Output>), Failure> {
-        let Some(mut saved) = self.saved.clone() else { return Ok((Restored::Current, Vec::new())) };
+        let Some(saved) = self.saved.as_ref() else { return Ok((Restored::Current, Vec::new())) };
         // A completed extension needs only ledger cleanup on restart. Do
         // not depend on another successful display query to recognize it.
         if !keep && saved.layout == VirtualDisplayLayout::Extend && saved.applied.is_some() {
             return Ok((Restored::Current, Vec::new()));
         }
         let all = self.backend.outputs()?;
+        // The connection query can fail even after output reads recover.
+        self.observe_pending(&all)?;
+        let mut saved = self.saved.clone().expect("pending restore");
         let connected = self.backend.connected()?;
         self.merge_secondary_edits(&mut saved, &all, &connected)?;
         let plan = match saved.plan(&all, &connected) {
@@ -1993,7 +2028,7 @@ impl Manager {
         let lease = self.lease.as_mut().filter(|l| l.client == client)?;
         lease.released = None;
         lease.session = session;
-        match self.backend.outputs() {
+        match self.poll_outputs() {
             Ok(all) => {
                 self.follow(&all, now);
             }
@@ -2035,11 +2070,11 @@ impl Manager {
     fn follow_extension(&mut self, all: &[Output]) {
         let Some(saved) = self.saved.as_mut().filter(|s| s.fallback.is_some()) else { return };
         // Retry a failed checkpoint even when the display is now primary.
-        if !saved.update_extension(all) && !self.extension_write_pending {
+        if !saved.update_extension(all) && !self.observation_write_pending {
             return;
         }
         let result = self.persist_observation();
-        self.extension_write_pending = result.is_err();
+        self.observation_write_pending = result.is_err();
         if let Err(f) = result {
             tracing::warn!("cannot save the current extension source: {}", f.detail);
         }
@@ -2105,7 +2140,7 @@ impl Manager {
                 }
             }
         }
-        let all = match self.backend.outputs() {
+        let all = match self.poll_outputs() {
             Ok(all) => all,
             Err(f) => {
                 tracing::debug!("cannot read displays: {}", f.detail);
@@ -2131,7 +2166,7 @@ impl Manager {
             if let Err(f) = self.reconcile_mode(&id, desired, now) {
                 tracing::warn!("restoring the mode failed: {}", f.detail);
             }
-            if let Ok(all) = self.backend.outputs() {
+            if let Ok(all) = self.poll_outputs() {
                 changed |= self.follow(&all, now);
             }
         }
@@ -2193,7 +2228,7 @@ impl VirtualDisplays {
             if m.lease.is_some() {
                 return None;
             }
-            let outputs = m.backend.outputs().ok()?;
+            let outputs = m.poll_outputs().ok()?;
             if alone(&outputs) && m.backend.connected().ok()?.is_empty() {
                 return None;
             }
