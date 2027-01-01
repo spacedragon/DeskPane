@@ -804,20 +804,20 @@ impl Stream {
         let behind = latest.wrapping_sub(shown.seq);
         // Measure from the first evidence of a pending change. A minute-old
         // still image followed by a new packet is not a minute-long stall.
-        // A locally selected successor stays pending even when the Host's
-        // 16-bit sequence would make the old receipt look current again.
-        if pending || (1..0x8000).contains(&behind) {
-            if let Some((previous, at)) = self.behind
-                && previous == order
-            {
-                if at.elapsed() > Duration::from_millis(500) {
-                    return None;
-                }
-            } else {
-                self.behind = Some((order, Instant::now()));
+        // Once this presentation expires, only a new presentation can
+        // renew it. Health alone can wrap even without another selection.
+        let lagging = pending || (1..0x8000).contains(&behind);
+        if let Some((previous, since)) = self.behind
+            && previous == order
+        {
+            if since.elapsed() > Duration::from_millis(500) {
+                return None;
+            }
+            if !lagging {
+                self.behind = None;
             }
         } else {
-            self.behind = None;
+            self.behind = lagging.then(|| (order, Instant::now()));
         }
         self.waiting = None;
         if self.rebuilding.take().is_some() {
@@ -1610,6 +1610,43 @@ mod tests {
         assert_eq!(show(&mut s.display.lock(), 3.), None);
         assert!(s.presented_cursor());
         assert_eq!(s.display.lock().shown, 1);
+    }
+
+    #[test]
+    fn health_only_progress_cannot_revive_an_expired_presentation() {
+        let mut s = Stream::default();
+        let first = VideoPresented { epoch: 7, seq: 1 };
+        s.update(health(7, 1), Instant::now(), 0);
+        s.picked(1);
+        s.display.lock().presented(first, 1.);
+        s.update(health(7, 2), Instant::now(), 0);
+        assert_eq!(s.receipt(), Some(first));
+        s.behind.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert_eq!(s.receipt(), None);
+
+        // Queued health reports can outlive their watchdog eligibility.
+        // No frame has been selected since the original 1.
+        let stale = Instant::now() - Duration::from_secs(1);
+        s.update(health(7, 13), stale, 0);
+        assert!(s.stalled());
+        assert!(!s.request(Request::Watchdog));
+        for n in [32_768_u32, 32_769, 32_770, 65_536, 65_537, 65_538] {
+            s.update(health(7, n as u16), Instant::now(), 0);
+            assert_eq!(s.receipt(), None, "health {n}");
+        }
+
+        // A redraw of the old picture is still the same submission.
+        s.display.lock().presented(first, 2.);
+        assert_eq!(s.receipt(), None);
+        s.picked(2);
+        assert_eq!(s.receipt(), None);
+        let next = VideoPresented { seq: 2, ..first };
+        s.display.lock().presented(next, 3.);
+        for _ in 0..3 {
+            s.update(health(7, 2), Instant::now(), 0);
+            assert_eq!(s.receipt(), Some(next));
+            assert!(!s.stalled());
+        }
     }
 
     #[test]
