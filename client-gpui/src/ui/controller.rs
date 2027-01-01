@@ -831,11 +831,7 @@ impl AppController {
                         ctrl.video_pacer.next_release_at(),
                         now,
                     )
-                    .max(retry.observe(
-                        now,
-                        ctrl.video_pacer.next_release_at(),
-                        ctrl.video_pacer.is_empty(),
-                    ));
+                    .max(retry.floor(now));
                     (wait, ctrl.stream.epoch())
                 }) {
                     Ok(state) => state,
@@ -854,6 +850,17 @@ impl AppController {
                     }
                 }
                 let attempted = this.update(cx, |ctrl, cx| {
+                    // Check for progress only after the sleep, when a
+                    // refresh triggered by the last attempt has had a
+                    // chance to consume the front frame. Checking
+                    // immediately after the attempt would always look
+                    // like no progress and accumulate backoff across
+                    // frames that were in fact delivered.
+                    retry.observe(
+                        Instant::now(),
+                        ctrl.video_pacer.next_release_at(),
+                        ctrl.video_pacer.is_empty(),
+                    );
                     if ctrl.vsync_enabled() || !ctrl.video_pacer.has_due(Instant::now()) {
                         return None;
                     }
@@ -900,6 +907,16 @@ impl AppController {
             }
             wake.request();
         })
+    }
+
+    /// Signals the due-wake task only when the earliest deadline
+    /// actually moved, so its sleep is reset to the new front instead
+    /// of overshooting it. Unsynced pacing only: the due-wake task
+    /// releases frames itself, synced draws wait for refreshes.
+    fn signal_pacer_deadline_change(&self, earliest_before: Option<Instant>) {
+        if !self.vsync_enabled() && self.video_pacer.next_release_at() != earliest_before {
+            let _ = self.pacer_due_tx.try_send(());
+        }
     }
 
     /// Applies the saved VSync choice to the session window's display
@@ -1880,9 +1897,7 @@ impl AppController {
         }
         // Reset the due-wake sleep only when the earliest deadline
         // actually changed, so steady arrivals do not churn it.
-        if self.video_pacer.next_release_at() != earliest_before {
-            let _ = self.pacer_due_tx.try_send(());
-        }
+        self.signal_pacer_deadline_change(earliest_before);
 
     }
 
@@ -1902,6 +1917,7 @@ impl AppController {
         self.stream.video_draw.set_frame_rate_range_for_hz(
             if self.display_hz_known { self.display_hz } else { 0 },
         );
+        let earliest_before = self.video_pacer.next_release_at();
         let popped = if self.vsync_enabled() {
             self.video_pacer.pop_for_display(Instant::now())
         } else {
@@ -1912,6 +1928,10 @@ impl AppController {
         if let Some((frame, held_ms)) = popped {
             self.present_incoming_frame(frame, held_ms);
         }
+        // A pop that moves the earliest deadline (and leaves frames
+        // behind) must reschedule the due-wake task, or it sleeps out
+        // a stale backoff past the next frame's deadline.
+        self.signal_pacer_deadline_change(earliest_before);
         if !self.video_pacer.is_empty() {
             window.request_animation_frame();
         }

@@ -1030,10 +1030,16 @@ impl DueWakeRetry {
         true
     }
 
-    /// Checks the queue state at the top of a loop iteration and
-    /// returns the backoff floor for the next wait. A changed or
-    /// cleared front resets the backoff immediately; an unchanged
-    /// front records one no-progress step per attempt, never more.
+    /// Minimum extra wait imposed by a previous no-progress attempt.
+    pub fn floor(&self, now: Instant) -> Duration {
+        self.not_before
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    /// Checks the queue state after a sleep, before the next attempt.
+    /// A changed or cleared front resets the backoff immediately; an
+    /// unchanged front records one no-progress step per attempt,
+    /// never more. Returns the backoff floor for the next wait.
     pub fn observe(&mut self, now: Instant, next_release: Option<Instant>, empty: bool) -> Duration {
         if let Some(front) = self.attempt_front {
             if next_release != Some(front) || empty {
@@ -1538,6 +1544,56 @@ mod tests {
         let wait = due_wake_wait(true, false, Some(t0 + Duration::from_millis(40)), t0 + Duration::from_millis(20))
             .max(retry.observe(t0 + Duration::from_millis(20), Some(t0 + Duration::from_millis(40)), false));
         assert_eq!(wait, Duration::from_millis(20));
+    }
+
+    #[test]
+    fn asynchronous_draws_do_not_accumulate_backoff_across_frames() {
+        // Four deferred attempts, each consumed by the next refresh a
+        // few milliseconds later: the backoff must stay at zero, so a
+        // later isolated frame is due on its own deadline.
+        let mut retry = DueWakeRetry::default();
+        let t0 = Instant::now();
+        assert!(retry.arm(Some(1)));
+        let mut front = t0;
+        for step in 0..4u32 {
+            retry.record_attempt(Some(front));
+            front += Duration::from_millis(17);
+            assert_eq!(retry.observe(t0 + Duration::from_millis(u64::from(step) * 17 + 5), Some(front), false), Duration::ZERO);
+        }
+        let isolated = t0 + Duration::from_millis(103);
+        let wait = due_wake_wait(true, false, Some(isolated + Duration::from_millis(40)), isolated)
+            .max(retry.observe(isolated, Some(isolated + Duration::from_millis(40)), false));
+        assert_eq!(wait, Duration::from_millis(40));
+    }
+
+    #[test]
+    fn front_progress_with_frames_behind_reschedules_to_the_next_deadline() {
+        // Attempts back off to 200 ms. A second frame arrives at
+        // 274 ms (front unchanged), an external refresh pops the old
+        // front at 281 ms while frames remain, and a third arrives at
+        // 282 ms. The task must reschedule to 374 ms, not sleep to
+        // the stale 200 ms floor.
+        let mut retry = DueWakeRetry::default();
+        let t0 = Instant::now();
+        let front = t0;
+        assert!(retry.arm(Some(1)));
+        // Attempts at 0, 50, 125, 225 ms; observe runs after each
+        // sleep, before the next attempt, and the backoff grows.
+        retry.record_attempt(Some(front));
+        assert_eq!(retry.observe(t0 + Duration::from_millis(50), Some(front), false), Duration::from_millis(25));
+        retry.record_attempt(Some(front));
+        assert_eq!(retry.observe(t0 + Duration::from_millis(125), Some(front), false), Duration::from_millis(50));
+        retry.record_attempt(Some(front));
+        assert_eq!(retry.observe(t0 + Duration::from_millis(225), Some(front), false), Duration::from_millis(100));
+        retry.record_attempt(Some(front));
+        // 274 ms: second frame enqueued, front still the old deadline;
+        // the pop signal does not fire, and the sleep continues.
+        // 281 ms: refresh pops the old front; the next deadline is 374.
+        // The pop signal wakes the task at 282 ms: observe sees the
+        // changed front and resets the backoff.
+        let wait = due_wake_wait(true, false, Some(t0 + Duration::from_millis(374)), t0 + Duration::from_millis(282))
+            .max(retry.observe(t0 + Duration::from_millis(282), Some(t0 + Duration::from_millis(374)), false));
+        assert_eq!(wait, Duration::from_millis(92));
     }
 
     #[test]
