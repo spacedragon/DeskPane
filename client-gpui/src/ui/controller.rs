@@ -5550,34 +5550,68 @@ mod tests {
     fn production_enqueue_restart_notifies_through_notify_ui() {
         // Production path: a picked picture sets the suppression
         // window, then a held frame enters an empty pacing queue.
-        // notify_ui(false) must still schedule a render.
+        // notify_ui(false) must still schedule a render. The
+        // controller is built under a temporary TEST_PROFILE so the
+        // user's default profile is never read or written.
         use objc2_core_video::*;
         use std::ptr::NonNull;
         use std::time::Instant;
         use crate::ui::controller::AppController;
         use gpui_kit::AppContext as _;
+        fn default_profile_snapshot() -> Vec<(String, u64, u128)> {
+            let dir = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .map(|home| home.join(".deskpane"))
+                .unwrap_or_default();
+            let mut entries: Vec<(String, u64, u128)> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let meta = entry.metadata().ok()?;
+                    Some((
+                        entry.file_name().to_string_lossy().into_owned(),
+                        meta.len(),
+                        meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos(),
+                    ))
+                })
+                .collect();
+            entries.sort();
+            entries
+        }
+        let default_before = if std::env::var_os(crate::platform::PROFILE_VAR).is_none() {
+            Some(default_profile_snapshot())
+        } else {
+            None
+        };
+        let profile = tempfile::tempdir().unwrap();
+        crate::platform::TEST_PROFILE.set(Some(profile.path().to_path_buf()));
         let mut app = gpui_kit::TestAppContext::single();
         app.update(gpui_kit::init);
         let controller = app.new(|cx| AppController::new(None, None, cx));
-        let mut pb: *mut CVPixelBuffer = std::ptr::null_mut();
-        let status = unsafe {
-            CVPixelBufferCreate(None, 2, 2, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, None, NonNull::from(&mut pb))
+        crate::platform::TEST_PROFILE.set(None);
+        let make_frame = |sequence: u64| {
+            let mut pb: *mut CVPixelBuffer = std::ptr::null_mut();
+            let status = unsafe {
+                CVPixelBufferCreate(None, 2, 2, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, None, NonNull::from(&mut pb))
+            };
+            assert_eq!(status, kCVReturnSuccess);
+            crate::bridge::IncomingFrame {
+                stream_id: 0,
+                pixel_buffer: crate::bridge::SendablePixelBuffer(unsafe {
+                    objc2_core_foundation::CFRetained::from_raw(NonNull::new_unchecked(pb.cast()))
+                }),
+                sequence,
+                width: 2,
+                height: 2,
+                pixel_format: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                has_iosurface: false,
+                capture_host_time_ns: 0,
+                pts_us: 0,
+                received_at: Instant::now(),
+            }
         };
-        assert_eq!(status, kCVReturnSuccess);
-        let frame = crate::bridge::IncomingFrame {
-            stream_id: 0,
-            pixel_buffer: crate::bridge::SendablePixelBuffer(unsafe {
-                objc2_core_foundation::CFRetained::from_raw(NonNull::new_unchecked(pb.cast()))
-            }),
-            sequence: 1,
-            width: 2,
-            height: 2,
-            pixel_format: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            has_iosurface: false,
-            capture_host_time_ns: 0,
-            pts_us: 0,
-            received_at: Instant::now(),
-        };
+        let frame = make_frame(1);
         let mut watcher = app.new(|_cx| 0u32);
         let _sub = watcher.update(&mut app, |_, cx| {
             cx.observe(&controller, |count: &mut u32, _, _| *count += 1)
@@ -5603,12 +5637,17 @@ mod tests {
         });
         app.run_until_parked();
         assert_eq!(watcher.read_with(&app, |count, _| *count), 1);
-        // A second enqueue into a nonempty queue does not restart.
+        // A real enqueue into a nonempty queue does not restart.
+        let second = make_frame(2);
         controller.update(&mut app, |ctrl, cx| {
+            ctrl.push_paced_frames(vec![second], Instant::now(), 12.0);
             ctrl.notify_ui(false, cx);
         });
         app.run_until_parked();
         assert_eq!(watcher.read_with(&app, |count, _| *count), 1);
+        if let Some(before) = default_before {
+            assert_eq!(default_profile_snapshot(), before, "default profile changed");
+        }
     }
 
     #[test]
