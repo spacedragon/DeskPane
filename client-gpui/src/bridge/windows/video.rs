@@ -239,7 +239,7 @@ impl Worker {
             self.decoder
                 .as_mut()
                 .unwrap()
-                .decode(&unit.data, unit.pts_us)
+                .decode(&unit.data, unit.pts_us, unit.tag)
         })();
         let frames = match result {
             Ok(frames) => frames,
@@ -261,9 +261,9 @@ impl Worker {
             let took = unit.queued.elapsed().as_micros() as u64;
             queue.peak_us = queue.peak_us.max(took);
         }
-        // Low-latency streams have no reordering: at most one frame comes out
-        // per unit, and only the newest is worth showing.
-        let Some(frame) = frames.into_iter().last() else {
+        // The newest output may have been drained before this input was
+        // accepted. Its identity belongs to that output sample.
+        let Some((frame, stamp)) = frames.into_iter().last() else {
             return;
         };
         let size = (frame.width, frame.height);
@@ -283,9 +283,9 @@ impl Worker {
                 },
                 has_iosurface: matches!(frame.pixels, Pixels::Texture(_)),
                 pixel_buffer: super::SendablePixelBuffer(frame),
-                sequence: unit.tag,
+                sequence: stamp.tag,
                 capture_host_time_ns: super::now_ns(),
-                pts_us: unit.pts_us,
+                pts_us: stamp.pts_us,
                 received_at: Instant::now(),
             });
         }
@@ -425,12 +425,57 @@ struct Output {
     stride: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    pts_us: u64,
+    tag: u64,
+}
+
+/// A transform may return no output, or drain several earlier inputs.
+/// Keep original transport metadata separate from MF's 100 ns sample times.
+#[derive(Default)]
+struct SampleTags {
+    last_time: i64,
+    pending: VecDeque<(i64, Stamp)>,
+}
+
+impl SampleTags {
+    fn next_time(&self, pts_us: u64) -> i64 {
+        // Missing and repeated transport timestamps still need unique IDs.
+        let time = i64::try_from(pts_us).ok().and_then(|t| t.checked_mul(10)).unwrap_or(0);
+        time.max(self.last_time.saturating_add(1))
+    }
+
+    fn accepted(&mut self, time: i64, stamp: Stamp) {
+        self.last_time = time;
+        if self.pending.len() == 256 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((time, stamp));
+    }
+
+    fn output(&mut self, time: Option<i64>) -> Option<Stamp> {
+        if let Some(index) = self.pending.iter().position(|&(id, _)| Some(id) == time) {
+            return self.pending.remove(index).map(|(_, stamp)| stamp);
+        }
+        // The low-latency stream has no B frames. A decoder that strips
+        // timestamps can still show the next picture in order, but cannot
+        // vouch for its embedded cursor.
+        let (_, mut stamp) = self.pending.pop_front()?;
+        stamp.tag &= !crate::transport::media::WINDOW_CURSOR_TAG;
+        Some(stamp)
+    }
+}
+
+type DecodedFrame = (Arc<VideoFrame>, Stamp);
+
 pub struct Decoder {
     transform: IMFTransform,
     device: Option<ID3D11Device>,
     _manager: Option<IMFDXGIDeviceManager>,
     output: Option<Output>,
     pool: Vec<Arc<VideoFrame>>,
+    samples: SampleTags,
 }
 
 impl Decoder {
@@ -481,6 +526,7 @@ impl Decoder {
                 _manager: manager,
                 output: None,
                 pool: Vec::new(),
+                samples: SampleTags::default(),
             };
             decoder.negotiate()?;
             decoder
@@ -555,7 +601,7 @@ impl Decoder {
         }
     }
 
-    pub fn decode(&mut self, data: &[u8], pts_us: u64) -> Result<Vec<Arc<VideoFrame>>> {
+    fn decode(&mut self, data: &[u8], pts_us: u64, tag: u64) -> Result<Vec<DecodedFrame>> {
         unsafe {
             let buffer = MFCreateMemoryBuffer(data.len() as u32)?;
             let mut start = std::ptr::null_mut();
@@ -565,7 +611,8 @@ impl Decoder {
             buffer.SetCurrentLength(data.len() as u32)?;
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
-            sample.SetSampleTime((pts_us as i64).wrapping_mul(10))?;
+            let time = self.samples.next_time(pts_us);
+            sample.SetSampleTime(time)?;
             let mut frames = Vec::new();
             match self.transform.ProcessInput(0, &sample, 0) {
                 Err(error) if error.code() == MF_E_NOTACCEPTING => {
@@ -574,12 +621,14 @@ impl Decoder {
                 }
                 result => result?,
             }
+            // Never make this tag available to the NOTACCEPTING drain.
+            self.samples.accepted(time, Stamp { pts_us, tag });
             self.drain(&mut frames)?;
             Ok(frames)
         }
     }
 
-    fn drain(&mut self, frames: &mut Vec<Arc<VideoFrame>>) -> Result<()> {
+    fn drain(&mut self, frames: &mut Vec<DecodedFrame>) -> Result<()> {
         loop {
             unsafe {
                 let info = self.transform.GetOutputStreamInfo(0)?;
@@ -610,8 +659,10 @@ impl Decoder {
                     }
                     Err(error) => return Err(error),
                     Ok(()) => {
-                        if let Some(sample) = sample {
-                            frames.push(self.frame(&sample)?);
+                        if let Some(sample) = sample
+                            && let Some(stamp) = self.samples.output(sample.GetSampleTime().ok())
+                        {
+                            frames.push((self.frame(&sample)?, stamp));
                         }
                     }
                 }
@@ -725,6 +776,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_window_cursor_output_uses_the_accepted_sample_not_the_next_input() {
+        use crate::transport::media::WINDOW_CURSOR_TAG;
+        let mut samples = SampleTags::default();
+        let old = Stamp { pts_us: 42, tag: (7 << 16) | 1 };
+        let new = Stamp { pts_us: 42, tag: (7 << 16) | 2 | WINDOW_CURSOR_TAG };
+        let first = samples.next_time(old.pts_us);
+        samples.accepted(first, old);
+        let second = samples.next_time(new.pts_us);
+        assert!(second > first);
+        // NOTACCEPTING drains the old picture. The retry then succeeds
+        // but produces no output until the next input arrives.
+        assert_eq!(samples.output(Some(first)), Some(old));
+        samples.accepted(second, new);
+        let third = samples.next_time(0);
+        samples.accepted(third, Stamp { pts_us: 0, tag: (7 << 16) | 3 });
+        assert_eq!(samples.output(Some(second)), Some(new));
+        assert_eq!(samples.output(Some(third)).unwrap().tag, (7 << 16) | 3);
+
+        // A missing output must not shift every subsequent frame by one.
+        let dropped = samples.next_time(50);
+        samples.accepted(dropped, old);
+        let delivered = samples.next_time(60);
+        samples.accepted(delivered, new);
+        assert_eq!(samples.output(Some(delivered)), Some(new));
+    }
+
+    #[test]
+    fn unknown_window_cursor_sample_time_cannot_hide_the_local_pointer() {
+        use crate::transport::media::WINDOW_CURSOR_TAG;
+        let mut samples = SampleTags::default();
+        for time in [None, Some(0), Some(-1), Some(12345)] {
+            let id = samples.next_time(0);
+            samples.accepted(id, Stamp { pts_us: 0, tag: WINDOW_CURSOR_TAG | 7 });
+            assert_eq!(samples.output(time), Some(Stamp { pts_us: 0, tag: 7 }));
+            assert_eq!(samples.output(Some(id)), None);
+        }
+    }
+
+    #[test]
     fn queue_pressure_excludes_stale_and_stopped_work() {
         let video = NetworkVideo {
             shared: Arc::new(Shared {
@@ -797,9 +887,11 @@ mod tests {
                 };
                 let mut frames = Vec::new();
                 for n in 0..4 {
-                    frames.extend(decoder.decode(&data, n * 16_667).unwrap());
+                    frames.extend(decoder.decode(&data, n * 16_667, n).unwrap());
                 }
-                check(frames.last().expect("a decoded frame"), width, height);
+                let (frame, stamp) = frames.last().expect("a decoded frame");
+                assert_eq!(stamp.pts_us, stamp.tag * 16_667);
+                check(frame, width, height);
             }
         }
         assert!(supported().contains(&VideoCodec::H264));

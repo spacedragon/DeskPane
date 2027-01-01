@@ -1145,6 +1145,24 @@ impl Gate {
         }
     }
 
+    fn report_cursor_mode(&mut self, mode: deskpane_protocol::StreamCursorMode) {
+        // Only a sent keyframe can open input. Update a pending format
+        // in place, or repeat Running with the already displayed epoch.
+        let Some(format) = self.format.as_mut() else { return };
+        format.cursor_mode = Some(mode);
+        let mut status = format.clone();
+        if let Some((token, tx)) = &self.window_status_tx {
+            if self.window_ready {
+                status.window_epoch = Some(self.epoch);
+                let _ = tx.send((*token, self.window_generation, status));
+            }
+        } else if !self.sent.is_empty() {
+            if let Some((token, tx)) = &self.status_notify {
+                let _ = tx.send((*token, status));
+            }
+        }
+    }
+
     fn complete_window_send(&mut self, stream_id: u16, epoch: u32, generation: u64, idr: bool, sent: bool) {
         if self.epoch != epoch || self.window_generation != generation {
             return;
@@ -1596,9 +1614,10 @@ impl VideoSink {
     }
 
     pub fn push(&self, event: StreamPipelineEvent) -> bool {
-        let generation = match &event {
-            StreamPipelineEvent::CapturedFrame(_, generation) => Some(generation.clone()),
-            _ => None,
+        let (generation, window_mode) = match &event {
+            StreamPipelineEvent::CapturedFrame(_, generation) => (Some(generation.clone()), None),
+            StreamPipelineEvent::WindowFrame(_, generation, mode) => (Some(generation.clone()), *mode),
+            _ => (None, None),
         };
         let release = (generation.is_some() || matches!(event, StreamPipelineEvent::Frame(_)))
             .then(|| self.release.clone().map(Release))
@@ -1608,7 +1627,8 @@ impl VideoSink {
         }
         let site = match &event {
             StreamPipelineEvent::Capture { .. } => "capture",
-            StreamPipelineEvent::Frame(_) | StreamPipelineEvent::CapturedFrame(..) => "frame",
+            StreamPipelineEvent::Frame(_) | StreamPipelineEvent::CapturedFrame(..)
+            | StreamPipelineEvent::WindowFrame(..) => "frame",
             _ => "pipeline",
         };
         let mut g = lock_gate(&self.gate, site);
@@ -1616,21 +1636,7 @@ impl VideoSink {
         let boundary = matches!(event, StreamPipelineEvent::SecureDesktopProtected { .. });
         let (update, win_gen) = match event {
             StreamPipelineEvent::CursorMode(mode) => {
-                // Only a sent keyframe can open input. Update a pending format
-                // in place, or repeat Running with the already displayed epoch.
-                let Some(format) = g.format.as_mut() else { return true };
-                format.cursor_mode = Some(mode);
-                let mut status = format.clone();
-                if let Some((token, tx)) = win_notify {
-                    if g.window_ready {
-                        status.window_epoch = Some(g.epoch);
-                        let _ = tx.send((token, g.window_generation, status));
-                    }
-                } else if !g.sent.is_empty() {
-                    if let Some((token, tx)) = &g.status_notify {
-                        let _ = tx.send((*token, status));
-                    }
-                }
+                g.report_cursor_mode(mode);
                 return true;
             }
             StreamPipelineEvent::Started {
@@ -1832,7 +1838,8 @@ impl VideoSink {
                 }
                 return true;
             }
-            StreamPipelineEvent::Frame(frame) | StreamPipelineEvent::CapturedFrame(frame, _) => {
+            StreamPipelineEvent::Frame(frame) | StreamPipelineEvent::CapturedFrame(frame, _)
+            | StreamPipelineEvent::WindowFrame(frame, _, _) => {
                 if generation.as_ref().is_some_and(|g| !g.current())
                     || g.window_capture.as_ref().is_some_and(|capture| {
                         !generation.as_ref().zip(capture.snapshot()).is_some_and(
@@ -1842,6 +1849,11 @@ impl VideoSink {
                 {
                     g.stats.skipped += 1;
                     return true;
+                }
+                if let Some(mode) = window_mode {
+                    if g.format.as_ref().and_then(|f| f.cursor_mode) != Some(mode) {
+                        g.report_cursor_mode(mode);
+                    }
                 }
                 g.capture_alive = Instant::now();
                 let elapsed = g.stream_start.elapsed().as_millis() as u64;
@@ -1942,10 +1954,9 @@ impl VideoSink {
                 tracing::trace!(target: "video_timing", epoch = g.epoch, seq = g.seq,
                     capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(), "enqueue");
                 let queued = Queued {
-                    // Snapshot before the next capture can switch modes. Control
-                    // and video travel independently and can arrive out of order.
-                    window_cursor: win_notify.is_some() && g.format.as_ref()
-                        .and_then(|f| f.cursor_mode).is_some_and(|mode| mode.draws_host_cursor()),
+                    // The last Running status is not evidence about an
+                    // unmatched sample. Only this frame can confirm capture.
+                    window_cursor: window_mode.is_some_and(|mode| mode.draws_host_cursor()),
                     _release: release,
                     generation,
                     ticket: g.ticket,

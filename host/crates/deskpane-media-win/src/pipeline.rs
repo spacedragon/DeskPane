@@ -183,6 +183,9 @@ pub enum StreamPipelineEvent {
     Frame(EncodedVideoFrame),
     /// Windows output may be revoked independently of the Host media epoch.
     CapturedFrame(EncodedVideoFrame, CaptureGeneration),
+    /// An unidentifiable output can still be displayed but cannot prove
+    /// that its pixels include a cursor.
+    WindowFrame(EncodedVideoFrame, CaptureGeneration, Option<StreamCursorMode>),
     /// An unsendable reference was discarded before any bytes were queued.
     OversizeDelta { bytes: usize, limit: usize, capture_ts_us: u64, marked_ltr: bool },
     MediaRestart {
@@ -1357,31 +1360,38 @@ impl MonotonicCaptureClock {
 /// fresh capture timestamps, never the time at which output becomes ready.
 #[cfg(any(windows, test))]
 struct WindowCursor {
-    changes: std::collections::VecDeque<(u64, StreamCursorMode)>,
-    reported: StreamCursorMode,
+    pending: std::collections::VecDeque<(u64, StreamCursorMode)>,
+    surface: StreamCursorMode,
 }
 
 #[cfg(any(windows, test))]
 impl WindowCursor {
     fn new(mode: StreamCursorMode) -> Self {
-        Self { changes: [(0, mode)].into(), reported: mode }
+        Self { pending: Default::default(), surface: mode }
     }
 
     fn captured(&mut self, ts: u64, mode: StreamCursorMode) {
-        if self.changes.back().is_some_and(|&(_, last)| last == mode) {
-            return;
-        }
-        // Bound history even if the encoder stops returning samples.
-        if self.changes.len() == 256 {
-            self.changes.pop_front();
-        }
-        self.changes.push_back((ts, mode));
+        self.surface = mode;
+        self.submit_surface(ts);
     }
 
-    fn output_change(&mut self, ts: u64) -> Option<StreamCursorMode> {
-        let mode = self.changes.iter().rev().find(|(start, _)| *start <= ts)
-            .map_or(StreamCursorMode::LocalSynced, |&(_, mode)| mode);
-        (std::mem::replace(&mut self.reported, mode) != mode).then_some(mode)
+    // An idle IDR re-encodes the last converted surface, even if WGC has
+    // already accepted another mode and has not supplied its first frame.
+    fn submit_surface(&mut self, ts: u64) {
+        if ts == 0 {
+            return;
+        }
+        if self.pending.len() == 256 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((ts, self.surface));
+    }
+
+    fn output(&mut self, ts: u64) -> Option<StreamCursorMode> {
+        // MFT returns zero for missing or negative times. Never infer a
+        // cursor from the initial mode, a neighbouring sample or a replay.
+        let index = self.pending.iter().position(|&(stamp, _)| stamp == ts)?;
+        self.pending.remove(index).map(|(_, mode)| mode)
     }
 }
 
@@ -1391,17 +1401,40 @@ fn window_cursor_waits_for_a_fresh_surface_and_its_encoded_output() {
     use StreamCursorMode::{LocalSynced, RemoteOnly};
     let mut cursor = WindowCursor::new(LocalSynced);
     cursor.captured(10, LocalSynced);
-    // The property changed, but WGC timed out. A static IDR still uses the
-    // old texture. It may drain even after the new capture was submitted.
-    assert_eq!(cursor.output_change(10), None);
+    cursor.submit_surface(20);
     cursor.captured(30, RemoteOnly);
-    assert_eq!(cursor.output_change(20), None);
+    assert_eq!(cursor.output(10), Some(LocalSynced));
+    assert_eq!(cursor.output(20), Some(LocalSynced));
     cursor.captured(40, LocalSynced);
-    assert_eq!(cursor.output_change(30), Some(RemoteOnly));
-    assert_eq!(cursor.output_change(40), Some(LocalSynced));
+    assert_eq!(cursor.output(30), Some(RemoteOnly));
+    assert_eq!(cursor.output(40), Some(LocalSynced));
     cursor.captured(50, RemoteOnly);
-    assert_eq!(cursor.output_change(60), Some(RemoteOnly));
-    assert_eq!(cursor.output_change(61), None);
+    cursor.submit_surface(60);
+    assert_eq!(cursor.output(60), Some(RemoteOnly));
+    assert_eq!(cursor.output(50), Some(RemoteOnly));
+}
+
+#[cfg(test)]
+#[test]
+fn missing_unknown_or_replayed_window_cursor_timestamps_never_confirm_a_pointer() {
+    use StreamCursorMode::{LocalSynced, RemoteOnly};
+    for (first, next) in [(RemoteOnly, LocalSynced), (LocalSynced, RemoteOnly)] {
+        let mut cursor = WindowCursor::new(first);
+        cursor.captured(100, first);
+        cursor.captured(200, next);
+        cursor.captured(201, next);
+        assert_eq!(cursor.output(0), None);
+        assert_eq!(cursor.output(199), None);
+        assert_eq!(cursor.output(200), Some(next));
+        assert_eq!(cursor.output(0), None);
+        assert_eq!(cursor.output(200), None);
+        assert_eq!(cursor.output(201), Some(next));
+        for stamp in 300..556 {
+            cursor.submit_surface(stamp);
+        }
+        assert_eq!(cursor.output(100), None);
+        assert_eq!(cursor.output(555), Some(next));
+    }
 }
 
 /// Idle-tick helper for single-window pipelines: drains delayed encoder outputs
@@ -1596,6 +1629,7 @@ fn run_windows_window_pipeline<F>(
                         last_nv12.as_ref(),
                         |enc, surface| {
                             let ts = capture_clock.next(static_ts_us);
+                            window_cursor.submit_surface(ts);
                             enc.encode_nv12(surface, ts, true)
                         },
                         |enc| enc.drain_ready(),
@@ -1603,10 +1637,8 @@ fn run_windows_window_pipeline<F>(
                     match pending {
                         Ok(frames) => {
                             for encoded in frames {
-                                if window_cursor.output_change(encoded.capture_ts_us)
-                                    .is_some_and(|mode| !on_event(StreamPipelineEvent::CursorMode(mode)))
-                                    || !on_event(StreamPipelineEvent::CapturedFrame(encoded, generation.clone()))
-                                {
+                                let mode = window_cursor.output(encoded.capture_ts_us);
+                                if !on_event(StreamPipelineEvent::WindowFrame(encoded, generation.clone(), mode)) {
                                     closed = true;
                                     break;
                                 }
@@ -1722,10 +1754,8 @@ fn run_windows_window_pipeline<F>(
             match encoder.encode_nv12(&nv12, frame_ts_us, need_idr) {
                 Ok(frames) => {
                     for encoded in frames {
-                        if window_cursor.output_change(encoded.capture_ts_us)
-                            .is_some_and(|mode| !on_event(StreamPipelineEvent::CursorMode(mode)))
-                            || !on_event(StreamPipelineEvent::CapturedFrame(encoded, generation.clone()))
-                        {
+                        let mode = window_cursor.output(encoded.capture_ts_us);
+                        if !on_event(StreamPipelineEvent::WindowFrame(encoded, generation.clone(), mode)) {
                             closed = true;
                             break;
                         }

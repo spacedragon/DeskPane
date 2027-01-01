@@ -4505,7 +4505,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
             height: 602,
         },
     }));
-    assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+    assert!(sink.push(StreamPipelineEvent::WindowFrame(EncodedVideoFrame {
         recovery: Default::default(),
         codec: VideoCodec::Hevc,
         is_idr: true,
@@ -4513,7 +4513,7 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         width: 802,
         height: 602,
         annex_b: vec![0, 0, 0, 1, 0x26, 0x01, 0x11, 0x22],
-    }, sink.window_capture_generation().unwrap())));
+    }, sink.window_capture_generation().unwrap(), Some(deskpane_protocol::StreamCursorMode::RemoteOnly))));
     let mut uni1 = timeout(Duration::from_secs(2), client_conn.accept_uni())
         .await
         .unwrap()
@@ -4538,16 +4538,20 @@ async fn video_epoch_gates_input_across_poll_hide_reveal_policy_change_and_recov
         assert_eq!(status.state, VideoStreamState::Running);
         assert_eq!(status.window_epoch, vs1.window_epoch);
         assert_eq!(status.cursor_mode, Some(cursor_mode));
-        assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
-            recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: false,
-            capture_ts_us: 33_334, width: 802, height: 602,
-            annex_b: vec![0, 0, 0, 1, 0x02, 0x01, 0x11, 0x22],
-        }, sink.window_capture_generation().unwrap())));
-        let mut uni = timeout(Duration::from_secs(2), client_conn.accept_uni()).await.unwrap().unwrap();
-        let packet = uni.read_to_end(1024).await.unwrap();
-        let header = MediaDatagramHeader::decode(&packet).unwrap();
-        assert_eq!(header.video_epoch(), vs1.window_epoch);
-        assert_eq!(header.has_window_cursor(), cursor_mode.draws_host_cursor());
+        // Unknown output in between valid pictures must stay unmarked,
+        // including when the last Running status announced RemoteOnly.
+        for (stamp, mode) in [(33_334, Some(cursor_mode)), (0, None), (50_001, Some(cursor_mode))] {
+            assert!(sink.push(StreamPipelineEvent::WindowFrame(EncodedVideoFrame {
+                recovery: Default::default(), codec: VideoCodec::Hevc, is_idr: false,
+                capture_ts_us: stamp, width: 802, height: 602,
+                annex_b: vec![0, 0, 0, 1, 0x02, 0x01, 0x11, 0x22],
+            }, sink.window_capture_generation().unwrap(), mode)));
+            let mut uni = timeout(Duration::from_secs(2), client_conn.accept_uni()).await.unwrap().unwrap();
+            let packet = uni.read_to_end(1024).await.unwrap();
+            let header = MediaDatagramHeader::decode(&packet).unwrap();
+            assert_eq!(header.video_epoch(), vs1.window_epoch);
+            assert_eq!(header.has_window_cursor(), mode.is_some_and(|m| m.draws_host_cursor()));
+        }
         assert!(sinks.lock().unwrap().is_empty(), "unexpected replacement producer");
     }
     let old_run = sink.window_capture_generation().unwrap();
