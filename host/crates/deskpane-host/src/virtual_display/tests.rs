@@ -2436,6 +2436,17 @@ fn check_database_readback(failed_reads: usize, restart: bool) {
     assert!(FileLedger(path).saved().unwrap().is_none());
 }
 
+fn interrupt_cleanup(mock: &MockBackend, m: &mut Manager, layout: VirtualDisplayLayout) {
+    // The virtual output appears. The layout query, undo and status
+    // poll all fail before the secondary moves.
+    mock.state().output_failures = [false, true, true, true].into();
+    let mode = Some(DisplayMode::new(2560, 1440, 60));
+    let failed = m.request_in("new", 2, mode, layout, Instant::now());
+    assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+    assert_eq!(m.owner(), None);
+    assert!(mock.state().output_failures.is_empty());
+}
+
 #[test]
 fn a_new_request_during_cleanup_keeps_the_first_read_on_retry_and_restart() {
     for layout in [VirtualDisplayLayout::Extend, VirtualDisplayLayout::Mirror] {
@@ -2446,14 +2457,7 @@ fn a_new_request_during_cleanup_keeps_the_first_read_on_retry_and_restart() {
             let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
             let mut m = start();
             let mut expected = pending_database_cleanup(&mock, &mut m, 31);
-            // The virtual output appears. The layout query, undo and status
-            // poll all fail before the secondary moves.
-            mock.state().output_failures = [false, true, true, true].into();
-            let mode = Some(DisplayMode::new(2560, 1440, 60));
-            let failed = m.request_in("new", 2, mode, layout, Instant::now());
-            assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
-            assert_eq!(m.owner(), None);
-            assert!(mock.state().output_failures.is_empty());
+            interrupt_cleanup(&mock, &mut m, layout);
             mock.state().physical[1].y = 240;
             expected[1].y = 240;
             // The first connection query after the timeout still fails.
@@ -2472,6 +2476,85 @@ fn a_new_request_during_cleanup_keeps_the_first_read_on_retry_and_restart() {
             assert!(FileLedger(path).saved().unwrap().is_none());
         }
     }
+}
+
+#[test]
+fn a_new_request_retries_saving_the_first_read_without_absorbing_a_later_edit() {
+    for layout in [VirtualDisplayLayout::Extend, VirtualDisplayLayout::Mirror] {
+        // Fail just the first save, or every save until the next cleanup tick.
+        for failures in [1, u32::MAX] {
+            let mock = two_monitors();
+            let ledger = FlakyLedger::default();
+            let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+            let mut expected = pending_database_cleanup(&mock, &mut m, 31);
+            let observed = physical_before(&mock);
+            ledger.get().unsavable = failures;
+            interrupt_cleanup(&mock, &mut m, layout);
+            assert!(ledger.get().unsavable < failures);
+            assert_eq!(m.saved.as_ref().unwrap().fallback.as_ref(), Some(&observed));
+            if failures == 1 {
+                assert_eq!(ledger.get().saved.as_ref().unwrap().fallback.as_ref(), Some(&observed));
+            } else {
+                assert!(ledger.get().saved.as_ref().unwrap().awaiting_observation);
+            }
+
+            mock.state().physical[1].y = 240;
+            expected[1].y = 240;
+            ledger.get().unsavable = 0;
+            // The pending connection error lets us inspect the saved observation before cleanup.
+            assert_eq!(m.tick(m.cleanup_retry.unwrap()).unwrap().state, VirtualDisplayState::Failed);
+            let pending = ledger.get().saved.clone().unwrap();
+            assert!(!pending.awaiting_observation);
+            assert_eq!(pending.fallback, Some(observed));
+            assert_eq!(m.tick(m.cleanup_retry.unwrap()).unwrap().state, VirtualDisplayState::Off);
+            assert_eq!(mock.state().physical, expected);
+            assert!(!mock.state().enabled);
+            assert!(!mock.state().went_dark);
+            assert!(!ledger.get().enabled);
+            assert!(ledger.get().saved.is_none());
+        }
+    }
+}
+
+#[test]
+fn restart_loses_the_first_observation_if_the_ledger_stays_unwritable_through_shutdown() {
+    let mock = two_monitors();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("virtual_display.json");
+    let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+    let mut m = start();
+    let original = pending_database_cleanup(&mock, &mut m, 31);
+    let observed = physical_before(&mock);
+    // Block atomic writes without making the last successful record unreadable.
+    let blocked = path.with_extension("json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert_eq!(m.current().state, VirtualDisplayState::Failed);
+    mock.state().physical[1].y = 240;
+    let edited = physical_before(&mock);
+    m.shutdown();
+    assert_eq!(m.saved.as_ref().unwrap().fallback.as_ref(), Some(&observed));
+    assert_eq!(mock.state().physical, edited);
+    assert!(mock.state().enabled);
+    assert!(FileLedger(path.clone()).enabled().unwrap());
+    let waiting = FileLedger(path.clone()).saved().unwrap().unwrap();
+    assert!(waiting.awaiting_observation);
+    assert!(waiting.fallback.is_none());
+    drop(m);
+
+    std::fs::remove_dir(blocked).unwrap();
+    let mut restarted = start();
+    // The first connection query still fails. The new process has only
+    // the edited layout as a baseline, so it cannot recognize the move.
+    assert!(restarted.recover().is_err());
+    let pending = FileLedger(path.clone()).saved().unwrap().unwrap();
+    assert!(!pending.awaiting_observation);
+    assert_eq!(pending.fallback, Some(edited));
+    assert_eq!(restarted.tick(restarted.cleanup_retry.unwrap()).unwrap().state, VirtualDisplayState::Off);
+    assert_eq!(mock.state().physical, original);
+    assert!(!mock.state().enabled);
+    assert!(!mock.state().went_dark);
+    assert!(!FileLedger(path.clone()).enabled().unwrap());
+    assert!(FileLedger(path).saved().unwrap().is_none());
 }
 
 #[test]
