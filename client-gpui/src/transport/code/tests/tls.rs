@@ -1,6 +1,6 @@
 //! The exchange over TLS, on networks without UDP and with Hosts without QUIC.
 use super::*;
-use crate::transport::{DeskPaneTransport, iroh::Bind};
+use crate::transport::iroh::Bind;
 use deskpane_host::config::TlsIdentity;
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
@@ -19,10 +19,6 @@ async fn silent() -> (UdpSocket, u16) {
 }
 
 impl App {
-    fn desk(&self) -> Desk {
-        Desk::new(DeskPaneTransport(self.codes.device.clone()))
-    }
-
     fn tls_id(&self) -> String {
         let key = load_secret(&self.dir.path().join("client_iroh.key")).unwrap();
         deskpane_code::tls_device_id(&key.public())

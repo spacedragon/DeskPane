@@ -2,7 +2,7 @@ mod tls;
 
 use super::*;
 use crate::transport::{
-    HostClientEvent, HostSessionClient, HostTransport,
+    DeskPaneTransport, HostClientEvent, HostSessionClient, HostTransport,
     client::{Opening, Refusal},
     directory::tests::{http, record, serve},
 };
@@ -136,6 +136,12 @@ impl App {
         Self { codes: Self::open(dir.path(), None), dir }
     }
 
+    // A long-term code can fall back to TLS even on a Host with QUIC.
+    // Dial the saved route with the same transport as the controller.
+    fn desk(&self) -> Desk {
+        Desk::new(DeskPaneTransport(self.codes.device.clone()))
+    }
+
     /// What a start of the app reads from its profile.
     fn open(dir: &Path, cut: Option<Cut>) -> Codes {
         let mut codes = Codes::new(
@@ -186,7 +192,7 @@ pub(crate) async fn enter(way: Way, code: &str) -> Result<Granted, Failure> {
 pub(crate) async fn pair(way: Way, code: &str) -> (PairedHostRecord, Desk, tempfile::TempDir) {
     let app = App::new();
     let granted = app.enter(way, code).await.unwrap();
-    (granted.record, Desk::new(app.codes.device.clone()), app.dir)
+    (granted.record, app.desk(), app.dir)
 }
 
 pub(crate) struct Desk {
@@ -223,8 +229,11 @@ impl Desk {
                     }
                     HostClientEvent::Refused { why, .. } => return Seen::Refused(why),
                     HostClientEvent::HostError { message, .. } => return Seen::Error(message),
-                    HostClientEvent::Disconnected { session_id, .. }
-                        if self.client.is_current_session(session_id) => return Seen::Ended,
+                    HostClientEvent::Disconnected { session_id, reason }
+                        if self.client.is_current_session(session_id) => {
+                            eprintln!("Test desktop disconnected: {reason}");
+                            return Seen::Ended;
+                        }
                     _ => {}
                 }
             }
@@ -398,7 +407,7 @@ async fn a_long_term_code_uses_the_device_key_and_waits_to_be_saved() {
     assert_eq!(entry.attempt, granted.attempt);
     let text = std::fs::read_to_string(app.dir.path().join("client_pending.json")).unwrap();
     assert!(!text.contains(&granted.record.auth_token) && !text.contains(&code));
-    let desk = Desk::new(app.codes.device.clone());
+    let desk = app.desk();
     let seen = desk.open(&granted.record, Opening::default()).await;
     assert_eq!(seen, Seen::Connected("Office".into()));
 }
@@ -440,7 +449,7 @@ async fn a_restart_repeats_only_its_own_attempt_and_touches_no_other_pairing() {
 
     assert_eq!(app.key(), key);
     assert_eq!(a.paired().await, at_a);
-    let desk = Desk::new(app.codes.device.clone());
+    let desk = app.desk();
     let seen = desk.open(&first.record, automatic()).await;
     assert_eq!(seen, Seen::Connected("A".into()));
     assert_eq!(app.files(), ["client_iroh.key", "client_pending.json.lock"]);
@@ -1013,6 +1022,22 @@ async fn a_local_directory_leads_to_hosts_by_number_and_by_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_tls_paired_owner_can_take_over_a_quic_visit() {
+    let mut host = Host::without_quic("Office").await;
+    let code = host.code(Purpose::LongTerm).await;
+    let (paired, owner, _files) = pair(host.way(), &code).await;
+    assert!(paired.host_id.starts_with("tls:"));
+
+    // QUIC is available to the visitor, but the owner still has a TLS record.
+    let quic = IrohServer::start_with_options(host.rt.clone(), 0, true).await;
+    host.quic = Some(quic.unwrap().unwrap());
+    let visitor = visiting(&host).await;
+    let take = Opening { take_over: true, ..Default::default() };
+    assert_eq!(owner.open(&paired, take).await, Seen::Connected("Office".into()));
+    assert_eq!(visitor.next().await, Seen::Refused(Refusal::TakenOver));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_a_click_takes_over_from_a_visitor() {
     let (host, visitor, owner) = (Host::start("Office").await, App::new(), App::new());
     let paired = owner.enter(host.way(), &host.code(Purpose::LongTerm).await).await.unwrap();
@@ -1021,7 +1046,7 @@ async fn only_a_click_takes_over_from_a_visitor() {
     let connected = Seen::Connected("Office".into());
     assert_eq!(guest.open(&visit.record, Opening::default()).await, connected);
 
-    let desk = Desk::new(owner.codes.device.clone());
+    let desk = owner.desk();
     // Opening and reconnecting only tell who is there.
     for opening in [Opening::default(), automatic(), Opening { take_over: true, ..automatic() }] {
         let seen = desk.open(&paired.record, opening).await;
@@ -1051,7 +1076,7 @@ async fn visiting(host: &Host) -> Desk {
 
 /// Takes the desktop from this visitor.
 async fn take_over(app: &App, paired: &PairedHostRecord, visitor: &Desk) -> Desk {
-    let desk = Desk::new(app.codes.device.clone());
+    let desk = app.desk();
     let take = Opening { take_over: true, ..Default::default() };
     assert_eq!(desk.open(paired, take).await, Seen::Connected("Office".into()));
     assert_eq!(visitor.next().await, Seen::Refused(Refusal::TakenOver));
