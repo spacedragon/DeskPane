@@ -2377,6 +2377,7 @@ impl AppController {
                     self.release_hint_until = None;
                 }
                 self.host_control_enabled = self.desktop_access.input_enabled(welcome.control_enabled);
+                self.input_controller.forward_meta = !cfg!(target_os = "macos") || welcome.capabilities.macos_keyboard;
                 self.stream.legacy = !welcome.capabilities.video_visibility;
                 self.stream.desktop_input = welcome.capabilities.desktop_input;
                 self.stream.hevc_recovery = welcome.capabilities.hevc_recovery;

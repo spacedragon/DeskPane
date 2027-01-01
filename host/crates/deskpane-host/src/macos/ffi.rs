@@ -76,6 +76,11 @@ extern "C" {
     pub fn dp_test_idle_keeps_the_picture() -> c_int;
     #[cfg(test)]
     pub fn dp_test_audio_plan() -> c_int;
+    #[cfg(test)]
+    pub fn dp_test_timestamp_monotonic() -> c_int;
+    #[cfg(test)]
+    pub fn dp_test_audio_gating(ctx: *mut c_void, notify: EventFn, registration_failure: c_int) -> c_int;
+    pub fn dp_current_pointer(x: *mut f64, y: *mut f64) -> c_int;
     pub fn dp_post_key(keycode: u16, pressed: u8, flags: u64) -> c_int;
     pub fn dp_post_mouse(kind: i32, button: i32, x: f64, y: f64) -> c_int;
     pub fn dp_post_scroll(lines_x: i32, lines_y: i32) -> c_int;

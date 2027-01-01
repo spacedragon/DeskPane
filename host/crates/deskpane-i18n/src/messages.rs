@@ -3361,9 +3361,9 @@ message!(macos_screen_recording_ok,
     "已允许屏幕录制",
     "已允許螢幕錄製");
 message!(macos_accessibility_missing,
-    "Accessibility is not granted. The desktop picture can be shared, but remote keyboard and mouse stay off.",
-    "尚未授予辅助功能权限。可以共享桌面画面，但远程键盘和鼠标保持关闭。",
-    "尚未授予輔助使用權限。可以共享桌面畫面，但遠端鍵盤和滑鼠保持關閉。");
+    "Accessibility is not granted. Remote keyboard and mouse stay off.",
+    "尚未授予辅助功能权限。远程键盘和鼠标保持关闭。",
+    "尚未授予輔助使用權限。遠端鍵盤和滑鼠保持關閉。");
 message!(macos_accessibility_ok,
     "Accessibility is on",
     "已允许辅助功能",

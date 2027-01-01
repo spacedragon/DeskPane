@@ -2540,6 +2540,7 @@ async fn handle_control_session<S>(
     let session_id = Uuid::new_v4().to_string();
     let bridge = runtime.service_clipboard.as_ref();
     let supports_desktop_input = desktop.desktop_control_supported();
+    let mac_desktop = desktop.macos_capability().is_some();
     let supports_clipboard = access == Access::App && desktop.clipboard_supported()
         && (runtime.service_gate.is_none()
             || (hello.capabilities.clipboard_text && bridge.is_some()));
@@ -2550,12 +2551,21 @@ async fn handle_control_session<S>(
             && hello.capabilities.video_visibility));
     let supports_video_stream = iroh_conn.is_some() && video_provider.is_some();
     let supports_audio_stream = iroh_conn.is_some() && audio_provider.is_some();
-    let supports_hevc_recovery = hello.capabilities.hevc_recovery;
+    // HEVC reference recovery is advertised only when the video backend
+    // actually services it. An H.264-only backend (macOS VideoToolbox)
+    // keeps ordinary keyframe requests, never a recovery controller.
+    let backend_hevc_recovery = video_provider
+        .as_ref()
+        .is_some_and(|provider| provider.supports_hevc_recovery());
+    let backend_max_fps = video_provider
+        .as_ref()
+        .map_or(deskpane_media_win::pipeline::MAX_FPS, |provider| provider.max_fps());
+    let supports_hevc_recovery = hello.capabilities.hevc_recovery && backend_hevc_recovery;
     #[cfg(target_os = "linux")]
     let supports_hevc_recovery = supports_hevc_recovery && linux_share.is_none();
     let visibility = hello.capabilities.video_visibility && supports_video_stream;
     let independent = visibility && hello.capabilities.desktop_input && supports_desktop_input;
-    let video_policy = hello.capabilities.video_policy && independent && supports_hevc_recovery;
+    let video_policy = hello.capabilities.video_policy && independent && (supports_hevc_recovery || mac_desktop);
     // Portal H.264 has its own sampling control, including view-only sessions.
     // It never advertises HEVC reference recovery.
     #[cfg(target_os = "linux")]
@@ -2685,11 +2695,12 @@ async fn handle_control_session<S>(
         pcm_s16le: pcm,
         video_policy,
         video_max_mbps: video_policy.then_some(deskpane_protocol::VideoPolicy::MAX),
-        video_max_fps: video_policy.then_some(deskpane_media_win::pipeline::MAX_FPS as u16),
+        video_max_fps: video_policy.then_some(backend_max_fps as u16),
         video_start_mbps: video_policy && supports_hevc_recovery,
         adaptive_encoding,
         adaptive_encoding_steps,
         keyboard: hello.capabilities.keyboard && supports_desktop_input,
+        macos_keyboard: mac_desktop && hello.capabilities.keyboard && supports_desktop_input,
         mouse_absolute: hello.capabilities.mouse_absolute && supports_desktop_input,
         mouse_relative: false,
         clipboard_text: hello.capabilities.clipboard_text && supports_clipboard
@@ -3664,7 +3675,7 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::InputEvent(ev) => {
-                                if direct != rtc.is_some() || (access != Access::App && !network_selected) { continue; }
+                                if direct != rtc.is_some() || ((access != Access::App || mac_desktop) && !network_selected) { continue; }
                                 let frame_gen = maybe_frame_gen.unwrap_or(desktop_control_gen);
                                 if desktop_control_rx.has_changed().unwrap_or(false) {
                                     let (holder, next_gen) =

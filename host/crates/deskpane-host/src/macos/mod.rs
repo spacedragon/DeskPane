@@ -36,10 +36,14 @@ pub(crate) fn session_media(
         return (video, audio);
     }
     match desktop.macos_capability() {
-        Some(found) => (
-            video.filter(|_| found.capture),
-            audio.filter(|_| found.audio),
-        ),
+        Some(found) => {
+            let (picture, sound) = media::providers();
+            let capture = found.capture && video.is_some();
+            (
+                capture.then_some(picture),
+                (capture && found.audio && audio.is_some()).then_some(sound),
+            )
+        }
         None => (video, audio),
     }
 }

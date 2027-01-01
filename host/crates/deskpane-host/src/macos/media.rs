@@ -25,6 +25,7 @@ use super::geometry;
 use super::permissions;
 
 struct Live {
+    session: Shared,
     sink: crate::video_stream::VideoSink,
     stream_id: u16,
     fps: u32,
@@ -35,9 +36,9 @@ struct Live {
 
 struct AudioHook {
     tx: mpsc::Sender<AudioPipelineEvent>,
-    encoder: Mutex<OpusAudioEncoder>,
+    encoder: OpusAudioEncoder,
     stream_id: u16,
-    ready: AtomicBool,
+    ready: bool,
     codec: deskpane_protocol::AudioCodec,
     sample_rate: u32,
     channels: u8,
@@ -45,17 +46,27 @@ struct AudioHook {
     bitrate_bps: u32,
 }
 
-/// Capture handle currently owned by a video producer.
-/// The capture queue must never lock this.
-static LIVE: Mutex<Option<usize>> = Mutex::new(None);
-static AUDIO: Mutex<Option<AudioHook>> = Mutex::new(None);
+// One routing table per authenticated desktop session. A late callback
+// from a retired capture cannot reach a replacement or a different peer.
+type Shared = Arc<Mutex<Session>>;
+
+#[derive(Default)]
+struct Session {
+    capture: Option<(usize, usize)>, // native handle, callback context
+    audio: Option<AudioHook>,
+}
+
+pub(super) fn providers() -> (Arc<dyn VideoStreamProvider>, Arc<dyn AudioStreamProvider>) {
+    let session = Shared::default();
+    (Arc::new(MacosVideoProvider(session.clone())), Arc::new(MacosAudioProvider(session)))
+}
 
 pub fn video_provider() -> Arc<dyn VideoStreamProvider> {
-    Arc::new(MacosVideoProvider)
+    providers().0
 }
 
 pub fn audio_provider() -> Arc<dyn AudioStreamProvider> {
-    Arc::new(MacosAudioProvider)
+    providers().1
 }
 
 /// Rejects a capture before ScreenCaptureKit is opened.
@@ -72,9 +83,19 @@ pub fn capture_gate(config: &StreamPipelineConfig, screen_recording: bool) -> Re
     Ok(())
 }
 
-struct MacosVideoProvider;
+struct MacosVideoProvider(Shared);
 
 impl VideoStreamProvider for MacosVideoProvider {
+    // VideoToolbox H.264 only: no HEVC reference recovery, and capture
+    // never exceeds 60 frames per second.
+    fn supports_hevc_recovery(&self) -> bool {
+        false
+    }
+
+    fn max_fps(&self) -> u32 {
+        60
+    }
+
     fn start_stream(
         &self,
         config: StreamPipelineConfig,
@@ -93,8 +114,10 @@ impl VideoStreamProvider for MacosVideoProvider {
             deskpane_media_win::ColorMatrix::Bt709FullRange
         );
         let shows_cursor = matches!(config.cursor_mode, StreamCursorMode::RemoteOnly);
-        let capture_audio = u8::from(audio_installed() && permissions::live().audio_exclusion);
+        let mut session = self.0.lock().unwrap();
+        let capture_audio = u8::from(session.audio.is_some() && permissions::live().audio_exclusion);
         let live = Box::new(Live {
+            session: self.0.clone(),
             sink,
             stream_id: config.stream_id,
             fps,
@@ -126,14 +149,12 @@ impl VideoStreamProvider for MacosVideoProvider {
             return Err("capture-start-failed".into());
         }
         let handle = handle as usize;
-        {
-            let mut slot = LIVE.lock().unwrap();
-            *slot = Some(handle);
-        }
-        if audio_installed() {
-            set_live_audio(true);
+        session.capture = Some((handle, ctx as usize));
+        if let Some(hook) = session.audio.as_mut() {
+            hook.ready = false;
         }
         Ok(Box::new(VideoProducer {
+            session: self.0.clone(),
             handle: Mutex::new(Some(handle)),
             ctx: Mutex::new(Some(ctx as usize)),
         }))
@@ -142,12 +163,11 @@ impl VideoStreamProvider for MacosVideoProvider {
 
 /// `stop` joins the capture queue before freeing `ctx`. Callbacks never lock `LIVE`.
 struct VideoProducer {
+    session: Shared,
     handle: Mutex<Option<usize>>,
     ctx: Mutex<Option<usize>>,
 }
 
-unsafe impl Send for VideoProducer {}
-unsafe impl Sync for VideoProducer {}
 
 impl VideoStreamProducerHandle for VideoProducer {
     fn request_idr(&self) {
@@ -158,8 +178,9 @@ impl VideoStreamProducerHandle for VideoProducer {
     }
 
     fn set_fps(&self, fps: Option<u16>) {
-        let Some(fps) = fps else { return };
-        let fps = geometry::capture_fps(u32::from(fps));
+        // Clearing the cap restores the 60 fps default instead of leaving
+        // whatever rate was last set in place.
+        let fps = geometry::capture_fps(fps.map(u32::from).unwrap_or(60));
         let guard = self.handle.lock().unwrap();
         if let Some(handle) = *guard {
             unsafe { ffi::dp_capture_set_fps(handle as *mut c_void, fps) };
@@ -172,13 +193,14 @@ impl VideoStreamProducerHandle for VideoProducer {
             owned.take()
         };
         let Some(handle) = handle else { return };
+        // Release the session lock before joining the native queue.
         {
-            let mut slot = LIVE.lock().unwrap();
-            if slot.is_some_and(|current| current == handle) {
-                *slot = None;
+            let mut session = self.session.lock().unwrap();
+            if session.capture.is_some_and(|(current, _)| current == handle) {
+                session.capture = None;
             }
-            unsafe { ffi::dp_capture_stop(handle as *mut c_void) };
         }
+        unsafe { ffi::dp_capture_stop(handle as *mut c_void) };
         if let Some(ctx) = self.ctx.lock().unwrap().take() {
             drop(unsafe { Box::from_raw(ctx as *mut Live) });
         }
@@ -191,7 +213,7 @@ impl Drop for VideoProducer {
     }
 }
 
-struct MacosAudioProvider;
+struct MacosAudioProvider(Shared);
 
 impl AudioStreamProvider for MacosAudioProvider {
     fn start_stream(
@@ -220,34 +242,36 @@ impl AudioStreamProvider for MacosAudioProvider {
             config.codec,
         )
         .map_err(|error| error.to_string())?;
-        open_audio(config, event_tx, encoder)
+        open_audio(&self.0, config, event_tx, encoder)
     }
 }
 
 fn open_audio(
+    session: &Shared,
     config: AudioCaptureConfig,
     event_tx: mpsc::Sender<AudioPipelineEvent>,
     encoder: OpusAudioEncoder,
 ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+    let producer = AudioProducer { session: session.clone(), tx: event_tx.downgrade() };
     {
-        let mut hook = AUDIO.lock().unwrap();
-        if hook.is_some() {
+        let mut state = session.lock().unwrap();
+        if state.audio.is_some() {
             return Err("system audio is already running".into());
         }
-        *hook = Some(AudioHook {
+        state.audio = Some(AudioHook {
             tx: event_tx,
-            encoder: Mutex::new(encoder),
+            encoder,
             stream_id: config.stream_id,
-            ready: AtomicBool::new(false),
+            ready: false,
             codec: config.codec,
             sample_rate: config.sample_rate,
             channels: config.channels,
             frame_duration_ms: config.frame_duration_ms,
             bitrate_bps: config.bitrate_bps,
         });
+        state.set_live_audio(true);
     }
-    set_live_audio(true);
-    Ok(Box::new(AudioProducer { stream_id: config.stream_id }))
+    Ok(Box::new(producer))
 }
 
 fn started_event(hook: &AudioHook) -> AudioPipelineEvent {
@@ -262,56 +286,50 @@ fn started_event(hook: &AudioHook) -> AudioPipelineEvent {
     }
 }
 
-fn note_audio_ready() {
-    let pending = {
-        let guard = AUDIO.lock().unwrap();
-        let Some(hook) = guard.as_ref() else {
-            return;
-        };
-        if hook.ready.swap(true, Ordering::AcqRel) {
-            return;
+impl Session {
+    fn note_audio_ready(&mut self) {
+        let Some(hook) = self.audio.as_mut() else { return };
+        if !hook.ready {
+            hook.ready = hook.tx.try_send(started_event(hook)).is_ok();
+            if hook.tx.is_closed() {
+                self.audio = None;
+                self.set_live_audio(false);
+            }
         }
-        (hook.tx.clone(), started_event(hook))
-    };
-    if pending.0.try_send(pending.1).is_err() {
-        let mut guard = AUDIO.lock().unwrap();
-        if guard.as_ref().is_some_and(|hook| hook.tx.is_closed()) {
-            guard.take();
-        } else if let Some(hook) = guard.as_mut() {
-            hook.ready.store(false, Ordering::Release);
+    }
+
+    fn note_audio_failed(&mut self) {
+        let Some(hook) = self.audio.take() else { return };
+        self.set_live_audio(false);
+        let _ = hook.tx.try_send(AudioPipelineEvent::Error {
+            stream_id: hook.stream_id,
+            message: "audio-output-failed".into(),
+        });
+    }
+
+    // Native configuration is enqueued, never joined, under this lock.
+    fn set_live_audio(&self, enabled: bool) {
+        if let Some((handle, _)) = self.capture {
+            unsafe { ffi::dp_capture_set_audio(handle as *mut c_void, u8::from(enabled)) };
         }
     }
 }
 
-fn note_audio_failed() {
-    let taken = AUDIO.lock().unwrap().take();
-    let Some(hook) = taken else {
-        return;
-    };
-    set_live_audio(false);
-    let _ = hook.tx.try_send(AudioPipelineEvent::Error {
-        stream_id: hook.stream_id,
-        message: "audio-output-failed".into(),
-    });
-}
-
 struct AudioProducer {
-    stream_id: u16,
+    session: Shared,
+    tx: mpsc::WeakSender<AudioPipelineEvent>,
 }
 
 impl AudioStreamProducerHandle for AudioProducer {
     fn stop(&self) {
-        let taken = {
-            let mut hook = AUDIO.lock().unwrap();
-            if hook.as_ref().is_some_and(|item| item.stream_id == self.stream_id) {
-                hook.take()
-            } else {
-                None
-            }
-        };
-        let Some(hook) = taken else { return };
-        set_live_audio(false);
-        let _ = hook.tx.try_send(AudioPipelineEvent::Stopped { stream_id: self.stream_id });
+        let mut state = self.session.lock().unwrap();
+        let Some(tx) = self.tx.upgrade() else { return };
+        if !state.audio.as_ref().is_some_and(|hook| hook.tx.same_channel(&tx)) {
+            return;
+        }
+        let hook = state.audio.take().unwrap();
+        state.set_live_audio(false);
+        let _ = hook.tx.try_send(AudioPipelineEvent::Stopped { stream_id: hook.stream_id });
     }
 }
 
@@ -321,52 +339,18 @@ impl Drop for AudioProducer {
     }
 }
 
-fn audio_installed() -> bool {
-    AUDIO.lock().unwrap().is_some()
-}
-
-#[cfg(test)]
-fn test_clear_audio_ready() {
-    if let Some(hook) = AUDIO.lock().unwrap().as_ref() {
-        hook.ready.store(false, Ordering::Release);
-    }
-}
-
-fn set_live_audio(enabled: bool) {
-    let slot = LIVE.lock().unwrap();
-    if let Some(handle) = *slot {
-        unsafe { ffi::dp_capture_set_audio(handle as *mut c_void, u8::from(enabled)) };
-    }
-}
-
-fn deliver_audio(channels: u32, ts: u64, pcm: &[f32]) {
+fn deliver_audio(session: &mut Session, channels: u32, ts: u64, pcm: &[f32]) {
+    let Some(hook) = session.audio.as_mut().filter(|hook| hook.ready) else { return };
     let stereo = (channels == 1).then(|| {
         pcm.iter().flat_map(|sample| [*sample, *sample]).collect::<Vec<_>>()
     });
     let input: &[f32] = stereo.as_deref().unwrap_or(pcm);
-    let pending = {
-        let guard = AUDIO.lock().unwrap();
-        let Some(hook) = guard.as_ref() else {
-            return;
-        };
-        if !hook.ready.load(Ordering::Acquire) {
-            return;
-        }
-        let tx = hook.tx.clone();
-        let mut encoded = Vec::new();
-        if hook
-            .encoder
-            .lock()
-            .unwrap()
-            .push_interleaved_pcm(input, ts, &mut encoded)
-            .is_err()
-        {
-            return;
-        }
-        (tx, encoded)
-    };
-    for frame in pending.1 {
-        if pending.0.try_send(AudioPipelineEvent::Frame(frame)).is_err() {
+    let mut encoded = Vec::new();
+    if hook.encoder.push_interleaved_pcm(input, ts, &mut encoded).is_err() {
+        return;
+    }
+    for frame in encoded {
+        if hook.tx.try_send(AudioPipelineEvent::Frame(frame)).is_err() {
             break;
         }
     }
@@ -451,7 +435,7 @@ unsafe extern "C" fn on_video(
 }
 
 unsafe extern "C" fn on_audio(
-    _ctx: *mut c_void,
+    ctx: *mut c_void,
     samples: *const f32,
     frames: u32,
     channels: u32,
@@ -461,9 +445,14 @@ unsafe extern "C" fn on_audio(
     if samples.is_null() || frames == 0 || rate != 48_000 || (channels != 1 && channels != 2) {
         return;
     }
+    let Some(live) = ctx.cast::<Live>().as_ref() else { return };
+    let mut session = live.session.lock().unwrap();
+    if !session.capture.is_some_and(|(_, current)| current == ctx as usize) {
+        return;
+    }
     let count = frames as usize * channels as usize;
     let pcm = std::slice::from_raw_parts(samples, count);
-    deliver_audio(channels, ts, pcm);
+    deliver_audio(&mut session, channels, ts, pcm);
 }
 
 unsafe extern "C" fn on_event(ctx: *mut c_void, code: c_int, text: *const c_char) {
@@ -471,13 +460,20 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, code: c_int, text: *const c_char
         return;
     }
     let live = &*ctx.cast::<Live>();
-    if code == 5 {
-        note_audio_ready();
-        return;
-    }
-    if code == 6 {
-        note_audio_failed();
-        return;
+    {
+        let mut session = live.session.lock().unwrap();
+        if !session.capture.is_some_and(|(_, current)| current == ctx as usize) {
+            return;
+        }
+        match code {
+            5 => return session.note_audio_ready(),
+            6 => return session.note_audio_failed(),
+            2 | 3 => {
+                session.capture = None;
+                session.note_audio_failed();
+            }
+            _ => {}
+        }
     }
     if code == 4 {
         publish_picture_lost(live);
@@ -587,6 +583,60 @@ mod tests {
     }
 
     #[test]
+    fn macos_backend_advertises_only_h264_and_sixty_fps() {
+        let video = video_provider();
+        assert!(!video.supports_hevc_recovery());
+        assert_eq!(video.max_fps(), 60);
+    }
+
+    #[test]
+    fn encoder_tracks_rate_changes_and_retires_a_rejected_picture() {
+        assert_eq!(unsafe { ffi::dp_test_timestamp_monotonic() }, 0);
+    }
+
+    #[tokio::test]
+    async fn registration_failure_and_audio_only_revocation_close_the_matching_hook() {
+        let session = Shared::default();
+        let probe = crate::video_stream::ControlProbe::new();
+        let mut live = Live {
+            session: session.clone(), sink: probe.sink(), stream_id: 1, fps: 60, desktop_id: 42,
+            announced: AtomicBool::new(false), lost: AtomicBool::new(false),
+        };
+        let ctx = std::ptr::from_mut(&mut live).cast();
+        let start = || {
+            let (tx, rx) = mpsc::channel(8);
+            let encoder = OpusAudioEncoder::new(OpusEncoderConfig::default()).unwrap();
+            (open_audio(&session, AudioCaptureConfig::default(), tx, encoder).unwrap(), rx)
+        };
+        let pcm = [0.2_f32; 480];
+        let sample = || unsafe { on_audio(ctx, pcm.as_ptr(), 240, 2, 48_000, 1) };
+        for registration_failure in [1, 0] {
+            let (producer, mut rx) = start();
+            session.lock().unwrap().capture = Some((0, ctx as usize));
+            if registration_failure == 0 {
+                unsafe { on_event(ctx, 5, std::ptr::null()) };
+                assert!(matches!(rx.try_recv(), Ok(AudioPipelineEvent::Started { .. })));
+                sample();
+                assert!(matches!(rx.try_recv(), Ok(AudioPipelineEvent::Frame(_))));
+            }
+            assert_eq!(unsafe { ffi::dp_test_audio_gating(ctx, on_event, registration_failure) }, 0);
+            assert!(matches!(rx.try_recv(), Ok(AudioPipelineEvent::Error { .. })));
+            sample();
+            assert!(rx.try_recv().is_err());
+            // The new producer reuses the stream number. Neither dropping
+            // its predecessor nor a stale callback may affect this turn.
+            session.lock().unwrap().capture = Some((0, 0));
+            let (replacement, mut next) = start();
+            drop(producer);
+            session.lock().unwrap().note_audio_ready();
+            assert!(matches!(next.try_recv(), Ok(AudioPipelineEvent::Started { .. })));
+            sample();
+            assert!(next.try_recv().is_err());
+            drop(replacement);
+        }
+    }
+
+    #[test]
     fn a_simulated_desktop_does_not_keep_the_real_providers() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::config::HostStore::new(dir.path()).unwrap();
@@ -620,6 +670,7 @@ mod tests {
     fn a_presented_picture_binds_independent_input_and_a_loss_clears_it() {
         let probe = crate::video_stream::ControlProbe::new();
         let live = Live {
+            session: Shared::default(),
             sink: probe.sink(),
             stream_id: 1,
             fps: 60,
@@ -693,14 +744,12 @@ mod tests {
 
     #[tokio::test]
     async fn audio_hooks_start_stop_and_survive_a_full_or_closed_queue() {
-        struct ClearAudio;
-        impl Drop for ClearAudio {
-            fn drop(&mut self) {
-                AUDIO.lock().unwrap().take();
-            }
-        }
-        let _clear = ClearAudio;
-        AUDIO.lock().unwrap().take();
+        let session = Shared::default();
+        let open_audio = |config, tx, encoder| open_audio(&session, config, tx, encoder);
+        let audio_installed = || session.lock().unwrap().audio.is_some();
+        let note_audio_ready = || session.lock().unwrap().note_audio_ready();
+        let note_audio_failed = || session.lock().unwrap().note_audio_failed();
+        let deliver_audio = |channels, ts, pcm: &[f32]| deliver_audio(&mut session.lock().unwrap(), channels, ts, pcm);
 
         let encoder = |id: u16| {
             OpusAudioEncoder::new(OpusEncoderConfig {
@@ -747,7 +796,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let full = open_audio(config(4), tx, encoder(4)).unwrap();
         note_audio_ready();
-        test_clear_audio_ready();
+        session.lock().unwrap().audio.as_mut().unwrap().ready = false;
         note_audio_ready();
         assert!(audio_installed());
         assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Started { stream_id: 4, .. }));
@@ -774,6 +823,9 @@ mod tests {
         note_audio_failed();
         assert!(!audio_installed());
         assert!(matches!(rx.try_recv().unwrap(), AudioPipelineEvent::Error { message, .. } if message == "audio-output-failed"));
+        // A late sample from the failed capture reaches no client.
+        deliver_audio(2, 10, &pcm);
+        assert!(rx.try_recv().is_err());
         drop(failed);
         let (tx, mut rx) = mpsc::channel(2);
         let recovered = open_audio(config(8), tx, encoder(8)).unwrap();

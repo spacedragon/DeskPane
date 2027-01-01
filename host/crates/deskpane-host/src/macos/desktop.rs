@@ -22,6 +22,8 @@ use super::permissions::{self, Grants};
 struct Held {
     keys: Vec<KeyCode>,
     buttons: Vec<MouseButton>,
+    pending_keys: Vec<KeyCode>,
+    pending_buttons: Vec<MouseButton>,
 }
 
 #[cfg(test)]
@@ -44,13 +46,19 @@ enum Poster {
     Record(Mutex<Vec<Posted>>),
 }
 
+enum PointerProbe {
+    Live,
+    #[cfg(test)]
+    Fixed(Mutex<Option<(i32, i32)>>),
+}
+
 struct Inner {
     probe: Mutex<Probe>,
+    pointer: PointerProbe,
     poster: Poster,
     held: Mutex<Held>,
     cursor: Mutex<Option<(i32, i32)>>,
     clipboard_tx: broadcast::Sender<String>,
-    input_was: Mutex<bool>,
     failed_posts: AtomicU32,
 }
 
@@ -82,23 +90,22 @@ impl MacosDesktop {
     }
 
     fn build(probe: Probe, poster: Poster) -> Self {
-        let input = match &probe {
-            Probe::Live => {
-                let grants = permissions::live();
-                grants.screen_recording && grants.accessibility
-            }
-            #[cfg(test)]
-            Probe::Fixed(grants) => grants.screen_recording && grants.accessibility,
-        };
         let (clipboard_tx, _) = broadcast::channel(1);
         Self {
             inner: Arc::new(Inner {
+                pointer: match &probe {
+                    Probe::Live => PointerProbe::Live,
+                    #[cfg(test)]
+                    Probe::Fixed(_) => PointerProbe::Fixed(Mutex::new(None)),
+                },
                 probe: Mutex::new(probe),
                 poster,
-                held: Mutex::new(Held { keys: Vec::new(), buttons: Vec::new() }),
+                held: Mutex::new(Held {
+                    keys: Vec::new(), buttons: Vec::new(),
+                    pending_keys: Vec::new(), pending_buttons: Vec::new(),
+                }),
                 cursor: Mutex::new(None),
                 clipboard_tx,
-                input_was: Mutex::new(input),
                 failed_posts: AtomicU32::new(0),
             }),
             watch: Mutex::new(None),
@@ -137,13 +144,44 @@ impl MacosDesktop {
     }
 
     pub fn sync_permissions(&self) {
-        let input = self.decide().input;
-        let mut previous = self.inner.input_was.lock().unwrap();
-        let was = *previous;
-        *previous = input;
-        drop(previous);
-        if was && !input {
-            self.release_held();
+        // The desktop outlives a disconnected session. Keep selection,
+        // posting and bookkeeping under the same lock during handoff.
+        let mut held = self.inner.held.lock().unwrap();
+        let all = !self.decide().input;
+        for i in (0..held.buttons.len()).rev() {
+            let button = held.buttons[i];
+            if all || held.pending_buttons.contains(&button) {
+                let _ = self.release_button(&mut held, button);
+            }
+        }
+        for i in (0..held.keys.len()).rev() {
+            let key = held.keys[i];
+            if all || held.pending_keys.contains(&key) {
+                let _ = self.release_key(&mut held, key);
+            }
+        }
+    }
+
+    fn current_pointer(&self) -> Option<(i32, i32)> {
+        match &self.inner.pointer {
+            PointerProbe::Live => {
+                let mut x = 0.0;
+                let mut y = 0.0;
+                if unsafe { super::ffi::dp_current_pointer(&mut x, &mut y) } == 0 {
+                    Some((x as i32, y as i32))
+                } else {
+                    None
+                }
+            }
+            #[cfg(test)]
+            PointerProbe::Fixed(value) => *value.lock().unwrap(),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_pointer(&self, point: Option<(i32, i32)>) {
+        if let PointerProbe::Fixed(value) = &self.inner.pointer {
+            *value.lock().unwrap() = point;
         }
     }
 
@@ -160,25 +198,35 @@ impl MacosDesktop {
         }
     }
 
-    fn release_held(&self) {
-        loop {
-            let next = {
-                let held = self.inner.held.lock().unwrap();
-                if let Some(button) = held.buttons.last().copied() {
-                    Some(Err(button))
-                } else {
-                    held.keys.last().copied().map(Ok)
-                }
-            };
-            let posted = match next {
-                Some(Err(button)) => self.inject_mouse_button(button, false).is_ok(),
-                Some(Ok(key)) => self.inject_key(key, false, false).is_ok(),
-                None => break,
-            };
-            if !posted {
-                break;
-            }
+    fn release_key(&self, held: &mut Held, key: KeyCode) -> Result<(), String> {
+        if !held.keys.contains(&key) {
+            return Ok(());
         }
+        if !self.post_key(keys::virtual_key(key), false, Self::flags_for(&held.keys, key, false)) {
+            if !held.pending_keys.contains(&key) {
+                held.pending_keys.push(key);
+            }
+            return Err("keyboard input was not posted".into());
+        }
+        held.pending_keys.retain(|k| *k != key);
+        held.keys.retain(|k| *k != key);
+        Ok(())
+    }
+
+    fn release_button(&self, held: &mut Held, button: MouseButton) -> Result<(), String> {
+        if !held.buttons.contains(&button) {
+            return Ok(());
+        }
+        let point = *self.inner.cursor.lock().unwrap();
+        if !point.is_some_and(|(x, y)| self.post_mouse(2, button_number(button), x.into(), y.into())) {
+            if !held.pending_buttons.contains(&button) {
+                held.pending_buttons.push(button);
+            }
+            return Err("mouse input was not posted".into());
+        }
+        held.pending_buttons.retain(|b| *b != button);
+        held.buttons.retain(|b| *b != button);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -229,17 +277,6 @@ impl MacosDesktop {
                 posts.lock().unwrap().push(Posted::Scroll { x, y });
                 true
             }
-        }
-    }
-
-    fn remember_button(&self, button: MouseButton, pressed: bool) {
-        let mut held = self.inner.held.lock().unwrap();
-        if pressed {
-            if !held.buttons.contains(&button) {
-                held.buttons.push(button);
-            }
-        } else {
-            held.buttons.retain(|held_button| *held_button != button);
         }
     }
 
@@ -323,21 +360,23 @@ impl DesktopBackend for MacosDesktop {
     fn wake_displays(&self) {}
 
     fn inject_key(&self, key: KeyCode, pressed: bool, _repeat: bool) -> Result<(), String> {
-        if pressed && !self.decide().input {
+        let mut held = self.inner.held.lock().unwrap();
+        if !pressed {
+            return self.release_key(&mut held, key);
+        }
+        if !self.decide().input {
             return Err(self.notice_id().into());
         }
-        let mut held = self.inner.held.lock().unwrap();
-        let flags = Self::flags_for(&held.keys, key, pressed);
+        if held.pending_keys.contains(&key) {
+            self.release_key(&mut held, key)?;
+        }
+        let flags = Self::flags_for(&held.keys, key, true);
         let posted = self.post_key(keys::virtual_key(key), pressed, flags);
         if !posted {
             return Err("keyboard input was not posted".into());
         }
-        if pressed {
-            if !held.keys.contains(&key) {
-                held.keys.push(key);
-            }
-        } else {
-            held.keys.retain(|held_key| *held_key != key);
+        if !held.keys.contains(&key) {
+            held.keys.push(key);
         }
         Ok(())
     }
@@ -346,10 +385,8 @@ impl DesktopBackend for MacosDesktop {
         if !self.decide().input {
             return Err(self.notice_id().into());
         }
-        let button = {
-            let held = self.inner.held.lock().unwrap();
-            drag_button(&held.buttons)
-        };
+        let held = self.inner.held.lock().unwrap();
+        let button = drag_button(&held.buttons);
         let kind = if button.is_some() { 3 } else { 0 };
         let posted = self.post_mouse(kind, button.unwrap_or(0), f64::from(point.desktop_x), f64::from(point.desktop_y));
         if !posted {
@@ -364,29 +401,28 @@ impl DesktopBackend for MacosDesktop {
     }
 
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), String> {
-        if pressed && !self.decide().input {
+        let mut held = self.inner.held.lock().unwrap();
+        if !pressed {
+            return self.release_button(&mut held, button);
+        }
+        if !self.decide().input {
             return Err(self.notice_id().into());
         }
-        let point = *self.inner.cursor.lock().unwrap();
-        let Some((x, y)) = point else {
-            if pressed {
-                return Err("mouse input has no position yet".into());
-            }
-            self.remember_button(button, false);
-            return Ok(());
+        if held.pending_buttons.contains(&button) {
+            self.release_button(&mut held, button)?;
+        }
+        // A button event carries no coordinates. Local movement may have
+        // superseded our last absolute move, even on another display.
+        let Some((x, y)) = self.current_pointer().or(*self.inner.cursor.lock().unwrap()) else {
+            return Err("mouse input has no position yet".into());
         };
-        let mut held = self.inner.held.lock().unwrap();
-        let kind = if pressed { 1 } else { 2 };
-        let posted = self.post_mouse(kind, button_number(button), f64::from(x), f64::from(y));
+        let posted = self.post_mouse(1, button_number(button), f64::from(x), f64::from(y));
         if !posted {
             return Err("mouse input was not posted".into());
         }
-        if pressed {
-            if !held.buttons.contains(&button) {
-                held.buttons.push(button);
-            }
-        } else {
-            held.buttons.retain(|held_button| *held_button != button);
+        *self.inner.cursor.lock().unwrap() = Some((x, y));
+        if !held.buttons.contains(&button) {
+            held.buttons.push(button);
         }
         Ok(())
     }
@@ -576,6 +612,76 @@ mod tests {
         desktop.inject_mouse_move(VirtualPoint { desktop_x: -20, desktop_y: 40, win32_abs_x: 0, win32_abs_y: 0 }).unwrap();
         assert_eq!(desktop.cursor_position().unwrap(), Some((-20, 40)));
         assert_eq!(desktop.posts().last(), Some(&Posted::Mouse { kind: 3, button: 0, x: -20, y: 40 }));
+    }
+
+    #[test]
+    fn a_failed_release_is_retried_for_every_held_input_while_denied() {
+        let desktop = MacosDesktop::with_probe(allowed());
+        desktop.inject_mouse_move(VirtualPoint { desktop_x: 3, desktop_y: 4, win32_abs_x: 0, win32_abs_y: 0 }).unwrap();
+        desktop.inject_key(KeyCode::KeyA, true, false).unwrap();
+        desktop.inject_mouse_button(MouseButton::Left, true).unwrap();
+        desktop.set_grants(Grants { screen_recording: true, accessibility: false, audio_exclusion: true });
+        // First poll: both releases fail. Second poll: both go through.
+        desktop.fail_next_posts(2);
+        desktop.sync_permissions();
+        let held = desktop.inner.held.lock().unwrap();
+        assert!(held.keys.contains(&KeyCode::KeyA) && held.buttons.contains(&MouseButton::Left));
+        drop(held);
+        desktop.sync_permissions();
+        let held = desktop.inner.held.lock().unwrap();
+        assert!(held.keys.is_empty() && held.buttons.is_empty());
+        drop(held);
+        assert!(desktop.posts().contains(&Posted::Mouse { kind: 2, button: 0, x: 3, y: 4 }));
+        assert!(desktop.posts().contains(&Posted::Key { code: keys::virtual_key(KeyCode::KeyA), pressed: false, flags: 0 }));
+    }
+
+    #[test]
+    fn a_first_click_uses_the_current_pointer_and_a_press_follows_local_motion() {
+        let desktop = MacosDesktop::with_probe(allowed());
+        desktop.set_pointer(Some((10, 20)));
+        desktop.inject_mouse_button(MouseButton::Left, true).unwrap();
+        assert_eq!(desktop.cursor_position().unwrap(), Some((10, 20)));
+        // The local pointer moves on its own; the next press lands there,
+        // and its release pairs with that press position.
+        desktop.set_pointer(Some((30, 40)));
+        desktop.inject_mouse_button(MouseButton::Left, false).unwrap();
+        assert_eq!(desktop.posts().last(), Some(&Posted::Mouse { kind: 2, button: 0, x: 10, y: 20 }));
+        desktop.inject_mouse_button(MouseButton::Left, true).unwrap();
+        assert_eq!(desktop.posts().last(), Some(&Posted::Mouse { kind: 1, button: 0, x: 30, y: 40 }));
+        desktop.inject_mouse_button(MouseButton::Left, false).unwrap();
+        assert_eq!(desktop.posts().last(), Some(&Posted::Mouse { kind: 2, button: 0, x: 30, y: 40 }));
+    }
+
+    #[test]
+    fn disconnect_retries_failed_releases_without_new_input_or_permission_changes() {
+        let desktop = Arc::new(MacosDesktop::with_probe(allowed()));
+        desktop.set_pointer(Some((-1900, -8)));
+        desktop.inject_key(KeyCode::KeyA, true, false).unwrap();
+        desktop.inject_mouse_button(MouseButton::Left, true).unwrap();
+        desktop.fail_next_posts(2);
+        assert!(desktop.inject_key(KeyCode::KeyA, false, false).is_err());
+        assert!(desktop.inject_mouse_button(MouseButton::Left, false).is_err());
+        desktop.start_watch();
+        let until = Instant::now() + Duration::from_secs(3);
+        while desktop.posts().len() < 4 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(desktop.posts().len(), 4);
+        assert!(desktop.posts().contains(&Posted::Mouse { kind: 2, button: 0, x: -1900, y: -8 }));
+        let held = desktop.inner.held.lock().unwrap();
+        assert!(held.keys.is_empty() && held.buttons.is_empty());
+    }
+
+    #[test]
+    fn handoff_finishes_a_failed_release_before_the_next_press() {
+        let desktop = MacosDesktop::with_probe(allowed());
+        desktop.inject_key(KeyCode::KeyA, true, false).unwrap();
+        desktop.fail_next_posts(1);
+        assert!(desktop.inject_key(KeyCode::KeyA, false, false).is_err());
+        desktop.inject_key(KeyCode::KeyA, true, false).unwrap();
+        desktop.sync_permissions();
+        assert_eq!(desktop.posts().len(), 3);
+        assert_eq!(desktop.inner.held.lock().unwrap().keys, [KeyCode::KeyA]);
     }
 
     #[test]

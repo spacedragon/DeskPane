@@ -56,6 +56,7 @@ export class Desktop {
     this.display = welcome.selected_display?.id ?? null;
     this.hostControl = welcome.control_enabled;
     this.capabilities = welcome.capabilities;
+    this.#input.macosHost = !!this.capabilities.macos_keyboard;
     /** What the Host last said about its picture and sound. */
     this.video = null;
     this.audio = null;
@@ -177,7 +178,7 @@ export class Desktop {
   #gate(reason) {
     const epoch = this.#confirmed();
     const before = this.#input.epoch;
-    if (epoch !== null && !this.#ready) {
+    if (epoch !== null && (!this.#ready || before !== epoch)) {
       this.#ready = true;
       this.#announce(true);
     }

@@ -372,6 +372,9 @@ pub struct Capabilities {
     #[serde(default, skip_serializing_if = "is_false")]
     pub host_update_commit: bool,
     pub keyboard: bool,
+    /// The Host uses Command and Control as distinct Mac modifiers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub macos_keyboard: bool,
     pub mouse_absolute: bool,
     pub mouse_relative: bool,
     pub clipboard_text: bool,
@@ -471,6 +474,7 @@ impl Default for Capabilities {
             host_update: None,
             host_update_commit: false,
             keyboard: true,
+            macos_keyboard: false,
             mouse_absolute: true,
             mouse_relative: false,
             clipboard_text: true,

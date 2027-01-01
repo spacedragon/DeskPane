@@ -56,6 +56,16 @@ enum Action {
     RepairDisplayDriver,
 }
 
+fn macos_permission_message(access: MacosAccess) -> &'static str {
+    if !access.screen_recording {
+        tr::macos_screen_recording_missing()
+    } else if !access.accessibility {
+        tr::macos_accessibility_missing()
+    } else {
+        tr::macos_permissions_both_ok()
+    }
+}
+
 fn sharing_action(setup: SharingSetup, retry_revoke: bool) -> (&'static str, fn(String) -> Request) {
     if retry_revoke {
         (tr::sharing_retry_revoke(), |_| Request::RevokeSharing {})
@@ -914,22 +924,7 @@ impl LocalHostPanel {
     }
 
     fn render_macos_access(&self, access: MacosAccess, cx: &mut Context<Self>) -> Div {
-        let mut card = card(tr::macos_permissions_title());
-        if access.screen_recording && access.accessibility {
-            card = card.child(muted(tr::macos_permissions_both_ok()));
-        } else {
-            let screen = if access.screen_recording {
-                tr::macos_screen_recording_ok()
-            } else {
-                tr::macos_screen_recording_missing()
-            };
-            let accessibility = if access.accessibility {
-                tr::macos_accessibility_ok()
-            } else {
-                tr::macos_accessibility_missing()
-            };
-            card = card.child(muted(screen)).child(muted(accessibility));
-        }
+        let mut card = card(tr::macos_permissions_title()).child(muted(macos_permission_message(access)));
         if access.screen_recording {
             card = card.child(muted(if access.system_audio {
                 tr::macos_audio_ready()
@@ -1669,6 +1664,19 @@ mod tests {
     use gpui_kit::{
         Context, IntoElement, Modifiers, MouseButton, Render, TestAppContext, Window, point, px,
     };
+
+    #[test]
+    fn macos_permission_guidance_prioritizes_screen_recording() {
+        for (screen_recording, accessibility, message) in [
+            (false, false, super::tr::macos_screen_recording_missing()),
+            (false, true, super::tr::macos_screen_recording_missing()),
+            (true, false, super::tr::macos_accessibility_missing()),
+            (true, true, super::tr::macos_permissions_both_ok()),
+        ] {
+            let access = super::MacosAccess { screen_recording, accessibility, system_audio: false };
+            assert_eq!(super::macos_permission_message(access), message);
+        }
+    }
 
     #[test]
     fn retrying_a_revocation_only_requests_revocation() {

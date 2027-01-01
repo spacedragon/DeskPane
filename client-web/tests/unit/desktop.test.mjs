@@ -54,6 +54,23 @@ test('control starts only after the current desktop was shown', (t) => {
   assert.equal(s.input.epoch, 1);
 });
 
+test('a Mac picture acknowledges the media epoch and input carries the separate Host token', (t) => {
+  const s = start(t, { welcome: { capabilities: { video_stream: true, desktop_input: true, macos_keyboard: true } } });
+  assert.ok(s.input.macosHost);
+  s.say('video_health', health(100, 81));
+  s.desktop.shown({ epoch: 100, seq: 3, key: true });
+  s.input.key('key_a', true);
+  s.say('video_health', health(101, null));
+  s.say('video_health', health(102, 82));
+  s.desktop.shown({ epoch: 100, seq: 4, key: true });
+  assert.ok(!s.input.active);
+  s.desktop.shown({ epoch: 102, seq: 5, key: true });
+  s.input.key('key_b', true);
+  const sent = s.log();
+  assert.deepEqual(sent.filter(([type]) => type === 'input_event').map(([, p]) => p.video_epoch), [81, 82]);
+  assert.deepEqual(sent.filter(([type]) => type === 'video_presented').at(-1)[1], { epoch: 102, seq: 5 });
+});
+
 function holding(t, independent = true) {
   const s = start(t, { welcome: { capabilities: { video_stream: true, desktop_input: independent } } });
   s.say('video_health', health(1, 81));

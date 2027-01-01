@@ -488,7 +488,17 @@ async fn host_scene_and_manual_lock_over_quic() {
     check_video_session(true,true,true).await;
 }
 
+#[tokio::test]
+#[cfg(not(windows))]
+async fn h264_static_desktop_recovers_for_a_recovery_capable_client() {
+    run_video_session(true, false, false, true).await;
+}
+
 async fn check_video_session(independent: bool, policy: bool, scene:bool) {
+    run_video_session(independent, policy, scene, false).await;
+}
+
+async fn run_video_session(independent: bool, policy: bool, scene: bool, static_h264: bool) {
     use deskpane_host::video_stream::{VideoStreamProducerHandle, VideoStreamProvider};
     use deskpane_iroh::{read_media_uni_frame, ALPN_V2};
     use deskpane_media_win::{EncodedVideoFrame, EncoderTier, StreamPipelineConfig, StreamPipelineEvent};
@@ -516,6 +526,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     }
 
     struct SyntheticProvider {
+        static_h264: bool,
         desktop_id: Option<u64>,
         ctrl: tokio::sync::mpsc::UnboundedSender<Arc<deskpane_media_win::pipeline::RecoveryControl>>,
         protected: Arc<AtomicBool>,
@@ -524,6 +535,9 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     }
 
     impl VideoStreamProvider for SyntheticProvider {
+        fn supports_hevc_recovery(&self) -> bool { !self.static_h264 }
+        fn max_fps(&self) -> u32 { if self.static_h264 { 60 } else { 480 } }
+
         fn start_stream(
             &self,
             config: StreamPipelineConfig,
@@ -539,10 +553,13 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
             let idr_task = force_idr.clone();
             let protected = self.protected.clone();
             let desktop_id = self.desktop_id;
+            let still = self.static_h264;
+            let codec = if still { VideoCodec::H264 } else { VideoCodec::Hevc };
+            if still { assert!(config.recovery.is_none()); }
             tokio::spawn(async move {
                 let _ = event_tx.push(StreamPipelineEvent::Started {
                     stream_id: config.stream_id,
-                    codec: VideoCodec::Hevc,
+                    codec,
                     tier: EncoderTier::Nvenc,
                     width: 1920,
                     height: 1080,
@@ -558,13 +575,17 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                         tokio::time::sleep(Duration::from_millis(40)).await;
                         event_tx.push(StreamPipelineEvent::Started {
                             stream_id: 0,
-                            codec: VideoCodec::Hevc,
+                            codec,
                             tier: EncoderTier::Nvenc,
                             width: 1920,
                             height: 1080,
                             fps: 60,
                         });
                         idr_task.store(true, Ordering::Release);
+                    }
+                    if still && idx > 0 && !idr_task.load(Ordering::Acquire) {
+                        sleep(Duration::from_millis(15)).await;
+                        continue;
                     }
                     // Auto detection needs a moving display on every platform.
                     if let Some(desktop_id) = desktop_id {
@@ -575,14 +596,16 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                         });
                     }
                     let is_idr = idx == 0 || idr_task.swap(false, Ordering::AcqRel);
-                    let annex_b = if is_idr {
+                    let annex_b = if still {
+                        vec![0, 0, 0, 1, 0x65, 0xAA]
+                    } else if is_idr {
                         vec![0, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB]
                     } else {
                         vec![0, 0, 0, 1, 0x02, 0x01, 0xCC, 0xDD]
                     };
                     if !event_tx.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
                     recovery: Default::default(),
-                        codec: VideoCodec::Hevc,
+                        codec,
                         is_idr,
                         capture_ts_us: idx * 16_667,
                         width: 1920,
@@ -648,6 +671,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     #[cfg(not(windows))]
     let desktop_id = Some(7);
     rt.video_stream_provider = Some(Arc::new(SyntheticProvider {
+        static_h264,
         desktop_id,
         ctrl,
         protected: protected.clone(),
@@ -674,7 +698,8 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
             video_visibility: true,
             desktop_input: independent,
             video_policy: true,
-            hevc_recovery: policy,
+            hevc_recovery: policy || static_h264,
+            frosted_preview: static_h264,
             host_scene: scene,
             app_scene: scene,
             ..Default::default()
@@ -703,6 +728,8 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                 assert!(w.capabilities.video_stream);
                 assert!(w.capabilities.gpui_bt601_surface);
                 assert_eq!(w.capabilities.desktop_input, independent);
+                assert_eq!(w.capabilities.hevc_recovery, policy);
+                assert!(!w.capabilities.frosted_preview);
                 assert_eq!(w.capabilities.video_policy, policy);
                 assert_eq!(w.capabilities.video_max_mbps, policy.then_some(240));
                 assert_eq!(w.capabilities.video_max_fps, policy.then_some(480));
@@ -793,8 +820,13 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     assert_eq!(hdr.stream_id, 0);
     assert!(hdr.is_idr());
     assert!(hdr.is_bt601_full_range());
-    assert_eq!(hdr.video_codec(), Some(VideoCodec::Hevc));
-    assert_eq!(payload, vec![0, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB]);
+    if static_h264 {
+        assert_eq!(hdr.video_codec(), Some(VideoCodec::H264));
+        assert_eq!(payload, vec![0, 0, 0, 1, 0x65, 0xAA]);
+    } else {
+        assert_eq!(hdr.video_codec(), Some(VideoCodec::Hevc));
+        assert_eq!(payload, vec![0, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB]);
+    }
 
     if policy {
         let mut ctrl = timeout(Duration::from_secs(2), controls.recv())
@@ -1078,7 +1110,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     write_message(
         &mut send,
         &WireMessage::v1(MessageBody::RequestIdr(RequestIdr {
-            epoch: None, decoded_ltr: None,
+            epoch: fresh.video_epoch(), decoded_ltr: None,
             stream_id: 0,
             reason: "test_loss".into(),
         })),

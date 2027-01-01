@@ -63,6 +63,18 @@ pub trait VideoStreamProducerHandle: Send + Sync {
 /// pipeline on a dedicated windowless `COINIT_MULTITHREADED` thread. Tests on any OS can install
 /// a synthetic provider to verify end-to-end `iroh` QUIC Uni-Stream delivery and IDR recovery.
 pub trait VideoStreamProvider: Send + Sync {
+    /// Whether this backend services HEVC reference recovery. Hosts that
+    /// only encode H.264 must say no, so negotiation never routes a
+    /// keyframe request to a recovery controller nobody consumes.
+    fn supports_hevc_recovery(&self) -> bool {
+        true
+    }
+
+    /// Highest capture rate this backend can sample at.
+    fn max_fps(&self) -> u32 {
+        MAX_FPS
+    }
+
     fn start_stream(
         &self,
         config: StreamPipelineConfig,

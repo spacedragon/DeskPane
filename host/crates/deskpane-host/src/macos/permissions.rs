@@ -12,7 +12,7 @@ pub const ACCESSIBILITY_ID: &str = "deskpane:macos_accessibility";
 
 pub const SCREEN_RECORDING: &str = "Screen Recording permission is not granted. DeskPane is not capturing this Mac and remote keyboard and mouse stay off. Enable DeskPane under System Settings, Privacy & Security, Screen Recording, then reconnect.";
 
-pub const ACCESSIBILITY: &str = "Accessibility permission is not granted. The desktop picture can be shared, but remote keyboard and mouse stay off. Enable DeskPane under System Settings, Privacy & Security, Accessibility, then reconnect.";
+pub const ACCESSIBILITY: &str = "Accessibility permission is not granted. Remote keyboard and mouse stay off. Enable DeskPane under System Settings, Privacy & Security, Accessibility, then reconnect.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grants {

@@ -12,6 +12,18 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <mach/mach_time.h>
 #include <stdatomic.h>
+#include <unistd.h>
+
+// A grant belongs to our app, but the foreground console can change while
+// that grant remains valid. Fail closed if the login session is unavailable.
+static BOOL dp_own_console(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    NSNumber *uid = session[(__bridge NSString *)kCGSessionUserIDKey];
+    return uid != nil && uid.unsignedIntValue == getuid() &&
+        [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] &&
+        [session[(__bridge NSString *)kCGSessionLoginDoneKey] boolValue] &&
+        ![session[@"CGSSessionScreenIsLocked"] boolValue];
+}
 
 static const int kDpFailed = 2;
 static const int kDpPermission = 3;
@@ -40,6 +52,24 @@ static void dp_plan_audio(DpAudioPlan *plan) {
 
 static int dp_status_retires_picture(SCFrameStatus status) {
     return status == SCFrameStatusBlank || status == SCFrameStatusSuspended || status == SCFrameStatusStopped;
+}
+
+// Presentation timestamps live on a fixed 90 kHz clock and advance by
+// accumulation, never by dividing a frame count by the current rate.
+// Dividing by a rate that just rose would move time backwards.
+static int64_t dp_pts_step(int32_t rate) {
+    if (rate <= 0) {
+        return 1500;
+    }
+    int64_t step = (90000 + rate / 2) / rate;
+    return step > 0 ? step : 1;
+}
+
+// Audio is delivered only from a live, authorized capture that still
+// wants sound. A revoked or stopped capture drops late samples at once,
+// without waiting for the next screen frame.
+static int dp_audio_accepted(int stopped, int revoked, int capture_audio, void *ctx) {
+    return !stopped && !revoked && capture_audio && ctx != NULL;
 }
 
 typedef struct {
@@ -262,7 +292,11 @@ static VTCompressionSessionRef dp_open_encoder(int32_t width, int32_t height, in
         }
         dp_set_colors(session, bt709);
         dp_set_bitrate(session, width, height);
-        VTCompressionSessionPrepareToEncodeFrames(session);
+        if (VTCompressionSessionPrepareToEncodeFrames(session) != noErr) {
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session);
+            continue;
+        }
         return session;
     }
     return NULL;
@@ -285,7 +319,9 @@ static NSData *dp_encode_frame(VTCompressionSessionRef session, CVPixelBufferRef
         CFRelease((__bridge CFTypeRef)wait);
         return nil;
     }
-    VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+    if (VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) != noErr) {
+        return nil;
+    }
     long wait_result = dispatch_semaphore_wait(wait.sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC));
     if (wait_result != 0 || wait.status != noErr || wait.data.length == 0) {
         return nil;
@@ -439,9 +475,12 @@ int dp_audio_exclusion_available(void);
     uint8_t captureAudio;
     uint8_t audioOutput;
     uint8_t bt709;
-    int64_t frameIndex;
+    uint64_t audioRevision;
+    BOOL started;
+    BOOL audioConfigured;
     BOOL sawPicture;
     atomic_int pictureLost;
+    int64_t next_pts;
 }
 @end
 
@@ -476,6 +515,32 @@ int dp_audio_exclusion_available(void);
     }
 }
 
+- (BOOL)acceptAccess:(BOOL)authorized {
+    if (atomic_load(&self->stopped) || atomic_load(&self->revoked) || self->callbacks.ctx == NULL) {
+        return NO;
+    }
+    if (authorized) {
+        return YES;
+    }
+    atomic_store(&self->revoked, 1);
+    self->captureAudio = 0;
+    [self losePicture];
+    [self emit:kDpPermission message:"screen-recording-revoked"];
+    [self->stream stopCaptureWithCompletionHandler:nil];
+    return NO;
+}
+
+- (BOOL)checkConsole {
+    if (dp_own_console()) return YES;
+    if (!atomic_exchange(&self->revoked, 1)) {
+        self->captureAudio = 0;
+        [self losePicture];
+        [self emit:kDpFailed message:"capture-stopped"];
+        [self->stream stopCaptureWithCompletionHandler:nil];
+    }
+    return NO;
+}
+
 - (BOOL)attachAudioOutput {
     if (self->audioOutput || self->stream == nil) {
         return self->audioOutput;
@@ -491,17 +556,29 @@ int dp_audio_exclusion_available(void);
     return NO;
 }
 
+- (BOOL)registerAudioOutput {
+    if ([self attachAudioOutput]) {
+        return YES;
+    }
+    self->captureAudio = 0;
+    [self emit:kDpAudioFailed message:"audio-output-failed"];
+    return NO;
+}
+
 - (void)applyAudio:(BOOL)requested {
+    uint64_t revision = ++self->audioRevision;
+    if (requested && ![self acceptAccess:CGPreflightScreenCaptureAccess()]) {
+        return;
+    }
     DpAudioPlan plan = {0};
     plan.requested = requested ? 1 : 0;
     plan.exclusion = dp_audio_exclusion_available();
     plan.stream = self->stream != nil;
     plan.output = self->audioOutput;
     dp_plan_audio(&plan);
-    if (plan.add_output && ![self attachAudioOutput]) {
-        plan.capture_audio = 0;
-        plan.announce_ready = 0;
-        [self emit:kDpAudioFailed message:"audio-output-failed"];
+    self->audioConfigured = NO;
+    if (plan.add_output && ![self registerAudioOutput]) {
+        return;
     }
     self->captureAudio = plan.capture_audio ? 1 : 0;
     if (!plan.update_config || self->stream == nil) {
@@ -515,7 +592,7 @@ int dp_audio_exclusion_available(void);
             return;
         }
         dispatch_async(strong->queue, ^{
-            if (atomic_load(&strong->stopped)) {
+            if (atomic_load(&strong->stopped) || atomic_load(&strong->revoked) || revision != strong->audioRevision) {
                 return;
             }
             if (error != nil && ready) {
@@ -523,7 +600,8 @@ int dp_audio_exclusion_available(void);
                 [strong emit:kDpAudioFailed message:"audio-output-failed"];
                 return;
             }
-            if (ready && strong->audioOutput) {
+            strong->audioConfigured = ready && strong->audioOutput;
+            if (strong->audioConfigured && strong->started) {
                 [strong emit:kDpAudioReady message:"audio-ready"];
             }
         });
@@ -539,12 +617,10 @@ int dp_audio_exclusion_available(void);
 }
 
 - (void)encodeBuffer:(CVPixelBufferRef)buffer force:(BOOL)force reused:(BOOL)reused {
-    if (buffer == NULL || atomic_load(&self->stopped) || ![self ensureEncoder]) {
-        if (self->encoder == NULL) {
-            [self emit:kDpFailed message:"encode-failed"];
-        }
+    if (buffer == NULL || atomic_load(&self->stopped) || atomic_load(&self->revoked)) {
         return;
     }
+    [self ensureEncoder];
     if (self->lastFrame != buffer) {
         if (self->lastFrame != NULL) {
             CVPixelBufferRelease(self->lastFrame);
@@ -555,17 +631,26 @@ int dp_audio_exclusion_available(void);
     if (rate == 0) {
         rate = 60;
     }
-    CMTime pts = CMTimeMake(self->frameIndex++, rate);
+    int64_t pts_value = self->next_pts;
+    CMTime pts = CMTimeMake(pts_value, 90000);
     BOOL idr = NO;
     BOOL first = !self->sawPicture;
     NSData *annex = dp_encode_frame(self->encoder, buffer, pts, force || first, &idr);
-    if (annex == nil) {
+    if (annex == nil || ((force || first) && !idr)) {
+        // A rejected frame or an unsatisfied keyframe request breaks the
+        // decoder chain. Retire the picture before reporting the failure.
+        atomic_store(&self->revoked, 1);
+        self->captureAudio = 0;
+        [self losePicture];
+        [self emit:kDpFailed message:"encode-failed"];
+        [self->stream stopCaptureWithCompletionHandler:nil];
         return;
     }
+    self->next_pts = pts_value + dp_pts_step((int32_t)rate);
     self->sawPicture = YES;
     size_t px_w = CVPixelBufferGetWidth(buffer);
     size_t px_h = CVPixelBufferGetHeight(buffer);
-    [self emitVideo:annex idr:idr || force reused:reused width:(uint32_t)px_w height:(uint32_t)px_h];
+    [self emitVideo:annex idr:idr reused:reused width:(uint32_t)px_w height:(uint32_t)px_h];
 }
 
 - (void)openLocked {
@@ -642,9 +727,7 @@ int dp_audio_exclusion_available(void);
         return;
     }
     self->stream = created;
-    if (audio && ![self attachAudioOutput]) {
-        self->captureAudio = 0;
-    }
+    self->audioConfigured = audio && [self registerAudioOutput];
     __weak DpCapture *weakSelf = self;
     [created startCaptureWithCompletionHandler:^(NSError *startError) {
         DpCapture *strong = weakSelf;
@@ -653,7 +736,8 @@ int dp_audio_exclusion_available(void);
         }
         if (startError == nil) {
             dispatch_async(strong->queue, ^{
-                if (strong->captureAudio && strong->audioOutput) {
+                strong->started = YES;
+                if (strong->audioConfigured && strong->captureAudio) {
                     [strong emit:kDpAudioReady message:"audio-ready"];
                 }
             });
@@ -693,7 +777,14 @@ int dp_audio_exclusion_available(void);
 
 - (void)stream:(SCStream *)producing didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     (void)producing;
-    if (atomic_load(&self->stopped) || self->callbacks.ctx == NULL) {
+    if (![self checkConsole]) return;
+    [self handleSample:sample ofType:type authorized:CGPreflightScreenCaptureAccess()];
+}
+
+- (void)handleSample:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type authorized:(BOOL)authorized {
+    // Audio can arrive without a subsequent screen callback, including
+    // on an idle desktop. Check the grant before dispatching either type.
+    if (![self acceptAccess:authorized]) {
         return;
     }
     if (type == SCStreamOutputTypeAudio) {
@@ -701,19 +792,6 @@ int dp_audio_exclusion_available(void);
         return;
     }
     if (type != SCStreamOutputTypeScreen) {
-        return;
-    }
-    if (!CGPreflightScreenCaptureAccess()) {
-        if (!atomic_exchange(&self->revoked, 1)) {
-            [self losePicture];
-            [self emit:kDpPermission message:"screen-recording-revoked"];
-            SCStream *current = self->stream;
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                [current stopCaptureWithCompletionHandler:^(NSError *error) {
-                    (void)error;
-                }];
-            });
-        }
         return;
     }
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
@@ -757,7 +835,8 @@ int dp_audio_exclusion_available(void);
 - (void)emitAudio:(CMSampleBufferRef)sample {
     DpAudioFn fn = self->callbacks.on_audio;
     void *ctx = self->callbacks.ctx;
-    if (fn == NULL || ctx == NULL) {
+    if (fn == NULL || atomic_load(&self->pictureLost) || !dp_audio_accepted(atomic_load(&self->stopped), atomic_load(&self->revoked),
+                                         self->captureAudio, ctx)) {
         return;
     }
     CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
@@ -819,6 +898,10 @@ int dp_audio_exclusion_available(void);
         return;
     }
     dispatch_async(self->queue, ^{
+        if (atomic_exchange(&self->revoked, 1)) {
+            return;
+        }
+        self->captureAudio = 0;
         [self losePicture];
         if (!CGPreflightScreenCaptureAccess()) {
             [self emit:kDpPermission message:"screen-recording-revoked"];
@@ -918,7 +1001,16 @@ void *dp_capture_start(const DpCaptureRequest *request, void *ctx, DpVideoFn on_
 void dp_capture_request_idr(void *handle) {
     DpCapture *capture = (__bridge DpCapture *)handle;
     if (capture != NULL) {
-        atomic_store(&capture->forceIdr, 1);
+        dispatch_async(capture->queue, ^{
+            if (![capture checkConsole] || ![capture acceptAccess:CGPreflightScreenCaptureAccess()]) {
+                return;
+            }
+            if (capture->lastFrame != NULL) {
+                [capture encodeBuffer:capture->lastFrame force:YES reused:YES];
+            } else {
+                atomic_store(&capture->forceIdr, 1);
+            }
+        });
     }
 }
 
@@ -1101,6 +1193,7 @@ void dp_free(void *ptr) {
 }
 
 int dp_post_key(uint16_t keycode, uint8_t pressed, uint64_t flags) {
+    if (!dp_own_console() || !AXIsProcessTrusted()) return 1;
     CGEventRef event = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keycode, pressed != 0);
     if (event == NULL) {
         return 1;
@@ -1112,6 +1205,7 @@ int dp_post_key(uint16_t keycode, uint8_t pressed, uint64_t flags) {
 }
 
 int dp_post_mouse(int32_t kind, int32_t button, double x, double y) {
+    if (!dp_own_console() || !AXIsProcessTrusted()) return 1;
     CGEventType type = kCGEventMouseMoved;
     CGMouseButton mouse = kCGMouseButtonLeft;
     if (button == 1) {
@@ -1146,6 +1240,7 @@ int dp_post_mouse(int32_t kind, int32_t button, double x, double y) {
 }
 
 int dp_post_scroll(int32_t lines_x, int32_t lines_y) {
+    if (!dp_own_console() || !AXIsProcessTrusted()) return 1;
     CGEventRef event = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, lines_y, lines_x);
     if (event == NULL) {
         return 1;
@@ -1299,4 +1394,68 @@ int dp_test_audio_plan(void) {
         return 5;
     }
     return 0;
+}
+
+int dp_current_pointer(double *x, double *y) {
+    if (x == NULL || y == NULL) {
+        return 1;
+    }
+    CGEventRef event = CGEventCreate(NULL);
+    if (event == NULL) {
+        return 1;
+    }
+    CGPoint point = CGEventGetLocation(event);
+    CFRelease(event);
+    *x = point.x;
+    *y = point.y;
+    return 0;
+}
+
+static void dp_record_error(void *ctx, int32_t code, const char *message) {
+    (void)message;
+    *(int *)ctx = code;
+}
+
+// Synthetic pixels only. No SCStream or TCC request is created by these probes.
+int dp_test_timestamp_monotonic(void) {
+    int event = 0;
+    DpCapture *capture = [DpCapture new];
+    capture->callbacks.ctx = &event;
+    capture->callbacks.on_event = dp_record_error;
+    capture->width = 640;
+    capture->height = 400;
+    CVPixelBufferRef buffer = dp_solid_nv12(640, 400, 92, NO);
+    if (!buffer) return 1;
+    int result = 0;
+    uint32_t rates[] = {15, 15, 15, 60, 60, 0};
+    int64_t ticks[] = {6000, 12000, 18000, 19500, 21000, 22500};
+    for (int i = 0; i < 6; i++) {
+        atomic_store(&capture->fps, rates[i]);
+        [capture encodeBuffer:buffer force:i == 4 reused:i == 4];
+        if (event != 0 || capture->next_pts != ticks[i]) {
+            result = 2;
+            break;
+        }
+    }
+    if (!result) {
+        VTCompressionSessionInvalidate(capture->encoder);
+        [capture encodeBuffer:buffer force:YES reused:YES];
+        if (event != kDpFailed || capture->lastFrame || capture->sawPicture) result = 3;
+    }
+    [capture shutdownLocked];
+    CVPixelBufferRelease(buffer);
+    return result;
+}
+
+int dp_test_audio_gating(void *ctx, DpEventFn notify, int registration_failure) {
+    DpCapture *capture = [DpCapture new];
+    capture->callbacks.ctx = ctx;
+    capture->callbacks.on_event = notify;
+    capture->captureAudio = 1;
+    if (registration_failure) {
+        // No stream to attach to, exactly the initial registration failure path.
+        return [capture registerAudioOutput] || capture->captureAudio;
+    }
+    [capture handleSample:NULL ofType:SCStreamOutputTypeAudio authorized:NO];
+    return capture->captureAudio || [capture acceptAccess:YES];
 }
