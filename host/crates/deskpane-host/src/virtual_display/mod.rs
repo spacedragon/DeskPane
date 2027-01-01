@@ -192,10 +192,13 @@ pub struct Saved {
     /// Unlike `applied`, this never commits a pending layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Vec<Output>>,
-    /// The GDI name of our independent extension at the same observation.
-    /// A change indicates re-enumeration, never physical monitor identity.
+    /// Last confirmed independent extension. Its name and size can change
+    /// between physical readbacks, including while a retry is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_extension_id: Option<String>,
+    /// Windows may reuse a source name while resetting its resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_extension_size: Option<(u32, u32)>,
 }
 
 /// How to end the change that a `Saved` describes.
@@ -218,13 +221,15 @@ enum Restored {
 impl Saved {
     fn observe(&mut self, all: &[Output]) {
         self.fallback = Some(others(all).cloned().collect());
-        self.fallback_extension_id = all.iter().find(|o| o.ours && !o.primary && !o.cloned)
-            .map(|o| o.id.clone());
+        let extension = all.iter().find(|o| o.ours && !o.primary && !o.cloned);
+        self.fallback_extension_id = extension.map(|o| o.id.clone());
+        self.fallback_extension_size = extension.map(|o| (o.width, o.height));
     }
 
     fn clear_observation(&mut self) {
         self.fallback = None;
         self.fallback_extension_id = None;
+        self.fallback_extension_size = None;
     }
 
     fn primaries(&self) -> impl Iterator<Item = &Output> {
@@ -531,6 +536,8 @@ pub struct Manager {
     /// The other displays as they were, while they are changed for the visit.
     /// The same as in the ledger, which gets it first.
     saved: Option<Saved>,
+    /// Retry a failed extension observation even if its name stops changing.
+    extension_write_pending: bool,
     /// The desktop is restored. Only the stale ledger entry needs removal.
     clear_pending: Option<LedgerCleanup>,
     /// Putting the other displays back failed while the visit goes on: tried
@@ -583,6 +590,7 @@ impl Manager {
             request: None,
             lease: None,
             saved: None,
+            extension_write_pending: false,
             clear_pending: None,
             restore_retry: None,
             cleanup_retry: None,
@@ -782,6 +790,7 @@ impl Manager {
             applied: None,
             fallback: None,
             fallback_extension_id: None,
+            fallback_extension_size: None,
         };
         // A cloned source has one primary path per target. Extending keeps
         // them all, but replacement must identify exactly one to detach.
@@ -1303,7 +1312,8 @@ impl Manager {
         let own = self.ours()?.actual();
         if self.saved.is_none() {
             let saved = Saved {
-                layout, displays: self.backend.capture()?, applied: None, fallback: None, fallback_extension_id: None,
+                layout, displays: self.backend.capture()?, applied: None, fallback: None,
+                fallback_extension_id: None, fallback_extension_size: None,
             };
             let recorded = |o: &Output| saved.displays.iter().any(|d| d.output.placement() == o.placement());
             if !others(&before).all(recorded) {
@@ -1465,6 +1475,15 @@ impl Manager {
                     ours = self.ours()?;
                     self.record_topology(snapshot)?;
                 }
+                // The user may have chosen our extension as primary after
+                // the last readback. Retire the superseded target before
+                // resizing, so our own mode change cannot revive it.
+                if ours.primary && restored == Restored::Current
+                    && observed.iter().any(|o| o.ours && o.primary && !o.cloned)
+                {
+                    self.require_rollback_control(mode, &observed)?;
+                    self.clear_restored()?;
+                }
                 // Control can be revoked during capture, persistence or readback.
                 self.require_rollback_control(mode, &observed)?;
                 // Even a mode change that fails verification can promote our display.
@@ -1579,6 +1598,12 @@ impl Manager {
     fn record_fallback(&mut self, all: &[Output]) -> Result<(), Failure> {
         if let Some(saved) = self.saved.as_mut() {
             saved.observe(all);
+        }
+        self.persist_observation()
+    }
+
+    fn persist_observation(&mut self) -> Result<(), Failure> {
+        if let Some(saved) = self.saved.as_ref() {
             for _ in 0..2 {
                 if self.ledger.save(Some(saved)).is_ok() {
                     return Ok(());
@@ -1622,9 +1647,11 @@ impl Manager {
         // Windows can move the physical primary away from the origin when
         // our extension restarts. A user-selected physical primary or an
         // unchanged virtual source must still win over the saved layout.
-        let promoted = saved.fallback_extension_id.as_ref().is_some_and(|id| {
-            all.iter().any(|o| o.ours && o.primary && !o.cloned && o.id != *id)
-                && !others(all).any(|o| o.primary)
+        // An older ledger may have only a name or no extension evidence.
+        let promoted = all.iter().find(|o| o.ours && o.primary && !o.cloned).is_some_and(|o| {
+            let renamed = saved.fallback_extension_id.as_ref().is_some_and(|id| *id != o.id);
+            let resized = saved.fallback_extension_size.is_some_and(|size| size != (o.width, o.height));
+            (renamed || resized) && !others(all).any(|o| o.primary)
         });
         let mut displaced = false;
         let mut edits = Vec::new();
@@ -1975,7 +2002,30 @@ impl Manager {
         }
         let changed = was != (lease.alone, false, lease.layout) || *found != lease.output;
         lease.output = found.clone();
+        if !found.primary && !found.cloned && others(all).any(|o| o.primary) {
+            self.follow_extension(found);
+        }
         changed
+    }
+
+    /// An independent extension observed before promotion did not displace
+    /// the primary when it restarted. Refresh only the virtual evidence,
+    /// leaving physical edits for the next restore to merge.
+    fn follow_extension(&mut self, found: &Output) {
+        let Some(saved) = self.saved.as_mut().filter(|s| s.fallback.is_some()) else { return };
+        let size = (found.width, found.height);
+        if !self.extension_write_pending && saved.fallback_extension_id.as_ref() == Some(&found.id)
+            && saved.fallback_extension_size == Some(size)
+        {
+            return;
+        }
+        saved.fallback_extension_id = Some(found.id.clone());
+        saved.fallback_extension_size = Some(size);
+        let result = self.persist_observation();
+        self.extension_write_pending = result.is_err();
+        if let Err(f) = result {
+            tracing::warn!("cannot save the current extension source: {}", f.detail);
+        }
     }
 
     /// Reapplying a mode after a driver restart can promote the virtual

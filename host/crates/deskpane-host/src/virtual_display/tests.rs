@@ -1154,6 +1154,188 @@ fn recovery_after_a_connection_error_and_driver_promotion_keeps_secondary_edits(
     check_primary_change(true, fault, PrimaryChange::DriverRestart);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtensionEvent {
+    RenamedBeforeSelection,
+    ReusedBeforeSelection,
+    ReusedOnRestart,
+}
+
+#[test]
+fn a_renamed_extension_can_be_selected_as_primary_before_retry() {
+    check_extension_recovery(ExtensionEvent::RenamedBeforeSelection, false, false, 1080);
+}
+
+#[test]
+fn a_renamed_extension_can_be_selected_as_primary_before_recovery() {
+    check_extension_recovery(ExtensionEvent::RenamedBeforeSelection, true, false, 1080);
+}
+
+#[test]
+fn a_renamed_extension_after_a_connection_error_can_be_selected_before_retry() {
+    check_extension_recovery(ExtensionEvent::RenamedBeforeSelection, false, true, 1080);
+}
+
+#[test]
+fn a_renamed_extension_after_a_connection_error_can_be_selected_before_recovery() {
+    check_extension_recovery(ExtensionEvent::RenamedBeforeSelection, true, true, 1080);
+}
+
+#[test]
+fn a_renamed_extension_keeps_the_selected_primary_across_mode_recovery() {
+    for restart in [false, true] {
+        for connection in [false, true] {
+            check_extension_recovery(ExtensionEvent::RenamedBeforeSelection, restart, connection, 1440);
+        }
+    }
+}
+
+#[test]
+fn retry_detects_a_mode_reset_even_if_windows_reuses_the_source_name() {
+    check_extension_recovery(ExtensionEvent::ReusedOnRestart, false, false, 1440);
+}
+
+#[test]
+fn recovery_detects_a_mode_reset_even_if_windows_reuses_the_source_name() {
+    check_extension_recovery(ExtensionEvent::ReusedOnRestart, true, false, 1440);
+}
+
+#[test]
+fn reusing_a_name_with_an_observed_resize_respects_a_later_selection() {
+    for restart in [false, true] {
+        check_extension_recovery(ExtensionEvent::ReusedBeforeSelection, restart, false, 1440);
+    }
+}
+
+#[test]
+fn a_legacy_record_cannot_infer_a_restart_from_a_missing_size_or_name() {
+    for keep_name in [false, true] {
+        let mock = two_monitors();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("virtual_display.json");
+        let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+        let mut m = start();
+        let mode = DisplayMode::new(2560, 1440, 60);
+        assert_eq!(m.request("mac", Some(mode), Instant::now()).state, VirtualDisplayState::Active);
+        let mut saved = m.capture_topology(VirtualDisplayLayout::ReplaceOnly).unwrap();
+        saved.observe(&m.backend.outputs().unwrap());
+        let mut old = serde_json::json!({ "enabled": true, "saved": saved });
+        let fields = old["saved"].as_object_mut().unwrap();
+        fields.remove("fallback_extension_size");
+        if !keep_name {
+            fields.remove("fallback_extension_id");
+        }
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        drop(m);
+        let record = FileLedger(path.clone()).saved().unwrap().unwrap();
+        assert_eq!(record.fallback_extension_id.is_some(), keep_name);
+        assert!(record.fallback_extension_size.is_none());
+        {
+            let mut s = mock.state();
+            s.next_gdi = 46;
+            s.becomes_primary = true;
+            s.bounce();
+            s.physical[1].y = 240;
+        }
+        let edited = physical_before(&mock);
+        assert!(start().recover().unwrap());
+        assert_eq!(mock.state().physical, edited);
+        assert!(!mock.state().enabled);
+        assert!(!mock.state().went_dark);
+        assert!(FileLedger(path).saved().unwrap().is_none());
+    }
+}
+
+fn check_extension_recovery(event: ExtensionEvent, restart: bool, connection: bool, height: u32) {
+    let mock = two_monitors();
+    let mut expected = physical_before(&mock);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("virtual_display.json");
+    let start = || Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+    let mut m = start();
+    let now = Instant::now();
+    let mode = DisplayMode::new(if height == 1440 { 2560 } else { 1920 }, height, 60);
+    let active = m.request("mac", Some(mode), now);
+    assert_eq!(active.state, VirtualDisplayState::Active);
+    {
+        let mut s = mock.state();
+        s.primary_after_mode = true;
+        s.refuses_replace = true;
+        s.fail_restore = 2;
+        s.fail_database = 1;
+    }
+    let failed = m.request_in("mac", 0, Some(DisplayMode::new(3840, 2160, 60)), VirtualDisplayLayout::ReplaceOnly, now);
+    assert_eq!(failed.reason.as_deref(), Some(reason::RESTORE_FAILED));
+    {
+        let mut s = mock.state();
+        s.primary_after_mode = false;
+        s.fail_connected_after_mode = connection;
+        s.fail_after_restore = (!connection).then_some(7);
+    }
+    let retry = m.restore_retry.unwrap();
+    m.tick(retry);
+    assert_eq!(m.current().actual, active.actual);
+    assert_eq!(mock.state().physical, expected);
+    let checkpoint = FileLedger(path.clone()).saved().unwrap().unwrap();
+    assert_eq!(checkpoint.fallback_extension_id.as_deref(), Some("DISPLAY46"));
+    let selected = event != ExtensionEvent::ReusedOnRestart;
+    let renamed = event == ExtensionEvent::RenamedBeforeSelection;
+    {
+        let mut s = mock.state();
+        s.becomes_primary = !selected;
+        if !renamed {
+            s.next_gdi = 46;
+        }
+        s.bounce();
+    }
+    let interim = retry + Duration::from_secs(2);
+    if selected {
+        if !renamed {
+            // A failed save must be retried even on a steady source.
+            let blocked = path.with_extension("json.tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            m.tick(interim - Duration::from_secs(1));
+            std::fs::remove_dir(blocked).unwrap();
+            assert_eq!(FileLedger(path.clone()).saved().unwrap().unwrap(), checkpoint);
+        }
+        m.tick(interim);
+        let current = m.current();
+        assert_eq!(current.display_id.as_deref(), Some(if renamed { "DISPLAY57" } else { "DISPLAY46" }));
+        let updated = FileLedger(path.clone()).saved().unwrap().unwrap();
+        assert_eq!(updated.fallback_extension_id, current.display_id);
+        assert_eq!(updated.fallback_extension_size, Some((1920, 1080)));
+        assert_eq!(updated.fallback, checkpoint.fallback);
+        assert_eq!(current.layout, Some(VirtualDisplayLayout::Extend));
+        assert_eq!(mock.state().physical, expected);
+        let mut s = mock.state();
+        let ours = s.ours.as_mut().unwrap();
+        assert!(!ours.primary);
+        (ours.primary, ours.x) = (true, 0);
+        s.physical[0].primary = false;
+        s.physical[0].x = -3840;
+        expected = s.physical.clone();
+    }
+    mock.state().physical[1].y = 240;
+    expected[1].y = 240;
+    if restart {
+        drop(m);
+        assert!(start().recover().unwrap());
+    } else {
+        assert!(m.resume("mac", 1, interim).is_some());
+        m.tick(retry + CLEANUP_RETRY);
+        assert_eq!(m.current().actual, active.actual);
+        assert_eq!(mock.state().physical, expected);
+        assert_eq!(mock.state().ours.as_ref().unwrap().primary, selected);
+        assert!(FileLedger(path.clone()).saved().unwrap().is_none());
+        m.shutdown();
+    }
+    assert_eq!(mock.state().physical, expected);
+    assert!(!mock.state().enabled);
+    assert!(!mock.state().went_dark);
+    assert!(!FileLedger(path.clone()).enabled().unwrap());
+    assert!(FileLedger(path).saved().unwrap().is_none());
+}
+
 #[test]
 fn a_new_physical_primary_chosen_during_recovery_is_preserved() {
     for restart in [false, true] {
@@ -2602,6 +2784,7 @@ fn the_end_of_a_change_is_planned_from_what_is_there_now() {
         applied: None,
         fallback: None,
         fallback_extension_id: None,
+        fallback_extension_size: None,
     };
     let both = paths(&[&main, &second]);
     // Cut off before anything changed, and in the middle of the change.
