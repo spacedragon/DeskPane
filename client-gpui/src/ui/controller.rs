@@ -854,8 +854,8 @@ impl AppController {
     /// when no new frame arrives and no refresh tick intervenes. The
     /// sleep is raced against an enqueue signal, so the first frame
     /// into an empty queue resets it to that frame's release instead of
-    /// waiting out a stale idle sleep. Signals come only from enqueue
-    /// or an earliest-deadline change, never from this task itself, so
+    /// waiting out a stale idle sleep. Signals come only from switching
+    /// to unsynced playback or an earliest-deadline change, so
     /// a no-progress attempt cannot rearm itself: it backs off and
     /// yields. At a deadline the window is notified first, then a draw
     /// is requested, so a deferred early draw still renders on the
@@ -868,8 +868,8 @@ impl AppController {
         cx.spawn(async move |this, cx| {
             let mut retry = crate::sync::engine::DueWakeRetry::default();
             loop {
-                let state = match this.update(cx, |ctrl, _| {
-                    let now = Instant::now();
+                let state = match this.update(cx, |ctrl, cx| {
+                    let now = cx.background_executor().now();
                     let wait = crate::sync::engine::due_wake_wait(
                         !ctrl.vsync_enabled(),
                         ctrl.video_pacer.is_empty(),
@@ -901,12 +901,16 @@ impl AppController {
                     // immediately after the attempt would always look
                     // like no progress and accumulate backoff across
                     // frames that were in fact delivered.
-                    retry.observe(
-                        Instant::now(),
+                    let now = cx.background_executor().now();
+                    if !retry.arm(ctrl.stream.epoch()) {
+                        return None;
+                    }
+                    let backoff = retry.observe(
+                        now,
                         ctrl.video_pacer.next_release_at(),
                         ctrl.video_pacer.is_empty(),
                     );
-                    if ctrl.vsync_enabled() || !ctrl.video_pacer.has_due(Instant::now()) {
+                    if ctrl.vsync_enabled() || !backoff.is_zero() || !ctrl.video_pacer.has_due(now) {
                         return None;
                     }
                     // Notify first, so a render is scheduled even if
@@ -937,14 +941,15 @@ impl AppController {
         // Keep the session window's link and pacer in step with the saved
         // choice at wake time, even if no draw has run since it changed.
         self.sync_video_presentation();
-        // A faster stream than the display cannot show every picture anyway,
-        // unless VSync is off, when every new decoded frame is submitted at once.
+        // A fast synchronized stream normally needs just one draw per
+        // tick. If the link skips a refresh, allow the bounded extra
+        // video draw while keeping Metal synchronized.
         #[cfg(target_os = "macos")]
         let pair = crate::sync::video_draw::video_wake_is_pair(
             self.requested_fps(),
             self.display_hz,
             self.vsync_enabled(),
-        );
+        ) || wake.missed_video_refresh();
         Some(move || {
             #[cfg(target_os = "macos")]
             if pair {
@@ -967,10 +972,13 @@ impl AppController {
     /// Applies the saved VSync choice to the session window's display
     /// link and to the pacing queue, without waiting for the next draw.
     fn sync_video_presentation(&mut self) {
-        self.stream.video_draw.set_unsynced_video(!self.vsync_enabled());
-        self.video_pacer.set_unsynced(!self.vsync_enabled());
-        // Never signal the due-wake task from here: it is also called
-        // from video_wake, which would rearm the task's own wait.
+        let unsynced = !self.vsync_enabled();
+        self.stream.video_draw.set_unsynced_video(unsynced);
+        // A switch can leave the front unchanged while the task is
+        // asleep. Repeated draws and video wakes must not rearm it.
+        if self.video_pacer.set_unsynced(unsynced) {
+            let _ = self.pacer_due_tx.try_send(());
+        }
     }
 
     /// Pass `now` when the update changed a picture. Anything else can wait for
@@ -5545,6 +5553,76 @@ mod tests {
         assert_eq!(open.control_state, super::ControlState::Paused);
     }
 
+    #[cfg(target_os = "macos")]
+    fn paced_frame(sequence: u64) -> crate::bridge::IncomingFrame {
+        use objc2_core_video::*;
+        use std::ptr::NonNull;
+        use std::time::Instant;
+        let mut pb: *mut CVPixelBuffer = std::ptr::null_mut();
+        let status = unsafe {
+            CVPixelBufferCreate(None, 2, 2, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, None, NonNull::from(&mut pb))
+        };
+        assert_eq!(status, kCVReturnSuccess);
+        crate::bridge::IncomingFrame {
+            stream_id: 0,
+            pixel_buffer: crate::bridge::SendablePixelBuffer(unsafe {
+                objc2_core_foundation::CFRetained::from_raw(NonNull::new_unchecked(pb.cast()))
+            }),
+            sequence,
+            width: 2,
+            height: 2,
+            pixel_format: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            has_iosurface: false,
+            capture_host_time_ns: 0,
+            pts_us: 0,
+            received_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn switching_off_wakes_two_held_frames_before_the_next_refresh() {
+        use gpui_kit::AppContext as _;
+        use std::time::Duration;
+
+        let profile = tempfile::tempdir().unwrap();
+        crate::platform::TEST_PROFILE.set(Some(profile.path().to_path_buf()));
+        let mut app = gpui_kit::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let controller = app.new(|cx| super::AppController::new(None, None, cx));
+        crate::platform::TEST_PROFILE.set(None);
+        let watcher = app.new(|_| 0u32);
+        let _sub = watcher.update(&mut app, |_, cx| {
+            cx.observe(&controller, |count, _, _| *count += 1)
+        });
+        controller.update(&mut app, |ctrl, cx| {
+            let now = cx.background_executor().now();
+            ctrl.media_host_id = Some("test".into());
+            ctrl.prefs.host_profiles.insert("test".into(), Default::default());
+            ctrl.push_paced_frames(vec![paced_frame(1)], now, 4.0);
+            ctrl.push_paced_frames(vec![paced_frame(2)], now, 10.0);
+        });
+        app.run_until_parked();
+        controller.update(&mut app, |ctrl, _| {
+            ctrl.edit_profile(super::Surface::Session, |profile| profile.vsync = false);
+        });
+        app.run_until_parked();
+        assert_eq!(watcher.read_with(&app, |n, _| *n), 0);
+        for (elapsed, seq) in [(4, 1), (6, 2)] {
+            app.executor().advance_clock(Duration::from_millis(elapsed));
+            app.run_until_parked();
+            assert_eq!(watcher.read_with(&app, |n, _| *n), seq);
+            // Simulate the notified window consuming its due picture.
+            controller.update(&mut app, |ctrl, cx| {
+                let front = ctrl.video_pacer.next_release_at();
+                let (frame, _) = ctrl.video_pacer.pop_due(cx.background_executor().now()).unwrap();
+                assert_eq!(frame.sequence, u64::from(seq));
+                ctrl.signal_pacer_deadline_change(front);
+            });
+            app.run_until_parked();
+        }
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn production_enqueue_restart_notifies_through_notify_ui() {
@@ -5553,8 +5631,6 @@ mod tests {
         // notify_ui(false) must still schedule a render. The
         // controller is built under a temporary TEST_PROFILE so the
         // user's default profile is never read or written.
-        use objc2_core_video::*;
-        use std::ptr::NonNull;
         use std::time::Instant;
         use crate::ui::controller::AppController;
         use gpui_kit::AppContext as _;
@@ -5564,28 +5640,7 @@ mod tests {
         app.update(gpui_kit::init);
         let controller = app.new(|cx| AppController::new(None, None, cx));
         crate::platform::TEST_PROFILE.set(None);
-        let make_frame = |sequence: u64| {
-            let mut pb: *mut CVPixelBuffer = std::ptr::null_mut();
-            let status = unsafe {
-                CVPixelBufferCreate(None, 2, 2, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, None, NonNull::from(&mut pb))
-            };
-            assert_eq!(status, kCVReturnSuccess);
-            crate::bridge::IncomingFrame {
-                stream_id: 0,
-                pixel_buffer: crate::bridge::SendablePixelBuffer(unsafe {
-                    objc2_core_foundation::CFRetained::from_raw(NonNull::new_unchecked(pb.cast()))
-                }),
-                sequence,
-                width: 2,
-                height: 2,
-                pixel_format: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                has_iosurface: false,
-                capture_host_time_ns: 0,
-                pts_us: 0,
-                received_at: Instant::now(),
-            }
-        };
-        let frame = make_frame(1);
+        let frame = paced_frame(1);
         let mut watcher = app.new(|_cx| 0u32);
         let _sub = watcher.update(&mut app, |_, cx| {
             cx.observe(&controller, |count: &mut u32, _, _| *count += 1)
@@ -5613,7 +5668,7 @@ mod tests {
         assert_eq!(watcher.read_with(&app, |count, _| *count), 1);
         // A real enqueue into a nonempty queue does not restart: the
         // queue now holds both frames and the count stays at one.
-        let second = make_frame(2);
+        let second = paced_frame(2);
         controller.update(&mut app, |ctrl, cx| {
             ctrl.push_paced_frames(vec![second], Instant::now(), 12.0);
             assert_eq!(ctrl.video_pacer.len(), 2);

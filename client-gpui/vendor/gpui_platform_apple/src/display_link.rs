@@ -233,6 +233,8 @@ struct FrameDemand {
     // DeskPane modification. An early draw calls begin_frame too, so only a
     // native tick may allow the next extra video draw.
     extra_used: Cell<bool>,
+    last_video_tick: Cell<Option<(f64, f32)>>,
+    missed_refresh: Cell<bool>,
     /// DeskPane modification. When set by a video window with VSync off,
     /// `request_video` may present again between native ticks. Only a
     /// wake (a genuinely new decoded frame) can trigger it, so an idle
@@ -245,6 +247,8 @@ impl FrameDemand {
     fn stop(&self) {
         self.active.set(false);
         self.extra_used.set(false);
+        self.last_video_tick.set(None);
+        self.missed_refresh.set(false);
         self.presented.set(false);
         self.unsynced_video.set(false);
     }
@@ -255,6 +259,16 @@ impl FrameDemand {
 
     fn is_unsynced_video(&self) -> bool {
         self.unsynced_video.get()
+    }
+
+    // ProMotion can deliver callbacks every other refresh even when
+    // CADisplayLink.duration reports the full rate. Compare timestamps
+    // across consecutive ticks on the same range, allowing for jitter.
+    fn video_tick(&self, timestamp: f64, hz: f32) {
+        let previous = self.last_video_tick.replace(Some((timestamp, hz)));
+        self.missed_refresh.set(previous.is_some_and(|(last, rate)| {
+            rate == hz && (timestamp - last) * f64::from(hz) >= 1.5
+        }));
     }
 
     fn wake(&self) -> bool {
@@ -307,6 +321,12 @@ impl FrameSource {
 
     fn tick(self: &Rc<Self>) {
         self.demand.extra_used.set(false);
+        if let Some(link) = self.link.borrow().as_ref().and_then(Weak::upgrade) {
+            let link = link.borrow();
+            if let Some(range) = link.frame_rate_range() {
+                self.demand.video_tick(link.link.timestamp(), range.preferred);
+            }
+        }
         self.run();
     }
 
@@ -325,6 +345,18 @@ impl FrameSource {
 impl EarlyFrame {
     pub fn current() -> Option<Self> {
         CURRENT.with_borrow(Clone::clone)
+    }
+
+    /// Whether the last two native video callbacks spanned multiple refreshes.
+    pub fn missed_video_refresh(&self) -> bool {
+        self.0.upgrade().is_some_and(|source| source.demand.missed_refresh.get())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn current_unsynced_video() -> bool {
+        Self::current()
+            .and_then(|token| token.0.upgrade())
+            .is_some_and(|source| source.demand.is_unsynced_video())
     }
 
     /// After a GPUI update returns, serve only already-invalidated content
@@ -514,6 +546,59 @@ mod tests {
             }),
             link: RefCell::new(None),
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_sync_tracks_the_drawing_window_and_returns_when_video_stops() {
+        use crate::metal_renderer::update_display_sync;
+        use objc2_quartz_core::CAMetalLayer;
+
+        let layer = CAMetalLayer::new();
+        let has_video = Rc::new(Cell::new(true));
+        let window = Rc::new(FrameSource {
+            demand: FrameDemand::default(),
+            draw: Box::new({
+                let layer = layer.clone();
+                let has_video = has_video.clone();
+                move || update_display_sync(&layer, has_video.get())
+            }),
+            link: RefCell::new(None),
+        });
+        let token = EarlyFrame(Rc::downgrade(&window));
+        token.clone().set_unsynced_video(true);
+        window.tick();
+        assert!(!layer.displaySyncEnabled());
+        assert!(!EarlyFrame::current_unsynced_video());
+        token.clone().set_unsynced_video(false);
+        window.tick();
+        assert!(layer.displaySyncEnabled());
+        token.set_unsynced_video(true);
+        window.tick();
+        assert!(!layer.displaySyncEnabled());
+        has_video.set(false);
+        window.tick();
+        assert!(layer.displaySyncEnabled());
+    }
+
+    #[test]
+    fn a_skipped_video_refresh_is_local_and_resets_on_rate_change_or_stop() {
+        let window = video_source(Rc::new(Cell::new(0)));
+        let token = EarlyFrame(Rc::downgrade(&window));
+        window.demand.video_tick(1.0, 120.0);
+        assert!(!token.missed_video_refresh());
+        window.demand.video_tick(1.0 + 1.0 / 60.0, 120.0);
+        assert!(token.missed_video_refresh());
+        window.demand.video_tick(1.025, 120.0);
+        assert!(!token.missed_video_refresh());
+        window.demand.video_tick(2.0, 60.0);
+        assert!(!token.missed_video_refresh());
+        window.demand.video_tick(2.0 + 1.0 / 60.0, 60.0);
+        assert!(!token.missed_video_refresh());
+        window.demand.video_tick(2.05, 60.0);
+        assert!(token.missed_video_refresh());
+        window.demand.stop();
+        assert!(!token.missed_video_refresh());
     }
 
     #[test]

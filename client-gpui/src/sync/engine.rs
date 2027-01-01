@@ -775,15 +775,18 @@ impl<T> VideoPacingQueue<T> {
     }
 
     /// Enables or disables unsynced release. Enabling promotes any held
-    /// spare into the queue so it is not stranded.
-    pub fn set_unsynced(&mut self, unsynced: bool) {
-        if unsynced && !self.unsynced {
+    /// spare into the queue. Returns true only when the deadline task
+    /// needs to take over a nonempty queue from the display link.
+    pub fn set_unsynced(&mut self, unsynced: bool) -> bool {
+        let enabling = unsynced && !self.unsynced;
+        if enabling {
             if let Some(spare) = self.spare.take() {
                 self.queue.push_back(spare);
             }
             self.slot = None;
         }
         self.unsynced = unsynced;
+        enabling && !self.queue.is_empty()
     }
 
     /// Whether the front frame's hold has expired.
@@ -844,7 +847,7 @@ impl<T> VideoPacingQueue<T> {
     }
 
     pub fn len(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + usize::from(self.spare.is_some())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -894,6 +897,7 @@ impl<T> VideoPacingQueue<T> {
         if !self.unsynced && faster {
             let slot = self.slot.unwrap_or_else(|| self.thin());
             if adjusted_release + self.refresh / 32 < slot {
+                self.make_room_for_newest();
                 self.spare = Some(item);
                 return;
             }
@@ -913,15 +917,17 @@ impl<T> VideoPacingQueue<T> {
             self.queue.pop_front();
             self.dropped_overflow = self.dropped_overflow.saturating_add(1);
         }
-        // At the hard bound, keep the earliest deadline (the front) and
-        // the newest frame (the incoming item) and merge intermediate
-        // frames instead, so a burst with no draws cannot grow without
-        // limit while undue fronts stay deliverable on time.
-        while self.queue.len() >= MAX_PACED_QUEUE && self.queue.len() > 1 {
+        self.make_room_for_newest();
+        self.queue.push_back(item);
+    }
+
+    // The newest frame occupies one slot whether queued or held as a
+    // spare. Preserve the earliest deadline by dropping an intermediate.
+    fn make_room_for_newest(&mut self) {
+        if self.queue.len() >= MAX_PACED_QUEUE {
             self.queue.remove(1);
             self.dropped_overflow = self.dropped_overflow.saturating_add(1);
         }
-        self.queue.push_back(item);
     }
 
     /// Select once per draw, never once per decoder wakeup. Quantize the
@@ -1337,6 +1343,27 @@ mod tests {
         // older due frames are coalesced, not kept for later draws.
         let (frame, _) = q.pop_due(t0 + Duration::from_millis(26)).unwrap();
         assert_eq!(frame, 8);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_spare_counts_toward_the_limit_before_and_after_a_live_switch() {
+        let mut q = VideoPacingQueue::default();
+        q.set_refresh(Duration::from_millis(1));
+        let t = Instant::now();
+        for seq in 0..256 {
+            q.push(seq, 1, t + Duration::from_micros(seq * 500), 150.0);
+            assert!(q.len() <= MAX_PACED_QUEUE);
+        }
+        assert_eq!(q.spare.as_ref().unwrap().frame, 255);
+        assert_eq!(q.len(), MAX_PACED_QUEUE);
+        assert_eq!(q.dropped_overflow(), 1);
+        assert!(q.set_unsynced(true));
+        assert!(!q.set_unsynced(true));
+        assert_eq!(q.len(), MAX_PACED_QUEUE);
+        assert_eq!(q.dropped_overflow(), 1);
+        assert_eq!(q.pop_due(t + Duration::from_millis(150)).unwrap().0, 0);
+        assert_eq!(q.pop_due(t + Duration::from_millis(280)).unwrap().0, 255);
         assert!(q.is_empty());
     }
 
