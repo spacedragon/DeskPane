@@ -50,6 +50,28 @@ const HUD_MARGIN: f64 = 16.0;
 const BANNER_TOP: f32 = 16.0;
 const BANNER_HEIGHT: f32 = 36.0;
 
+fn picture_hint(holding: bool, delayed: bool) -> Option<&'static str> {
+    if delayed {
+        Some(tr::waiting_for_display())
+    } else {
+        holding.then(tr::picture_stalled)
+    }
+}
+
+fn render_picture_hint(message: &'static str) -> Div {
+    div()
+        .absolute()
+        .left(px(16.))
+        .top(px(BANNER_TOP))
+        .bg(tokens::hud_bg())
+        .text_color(rgb(0xf8fafc))
+        .rounded(px(12.))
+        .px(px(12.))
+        .py(px(6.))
+        .text_size(px(13.))
+        .child(message)
+}
+
 /// Centers a connection or notice capsule at the top of the canvas.
 fn top_banner(capsule: Div) -> Div {
     div()
@@ -2418,8 +2440,10 @@ impl Render for SessionWindowView {
             .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
         let network_selected = ctrl.is_network_video_selected();
         let network_active = ctrl.network_video_active();
-        let holding = network_active && ctrl.stream.holding;
-        let delayed = current_viewer && network_active && ctrl.stream.presentation_delayed();
+        let hint = picture_hint(
+            network_active && ctrl.stream.holding,
+            current_viewer && network_active && ctrl.stream.presentation_delayed(),
+        );
         let stats_profile = ctrl.profile(Surface::Session);
         let stats_state = network_active
             .then(|| stats_profile.stats_mode().detail())
@@ -2679,7 +2703,7 @@ impl Render for SessionWindowView {
                                 titlebar_offset,
                                 is_fullscreen: is_fs,
                                 banner,
-                                stalled: holding,
+                                picture_hint: hint,
                                 obstacle,
                             },
                             &mut self.stats_cache,
@@ -2687,21 +2711,7 @@ impl Render for SessionWindowView {
                         ))
                     })
                     .child(file_drop_hint(drop_hint))
-                    .when(holding || delayed, |canvas| {
-                        canvas.child(
-                            div()
-                                .absolute()
-                                .left(px(16.))
-                                .top(px(16.))
-                                .bg(tokens::hud_bg())
-                                .text_color(rgb(0xf8fafc))
-                                .rounded(px(12.))
-                                .px(px(12.))
-                                .py(px(6.))
-                                .text_size(px(13.))
-                                .child(if delayed { tr::waiting_for_display() } else { tr::picture_stalled() }),
-                        )
-                    })
+                    .children(hint.map(render_picture_hint))
                     // 3a. Live connecting status banner (visible EVEN in fullscreen pure mode!)
                     .when_some(connecting, |canvas, message| {
                         canvas.child(top_banner(
