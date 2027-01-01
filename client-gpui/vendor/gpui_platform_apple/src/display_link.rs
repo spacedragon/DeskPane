@@ -5,7 +5,7 @@ use objc2::{
     sel,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
-pub use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
+pub use objc2_quartz_core::{CADisplayLink, CAFrameRateRange, CAFrameRateRangeDefault};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -17,6 +17,30 @@ use std::rc::{Rc, Weak};
 /// Only video windows call this; ordinary windows never set a range.
 pub fn frame_rate_range_for_hz(hz: u32) -> Option<CAFrameRateRange> {
     (hz > 0).then(|| CAFrameRateRange::new(1.0, hz as f32, hz as f32))
+}
+
+/// The frame-rate range one link should apply, remembered so
+/// `DisplayLink::recreate` can reapply it after a display move.
+/// `None` is a distinct unknown state, never a remembered 60 Hz.
+struct FrameRateRangeState(Cell<Option<CAFrameRateRange>>);
+
+impl FrameRateRangeState {
+    fn new() -> Self {
+        Self(Cell::new(None))
+    }
+
+    /// Stores the range for `hz` and returns what the live link should
+    /// be set to: the range, or `CAFrameRateRangeDefault` to restore
+    /// the native default when the rate is unknown.
+    fn set_for_hz(&self, hz: u32) -> CAFrameRateRange {
+        let range = frame_rate_range_for_hz(hz);
+        self.0.set(range);
+        range.unwrap_or(unsafe { CAFrameRateRangeDefault })
+    }
+
+    fn get(&self) -> Option<CAFrameRateRange> {
+        self.0.get()
+    }
 }
 
 struct DisplayLinkTargetIvars {
@@ -65,7 +89,7 @@ pub struct DisplayLink {
     invalidated: Cell<bool>,
     /// Video windows only. Reapplied by [`Self::recreate`], so a window
     /// moved between displays keeps the range its owner last set.
-    frame_rate_range: Cell<Option<CAFrameRateRange>>,
+    frame_rate_range: FrameRateRangeState,
     _main_thread: MainThreadMarker,
 }
 
@@ -102,7 +126,7 @@ impl DisplayLink {
             link,
             target,
             invalidated: Cell::new(false),
-            frame_rate_range: Cell::new(None),
+            frame_rate_range: FrameRateRangeState::new(),
             _main_thread: main_thread,
         }
     }
@@ -136,15 +160,13 @@ impl DisplayLink {
         self.link = Self::attach(&self.target, paused, frame_rate_range, create);
     }
 
-    /// Sets the frame-rate range for the display refreshing at `hz`, or
-    /// clears it when `hz` is unknown. The stored value survives
-    /// [`Self::recreate`]; `None` leaves the system default in place.
+    /// Sets the frame-rate range for the display refreshing at `hz`.
+    /// An unknown rate (`0`) restores the native default on the live
+    /// link instead of keeping or inventing a previous rate. The stored
+    /// value survives [`Self::recreate`].
     pub fn set_frame_rate_range_for_hz(&self, hz: u32) {
-        let range = frame_rate_range_for_hz(hz);
-        self.frame_rate_range.set(range);
-        if let Some(range) = range {
-            self.link.setPreferredFrameRateRange(range);
-        }
+        self.link
+            .setPreferredFrameRateRange(self.frame_rate_range.set_for_hz(hz));
     }
 
     pub fn frame_rate_range(&self) -> Option<CAFrameRateRange> {
@@ -260,8 +282,9 @@ struct FrameSource {
     demand: FrameDemand,
     draw: Box<dyn Fn()>,
     /// This window's link, once `DisplayLinkFrames::new` has created it,
-    /// so an early-frame token can set its frame-rate range.
-    link: RefCell<Option<Rc<RefCell<DisplayLink>>>>,
+    /// so an early-frame token can set its frame-rate range. Weak, so the
+    /// source never keeps the link (and its target and callback) alive.
+    link: RefCell<Option<Weak<RefCell<DisplayLink>>>>,
 }
 
 thread_local! {
@@ -272,6 +295,16 @@ thread_local! {
 pub struct EarlyFrame(Weak<FrameSource>);
 
 impl FrameSource {
+    /// The display-link callback entry point. Holds only a weak
+    /// reference, so the link, its target and this callback do not form
+    /// a reference cycle that outlives the window: once the owner drops
+    /// its `FrameSource`, ticks become no-ops and the source is freed.
+    fn tick_from_weak(source: &Weak<Self>) {
+        if let Some(source) = source.upgrade() {
+            source.tick();
+        }
+    }
+
     fn tick(self: &Rc<Self>) {
         self.demand.extra_used.set(false);
         self.run();
@@ -321,7 +354,7 @@ impl EarlyFrame {
     /// windows' links are untouched.
     pub fn set_frame_rate_range_for_hz(self, hz: u32) {
         if let Some(source) = self.0.upgrade() {
-            if let Some(link) = source.link.borrow().as_ref() {
+            if let Some(link) = source.link.borrow().as_ref().and_then(|weak| weak.upgrade()) {
                 link.borrow().set_frame_rate_range_for_hz(hz);
             }
         }
@@ -369,13 +402,13 @@ impl DisplayLinkFrames {
             draw: Box::new(callback),
             link: RefCell::new(None),
         });
-        let tick = source.clone();
+        let tick = Rc::downgrade(&source);
         let link = Rc::new(RefCell::new(DisplayLink::new_paused(
             main_thread,
             create,
-            move || tick.tick(),
+            move || FrameSource::tick_from_weak(&tick),
         )));
-        *source.link.borrow_mut() = Some(link.clone());
+        *source.link.borrow_mut() = Some(Rc::downgrade(&link));
         Self { link, source }
     }
 
@@ -628,6 +661,45 @@ mod tests {
                 "hz {hz}"
             );
         }
+    }
+
+    #[test]
+    fn frame_rate_range_state_tracks_moves_and_unknown_resets_to_default() {
+        // Two independent links: one on 60 Hz, one moving 120 -> 144 -> unknown.
+        let sixty = FrameRateRangeState::new();
+        let moving = FrameRateRangeState::new();
+        assert_eq!(sixty.get(), None);
+        assert_eq!((sixty.set_for_hz(60).minimum, sixty.set_for_hz(60).maximum, sixty.set_for_hz(60).preferred), (1.0, 60.0, 60.0));
+        // What recreate reapplies is the stored value.
+        assert_eq!(sixty.get().map(|r| r.maximum), Some(60.0));
+        assert_eq!(moving.set_for_hz(120).maximum, 120.0);
+        assert_eq!(moving.set_for_hz(144).maximum, 144.0);
+        // Unknown is distinct: it clears the stored override and asks
+        // the live link for the native default, never reusing 144.
+        let cleared = moving.set_for_hz(0);
+        assert_eq!((cleared.minimum, cleared.maximum, cleared.preferred), (0.0, 0.0, 0.0));
+        assert_eq!(moving.get(), None);
+        assert_eq!(sixty.get().map(|r| r.maximum), Some(60.0));
+        // A paused recreation reuses the stored range for the last known rate.
+        assert_eq!(moving.set_for_hz(120).maximum, 120.0);
+        assert_eq!(moving.get().map(|r| r.maximum), Some(120.0));
+    }
+
+    #[test]
+    fn weak_tick_releases_the_source_once_the_owner_drops_it() {
+        let count = Rc::new(Cell::new(0));
+        let weak: Weak<FrameSource>;
+        {
+            let source = video_source(count.clone());
+            weak = Rc::downgrade(&source);
+            source.demand.active.set(true);
+            FrameSource::tick_from_weak(&weak);
+            assert_eq!(count.get(), 1);
+        }
+        // The callback's weak reference cannot keep the source alive.
+        assert!(weak.upgrade().is_none());
+        FrameSource::tick_from_weak(&weak);
+        assert_eq!(count.get(), 1);
     }
 
     #[test]

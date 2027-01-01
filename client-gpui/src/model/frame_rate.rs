@@ -105,12 +105,18 @@ impl FrameRate {
     }
 }
 
-pub fn display_hz(interval: Option<Duration>) -> u32 {
+/// The refresh rate implied by `interval`, or `None` when the display
+/// does not report one. Callers that must not guess (such as the
+/// display-link frame-rate range) use this distinct unknown state.
+pub fn display_hz_known(interval: Option<Duration>) -> Option<u32> {
     interval
         .filter(|i| !i.is_zero())
         .map(|i| (1. / i.as_secs_f64()).round() as u32)
         .filter(|hz| (24..=1000).contains(hz))
-        .unwrap_or(DEFAULT_HZ)
+}
+
+pub fn display_hz(interval: Option<Duration>) -> u32 {
+    display_hz_known(interval).unwrap_or(DEFAULT_HZ)
 }
 
 /// What the connected Host accepts. The default fits every older version.
@@ -419,6 +425,17 @@ mod tests {
             (None, 60),
         ] {
             assert_eq!(display_hz(interval), hz);
+        }
+        // The same inputs stay unknown for callers that must not guess.
+        for (interval, known) in [
+            (Some(Duration::from_nanos(16_666_666)), Some(60)),
+            (Some(Duration::from_secs_f64(1. / 119.88)), Some(120)),
+            (Some(Duration::from_secs_f64(1. / 143.998)), Some(144)),
+            (Some(Duration::ZERO), None),
+            (Some(Duration::from_secs(1)), None),
+            (None, None),
+        ] {
+            assert_eq!(display_hz_known(interval), known);
         }
     }
 

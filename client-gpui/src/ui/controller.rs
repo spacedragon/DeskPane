@@ -222,6 +222,9 @@ pub struct AppController {
     pub host_limits: HostLimits,
     /// Refresh rate of the display that shows the session window.
     display_hz: u32,
+    /// Whether `display_hz` came from a reported interval. When false,
+    /// the display-link range is cleared instead of guessing 60 Hz.
+    display_hz_known: bool,
     /// The connected Host detects scenes. Otherwise Auto uses local signals.
     pub host_scene: bool,
     /// Foreground application on the Host, while its rule can be edited.
@@ -380,6 +383,7 @@ pub struct AppController {
     pub(super) host_gamepad: bool,
     _tick_task: Task<()>,
     _route_task: Task<()>,
+    _pacer_due_task: Task<()>,
 }
 
 #[derive(Default)]
@@ -623,6 +627,7 @@ impl AppController {
         let bridge_task = Self::spawn_bridge_events(bridge_event_rx, cx);
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
+        let pacer_due_task = Self::spawn_pacer_due_wake(cx);
         let route_task = Self::spawn_learned_routes(learned, cx);
         let pairing_task = Self::spawn_written_changes(written.clone(), cx);
 
@@ -648,6 +653,7 @@ impl AppController {
             host_video_policy: false,
             host_limits: HostLimits::default(),
             display_hz: DEFAULT_HZ,
+            display_hz_known: false,
             host_scene: false,
             app_scene: None,
             host_virtual_display: false,
@@ -767,6 +773,7 @@ impl AppController {
             host_gamepad: false,
             _tick_task: tick_task,
             _route_task: route_task,
+            _pacer_due_task: pacer_due_task,
         };
         controller.reconcile_standby_preview_for_selected_host();
         controller
@@ -787,6 +794,38 @@ impl AppController {
                 // The frame source enters GPUI. Release the entity and app
                 // borrows above first, and keep normal refresh as fallback.
                 if let Some(wake) = wake {
+                    wake();
+                }
+            }
+        })
+    }
+
+    /// Releases held frames at their hold expiry with VSync off, even
+    /// when no new frame arrives and no refresh tick intervenes. Sleeps
+    /// until the next release (or slowly while idle or synced), so it
+    /// never spins; a power/thermal deferral retries after a short wait.
+    fn spawn_pacer_due_wake(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait = match this.update(cx, |ctrl, _| {
+                    crate::sync::engine::due_wake_wait(
+                        !ctrl.vsync_enabled(),
+                        ctrl.video_pacer.is_empty(),
+                        ctrl.video_pacer.next_release_at(),
+                        Instant::now(),
+                    )
+                }) {
+                    Ok(wait) => wait,
+                    Err(_) => break,
+                };
+                cx.background_executor().timer(wait).await;
+                let wake = this.update(cx, |ctrl, cx| {
+                    if ctrl.vsync_enabled() || !ctrl.video_pacer.has_due(Instant::now()) {
+                        return None;
+                    }
+                    ctrl.video_wake(true, cx)
+                });
+                if let Ok(Some(wake)) = wake {
                     wake();
                 }
             }
@@ -1437,7 +1476,8 @@ impl AppController {
     }
 
     /// The session window moved to another display, or its mode changed.
-    pub fn set_display_hz(&mut self, hz: u32) {
+    pub fn set_display_hz(&mut self, hz: u32, known: bool) {
+        self.display_hz_known = known;
         let changed = hz != self.display_hz;
         if changed {
             self.display_hz = hz;
@@ -1811,9 +1851,9 @@ impl AppController {
         // Keep the session window's display link in step with the saved
         // choice, including a change made while the session is running.
         self.sync_video_presentation();
-        self.stream
-            .video_draw
-            .set_frame_rate_range_for_hz(self.display_hz);
+        self.stream.video_draw.set_frame_rate_range_for_hz(
+            if self.display_hz_known { self.display_hz } else { 0 },
+        );
         let popped = if self.vsync_enabled() {
             self.video_pacer.pop_for_display(Instant::now())
         } else {
