@@ -1037,6 +1037,44 @@ impl SessionWindowView {
         cx.notify();
     }
 
+    fn control_button(ctrl: &AppController, fullscreen: bool, cx: &Context<Self>) -> Button {
+        let retry = matches!(ctrl.host_link(), HostLink::Error(_));
+        let controlling = ctrl.desired_control_state() == ControlState::Controlling;
+        let waiting = ctrl.start_control_waits_for_picture();
+        let label = if retry {
+            tr::retry_connection()
+        } else if controlling {
+            tr::switch_view()
+        } else if waiting {
+            tr::waiting_frame()
+        } else {
+            tr::start_control()
+        };
+        Button::new(if fullscreen { "fullscreen-control" } else { "session-control" })
+            .label(label)
+            .outline()
+            .when(fullscreen, |button| button.w_full())
+            .when(!fullscreen, |button| button.small())
+            .disabled(ctrl.host_link().is_connecting() || waiting)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.controller.update(cx, |c, cx| {
+                    if retry {
+                        c.retry_host_connection();
+                    } else if !c.host_link().is_connecting() {
+                        c.set_control_state(if controlling {
+                            ControlState::ViewOnly
+                        } else {
+                            ControlState::Controlling
+                        });
+                    }
+                    cx.notify();
+                });
+                if !fullscreen {
+                    this.dismiss_status(cx);
+                }
+            }))
+    }
+
     fn connection_details(&self, cx: &Context<Self>) -> impl IntoElement {
         let c = self.controller.read(cx);
         let (label, color, _) = link_summary(c);
@@ -1116,13 +1154,6 @@ impl SessionWindowView {
                 (!stats.is_empty()).then(|| stats.join("  ·  "))
             }
             _ => None,
-        };
-        let action = if matches!(c.host_link(), HostLink::Error(_)) {
-            tr::retry_connection()
-        } else if c.desired_control_state() == ControlState::Controlling {
-            tr::switch_view()
-        } else {
-            tr::start_control()
         };
         let input_unavailable = c.host_link().is_connected() && !c.desktop_access.input;
         let input = match c.effective_control_state() {
@@ -1220,31 +1251,7 @@ impl SessionWindowView {
             )
             .child(
                 row(tr::input_devices(), input.into(), String::new()).when(host.is_some() && !input_unavailable, |r| {
-                    r.child(
-                        Button::new("session-control")
-                            .label(action)
-                            .outline()
-                            .small()
-                            .disabled(c.host_link().is_connecting())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.update(cx, |ctrl, cx| {
-                                    if matches!(ctrl.host_link(), HostLink::Error(_)) {
-                                        ctrl.retry_host_connection();
-                                    } else if !ctrl.host_link().is_connecting() {
-                                        let next = if ctrl.desired_control_state()
-                                            == ControlState::Controlling
-                                        {
-                                            ControlState::ViewOnly
-                                        } else {
-                                            ControlState::Controlling
-                                        };
-                                        ctrl.set_control_state(next);
-                                    }
-                                    cx.notify();
-                                });
-                                this.dismiss_status(cx);
-                            })),
-                    )
+                    r.child(Self::control_button(c, false, cx))
                 }),
             )
             .child(row(
@@ -2303,37 +2310,7 @@ impl SessionWindowView {
             .when(
                 ctrl.fullscreen_chrome.is_fullscreen && ctrl.session_host().is_some()
                     && (!host_connected || ctrl.desktop_access.input),
-                |panel| {
-                    let retry = matches!(ctrl.host_link(), HostLink::Error(_));
-                    let controlling = ctrl.desired_control_state() == ControlState::Controlling;
-                    panel.child(
-                        Button::new("fullscreen-control")
-                            .w_full()
-                            .outline()
-                            .label(if retry {
-                                tr::retry_connection()
-                            } else if controlling {
-                                tr::switch_view()
-                            } else {
-                                tr::start_control()
-                            })
-                            .disabled(host_connecting)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.controller.update(cx, |c, cx| {
-                                    if retry {
-                                        c.retry_host_connection();
-                                    } else {
-                                        c.set_control_state(if controlling {
-                                            ControlState::ViewOnly
-                                        } else {
-                                            ControlState::Controlling
-                                        });
-                                    }
-                                    cx.notify();
-                                });
-                            })),
-                    )
-                },
+                |panel| panel.child(Self::control_button(ctrl, true, cx)),
             )
     }
 

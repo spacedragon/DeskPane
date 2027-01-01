@@ -204,6 +204,8 @@ CASES = {
     **{name: ("deskpane_gpui", IMAGES + "media::connection::display_control::" + name, 1) for name in (
         "live_cursor_transitions_leave_held_keys_and_the_picture_alone",
         "desktop_cursor_follows_presented_pixels_across_auto_scene_changes",
+        "a_viewer_needs_a_presented_picture_and_a_new_click_to_take_over",
+        "automatic_redial_cannot_reclaim_control_from_an_application",
         "a_full_decode_cycle_without_a_draw_cannot_renew_an_expired_receipt",
         "queued_health_cannot_renew_an_old_picture_after_wrap",
         "display_edits_apply_saved_replace_only_to_a_resumed_extension_once",

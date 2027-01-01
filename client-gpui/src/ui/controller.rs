@@ -4662,7 +4662,20 @@ impl AppController {
         self.sync_selected_host_standby_prefs();
     }
 
+    pub(super) fn start_control_waits_for_picture(&self) -> bool {
+        // Only a click with a usable picture can transfer ownership. An
+        // existing grant can still wait for a display to come online.
+        self.desired_control_state() != ControlState::Controlling
+            && self.host_link().is_connected()
+            && self.desktop_access.input
+            && !self.host_control_enabled
+            && !self.input_controller.video_signal_active
+    }
+
     pub fn set_control_state(&mut self, desired: ControlState) {
+        if desired == ControlState::Controlling && self.start_control_waits_for_picture() {
+            return;
+        }
         self.resume_on_canvas_click = false;
         if desired == ControlState::Controlling && self.host_link().is_connected() && !self.desktop_access.input {
             self.push_session_toast(NoticeLevel::Warning, tr::host_input_disabled());

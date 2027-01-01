@@ -66,6 +66,7 @@ async fn take_over(app: &mut DuplexStream) {
 struct Traffic {
     alone: usize,
     waiting: usize,
+    takeovers: usize,
     starts: usize,
     refusals: usize,
     requests: Vec<deskpane_protocol::VirtualDisplayRequest>,
@@ -80,6 +81,9 @@ impl Traffic {
     ) {
         for seq in 1..=12 {
             for msg in c.host_client.memory_sent() {
+                if matches!(&msg, MessageBody::ControlState(cs) if cs.active && cs.reason == "user_toggle") {
+                    self.takeovers += 1;
+                }
                 if matches!(&msg, MessageBody::ControlState(cs) if !cs.active && cs.reason == "awaiting_picture") {
                     self.waiting += 1;
                 }
@@ -385,6 +389,109 @@ fn display_edits_apply_saved_replace_only_to_a_resumed_extension_once() {
         assert!(mock.state().physical.is_empty());
         assert_eq!(mock.state().toggles, [true]);
     }));
+}
+
+#[test]
+fn a_viewer_needs_a_presented_picture_and_a_new_click_to_take_over() {
+    use crate::bridge::display::SurfaceEvent::{Committed, Presented};
+    offline(|c, cx, _| wait(async {
+        let (_, events) = display_client(c);
+        let (host, _, _) = display_host().await;
+        let mut desk = connect(&host.runtime, "client", false).await;
+        let mut app = connect(&host.runtime, "other", true).await;
+        c.input_controller.set_host_state(true, true);
+        c.set_control_state(Mode::ViewOnly);
+        take_over(&mut app).await;
+        let mut traffic = Traffic::default();
+        traffic.exchange(&mut desk, c, cx, &events).await;
+        assert!(!c.host_control_enabled);
+        c.video_router.network_video_active = true;
+        c.stream.legacy = false;
+        c.stream.desktop_input = true;
+        c.pause_network_input();
+        let submit = |c: &mut AppController, seq| {
+            c.stream.update(deskpane_protocol::VideoHealth {
+                epoch: 7, latest: Some(seq), input_epoch: Some(55), ordinary: Some(true),
+                repair: false, preview: None, window: None,
+            }, Instant::now(), 0);
+            c.stream.picked(seq);
+            let trace = c.stream.surface_trace(
+                (7 << 16) | u64::from(seq), 0, 0., &c.host_client, &c.av_sync, &c.bridge,
+                c.shared_video.frame_wakeup_tx.clone(),
+            ).unwrap();
+            trace(Committed);
+            trace
+        };
+        let late = submit(c, 1);
+        c.on_periodic_tick(1);
+        assert!(!c.input_controller.video_signal_active);
+        assert!(c.start_control_waits_for_picture());
+        // Even a click queued before the button was disabled cannot arm a takeover.
+        c.set_control_state(Mode::Controlling);
+        assert_eq!(c.desired_control_state(), Mode::ViewOnly);
+        assert!(!c.input_controller.user_control_enabled);
+        c.set_control_state(Mode::ViewOnly);
+        c.set_session_window_focused(false);
+        late(Presented(1.));
+        c.on_periodic_tick(1);
+        assert!(!c.input_controller.video_signal_active);
+        c.set_session_window_focused(true);
+        let registry = &host.runtime.remote_apps;
+        let (_guard, grant, _cancel) = registry.register_app(
+            "third-window".into(), "third".into(), "win:3".into(), Some(30),
+        ).unwrap();
+        registry.takeover("third").unwrap();
+        submit(c, 2)(Presented(2.));
+        c.on_periodic_tick(1);
+        assert!(c.input_controller.video_signal_active);
+        assert!(!c.start_control_waits_for_picture());
+        traffic.exchange(&mut desk, c, cx, &events).await;
+        assert_eq!((traffic.waiting, traffic.takeovers), (0, 0));
+        assert_eq!(registry.controller_client_id().as_deref(), Some("third"));
+        assert!(!grant.borrow().read_only);
+
+        c.set_control_state(Mode::Controlling);
+        traffic.exchange(&mut desk, c, cx, &events).await;
+        c.on_periodic_tick(1);
+        traffic.exchange(&mut desk, c, cx, &events).await;
+        assert_eq!(traffic.takeovers, 1);
+        assert_eq!(registry.controller_client_id().as_deref(), Some("client"));
+        assert!(grant.borrow().read_only && c.input_controller.is_forwarding_active());
+    }));
+}
+
+#[test]
+fn automatic_redial_cannot_reclaim_control_from_an_application() {
+    offline(|c, cx, net| {
+        c.auto_reconnect = true;
+        c.retry_host_connection();
+        let (mut link, _) = net.accept(c, cx, Host::new(), 120_000);
+        link.take_control();
+        drop(link);
+        disconnected(c, cx, net);
+
+        let host = Host::new();
+        let (_app, grant, _cancel) = host.runtime.remote_apps.register_app(
+            "window".into(), "other".into(), "win:2".into(), Some(29),
+        ).unwrap();
+        assert!(!grant.borrow().read_only);
+        advance_retry(c, 4);
+        let (mut link, welcome) = net.accept(c, cx, host, 120_000);
+        assert!(!welcome.control_enabled);
+        assert_eq!(c.desired_control_state(), Mode::Controlling);
+        c.pause_network_input();
+        let ready = c.input_controller.set_video_signal_active(true);
+        c.send_control(ready);
+        c.host_client.send(WireMessage::v1(MessageBody::Ping(Ping { seq: 1234, sent_at_ms: 0 })));
+        loop {
+            let frame = link.next();
+            if matches!(&frame, MessageBody::Ping(p) if p.seq == 1234) { break; }
+            assert!(!matches!(&frame, MessageBody::ControlState(s) if s.active), "{frame:?}");
+            link.wire.exchange([frame]);
+        }
+        assert!(!grant.borrow().read_only);
+        assert!(!c.input_controller.is_forwarding_active());
+    });
 }
 
 #[test]
