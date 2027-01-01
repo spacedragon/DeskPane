@@ -192,6 +192,10 @@ pub struct Saved {
     /// Unlike `applied`, this never commits a pending layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Vec<Output>>,
+    /// The GDI name of our independent extension at the same observation.
+    /// A change indicates re-enumeration, never physical monitor identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_extension_id: Option<String>,
 }
 
 /// How to end the change that a `Saved` describes.
@@ -212,6 +216,17 @@ enum Restored {
 }
 
 impl Saved {
+    fn observe(&mut self, all: &[Output]) {
+        self.fallback = Some(others(all).cloned().collect());
+        self.fallback_extension_id = all.iter().find(|o| o.ours && !o.primary && !o.cloned)
+            .map(|o| o.id.clone());
+    }
+
+    fn clear_observation(&mut self) {
+        self.fallback = None;
+        self.fallback_extension_id = None;
+    }
+
     fn primaries(&self) -> impl Iterator<Item = &Output> {
         self.displays.iter().map(|d| &d.output).filter(|o| o.primary)
     }
@@ -766,6 +781,7 @@ impl Manager {
             displays: self.backend.capture()?,
             applied: None,
             fallback: None,
+            fallback_extension_id: None,
         };
         // A cloned source has one primary path per target. Extending keeps
         // them all, but replacement must identify exactly one to detach.
@@ -1286,7 +1302,9 @@ impl Manager {
         let before = self.backend.outputs()?;
         let own = self.ours()?.actual();
         if self.saved.is_none() {
-            let saved = Saved { layout, displays: self.backend.capture()?, applied: None, fallback: None };
+            let saved = Saved {
+                layout, displays: self.backend.capture()?, applied: None, fallback: None, fallback_extension_id: None,
+            };
             let recorded = |o: &Output| saved.displays.iter().any(|d| d.output.placement() == o.placement());
             if !others(&before).all(recorded) {
                 return Err(Failure::new(reason::FAILED, "a display could not be recorded, so none is changed"));
@@ -1391,7 +1409,7 @@ impl Manager {
         if let Some(mut saved) = self.saved.take() {
             saved.layout = VirtualDisplayLayout::Extend;
             saved.applied = Some(others(observed).cloned().collect());
-            saved.fallback = None;
+            saved.clear_observation();
             self.clear_pending = Some(LedgerCleanup::Checkpoint(saved));
             for attempt in 0..3 {
                 match self.checkpoint_restored() {
@@ -1414,7 +1432,11 @@ impl Manager {
         // While a virtual change is still possible this is an edit
         // baseline, not a completed layout. Invalidate it only when the
         // next change is ready to run.
-        if self.saved.as_ref().is_some_and(|s| s.applied.is_none()) {
+        // When we left a user's layout alone, keep the evidence that it
+        // differs from the old target until a fresh snapshot replaces it.
+        if self.saved.as_ref().is_some_and(|s| {
+            s.applied.is_none() && (restored == Restored::Original || s.fallback.is_none())
+        }) {
             self.record_fallback(&observed)?;
         }
         Ok((restored, observed))
@@ -1474,7 +1496,7 @@ impl Manager {
         if saved.applied.is_none() {
             let all = self.backend.outputs()?;
             saved.layout = VirtualDisplayLayout::Extend;
-            saved.fallback = None;
+            saved.clear_observation();
             saved.applied = Some(others(&all).cloned().collect());
         }
         self.ledger.save(Some(saved))?;
@@ -1556,7 +1578,7 @@ impl Manager {
     /// could already include a later edit the next restore must preserve.
     fn record_fallback(&mut self, all: &[Output]) -> Result<(), Failure> {
         if let Some(saved) = self.saved.as_mut() {
-            saved.fallback = Some(others(all).cloned().collect());
+            saved.observe(all);
             for _ in 0..2 {
                 if self.ledger.save(Some(saved)).is_ok() {
                     return Ok(());
@@ -1597,6 +1619,14 @@ impl Manager {
     /// or an explicit activation change still takes precedence as a layout.
     fn merge_secondary_edits(&mut self, saved: &mut Saved, all: &[Output], connected: &[String]) -> Result<(), Failure> {
         let Some(previous) = &saved.fallback else { return Ok(()) };
+        // Windows can move the physical primary away from the origin when
+        // our extension restarts. A user-selected physical primary or an
+        // unchanged virtual source must still win over the saved layout.
+        let promoted = saved.fallback_extension_id.as_ref().is_some_and(|id| {
+            all.iter().any(|o| o.ours && o.primary && !o.cloned && o.id != *id)
+                && !others(all).any(|o| o.primary)
+        });
+        let mut displaced = false;
         let mut edits = Vec::new();
         for (index, display) in saved.displays.iter().enumerate() {
             let path = &display.output.device_path;
@@ -1609,21 +1639,27 @@ impl Manager {
                 continue;
             }
             let (Some(before), Some(now)) = (before, now) else { return Ok(()) };
+            if promoted && display.output.primary && before.primary && !now.primary {
+                // Keep the primary's restore target but continue collecting
+                // independent edits to secondary monitors.
+                displaced = true;
+                continue;
+            }
             if display.output.primary || before.primary || now.primary {
                 return Ok(());
             }
             edits.push((index, now));
         }
-        if edits.is_empty() {
+        if edits.is_empty() && !displaced {
             return Ok(());
         }
-        let captured = self.backend.capture()?;
+        let captured = if edits.is_empty() { Vec::new() } else { self.backend.capture()? };
         for (index, now) in edits {
             let current = captured.iter().find(|d| d.output.placement() == now.placement())
                 .ok_or_else(|| Failure::new(reason::RESTORE_FAILED, "secondary changed during capture"))?;
             saved.displays[index] = current.clone();
         }
-        saved.fallback = Some(others(all).cloned().collect());
+        saved.observe(all);
         self.ledger.save(Some(saved))?;
         self.saved = Some(saved.clone());
         Ok(())
@@ -1699,7 +1735,7 @@ impl Manager {
         }
         if saved.fallback.is_some() || (saved.layout == VirtualDisplayLayout::ReplaceOnly && saved.applied.is_some()) {
             saved.applied = None;
-            saved.fallback = None;
+            saved.clear_observation();
             self.ledger.save(Some(&saved))?;
             self.saved = Some(saved.clone());
         }

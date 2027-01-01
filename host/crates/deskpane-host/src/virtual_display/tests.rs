@@ -1123,7 +1123,67 @@ fn edit_during_deferred_rollback(restart: bool, fail_readbacks: usize, fault: Op
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrimaryChange {
+    DuringMode,
+    DriverRestart,
+    RestartAfterRelease,
+    UserSelectedSecondary,
+    UserSelectedVirtual,
+}
+
+#[test]
+fn retry_after_an_output_error_and_driver_promotion_keeps_secondary_edits() {
+    check_primary_change(false, RollbackFault::Read(7), PrimaryChange::DriverRestart);
+}
+
+#[test]
+fn recovery_after_an_output_error_and_driver_promotion_keeps_secondary_edits() {
+    check_primary_change(true, RollbackFault::Read(7), PrimaryChange::DriverRestart);
+}
+
+#[test]
+fn retry_after_a_connection_error_and_driver_promotion_keeps_secondary_edits() {
+    let fault = RollbackFault::ConnectedAfterMode { fail_readback: false };
+    check_primary_change(false, fault, PrimaryChange::DriverRestart);
+}
+
+#[test]
+fn recovery_after_a_connection_error_and_driver_promotion_keeps_secondary_edits() {
+    let fault = RollbackFault::ConnectedAfterMode { fail_readback: false };
+    check_primary_change(true, fault, PrimaryChange::DriverRestart);
+}
+
+#[test]
+fn a_new_physical_primary_chosen_during_recovery_is_preserved() {
+    for restart in [false, true] {
+        for fault in [RollbackFault::Read(7), RollbackFault::ConnectedAfterMode { fail_readback: false }] {
+            check_primary_change(restart, fault, PrimaryChange::UserSelectedSecondary);
+        }
+    }
+}
+
+#[test]
+fn selecting_the_same_virtual_source_as_primary_is_not_a_driver_restart() {
+    for restart in [false, true] {
+        check_primary_change(restart, RollbackFault::Read(7), PrimaryChange::UserSelectedVirtual);
+    }
+}
+
+#[test]
+fn an_extension_restart_does_not_authorize_a_mode_change_after_release() {
+    check_primary_change(false, RollbackFault::Read(7), PrimaryChange::RestartAfterRelease);
+}
+
+fn check_primary_change(restart: bool, fault: RollbackFault, change: PrimaryChange) {
+    check_rollback(restart, 0, Some(fault), false, change);
+}
+
 fn check_rollback_edit(restart: bool, fail_readbacks: usize, fault: Option<RollbackFault>, release: bool) {
+    check_rollback(restart, fail_readbacks, fault, release, PrimaryChange::DuringMode);
+}
+
+fn check_rollback(restart: bool, fail_readbacks: usize, fault: Option<RollbackFault>, release: bool, change: PrimaryChange) {
     let mock = two_monitors();
     let mut expected = physical_before(&mock);
     let dir = tempfile::tempdir().unwrap();
@@ -1152,6 +1212,7 @@ fn check_rollback_edit(restart: bool, fail_readbacks: usize, fault: Option<Rollb
             file: FileLedger(path.clone()), fail_readbacks, block_pending: None,
         });
     }
+    mock.state().primary_after_mode = change == PrimaryChange::DuringMode;
     match fault {
         Some(RollbackFault::Detached) => mock.state().detach(),
         Some(RollbackFault::Read(n)) => mock.state().fail_after_restore = Some(n),
@@ -1170,7 +1231,9 @@ fn check_rollback_edit(restart: bool, fail_readbacks: usize, fault: Option<Rollb
     let restored = physical_before(&mock);
     if after_mode {
         assert_eq!(m.current().actual, active.actual);
-        if matches!(fault, Some(RollbackFault::Read(7) | RollbackFault::ConnectedAfterMode { .. })) {
+        if change == PrimaryChange::DuringMode
+            && matches!(fault, Some(RollbackFault::Read(7) | RollbackFault::ConnectedAfterMode { .. }))
+        {
             // The virtual display took over before the physical restore.
             assert!(mock.state().ours.as_ref().unwrap().primary);
             assert!(!restored[0].primary);
@@ -1183,14 +1246,56 @@ fn check_rollback_edit(restart: bool, fail_readbacks: usize, fault: Option<Rollb
     }
     assert_eq!(mock.state().mode_sets.len(), sets);
     let checkpoint = FileLedger(path.clone()).saved().unwrap().unwrap();
-    mock.state().physical[1].y = 240;
-    expected[1].y = 240;
+    if change != PrimaryChange::DuringMode {
+        let mut s = mock.state();
+        let ours = s.ours.as_mut().unwrap();
+        assert_eq!(ours.height, 1440);
+        assert_eq!(checkpoint.fallback_extension_id.as_ref(), Some(&ours.id));
+        if change == PrimaryChange::UserSelectedVirtual {
+            (ours.primary, ours.x) = (true, 0);
+            s.physical[0].primary = false;
+            s.physical[0].x = -3840;
+            expected = s.physical.clone();
+        } else {
+            s.becomes_primary = true;
+            s.bounce();
+            assert!(s.ours.as_ref().unwrap().primary);
+            assert_eq!(s.ours.as_ref().unwrap().height, 1080);
+            assert!(!s.physical[0].primary);
+        }
+        if change == PrimaryChange::UserSelectedSecondary {
+            let ours = s.ours.as_mut().unwrap();
+            (ours.primary, ours.x) = (false, 2560);
+            s.physical[1].primary = true;
+            s.physical[1].x = 0;
+            s.physical[0].y = 240;
+            expected = s.physical.clone();
+        }
+    }
+    if change != PrimaryChange::UserSelectedSecondary {
+        mock.state().physical[1].y = 240;
+        expected[1].y = 240;
+    }
+    if matches!(change, PrimaryChange::UserSelectedSecondary | PrimaryChange::UserSelectedVirtual) {
+        // Interrupt the retry right after it accepts the user's layout.
+        // A repeated restore must not reinterpret that decision as stale.
+        m.restore_physical(Some(DisplayMode::new(2560, 1440, 60))).unwrap();
+        assert_eq!(mock.state().physical, expected);
+    }
     if restart {
         drop(m);
         assert!(start().recover().unwrap());
         assert_eq!(mock.state().mode_sets.len(), sets);
     } else {
         let mut resume = retry;
+        if change == PrimaryChange::RestartAfterRelease {
+            m.release("mac", retry);
+            resume += CLEANUP_RETRY;
+            m.tick(resume);
+            assert_eq!(mock.state().physical, expected);
+            assert_eq!(mock.state().mode_sets.len(), sets);
+            assert_eq!(mock.state().ours.as_ref().unwrap().height, 1080);
+        }
         if release && fail_readbacks > 0 {
             // Clearing a checkpoint while still disconnected must not
             // consume the pending mode or undo the edit.
@@ -1206,7 +1311,7 @@ fn check_rollback_edit(restart: bool, fail_readbacks: usize, fault: Option<Rollb
         m.tick(resume + CLEANUP_RETRY);
         assert_eq!(m.current().actual, active.actual);
         assert_eq!(mock.state().physical, expected);
-        assert!(!mock.state().ours.as_ref().unwrap().primary);
+        assert_eq!(mock.state().ours.as_ref().unwrap().primary, change == PrimaryChange::UserSelectedVirtual);
         assert!(mock.state().enabled);
         assert!(FileLedger(path.clone()).saved().unwrap().is_none());
         m.shutdown();
@@ -2496,6 +2601,7 @@ fn the_end_of_a_change_is_planned_from_what_is_there_now() {
         displays: vec![display(&main), display(&second)],
         applied: None,
         fallback: None,
+        fallback_extension_id: None,
     };
     let both = paths(&[&main, &second]);
     // Cut off before anything changed, and in the middle of the change.
