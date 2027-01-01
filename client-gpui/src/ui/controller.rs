@@ -809,29 +809,50 @@ impl AppController {
     /// when no new frame arrives and no refresh tick intervenes. The
     /// sleep is raced against an enqueue signal, so the first frame
     /// into an empty queue resets it to that frame's release instead of
-    /// waiting out a stale idle sleep. Idle and synced queues sleep
-    /// slowly and never spin; a power/thermal deferral retries after a
-    /// short wait, and a due frame that cannot draw early still gets an
-    /// explicit GPUI notification so the next refresh renders it.
+    /// waiting out a stale idle sleep. Signals come only from enqueue
+    /// or an earliest-deadline change, never from this task itself, so
+    /// a no-progress attempt cannot rearm itself: it backs off and
+    /// yields. At a deadline the window is notified first, then a draw
+    /// is requested, so a deferred early draw still renders on the
+    /// next refresh. A generation (epoch) change cancels a pending
+    /// attempt.
     fn spawn_pacer_due_wake(
         mut rx: Receiver<()>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
+            let mut retry = crate::sync::engine::DueWakeRetry::default();
+            let mut attempt_front: Option<Instant> = None;
             loop {
-                let wait = match this.update(cx, |ctrl, _| {
-                    crate::sync::engine::due_wake_wait(
+                let state = match this.update(cx, |ctrl, _| {
+                    if let Some(front) = attempt_front {
+                        if ctrl.video_pacer.next_release_at() != Some(front)
+                            || ctrl.video_pacer.is_empty()
+                        {
+                            retry.record_progress();
+                        } else {
+                            retry.record_no_progress(Instant::now());
+                        }
+                    }
+                    attempt_front = None;
+                    let wait = crate::sync::engine::due_wake_wait(
                         !ctrl.vsync_enabled(),
                         ctrl.video_pacer.is_empty(),
                         ctrl.video_pacer.next_release_at(),
                         Instant::now(),
                     )
+                    .max(retry.floor(Instant::now()));
+                    (wait, ctrl.stream.epoch())
                 }) {
-                    Ok(wait) => wait,
+                    Ok(state) => state,
                     Err(_) => break,
                 };
+                if !retry.arm(state.1) {
+                    // Generation changed: cancel the pending attempt.
+                    continue;
+                }
                 tokio::select! {
-                    _ = cx.background_executor().timer(wait) => {}
+                    _ = cx.background_executor().timer(state.0) => {}
                     received = rx.recv() => {
                         if received.is_err() {
                             break;
@@ -842,18 +863,15 @@ impl AppController {
                     if ctrl.vsync_enabled() || !ctrl.video_pacer.has_due(Instant::now()) {
                         return None;
                     }
-                    match ctrl.video_wake(true, cx) {
-                        Some(wake) => Some(Some(wake)),
-                        None => {
-                            // Deferred by power, thermal or eligibility:
-                            // schedule the next refresh explicitly.
-                            ctrl.notify_ui(true, cx);
-                            Some(None)
-                        }
-                    }
+                    // Notify first, so a render is scheduled even if
+                    // the early draw below cannot run.
+                    ctrl.notify_ui(true, cx);
+                    let front = ctrl.video_pacer.next_release_at();
+                    Some((ctrl.video_wake(true, cx), front))
                 });
-                let Ok(attempted) = attempted else { break };
-                if let Some(Some(wake)) = attempted {
+                let Ok(Some((wake, front))) = attempted else { continue };
+                attempt_front = front;
+                if let Some(wake) = wake {
                     wake();
                 }
             }
@@ -895,9 +913,8 @@ impl AppController {
     fn sync_video_presentation(&mut self) {
         self.stream.video_draw.set_unsynced_video(!self.vsync_enabled());
         self.video_pacer.set_unsynced(!self.vsync_enabled());
-        if !self.vsync_enabled() {
-            let _ = self.pacer_due_tx.try_send(());
-        }
+        // Never signal the due-wake task from here: it is also called
+        // from video_wake, which would rearm the task's own wait.
     }
 
     /// Pass `now` when the update changed a picture. Anything else can wait for
@@ -1862,12 +1879,16 @@ impl AppController {
             return;
         }
 
+        let earliest_before = self.video_pacer.next_release_at();
         for frame in drained {
             let epoch = (frame.sequence >> 16) as u32;
             self.video_pacer.push(frame, epoch, now, hold_ms);
         }
-        // Reset the due-wake sleep to the earliest new release.
-        let _ = self.pacer_due_tx.try_send(());
+        // Reset the due-wake sleep only when the earliest deadline
+        // actually changed, so steady arrivals do not churn it.
+        if self.video_pacer.next_release_at() != earliest_before {
+            let _ = self.pacer_due_tx.try_send(());
+        }
 
     }
 

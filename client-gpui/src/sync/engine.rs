@@ -764,6 +764,9 @@ impl<T> Default for VideoPacingQueue<T> {
 
 /// Measures a rate over at least 130 ms at 120 fps.
 const ARRIVALS: usize = 16;
+/// Hard bound on held frames. At this depth, intermediate frames are
+/// merged away instead of letting a no-draw burst retain every buffer.
+const MAX_PACED_QUEUE: usize = 128;
 
 impl<T> VideoPacingQueue<T> {
     pub fn set_refresh(&mut self, refresh: Duration) {
@@ -810,7 +813,7 @@ impl<T> VideoPacingQueue<T> {
         } else {
             MAX_PACED_VIDEO_FRAMES
         };
-        needed.max(MAX_PACED_VIDEO_FRAMES).min(128)
+        needed.max(MAX_PACED_VIDEO_FRAMES).min(MAX_PACED_QUEUE)
     }
 
     /// Applies the same spacing to what arrived before the rate was known.
@@ -910,6 +913,14 @@ impl<T> VideoPacingQueue<T> {
             self.queue.pop_front();
             self.dropped_overflow = self.dropped_overflow.saturating_add(1);
         }
+        // At the hard bound, keep the earliest deadline (the front) and
+        // the newest frame (the incoming item) and merge intermediate
+        // frames instead, so a burst with no draws cannot grow without
+        // limit while undue fronts stay deliverable on time.
+        while self.queue.len() >= MAX_PACED_QUEUE && self.queue.len() > 1 {
+            self.queue.remove(1);
+            self.dropped_overflow = self.dropped_overflow.saturating_add(1);
+        }
         self.queue.push_back(item);
     }
 
@@ -982,6 +993,52 @@ impl<T> VideoPacingQueue<T> {
     /// Returns the next scheduled wakeup instant if a future frame is waiting.
     pub fn next_release_at(&self) -> Option<Instant> {
         self.queue.front().map(|f| f.release_at)
+    }
+}
+
+/// Bounded retry state for the pacer due-wake task. A no-progress
+/// attempt (the front frame is still due) backs off exponentially, so
+/// the task yields instead of polling; progress resets the backoff. A
+/// generation (epoch) change cancels a pending attempt.
+#[derive(Default)]
+pub struct DueWakeRetry {
+    failures: u32,
+    not_before: Option<Instant>,
+    generation: Option<Option<u32>>,
+}
+
+impl DueWakeRetry {
+    /// Arms for `generation`. Returns false when the generation
+    /// changed since the last arm, cancelling the pending attempt and
+    /// resetting the retry state.
+    pub fn arm(&mut self, generation: Option<u32>) -> bool {
+        if self.generation.is_some_and(|armed| armed != generation) {
+            self.failures = 0;
+            self.not_before = None;
+            self.generation = Some(generation);
+            return false;
+        }
+        self.generation = Some(generation);
+        true
+    }
+
+    /// Minimum extra wait imposed by a previous no-progress attempt.
+    pub fn floor(&self, now: Instant) -> Duration {
+        self.not_before
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    /// Records that the front frame was released since the last attempt.
+    pub fn record_progress(&mut self) {
+        self.failures = 0;
+        self.not_before = None;
+    }
+
+    /// Records an attempt whose front frame is still due.
+    pub fn record_no_progress(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1).min(4);
+        self.not_before =
+            Some(now + Duration::from_millis(25 * (1u64 << (self.failures - 1))));
     }
 }
 
@@ -1401,6 +1458,47 @@ mod tests {
         let (frame, _) = q.pop_due(t0 + Duration::from_millis(300)).unwrap();
         assert_eq!(frame, 18);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn due_wake_retry_backs_off_and_cancels_on_generation_change() {
+        let mut retry = DueWakeRetry::default();
+        let now = Instant::now();
+        assert!(retry.arm(Some(1)));
+        assert_eq!(retry.floor(now), Duration::ZERO);
+        retry.record_no_progress(now);
+        assert_eq!(retry.floor(now), Duration::from_millis(25));
+        retry.record_no_progress(now + Duration::from_millis(25));
+        assert_eq!(retry.floor(now + Duration::from_millis(25)), Duration::from_millis(50));
+        retry.record_progress();
+        assert_eq!(retry.floor(now), Duration::ZERO);
+        for _ in 0..6 {
+            retry.record_no_progress(now);
+        }
+        assert_eq!(retry.floor(now), Duration::from_millis(200));
+        assert!(!retry.arm(Some(2)));
+        assert_eq!(retry.floor(now), Duration::ZERO);
+        assert!(retry.arm(Some(2)));
+    }
+
+    #[test]
+    fn burst_over_the_hard_bound_keeps_first_and_last_frames() {
+        let mut q = VideoPacingQueue::default();
+        q.set_unsynced(true);
+        let t0 = Instant::now();
+        // 200 frames during a 120 ms hold, no draws at all.
+        for seq in 1..=200u32 {
+            q.push(seq, 1, t0 + Duration::from_micros(u64::from(seq) * 500), 120.0);
+            assert!(q.len() <= 128, "after push {seq}: len {}", q.len());
+        }
+        assert_eq!(q.len(), 128);
+        assert_eq!(q.dropped_overflow(), 72);
+        // First and last deliveries are on time.
+        let (frame, held_ms) = q.pop_due(t0 + Duration::from_micros(500) + Duration::from_millis(120)).unwrap();
+        assert_eq!(frame, 1);
+        assert!((held_ms - 120.0).abs() < 1.0);
+        let (frame, _) = q.pop_due(t0 + Duration::from_micros(200 * 500) + Duration::from_millis(120)).unwrap();
+        assert_eq!(frame, 200);
     }
 
     #[test]
