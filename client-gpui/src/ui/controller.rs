@@ -5382,6 +5382,28 @@ mod tests {
     use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, retained_window_session_ids, should_auto_select_network_video};
     use crate::model::state::VideoSourcePreference;
 
+    // A Pong can precede the disk commit. Subscribe before checking the
+    // published pairing so a grant between the two cannot be missed.
+    #[cfg(all(deskpane_isolated_tests, target_os = "macos"))]
+    pub(super) async fn wait_for_clipboard_grant(
+        host: &deskpane_host::session::HostRuntime,
+        session: impl std::future::Future<Output = ()>,
+    ) {
+        let mut changes = host.control_tx.subscribe();
+        let published = async {
+            while !host.state.lock().await.paired_clients.iter()
+                .any(|peer| peer.client_id == "client" && peer.clipboard_enabled)
+            {
+                changes.recv().await.unwrap();
+            }
+        };
+        tokio::select! {
+            _ = session => panic!("Host closed before the clipboard grant"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(3), published) =>
+                result.expect("Host did not publish the clipboard grant for client"),
+        }
+    }
+
     #[test]
     fn unpair_does_not_follow_selection_to_another_session() {
         for selected in [false, true] {

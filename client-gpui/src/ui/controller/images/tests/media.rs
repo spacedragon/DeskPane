@@ -80,6 +80,12 @@ impl Wire {
     fn toggle(&mut self, c: &mut AppController, enabled: bool) {
         c.set_clipboard_sync("host", enabled);
         assert_eq!(self.flush(c), [MessageBody::ClipboardToggle(ClipboardToggle { enabled })]);
+        if enabled {
+            shared_runtime().block_on(crate::ui::controller::tests::wait_for_clipboard_grant(
+                &self.host.runtime, &mut self.session,
+            ));
+            assert!(self.exchange([]).is_empty(), "reopening replayed an old copy");
+        }
     }
 
     fn event(&self, c: &AppController, frame: MessageBody) -> HostClientEvent {
