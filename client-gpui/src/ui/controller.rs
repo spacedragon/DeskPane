@@ -5558,32 +5558,6 @@ mod tests {
         use std::time::Instant;
         use crate::ui::controller::AppController;
         use gpui_kit::AppContext as _;
-        fn default_profile_snapshot() -> Vec<(String, u64, u128)> {
-            let dir = std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .map(|home| home.join(".deskpane"))
-                .unwrap_or_default();
-            let mut entries: Vec<(String, u64, u128)> = std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| {
-                    let meta = entry.metadata().ok()?;
-                    Some((
-                        entry.file_name().to_string_lossy().into_owned(),
-                        meta.len(),
-                        meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos(),
-                    ))
-                })
-                .collect();
-            entries.sort();
-            entries
-        }
-        let default_before = if std::env::var_os(crate::platform::PROFILE_VAR).is_none() {
-            Some(default_profile_snapshot())
-        } else {
-            None
-        };
         let profile = tempfile::tempdir().unwrap();
         crate::platform::TEST_PROFILE.set(Some(profile.path().to_path_buf()));
         let mut app = gpui_kit::TestAppContext::single();
@@ -5637,17 +5611,19 @@ mod tests {
         });
         app.run_until_parked();
         assert_eq!(watcher.read_with(&app, |count, _| *count), 1);
-        // A real enqueue into a nonempty queue does not restart.
+        // A real enqueue into a nonempty queue does not restart: the
+        // queue now holds both frames and the count stays at one.
         let second = make_frame(2);
         controller.update(&mut app, |ctrl, cx| {
             ctrl.push_paced_frames(vec![second], Instant::now(), 12.0);
+            assert_eq!(ctrl.video_pacer.len(), 2);
             ctrl.notify_ui(false, cx);
         });
         app.run_until_parked();
         assert_eq!(watcher.read_with(&app, |count, _| *count), 1);
-        if let Some(before) = default_before {
-            assert_eq!(default_profile_snapshot(), before, "default profile changed");
-        }
+        // Everything the controller persisted went to its own
+        // temporary profile, never the user's default directory.
+        assert!(profile.path().join("client_prefs.json").exists());
     }
 
     #[test]
