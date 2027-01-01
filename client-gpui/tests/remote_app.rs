@@ -1239,10 +1239,13 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                 break;
             }
         }
-        assert!(!b.summary().audio_active);
+        assert!(b.summary().audio_active, "same-format reopen must preserve playback");
         audio.continue_b.notify_one();
-        while !matches!(rx_b.recv().await.unwrap(), RemoteAppSessionEvent::StateUpdated(s)
-            if s.audio_active && s.audio_packets_delivered == u64::from(REOPEN_AFTER) + 1) {}
+        while b.summary().audio_packets_delivered == u64::from(REOPEN_AFTER) {
+            poll.tick().await;
+        }
+        assert_eq!(b.summary().audio_packets_delivered, u64::from(REOPEN_AFTER) + 1);
+        assert!(b.summary().audio_active);
         audio.continue_b.notify_one();
     }).await.expect("the first packet after an in-place reopen must reach the player");
     assert!(a.summary().audio_packets_delivered > 0);

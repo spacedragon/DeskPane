@@ -12,7 +12,7 @@ use crate::bridge::NativeBridge;
 use crate::sync::SharedQpcUnwrapper;
 use deskpane_protocol::messages::{TraceStage, VideoTrace};
 mod audio;
-pub(crate) use audio::WindowAudio;
+pub(crate) use audio::{WindowAudio, WindowAudioFormat};
 #[cfg(test)]
 mod held;
 mod reader;

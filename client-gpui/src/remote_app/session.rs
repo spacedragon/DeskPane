@@ -33,7 +33,10 @@ use crate::model::state::TransportKind;
 use crate::model::store::PairedHostRecord;
 use crate::transport::client::shared_runtime;
 use crate::sync::SharedQpcUnwrapper;
-use crate::transport::media::{Frame, MediaRoute, NetworkVideoMetrics, WindowAudio, spawn_iroh_stream_media_receiver};
+use crate::transport::media::{
+    Frame, MediaRoute, NetworkVideoMetrics, WindowAudio, WindowAudioFormat,
+    spawn_iroh_stream_media_receiver,
+};
 use crate::transport::{ConnectedTransport, HostTransport};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -1114,20 +1117,28 @@ impl RemoteAppSessionHandle {
                     let eligible = st.connected && st.audio_requested && matches!(st.summary.audio_isolation,
                         RemoteAppAudioIsolation::Available { pid } if pid == st.summary.window.pid);
                     let mut running = status.state == AudioStreamState::Running && eligible && status.codec.is_some();
+                    let mut reuse = false;
                     if running {
-                        let pcm = status.codec == Some(deskpane_protocol::AudioCodec::PcmS16le);
-                        let sr = status.sample_rate.unwrap_or(48_000);
-                        let ch = status.channels.unwrap_or(2);
-                        let fd = status.frame_duration_ms.unwrap_or(5);
-                        running = self.bridge.start_stream_audio(pcm, self.stream_id, sr, ch, fd).is_ok();
-                        self.bridge.set_stream_audio_muted(self.stream_id, st.summary.audio_muted);
-                        if running {
-                            st.audio.confirm(status.stream_id, pcm, status.first_seq);
+                        let format = WindowAudioFormat {
+                            pcm: status.codec == Some(deskpane_protocol::AudioCodec::PcmS16le),
+                            sample_rate: status.sample_rate.unwrap_or(48_000),
+                            channels: status.channels.unwrap_or(2),
+                            frame_duration_ms: status.frame_duration_ms.unwrap_or(5),
+                        };
+                        // Starting another player stops the previous one,
+                        // including any early notification it has buffered.
+                        reuse = st.audio.confirm(status.stream_id, format, status.first_seq);
+                        if !reuse {
+                            running = self.bridge.start_stream_audio(
+                                format.pcm, self.stream_id, format.sample_rate,
+                                format.channels, format.frame_duration_ms,
+                            ).is_ok();
+                            self.bridge.set_stream_audio_muted(self.stream_id, st.summary.audio_muted);
                         }
                     } else {
                         self.bridge.stop_stream_audio(self.stream_id);
                     }
-                    st.summary.audio_active = false;
+                    st.summary.audio_active &= reuse;
                     // Starting and Running describe playback, not who owns
                     // the process. Only Welcome and RemoteAppState can attest
                     // that the bound PID is still isolated.

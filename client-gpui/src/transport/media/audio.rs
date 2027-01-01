@@ -4,11 +4,19 @@ use std::collections::VecDeque;
 const MAX_PENDING: usize = 32;
 const REORDER_DEPTH: usize = 3;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct WindowAudioFormat {
+    pub pcm: bool,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_duration_ms: u16,
+}
+
 #[derive(Default)]
 pub(crate) struct WindowAudio {
     pending: VecDeque<(Instant, Frame)>,
     pending_since: Option<Instant>,
-    active: Option<(bool, Reorder)>,
+    active: Option<(WindowAudioFormat, Reorder)>,
 }
 
 impl WindowAudio {
@@ -22,21 +30,26 @@ impl WindowAudio {
     /// Datagram delivery can beat Running on the reliable control stream.
     /// Wait for the player's codec and the Host's sequence boundary before
     /// touching the reorder cursor, even for a single short notification.
-    pub fn confirm(&mut self, stream_id: u16, pcm: bool, first_seq: Option<u16>) {
-        // A legacy endpoint reopen repeats Running inside the same
-        // request. The sender keeps counting. Starting, a new request
-        // or loss of isolation clears active before a genuine restart.
-        if first_seq.is_none()
-            && self.active.as_ref().is_some_and(|(codec, reorder)| {
-                *codec == pcm && reorder.stream == Some(stream_id)
-                    && reorder.sequence == Sequence::LegacyWindow
-            })
+    /// Returns true when the current native player can keep playing.
+    pub fn confirm(&mut self, stream_id: u16, format: WindowAudioFormat, first_seq: Option<u16>) -> bool {
+        // Starting, a new request and loss of isolation all retire active.
+        // A repeated Running alone reopens the endpoint in the same sender.
+        if let Some((current, reorder)) = &mut self.active
+            && *current == format && reorder.stream == Some(stream_id)
         {
-            return;
+            match (&reorder.sequence, first_seq) {
+                (Sequence::LegacyWindow, None) => return true,
+                (Sequence::Announced, Some(first)) => {
+                    reorder.advance_boundary(first);
+                    return true;
+                }
+                _ => {}
+            }
         }
         let mut reorder = Reorder::default();
         reorder.begin_window(stream_id, first_seq, self.pending_since.take());
-        self.active = Some((pcm, reorder));
+        self.active = Some((format, reorder));
+        false
     }
 
     pub fn drain(&mut self, packet: Option<Frame>, now: Instant) -> (Vec<Frame>, Option<Instant>) {
@@ -44,7 +57,7 @@ impl WindowAudio {
         while self.pending.front().is_some_and(|(at, _)| now.duration_since(*at) > MAX_AGE) {
             self.pending.pop_front();
         }
-        let Some((pcm, reorder)) = &mut self.active else {
+        let Some((format, reorder)) = &mut self.active else {
             if let Some(frame) = packet {
                 self.pending_since.get_or_insert(now);
                 if self.pending.len() == MAX_PENDING {
@@ -54,13 +67,13 @@ impl WindowAudio {
             }
             return (vec![], None);
         };
-        let packet = packet.filter(|(h, _)| (h.kind == MediaKind::PcmAudio) == *pcm);
+        let packet = packet.filter(|(h, _)| (h.kind == MediaKind::PcmAudio) == format.pcm);
         if self.pending.is_empty() {
             return (reorder.drain(packet, now), reorder.deadline);
         }
         let mut out = Vec::new();
         for (arrived, frame) in self.pending.drain(..) {
-            if (frame.0.kind == MediaKind::PcmAudio) == *pcm {
+            if (frame.0.kind == MediaKind::PcmAudio) == format.pcm {
                 // Judge jump evidence at arrival, but start the playout
                 // deadline only once the player is ready.
                 reorder.accept(frame, arrived);
@@ -119,7 +132,20 @@ impl Reorder {
             // not seed this cursor, even if it arrives before Running.
             self.sequence = Sequence::LegacyWindow;
             self.next = 1;
-            self.last = Some(pending_since.unwrap_or_else(Instant::now));
+        }
+        self.last = Some(pending_since.unwrap_or_else(Instant::now));
+    }
+
+    fn advance_boundary(&mut self, first: u16) {
+        // Running may trail datagrams already played or waiting for a
+        // missing packet. Never rewind, and retain the new run's suffix.
+        if first.wrapping_sub(self.next) < 0x8000 {
+            self.next = first;
+            self.queue.retain(|(h, _)| h.frame_seq.wrapping_sub(first) < 0x8000);
+            if self.queue.is_empty() {
+                self.deadline = None;
+            }
+            self.jump.clear();
         }
     }
 
@@ -148,7 +174,7 @@ impl Reorder {
             self.next = self.next.wrapping_add(delta).wrapping_add(1);
             // Charge the gap only when the cursor advances. Other packets
             // in the same buffered burst may still be waiting behind it.
-            if self.sequence == Sequence::LegacyWindow {
+            if self.sequence != Sequence::Desktop {
                 self.last = Some(now);
             }
             out.push(self.queue.swap_remove(index));
@@ -183,16 +209,19 @@ impl Reorder {
         // one buffered burst plus frames lost during a real interruption.
         // With no generation marker, overlapping sequences are ambiguous.
         let behind = delta >= 0x8000;
-        if self.sequence == Sequence::LegacyWindow && let Some(last) = self.last {
+        if self.sequence != Sequence::Desktop && let Some(last) = self.last {
             let elapsed = now.saturating_duration_since(last);
             let frames = elapsed.as_millis() / u128::from(deskpane_protocol::AUDIO_FRAME_DURATION_MS);
             // After a full second without playout the native player also
             // releases its cursor. A sustained stream can then recover
             // even if a delayed burst previously looked like a valid jump.
-            let needs_confirmation = if behind {
-                elapsed > Duration::from_secs(1)
-            } else {
-                u128::from(delta) > frames + MAX_PENDING as u128
+            let needs_confirmation = match self.sequence {
+                // With an explicit boundary, reject old packets until
+                // enough time has passed to lose half the sequence space.
+                Sequence::Announced => behind && frames >= 0x8000,
+                Sequence::LegacyWindow if behind => elapsed > Duration::from_secs(1),
+                Sequence::LegacyWindow => u128::from(delta) > frames + MAX_PENDING as u128,
+                Sequence::Desktop => false,
             };
             if needs_confirmation {
                 self.observe_jump((h, data), now);
@@ -243,6 +272,14 @@ impl Reorder {
     }
 }
 
+#[cfg(test)]
+const OPUS: WindowAudioFormat = WindowAudioFormat {
+    pcm: false,
+    sample_rate: 48_000,
+    channels: 2,
+    frame_duration_ms: 5,
+};
+
 #[test]
 fn window_audio_confirm_preserves_a_single_early_packet_and_rejects_unseen_tail() {
     use deskpane_protocol::{AudioCodec, MediaDatagramHeader};
@@ -252,7 +289,7 @@ fn window_audio_confirm_preserves_a_single_early_packet_and_rejects_unseen_tail(
     ));
     let now = Instant::now();
     let mut audio = WindowAudio::default();
-    audio.confirm(53, false, Some(999));
+    audio.confirm(53, OPUS, Some(999));
     assert_eq!(audio.drain(packet(999), now).0.len(), 1);
 
     // 1000 was sent by the old producer but never observed. The new
@@ -264,7 +301,7 @@ fn window_audio_confirm_preserves_a_single_early_packet_and_rejects_unseen_tail(
             assert!(audio.drain(packet(1001), now).0.is_empty());
             audio.starting();
         }
-        audio.confirm(53, false, Some(1001));
+        audio.confirm(53, OPUS, Some(1001));
         let frames = if early {
             audio.drain(None, resumed).0
         } else {
@@ -277,7 +314,7 @@ fn window_audio_confirm_preserves_a_single_early_packet_and_rejects_unseen_tail(
     }
 
     // A legacy Host restarts at sequence one before the idle timeout.
-    audio.confirm(53, false, None);
+    audio.confirm(53, OPUS, None);
     assert_eq!(audio.drain(packet(1), resumed).0[0].0.frame_seq, 1);
 }
 
@@ -294,7 +331,7 @@ fn window_audio_bounds_unconfirmed_packets_and_handles_wrapping_boundaries() {
         assert!(audio.drain(packet(seq), now).0.is_empty());
     }
     assert_eq!(audio.pending.len(), 32);
-    audio.confirm(53, false, Some(0));
+    audio.confirm(53, OPUS, Some(0));
     let now = now + Duration::from_millis(251);
     assert!(audio.drain(packet(u16::MAX), now).0.is_empty());
     assert!(audio.pending.is_empty());
@@ -368,17 +405,78 @@ fn wrap_gap_and_late() {
 }
 
 #[cfg(test)]
+fn deliver(audio: &mut WindowAudio, seq: Option<u16>, now: Instant) -> Vec<u16> {
+    use deskpane_protocol::{AudioCodec, MediaDatagramHeader};
+    let packet = seq.map(|seq| (
+        MediaDatagramHeader::audio_datagram(AudioCodec::Opus, 53, seq, 0, 48),
+        vec![0; 48],
+    ));
+    audio.drain(packet, now).0.into_iter().map(|(h, _)| h.frame_seq).collect()
+}
+
+#[test]
+fn player_reuse_requires_same_format_and_uninterrupted_request() {
+    let mut audio = WindowAudio::default();
+    assert!(!audio.confirm(53, OPUS, Some(1)));
+    assert!(audio.confirm(53, OPUS, Some(2)));
+    let mono = WindowAudioFormat { channels: 1, ..OPUS };
+    assert!(!audio.confirm(53, mono, Some(3)));
+    audio.starting();
+    assert!(!audio.confirm(53, mono, Some(4)));
+}
+
+#[test]
+fn announced_reopen_keeps_a_single_queued_notification_without_replaying_it() {
+    for duplicate in [false, true] {
+        let mut audio = WindowAudio::default();
+        audio.confirm(53, OPUS, Some(1000));
+        let now = Instant::now();
+        assert_eq!(deliver(&mut audio, Some(1000), now), [1000]);
+        // 1001 is lost and the only new packet beats Running.
+        assert!(deliver(&mut audio, Some(1002), now).is_empty());
+        if duplicate {
+            assert!(deliver(&mut audio, Some(1002), now).is_empty());
+        }
+        assert!(audio.confirm(53, OPUS, Some(1002)));
+        let ready = now + Duration::from_millis(4);
+        assert_eq!(deliver(&mut audio, None, ready), [1002]);
+        assert!(audio.confirm(53, OPUS, Some(1002)));
+        assert!(deliver(&mut audio, Some(1002), ready).is_empty());
+        assert!(deliver(&mut audio, None, ready + Duration::from_millis(9)).is_empty());
+        assert_eq!(deliver(&mut audio, Some(1003), ready + Duration::from_millis(10)), [1003]);
+    }
+}
+
+#[test]
+fn announced_reopen_discards_old_pending_packets_across_wrap() {
+    let mut audio = WindowAudio::default();
+    audio.confirm(53, OPUS, Some(65534));
+    let now = Instant::now();
+    assert!(deliver(&mut audio, Some(65535), now).is_empty());
+    assert!(deliver(&mut audio, Some(1), now).is_empty());
+    audio.confirm(53, OPUS, Some(0));
+    assert_eq!(deliver(&mut audio, Some(0), now), [0, 1]);
+    assert!(deliver(&mut audio, None, now + Duration::from_millis(10)).is_empty());
+}
+
+#[test]
+fn announced_stream_recovers_after_half_the_sequence_space_was_lost() {
+    let mut audio = WindowAudio::default();
+    audio.confirm(53, OPUS, Some(1000));
+    let now = Instant::now();
+    assert_eq!(deliver(&mut audio, Some(1000), now), [1000]);
+    let resumed = now + Duration::from_millis(32_769 * 5);
+    let mut played = Vec::new();
+    for offset in 0..3 {
+        let at = resumed + Duration::from_millis(u64::from(offset) * 5);
+        played.extend(deliver(&mut audio, Some(33_769 + offset), at));
+    }
+    assert_eq!(played, [33_769, 33_770, 33_771]);
+}
+
+#[cfg(test)]
 mod legacy {
     use super::*;
-    use deskpane_protocol::{AudioCodec, MediaDatagramHeader};
-
-    fn deliver(audio: &mut WindowAudio, seq: Option<u16>, now: Instant) -> Vec<u16> {
-        let packet = seq.map(|seq| (
-            MediaDatagramHeader::audio_datagram(AudioCodec::Opus, 53, seq, 0, 48),
-            vec![0; 48],
-        ));
-        audio.drain(packet, now).0.into_iter().map(|(h, _)| h.frame_seq).collect()
-    }
 
     fn replay(packets: &[(u64, u16)], running_ms: u64) -> Vec<u16> {
         let mut audio = WindowAudio::default();
@@ -390,7 +488,7 @@ mod legacy {
         for &(ms, seq) in &packets[..split] {
             assert!(deliver(&mut audio, Some(seq), at(ms)).is_empty());
         }
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         played.extend(deliver(&mut audio, None, at(running_ms)));
         for &(ms, seq) in &packets[split..] {
             played.extend(deliver(&mut audio, Some(seq), at(ms)));
@@ -424,7 +522,7 @@ mod legacy {
     fn endpoint_reopen_keeps_the_live_cursor_through_wrap() {
         let mut audio = WindowAudio::default();
         audio.starting();
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         // End the initial five seconds of playback at the real reopen
         // time. The rest of this trace uses a simulated packet clock.
         let mut now = Instant::now() - Duration::from_millis(5100);
@@ -436,7 +534,7 @@ mod legacy {
         // A capture interruption reopens the endpoint in the same sender.
         // Running repeats without Starting and numbering continues.
         now += Duration::from_millis(100);
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         let mut first = None;
         let mut played = 0;
         for offset in 1..=64_537u32 {
@@ -453,7 +551,7 @@ mod legacy {
 
         // An explicit request restarts from one, even on the same wire ID.
         audio.starting();
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         assert_eq!(deliver(&mut audio, Some(1), now), [1]);
     }
 
@@ -464,7 +562,7 @@ mod legacy {
         // Lose 1 through 40. Packet 41 beats both control messages.
         assert!(deliver(&mut audio, Some(41), start).is_empty());
         audio.starting();
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         let mut frames = deliver(&mut audio, None, start);
         let mut delay = None;
         for seq in 42..=2041 {
@@ -481,7 +579,7 @@ mod legacy {
     #[test]
     fn far_packets_need_fresh_distinct_evidence_and_can_arrive_out_of_order() {
         let mut audio = WindowAudio::default();
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         let now = Instant::now();
         for seq in [1000, 1000, 1000, 1001] {
             assert!(deliver(&mut audio, Some(seq), now).is_empty());
@@ -500,7 +598,7 @@ mod legacy {
     #[test]
     fn sustained_low_sequences_can_recover_after_a_misleading_old_burst() {
         let mut audio = WindowAudio::default();
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         let now = Instant::now();
         // Several delayed packets can be indistinguishable from a real gap.
         for seq in 1000..=1002 {
@@ -521,7 +619,7 @@ mod legacy {
             assert!(deliver(&mut audio, Some(seq), now).is_empty());
         }
         audio.starting();
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         let mut played = deliver(&mut audio, None, now);
         played.extend(deliver(&mut audio, None, now + Duration::from_millis(9)));
         assert_eq!(played, [1]);
@@ -540,7 +638,7 @@ mod legacy {
     #[test]
     fn stale_tail_cannot_claim_the_cursor_before_continuous_playback() {
         let mut audio = WindowAudio::default();
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         let mut now = Instant::now();
         let mut played = deliver(&mut audio, Some(1000), now);
         now += Duration::from_millis(10);
@@ -555,7 +653,7 @@ mod legacy {
     #[test]
     fn missing_first_packet_uses_normal_reorder_deadline() {
         let mut audio = WindowAudio::default();
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         let now = Instant::now();
         assert!(deliver(&mut audio, Some(2), now).is_empty());
         assert!(deliver(&mut audio, Some(1000), now + Duration::from_millis(7)).is_empty());
@@ -571,7 +669,7 @@ mod legacy {
             let now = start + Duration::from_millis(u64::from(seq) * 5);
             assert!(deliver(&mut audio, Some(seq), now).is_empty());
         }
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         let now = start + Duration::from_millis(500);
         assert_eq!(deliver(&mut audio, None, now), (69..=100).collect::<Vec<_>>());
         let later = now + Duration::from_millis(500);
@@ -585,7 +683,7 @@ mod legacy {
         audio.starting();
         let later = Instant::now() + Duration::from_millis(500);
         assert!(deliver(&mut audio, Some(101), later).is_empty());
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         assert!(deliver(&mut audio, None, later).is_empty());
         assert_eq!(deliver(&mut audio, None, later + Duration::from_millis(8)), [101]);
     }
@@ -593,7 +691,7 @@ mod legacy {
     #[test]
     fn first_packet_can_fill_the_gap_before_timeout() {
         let mut audio = WindowAudio::default();
-        audio.confirm(53, false, None);
+        audio.confirm(53, OPUS, None);
         let now = Instant::now();
         assert!(deliver(&mut audio, Some(2), now).is_empty());
         assert_eq!(deliver(&mut audio, Some(1), now + Duration::from_millis(5)), [1, 2]);
