@@ -175,7 +175,7 @@ impl NativeBridge {
     pub fn set_audio_mute_when_inactive(&self, _enabled: bool) {}
     pub fn refresh_audio_devices(&self) {}
     pub fn set_window_active(&self, _active: bool) {}
-    pub fn set_cursor_hidden(&self, _hidden: bool) {}
+    pub fn set_cursor_hidden(&self, _hidden: bool, _generation: u64) {}
     pub fn set_key_capture(&self, _active: bool, _system_shortcuts: bool) {}
     pub fn clipboard_change_count() -> i64 {
         0

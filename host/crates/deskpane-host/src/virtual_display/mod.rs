@@ -44,8 +44,7 @@ pub mod reason {
     /// Not removed: it is the only display, and removing it would leave the
     /// computer without any.
     pub const ONLY_DISPLAY: &str = "deskpane:vd_only_display";
-    /// The other displays could not be turned off for the visit, so the
-    /// display extends the desktop instead.
+    /// The original primary could not be identified or turned off safely.
     pub const REPLACE_UNAVAILABLE: &str = "deskpane:vd_replace_unavailable";
     /// Windows could not mirror the main display, so the display extends the
     /// desktop instead.
@@ -182,13 +181,24 @@ pub struct SavedDisplay {
 /// layout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Saved {
-    /// What they were changed for: `Replace` or `Mirror`.
+    /// The layout being applied, including temporary protection during mode recovery.
     pub layout: VirtualDisplayLayout,
     pub displays: Vec<SavedDisplay>,
     /// The other displays right after the change. Whoever changes one later
     /// is right. Absent while the change was not finished.
     #[serde(default)]
     pub applied: Option<Vec<Output>>,
+    /// The last incomplete restore, used only to recognize subsequent edits.
+    /// Unlike `applied`, this never commits a pending layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Vec<Output>>,
+    /// Last confirmed independent extension. Its name and size can change
+    /// between physical readbacks, including while a retry is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_extension_id: Option<String>,
+    /// Windows may reuse a source name while resetting its resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_extension_size: Option<(u32, u32)>,
 }
 
 /// How to end the change that a `Saved` describes.
@@ -197,24 +207,99 @@ enum Restore {
     /// The user or Windows arranged the displays since, or nothing changed.
     Leave,
     Put(Vec<SavedDisplay>),
-    /// Other monitors are there than before: Windows knows the layout for them.
-    Database,
+    /// New monitors must be included in any restore.
+    TopologyChanged,
+}
+
+/// Which layout to check after the last virtual mode change.
+#[derive(PartialEq, Eq)]
+enum Restored {
+    Original,
+    Current,
 }
 
 impl Saved {
+    fn observe(&mut self, all: &[Output]) {
+        self.fallback = Some(others(all).cloned().collect());
+        let extension = all.iter().find(|o| o.ours && !o.primary && !o.cloned);
+        self.fallback_extension_id = extension.map(|o| o.id.clone());
+        self.fallback_extension_size = extension.map(|o| (o.width, o.height));
+    }
+
+    /// Track the virtual source without absorbing edits to the physical displays.
+    fn update_extension(&mut self, all: &[Output]) -> bool {
+        let Some(previous) = &self.fallback else { return false };
+        let Some(found) = all.iter().find(|o| o.ours && !o.cloned) else { return false };
+        let size = (found.width, found.height);
+        let unchanged = self.fallback_extension_id.as_ref() == Some(&found.id)
+            && self.fallback_extension_size == Some(size);
+        let physical_primary = others(all).any(|o| o.primary);
+        if !found.primary && physical_primary && !unchanged {
+            self.fallback_extension_id = Some(found.id.clone());
+            self.fallback_extension_size = Some(size);
+        } else if found.primary && !physical_primary && unchanged && previous.iter().any(|before| {
+            before.primary && others(all).any(|o| o.device_path == before.device_path)
+        }) {
+            // We saw the same source become primary before any mode reset.
+            // A later resize cannot turn that choice into a driver restart.
+            self.fallback_extension_id = None;
+            self.fallback_extension_size = None;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn clear_observation(&mut self) {
+        self.fallback = None;
+        self.fallback_extension_id = None;
+        self.fallback_extension_size = None;
+    }
+
+    fn primaries(&self) -> impl Iterator<Item = &Output> {
+        self.displays.iter().map(|d| &d.output).filter(|o| o.primary)
+    }
+
+    fn primary_path(&self) -> Option<&str> {
+        let mut primary = self.primaries();
+        let path = primary.next()?.device_path.as_str();
+        (!path.is_empty() && primary.next().is_none()).then_some(path)
+    }
+
+    /// During activation Windows can promote our display and move the old
+    /// primary. Only the original snapshot identifies which output must go.
+    fn replaced(&self, ours: &Output, all: &[Output], before_resize: Option<&[Output]>) -> bool {
+        let Some(path) = self.primary_path() else { return false };
+        ours.primary
+            && !ours.cloned
+            && (ours.x, ours.y) == (0, 0)
+            && all.iter().filter(|o| !o.ours).all(|o| o.is_monitor() && !o.device_path.eq_ignore_ascii_case(path))
+            && match before_resize {
+                Some(before) => placements(before) == placements(all),
+                None => self.displays.iter()
+                    .filter(|d| !d.output.primary)
+                    .all(|d| others(all).any(|o| o.placement() == d.output.placement())),
+            }
+    }
+
     /// `all` is what Windows shows now, `connected` the monitors it could.
     fn plan(&self, all: &[Output], connected: &[String]) -> Restore {
+        // Extend protects a mode change only while it is pending. Once the
+        // restored positions are recorded, only ledger cleanup remains.
+        if self.layout == VirtualDisplayLayout::Extend && self.applied.is_some() {
+            return Restore::Leave;
+        }
         let shown: Vec<&Output> = others(all).collect();
         let find = |path: &str| shown.iter().find(|o| o.device_path == path).map(|o| o.placement());
         let is_connected = |d: &&SavedDisplay| connected.contains(&d.output.device_path);
-        let touched = match &self.applied {
-            // The change was cut off before it was recorded as done.
-            None => {
-                if self.displays.iter().all(|d| find(&d.output.device_path) == Some(d.output.placement())) {
-                    return Restore::Leave;
-                }
-                false
-            }
+        // A pending operation may already match after merging later edits.
+        if (self.applied.is_none() || self.fallback.is_some())
+            && self.displays.iter().all(|d| find(&d.output.device_path) == Some(d.output.placement()))
+        {
+            return Restore::Leave;
+        }
+        let touched = match self.fallback.as_ref().or(self.applied.as_ref()) {
+            None => false,
             // A monitor that was unplugged is not a decision about the rest.
             Some(applied) => self.displays.iter().filter(is_connected).any(|d| {
                 let path = &d.output.device_path;
@@ -225,23 +310,36 @@ impl Saved {
         if touched && !shown.is_empty() {
             return Restore::Leave;
         }
-        if shown.iter().any(|o| self.displays.iter().all(|d| d.output.device_path != o.device_path)) {
-            return Restore::Database;
+        if self.has_additions(all) {
+            return Restore::TopologyChanged;
         }
-        let mut still: Vec<SavedDisplay> = self.displays.iter().filter(is_connected).cloned().collect();
+        let still = self.remaining(connected);
         if still.is_empty() {
-            return if connected.is_empty() { Restore::Leave } else { Restore::Database };
+            return if connected.is_empty() { Restore::Leave } else { Restore::TopologyChanged };
         }
+        Restore::Put(still)
+    }
+
+    fn has_additions(&self, all: &[Output]) -> bool {
+        others(all).any(|o| self.displays.iter().all(|d| d.output.device_path != o.device_path))
+    }
+
+    /// Use the same origin for planning and checking a partial reconnect.
+    fn remaining(&self, connected: &[String]) -> Vec<SavedDisplay> {
+        let mut still: Vec<_> = self.displays.iter()
+            .filter(|d| connected.contains(&d.output.device_path))
+            .cloned()
+            .collect();
         // Windows needs a display at the origin, the main one. If that one is
         // gone, the first of the others takes its place.
-        if !still.iter().any(|d| (d.output.x, d.output.y) == (0, 0)) {
+        if !still.is_empty() && !still.iter().any(|d| (d.output.x, d.output.y) == (0, 0)) {
             let (x, y) = (still[0].output.x, still[0].output.y);
             for o in still.iter_mut().map(|d| &mut d.output) {
                 (o.x, o.y) = (o.x - x, o.y - y);
                 o.primary = (o.x, o.y) == (0, 0);
             }
         }
-        Restore::Put(still)
+        still
     }
 }
 
@@ -266,7 +364,8 @@ pub trait Backend: Send {
     /// its own part of the desktop to the right of the others (`Extend`).
     /// Windows gets every mode and may adjust none, and nothing is saved for
     /// later. Success only means that Windows accepted it: callers read back.
-    fn set_layout(&mut self, layout: VirtualDisplayLayout) -> Result<(), Failure>;
+    /// For ReplaceOnly the recorded monitor path is the sole removal target.
+    fn set_layout(&mut self, layout: VirtualDisplayLayout, primary: Option<&str>) -> Result<(), Failure>;
     /// The device paths of all monitors Windows could show, on or off,
     /// without DeskPane's.
     fn connected(&mut self) -> Result<Vec<String>, Failure>;
@@ -388,6 +487,9 @@ impl Ledger for MemoryLedger {
 struct Lease {
     client: String,
     desired: DisplayMode,
+    /// A failed replacement can leave an extension at the negotiated mirror
+    /// mode. Keep the original request for status and reconcile to this mode.
+    rollback_mode: Option<DisplayMode>,
     requested_layout: VirtualDisplayLayout,
     output: Output,
     /// No other monitor at the last reading, on or off.
@@ -411,6 +513,10 @@ struct Lease {
 }
 
 impl Lease {
+    fn recovery_mode(&self) -> DisplayMode {
+        self.rollback_mode.unwrap_or(self.desired)
+    }
+
     fn controlled(&self) -> bool {
         self.released.is_none()
             && self.control.as_ref().is_none_or(|c| c.load(std::sync::atomic::Ordering::SeqCst))
@@ -439,6 +545,12 @@ impl Update {
     }
 }
 
+/// No desktop changes remain. Only these ledger operations may be retried.
+enum LedgerCleanup {
+    Checkpoint(Saved),
+    Clear,
+}
+
 pub struct Manager {
     backend: Box<dyn Backend>,
     ledger: Box<dyn Ledger>,
@@ -448,6 +560,10 @@ pub struct Manager {
     /// The other displays as they were, while they are changed for the visit.
     /// The same as in the ledger, which gets it first.
     saved: Option<Saved>,
+    /// Retry a failed extension observation even if its name stops changing.
+    extension_write_pending: bool,
+    /// The desktop is restored. Only the stale ledger entry needs removal.
+    clear_pending: Option<LedgerCleanup>,
     /// Putting the other displays back failed while the visit goes on: tried
     /// again at this time.
     restore_retry: Option<Instant>,
@@ -498,6 +614,8 @@ impl Manager {
             request: None,
             lease: None,
             saved: None,
+            extension_write_pending: false,
+            clear_pending: None,
             restore_retry: None,
             cleanup_retry: None,
             grace: GRACE,
@@ -688,6 +806,47 @@ impl Manager {
         }
     }
 
+    fn capture_topology(&mut self, layout: VirtualDisplayLayout) -> Result<Saved, Failure> {
+        let all = self.backend.outputs()?;
+        let saved = Saved {
+            layout,
+            displays: self.backend.capture()?,
+            applied: None,
+            fallback: None,
+            fallback_extension_id: None,
+            fallback_extension_size: None,
+        };
+        // A cloned source has one primary path per target. Extending keeps
+        // them all, but replacement must identify exactly one to detach.
+        let primary_known = if layout == VirtualDisplayLayout::Extend {
+            saved.primaries().next().is_some()
+        } else {
+            saved.primary_path().is_some()
+        };
+        let valid = primary_known
+            && saved.displays.len() == all.iter().filter(|o| !o.ours).count()
+            && saved.displays.iter().all(|d| {
+                let mut matches = others(&all).filter(|o| o.device_path.eq_ignore_ascii_case(&d.output.device_path));
+                matches.next().is_some_and(|o| o.placement() == d.output.placement()) && matches.next().is_none()
+            });
+        tracing::info!(
+            valid, displays = saved.displays.len(), ours_primary = all.iter().any(|o| o.ours && o.primary),
+            "virtual display original primary snapshot"
+        );
+        if !valid {
+            return Err(Failure::new(reason::REPLACE_UNAVAILABLE, "cannot identify the original primary"));
+        }
+        Ok(saved)
+    }
+
+    fn record_topology(&mut self, saved: Saved) -> Result<(), Failure> {
+        self.check_control()?;
+        self.ledger.save(Some(&saved))
+            .map_err(|_| Failure::new(reason::REPLACE_UNAVAILABLE, "cannot save the original layout"))?;
+        self.saved = Some(saved);
+        Ok(())
+    }
+
     fn apply(
         &mut self,
         client: &str,
@@ -714,14 +873,26 @@ impl Manager {
             }
         }
         let created = !existing;
+        let fresh_replace = created && layout == VirtualDisplayLayout::ReplaceOnly;
         if created {
+            // Even enabling the adapter can change which monitor is primary.
+            let original = if fresh_replace {
+                if self.cleanup_retry.is_some() {
+                    return Err(plain(Failure::new(reason::CLEANUP_PENDING, "previous cleanup pending")));
+                }
+                Some(self.capture_topology(VirtualDisplayLayout::ReplaceOnly).map_err(plain)?)
+            } else {
+                None
+            };
             // Recorded first, so a crash in between still cleans up.
             self.check_control().map_err(plain)?;
             self.ledger.record(true).map_err(|e| plain(e.into()))?;
-            if let Err(f) = self.check_control() {
+            let ready = original.map_or(Ok(()), |saved| self.record_topology(saved));
+            if let Err(f) = ready.and_then(|()| self.check_control()) {
                 // No start was attempted, so undo only our own record.
                 if !recorded {
                     self.ledger.record(false).map_err(|e| plain(e.into()))?;
+                    self.saved = None;
                 }
                 return Err(plain(f));
             }
@@ -730,28 +901,31 @@ impl Manager {
                 return Err(plain(f));
             }
         }
-        // A display that existed before stays.
-        let undo = |this: &mut Self, f: Failure, modes: Vec<DisplayMode>| {
+        let mut offered = Vec::new();
+        let mut before_resize = None;
+        let arranged = self.arrange(mode, layout, &mut offered, fresh_replace, &mut before_resize);
+        let undo = |this: &mut Self, mut f: Failure, modes: Vec<DisplayMode>| {
             if created {
                 this.teardown_or_retry();
+            } else if this.lease.is_some() && this.restore_retry.is_none()
+                && this.saved.as_ref().is_some_and(|s| s.applied.is_none())
+            {
+                if let Err(rf) = this.retry_restore() {
+                    this.restore_retry = Some(now + CLEANUP_RETRY);
+                    f = Failure::new(reason::RESTORE_FAILED, rf.detail);
+                }
+            }
+            if this.lease.is_some() {
+                // Report what survived the rollback, including a renamed or
+                // detached output, without replacing the previous lease.
+                let all = this.backend.outputs().unwrap_or_default();
+                this.follow(&all, now);
             }
             (f, modes)
         };
-        let mut offered = Vec::new();
-        let note = match self.arrange(mode, layout, &mut offered) {
+        let note = match arranged {
             Ok(note) => note,
-            Err(f) => {
-                let all = self.backend.outputs().unwrap_or_default();
-                let gone = !all.iter().any(|o| o.ours);
-                let r = undo(self, f, offered);
-                // A display kept from an earlier request is not reported
-                // under its old name or mode; `tick` finds it again.
-                self.follow(&all, now);
-                if let Some(lease) = self.lease.as_mut().filter(|_| gone) {
-                    lease.missing_since.get_or_insert(now);
-                }
-                return Err(r);
-            }
+            Err(f) => return Err(undo(self, f, offered)),
         };
         // One fresh reading decides what is reported.
         let all = match self.backend.outputs() {
@@ -763,15 +937,18 @@ impl Manager {
             Some(o) => o,
             None => {
                 let f = Failure::new(reason::MODE_FAILED, "the display disappeared after the change");
-                let r = undo(self, f, offered);
-                // A display kept from an earlier request is not reported
-                // under its old name; `tick` finds it again.
-                if let Some(lease) = self.lease.as_mut() {
-                    lease.missing_since.get_or_insert(now);
-                }
-                return Err(r);
+                return Err(undo(self, f, offered));
             }
         };
+        if layout == VirtualDisplayLayout::ReplaceOnly {
+            let valid = self.saved.as_ref().is_some_and(|s| {
+                s.layout == layout && s.replaced(&output, &all, before_resize.as_deref())
+            });
+            tracing::info!(valid, displays = all.len(), ours_primary = output.primary, "virtual display final replacement check");
+            if !valid {
+                return Err(undo(self, Failure::new(reason::REPLACE_UNAVAILABLE, "final replacement check failed"), offered));
+            }
+        }
         if !output.cloned && !output.actual().matches(&mode) {
             let f = Failure::new(reason::MODE_FAILED, format!("read back {:?}", output.actual()));
             return Err(undo(self, f, offered));
@@ -784,9 +961,27 @@ impl Manager {
         if let Err(f) = self.check_control() {
             return Err(undo(self, f, offered));
         }
+        // Keep the crash record pending through the final layout, mode and
+        // control checks. Only a committed layout can identify later edits.
+        if let Some(pending) = self.saved.as_ref().filter(|s| {
+            self.restore_retry.is_none() && s.layout == layout && s.applied.is_none()
+        }) {
+            let mut committed = pending.clone();
+            committed.applied = Some(others(&all).cloned().collect());
+            if let Err(e) = self.ledger.save(Some(&committed)) {
+                let reason = if layout == VirtualDisplayLayout::ReplaceOnly {
+                    reason::REPLACE_UNAVAILABLE
+                } else {
+                    reason::FAILED
+                };
+                return Err(undo(self, Failure::new(reason, e.to_string()), offered));
+            }
+            self.saved = Some(committed);
+        }
         self.lease = Some(Lease {
             client: client.to_owned(),
             desired: mode,
+            rollback_mode: None,
             requested_layout,
             alone,
             layout,
@@ -859,42 +1054,83 @@ impl Manager {
         mode: DisplayMode,
         layout: VirtualDisplayLayout,
         offered: &mut Vec<DisplayMode>,
+        fresh_replace: bool,
+        before_resize: &mut Option<Vec<Output>>,
     ) -> Result<Option<&'static str>, Failure> {
         use VirtualDisplayLayout::{Extend, Mirror, Replace, ReplaceOnly};
+        // A partially restored layout can already look like the new request.
+        // Finish the previous rollback before taking any fast path.
+        if self.restore_retry.is_some() {
+            self.retry_restore().map_err(|f| Failure::new(reason::RESTORE_FAILED, f.detail))?;
+        }
         let ours = self.wait_for_output()?;
         let all = self.backend.outputs()?;
         *offered = self.backend.modes(&ours.id).unwrap_or_default();
         let mut note = None;
-        let mut want = if self.alone(&all) { Extend } else { layout };
+        let mut want = if layout != ReplaceOnly && self.alone(&all) { Extend } else { layout };
         let now = self.layout_of(&ours, &all);
 
         if want == Mirror && now == Mirror && self.lease.as_ref().is_some_and(|l| l.desired == mode) {
             return Ok(None);
         }
-        if matches!(want, Replace | ReplaceOnly)
-            && matches!(now, Replace | ReplaceOnly)
-            && now == want
+        if want == Replace && now == Replace
             && offered.contains(&mode)
             && self.lease.as_ref().is_some_and(|l| l.desired == mode)
         {
             return Ok(None);
         }
-        if want == ReplaceOnly && now == ReplaceOnly && offered.contains(&mode) {
-            // The original primary stays off.
-            return self.set_own_mode(mode).map(|()| None);
+        if !fresh_replace && want == ReplaceOnly && now == ReplaceOnly && offered.contains(&mode) {
+            // Secondary displays may have moved or left since activation.
+            // Keep this operation's baseline separate from the recovery record.
+            *before_resize = Some(all);
+            if !ours.actual().matches(&mode) {
+                self.set_own_mode(mode)?;
+            }
+            return Ok(None);
         }
 
         // A mode that is not possible is refused before anything changes.
         let restart = want != Mirror && self.offer(mode, offered)?;
-        // Restore original displays first so we inspect the true primary and
-        // never overwrite the original snapshot with an intermediate mode.
-        self.extend()?;
+        // A fresh replacement already recorded the original layout. Keep
+        // that snapshot across any driver restart needed to add a mode.
+        if fresh_replace {
+            self.unmirror()?;
+        } else {
+            // Only a live mirror negotiates a different mode. A restarted
+            // extension can temporarily show the driver's default mode.
+            if let Some(lease) = self.lease.as_mut().filter(|_| ours.cloned) {
+                let previous = offered.iter().copied().find(|m| ours.actual().matches(m))
+                    .unwrap_or_else(|| lease.recovery_mode());
+                lease.rollback_mode = Some(previous);
+            }
+            self.extend()?;
+            if want == ReplaceOnly {
+                let saved = self.capture_topology(ReplaceOnly)?;
+                self.record_topology(saved)?;
+            } else if want == Extend && self.lease.is_some() && !self.ours()?.primary {
+                // Resizing an existing extension can also promote our display.
+                // Protect the current desktop, including the user's edits.
+                let saved = self.capture_topology(Extend)?;
+                self.record_topology(saved)?;
+            }
+        }
         if restart {
             self.restart(offered)?;
         }
 
         if want == Extend {
-            self.set_own_mode(mode)?;
+            let changed = self.set_own_mode(mode);
+            if self.saved.is_some() {
+                if changed.is_err() {
+                    // The virtual output may have vanished. Restore only the
+                    // physical layout and preserve the original mode error.
+                    self.restore_physical(None)?;
+                    self.clear_restored()?;
+                } else {
+                    self.extend()?;
+                }
+            }
+            changed?;
             return Ok(None);
         }
 
@@ -943,18 +1179,10 @@ impl Manager {
 
         if want == ReplaceOnly {
             self.set_own_mode(mode)?;
-            return match self.take_over(ReplaceOnly, None) {
-                Ok(()) => Ok(None),
-                Err(f) => {
-                    tracing::warn!("replace_only detach failed: {}", f.detail);
-                    if let Err(rf) = self.extend() {
-                        tracing::error!("the other displays are not back: {}", rf.detail);
-                        self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
-                        return Err(Failure::new(reason::RESTORE_FAILED, rf.detail));
-                    }
-                    Err(Failure::new(reason::REPLACE_UNAVAILABLE, f.detail))
-                }
-            };
+            // Let apply undo both the layout and the mode together on failure.
+            self.take_over(ReplaceOnly, None)
+                .map_err(|f| Failure::new(reason::REPLACE_UNAVAILABLE, f.detail))?;
+            return Ok(None);
         }
 
         // Explicit Mirror: try closest shared mode; fall back to Extend with MIRROR_UNAVAILABLE.
@@ -1019,7 +1247,7 @@ impl Manager {
         match restarted {
             Ok(ours) => {
                 *offered = self.backend.modes(&ours.id).unwrap_or_default();
-                self.extend()
+                self.unmirror()
             }
             Err(f) => {
                 self.teardown_or_retry();
@@ -1030,11 +1258,31 @@ impl Manager {
 
     /// Sets the mode of DeskPane's display and checks it.
     fn set_own_mode(&mut self, mode: DisplayMode) -> Result<(), Failure> {
-        let failed = |detail: String| Failure::new(reason::MODE_FAILED, detail);
         let id = self.ours()?.id;
         self.check_control()?;
-        self.backend.set_mode(&id, mode).map_err(|f| failed(f.detail))?;
-        let ours = self.ours().map_err(|_| failed("the display disappeared after the change".into()))?;
+        let protect = self.saved.as_ref().is_some_and(|s| s.layout == VirtualDisplayLayout::Extend && s.applied.is_none());
+        self.apply_own_mode(&id, mode, protect)
+    }
+
+    fn apply_own_mode(&mut self, id: &str, mode: DisplayMode, protect: bool) -> Result<(), Failure> {
+        let failed = |detail: String| Failure::new(reason::MODE_FAILED, detail);
+        let changed = self.backend.set_mode(id, mode).map_err(|f| failed(f.detail));
+        if !protect && changed.is_err() {
+            return changed;
+        }
+        let after = self.backend.outputs();
+        if protect {
+            // Even a refused mode change can move the physical monitors.
+            // Keep their first observed positions before another output or
+            // connection query can fail. The snapshot remains the target.
+            match &after {
+                Ok(all) => self.record_fallback(all)?,
+                Err(_) => self.observe_failed_restore()?,
+            }
+        }
+        changed?;
+        let ours = after.as_ref().ok().and_then(|all| all.iter().find(|o| o.ours))
+            .ok_or_else(|| failed("the display disappeared after the change".into()))?;
         if !ours.actual().matches(&mode) {
             return Err(failed(format!("read back {:?}", ours.actual())));
         }
@@ -1087,7 +1335,10 @@ impl Manager {
         let before = self.backend.outputs()?;
         let own = self.ours()?.actual();
         if self.saved.is_none() {
-            let saved = Saved { layout, displays: self.backend.capture()?, applied: None };
+            let saved = Saved {
+                layout, displays: self.backend.capture()?, applied: None, fallback: None,
+                fallback_extension_id: None, fallback_extension_size: None,
+            };
             let recorded = |o: &Output| saved.displays.iter().any(|d| d.output.placement() == o.placement());
             if !others(&before).all(recorded) {
                 return Err(Failure::new(reason::FAILED, "a display could not be recorded, so none is changed"));
@@ -1109,14 +1360,14 @@ impl Manager {
             self.backend.pause(Duration::from_millis(700));
         }
         self.check_control()?;
-        self.backend.set_layout(layout)?;
+        let original = self.saved.as_ref().filter(|_| layout == VirtualDisplayLayout::ReplaceOnly);
+        self.backend.set_layout(layout, original.and_then(Saved::primary_path))?;
         // Accepted does not mean done: measured, Windows reported success for
         // a mirror and gave both displays another size. Look at once, and again
         // when late changes such as the scale have arrived.
-        let mut after = Vec::new();
         for wait in [0, 700] {
             self.backend.pause(Duration::from_millis(wait));
-            after = self.backend.outputs()?;
+            let after = self.backend.outputs()?;
             let ours = after.iter().find(|o| o.ours).filter(|o| (o.width, o.height) == (own.width, own.height));
             let as_asked_mirror = |b: &Output| {
                 others(&after).find(|a| a.device_path == b.device_path).is_some_and(|a| {
@@ -1138,7 +1389,10 @@ impl Manager {
                 }
             };
             let done = ours.is_some_and(|ours| match layout {
-                VirtualDisplayLayout::Replace | VirtualDisplayLayout::ReplaceOnly => {
+                VirtualDisplayLayout::ReplaceOnly => {
+                    ours.actual() == own && original.is_some_and(|s| s.replaced(ours, &after, None))
+                }
+                VirtualDisplayLayout::Replace => {
                     ours.primary
                         && (ours.x, ours.y) == (0, 0)
                         && ours.actual() == own
@@ -1147,34 +1401,186 @@ impl Manager {
                 _ => ours.cloned && others(&before).all(as_asked_mirror),
             });
             if !done {
-                return Err(Failure::new(reason::FAILED, format!("Windows did something else: {after:?}")));
+                return Err(Failure::new(reason::FAILED, "Windows did not apply the requested layout"));
             }
         }
-        let applied = others(&after).cloned().collect();
-        self.check_control()?;
-        if let Some(saved) = self.saved.as_mut() {
-            saved.applied = Some(applied);
-            self.ledger.save(Some(saved))?;
-        }
-        Ok(())
+        self.check_control()
     }
 
     /// Ends whatever the visit changed about the other displays, and gives
     /// DeskPane's display its own part of the desktop.
     fn extend(&mut self) -> Result<(), Failure> {
+        self.restore_extension(None)
+    }
+
+    /// Only an unfinished replacement owns a mode rollback. Finish clearing
+    /// older records before a driver reset can require a fresh snapshot.
+    fn retry_restore(&mut self) -> Result<(), Failure> {
+        let replacing = self.saved.as_ref().is_some_and(|s| {
+            s.layout == VirtualDisplayLayout::ReplaceOnly && s.applied.is_none()
+        });
+        let mode = self.lease.as_ref().filter(|_| replacing).map(Lease::recovery_mode);
+        self.restore_extension(mode)
+    }
+
+    /// After physical restoration, only the live lease needs the old mode.
+    /// If control is lost, let reconciliation protect the desktop as it
+    /// looks when control returns. A restart only has to remove the adapter.
+    fn require_rollback_control(&mut self, mode: DisplayMode, observed: &[Output]) -> Result<(), Failure> {
+        let controlled = self.request.as_ref().map_or_else(
+            || self.lease.as_ref().is_some_and(Lease::controlled),
+            RequestState::valid,
+        );
+        if controlled {
+            return Ok(());
+        }
+        if let Some(lease) = self.lease.as_mut() {
+            lease.rollback_mode = Some(mode);
+            lease.restores = 0;
+        }
+        // Keep the observed positions through a transient write failure.
+        // The next tick can finish cleanup without replaying the old layout.
+        if let Some(mut saved) = self.saved.take() {
+            saved.layout = VirtualDisplayLayout::Extend;
+            saved.applied = Some(others(observed).cloned().collect());
+            saved.clear_observation();
+            self.clear_pending = Some(LedgerCleanup::Checkpoint(saved));
+            for attempt in 0..3 {
+                match self.checkpoint_restored() {
+                    Ok(()) => break,
+                    Err(f) if attempt == 2 => return Err(f),
+                    Err(_) => self.backend.pause(Duration::from_millis(100)),
+                }
+            }
+        }
+        Err(Failure::new(reason::CONTROLLER_ONLY, "mode recovery requires control"))
+    }
+
+    /// Use the reading that confirmed physical restoration. The virtual
+    /// display can disappear or become unreadable on the very next query.
+    fn restore_physical(&mut self, rollback_mode: Option<DisplayMode>) -> Result<(Restored, Vec<Output>), Failure> {
+        let (restored, observed) = self.give_back(true)?;
+        if let Some(mode) = rollback_mode {
+            self.require_rollback_control(mode, &observed)?;
+        }
+        // While a virtual change is still possible this is an edit
+        // baseline, not a completed layout. Invalidate it only when the
+        // next change is ready to run.
+        // When we left a user's layout alone, keep the evidence that it
+        // differs from the old target until a fresh snapshot replaces it.
+        if self.saved.as_ref().is_some_and(|s| {
+            s.applied.is_none() && (restored == Restored::Original || s.fallback.is_none())
+        }) {
+            self.record_fallback(&observed)?;
+        }
+        Ok((restored, observed))
+    }
+
+    /// Keep the original layout until both the monitors and the previous
+    /// video mode have survived the last change made during rollback.
+    fn restore_extension(&mut self, rollback_mode: Option<DisplayMode>) -> Result<(), Failure> {
+        if self.clear_pending.is_some() {
+            return self.clear_restored();
+        }
         if self.saved.is_none() {
             self.saved = self.ledger.saved()?;
         }
-        if self.saved.is_some() {
-            self.give_back(true)?;
-            self.check_control()?;
-            self.ledger.save(None)?;
-            self.saved = None;
+        let (mut restored, observed) = self.restore_physical(rollback_mode)?;
+        self.unmirror()?;
+        if let Some(mode) = rollback_mode {
+            let mut ours = self.ours()?;
+            if !ours.actual().matches(&mode) {
+                // Protect the layout just restored or edited, not the earlier
+                // database result. Our own mode change must not look like an edit.
+                if !ours.primary && self.saved.as_ref().is_some_and(|s| s.fallback.is_some()) {
+                    self.require_rollback_control(mode, &observed)?;
+                    let snapshot = self.capture_topology(VirtualDisplayLayout::ReplaceOnly)?;
+                    // Keep the baseline through the last fallible read.
+                    ours = self.ours()?;
+                    self.record_topology(snapshot)?;
+                }
+                // The user may have chosen our extension as primary after
+                // the last readback. Retire the superseded target before
+                // resizing, so our own mode change cannot revive it.
+                if ours.primary && restored == Restored::Current
+                    && observed.iter().any(|o| o.ours && o.primary && !o.cloned)
+                {
+                    self.require_rollback_control(mode, &observed)?;
+                    self.clear_restored()?;
+                }
+                // Control can be revoked during capture, persistence or readback.
+                self.require_rollback_control(mode, &observed)?;
+                // Even a mode change that fails verification can promote our display.
+                let changed = self.apply_own_mode(&ours.id, mode, true);
+                restored = self.restore_physical(rollback_mode)?.0;
+                changed?;
+            }
+        }
+        if rollback_mode.is_some() || self.saved.as_ref().is_some_and(|s| s.layout == VirtualDisplayLayout::Extend) {
+            let all = self.backend.outputs()?;
+            let visible = all.iter().any(|o| {
+                o.ours && !o.cloned && rollback_mode.is_none_or(|mode| o.actual().matches(&mode))
+            });
+            if !visible {
+                return Err(Failure::new(reason::RESTORE_FAILED, "extension rollback did not settle"));
+            }
+            if restored == Restored::Original {
+                self.verify_restored(&all)?;
+            }
+        }
+        self.clear_restored()
+    }
+
+    /// Record the restored extension before clearing an unfinished change.
+    /// Keep the same readback through write failures, even if a user moves a
+    /// monitor between retries.
+    fn checkpoint_restored(&mut self) -> Result<(), Failure> {
+        let Some(LedgerCleanup::Checkpoint(saved)) = &mut self.clear_pending else { return Ok(()) };
+        if saved.applied.is_none() {
+            let all = self.backend.outputs()?;
+            saved.layout = VirtualDisplayLayout::Extend;
+            saved.clear_observation();
+            saved.applied = Some(others(&all).cloned().collect());
+        }
+        self.ledger.save(Some(saved))?;
+        self.clear_pending = Some(LedgerCleanup::Clear);
+        Ok(())
+    }
+
+    fn clear_restored(&mut self) -> Result<(), Failure> {
+        if let Some(saved) = self.saved.take() {
+            self.clear_pending = Some(if saved.applied.is_none() {
+                LedgerCleanup::Checkpoint(saved)
+            } else {
+                LedgerCleanup::Clear
+            });
+        }
+        if self.clear_pending.is_some() {
+            if let Err(f) = self.checkpoint_restored() {
+                tracing::warn!("cannot record restored display positions: {}", f.detail);
+            }
+            if let Err(e) = self.ledger.save(None) {
+                // Close the crash window immediately if both writes failed.
+                // A longer outage leaves the checkpoint queued for cleanup.
+                for _ in 0..2 {
+                    match self.checkpoint_restored() {
+                        Ok(()) => break,
+                        Err(f) => tracing::warn!("retrying the restored display record failed: {}", f.detail),
+                    }
+                }
+                self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
+                return Err(e.into());
+            }
+            self.clear_pending = None;
         }
         self.restore_retry = None;
+        Ok(())
+    }
+
+    fn unmirror(&mut self) -> Result<(), Failure> {
         if self.ours()?.cloned {
             self.check_control()?;
-            self.backend.set_layout(VirtualDisplayLayout::Extend)?;
+            self.backend.set_layout(VirtualDisplayLayout::Extend, None)?;
             if self.ours()?.cloned {
                 return Err(Failure::new(reason::FAILED, "the display still mirrors"));
             }
@@ -1182,59 +1588,284 @@ impl Manager {
         Ok(())
     }
 
-    /// Puts the other displays back as recorded and checks them. `keep`:
-    /// DeskPane's display stays on the desktop. Falls back to the layout the
-    /// user saved in Windows. An error means that a monitor is connected but
-    /// none shows a picture; the record stays for another attempt.
-    fn give_back(&mut self, keep: bool) -> Result<(), Failure> {
-        let Some(saved) = self.saved.clone() else { return Ok(()) };
-        let all = self.backend.outputs()?;
-        let connected = self.backend.connected()?;
-        match saved.plan(&all, &connected) {
-            Restore::Leave => {
-                tracing::info!("the other displays stay as they are now");
+    /// A working primary alone does not prove the other monitors kept their
+    /// positions, modes and scale. Ignore disconnected targets and new screens.
+    fn verify_restored(&mut self, all: &[Output]) -> Result<(), Failure> {
+        let Some(saved) = self.saved.as_ref() else { return Ok(()) };
+        let matches = |d: &SavedDisplay| others(all).any(|o| o.placement() == d.output.placement());
+        if saved.displays.iter().all(matches) {
+            return Ok(());
+        }
+        let connected = self.restored_connections(all)?;
+        if self.saved.as_ref().is_some_and(|s| s.remaining(&connected).iter().all(matches)) {
+            return Ok(());
+        }
+        self.record_fallback(all)?;
+        Err(Failure::new(reason::RESTORE_FAILED, "the original displays were not fully restored"))
+    }
+
+    /// An active-path reading is still a valid baseline if the separate
+    /// query for connected monitors fails during a display transition.
+    fn restored_connections(&mut self, all: &[Output]) -> Result<Vec<String>, Failure> {
+        if let Ok(connected) = self.backend.connected() {
+            return Ok(connected);
+        }
+        self.backend.pause(Duration::from_millis(100));
+        self.backend.connected().or_else(|f| {
+            self.record_fallback(all)?;
+            Err(f)
+        })
+    }
+
+    /// Retry persistence of the same observation. A fresh reading here
+    /// could already include a later edit the next restore must preserve.
+    fn record_fallback(&mut self, all: &[Output]) -> Result<(), Failure> {
+        if let Some(saved) = self.saved.as_mut() {
+            saved.observe(all);
+        }
+        self.persist_observation()
+    }
+
+    fn persist_observation(&mut self) -> Result<(), Failure> {
+        if let Some(saved) = self.saved.as_ref() {
+            for _ in 0..2 {
+                if self.ledger.save(Some(saved)).is_ok() {
+                    return Ok(());
+                }
+                self.backend.pause(Duration::from_millis(100));
+            }
+            self.ledger.save(Some(saved))?;
+        }
+        Ok(())
+    }
+
+    /// Before the first call, cancellation leaves the observed layout intact.
+    /// After any attempt even a refusal can have moved the physical displays.
+    fn check_restore_control(&mut self, before: Option<&[Output]>) -> Result<(), Failure> {
+        if let Err(f) = self.check_control() {
+            if let Some(all) = before {
+                self.record_fallback(all)?;
+            } else {
+                self.observe_failed_restore()?;
+            }
+            return Err(f);
+        }
+        Ok(())
+    }
+
+    fn observe_failed_restore(&mut self) -> Result<(), Failure> {
+        for _ in 0..30 {
+            if let Ok(all) = self.backend.outputs() {
+                return self.record_fallback(&all);
+            }
+            self.backend.pause(Duration::from_millis(100));
+        }
+        Err(Failure::new(reason::RESTORE_FAILED, "cannot read displays after restoration"))
+    }
+
+    /// An edit to one secondary after fallback does not settle the others.
+    /// Only merge changes to existing secondary outputs. A different primary
+    /// or an explicit activation change still takes precedence as a layout.
+    fn merge_secondary_edits(&mut self, saved: &mut Saved, all: &[Output], connected: &[String]) -> Result<(), Failure> {
+        let Some(previous) = &saved.fallback else { return Ok(()) };
+        // Windows can move the physical primary away from the origin when
+        // our extension restarts. A user-selected physical primary or an
+        // unchanged virtual source must still win over the saved layout.
+        // If resize and promotion are first observed together, we cannot
+        // distinguish a manual change from a driver reset. Prefer recovery
+        // only when the ledger contains evidence of a name or size change.
+        let promoted = all.iter().find(|o| o.ours && o.primary && !o.cloned).is_some_and(|o| {
+            let renamed = saved.fallback_extension_id.as_ref().is_some_and(|id| *id != o.id);
+            let resized = saved.fallback_extension_size.is_some_and(|size| size != (o.width, o.height));
+            (renamed || resized) && !others(all).any(|o| o.primary)
+        });
+        let mut displaced = false;
+        let mut edits = Vec::new();
+        for (index, display) in saved.displays.iter().enumerate() {
+            let path = &display.output.device_path;
+            if !connected.contains(path) {
+                continue;
+            }
+            let before = previous.iter().find(|o| o.device_path == *path);
+            let now = others(all).find(|o| o.device_path == *path);
+            if before.map(Output::placement) == now.map(Output::placement) {
+                continue;
+            }
+            let (Some(before), Some(now)) = (before, now) else { return Ok(()) };
+            if promoted && display.output.primary && before.primary && !now.primary {
+                // Keep the primary's restore target but continue collecting
+                // independent edits to secondary monitors.
+                displaced = true;
+                continue;
+            }
+            if display.output.primary || before.primary || now.primary {
                 return Ok(());
             }
-            Restore::Put(displays) => {
-                let wanted: Vec<Output> = displays.iter().map(|d| d.output.clone()).collect();
-                for _ in 0..2 {
-                    if keep {
-                        self.check_control()?;
+            edits.push((index, now));
+        }
+        if edits.is_empty() && !displaced {
+            return Ok(());
+        }
+        let captured = if edits.is_empty() { Vec::new() } else { self.backend.capture()? };
+        for (index, now) in edits {
+            let current = captured.iter().find(|d| d.output.placement() == now.placement())
+                .ok_or_else(|| Failure::new(reason::RESTORE_FAILED, "secondary changed during capture"))?;
+            saved.displays[index] = current.clone();
+        }
+        saved.observe(all);
+        self.ledger.save(Some(saved))?;
+        self.saved = Some(saved.clone());
+        Ok(())
+    }
+
+    /// Include each newly active monitor with its current signal and position.
+    /// If the combined layout is ambiguous, let Windows select a safe layout.
+    fn with_additions(&mut self, saved: &Saved, all: &[Output], connected: &[String]) -> Option<Vec<SavedDisplay>> {
+        let mut displays = saved.remaining(connected);
+        if displays.is_empty() {
+            return None;
+        }
+        let captured = self.backend.capture().ok()?;
+        for new in others(all).filter(|o| saved.displays.iter().all(|d| d.output.device_path != o.device_path)) {
+            if new.primary {
+                return None;
+            }
+            let display = captured.iter().find(|d| d.output.placement() == new.placement())?;
+            displays.push(display.clone());
+        }
+        Some(displays)
+    }
+
+    /// Puts the other displays back as recorded and checks them. `keep`:
+    /// DeskPane's display stays on the desktop. An incomplete restore keeps
+    /// the record for retry.
+    fn give_back(&mut self, keep: bool) -> Result<(Restored, Vec<Output>), Failure> {
+        let Some(mut saved) = self.saved.clone() else { return Ok((Restored::Current, Vec::new())) };
+        // A completed extension needs only ledger cleanup on restart. Do
+        // not depend on another successful display query to recognize it.
+        if !keep && saved.layout == VirtualDisplayLayout::Extend && saved.applied.is_some() {
+            return Ok((Restored::Current, Vec::new()));
+        }
+        let all = self.backend.outputs()?;
+        let connected = self.backend.connected()?;
+        self.merge_secondary_edits(&mut saved, &all, &connected)?;
+        let plan = match saved.plan(&all, &connected) {
+            // Rejoin the primary to the live layout, preserving user edits.
+            Restore::Leave if saved.layout == VirtualDisplayLayout::ReplaceOnly
+                && saved.applied.is_some() && saved.fallback.is_none()
+                && saved.primary_path().is_some_and(|path| {
+                    connected.iter().any(|p| p.eq_ignore_ascii_case(path))
+                        && others(&all).all(|o| !o.primary && !o.device_path.eq_ignore_ascii_case(path))
+                }) => {
+                    let mut primary = saved.clone();
+                    primary.displays.retain(|d| d.output.primary);
+                    let target = self.with_additions(&primary, &all, &connected)
+                        .ok_or_else(|| Failure::new(reason::RESTORE_FAILED, "cannot capture edited displays"))?;
+                    // Keep edits to original monitors durable. Newcomers stay
+                    // in the live plan, so a retry still recognizes additions.
+                    saved.displays = target.iter().filter(|d| saved.displays.iter()
+                        .any(|old| old.output.device_path == d.output.device_path))
+                        .cloned().collect();
+                    Restore::Put(target)
+                }
+            plan => plan,
+        };
+        let changed = plan == Restore::TopologyChanged || saved.has_additions(&all);
+        let displays = match plan {
+            Restore::Leave => {
+                tracing::info!("the other displays stay as they are now");
+                let restored = if saved.fallback.is_some() { Restored::Current } else { Restored::Original };
+                return Ok((restored, all));
+            }
+            Restore::Put(displays) => Some(displays),
+            Restore::TopologyChanged => self.with_additions(&saved, &all, &connected),
+        };
+        // Once Windows starts changing outputs, a previous readback can no
+        // longer identify user edits. Persist the pending target first so a
+        // failed read or write (even followed by a crash) cannot revive it.
+        if keep {
+            self.check_control()?;
+        }
+        if saved.fallback.is_some() || (saved.layout == VirtualDisplayLayout::ReplaceOnly && saved.applied.is_some()) {
+            saved.applied = None;
+            saved.clear_observation();
+            self.ledger.save(Some(&saved))?;
+            self.saved = Some(saved.clone());
+        }
+        let mut before = Some(all.as_slice());
+        if let Some(displays) = displays {
+            let wanted: Vec<Output> = displays.iter().map(|d| d.output.clone()).collect();
+            for _ in 0..2 {
+                if keep {
+                    self.check_restore_control(before.take())?;
+                }
+                match self.backend.restore(&displays, keep) {
+                    Ok(()) => {
+                        if let Some(after) = self.settled(&wanted) {
+                            return Ok((Restored::Original, after));
+                        }
+                        tracing::warn!("the other displays are not as before");
                     }
-                    match self.backend.restore(&displays, keep) {
-                        Ok(()) if self.settled(&wanted) => return Ok(()),
-                        Ok(()) => tracing::warn!("the other displays are not as before"),
-                        Err(f) => tracing::warn!("cannot put the other displays back: {}", f.detail),
-                    }
+                    Err(f) => tracing::warn!("cannot put the other displays back: {}", f.detail),
                 }
             }
-            Restore::Database => {}
         }
         tracing::warn!("using the layout saved in Windows for the other displays");
         let dark = |detail: String| Failure::new(reason::RESTORE_FAILED, detail);
         if keep {
-            self.check_control()?;
+            self.check_restore_control(before)?;
         }
-        self.backend.restore_database().map_err(|f| dark(f.detail))?;
-        for _ in 0..30 {
-            if others(&self.backend.outputs()?).next().is_some() {
-                return Ok(());
+        if let Err(f) = self.backend.restore_database() {
+            if keep {
+                self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
             }
+            self.observe_failed_restore()?;
+            return Err(dark(f.detail));
+        }
+        let mut last = None;
+        for _ in 0..30 {
+            let Ok(after) = self.backend.outputs() else {
+                self.backend.pause(Duration::from_millis(100));
+                continue;
+            };
+            if others(&after).next().is_some() {
+                if changed {
+                    // New monitors can make the old coordinates impossible.
+                    // Require every remaining original and newcomer to be lit.
+                    let connected = self.restored_connections(&after)?;
+                    let visible = |o: &Output| !connected.contains(&o.device_path)
+                        || others(&after).any(|a| a.device_path == o.device_path);
+                    if others(&all).chain(saved.displays.iter().map(|d| &d.output)).all(visible) {
+                        return Ok((Restored::Current, after));
+                    }
+                } else {
+                    let result = self.verify_restored(&after);
+                    if keep && result.is_err() {
+                        self.restore_retry = Some(Instant::now() + CLEANUP_RETRY);
+                    }
+                    return result.map(|()| (Restored::Original, after));
+                }
+            }
+            last = Some(after);
             self.backend.pause(Duration::from_millis(100));
         }
-        Err(dark("no other display shows a picture".into()))
+        if let Some(after) = last {
+            self.record_fallback(&after)?;
+        }
+        Err(dark("the connected displays did not return".into()))
     }
 
     /// Waits until the other displays are as `wanted`, their scale included,
     /// which Windows changes a moment after the mode.
-    fn settled(&mut self, wanted: &[Output]) -> bool {
+    fn settled(&mut self, wanted: &[Output]) -> Option<Vec<Output>> {
         for _ in 0..30 {
-            if self.backend.outputs().is_ok_and(|all| placements(&all) == placements(wanted)) {
-                return true;
+            let after = self.backend.outputs().ok().filter(|all| placements(all) == placements(wanted));
+            if after.is_some() {
+                return after;
             }
             self.backend.pause(Duration::from_millis(100));
         }
-        false
+        None
     }
 
     fn ours(&mut self) -> Result<Output, Failure> {
@@ -1288,7 +1919,7 @@ impl Manager {
                 (held || !off, true)
             }
         };
-        if self.saved.is_none() {
+        if self.saved.is_none() && self.clear_pending.is_none() {
             // Left by an earlier run. If it cannot be read, the check after
             // the stop still makes sure that there is a picture.
             self.saved = self.ledger.saved().unwrap_or_default();
@@ -1296,12 +1927,8 @@ impl Manager {
         if stop {
             // The others first, so there is a picture at every moment.
             self.give_back(false)?;
-            if self.saved.take().is_some() {
-                // They are back. If the record cannot say so, the next look
-                // finds them changed since and leaves them.
-                if let Err(e) = self.ledger.save(None) {
-                    tracing::warn!("cannot clear the record of the other displays: {e}");
-                }
+            if let Err(e) = self.clear_restored() {
+                tracing::warn!("cannot clear the record of the other displays: {}", e.detail);
             }
             let shown = self.backend.outputs().unwrap_or_default();
             self.backend.set_enabled(false)?;
@@ -1311,6 +1938,7 @@ impl Manager {
             self.ledger.record(false)?;
         }
         self.saved = None;
+        self.clear_pending = None;
         self.restore_retry = None;
         self.cleanup_retry = None;
         Ok(())
@@ -1319,7 +1947,7 @@ impl Manager {
     /// Windows arranges the displays again when the adapter stops. Whatever
     /// it does, a connected monitor must show a picture afterwards.
     fn keep_picture(&mut self, before: &[Output]) {
-        if others(before).next().is_some() && self.settled(before) {
+        if others(before).next().is_some() && self.settled(before).is_some() {
             return;
         }
         let dark = self.backend.outputs().is_ok_and(|all| others(&all).next().is_none());
@@ -1382,6 +2010,7 @@ impl Manager {
         if self.lease.is_none() {
             return false;
         }
+        self.follow_extension(all);
         let alone = self.alone(all);
         let layout = all.iter().find(|o| o.ours).map(|o| self.layout_of(o, all));
         let lease = self.lease.as_mut().expect("lease");
@@ -1401,6 +2030,47 @@ impl Manager {
         let changed = was != (lease.alone, false, lease.layout) || *found != lease.output;
         lease.output = found.clone();
         changed
+    }
+
+    fn follow_extension(&mut self, all: &[Output]) {
+        let Some(saved) = self.saved.as_mut().filter(|s| s.fallback.is_some()) else { return };
+        // Retry a failed checkpoint even when the display is now primary.
+        if !saved.update_extension(all) && !self.extension_write_pending {
+            return;
+        }
+        let result = self.persist_observation();
+        self.extension_write_pending = result.is_err();
+        if let Err(f) = result {
+            tracing::warn!("cannot save the current extension source: {}", f.detail);
+        }
+    }
+
+    /// Reapplying a mode after a driver restart can promote the virtual
+    /// display. Protect the current desktop, including any recent user edits.
+    fn reconcile_mode(&mut self, id: &str, mode: DisplayMode, now: Instant) -> Result<(), Failure> {
+        let protect = self.saved.is_none() && self.lease.as_ref().is_some_and(|lease| {
+            lease.layout == VirtualDisplayLayout::Extend && !lease.output.primary && !lease.alone
+        });
+        if protect {
+            let saved = self.capture_topology(VirtualDisplayLayout::Extend)?;
+            self.record_topology(saved)?;
+        }
+        // Control can change while the driver or the ledger is busy.
+        let result = if !self.lease.as_ref().is_some_and(Lease::controlled) {
+            Ok(())
+        } else if protect {
+            self.apply_own_mode(id, mode, true)
+        } else {
+            self.backend.set_mode(id, mode)
+        };
+        if protect {
+            // Even a refused mode change may have moved another display.
+            if let Err(f) = self.extend() {
+                self.restore_retry = Some(now + CLEANUP_RETRY);
+                return Err(f);
+            }
+        }
+        result
     }
 
     /// Follows the display when Windows renumbers, resets or rearranges it,
@@ -1423,7 +2093,7 @@ impl Manager {
         }
         let mut changed = false;
         if self.restore_retry.is_some_and(|at| now >= at) {
-            match self.extend() {
+            match self.retry_restore() {
                 Ok(()) => {
                     tracing::info!("the other displays are back");
                     let lease = self.lease.as_mut().expect("lease");
@@ -1444,28 +2114,25 @@ impl Manager {
         };
         changed |= self.follow(&all, now);
         let lease = self.lease.as_mut()?;
+        let target = lease.recovery_mode();
         // A display that mirrors has no mode of its own. Windows resets it when the display reappears.
-        if lease.missing_since.is_none()
+        if self.restore_retry.is_none()
+            && lease.missing_since.is_none()
             && !lease.output.cloned
-            && !lease.output.actual().matches(&lease.desired)
+            && !lease.output.actual().matches(&target)
             && lease.controlled()
             && lease.restores < MAX_RESTORES
             && now >= lease.next_restore
         {
             lease.restores += 1;
             lease.next_restore = now + RESTORE_INTERVAL;
-            let (id, desired) = (lease.output.id.clone(), lease.desired);
+            let (id, desired) = (lease.output.id.clone(), target);
             tracing::info!(%desired, "restoring the mode of the virtual display");
-            if !lease.controlled() {
-                return changed.then(|| self.active(self.lease.as_ref().expect("lease")));
+            if let Err(f) = self.reconcile_mode(&id, desired, now) {
+                tracing::warn!("restoring the mode failed: {}", f.detail);
             }
-            match self.backend.set_mode(&id, desired) {
-                Ok(()) => {
-                    if let Ok(all) = self.backend.outputs() {
-                        changed |= self.follow(&all, now);
-                    }
-                }
-                Err(f) => tracing::warn!("restoring the mode failed: {}", f.detail),
+            if let Ok(all) = self.backend.outputs() {
+                changed |= self.follow(&all, now);
             }
         }
         changed.then(|| self.active(self.lease.as_ref().expect("lease")))

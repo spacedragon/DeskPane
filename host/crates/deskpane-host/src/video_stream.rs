@@ -1489,6 +1489,45 @@ pub struct VideoSink {
     release: Option<OnRelease>,
 }
 
+/// Rate-limit repeated `WindowUnavailable` warnings by reason. The pipeline
+/// can re-emit the same failure every few hundred milliseconds; the first
+/// occurrence and every change still log, identical repeats are suppressed
+/// for the cooldown, and the history is bounded.
+fn window_unavailable_should_log(
+    last: &mut std::collections::HashMap<String, std::time::Instant>,
+    reason: &str,
+    now: std::time::Instant,
+    cooldown: std::time::Duration,
+) -> bool {
+    match last.get(reason) {
+        Some(seen) if now.duration_since(*seen) < cooldown => false,
+        _ => {
+            if last.len() >= 64 {
+                last.retain(|_, seen| now.duration_since(*seen) < cooldown);
+                if last.len() >= 64 {
+                    last.clear();
+                }
+            }
+            last.insert(reason.to_string(), now);
+            true
+        }
+    }
+}
+
+fn should_log_window_unavailable(reason: &str, now: std::time::Instant) -> bool {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    window_unavailable_should_log(
+        &mut LAST
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap(),
+        reason,
+        now,
+        std::time::Duration::from_secs(5),
+    )
+}
+
 fn status(stream_id: u16, state: VideoStreamState, reason: Option<String>) -> VideoStreamStatus {
     VideoStreamStatus {
         window_epoch: None,
@@ -1957,15 +1996,18 @@ impl VideoSink {
                 return true;
             }
             StreamPipelineEvent::WindowUnavailable { stream_id, reason } => {
+                // A single-window capture/encode failure is NOT the secure
+                // desktop: report it as Error so clients do not show the
+                // lock-screen/UAC banner, and keep the sanitized reason
+                // (minimized / protected / capture_failed) intact.
+                if should_log_window_unavailable(&reason, std::time::Instant::now()) {
+                    tracing::warn!(stream_id, reason, "single-window stream unavailable");
+                }
                 if g.format.is_some() || g.window_started {
                     g.invalidate();
                 }
                 g.format = None;
-                let mut update = status(
-                    stream_id,
-                    VideoStreamState::SecureDesktopProtected,
-                    Some(reason),
-                );
+                let mut update = status(stream_id, VideoStreamState::Error, Some(reason));
                 update.encoder_diagnostics = g.last_diagnostics.clone();
                 (update, g.window_generation)
             }
@@ -4577,6 +4619,46 @@ mod tests {
             control.try_recv().unwrap().1.state,
             VideoStreamState::SecureDesktopProtected
         );
+    }
+
+    #[test]
+    fn window_unavailable_maps_to_error_not_secure_desktop_and_preserves_reason() {
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        let (frames, _rx) = mpsc::channel(2);
+        let (status, _control) = mpsc::unbounded_channel();
+        let (tx, mut updates) = mpsc::unbounded_channel();
+        let sink = VideoSink { frames, status, gate: gate.clone(), token: 1, release: None };
+        {
+            let mut g = gate.lock().unwrap();
+            g.window_capture = Some(WindowCapture::default());
+            g.window_status_tx = Some((1, tx));
+        }
+        assert!(sink.push(StreamPipelineEvent::WindowUnavailable {
+            stream_id: 12,
+            reason: "deskpane:app_capture_failed".into(),
+        }));
+        let (_, _, update) = updates.try_recv().unwrap();
+        assert_eq!(update.state, VideoStreamState::Error);
+        assert_ne!(update.state, VideoStreamState::SecureDesktopProtected);
+        assert_eq!(update.reason.as_deref(), Some("deskpane:app_capture_failed"));
+    }
+
+    #[test]
+    fn window_unavailable_warnings_throttle_repeats_but_log_changes() {
+        use std::collections::HashMap;
+        let mut last: HashMap<String, std::time::Instant> = HashMap::new();
+        let t0 = std::time::Instant::now();
+        let cooldown = std::time::Duration::from_secs(5);
+        assert!(window_unavailable_should_log(&mut last, "deskpane:app_capture_failed", t0, cooldown));
+        assert!(!window_unavailable_should_log(&mut last, "deskpane:app_capture_failed", t0 + std::time::Duration::from_millis(250), cooldown));
+        // A different reason logs immediately; the first logs again after cooldown.
+        assert!(window_unavailable_should_log(&mut last, "deskpane:app_window_protected", t0 + std::time::Duration::from_millis(250), cooldown));
+        assert!(window_unavailable_should_log(&mut last, "deskpane:app_capture_failed", t0 + cooldown, cooldown));
+        // Sustained distinct reasons stay bounded.
+        for i in 0..200 {
+            window_unavailable_should_log(&mut last, &format!("reason-{i}"), t0, cooldown);
+        }
+        assert!(last.len() <= 64, "history grew unbounded: {}", last.len());
     }
 
     #[test]

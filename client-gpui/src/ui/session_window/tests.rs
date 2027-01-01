@@ -353,6 +353,7 @@ fn files_over_the_picture_show_the_hint_and_never_become_remote_input() {
                     canvas,
                     cx,
                     |p, _, _, _| p.forwarded += 1,
+                    |_, _| {},
                     |p, paths, _| p.dropped = paths,
                 ))
                 .child(super::file_drop_hint(self.hint.marker()))

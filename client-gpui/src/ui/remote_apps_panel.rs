@@ -37,14 +37,25 @@ pub fn render_remote_apps_card<V: 'static>(
         (state, favs, sessions)
     };
 
-    if matches!(catalog_state, RemoteAppCatalogState::Idle) {
+    // Fetch on first open, and refresh a stale `Ready` snapshot (e.g. an
+    // app launched after the panel was first shown) without requiring a
+    // manual refresh click. `begin_catalog` flips the state to `Loading`
+    // (or `Refreshing`, keeping the last list visible), so repeated
+    // renders cannot queue duplicate fetches.
+    let refresh_due = {
+        let ctrl = controller.read(cx);
+        ctrl.remote_app_manager
+            .catalog_refresh_due(host, &ctrl.store_data.client_id)
+    };
+    if matches!(catalog_state, RemoteAppCatalogState::Idle) || refresh_due {
         let ctrl = controller.downgrade();
         let id = host_id.clone();
         cx.defer(move |cx| {
             let _ = ctrl.update(cx, |controller, cx| {
                 let data = &controller.store_data;
-                if let Some(host) = data.hosts.iter().find(|h| h.host_id == id)
-                    && matches!(controller.remote_app_manager.catalog_state(host, &data.client_id), RemoteAppCatalogState::Idle)
+                if let Some(host) = data.hosts.iter().find(|h| h.host_id == id).cloned()
+                    && (matches!(controller.remote_app_manager.catalog_state(&host, &data.client_id), RemoteAppCatalogState::Idle)
+                        || controller.remote_app_manager.catalog_refresh_due(&host, &data.client_id))
                 {
                     controller.refresh_remote_apps(Some(id), cx);
                 }
@@ -100,7 +111,10 @@ pub fn render_remote_apps_card<V: 'static>(
                     Button::new("btn-refresh-remote-apps")
                         .icon(Icon::new(LucideIcon::RefreshCw).size(px(14.0)))
                         .label(tr::remote_apps_refresh())
-                        .disabled(matches!(catalog_state, RemoteAppCatalogState::Loading))
+                        .disabled(matches!(
+                            catalog_state,
+                            RemoteAppCatalogState::Loading | RemoteAppCatalogState::Refreshing(_)
+                        ))
                         .ghost()
                         .small()
                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -125,7 +139,8 @@ pub fn render_remote_apps_card<V: 'static>(
                 .text_color(rgb(tokens::MUTED_FG))
                 .child(msg)
                 .into_any_element(),
-            RemoteAppCatalogState::Ready(inventory) => render_inventory_body(
+            RemoteAppCatalogState::Ready(inventory)
+            | RemoteAppCatalogState::Refreshing(inventory) => render_inventory_body(
                 &host_id,
                 &inventory,
                 &favorites,
@@ -149,6 +164,18 @@ fn launch_button(
             launch(host_id.clone(), app_id.clone(), cx);
         }
     })
+}
+
+/// Subtitle for a running window. Always keep the process/app name
+/// alongside a restricted reason so a protected/elevated window is
+/// identifiable (e.g. `magpie · <protected reason>`), instead of showing
+/// only the reason and losing which app is affected.
+pub(crate) fn running_window_subtitle(win: &deskpane_protocol::RemoteWindowInfo) -> String {
+    if let Some(reason) = &win.unavailable_reason {
+        format!("{} · {}", win.app_name, tr::peer_message(reason))
+    } else {
+        format!("{} · {}×{}", win.app_name, win.width, win.height)
+    }
 }
 
 fn render_inventory_body<V: 'static>(
@@ -354,15 +381,7 @@ fn render_inventory_body<V: 'static>(
                                         } else {
                                             win.title.clone()
                                         };
-                                        let subtitle = if let Some(reason) = &win.unavailable_reason
-                                        {
-                                            tr::peer_message(reason).to_string()
-                                        } else {
-                                            format!(
-                                                "{} · {}×{}",
-                                                win.app_name, win.width, win.height
-                                            )
-                                        };
+                                        let subtitle = running_window_subtitle(win);
                                         div()
                                             .px(px(10.0))
                                             .py(px(6.0))
