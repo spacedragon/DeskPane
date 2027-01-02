@@ -1357,16 +1357,31 @@ impl MonotonicCaptureClock {
 struct WindowCursor {
     pending: std::collections::VecDeque<(u64, StreamCursorMode)>,
     surface: StreamCursorMode,
+    // The capture clock is strictly increasing across pool switches, even
+    // when the cursor mode switches back before old outputs are drained.
+    fresh_since: Option<u64>,
+    deferred_start: Option<StreamPipelineEvent>,
 }
 
 #[cfg(any(windows, test))]
 impl WindowCursor {
     fn new(mode: StreamCursorMode) -> Self {
-        Self { pending: Default::default(), surface: mode }
+        Self {
+            pending: Default::default(),
+            surface: mode,
+            fresh_since: None,
+            deferred_start: None,
+        }
+    }
+
+    fn refresh(&mut self) {
+        // Keep the old timestamps and cursor tags for delayed output.
+        self.fresh_since = None;
     }
 
     fn captured(&mut self, ts: u64, mode: StreamCursorMode) {
         self.surface = mode;
+        self.fresh_since.get_or_insert(ts);
         self.submit_surface(ts);
     }
 
@@ -1387,6 +1402,44 @@ impl WindowCursor {
         // cursor from the initial mode, a neighbouring sample or a replay.
         let index = self.pending.iter().position(|&(stamp, _)| stamp == ts)?;
         self.pending.remove(index).map(|(_, mode)| mode)
+    }
+
+    fn publish(
+        &mut self,
+        frames: Vec<EncodedVideoFrame>,
+        generation: &CaptureGeneration,
+        recovery: &mut WindowRecovery,
+        on_event: &mut impl FnMut(StreamPipelineEvent) -> bool,
+    ) -> bool {
+        for encoded in frames {
+            if !generation.current() {
+                break;
+            }
+            let ts = encoded.capture_ts_us;
+            let mode = self.output(ts);
+            // Both encode and idle drain can return only an earlier surface.
+            // Require an exact, unconsumed submission from the current pool.
+            let fresh = mode.is_some() && self.fresh_since.is_some_and(|first| ts >= first);
+            if self.deferred_start.is_some() && !fresh {
+                // There is no active format for a failed run yet.
+                continue;
+            }
+            if let Some(start) = self.deferred_start.take() {
+                if !on_event(start) {
+                    return false;
+                }
+                if !generation.current() {
+                    break;
+                }
+            }
+            if !on_event(StreamPipelineEvent::CursorFrame(encoded, generation.clone(), mode)) {
+                return false;
+            }
+            if fresh && generation.current() {
+                recovery.note_usable_frame();
+            }
+        }
+        true
     }
 }
 
@@ -1715,8 +1768,7 @@ fn run_window_pipeline_loop<O, F>(
         }) {
             break;
         }
-        let mut started = false;
-        let mut captured_frame = false;
+        let mut start_prepared = false;
         let mut last_rect = None;
         let mut next_due = ops.now();
         let mut capture_clock = MonotonicCaptureClock::default();
@@ -1749,7 +1801,7 @@ fn run_window_pipeline_loop<O, F>(
                     break;
                 };
                 if effective != cursor_mode {
-                    captured_frame = false;
+                    window_cursor.refresh();
                     recovery.note_refresh_pending();
                 }
                 cursor_mode = effective;
@@ -1775,21 +1827,8 @@ fn run_window_pipeline_loop<O, F>(
                     );
                     match pending {
                         Ok(frames) => {
-                            if captured_frame && !frames.is_empty() {
-                                recovery.note_usable_frame();
-                            }
-                            for encoded in frames {
-                                let mode = window_cursor.output(encoded.capture_ts_us);
-                                if !on_event(StreamPipelineEvent::CursorFrame(
-                                    encoded,
-                                    generation.clone(),
-                                    mode,
-                                )) {
-                                    closed = true;
-                                    break;
-                                }
-                            }
-                            if closed {
+                            if !window_cursor.publish(frames, &generation, &mut recovery, on_event) {
+                                closed = true;
                                 break;
                             }
                         }
@@ -1856,7 +1895,7 @@ fn run_window_pipeline_loop<O, F>(
                             stream_id,
                             diagnostics: next_diag,
                         });
-                        started = false;
+                        start_prepared = false;
                     }
                     Err(err) => {
                         // `open_encode` already logged the precise stage and raw error.
@@ -1875,11 +1914,11 @@ fn run_window_pipeline_loop<O, F>(
                 }
             }
 
-            // Announce the actual canvas once the first frame is known.
+            // Prepare the actual canvas once the first frame is known.
             // A resize can retire this run, even for identical coded dimensions.
-            if !started {
+            if !start_prepared {
                 window_cursor = WindowCursor::new(cursor_mode);
-                if !on_event(StreamPipelineEvent::Started {
+                let start = StreamPipelineEvent::Started {
                     stream_id,
                     codec: encode_pipe.codec(),
                     tier: encode_pipe.tier(),
@@ -1887,14 +1926,21 @@ fn run_window_pipeline_loop<O, F>(
                     height: cur_h,
                     fps,
                     cursor_mode,
-                }) {
+                };
+                // During recovery a repeated Started retires the Gate's capture
+                // generation and replaces Error with Starting. Wait for actual
+                // encoder output (including an idle drain) before announcing
+                // a retry. Live resizes still fence the old canvas immediately.
+                if recovery.consecutive_failures > 0 {
+                    window_cursor.deferred_start = Some(start);
+                } else if !on_event(start) {
                     closed = true;
                     break;
                 }
                 if !generation.current() {
                     break;
                 }
-                started = true;
+                start_prepared = true;
             }
             let nv12 = match encode_pipe.convert(&frame.texture) {
                 Ok(tex) => tex,
@@ -1912,27 +1958,17 @@ fn run_window_pipeline_loop<O, F>(
                     break;
                 }
             };
-            let need_idr = frame.force_idr || force_idr.swap(false, Ordering::AcqRel);
+            // If the pool changed while the retry's first key was buffered,
+            // the first surface from the replacement must seed the decoder.
+            let need_idr = frame.force_idr
+                || force_idr.swap(false, Ordering::AcqRel)
+                || (window_cursor.deferred_start.is_some() && window_cursor.fresh_since.is_none());
             let frame_ts_us = capture_clock.next(frame.capture_ts_us);
             window_cursor.captured(frame_ts_us, cursor_mode);
             match encode_pipe.encode(&nv12, frame_ts_us, need_idr) {
                 Ok(frames) => {
-                    captured_frame = true;
-                    if !frames.is_empty() {
-                        recovery.note_usable_frame();
-                    }
-                    for encoded in frames {
-                        let mode = window_cursor.output(encoded.capture_ts_us);
-                        if !on_event(StreamPipelineEvent::CursorFrame(
-                            encoded,
-                            generation.clone(),
-                            mode,
-                        )) {
-                            closed = true;
-                            break;
-                        }
-                    }
-                    if closed {
+                    if !window_cursor.publish(frames, &generation, &mut recovery, on_event) {
+                        closed = true;
                         break;
                     }
                 }
@@ -2790,6 +2826,12 @@ mod window_pipeline_loop_tests {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DelayedIdr {
+        Encode,
+        Drain,
+    }
+
     struct FakeEncode {
         width: u32,
         height: u32,
@@ -2797,6 +2839,7 @@ mod window_pipeline_loop_tests {
         fail_convert_id: Option<u32>,
         fail_encode_id: Option<u32>,
         buffer_first_encode: bool,
+        delayed_idr: Option<DelayedIdr>,
         buffered: Vec<EncodedVideoFrame>,
     }
 
@@ -2849,6 +2892,19 @@ mod window_pipeline_loop_tests {
                 return Err("injected encode failure".into());
             }
             let frame = self.make_frame(capture_ts_us, force_idr);
+            if let Some(delivery) = self.delayed_idr {
+                if force_idr {
+                    self.buffered.push(frame);
+                    return Ok(Vec::new());
+                }
+                if !self.buffered.is_empty() {
+                    // Accept the new input but return only the earlier idle IDR.
+                    return match delivery {
+                        DelayedIdr::Encode => self.drain_ready(),
+                        DelayedIdr::Drain => Ok(Vec::new()),
+                    };
+                }
+            }
             if self.buffer_first_encode {
                 self.buffer_first_encode = false;
                 self.buffered.push(frame);
@@ -2870,10 +2926,11 @@ mod window_pipeline_loop_tests {
         open_modes: Vec<StreamCursorMode>,
         armed_on_open: Rc<RefCell<Vec<bool>>>,
         retry_delays: Vec<Duration>,
-        fail_convert_id_on_open: Option<(usize, u32)>,
+        fail_convert_id: Option<u32>,
         fail_resize_open_encode_on_open: Option<usize>,
-        fail_encode_id_on_open: Option<(usize, u32)>,
+        fail_encode_id: Option<u32>,
         buffer_first_encode_on_open: Option<usize>,
+        delayed_idr: Option<DelayedIdr>,
         next_open_idx: usize,
         encode_call_in_open: usize,
     }
@@ -2930,19 +2987,14 @@ mod window_pipeline_loop_tests {
             if call > 0 && self.fail_resize_open_encode_on_open == Some(backend.open_idx) {
                 return Err("injected resize open_encode failure".into());
             }
-            let fail_convert_id = self
-                .fail_convert_id_on_open
-                .and_then(|(idx, id)| (idx == backend.open_idx).then_some(id));
-            let fail_encode_id = self
-                .fail_encode_id_on_open
-                .and_then(|(idx, id)| (idx == backend.open_idx).then_some(id));
             Ok((
                 FakeEncode {
                     width,
                     height,
                     last_surface: None,
-                    fail_convert_id,
-                    fail_encode_id,
+                    fail_convert_id: self.fail_convert_id,
+                    fail_encode_id: self.fail_encode_id,
+                    delayed_idr: self.delayed_idr.filter(|_| backend.open_idx == 0),
                     buffer_first_encode: self.buffer_first_encode_on_open == Some(backend.open_idx),
                     buffered: Vec::new(),
                 },
@@ -3020,17 +3072,18 @@ mod window_pipeline_loop_tests {
                 clock,
                 opens: VecDeque::from([
                     Ok((open0, None)),
-                    Ok((VecDeque::new(), None)),
-                    Ok((VecDeque::new(), None)),
+                    Ok((VecDeque::new(), Some((4_000, stop.clone())))),
+                    Ok((VecDeque::new(), Some((4_000, stop.clone())))),
                     Ok((open3, Some((4_000, stop.clone())))),
                 ]),
                 open_modes: Vec::new(),
                 armed_on_open: Rc::new(RefCell::new(Vec::new())),
                 retry_delays: Vec::new(),
-                fail_convert_id_on_open: (fault == FirstFrameFault::Convert).then_some((0, 2)),
+                fail_convert_id: (fault == FirstFrameFault::Convert).then_some(2),
                 fail_resize_open_encode_on_open: (fault == FirstFrameFault::ResizeOpenEncode)
                     .then_some(0),
-                fail_encode_id_on_open: (fault == FirstFrameFault::Encode).then_some((0, 2)),
+                fail_encode_id: (fault == FirstFrameFault::Encode).then_some(2),
+                delayed_idr: None,
                 buffer_first_encode_on_open: None,
                 next_open_idx: 0,
                 encode_call_in_open: 0,
@@ -3078,7 +3131,7 @@ mod window_pipeline_loop_tests {
             // Frame 3: first fresh usable output after recovery -> RemoteOnly!
             assert_eq!(
                 cursor_frames,
-                [(false, Some(LocalSynced)), (true, Some(LocalSynced)), (false, Some(RemoteOnly))]
+                [(false, Some(LocalSynced)), (true, Some(LocalSynced)), (true, Some(RemoteOnly))]
             );
             // Same-mode reopens #1, #2, #3 must each have armed their first-frame deadline,
             // while initial clean open #0 did not.
@@ -3096,6 +3149,188 @@ mod window_pipeline_loop_tests {
             );
             // Remaining opens queue must be empty (no false reopen during the 64s static idle).
             assert!(ops.opens.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_current_unconsumed_samples_can_finish_a_round_trip_refresh() {
+        use StreamCursorMode::{LocalSynced, RemoteOnly};
+
+        let mut cursor = WindowCursor::new(LocalSynced);
+        let mut recovery = WindowRecovery::default();
+        let generation = CaptureGeneration::default();
+        let frame = |capture_ts_us| EncodedVideoFrame {
+            recovery: Default::default(),
+            codec: VideoCodec::H264,
+            is_idr: true,
+            capture_ts_us,
+            width: 640,
+            height: 480,
+            annex_b: vec![1],
+        };
+        cursor.captured(10, LocalSynced);
+        cursor.refresh();
+        cursor.captured(20, RemoteOnly);
+        cursor.refresh();
+        recovery.note_refresh_pending();
+        cursor.submit_surface(25);
+        cursor.captured(30, LocalSynced);
+        for ts in [0, 10, 20, 25, 31] {
+            assert!(cursor.publish(vec![frame(ts)], &generation, &mut recovery, &mut |_| true));
+            assert!(recovery.arm_first_frame_on_open());
+        }
+        assert!(cursor.publish(vec![frame(30)], &generation, &mut recovery, &mut |_| true));
+        assert!(!recovery.arm_first_frame_on_open());
+
+        recovery.note_refresh_pending();
+        assert!(cursor.publish(vec![frame(30)], &generation, &mut recovery, &mut |_| true));
+        assert!(recovery.arm_first_frame_on_open());
+        cursor.submit_surface(40);
+        assert!(cursor.publish(vec![frame(40)], &generation, &mut recovery, &mut |_| {
+            generation.retire();
+            true
+        }));
+        assert!(recovery.arm_first_frame_on_open());
+    }
+
+    #[test]
+    fn delayed_old_idr_from_encode_keeps_the_reopen_deadline() {
+        check_delayed_old_idr(DelayedIdr::Encode);
+    }
+
+    #[test]
+    fn delayed_old_idr_from_drain_keeps_the_reopen_deadline() {
+        check_delayed_old_idr(DelayedIdr::Drain);
+    }
+
+    fn check_delayed_old_idr(delivery: DelayedIdr) {
+        use StreamCursorMode::{LocalSynced, RemoteOnly};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let capture = WindowCapture::default();
+        let draw_cursor = AtomicBool::new(false);
+        let force_idr = AtomicBool::new(false);
+        let frame = |id| FakeAcquire::Frame { width: 640, height: 480, id };
+        let mut first = VecDeque::from([frame(1), FakeAcquire::Empty, frame(2)]);
+        if delivery == DelayedIdr::Drain {
+            first.push_back(FakeAcquire::Empty);
+        }
+        first.push_back(FakeAcquire::Frame { width: 800, height: 600, id: 3 });
+        let limit = || Some((4_000, stop.clone()));
+        let mut ops = FakeOps {
+            clock: SimClock::new(),
+            opens: VecDeque::from([
+                Ok((first, limit())),
+                Ok((VecDeque::new(), limit())),
+                Ok((VecDeque::from([frame(4)]), limit())),
+            ]),
+            open_modes: Vec::new(),
+            armed_on_open: Rc::new(RefCell::new(Vec::new())),
+            retry_delays: Vec::new(),
+            fail_convert_id: None,
+            fail_resize_open_encode_on_open: None,
+            fail_encode_id: None,
+            delayed_idr: Some(delivery),
+            buffer_first_encode_on_open: None,
+            next_open_idx: 0,
+            encode_call_in_open: 0,
+        };
+        let mut outputs = Vec::new();
+        run_window_pipeline_loop(
+            &mut ops,
+            &capture,
+            1,
+            60,
+            LocalSynced,
+            &draw_cursor,
+            &stop,
+            &force_idr,
+            &mut |event| {
+                match event {
+                    StreamPipelineEvent::CursorFrame(frame, _, mode) => {
+                        outputs.push((frame.is_idr, mode));
+                        if outputs.len() == 1 {
+                            draw_cursor.store(true, Ordering::Release);
+                            force_idr.store(true, Ordering::Release);
+                        }
+                    }
+                    // A live resize retires the generation without a failure callback.
+                    StreamPipelineEvent::Started { width: 800, .. } => capture.reset(true),
+                    _ => {}
+                }
+                true
+            },
+        );
+        assert_eq!(*ops.armed_on_open.borrow(), [false, true, true]);
+        assert_eq!(ops.retry_delays, [WINDOW_RETRY_BASE]);
+        assert_eq!(
+            outputs,
+            [(false, Some(LocalSynced)), (true, Some(LocalSynced)), (true, Some(RemoteOnly))]
+        );
+    }
+
+    #[test]
+    fn window_pipeline_keeps_error_until_recovery_output_after_three_failed_starts() {
+        use StreamCursorMode::LocalSynced;
+
+        for fault in [FirstFrameFault::Convert, FirstFrameFault::Encode] {
+            for buffered in [false, true] {
+                let stop = Arc::new(AtomicBool::new(false));
+                let force_idr = AtomicBool::new(false);
+                let mut ops = FakeOps {
+                    clock: SimClock::new(),
+                    opens: [1, 1, 1, 2]
+                        .into_iter()
+                        .map(|id| {
+                            let frame = FakeAcquire::Frame { width: 640, height: 480, id };
+                            Ok((VecDeque::from([frame]), Some((4_000, stop.clone()))))
+                        })
+                        .collect(),
+                    open_modes: Vec::new(),
+                    armed_on_open: Rc::new(RefCell::new(Vec::new())),
+                    retry_delays: Vec::new(),
+                    fail_convert_id: (fault == FirstFrameFault::Convert).then_some(1),
+                    fail_resize_open_encode_on_open: None,
+                    fail_encode_id: (fault == FirstFrameFault::Encode).then_some(1),
+                    delayed_idr: None,
+                    buffer_first_encode_on_open: buffered.then_some(3),
+                    next_open_idx: 0,
+                    encode_call_in_open: 0,
+                };
+                let mut events = Vec::new();
+                run_window_pipeline_loop(
+                    &mut ops,
+                    &WindowCapture::default(),
+                    1,
+                    60,
+                    LocalSynced,
+                    &AtomicBool::new(false),
+                    &stop,
+                    &force_idr,
+                    &mut |event| {
+                        match event {
+                            StreamPipelineEvent::Started { .. } => events.push("start"),
+                            StreamPipelineEvent::WindowUnavailable { reason, .. } => {
+                                assert_eq!(reason, "deskpane:app_capture_failed");
+                                events.push("error");
+                            }
+                            StreamPipelineEvent::CursorFrame(frame, _, mode) => {
+                                assert!(frame.is_idr);
+                                assert_eq!(mode, Some(LocalSynced));
+                                events.push("key");
+                            }
+                            _ => {}
+                        }
+                        true
+                    },
+                );
+
+                // A second start without output makes the Host retire the run.
+                assert_eq!(events, ["start", "error", "start", "key"]);
+                assert_eq!(ops.next_open_idx, 4);
+                assert_eq!(ops.retry_delays, [180, 360, 720].map(Duration::from_millis));
+                assert_eq!(*ops.armed_on_open.borrow(), [false, true, true, true]);
+            }
         }
     }
 
@@ -3150,9 +3385,10 @@ mod window_pipeline_loop_tests {
             open_modes: Vec::new(),
             armed_on_open: Rc::new(RefCell::new(Vec::new())),
             retry_delays: Vec::new(),
-            fail_convert_id_on_open: None,
+            fail_convert_id: None,
             fail_resize_open_encode_on_open: None,
-            fail_encode_id_on_open: None,
+            fail_encode_id: None,
+            delayed_idr: None,
             buffer_first_encode_on_open: Some(6),
             next_open_idx: 0,
             encode_call_in_open: 0,
