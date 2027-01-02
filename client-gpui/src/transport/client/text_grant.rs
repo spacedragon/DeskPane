@@ -82,6 +82,7 @@ impl HostSessionClient {
                 },
                 client_id: "client".into(), client_name: "client".into(),
                 wake_interfaces: Vec::new(),
+                power_capable: None,
             }),
             ending: Default::default(),
             input_times: Default::default(), outbound: out.clone(),

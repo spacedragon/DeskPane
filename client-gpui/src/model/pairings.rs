@@ -55,6 +55,12 @@ pub enum Change {
         grants: Vec<Grant>,
         interfaces: Vec<deskpane_protocol::PhysicalInterface>,
     },
+    /// Whether a Host reported remote power support on a connection.
+    PowerCapability {
+        host_id: String,
+        grants: Vec<Grant>,
+        capable: bool,
+    },
     Routes(Box<RouteRefresh>),
 }
 
@@ -146,6 +152,14 @@ impl Change {
                 } else {
                     hosts[index]["wakeInterfaces"] = serde_json::to_value(interfaces)?;
                 }
+            }
+            Self::Name { host, name } => {
+                let index = granted(&saved, &host.host_id, &[Grant::of(host)])?;
+                hosts[index]["hostName"] = name.trim().into();
+            }
+            Self::PowerCapability { host_id, grants, capable } => {
+                let index = granted(&saved, host_id, grants)?;
+                hosts[index]["powerCapable"] = (*capable).into();
             }
             Self::Routes(routes) => {
                 let index = position(&saved, routes.host_id())?.ok_or_else(missing)?;
@@ -345,6 +359,21 @@ impl Pairings {
             grants,
             interfaces: interfaces.to_vec(),
         });
+        true
+    }
+
+    /// Records whether a Host reported remote power support, if it
+    /// differs from what is saved. Returns whether a change was queued.
+    pub fn set_power_capable(self: &Arc<Self>, host_id: &str, capable: bool) -> bool {
+        if !self.shown().hosts.iter().chain(self.newest().hosts.iter()).any(|h| h.host_id == host_id) {
+            return false;
+        }
+        let current = self.shown().hosts.iter().find(|h| h.host_id == host_id).and_then(|h| h.power_capable);
+        if current == Some(capable) {
+            return false;
+        }
+        let grants = self.grants(host_id);
+        self.change(Change::PowerCapability { host_id: host_id.to_owned(), grants, capable });
         true
     }
 

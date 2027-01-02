@@ -335,6 +335,7 @@ mod tests {
             selected_display_id: Some("screen".into()),
             client_id: None,
             wake_interfaces: Vec::new(),
+            power_capable: None,
         };
         ClientStoreData {
             client_id: "test".into(),
@@ -458,6 +459,7 @@ mod tests {
             selected_display_id: None,
             client_id: None,
             wake_interfaces: Vec::new(),
+            power_capable: None,
         });
         fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
         let mut app = TestAppContext::single();

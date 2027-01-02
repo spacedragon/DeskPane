@@ -1037,6 +1037,7 @@ fn user_visible_labels_omit_iroh_and_redundant_network_audio_prefix() {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     assert_eq!(node_record.route_label(), "LAN device · 0123456789ab");
     assert!(!node_record.route_label().to_ascii_lowercase().contains("iroh"));

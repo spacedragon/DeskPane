@@ -25,6 +25,7 @@ fn record(addr: EndpointAddr) -> PairedHostRecord {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     }
 }
 

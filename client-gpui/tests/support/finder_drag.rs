@@ -214,6 +214,7 @@ pub fn run() {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     };
 
     // AppKit keeps the main thread, so the pointer moves from another one.

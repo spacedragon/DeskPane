@@ -448,6 +448,7 @@ mod tests {
             selected_display_id: None,
             client_id: Some(String::new()),
             wake_interfaces: Vec::new(),
+            power_capable: None,
         }
     }
 
@@ -522,6 +523,7 @@ mod tests {
             cert_fingerprint: pin.to_string(),
             client_id: None,
             wake_interfaces: Vec::new(),
+            power_capable: None,
             ..host(&format!("iroh:{pin}"), "first")
         };
         let other = host("other", "second");

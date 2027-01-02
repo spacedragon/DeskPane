@@ -93,14 +93,40 @@ enum DeviceAction {
 }
 
 /// What the power segment offers for the selected Host. Online and Wake
-/// open the menu; NoWakeInfo explains itself under the bar instead of
-/// showing a button that could do nothing.
+/// open the menu; NoWakeInfo and UnknownCapability explain themselves
+/// under the bar instead of showing a button that could do nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PowerSegment {
     Hidden,
     Online,
     Wake,
     NoWakeInfo,
+    UnknownCapability,
+}
+
+/// Decides the power segment from presence, not from the desktop
+/// session: exiting the desktop disconnects, but the Host is still
+/// reachable and can be shut down or put to sleep. Wake is offered
+/// only when the Host is confirmed unreachable (`NotFound`), never
+/// while connecting or unknown.
+fn power_segment_for(status: HostStatus, capable: Option<bool>, has_wake_interfaces: bool) -> PowerSegment {
+    match status {
+        HostStatus::Connected | HostStatus::Online => match capable {
+            Some(true) => PowerSegment::Online,
+            Some(false) => PowerSegment::Hidden,
+            None => PowerSegment::UnknownCapability,
+        },
+        HostStatus::NotFound => {
+            if has_wake_interfaces {
+                PowerSegment::Wake
+            } else {
+                PowerSegment::NoWakeInfo
+            }
+        }
+        HostStatus::Connecting | HostStatus::Checking | HostStatus::Unknown | HostStatus::Failed => {
+            PowerSegment::Hidden
+        }
+    }
 }
 
 /// What the page of a device offers most prominently if there is no picture.
@@ -191,7 +217,7 @@ fn device_actions<V: 'static>(
                     menu_item(DeviceAction::PowerSleep, tr::power_sleep(), LucideIcon::Moon),
                 ],
                 PowerSegment::Wake => vec![menu_item(DeviceAction::PowerOn, tr::power_on(), LucideIcon::Power)],
-                PowerSegment::Hidden | PowerSegment::NoWakeInfo => Vec::new(),
+                PowerSegment::Hidden | PowerSegment::NoWakeInfo | PowerSegment::UnknownCapability => Vec::new(),
             };
             Some(
                 div()
@@ -242,6 +268,14 @@ fn device_actions<V: 'static>(
             .children(dropdown)
     };
     let power_el = power_button("qa-power", window, cx);
+    let power_overlay = power_open.then(|| {
+        div()
+            .id("power-menu-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_click(cx.listener(move |view, _, window, cx| toggle_power(view, window, cx)))
+    });
     let mut button = |id: &'static str,
                       label: &'static str,
                       description: &'static str,
@@ -312,13 +346,20 @@ fn device_actions<V: 'static>(
             )
     };
     let divider = || div().h(px(24.)).w(px(1.)).bg(rgb(tokens::BORDER));
-    div()
+    // Build the row first, so the `button` closure's borrow of `cx`
+    // ends before the key handler below borrows it again.
+    let row = div()
         .h(px(64.))
         .w_full()
         .border_t_1()
         .border_color(rgb(tokens::BORDER))
         .flex()
         .items_center()
+        .when(power_open, |row| {
+            // Clicking anywhere else in the bar closes the menu; the
+            // segments and the menu itself paint above this overlay.
+            row.children(power_overlay)
+        })
         .when(picture, |row| {
             row.child(button(
                 "qa-view-only",
@@ -344,7 +385,7 @@ fn device_actions<V: 'static>(
             LucideIcon::ArrowUpDown,
             Some(DeviceAction::Files),
         ))
-        .when(power != PowerSegment::Hidden, |row| {
+        .when(matches!(power, PowerSegment::Online | PowerSegment::Wake), |row| {
             row.child(divider()).child(power_el)
         })
         .child(divider())
@@ -354,7 +395,12 @@ fn device_actions<V: 'static>(
             tr::settings_hint(),
             LucideIcon::Settings,
             Some(DeviceAction::Settings),
-        ))
+        ));
+    row.on_key_down(cx.listener(move |view, ev: &KeyDownEvent, window, cx| {
+        if power_open && ev.keystroke.key == "escape" {
+            toggle_power(view, window, cx);
+        }
+    }))
 }
 
 /// Cover bounds for the frosted preview only. The Host-blurred field is a
@@ -462,6 +508,9 @@ enum PowerChoice {
 
 struct PowerConfirm {
     host_id: String,
+    /// Captured when the dialog opens, so it never names another device
+    /// if the selection changes underneath it.
+    host_name: String,
     choice: PowerChoice,
 }
 
@@ -599,6 +648,8 @@ impl MainWindowView {
         if self.nav == SidebarNav::LocalHost && next != SidebarNav::LocalHost {
             self.local_host.update(cx, |panel, _| panel.leave_access());
         }
+        self.power_menu_open = false;
+        self.power_confirm = None;
         self.nav = next;
     }
 
@@ -643,8 +694,12 @@ impl MainWindowView {
                     DeviceAction::PowerSleep => PowerChoice::Sleep,
                     _ => PowerChoice::Wake,
                 };
-                if let Some(host_id) = self.controller.read(cx).selected_host_id.clone() {
-                    self.power_confirm = Some(PowerConfirm { host_id, choice });
+                if let Some(host) = self.controller.read(cx).selected_host().cloned() {
+                    self.power_confirm = Some(PowerConfirm {
+                        host_id: host.host_id,
+                        host_name: host.host_name,
+                        choice,
+                    });
                 }
                 cx.notify();
             }
@@ -900,18 +955,17 @@ impl MainWindowView {
             let ctrl = self.controller.read(cx);
             match ctrl.selected_host() {
                 None => PowerSegment::Hidden,
-                Some(host) => match ctrl.current_host_link_for_selected() {
-                    HostLink::Connected { .. } => {
-                        if ctrl.power_capable_by_host.get(&host.host_id) == Some(&true) {
-                            PowerSegment::Online
-                        } else {
-                            PowerSegment::Hidden
-                        }
-                    }
-                    HostLink::Connecting => PowerSegment::Hidden,
-                    _ if !host.wake_interfaces.is_empty() => PowerSegment::Wake,
-                    _ => PowerSegment::NoWakeInfo,
-                },
+                Some(host) => {
+                    let status = self.host_status(&host.host_id, ctrl);
+                    // The just-negotiated capability is fresher; the
+                    // persisted one survives a client restart.
+                    let capable = ctrl
+                        .power_capable_by_host
+                        .get(&host.host_id)
+                        .copied()
+                        .or(host.power_capable);
+                    power_segment_for(status, capable, !host.wake_interfaces.is_empty())
+                }
             }
         };
         let actions = device_actions(
@@ -1232,7 +1286,7 @@ impl MainWindowView {
                             )
                             // Whole segments are clickable, including the padding.
                             .child(actions)
-                            .when(power_segment == PowerSegment::NoWakeInfo, |card| {
+                            .when(matches!(power_segment, PowerSegment::NoWakeInfo | PowerSegment::UnknownCapability), |card| {
                                 card.child(
                                     div()
                                         .px(px(18.))
@@ -1240,7 +1294,10 @@ impl MainWindowView {
                                         .text_center()
                                         .text_size(px(13.))
                                         .text_color(rgb(tokens::MUTED_FG))
-                                        .child(tr::power_no_wake_info()),
+                                        .child(match power_segment {
+                                            PowerSegment::UnknownCapability => tr::power_unknown(),
+                                            _ => tr::power_no_wake_info(),
+                                        }),
                                 )
                             }),
                     )
@@ -2536,13 +2593,7 @@ impl MainWindowView {
 
     fn render_power_confirm_modal(&self, cx: &mut Context<Self>) -> Option<Div> {
         let confirm = self.power_confirm.as_ref()?;
-        let name = self
-            .controller
-            .read(cx)
-            .selected_host()
-            .filter(|h| h.host_id == confirm.host_id)
-            .map_or_else(|| confirm.host_id.clone(), |h| h.host_name.clone());
-        let title = tr::power_confirm_title(confirm.choice.label(), name);
+        let title = tr::power_confirm_title(confirm.choice.label(), confirm.host_name.clone());
         let choice = confirm.choice;
         let host_id = confirm.host_id.clone();
         Some(

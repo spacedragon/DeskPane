@@ -124,7 +124,9 @@ impl AppController {
                         let message = match result.reason.as_deref() {
                             Some("power_permission_denied") => tr::power_denied().into(),
                             Some("power_unsupported") => tr::power_unsupported().into(),
-                            _ => tr::power_failed().into(),
+                            // An explicit refusal from the Host, distinct
+                            // from a missing reply below.
+                            _ => tr::power_refused().into(),
                         };
                         ctrl.push_notice(NoticeLevel::Error, message);
                     }

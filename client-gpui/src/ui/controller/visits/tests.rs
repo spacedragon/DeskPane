@@ -1426,6 +1426,7 @@ fn a_pairing_over_tls_opens_no_empty_desktop_and_replaces_its_own_record() {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     let answer = |ctrl: &mut AppController, cx: &mut Context<_>, host_id: &str, certificate: &str| {
         ctrl.pair_generation += 1;
@@ -1435,6 +1436,7 @@ fn a_pairing_over_tls_opens_no_empty_desktop_and_replaces_its_own_record() {
             auth_token: "new".into(),
             client_id: Some("tls:device".into()),
             wake_interfaces: Vec::new(),
+            power_capable: None,
             ..place(host_id, certificate)
         };
         let granted = Granted { attempt: [1; 16], record, visit: None };

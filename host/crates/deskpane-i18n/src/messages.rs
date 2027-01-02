@@ -1448,6 +1448,10 @@ message!(power_failed,
     "The computer did not respond. Try again later.",
     "这台电脑没有回应，请稍后再试。",
     "這台電腦沒有回應，請稍後再試。");
+message!(power_refused,
+    "The computer could not do that.",
+    "这台电脑无法完成这个操作。",
+    "這台電腦無法完成這個操作。");
 message!(power_wake_sent(name: Display),
     "Wake signal sent to “{name}”.",
     "已向“{name}”发送唤醒信号。",
@@ -1460,6 +1464,10 @@ message!(power_no_wake_info,
     "Wake information is not recorded yet. Connect once, then you can wake this computer from here.",
     "尚未记录唤醒信息。先连接一次，之后就可以从这里唤醒这台电脑。",
     "尚未記錄喚醒資訊。先連線一次，之後就可以從這裡喚醒這台電腦。");
+message!(power_unknown,
+    "Connect once to see whether this computer can be shut down or put to sleep from here.",
+    "先连接一次，查看这台电脑能否从这里关机或睡眠。",
+    "先連線一次，查看這台電腦能否從這裡關機或睡眠。");
 message!(power_sleeping(name: Display),
     "“{name}” is going to sleep.",
     "“{name}”正在进入睡眠。",

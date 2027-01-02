@@ -1963,6 +1963,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                         | deskpane_protocol::SessionRequest::RemoteApp { .. }
                         | deskpane_protocol::SessionRequest::Snapshot
                         | deskpane_protocol::SessionRequest::CheckSnapshot
+                        | deskpane_protocol::SessionRequest::Power { .. }
                 )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());

@@ -213,6 +213,7 @@ mod tests {
             selected_display_id: None,
             client_id: None,
             wake_interfaces: Vec::new(),
+            power_capable: None,
             clipboard_enabled: false,
         };
         let fresh = |id| {

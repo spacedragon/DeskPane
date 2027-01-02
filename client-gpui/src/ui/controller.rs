@@ -2672,6 +2672,7 @@ impl AppController {
                 // A new session supersedes any earlier power expectation.
                 self.pending_power_off.clear_for(&host_id);
                 self.power_capable_by_host.insert(host_id.clone(), welcome.capabilities.power);
+                self.pairings.set_power_capable(&host_id, welcome.capabilities.power);
                 if let Some(interfaces) = &welcome.physical_interfaces {
                     // Refresh on every connection: a Host may have gained
                     // or lost a network interface since pairing. The change
@@ -3479,6 +3480,7 @@ impl AppController {
             selected_display_id: None,
             client_id: None,
             wake_interfaces: outcome.physical_interfaces.unwrap_or_default(),
+            power_capable: None,
         };
         self.save_pairing(record, None);
     }
@@ -5888,6 +5890,7 @@ mod tests {
             selected_display_id: None,
             client_id: None,
             wake_interfaces: Vec::new(),
+            power_capable: None,
             clipboard_enabled: false,
         };
         data = store.upsert_host(make("h1", deskpane_host::config::UNNAMED), &data).unwrap();

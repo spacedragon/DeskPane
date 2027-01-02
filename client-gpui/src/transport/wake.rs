@@ -57,6 +57,18 @@ pub fn subnet_broadcast(address: Ipv4Addr, prefix_len: u8) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(broadcast))
 }
 
+/// Friendly names of virtual adapters, which carry no useful prefix on
+/// Windows (where the system name is a GUID).
+const VIRTUAL_FRIENDLY_NAMES: &[&str] = &[
+    "vEthernet", "Tailscale", "WireGuard", "TAP", "VPN", "VirtualBox", "VMware", "Hyper-V",
+];
+
+fn virtual_friendly_name(interface: &Interface) -> bool {
+    interface.friendly_name.as_deref().is_some_and(|name| {
+        VIRTUAL_FRIENDLY_NAMES.iter().any(|prefix| name.to_lowercase().starts_with(&prefix.to_lowercase()))
+    })
+}
+
 /// Local physical interfaces with a private IPv4 address, each as a source
 /// address and its subnet broadcast. Tunnel and VPN interfaces are excluded
 /// so the wake packet stays on the local network.
@@ -68,6 +80,7 @@ pub fn local_lan_senders(interfaces: &[Interface]) -> Vec<(Ipv4Addr, Ipv4Addr)> 
                 && !i.is_loopback()
                 && !i.is_point_to_point()
                 && !i.is_tun()
+                && !virtual_friendly_name(i)
                 && !VIRTUAL_NAME_PREFIXES.iter().any(|prefix| i.name.starts_with(prefix))
                 && matches!(
                     i.if_type,
@@ -88,7 +101,8 @@ pub fn local_lan_senders(interfaces: &[Interface]) -> Vec<(Ipv4Addr, Ipv4Addr)> 
 }
 
 /// Sends the wake packet for every recorded interface from every local
-/// physical interface. Returns how many packets went out.
+/// physical interface. One bad sender never stops the rest; the wake
+/// succeeds as soon as at least one packet goes out.
 pub async fn wake(interfaces: Vec<PhysicalInterface>) -> Result<usize, ()> {
     let targets: Vec<[u8; 6]> = interfaces
         .iter()
@@ -103,20 +117,37 @@ pub async fn wake(interfaces: Vec<PhysicalInterface>) -> Result<usize, ()> {
     }
     let mut sent = 0;
     for (source, broadcast) in senders {
-        let socket = UdpSocket::bind((IpAddr::V4(source), 0)).await.map_err(|_| ())?;
-        socket.set_broadcast(true).map_err(|_| ())?;
-        for mac in &targets {
-            let packet = magic_packet(*mac);
-            for _ in 0..2 {
-                socket
-                    .send_to(&packet, SocketAddr::new(IpAddr::V4(broadcast), 9))
-                    .await
-                    .map_err(|_| ())?;
+        sent += send_from_sender(source, broadcast, &targets).await;
+    }
+    if sent == 0 {
+        Err(())
+    } else {
+        Ok(sent)
+    }
+}
+
+/// Sends two copies of the packet for each target from one sender.
+/// A bind or send failure counts as zero and never aborts the others.
+async fn send_from_sender(source: Ipv4Addr, broadcast: Ipv4Addr, targets: &[[u8; 6]]) -> usize {
+    let Ok(socket) = UdpSocket::bind((IpAddr::V4(source), 0)).await else {
+        return 0;
+    };
+    if socket.set_broadcast(true).is_err() {
+        return 0;
+    }
+    let mut sent = 0;
+    for mac in targets {
+        for _ in 0..2 {
+            if socket
+                .send_to(&magic_packet(*mac), SocketAddr::new(IpAddr::V4(broadcast), 9))
+                .await
+                .is_ok()
+            {
                 sent += 1;
             }
         }
     }
-    Ok(sent)
+    sent
 }
 
 #[cfg(test)]
@@ -192,5 +223,24 @@ mod tests {
                 (Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 255, 255, 255)),
             ]
         );
+    }
+
+    #[test]
+    fn virtual_friendly_names_are_not_senders() {
+        let mut veth = iface("9c5c0e1e-0000-4000-8000-000000000001", InterfaceType::Ethernet, &["192.168.1.20/24"]);
+        veth.friendly_name = Some("vEthernet (WSL)".into());
+        let mut tailscale = iface("9c5c0e1e-0000-4000-8000-000000000002", InterfaceType::Ethernet, &["100.64.0.2/10"]);
+        tailscale.friendly_name = Some("Tailscale".into());
+        let mut tap = iface("9c5c0e1e-0000-4000-8000-000000000003", InterfaceType::Ethernet, &["10.0.0.2/24"]);
+        tap.friendly_name = Some("TAP-Windows Adapter".into());
+        let senders = local_lan_senders(&[veth, tailscale, tap]);
+        assert!(senders.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bad_sender_does_not_stop_the_next_one() {
+        // 192.0.2.1 cannot be bound here; loopback always can.
+        assert_eq!(send_from_sender(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 255), &[[0xaa; 6]]).await, 0);
+        assert_eq!(send_from_sender(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 255), &[[0xaa; 6]]).await, 2);
     }
 }

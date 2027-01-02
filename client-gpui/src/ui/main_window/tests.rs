@@ -293,3 +293,26 @@ fn power_segment_opens_a_menu_with_shutdown_and_sleep() {
         assert!(!probe.open);
     });
 }
+
+#[test]
+fn power_segment_follows_presence_not_the_desktop_session() {
+    use super::{PowerSegment, power_segment_for};
+    use crate::ui::main_window::presence::HostStatus;
+    // Reachable without an open desktop session: still shut down / sleep.
+    assert_eq!(power_segment_for(HostStatus::Online, Some(true), false), PowerSegment::Online);
+    // A live session behaves the same.
+    assert_eq!(power_segment_for(HostStatus::Connected, Some(true), true), PowerSegment::Online);
+    // Confirmed unreachable: wake only when interfaces are recorded.
+    assert_eq!(power_segment_for(HostStatus::NotFound, Some(true), true), PowerSegment::Wake);
+    assert_eq!(power_segment_for(HostStatus::NotFound, Some(true), false), PowerSegment::NoWakeInfo);
+    // Old Hosts never show the button.
+    assert_eq!(power_segment_for(HostStatus::Online, Some(false), true), PowerSegment::Hidden);
+    assert_eq!(power_segment_for(HostStatus::Connected, Some(false), true), PowerSegment::Hidden);
+    // Reachable but capability never reported (for example, after a
+    // client restart with a pairing made before this was recorded).
+    assert_eq!(power_segment_for(HostStatus::Online, None, false), PowerSegment::UnknownCapability);
+    // Connecting, checking, unknown and failed never show Power On.
+    for status in [HostStatus::Connecting, HostStatus::Checking, HostStatus::Unknown, HostStatus::Failed] {
+        assert_eq!(power_segment_for(status, Some(true), true), PowerSegment::Hidden, "{status:?}");
+    }
+}

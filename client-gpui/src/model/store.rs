@@ -46,6 +46,11 @@ pub struct PairedHostRecord {
     /// paired before this was recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wake_interfaces: Vec<deskpane_protocol::PhysicalInterface>,
+    /// Whether the Host negotiated remote power control, as last reported
+    /// on a connection. `None` means never reported (for example, a
+    /// pairing made before this was recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_capable: Option<bool>,
 }
 
 impl PairedHostRecord {
@@ -529,6 +534,7 @@ mod pairing_races {
                     selected_display_id: None,
                     client_id: None,
                     wake_interfaces: Vec::new(),
+                    power_capable: None,
                 };
                 snapshot = store.upsert_host(host, &snapshot).unwrap();
             }
@@ -620,6 +626,7 @@ fn unpair_rejects_missing_replaced_and_ambiguous_pairings() {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     let original = store.upsert_host(host.clone(), &store.load()).unwrap();
     #[cfg(unix)]
@@ -1053,6 +1060,7 @@ fn unpairing_forgets_every_setting_of_that_device_only() {
         cert_fingerprint: String::new(), auth_token: "fixture".into(),
         clipboard_enabled: true, selected_display_id: None, client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     prefs.initialize_profiles(&[host], Default::default());
     assert_eq!(prefs.profile(Some("gone")).stats_mode(), StatsMode::Off);
@@ -1855,6 +1863,7 @@ fn a_temporary_visit_is_never_written() {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     let pairs = PairingStore::new(dir.path().join("client_hosts.json"));
     assert!(pairs.upsert_host(host, &pairs.load()).is_err());

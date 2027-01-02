@@ -794,6 +794,7 @@ async fn desktop(
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     (endpoint, record, hellos)
 }
@@ -1367,6 +1368,7 @@ fn moved(id: deskpane_iroh::EndpointId) -> PairedHostRecord {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     }
 }
 

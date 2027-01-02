@@ -795,6 +795,7 @@ fn granted(
             selected_display_id: None,
             client_id,
             wake_interfaces: Vec::new(),
+            power_capable: None,
         },
         visit,
     }

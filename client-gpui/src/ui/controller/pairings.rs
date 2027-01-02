@@ -86,7 +86,7 @@ impl AppController {
                 self.show_pairings();
                 self.sync_selected_host_standby_prefs();
             }
-            Change::Name { .. } | Change::Routes(_) | Change::WakeInterfaces { .. } => self.show_pairings(),
+            Change::Name { .. } | Change::Routes(_) | Change::WakeInterfaces { .. } | Change::PowerCapability { .. } => self.show_pairings(),
         }
     }
 

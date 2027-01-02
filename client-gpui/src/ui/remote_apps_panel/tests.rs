@@ -81,6 +81,7 @@ fn sample_host(
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     let apps = Arc::new(MockRemoteAppBackend::with_sample_apps());
     let mut host = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
@@ -210,6 +211,7 @@ async fn replacement_pairing_loads_before_the_previous_catalog_reply() {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     let new = PairedHostRecord {
         auth_token: "new".into(),
@@ -425,6 +427,7 @@ fn replacing_a_pairing_automatically_refreshes_the_visible_card() {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     let new = PairedHostRecord {
         auth_token: "new".into(),

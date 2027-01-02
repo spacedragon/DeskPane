@@ -401,6 +401,7 @@ fn the_form_is_locked_until_its_answer_arrives() {
                 selected_display_id: None,
                 client_id: None,
                 wake_interfaces: Vec::new(),
+                power_capable: None,
             };
             let granted = Granted { attempt: [7; 16], record, visit: None };
             answer(&view, requests(&view, cx), Ok(granted), cx);
@@ -527,6 +528,7 @@ fn office() -> PairedHostRecord {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     }
 }
 

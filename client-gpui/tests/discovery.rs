@@ -297,6 +297,7 @@ fn a_temporary_host_is_found_paired_watched_reconnected_and_revoked() {
             selected_display_id: None,
             client_id: None,
             wake_interfaces: Vec::new(),
+            power_capable: None,
         };
         assert_eq!(record.cert_fingerprint, id);
         watch_reconnect_and_revoke(dir, host, &mut visitor, record, found.as_ref(), port);

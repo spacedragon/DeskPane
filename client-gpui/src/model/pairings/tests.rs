@@ -83,6 +83,7 @@ pub(crate) fn host(id: &str, token: &str) -> PairedHostRecord {
         selected_display_id: None,
         client_id: None,
         wake_interfaces: Vec::new(),
+        power_capable: None,
     }
 }
 
@@ -451,6 +452,7 @@ fn a_pairing_without_a_name_of_its_own_forgets_the_earlier_one() {
     let named = PairedHostRecord {
         client_id: Some("tls:device".into()),
         wake_interfaces: Vec::new(),
+        power_capable: None,
         selected_display_id: Some("second".into()),
         ..host("a", "1")
     };
@@ -464,6 +466,7 @@ fn a_pairing_without_a_name_of_its_own_forgets_the_earlier_one() {
             auth_token: token.into(),
             client_id: name.map(Into::into),
             wake_interfaces: Vec::new(),
+            power_capable: None,
             ..named.clone()
         };
         assert_eq!(list.hosts, [wanted]);
