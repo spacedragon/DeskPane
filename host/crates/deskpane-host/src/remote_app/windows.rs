@@ -25,8 +25,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetMonitorInfoW,
+    MonitorFromPoint, MonitorFromWindow, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
@@ -47,7 +50,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WindowFromPoint, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST,
     HWND_TOPMOST, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, WM_CLOSE, WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_TOPMOST, WS_POPUP, PW_RENDERFULLCONTENT,
 };
 
 use super::backend::{
@@ -1673,6 +1676,156 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         std::thread::sleep(Duration::from_millis(150));
         let closed = unsafe { IsWindow(raw_hwnd) == 0 };
         Ok(closed)
+    }
+
+    fn capture_window_snapshot(&self, window_id: &str) -> Option<deskpane_protocol::PreviewImage> {
+        // Never capture while the console session is locked or showing UAC/LogonUI.
+        if !deskpane_media_win::preview::unlocked() {
+            return None;
+        }
+        let (hwnd, expected_pid, expected_ctime) = parse_window_id(window_id)?;
+        verify_live_hwnd(hwnd, expected_pid, expected_ctime).ok()?;
+        let raw_hwnd = hwnd as usize as HWND;
+        let node = snapshot_single_hwnd(raw_hwnd, expected_pid)?;
+        if !node.is_visible
+            || node.is_minimized
+            || node.is_cloaked
+            || node.is_protected
+            || node.is_elevated
+        {
+            return None;
+        }
+
+        // Verify window responsiveness before allocating a DIB or calling
+        // PrintWindow, which can block indefinitely on a hung message loop.
+        if !unsafe { is_window_responsive(raw_hwnd, 150) } {
+            return None;
+        }
+
+        let (raw_rect, vis_rect) = unsafe { read_window_rects(raw_hwnd)? };
+        let width = raw_rect.right.saturating_sub(raw_rect.left);
+        let height = raw_rect.bottom.saturating_sub(raw_rect.top);
+        if !(32..=16384).contains(&width) || !(32..=16384).contains(&height) {
+            return None;
+        }
+        let raw_bounds = RemoteWindowRect {
+            x: raw_rect.left,
+            y: raw_rect.top,
+            width: width as u32,
+            height: height as u32,
+        };
+        let vis_bounds = RemoteWindowRect {
+            x: vis_rect.left,
+            y: vis_rect.top,
+            width: vis_rect.right.saturating_sub(vis_rect.left).max(0) as u32,
+            height: vis_rect.bottom.saturating_sub(vis_rect.top).max(0) as u32,
+        };
+        let (crop_x, crop_y, crop_w, crop_h) =
+            crate::preview::compute_dwm_crop_region(raw_bounds, vis_bounds);
+
+        struct OwnedDc(HDC);
+        impl Drop for OwnedDc {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        let _ = DeleteDC(self.0);
+                    }
+                }
+            }
+        }
+        struct OwnedBitmap(HBITMAP);
+        impl Drop for OwnedBitmap {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        let _ = DeleteObject(self.0);
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            let mem_dc = OwnedDc(CreateCompatibleDC(null_mut()));
+            if mem_dc.0.is_null() {
+                return None;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..std::mem::zeroed()
+                },
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut c_void = null_mut();
+            let bitmap = OwnedBitmap(CreateDIBSection(
+                mem_dc.0,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                null_mut(),
+                0,
+            ));
+            if bitmap.0.is_null() || bits.is_null() {
+                return None;
+            }
+            let pixel_count = (width as usize).checked_mul(height as usize)?;
+            bits.cast::<u32>().write_bytes(0, pixel_count);
+            let old = SelectObject(mem_dc.0, bitmap.0);
+            if old.is_null() {
+                return None;
+            }
+            let printed = PrintWindow(raw_hwnd, mem_dc.0, PW_RENDERFULLCONTENT);
+            let _ = SelectObject(mem_dc.0, old);
+            if GdiFlush() == 0 || printed == 0 {
+                return None;
+            }
+
+            // Fail closed if the desktop locked, minimized, or gained display
+            // protection while PrintWindow was executing.
+            if !deskpane_media_win::preview::unlocked() || IsIconic(raw_hwnd) != 0 {
+                return None;
+            }
+            let mut affinity: u32 = WDA_NONE;
+            if GetWindowDisplayAffinity(raw_hwnd, &mut affinity) == 0 || affinity != WDA_NONE {
+                return None;
+            }
+
+            let stride_words = width as usize;
+            let words = std::slice::from_raw_parts(bits.cast::<u32>(), pixel_count);
+            let mut first_word: Option<u32> = None;
+            let mut varies = false;
+            'check_usable: for row in (crop_y as usize)..((crop_y + crop_h) as usize) {
+                let row_start = row * stride_words + crop_x as usize;
+                let row_slice = &words[row_start..row_start + crop_w as usize];
+                for &w in row_slice {
+                    match first_word {
+                        None => first_word = Some(w),
+                        Some(first) if (w ^ first) & 0x00ff_ffff != 0 => {
+                            varies = true;
+                            break 'check_usable;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !varies {
+                return None;
+            }
+            let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4);
+            let raw_stride = stride_words * 4;
+            let crop_offset = (crop_y as usize) * raw_stride + (crop_x as usize) * 4;
+            crate::preview::remote_app_snapshot_from_bgra(
+                crop_w,
+                crop_h,
+                raw_stride,
+                &bgra[crop_offset..],
+            )
+        }
     }
 }
 

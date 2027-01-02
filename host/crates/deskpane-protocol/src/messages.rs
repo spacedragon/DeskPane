@@ -11,10 +11,12 @@ use crate::file_transfer::{
 };
 use crate::input::{DisplayInfo, KeyCode, MouseButton};
 use crate::remote_app::{
-    validate_remote_app_resize, validate_remote_app_stream_id, AppCatalogWelcome, RemoteAppFocus,
-    RemoteAppMove, RemoteAppQuit, RemoteAppQuitResult, RemoteAppResize, RemoteAppStateUpdate,
+    validate_opaque_remote_id, validate_remote_app_resize, validate_remote_app_stream_id,
+    AppCatalogWelcome, RemoteAppFocus, RemoteAppMove, RemoteAppQuit, RemoteAppQuitResult,
+    RemoteAppResize, RemoteAppSnapshot, RemoteAppSnapshotRequest, RemoteAppStateUpdate,
     RemoteAppTarget, RemoteAppWelcome, RemoteAppsList, REMOTE_APP_MAX_CATALOG_ENTRIES,
-    REMOTE_APP_MAX_WINDOWS,
+    REMOTE_APP_MAX_SNAPSHOT_WINDOWS, REMOTE_APP_MAX_WINDOWS, REMOTE_APP_SNAPSHOT_MAX_HEIGHT,
+    REMOTE_APP_SNAPSHOT_MAX_PNG_BYTES, REMOTE_APP_SNAPSHOT_MAX_WIDTH,
 };
 use crate::{
     MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_VERSION, TERMINAL_MAX_COLS, TERMINAL_MAX_INPUT_BYTES,
@@ -125,6 +127,32 @@ impl WireMessage {
                         "remote app window list exceeds {} entries",
                         REMOTE_APP_MAX_WINDOWS
                     ));
+                }
+            }
+            MessageBody::CaptureRemoteAppSnapshots(req) => {
+                if req.window_ids.len() > REMOTE_APP_MAX_SNAPSHOT_WINDOWS {
+                    return Err(format!(
+                        "remote app snapshot request exceeds {} windows",
+                        REMOTE_APP_MAX_SNAPSHOT_WINDOWS
+                    ));
+                }
+                for id in &req.window_ids {
+                    validate_opaque_remote_id("window_id", id)?;
+                }
+            }
+            MessageBody::RemoteAppSnapshot(snap) => {
+                validate_opaque_remote_id("window_id", &snap.window_id)?;
+                if let Some(image) = &snap.image {
+                    image.validate_with_limits(
+                        REMOTE_APP_SNAPSHOT_MAX_WIDTH,
+                        REMOTE_APP_SNAPSHOT_MAX_HEIGHT,
+                        REMOTE_APP_SNAPSHOT_MAX_PNG_BYTES,
+                    )?;
+                }
+            }
+            MessageBody::DesktopSnapshot(snap) => {
+                if let Some(image) = &snap.image {
+                    image.validate()?;
                 }
             }
             MessageBody::Welcome(welcome) => {
@@ -267,6 +295,9 @@ pub enum MessageBody {
     ClipboardImageAck(crate::ClipboardImageAck),
     ListRemoteApps,
     RemoteAppsList(RemoteAppsList),
+    CaptureRemoteAppSnapshots(RemoteAppSnapshotRequest),
+    RemoteAppSnapshot(RemoteAppSnapshot),
+    RemoteAppSnapshotsDone,
     RemoteAppState(RemoteAppStateUpdate),
     RemoteAppResize(RemoteAppResize),
     RemoteAppMove(RemoteAppMove),
@@ -414,6 +445,9 @@ pub struct Capabilities {
     pub video_visibility: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub frosted_preview: bool,
+    /// Client accepts a lightly-frosted static PNG preview in `DesktopSnapshot.image`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub desktop_preview_image: bool,
     /// Use a desktop-scoped input token across video codec resets.
     #[serde(default, skip_serializing_if = "is_false")]
     pub desktop_input: bool,
@@ -471,6 +505,9 @@ pub struct Capabilities {
     /// Optional per-process audio isolation (Process Loopback) for single-app sessions.
     #[serde(default, skip_serializing_if = "is_false")]
     pub remote_app_audio: bool,
+    /// Host supports static lightly-frosted snapshots of running remote app windows.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote_app_snapshots: bool,
     /// The Host can shut down or put itself to sleep for a paired app
     /// client, over a one-shot `SessionRequest::Power` connection.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -505,6 +542,7 @@ impl Default for Capabilities {
             gpui_bt601_surface: false,
             video_visibility: false,
             frosted_preview: false,
+            desktop_preview_image: false,
             desktop_input: false,
             hevc_recovery: false,
             video_policy: false,
@@ -524,6 +562,7 @@ impl Default for Capabilities {
             clipboard_image: false,
             remote_apps: false,
             remote_app_audio: false,
+            remote_app_snapshots: false,
             local_synced_cursor: false,
             power: false,
         }
@@ -654,6 +693,10 @@ impl SessionRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopSnapshot {
     pub preview: crate::FrostedPreview,
+    /// Optional higher-resolution lightly-frosted PNG preview. Older Hosts omit
+    /// this field and older Clients ignore it, falling back to `preview`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<crate::PreviewImage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

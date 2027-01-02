@@ -2,7 +2,9 @@ use crate::clipboard_image::{ClipboardImage, EncodedImage};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use deskpane_protocol::{DisplayInfo, FrostedPreview, KeyCode, MouseButton, VirtualPoint};
+use deskpane_protocol::{
+    DesktopSnapshot, DisplayInfo, FrostedPreview, KeyCode, MouseButton, VirtualPoint,
+};
 use tokio::sync::broadcast;
 
 use super::DesktopBackend;
@@ -28,6 +30,8 @@ pub enum RecordedInput {
 pub type MouseMoveHook = Box<dyn FnMut(VirtualPoint) + Send>;
 /// Runs for every preview, so that a test can act during the capture.
 pub type PreviewSource = Box<dyn Fn() -> Result<FrostedPreview, String> + Send>;
+/// Optional full snapshot source returning both the legacy field and lightly-frosted PNG.
+pub type SnapshotSource = Box<dyn Fn() -> Result<DesktopSnapshot, String> + Send>;
 
 /// Deterministic in-memory desktop backend for automated tests and macOS loopback smoke tests.
 pub struct MockDesktopBackend {
@@ -62,6 +66,8 @@ pub struct MockDesktopBackend {
     wakes: std::sync::atomic::AtomicUsize,
     /// What `preview` returns. Without one, previews are not supported.
     pub preview: Mutex<Option<PreviewSource>>,
+    /// Optional richer snapshot source returning a lightly-frosted PNG preview.
+    pub preview_snapshot: Mutex<Option<SnapshotSource>>,
 }
 
 impl Default for MockDesktopBackend {
@@ -117,6 +123,7 @@ impl Default for MockDesktopBackend {
             clipboard_busy: Default::default(),
             wakes: Default::default(),
             preview: Mutex::new(None),
+            preview_snapshot: Mutex::new(None),
         }
     }
 }
@@ -213,11 +220,31 @@ impl DesktopBackend for MockDesktopBackend {
     }
 
     fn preview_supported(&self) -> bool {
-        self.preview.lock().unwrap().is_some()
+        self.preview.lock().unwrap().is_some() || self.preview_snapshot.lock().unwrap().is_some()
     }
 
     fn preview(&self, _display_id: &str) -> Result<FrostedPreview, String> {
-        self.preview.lock().unwrap().as_ref().expect("supported")()
+        if let Some(source) = self.preview.lock().unwrap().as_ref() {
+            return source();
+        }
+        self.preview_snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("supported")()
+            .map(|snap| snap.preview)
+    }
+
+    fn preview_snapshot(&self, _display_id: &str) -> Result<DesktopSnapshot, String> {
+        if let Some(source) = self.preview_snapshot.lock().unwrap().as_ref() {
+            return source();
+        }
+        self.preview.lock().unwrap().as_ref().expect("supported")().map(|preview| {
+            DesktopSnapshot {
+                preview,
+                image: None,
+            }
+        })
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {

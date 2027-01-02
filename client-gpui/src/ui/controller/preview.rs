@@ -162,7 +162,9 @@ impl AppController {
         {
             self.preview.clear();
         }
-        self.preview.drop_retired(cx) | self.previews.drop_retired(cx)
+        self.preview.drop_retired(cx)
+            | self.previews.drop_retired(cx)
+            | self.remote_app_manager.drop_retired_images(cx)
     }
 
     pub(in crate::ui) fn remote_preview(&self) -> Option<Arc<RenderImage>> {

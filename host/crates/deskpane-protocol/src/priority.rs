@@ -121,7 +121,10 @@ impl MessagePriority {
             | MessageBody::FileTransferAck(_)
             | MessageBody::FileTransferComplete(_)
             | MessageBody::SnapshotAllowed
-            | MessageBody::DesktopSnapshot(_) => Self::FileTransfer,
+            | MessageBody::DesktopSnapshot(_)
+            | MessageBody::CaptureRemoteAppSnapshots(_)
+            | MessageBody::RemoteAppSnapshot(_)
+            | MessageBody::RemoteAppSnapshotsDone => Self::FileTransfer,
         }
     }
 }

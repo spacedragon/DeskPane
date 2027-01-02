@@ -123,6 +123,7 @@ impl MainWindowView {
             // Keep input values, selection and focus intact across a locale change.
             for (input, hint) in [
                 (&self.search_input, tr::search_devices()),
+                (&self.app_launcher_search, tr::remote_apps_launcher_search_placeholder()),
                 (&self.mcp_agent_input, tr::mcp_agent_placeholder()),
             ]
             .into_iter()

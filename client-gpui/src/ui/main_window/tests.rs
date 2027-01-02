@@ -237,16 +237,190 @@ fn without_a_picture_the_page_offers_the_terminal_and_files() {
     });
 }
 
-/// The action row with a power segment that opens a menu.
+#[cfg(target_os = "macos")]
+#[test]
+fn remote_app_overlays_close_when_host_goes_offline_or_is_removed() {
+    use super::super::remote_apps_panel::{AppTileContextMenu, TileMenuAction};
+    use super::{AppController, MainWindowView, PowerChoice, PowerConfirm, PowerSegment};
+    use crate::{
+        bridge::NativeBridge, model::store::PairedHostRecord,
+        platform::local_host::LocalHostControl, transport::presence::Reach,
+        ui::local_host::LocalHostPanel,
+    };
+    use gpui_kit::AppContext as _;
+    use std::sync::Arc;
+
+    const CHILD: &str = "MAIN_WINDOW_OVERLAY_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("profile")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("ui::main_window::tests::remote_app_overlays_close_when_host_goes_offline_or_is_removed")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .env(crate::platform::PROFILE_VAR, dir.path().join("profile"))
+            .env("HOME", dir.path())
+            .env("DESKPANE_LOOPBACK_ONLY", "1")
+            .env_remove("DESKPANE_PASTEBOARD")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return;
+    }
+    NativeBridge::isolate_test_process();
+
+    let mut app = TestAppContext::single();
+    app.executor().allow_parking();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let pin = deskpane_iroh::SecretKey::generate().public().to_string();
+    let pin2 = deskpane_iroh::SecretKey::generate().public().to_string();
+    let host = PairedHostRecord {
+        host_id: format!("iroh:{pin}"),
+        host_name: "WinHost".into(),
+        address: "127.0.0.1".into(),
+        port: 1,
+        cert_fingerprint: pin,
+        auth_token: "tok".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+        power_capable: Some(true),
+        wake_interfaces: vec![],
+    };
+    let host2 = PairedHostRecord {
+        host_id: format!("iroh:{pin2}"),
+        host_name: "SecondHost".into(),
+        address: "127.0.0.2".into(),
+        port: 1,
+        cert_fingerprint: pin2,
+        auth_token: "tok2".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+        power_capable: Some(true),
+        wake_interfaces: vec![],
+    };
+    ctrl.update(&mut app, |c, _| {
+        c.pair_now(host.clone());
+        c.pair_now(host2.clone());
+        c.select_host(host.host_id.clone());
+    });
+    let local_host = app.new(|cx| LocalHostPanel::new(Arc::new(LocalHostControl::default()), cx));
+    let (view, cx) = app.add_window_view(|window, cx| {
+        MainWindowView::new(ctrl.clone(), local_host, window, cx)
+    });
+    cx.run_until_parked();
+
+    let sample_menu = || AppTileContextMenu {
+        host_id: host.host_id.clone(),
+        position: point(px(100.), px(100.)),
+        action: TileMenuAction::OpenWindow {
+            window_id: "win:1".into(),
+            open_session_id: None,
+            attachable: true,
+            unavailable_message: String::new(),
+        },
+        favorite: None,
+    };
+
+    // 1. All overlays stay open while host is online and selected.
+    view.update(cx, |v, cx| {
+        v.presence.record_for_test(&host.host_id, Reach::Online);
+        v.app_launcher_host_id = Some(host.host_id.clone());
+        v.tile_context_menu = Some(sample_menu());
+        v.power_menu_open = true;
+        v.power_menu_opened = Some((host.host_id.clone(), PowerSegment::Online));
+        v.power_confirm = Some(PowerConfirm {
+            host_id: host.host_id.clone(),
+            host_name: host.host_name.clone(),
+            choice: PowerChoice::Shutdown,
+        });
+        v.reconcile_remote_app_overlays(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.app_launcher_host_id.is_some());
+        assert!(v.tile_context_menu.is_some());
+        assert!(v.power_menu_open);
+        assert!(v.power_confirm.is_some());
+    });
+
+    // 2. Host goes offline -> BOTH remote-app overlays AND power menu/confirm close automatically.
+    view.update(cx, |v, cx| {
+        v.presence.record_for_test(&host.host_id, Reach::NotFound);
+        v.presence.record_for_test(&host.host_id, Reach::NotFound);
+        v.reconcile_remote_app_overlays(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.app_launcher_host_id.is_none());
+        assert!(v.tile_context_menu.is_none());
+        assert!(!v.power_menu_open);
+        assert!(v.power_confirm.is_none());
+    });
+
+    // 3. Reopen while online, then switch device -> BOTH sides' menus and modals close automatically.
+    view.update(cx, |v, cx| {
+        v.presence.record_for_test(&host.host_id, Reach::Online);
+        v.app_launcher_host_id = Some(host.host_id.clone());
+        v.tile_context_menu = Some(sample_menu());
+        v.power_menu_open = true;
+        v.power_menu_opened = Some((host.host_id.clone(), PowerSegment::Online));
+        v.power_confirm = Some(PowerConfirm {
+            host_id: host.host_id.clone(),
+            host_name: host.host_name.clone(),
+            choice: PowerChoice::Sleep,
+        });
+        v.select_device(host2.host_id.clone(), cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.app_launcher_host_id.is_none());
+        assert!(v.tile_context_menu.is_none());
+        assert!(!v.power_menu_open);
+        assert!(v.power_confirm.is_none());
+    });
+
+    // 4. Reopen on host, then remove/unpair host -> all overlays close automatically.
+    view.update(cx, |v, cx| {
+        v.select_device(host.host_id.clone(), cx);
+        v.presence.record_for_test(&host.host_id, Reach::Online);
+        v.app_launcher_host_id = Some(host.host_id.clone());
+        v.tile_context_menu = Some(sample_menu());
+        v.power_menu_open = true;
+        v.power_menu_opened = Some((host.host_id.clone(), PowerSegment::Online));
+        v.reconcile_remote_app_overlays(cx);
+    });
+    ctrl.update(cx, |c, _| {
+        c.store_data.hosts.retain(|h| h.host_id != host.host_id);
+        c.selected_host_id = None;
+    });
+    view.update(cx, |v, cx| {
+        v.reconcile_remote_app_overlays(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.app_launcher_host_id.is_none());
+        assert!(v.tile_context_menu.is_none());
+        assert!(!v.power_menu_open);
+    });
+}
+
+/// The action row with a power segment that opens a menu over a bottom hero app strip.
 #[derive(Default)]
 struct PowerProbe {
     actions: Vec<DeviceAction>,
     open: bool,
+    tile_clicks: usize,
+    tile_right_clicks: usize,
+    tile_menu_open: bool,
+    launcher_open: bool,
 }
 
 impl Render for PowerProbe {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.open;
+        let tile_menu_open = self.tile_menu_open;
+        let launcher_open = self.launcher_open;
         let actions = device_actions(
             true,
             PowerSegment::Online,
@@ -254,30 +428,91 @@ impl Render for PowerProbe {
             window,
             cx,
             |probe, action, _, _| {
-                // As the real view, choosing a power action closes the menu.
-                if matches!(action, DeviceAction::PowerShutdown | DeviceAction::PowerSleep | DeviceAction::PowerOn) {
+                if matches!(
+                    action,
+                    DeviceAction::PowerShutdown | DeviceAction::PowerSleep | DeviceAction::PowerOn
+                ) {
                     probe.open = false;
                 }
                 probe.actions.push(action);
             },
             |probe, _, cx| {
+                if !probe.open {
+                    probe.tile_menu_open = false;
+                    probe.launcher_open = false;
+                }
                 probe.open = !probe.open;
                 cx.notify();
             },
         );
-        // As in the hero card, the bar sits at the bottom, with room above
-        // for the menu; the dismiss layer covers the empty area above it.
+        // Simulate hero app tiles positioned right above the action bar, directly under
+        // the upward-opening power dropdown.
+        let hero_tiles = div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .items_end()
+            .justify_between()
+            .px(px(14.))
+            .pb(px(12.))
+            .child(
+                div()
+                    .id("probe-tile-left")
+                    .w(px(148.))
+                    .h(px(86.))
+                    .on_click(cx.listener(|this, _, _, _| this.tile_clicks += 1))
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.tile_right_clicks += 1;
+                            this.tile_menu_open = true;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("probe-tile-under-power")
+                    .w(px(220.))
+                    .h(px(86.))
+                    .on_click(cx.listener(|this, _, _, _| this.tile_clicks += 1))
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.tile_right_clicks += 1;
+                            this.tile_menu_open = true;
+                            cx.notify();
+                        }),
+                    ),
+            );
+
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if this.open && ev.keystroke.key == "escape" {
-                    this.open = false;
-                    cx.notify();
+                if ev.keystroke.key == "escape" {
+                    let closed = if this.tile_menu_open {
+                        this.tile_menu_open = false;
+                        true
+                    } else if this.launcher_open {
+                        this.launcher_open = false;
+                        true
+                    } else if this.open {
+                        this.open = false;
+                        true
+                    } else {
+                        false
+                    };
+                    if closed {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }
             }))
+            .child(hero_tiles)
+            .child(actions)
             .when(open, |root| {
                 root.child(
                     div()
@@ -285,15 +520,161 @@ impl Render for PowerProbe {
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open = false;
-                            cx.notify();
-                        })),
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open = false;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open = false;
+                                cx.notify();
+                            }),
+                        ),
                 )
             })
-            .child(div().flex_1())
-            .child(actions)
+            .when(tile_menu_open, |root| {
+                root.child(
+                    div()
+                        .id("probe-tile-menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.tile_menu_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
+            .when(launcher_open, |root| {
+                root.child(
+                    div()
+                        .id("probe-launcher-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.launcher_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
     }
+}
+
+#[test]
+fn power_menu_over_app_tiles_blocks_click_through_in_both_directions() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| PowerProbe::default());
+    let width = 646.;
+    cx.simulate_resize(size(px(width), px(300.)));
+    cx.run_until_parked();
+    let power_point = point(px(width * 0.7), px(268.));
+    let left_tile_point = point(px(80.), px(180.));
+    let menu_item_over_tile = point(px(width * 0.8 - 110.), px(166.));
+
+    // 1. Open power menu -> clicking a menu item over the app tile triggers shutdown
+    //    and NEVER clicks through to the tile underneath.
+    cx.simulate_mouse_move(power_point, None, Modifiers::none());
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |p, _| assert!(p.open));
+
+    cx.simulate_click(menu_item_over_tile, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |p, _| {
+        assert!(!p.open);
+        assert_eq!(p.actions, [DeviceAction::PowerShutdown]);
+        assert_eq!(p.tile_clicks, 0, "power menu item click must not hit tile underneath");
+    });
+
+    // 2. Reopen power menu -> clicking outside directly over an app tile ONLY closes
+    //    the power menu and NEVER clicks through to the tile underneath.
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |p, _| assert!(p.open));
+
+    cx.simulate_click(left_tile_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |p, _| {
+        assert!(!p.open);
+        assert_eq!(p.tile_clicks, 0, "outside click must only close power menu, not click tile");
+    });
+
+    // 3. Reopen power menu -> right-clicking an app tile ONLY closes power menu without opening tile menu.
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        position: left_tile_point,
+        button: gpui_kit::MouseButton::Right,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |p, _| {
+        assert!(!p.open);
+        assert_eq!(p.tile_right_clicks, 0);
+        assert!(!p.tile_menu_open);
+    });
+
+    // 4. App tile context menu open -> clicking directly on the power button ONLY closes
+    //    the tile context menu and does NOT open the power menu.
+    view.update(cx, |p, cx| {
+        p.tile_menu_open = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |p, _| {
+        assert!(!p.tile_menu_open);
+        assert!(!p.open, "tile context menu backdrop must block clicking power button");
+    });
+
+    // 5. Launcher modal open -> clicking directly on the power button ONLY closes the
+    //    launcher modal and does NOT open the power menu.
+    view.update(cx, |p, cx| {
+        p.launcher_open = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |p, _| {
+        assert!(!p.launcher_open);
+        assert!(!p.open, "launcher modal backdrop must block clicking power button");
+    });
+
+    // 6. Escape closes only the currently open layer.
+    view.update(cx, |p, cx| {
+        p.open = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let esc = cx.update(|_, cx| Keystroke::parse_with_os("escape", cx.platform_info().os).unwrap());
+    cx.simulate_event(KeyDownEvent {
+        keystroke: esc.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke: esc });
+    cx.run_until_parked();
+    view.read_with(cx, |p, _| assert!(!p.open));
 }
 
 #[test]

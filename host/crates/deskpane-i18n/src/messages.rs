@@ -5037,6 +5037,66 @@ message!(remote_app_favorite_remove,
     "Remove from favorites",
     "取消常用",
     "取消常用");
+message!(remote_apps_launcher_title,
+    "Launch Remote App",
+    "启动远程应用",
+    "啟動遠端應用程式");
+message!(remote_apps_launcher_search_placeholder,
+    "Search apps…",
+    "搜索应用…",
+    "搜尋應用程式…");
+message!(remote_apps_search_empty,
+    "No matching apps",
+    "未找到匹配的应用",
+    "找不到符合的應用程式");
+message!(remote_app_launching,
+    "Launching…",
+    "启动中…",
+    "啟動中…");
+message!(remote_app_launch_failed_retry,
+    "Failed · Retry",
+    "启动失败 · 重试",
+    "啟動失敗 · 重試");
+message!(remote_app_unavailable,
+    "Unavailable",
+    "不可用",
+    "無法使用");
+message!(remote_app_restricted,
+    "Restricted",
+    "受限",
+    "受限");
+message!(remote_app_minimized_short,
+    "Minimized",
+    "已最小化",
+    "已最小化");
+message!(remote_app_open,
+    "Open",
+    "打开",
+    "開啟");
+message!(remote_app_retry,
+    "Retry",
+    "重试",
+    "重試");
+message!(remote_app_open_tile(name: Display),
+    "Open {name}",
+    "打开 {name}",
+    "開啟 {name}");
+message!(remote_app_launch_tile(name: Display),
+    "Launch {name}",
+    "启动 {name}",
+    "啟動 {name}");
+message!(remote_app_favorite_add_for(name: Display),
+    "Pin {name} to favorites",
+    "收藏 {name}",
+    "收藏 {name}");
+message!(remote_app_favorite_remove_for(name: Display),
+    "Remove {name} from favorites",
+    "取消收藏 {name}",
+    "取消收藏 {name}");
+message!(app_snapshot_busy,
+    "App preview snapshots are busy; try again shortly",
+    "应用预览快照正忙，请稍后重试",
+    "應用程式預覽快照正忙，請稍後重試");
 message!(remote_app_disconnect,
     "Disconnect",
     "断开连接",

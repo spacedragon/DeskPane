@@ -10,7 +10,10 @@ pub mod priority;
 mod preview;
 pub mod remote_app;
 pub mod session_key;
-pub use preview::FrostedPreview;
+pub use preview::{
+    FrostedPreview, PreviewImage, PREVIEW_IMAGE_MAX_HEIGHT, PREVIEW_IMAGE_MAX_PNG_BYTES,
+    PREVIEW_IMAGE_MAX_WIDTH, PREVIEW_IMAGE_MIN_HEIGHT, PREVIEW_IMAGE_MIN_WIDTH,
+};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_BYTES: usize = 131_072; // 128 KiB
@@ -73,10 +76,12 @@ pub use remote_app::{
     map_normalized_to_window_virtual_desktop, validate_opaque_remote_id,
     validate_remote_app_resize, validate_remote_app_stream_id, AppCatalogWelcome,
     RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppFocus, RemoteAppLifecycleState,
-    RemoteAppMove, RemoteAppQuit, RemoteAppQuitResult, RemoteAppResize, RemoteAppStateUpdate,
-    RemoteAppTarget, RemoteAppWelcome, RemoteAppsList, RemoteWindowInfo, RemoteWindowRect,
-    REMOTE_APP_MAX_CATALOG_ENTRIES, REMOTE_APP_MAX_HEIGHT, REMOTE_APP_MAX_ID_BYTES,
+    RemoteAppMove, RemoteAppQuit, RemoteAppQuitResult, RemoteAppResize, RemoteAppSnapshot,
+    RemoteAppSnapshotRequest, RemoteAppStateUpdate, RemoteAppTarget, RemoteAppWelcome,
+    RemoteAppsList, RemoteWindowInfo, RemoteWindowRect, REMOTE_APP_MAX_CATALOG_ENTRIES,
+    REMOTE_APP_MAX_HEIGHT, REMOTE_APP_MAX_ID_BYTES, REMOTE_APP_MAX_SNAPSHOT_WINDOWS,
     REMOTE_APP_MAX_STREAM_ID, REMOTE_APP_MAX_TEXT_BYTES, REMOTE_APP_MAX_WIDTH,
     REMOTE_APP_MAX_WINDOWS, REMOTE_APP_MIN_HEIGHT, REMOTE_APP_MIN_STREAM_ID,
-    REMOTE_APP_MIN_WIDTH,
+    REMOTE_APP_MIN_WIDTH, REMOTE_APP_SNAPSHOT_MAX_HEIGHT, REMOTE_APP_SNAPSHOT_MAX_PNG_BYTES,
+    REMOTE_APP_SNAPSHOT_MAX_WIDTH,
 };

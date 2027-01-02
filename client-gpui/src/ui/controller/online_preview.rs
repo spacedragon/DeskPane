@@ -9,7 +9,7 @@ use crate::transport::{
     client::shared_runtime,
     snapshot::{self, SnapshotError},
 };
-use deskpane_protocol::FrostedPreview;
+use deskpane_protocol::DesktopSnapshot;
 use gpui_kit::{App, Context, RenderImage};
 use std::{
     collections::HashMap,
@@ -162,7 +162,7 @@ impl OnlinePreviews {
         &mut self,
         host_id: &str,
         request: u64,
-        answer: Result<Option<FrostedPreview>, SnapshotError>,
+        answer: Result<Option<DesktopSnapshot>, SnapshotError>,
         now: Instant,
         time: SystemTime,
     ) {
@@ -173,10 +173,10 @@ impl OnlinePreviews {
             return;
         }
         match answer {
-            Ok(preview) => {
+            Ok(snapshot) => {
                 period.failed = false;
-                if let Some(preview) = preview {
-                    period.image = Some((last_picture::render(&preview), time));
+                if let Some(snapshot) = snapshot {
+                    period.image = Some((last_picture::render_snapshot(&snapshot), time));
                     tracing::info!("blurred desktop preview ready");
                 }
                 period.check_at.get_or_insert(now + REPEAT);
@@ -247,6 +247,7 @@ impl AppController {
 
     pub(in crate::ui) fn host_offline(&mut self, host_id: &str) {
         self.previews.offline(host_id);
+        self.remote_app_manager.clear_host_live_catalog(host_id);
     }
 
     pub(super) fn watch_pairing_refusals(
@@ -452,8 +453,17 @@ mod tests {
         }
     }
 
-    fn field() -> FrostedPreview {
-        FrostedPreview::from_bgra(128, 80, 512, &[200; 128 * 80 * 4]).unwrap()
+    fn field() -> DesktopSnapshot {
+        DesktopSnapshot {
+            preview: deskpane_protocol::FrostedPreview::from_bgra(
+                128,
+                80,
+                512,
+                &[200; 128 * 80 * 4],
+            )
+            .unwrap(),
+            image: None,
+        }
     }
 
     /// Online with a preview.

@@ -343,7 +343,7 @@ Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabili
 
 `hello.session = { "kind": "snapshot" }` asks for one blurred still of the display that a session would show first. There is no `welcome`. The Host answers with one message and ends the connection:
 
-- `desktop_snapshot`: `{ "preview" }`, a string of `frost1:` and 240 bytes in Base64: 16 × 10 color cells in RGB444. The Host averages and blurs the desktop before sending. There is no other format to ask for.
+- `desktop_snapshot`: `{ "preview", "image" }`, where `preview` is always a `frost1:` string (16 × 10 RGB444 color field for backward compatibility with older clients) and optional `image` is a lightly-frosted PNG (`{ "width", "height", "png_base64" }`, up to 480 × 300 and 64 KiB) sent when the client advertises `capabilities.desktop_preview_image`. The Host applies a single light blur before sending; clients render it without a second blur. Older Hosts omit `image`.
 - `error` with `snapshot_unavailable` (the ordinary desktop is locked, blank or not shown, or this device asked less than 10 seconds ago), `control_disabled` (remote access is off), `unauthorized` (unverified or unpaired) or `unsupported`.
 
 A client with a still uses `hello.session = { "kind": "check_snapshot" }` to recheck authorization about once a minute while the window is visible. The Host answers `snapshot_allowed` or an error. A client can also send this check when a transfer disconnects before the final refusal is read. This check cannot acquire an image and does not consume the capture allowance.
@@ -557,12 +557,13 @@ QUIC, has proven the key behind its ID.
 
 ### 11. Remote Single-Application Sessions
 
-Both `remote_apps` and `remote_app_audio` are optional capabilities in `Capabilities` (absent means `false`). Existing peers omit these fields and remain fully compatible. Only paired app clients (`Access::App`) are authorized; temporary guests and paired browsers are refused.
+Both `remote_apps`, `remote_app_audio`, and `remote_app_snapshots` are optional capabilities in `Capabilities` (absent means `false`). Existing peers omit these fields and remain fully compatible. Only paired app clients (`Access::App`) are authorized; temporary guests and paired browsers are refused.
 
 - **Catalog session** (`hello.session = { "kind": "app_catalog" }`):
   - Uses its own authenticated connection without occupying the desktop control slot.
   - `welcome.app_catalog`: `{ "session_id", "apps": [RemoteAppEntry], "windows": [RemoteWindowInfo] }`.
   - Clients refresh the catalog and running window list with `list_remote_apps`, answered by `remote_apps_list`.
+  - When `welcome.capabilities.remote_app_snapshots` is `true`, clients may send `capture_remote_app_snapshots` (`{ "window_ids": [...] }`, capped at 16 opaque window IDs) to receive one lightly-frosted static PNG (`remote_app_snapshot`: `{ "window_id", "image": optional PreviewImage }`, up to 280 × 180 and 32 KiB) per window, followed by `remote_app_snapshots_done`. Capture concurrency is bounded to one batch at a time on the Host, skips minimized/protected/elevated windows cleanly (`image: null`) without bypassing OS protection, and re-verifies authorization before and after each capture. Older Hosts omit `remote_app_snapshots`; clients skip snapshot requests and render placeholders.
   - `RemoteAppEntry.app_id` and `RemoteWindowInfo.window_id` are opaque Host-issued identifiers. Clients never supply raw file paths, executable names, or command-line arguments.
 - **Single-application session** (`hello.session = { "kind": "remote_app", "target": { "mode": "launch", "app_id" } | { "mode": "attach", "window_id" }, "stream_id": optional u16 }`):
   - Every attached or launched independent main window uses its own connection and session (ADR-0002), with a unique `stream_id` in `1..=65534`.

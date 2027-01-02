@@ -138,6 +138,10 @@ pub struct RemoteAppEvents {
 }
 
 impl RemoteAppEvents {
+    pub(crate) fn push_front(&self, event: RemoteAppSessionEvent) {
+        self.queue.lock().push_front(event);
+    }
+
     pub async fn recv(&self) -> Result<RemoteAppSessionEvent, async_channel::RecvError> {
         loop {
             if let Some(event) = self.queue.lock().pop_front() {

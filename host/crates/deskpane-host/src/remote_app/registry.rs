@@ -159,12 +159,56 @@ impl Default for Inner {
     }
 }
 
-#[derive(Clone, Default)]
+/// Maximum number of concurrent hung/in-flight blocking snapshot threads allowed
+/// on the Host. Each blocking task owns one permit until it actually returns,
+/// so a single hung window never blocks other windows and repeated refreshes can
+/// never accumulate unbounded threads or bitmaps.
+pub const REMOTE_APP_MAX_SNAPSHOT_WORKERS: usize = 2;
+
+#[derive(Clone)]
 pub struct RemoteAppRegistry {
     // An OS pointer callback can synchronously initiate a takeover. Never
     // hold inner or the input tracker while repositioning the pointer.
     handoff_mu: Arc<parking_lot::ReentrantMutex<()>>,
     inner: Arc<Mutex<Inner>>,
+    /// Bounds concurrent remote-app static window snapshot batches to 1 at a time.
+    snapshot_slot: Arc<tokio::sync::Semaphore>,
+    /// Permits owned by individual blocking window-capture tasks so hung calls
+    /// stay strictly bounded without starving healthy windows.
+    snapshot_workers: Arc<tokio::sync::Semaphore>,
+    /// Windows with an active blocking capture task. Registered when the
+    /// `SnapshotWorkerGuard` is created (before spawning) and removed strictly
+    /// on `Drop`, so a completion racing with a timeout can never leak a stale
+    /// marker.
+    in_flight_snapshot_windows: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Default for RemoteAppRegistry {
+    fn default() -> Self {
+        Self {
+            handoff_mu: Arc::new(parking_lot::ReentrantMutex::new(())),
+            inner: Arc::new(Mutex::new(Inner::default())),
+            snapshot_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            snapshot_workers: Arc::new(tokio::sync::Semaphore::new(
+                REMOTE_APP_MAX_SNAPSHOT_WORKERS,
+            )),
+            in_flight_snapshot_windows: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+}
+
+/// Moved into each blocking window-capture task so both the worker permit and
+/// the in-flight window registration are tied strictly to the task's lifetime.
+pub struct SnapshotWorkerGuard {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    in_flight_windows: Arc<Mutex<HashSet<String>>>,
+    window_id: String,
+}
+
+impl Drop for SnapshotWorkerGuard {
+    fn drop(&mut self) {
+        self.in_flight_windows.lock().unwrap().remove(&self.window_id);
+    }
 }
 
 pub struct AppCatalogGuard {
@@ -202,6 +246,45 @@ impl RemoteAppRegistry {
 
     pub fn active_app_count(&self) -> usize {
         self.inner.lock().unwrap().apps.len()
+    }
+
+    pub fn snapshot_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        self.snapshot_slot.clone()
+    }
+
+    pub fn snapshot_worker_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        self.snapshot_workers.clone()
+    }
+
+    pub fn is_snapshot_window_in_flight(&self, window_id: &str) -> bool {
+        self.in_flight_snapshot_windows
+            .lock()
+            .unwrap()
+            .contains(window_id)
+    }
+
+    /// Atomically registers `window_id` as in-flight before the blocking task
+    /// is spawned. Returns `None` (releasing `permit`) if a capture for that
+    /// window is already running.
+    pub fn try_begin_snapshot_worker(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        window_id: String,
+    ) -> Option<SnapshotWorkerGuard> {
+        let inserted = self
+            .in_flight_snapshot_windows
+            .lock()
+            .unwrap()
+            .insert(window_id.clone());
+        if !inserted {
+            drop(permit);
+            return None;
+        }
+        Some(SnapshotWorkerGuard {
+            _permit: permit,
+            in_flight_windows: self.in_flight_snapshot_windows.clone(),
+            window_id,
+        })
     }
 
     fn publish_grants(inner: &mut Inner) {

@@ -3208,6 +3208,7 @@ async fn handle_control_session<S>(
         audio_stream: hello.capabilities.audio_stream && supports_audio_stream,
         video_visibility: visibility,
         frosted_preview,
+        desktop_preview_image: false,
         hevc_recovery: supports_hevc_recovery && independent,
         desktop_input: independent,
         gpui_bt601_surface: hello.capabilities.gpui_bt601_surface && supports_video_stream,
@@ -3226,6 +3227,9 @@ async fn handle_control_session<S>(
         remote_app_audio: access == Access::App
             && hello.capabilities.remote_app_audio
             && runtime.remote_app_backend.process_audio_supported(),
+        remote_app_snapshots: access == Access::App
+            && hello.capabilities.remote_app_snapshots
+            && runtime.remote_app_backend.supported(),
         power: access == Access::App && hello.capabilities.power && crate::power::SystemPower::supported(),
         local_synced_cursor,
     };

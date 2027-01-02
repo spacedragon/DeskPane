@@ -1799,15 +1799,117 @@ fn a_snapshot_is_only_a_blurred_field_and_its_request_is_unknown_to_older_hosts(
     assert!(serde_json::from_str::<SessionRequest>(r#"{"kind":"future"}"#).is_err());
 
     let preview = FrostedPreview::from_bgra(128, 80, 512, &[90; 128 * 80 * 4]).unwrap();
-    let message = WireMessage::v1(MessageBody::DesktopSnapshot(DesktopSnapshot { preview }));
+    let message = WireMessage::v1(MessageBody::DesktopSnapshot(DesktopSnapshot {
+        preview,
+        image: None,
+    }));
     let json = serde_json::to_string(&message).unwrap();
     assert!(json.len() < 500 && json.contains(&preview.encode()));
+    assert!(!json.contains("\"image\""), "legacy snapshots omit image field");
     assert_eq!(serde_json::from_str::<WireMessage>(&json).unwrap(), message);
     // A picture file or an unknown format is no answer at all.
     for other in ["/9j/4AAQSkZJRg==", &preview.encode().replace("frost1:", "frost2:")] {
         let json = json.replace(&preview.encode(), other);
         assert!(serde_json::from_str::<WireMessage>(&json).is_err());
     }
+}
+
+#[test]
+fn preview_image_and_remote_app_snapshots_are_backward_compatible_and_bounded() {
+    use deskpane_protocol::{
+        Capabilities, DesktopSnapshot, FrostedPreview, PreviewImage, RemoteAppSnapshot,
+        RemoteAppSnapshotRequest, REMOTE_APP_MAX_SNAPSHOT_WINDOWS,
+        REMOTE_APP_SNAPSHOT_MAX_PNG_BYTES,
+    };
+
+    // Older peers omit desktop_preview_image and remote_app_snapshots.
+    let legacy_caps: Capabilities = serde_json::from_value(serde_json::json!({
+        "keyboard": true,
+        "mouse_absolute": true,
+        "mouse_relative": false,
+        "clipboard_text": true
+    }))
+    .unwrap();
+    assert!(!legacy_caps.desktop_preview_image);
+    assert!(!legacy_caps.remote_app_snapshots);
+
+    // Older DesktopSnapshot JSON without `image` still parses cleanly.
+    let preview = FrostedPreview::from_bgra(128, 80, 512, &[90; 128 * 80 * 4]).unwrap();
+    let legacy_snap: WireMessage = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "type": "desktop_snapshot",
+        "payload": { "preview": preview.encode() }
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_snap.body,
+        MessageBody::DesktopSnapshot(DesktopSnapshot {
+            preview,
+            image: None,
+        })
+    );
+
+    // Valid PNG header + bounded dimensions round-trip cleanly.
+    let fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let image = PreviewImage::from_png_bytes(280, 180, fake_png).unwrap();
+    let desktop_with_image = WireMessage::v1(MessageBody::DesktopSnapshot(DesktopSnapshot {
+        preview,
+        image: Some(image.clone()),
+    }));
+    let encoded = encode_frame(&desktop_with_image).unwrap();
+    assert_eq!(decode_frame(&encoded).unwrap(), desktop_with_image);
+
+    // Non-PNG bytes or oversized dimensions are rejected.
+    assert!(PreviewImage::from_png_bytes(280, 180, b"\xff\xd8\xff\xe0jpeg").is_err());
+    assert!(PreviewImage::from_png_bytes(481, 300, fake_png).is_err());
+    assert!(PreviewImage::from_png_bytes(31, 180, fake_png).is_err());
+
+    // Remote app snapshot request enforces window count and opaque ID validation.
+    let valid_req = WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+        RemoteAppSnapshotRequest {
+            window_ids: (0..REMOTE_APP_MAX_SNAPSHOT_WINDOWS)
+                .map(|i| format!("win:000010{i:02}:4100:1"))
+                .collect(),
+        },
+    ));
+    assert!(valid_req.validate().is_ok());
+
+    let too_many = WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+        RemoteAppSnapshotRequest {
+            window_ids: (0..=REMOTE_APP_MAX_SNAPSHOT_WINDOWS)
+                .map(|i| format!("win:000010{i:02}:4100:1"))
+                .collect(),
+        },
+    ));
+    assert!(too_many.validate().is_err());
+
+    let bad_id = WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+        RemoteAppSnapshotRequest {
+            window_ids: vec!["../escape".into()],
+        },
+    ));
+    assert!(bad_id.validate().is_err());
+
+    // Remote app snapshot enforces tighter dimensions & PNG byte limit than desktop preview.
+    let ok_app_snap = WireMessage::v1(MessageBody::RemoteAppSnapshot(RemoteAppSnapshot {
+        window_id: "win:00001000:4100:1".into(),
+        image: Some(image),
+    }));
+    assert!(ok_app_snap.validate().is_ok());
+
+    let too_wide_app_snap = WireMessage::v1(MessageBody::RemoteAppSnapshot(RemoteAppSnapshot {
+        window_id: "win:00001000:4100:1".into(),
+        image: Some(PreviewImage::from_png_bytes(480, 300, fake_png).unwrap()),
+    }));
+    assert!(too_wide_app_snap.validate().is_err());
+
+    let mut huge_png = fake_png.to_vec();
+    huge_png.resize(REMOTE_APP_SNAPSHOT_MAX_PNG_BYTES + 1, 0);
+    let too_big_app_snap = WireMessage::v1(MessageBody::RemoteAppSnapshot(RemoteAppSnapshot {
+        window_id: "win:00001000:4100:1".into(),
+        image: Some(PreviewImage::from_png_bytes(280, 180, &huge_png).unwrap()),
+    }));
+    assert!(too_big_app_snap.validate().is_err());
 }
 
 #[test]

@@ -200,6 +200,20 @@ impl DesktopBackend for WindowsDesktopBackend {
         deskpane_media_win::capture::still::frosted(display_id)
     }
 
+    fn preview_snapshot(
+        &self,
+        display_id: &str,
+    ) -> Result<deskpane_protocol::DesktopSnapshot, String> {
+        let frame = deskpane_media_win::capture::still::capture(display_id)?;
+        crate::preview::desktop_snapshot_from_bgra(
+            frame.width,
+            frame.height,
+            frame.width as usize * 4,
+            &frame.bgra,
+        )
+        .ok_or_else(|| format!("blurring failed for {display_id}"))
+    }
+
     fn wake_displays(&self) {
         // The pointer moves by one pixel and back.
         for dx in [1, -1] {

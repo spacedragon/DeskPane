@@ -227,6 +227,418 @@ async fn catalog_lists_authorized_apps_and_rejects_browser_clients() {
 }
 
 #[tokio::test]
+async fn remote_app_snapshots_skip_minimized_protected_elevated_and_enforce_concurrency() {
+    use deskpane_host::remote_app::WindowNode;
+    use deskpane_protocol::{RemoteAppSnapshotRequest, RemoteWindowRect};
+
+    let (rt, mock_apps, _) = make_runtime();
+    let base_node = |hwnd: u64, pid: u32, title: &str| WindowNode {
+        hwnd,
+        pid,
+        thread_id: 1,
+        owner_hwnd: 0,
+        root_owner_hwnd: 0,
+        class_name: "TestWin".into(),
+        is_popup: false,
+        is_tool_window: false,
+        is_app_window: true,
+        is_visible: true,
+        is_minimized: false,
+        is_cloaked: false,
+        is_elevated: false,
+        is_protected: false,
+        rect: RemoteWindowRect {
+            x: 100,
+            y: 100,
+            width: 800,
+            height: 500,
+        },
+        title: title.into(),
+        app_name: title.into(),
+        dpi_scale: 1.0,
+    };
+
+    let min_id = mock_apps.add_window(
+        WindowNode {
+            is_minimized: true,
+            ..base_node(0x1100, 4101, "MinimizedApp")
+        },
+        Some("app:calculator".into()),
+    );
+    let prot_id = mock_apps.add_window(
+        WindowNode {
+            is_protected: true,
+            ..base_node(0x1200, 4102, "ProtectedApp")
+        },
+        None,
+    );
+    let elev_id = mock_apps.add_window(
+        WindowNode {
+            is_elevated: true,
+            ..base_node(0x1300, 4103, "ElevatedApp")
+        },
+        None,
+    );
+
+    let mut client = spawn_session(rt.clone());
+    write_message(
+        &mut client,
+        &app_hello("mac-a", "tok-a", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(welcome) = recv(&mut client).await else {
+        panic!("expected Welcome");
+    };
+    assert!(welcome.capabilities.remote_app_snapshots);
+
+    // Request normal, duplicate, minimized, protected, and elevated windows.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec![
+                    "win:00001000:4100:1".into(),
+                    "win:00001000:4100:1".into(), // deduplicated
+                    min_id.clone(),
+                    prot_id.clone(),
+                    elev_id.clone(),
+                ],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+
+    let mut got = std::collections::HashMap::new();
+    loop {
+        match recv(&mut client).await {
+            MessageBody::RemoteAppSnapshot(snap) => {
+                assert!(
+                    got.insert(snap.window_id.clone(), snap.image).is_none(),
+                    "duplicate window_id must be deduplicated"
+                );
+            }
+            MessageBody::RemoteAppSnapshotsDone => break,
+            other => panic!("unexpected snapshot reply: {other:?}"),
+        }
+    }
+    assert_eq!(got.len(), 4);
+    assert!(got["win:00001000:4100:1"].is_some(), "normal window should have snapshot");
+    assert!(got[&min_id].is_none(), "minimized window must have no snapshot");
+    assert!(got[&prot_id].is_none(), "protected window must have no snapshot");
+    assert!(got[&elev_id].is_none(), "elevated window must have no snapshot");
+
+    // Holding the single snapshot concurrency permit causes a second request to
+    // return a non-fatal SnapshotUnavailable error rather than piling up captures.
+    let held_permit = rt.remote_apps.snapshot_semaphore().acquire_owned().await.unwrap();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec!["win:00001000:4100:1".into()],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    match recv(&mut client).await {
+        MessageBody::Error(err) => {
+            assert_eq!(err.code, ErrorCode::SnapshotUnavailable);
+            assert!(!err.fatal);
+        }
+        other => panic!("expected non-fatal SnapshotUnavailable when busy, got {other:?}"),
+    }
+    drop(held_permit);
+
+    // Revoking the paired client immediately ends the open catalog session and
+    // blocks any new catalog/snapshot connection.
+    rt.revoke_client("mac-a").await.unwrap();
+    let mut after_revoke = spawn_session(rt.clone());
+    write_message(
+        &mut after_revoke,
+        &app_hello("mac-a", "tok-a", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+    match recv(&mut after_revoke).await {
+        MessageBody::Error(err) => {
+            assert_eq!(err.code, ErrorCode::Unauthorized);
+            assert!(err.fatal);
+        }
+        other => panic!("expected fatal Unauthorized after revoke, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn hung_window_snapshot_keeps_permit_skips_reentry_and_allows_other_windows() {
+    use deskpane_host::remote_app::WindowNode;
+    use deskpane_protocol::{RemoteAppSnapshotRequest, RemoteWindowRect};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let (rt, mock_apps, _) = make_runtime();
+    let make_node = |hwnd: u64, pid: u32, title: &str| WindowNode {
+        hwnd,
+        pid,
+        thread_id: 1,
+        owner_hwnd: 0,
+        root_owner_hwnd: 0,
+        class_name: "TestWin".into(),
+        is_popup: false,
+        is_tool_window: false,
+        is_app_window: true,
+        is_visible: true,
+        is_minimized: false,
+        is_cloaked: false,
+        is_elevated: false,
+        is_protected: false,
+        rect: RemoteWindowRect {
+            x: 100,
+            y: 100,
+            width: 800,
+            height: 500,
+        },
+        title: title.into(),
+        app_name: title.into(),
+        dpi_scale: 1.0,
+    };
+
+    let hung1 = mock_apps.add_window(make_node(0x2100, 5101, "HungOne"), None);
+    let hung2 = mock_apps.add_window(make_node(0x2200, 5102, "HungTwo"), None);
+    let healthy = mock_apps.add_window(make_node(0x2300, 5103, "HealthyApp"), None);
+
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_hook = release.clone();
+    let hung1_match = hung1.clone();
+    let hung2_match = hung2.clone();
+    *mock_apps.on_snapshot.lock().unwrap() = Some(Arc::new(move |wid: &str| {
+        if wid == hung1_match || wid == hung2_match {
+            let (lock, cv) = &*release_hook;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+        }
+    }));
+
+    let mut client = spawn_session(rt.clone());
+    write_message(
+        &mut client,
+        &app_hello("mac-a", "tok-a", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(recv(&mut client).await, MessageBody::Welcome(_)));
+
+    // 1. One hung window times out with `None`, yet the healthy window in the same batch succeeds.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec![hung1.clone(), healthy.clone()],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    let mut got = std::collections::HashMap::new();
+    loop {
+        match recv(&mut client).await {
+            MessageBody::RemoteAppSnapshot(snap) => {
+                got.insert(snap.window_id, snap.image);
+            }
+            MessageBody::RemoteAppSnapshotsDone => break,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(got[&hung1].is_none(), "hung window must time out cleanly");
+    assert!(
+        got[&healthy].is_some(),
+        "healthy window must still get snapshot while one window is hung"
+    );
+    assert!(rt.remote_apps.is_snapshot_window_in_flight(&hung1));
+    assert_eq!(rt.remote_apps.snapshot_worker_semaphore().available_permits(), 1);
+
+    // 2. Repeated refresh skips the already-stuck window without spawning another blocking call.
+    mock_apps.state.lock().unwrap().snapshot_calls.clear();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec![hung1.clone(), healthy.clone()],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    got.clear();
+    loop {
+        match recv(&mut client).await {
+            MessageBody::RemoteAppSnapshot(snap) => {
+                got.insert(snap.window_id, snap.image);
+            }
+            MessageBody::RemoteAppSnapshotsDone => break,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(got[&hung1].is_none());
+    assert!(got[&healthy].is_some());
+    assert_eq!(
+        mock_apps.state.lock().unwrap().snapshot_calls,
+        vec![healthy.clone()],
+        "stuck window must not be re-entered while its blocking call is still hung"
+    );
+
+    // 3. A second distinct hung window fills the bounded worker cap (2), preventing a 3rd
+    //    blocking thread from spawning while both permits are occupied.
+    mock_apps.state.lock().unwrap().snapshot_calls.clear();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec![hung2.clone(), healthy.clone()],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    got.clear();
+    loop {
+        match recv(&mut client).await {
+            MessageBody::RemoteAppSnapshot(snap) => {
+                got.insert(snap.window_id, snap.image);
+            }
+            MessageBody::RemoteAppSnapshotsDone => break,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(got[&hung2].is_none());
+    assert!(
+        got[&healthy].is_none(),
+        "once all bounded worker permits are held by stuck captures, no extra thread is spawned"
+    );
+    assert_eq!(rt.remote_apps.snapshot_worker_semaphore().available_permits(), 0);
+    assert_eq!(mock_apps.state.lock().unwrap().snapshot_calls, vec![hung2.clone()]);
+
+    // 4. Unblock the stuck threads -> permits and stuck markers clean up automatically.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while rt.remote_apps.snapshot_worker_semaphore().available_permits() < 2
+        || rt.remote_apps.is_snapshot_window_in_flight(&hung1)
+        || rt.remote_apps.is_snapshot_window_in_flight(&hung2)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "permits did not clean up");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // 5. After unblock, previously hung windows capture cleanly again on the next refresh.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec![hung1.clone()],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    got.clear();
+    loop {
+        match recv(&mut client).await {
+            MessageBody::RemoteAppSnapshot(snap) => {
+                got.insert(snap.window_id, snap.image);
+            }
+            MessageBody::RemoteAppSnapshotsDone => break,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(
+        got[&hung1].is_some(),
+        "recovered window must capture cleanly once its worker guard drops"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_worker_guard_drop_at_timeout_race_never_leaks_in_flight_marker() {
+    use deskpane_host::remote_app::registry::{REMOTE_APP_MAX_SNAPSHOT_WORKERS, RemoteAppRegistry};
+
+    let registry = RemoteAppRegistry::new();
+    let wid = "win:00003000:6000:1".to_string();
+
+    // 1. Registering the guard marks the window in-flight immediately (before spawning),
+    //    and a concurrent duplicate registration is rejected while releasing its permit.
+    let p1 = registry
+        .snapshot_worker_semaphore()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let guard = registry
+        .try_begin_snapshot_worker(p1, wid.clone())
+        .expect("first registration must succeed");
+    assert!(registry.is_snapshot_window_in_flight(&wid));
+    assert_eq!(
+        registry.snapshot_worker_semaphore().available_permits(),
+        REMOTE_APP_MAX_SNAPSHOT_WORKERS - 1
+    );
+
+    let p2 = registry
+        .snapshot_worker_semaphore()
+        .acquire_owned()
+        .await
+        .unwrap();
+    assert!(
+        registry.try_begin_snapshot_worker(p2, wid.clone()).is_none(),
+        "duplicate registration for an in-flight window must be rejected"
+    );
+    assert_eq!(
+        registry.snapshot_worker_semaphore().available_permits(),
+        REMOTE_APP_MAX_SNAPSHOT_WORKERS - 1,
+        "rejected registration must release its permit immediately"
+    );
+
+    // 2. Simulate the blocking task finishing right at the timeout boundary:
+    //    the timeout expires just as the blocking task drops its guard.
+    //    Because registration is strictly tied to guard creation/Drop (no post-timeout
+    //    mark call), the window is immediately clear for subsequent snapshots.
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::task::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        drop(guard);
+        let _ = done_tx.send(());
+    });
+    let timed_out = tokio::time::timeout(Duration::from_millis(15), handle)
+        .await
+        .is_err();
+    assert!(timed_out, "caller observed timeout while blocking task was running");
+    done_rx.await.unwrap();
+
+    assert!(
+        !registry.is_snapshot_window_in_flight(&wid),
+        "dropping guard after timeout must leave zero stale in-flight marker"
+    );
+    assert_eq!(
+        registry.snapshot_worker_semaphore().available_permits(),
+        REMOTE_APP_MAX_SNAPSHOT_WORKERS
+    );
+
+    // 3. Subsequent capture for the same window can begin immediately.
+    let p3 = registry
+        .snapshot_worker_semaphore()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let next_guard = registry
+        .try_begin_snapshot_worker(p3, wid.clone())
+        .expect("window must be immediately re-capturable after guard drop");
+    drop(next_guard);
+    assert!(!registry.is_snapshot_window_in_flight(&wid));
+}
+
+#[tokio::test]
 async fn catalog_512_long_entries_fit_within_max_frame_bytes_without_eof() {
     let (rt, mock_apps, _) = make_runtime();
     {
