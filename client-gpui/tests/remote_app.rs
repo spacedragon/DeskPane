@@ -85,6 +85,8 @@ async fn client_launches_and_attaches_two_remote_apps_simultaneously() {
         clipboard_enabled: true,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
+        power_capable: None,
     };
 
     let (bridge, _shared, _wakeup, _events) = NativeBridge::decode_only();
@@ -332,6 +334,8 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         };
         if mode.starts_with("catalog_") || mode.starts_with("app_") {
             let test_manager = manager.clone();
@@ -490,6 +494,7 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
                     read_only: false,
                 })
             }),
+            physical_interfaces: None,
         };
         write_message(
             &mut to_client,

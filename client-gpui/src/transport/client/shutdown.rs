@@ -83,6 +83,8 @@ fn record(id: &str) -> PairedHostRecord {
         clipboard_enabled: true,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
+        power_capable: None,
     }
 }
 
@@ -121,6 +123,7 @@ async fn welcome(
         terminal: None,
         app_catalog: None,
         remote_app: None,
+        physical_interfaces: None,
     };
     write_message(&mut peer, &WireMessage::v1(MessageBody::Welcome(welcome)))
         .await

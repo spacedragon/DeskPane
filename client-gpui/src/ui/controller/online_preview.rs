@@ -448,6 +448,8 @@ mod tests {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: Some(String::new()),
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }
     }
 
@@ -530,6 +532,8 @@ mod tests {
             address: format!("iroh:{ticket}"),
             cert_fingerprint: pin.to_string(),
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
             ..host(&format!("iroh:{pin}"), "first")
         };
         let other = host("other", "second");

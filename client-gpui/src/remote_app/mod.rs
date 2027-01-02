@@ -1308,6 +1308,8 @@ mod tests {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }
     }
 
@@ -1695,11 +1697,18 @@ mod tests {
 
     #[test]
     fn clear_host_live_catalog_drops_stale_windows_and_snapshots_while_keeping_favorites() {
-        let manager = test_manager();
+        let dir = tempfile::tempdir().unwrap();
+        let (bridge, _, _, _) = crate::bridge::NativeBridge::decode_only();
+        let manager = Arc::new(RemoteAppManager::with_favorites(
+            Arc::new(bridge),
+            RemoteAppFavoritesStore::new(dir.path().join("favorites.json")),
+        ));
         let host = test_host("offline-host");
-        manager
-            .favorites()
-            .toggle_favorite_named(&host.host_id, "app:calc", "Calculator");
+        assert!(
+            manager
+                .favorites()
+                .toggle_favorite_named(&host.host_id, "app:calc", "Calculator")
+        );
         let req = manager.begin_catalog(&host, "mac");
         assert!(manager.finish_catalog(&req, &Ok(test_inventory(&host.host_id))));
         let win = window("Editor", "VS Code");

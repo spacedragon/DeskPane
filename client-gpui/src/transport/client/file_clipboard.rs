@@ -121,6 +121,8 @@ async fn exercise(managed: bool) {
         clipboard_enabled: true,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     client.connect(record.clone(), "fixture".into(), "fixture".into());
     let mut clip = FileClipboardController::new("fixture".into(), 0);
@@ -377,6 +379,8 @@ async fn no_clipboard_capability_without_a_local_clipboard() {
             clipboard_enabled: true,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         };
         client.connect(record, "fixture".into(), "fixture".into());
         let hello = tokio::time::timeout(Duration::from_secs(5), wire.recv()).await.unwrap();

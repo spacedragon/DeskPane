@@ -1244,6 +1244,9 @@ pub struct HostRuntime {
     pub file_transfer_root: Option<std::path::PathBuf>,
     /// Trusted Host-local STUN server configuration from `iroh.json`.
     pub(crate) stun_server: std::sync::Mutex<crate::webrtc::ice::StunConfig>,
+    /// System power calls behind `SessionRequest::Power`. Tests replace
+    /// this with a fake; production uses `crate::power::SystemPower`.
+    pub power_executor: std::sync::Arc<dyn crate::power::PowerExecutor>,
 }
 
 impl HostRuntime {
@@ -1334,6 +1337,7 @@ impl HostRuntime {
             snapshots: Default::default(),
             file_transfer_root: None,
             stun_server: std::sync::Mutex::new(crate::webrtc::ice::StunConfig::Default),
+            power_executor: std::sync::Arc::new(crate::power::SystemPower),
         }
     }
 
@@ -1935,6 +1939,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                     host_name: String::new(),
                     auth_token: None,
                     reason: Some(reason.into()),
+                    physical_interfaces: None,
                 });
             let _ = write_message(&mut stream, &WireMessage::v1(MessageBody::PairResponse(answer))).await;
         }
@@ -1958,6 +1963,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                         | deskpane_protocol::SessionRequest::RemoteApp { .. }
                         | deskpane_protocol::SessionRequest::Snapshot
                         | deskpane_protocol::SessionRequest::CheckSnapshot
+                        | deskpane_protocol::SessionRequest::Power { .. }
                 )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
@@ -2085,6 +2091,7 @@ async fn reject_lan<S: AsyncWrite + Unpin>(stream: &mut S, reason: &'static str)
             host_name: String::new(),
             auth_token: None,
             reason: Some(reason.into()),
+            physical_interfaces: None,
         })),
     )
     .await;
@@ -2238,6 +2245,11 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
         host_name,
         auth_token: Some(token),
         reason: None,
+        // Always send the list (possibly empty) on approval: an empty
+        // list is authoritative and clears stale wake records.
+        physical_interfaces: tokio::task::spawn_blocking(crate::power::physical_interfaces)
+            .await
+            .ok(),
     }));
     // The transaction outlives the request to roll back an undelivered grant.
     let (ready, handoff) = tokio::sync::oneshot::channel();
@@ -2671,6 +2683,12 @@ async fn handle_control_session<S>(
     // One blurred preview for the device page. Needs no desktop session.
     if matches!(hello.session, Some(deskpane_protocol::SessionRequest::Snapshot | deskpane_protocol::SessionRequest::CheckSnapshot)) {
         crate::snapshot::serve(stream, &runtime, &hello).await;
+        return;
+    }
+    // One shutdown or sleep request for a paired app client. The verified
+    // gate above already refuses guests and browsers for this session.
+    if matches!(hello.session, Some(deskpane_protocol::SessionRequest::Power { .. })) {
+        crate::power::serve(stream, &runtime, &hello).await;
         return;
     }
 
@@ -3212,7 +3230,16 @@ async fn handle_control_session<S>(
         remote_app_snapshots: access == Access::App
             && hello.capabilities.remote_app_snapshots
             && runtime.remote_app_backend.supported(),
+        power: access == Access::App && hello.capabilities.power && crate::power::SystemPower::supported(),
         local_synced_cursor,
+    };
+    // Always send the list (possibly empty) when the client asked for
+    // power: an empty list is authoritative, unlike an omitted field
+    // from an older Host, and clears stale wake records.
+    let physical_interfaces = if access == Access::App && hello.capabilities.power {
+        tokio::task::spawn_blocking(crate::power::physical_interfaces).await.ok()
+    } else {
+        None
     };
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),
@@ -3233,6 +3260,7 @@ async fn handle_control_session<S>(
         file_transfer: None,
         app_catalog: None,
         remote_app: None,
+        physical_interfaces,
     }));
 
     if intent.capabilities.guest_takeover {

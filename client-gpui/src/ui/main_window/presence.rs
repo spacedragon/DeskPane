@@ -510,6 +510,8 @@ mod tests {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         };
         let key = id.to_string();
         assert!(!already_paired(&key, &ticket, &[]));

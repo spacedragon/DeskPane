@@ -114,6 +114,8 @@ impl HostFixture {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: Some(client.into()),
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }
     }
 
@@ -256,6 +258,8 @@ async fn default_off_and_unknown_agents_are_refused() {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -340,6 +344,8 @@ async fn p2_queries_redact_credentials_and_enforce_host_and_agent_isolation() {
                 clipboard_enabled: false,
                 selected_display_id: None,
                 client_id: None,
+                wake_interfaces: Vec::new(),
+                power_capable: None,
             },
             PairedHostRecord {
                 host_id: "host-b".into(),
@@ -351,6 +357,8 @@ async fn p2_queries_redact_credentials_and_enforce_host_and_agent_isolation() {
                 clipboard_enabled: false,
                 selected_display_id: None,
                 client_id: None,
+                wake_interfaces: Vec::new(),
+                power_capable: None,
             },
         ],
     };
@@ -966,6 +974,8 @@ async fn host_unpair_and_repair_invalidate_grants_immediately() {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &initial, None, Arc::new(UnavailableRemoteAppProvider));
@@ -994,6 +1004,8 @@ async fn host_unpair_and_repair_invalidate_grants_immediately() {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     mcp.sync_paired_hosts(&repaired);
@@ -1028,6 +1040,8 @@ async fn local_unix_socket_enforces_owner_permissions_and_drops_on_stop_all() {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -1303,6 +1317,8 @@ async fn p4_production_provider_fails_closed_honestly_until_single_app_lands() {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -1354,6 +1370,8 @@ async fn p4_window_scope_isolation_expired_focus_and_stop_all_key_release() {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let stub = Arc::new(StubRemoteAppProvider::new());
@@ -1532,6 +1550,8 @@ async fn mcp_stdio_cli_bridge_fails_when_disabled_and_serves_when_enabled() {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -1629,6 +1649,8 @@ async fn reopened_user_tab_shell_gets_fresh_session_id_and_mirror_after_high_seq
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -1900,6 +1922,8 @@ async fn concurrent_terminal_close_wakes_long_read_immediately() {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -2022,6 +2046,8 @@ async fn piped_eof_drains_final_response_and_notifications_cancelled_aborts_open
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let transport: Arc<dyn HostTransport> = Arc::new(DeskPaneTransport(IrohTransport::new(
@@ -2454,6 +2480,8 @@ async fn queued_user_tab_actions_stay_cancelled_across_regrant_and_reenable_and_
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -2615,6 +2643,8 @@ async fn delayed_ui_resize_updates_mirror_only_after_accept_and_preserves_order_
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -2765,6 +2795,8 @@ async fn immediate_cancellation_without_waiting_for_registration_aborts_in_recei
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let transport: Arc<dyn HostTransport> = Arc::new(DeskPaneTransport(IrohTransport::new(
@@ -2829,6 +2861,8 @@ async fn concurrent_requests_record_exactly_one_audit_outcome_per_request() {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -2992,6 +3026,8 @@ async fn audit_records_all_methods_invalid_args_and_paused_desktop_control_state
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -3148,6 +3184,8 @@ async fn ipc_completed_write_delivers_queued_input_while_revoke_still_blocks() {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -3859,6 +3897,8 @@ async fn out_of_order_resize_acknowledgements_do_not_overwrite_newer_dimensions(
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }],
     };
     let mcp = isolated_service(&dir, &store, None, Arc::new(UnavailableRemoteAppProvider));
@@ -4046,6 +4086,8 @@ mod close_confirmation {
                 clipboard_enabled: false,
                 selected_display_id: None,
                 client_id: None,
+                wake_interfaces: Vec::new(),
+                power_capable: None,
             }],
         }
     }
@@ -4497,6 +4539,7 @@ mod close_confirmation {
             file_transfer: None,
             app_catalog: None,
             remote_app: None,
+            physical_interfaces: None,
             terminal: Some(TerminalWelcome {
                 session_id: "remote".into(),
                 resumed: false,

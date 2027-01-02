@@ -110,6 +110,7 @@ impl HostRuntime {
             host_name: state.host_name.clone(),
             auth_token: Some(token.into()),
             reason: None,
+            physical_interfaces: None,
         };
         {
             let mut keys = self.temporary.lock().unwrap();

@@ -355,6 +355,8 @@ impl Rig {
             clipboard_enabled: true,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         };
         self.client.connect(record, "client".into(), "client".into());
         self.session = loop {

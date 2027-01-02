@@ -233,6 +233,8 @@ fn record() -> PairedHostRecord {
         clipboard_enabled: true,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
+        power_capable: None,
     }
 }
 
