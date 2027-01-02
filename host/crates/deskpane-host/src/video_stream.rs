@@ -3504,6 +3504,35 @@ mod tests {
     }
 
     #[test]
+    fn stalled_presentation_expires_held_input_and_a_late_ack_cannot_resurrect_it() {
+        use crate::session::non_independent_tick_expired;
+        let mut g = Gate::new(60);
+        g.recovery = None;
+        g.desktop_id = Some(7);
+        g.presented = Some((1, Instant::now()));
+        g.sent.push_back(0x8001);
+        let epoch = g.epoch;
+        let t0 = Instant::now();
+        // Async delivery expiry, no restart notice, heartbeat alive.
+        g.delivery(DeliveryEvent::Expired {
+            epoch, seq: 0x8001, bytes: 144_708, is_idr: true, elapsed_ms: 650,
+        });
+        let anchor = g.restart_started.expect("anchored at invalidation");
+        // Within the bounded grace the held input is kept.
+        assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(anchor), t0 + Duration::from_millis(1000)));
+        // Past the deadline the session releases it.
+        assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(anchor), t0 + Duration::from_millis(2100)));
+        // A late valid acknowledgement after expiry cannot bring
+        // the pending release back: the anchor is gone and the
+        // decision stays expired on the next tick.
+        g.epoch = epoch + 1;
+        g.sent.push_back(2);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 2 });
+        assert_eq!(g.restart_started, None);
+        assert!(non_independent_tick_expired(Some(7), Some(7), true, false, None, t0 + Duration::from_millis(2200)));
+    }
+
+    #[test]
     fn restart_anchor_keeps_first_deadline_until_a_valid_ack() {
         let mut g = Gate::new(60);
         let t0 = Instant::now();

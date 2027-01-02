@@ -227,7 +227,7 @@ fn rejected_release(
     false
 }
 
-fn non_independent_tick_expired(
+pub(crate) fn non_independent_tick_expired(
     held_desktop: Option<u64>,
     current_desktop: Option<u64>,
     has_presented: bool,
